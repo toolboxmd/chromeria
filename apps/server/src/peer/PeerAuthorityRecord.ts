@@ -16,6 +16,8 @@ export const PeerSession = Schema.Struct({
   environmentId: EnvironmentId,
   generation: Schema.String,
   automationVersion: Schema.optionalKey(Schema.Literal(1)),
+  /** The source accepts `undelivered` mailbox frames. */
+  noticeVersion: Schema.optionalKey(Schema.Literal(1)),
 });
 export const Constraint = Schema.Union([
   Schema.Struct({
@@ -62,6 +64,8 @@ export const Authority = Schema.Struct({
   requestClientSessionId: Schema.optionalKey(AuthSessionId),
   readOnly: Schema.Boolean,
   originRunId: Schema.NullOr(RunId),
+  /** What a forwarded `t3_thread_send` asked for, so a refusal notice names it from source data. */
+  sent: Schema.optionalKey(Schema.Struct({ threadId: ThreadId, message: Schema.String })),
   pair: Schema.optionalKey(Schema.Struct({ parentThreadId: ThreadId, taskId: NodeId })),
   /** Local constraints, never accepted from a public tool or peer envelope. */
   context: Schema.optionalKey(Constraint),

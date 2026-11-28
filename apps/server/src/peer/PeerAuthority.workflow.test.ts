@@ -788,6 +788,8 @@ it.live("review: queued sends must retain authority when promoted after link rev
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
+const inactive = "The originating run is no longer active.";
+const ceilingExceeded = "The destination effect exceeds the current originating authority ceiling.";
 it.live.each([
   { name: "remote, sender's run ended", target: "remote", sender: "ended", refusal: null },
   { name: "remote, sender's run still active", target: "remote", sender: "active", refusal: null },
@@ -796,16 +798,44 @@ it.live.each([
     name: "remote, sender's modes narrowed below the target's",
     target: "remote",
     sender: "narrowed",
-    refusal: "The destination effect exceeds the current originating authority ceiling.",
+    refusal: ceilingExceeded,
+    notice: "sent",
+  },
+  // An older source never advertised that it can decode the notice frame.
+  {
+    name: "remote, source without notice support",
+    target: "remote",
+    sender: "ended",
+    refusal: null,
+    notice: "unsupported",
   },
   // Stop retires the sender, which then accepts no message that would wake it.
-  { name: "remote, sender stopped by the user", target: "remote", sender: "stopped", refusal: "" },
+  {
+    name: "remote, sender stopped by the user",
+    target: "remote",
+    sender: "stopped",
+    refusal: inactive,
+    notice: "retired",
+  },
+  {
+    name: "remote, sender stopped after its run ended",
+    target: "remote",
+    sender: "ended-then-stopped",
+    refusal: inactive,
+    notice: "retired",
+  },
   // The destination can no longer reach the source.
-  { name: "remote, link removed", target: "remote", sender: "unlinked", refusal: "" },
+  {
+    name: "remote, link removed",
+    target: "remote",
+    sender: "unlinked",
+    refusal: "The peer grant expired or was revoked.",
+    notice: "unreachable",
+  },
 ] as const)("#1064: a queued send is delivered or reported ($name)", (row) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const key = `q1064-${row.target}-${row.sender}`;
+      const key = `q1064-${row.name.replace(/[^a-z]+/g, "-")}`;
       const b = yield* makeNode(descriptorOf(`${key}-b`, "B", { peerAuthority: 1 }));
       const a = yield* makeNode(descriptorOf(`${key}-a`, "A", { peerAuthority: 1 }));
       yield* linkTo(a.links, b, "full-access");
@@ -851,13 +881,13 @@ it.live.each([
           ],
         });
       });
-      if (row.sender === "ended") yield* endSource;
-      if (row.sender === "stopped")
-        yield* a.threads.dispatch({
-          type: "thread.stop",
-          commandId: CommandId.make(`${key}-stop`),
-          threadId: parent,
-        });
+      const stopSource = a.threads.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make(`${key}-stop`),
+        threadId: parent,
+      });
+      if (row.sender === "ended" || row.sender === "ended-then-stopped") yield* endSource;
+      if (row.sender === "stopped" || row.sender === "ended-then-stopped") yield* stopSource;
       if (row.sender === "narrowed") {
         yield* endSource;
         yield* a.threads.dispatch({
@@ -868,6 +898,7 @@ it.live.each([
         });
       }
       if (row.sender === "unlinked") yield* a.links.unlink(b.environmentId);
+      const sql = Context.get(node.database, SqlClient.SqlClient);
       const now = yield* DateTime.now;
       yield* node.sink.write({
         events: [
@@ -901,19 +932,32 @@ it.live.each([
         threadId: target,
         runtimeMode: "full-access",
       });
-      const sql = Context.get(node.database, SqlClient.SqlClient);
       const effects = yield* sql<{
         effect_id: string;
       }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='provider-turn.start' AND json_extract(payload_json, '$.runId')=${queued.id}`;
       expect(effects).toHaveLength(1);
+      const effectId = effects[0]!.effect_id;
+      const undeliveredFrames = sql<{
+        id: string;
+      }>`SELECT id FROM peer_control_frames WHERE json_extract(frame_json, '$.body.type')='undelivered'`;
+      if ("notice" in row && row.notice === "unsupported") {
+        // Stop the source's channel first: its next enrollment would advertise support again.
+        yield* a.stopConnections;
+        yield* sql`UPDATE peer_authority_sessions SET notice_version=0`;
+        yield* node.authority.reportUndelivered(effectId, ceilingExceeded);
+        expect(yield* undeliveredFrames).toHaveLength(0);
+        return;
+      }
       const executed = yield* Ref.make<ReadonlyArray<string>>([]);
+      const refusals = yield* Ref.make<ReadonlyArray<readonly [string, string]>>([]);
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2.pipe(
         Effect.provide(
           EffectWorker.layerWithOptions({ maxAttempts: 1 }).pipe(
             Layer.provide(
               Layer.succeed(EffectWorker.OrchestrationEffectExecutorV2, {
                 execute: (effect) => Ref.update(executed, (ids) => [...ids, effect.id]),
-                settleRefusedRun: () => Effect.void,
+                settleRefusedRun: (effect, refusal) =>
+                  Ref.update(refusals, (all) => [...all, [effect.id, refusal] as const]),
               }),
             ),
             Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, node.authority)),
@@ -922,14 +966,55 @@ it.live.each([
         ),
       );
       yield* worker.drain();
-      expect((yield* Ref.get(executed)).includes(effects[0]!.effect_id)).toBe(row.refusal === null);
-      if (row.refusal === "")
-        expect(
-          (yield* a.threads.getThreadRecords(parent, ["messages"])).messages.some((stored) =>
-            stored.text.includes("was not delivered"),
-          ),
-        ).toBe(false);
-      if (row.refusal === null || row.refusal === "") return;
+      expect({
+        delivered: (yield* Ref.get(executed)).includes(effectId),
+        refusal: (yield* Ref.get(refusals)).find(([id]) => id === effectId)?.[1] ?? null,
+      }).toEqual({ delivered: row.refusal === null, refusal: row.refusal });
+      // A removed link has no mailbox left to carry the report.
+      expect(yield* undeliveredFrames).toHaveLength(
+        "notice" in row && row.notice !== "unreachable" ? 1 : 0,
+      );
+      if (row.target === "remote" && row.sender === "ended") {
+        // Only that exact message outlives the sender's run: another run the same send owns
+        // keeps the live-run check.
+        const owner = (yield* sql<{
+          record_id: string;
+        }>`SELECT record_id FROM peer_effect_authority WHERE effect_id=${effectId}`)[0]!;
+        const otherRun = RunId.make(`${key}-other-run`);
+        const otherEffect = `effect:${key}-other-run`;
+        yield* b.sink.writeWithEffects({
+          events: [
+            {
+              id: EventId.make(`${key}-other-run`),
+              type: "run.created",
+              threadId: target,
+              runId: otherRun,
+              providerInstanceId: instanceId,
+              occurredAt: yield* DateTime.now,
+              payload: {
+                ...queued,
+                id: otherRun,
+                ordinal: queued.ordinal + 1,
+                userMessageId: MessageId.make(`${key}-other-message`),
+                status: "starting",
+                queuePosition: null,
+              },
+            },
+          ],
+          effects: [
+            {
+              id: otherEffect,
+              commandId: CommandId.make(`${key}-other-run`),
+              threadId: target,
+              request: { type: "provider-turn.start", runId: otherRun },
+            },
+          ],
+        });
+        yield* sql`INSERT INTO peer_effect_authority (effect_id, record_id) VALUES (${otherEffect}, ${owner.record_id})`;
+        const other = yield* Effect.flip(b.authority.checkEffect(otherEffect, target));
+        expect(other.message).toBe(inactive);
+      }
+      if (!("notice" in row) || row.notice !== "sent") return;
       const notice = yield* a.orchestrator
         .streamStoredEventsFrom({
           threadId: parent,
@@ -945,11 +1030,8 @@ it.live.each([
           Stream.runHead,
           Effect.flatMap(Effect.fromOption),
         );
-      expect(notice.event.type === "message.updated" && notice.event.payload.text).toEqual(
-        expect.stringContaining(message),
-      );
-      expect(notice.event.type === "message.updated" && notice.event.payload.text).toEqual(
-        expect.stringContaining(row.refusal),
+      expect(notice.event.type === "message.updated" && notice.event.payload.text).toBe(
+        `Your message to thread ${target} on environment ${b.environmentId} was not delivered: ${row.refusal}\n\nMessage: ${message}`,
       );
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),

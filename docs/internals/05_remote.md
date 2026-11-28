@@ -55,12 +55,14 @@ side lists and revokes it in Sharing & access like any other session, and owns i
 - **`outcome_unknown` is final for that request.** A stage that started without a recorded result
   may have taken effect, so retrying the same request reports `outcome_unknown` instead of running
   it again. The caller inspects the destination and chooses a new request key.
-- **A sent message outlives its sender's run.** A forwarded action's authority normally ends with
-  the run that made it. A `t3_thread_send` waiting in a busy thread's queue can still start after
-  that run completes normally; Stop, a failed run, narrowed modes and link removal still refuse it.
-  The run it starts keeps no sender authority for its own tool calls. The destination reports a
-  refusal through the link mailbox, and the source queues a notice to the sending thread unless
-  Stop retired that thread ([`PeerAuthority.ts`](../../apps/server/src/peer/PeerAuthority.ts)).
+- **A queued message can start after its sender's run.** A forwarded action's authority normally
+  ends with the run that made it. One exception: a busy thread may still start a queued
+  `t3_thread_send` message after the sender's run completed normally. A stopped, failed or
+  archived sender, narrowed modes and a removed link still refuse it. The run it starts keeps the
+  sender's ceilings, and its own tool calls that depend on the sender fail once that run has ended.
+  The destination reports a refusal through the link mailbox, and the source queues a notice in
+  the sending thread. No notice reaches a sender that Stop retired, over a removed link, or to a
+  source too old to read the frame ([`PeerAuthority.ts`](../../apps/server/src/peer/PeerAuthority.ts)).
 - **One-use secrets keep a known gap.** Consuming a webhook `secretRef` cannot share the scheduler's
   SQLite transaction, so a failure between consumption and schedule acceptance stays
   `outcome_unknown` and the secret is never consumed twice

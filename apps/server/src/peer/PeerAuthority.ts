@@ -73,6 +73,7 @@ import { requestDigest } from "../mcp/McpRequestReceipts.ts";
 import * as Environment from "../environment/ServerEnvironment.ts";
 import * as Links from "./PeerLinks.ts";
 import * as Automation from "../scheduledTasks/DestinationAutomationAuthority.ts";
+import { isThreadRetired } from "../childThreads/retirement.ts";
 
 export type ResourceTarget =
   | { readonly type: "thread"; readonly threadId: ThreadId }
@@ -131,12 +132,20 @@ const ReturnNotice = Schema.Struct({
   text: OrchestratorMcpThreadSendInput.fields.message,
   mode: Schema.Literals(["auto", "queue"]),
 });
+const decodeSentInput = Schema.decodeUnknownOption(
+  Schema.Struct({ threadId: ThreadId, message: Schema.String }),
+);
+const sentInput = (args: unknown) =>
+  Option.match(decodeSentInput(args), {
+    onNone: () => ({}),
+    onSome: (sent) => ({
+      sent: { threadId: sent.threadId, message: sent.message.slice(0, UNDELIVERED_EXCERPT) },
+    }),
+  });
 /** The destination refused a queued input this source sent; the source tells its sender. */
 const UndeliveredNotice = Schema.Struct({
   type: Schema.Literal("undelivered"),
   envelope: PeerAuthorityEnvelope,
-  threadId: ThreadId,
-  message: Schema.String.check(Schema.isMaxLength(UNDELIVERED_EXCERPT)),
   reason: Schema.String.check(Schema.isMaxLength(UNDELIVERED_EXCERPT)),
 });
 const PendingActor = Schema.Union([
@@ -426,8 +435,6 @@ export class PeerAuthority extends Context.Service<
     /** Tells the source of a refused queued input, through its link, so it can tell the sender. */
     readonly reportUndelivered: (
       effectId: string,
-      threadId: ThreadId,
-      runId: RunId,
       reason: string,
     ) => Effect.Effect<void, OrchestratorMcpFailure>;
     readonly checkThread: (
@@ -475,6 +482,8 @@ const make = Effect.gen(function* () {
     yield* sql`ALTER TABLE peer_authority_sessions ADD COLUMN automation_version INTEGER NOT NULL DEFAULT 0`;
   if (!sessionColumns.some((column) => column.name === "credential_identity"))
     yield* sql`ALTER TABLE peer_authority_sessions ADD COLUMN credential_identity TEXT`;
+  if (!sessionColumns.some((column) => column.name === "notice_version"))
+    yield* sql`ALTER TABLE peer_authority_sessions ADD COLUMN notice_version INTEGER NOT NULL DEFAULT 0`;
   yield* sql`CREATE TABLE IF NOT EXISTS peer_authority_records (id TEXT PRIMARY KEY, record_json TEXT NOT NULL)`;
   yield* initializePeerEffectAuthority;
   yield* sql`CREATE TABLE IF NOT EXISTS peer_legacy_authority (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, ceiling_json TEXT NOT NULL)`;
@@ -735,6 +744,10 @@ const make = Effect.gen(function* () {
           Effect.mapError(unavailable),
         );
       }
+      if (peer.noticeVersion === 1)
+        yield* sql`UPDATE peer_authority_sessions SET notice_version=1 WHERE session_id=${sessionId}`.pipe(
+          Effect.mapError(unavailable),
+        );
       const rows = yield* sql<{
         environment_id: string;
         generation: string;
@@ -1325,16 +1338,22 @@ const make = Effect.gen(function* () {
       } else if (!stoppedOrigin && (!record.readOnly || record.tool === "t3_attachment_inspect")) {
         const originRunId = record.originRunId;
         // A message its run sent and then finished normally is still that sender's
-        // instruction when it reaches a busy thread; Stop or failure withdraw it.
-        // The run it starts still loses the sender's authority for its own tool calls.
+        // instruction when that exact message starts in a busy thread; Stop or failure
+        // withdraw it. Everything else, its run's own tool calls included, needs the live run.
+        const sentByCompletedRun =
+          originRunId !== null &&
+          record.tool === "t3_thread_send" &&
+          (yield* AcceptedInputExecution) &&
+          (yield* threads.getRun(thread.id, originRunId).pipe(Effect.mapError(unavailable)))
+            ?.status === "completed" &&
+          !(yield* isThreadRetired(thread.id).pipe(
+            Effect.provideService(ProjectionStore.ProjectionStoreV2, threads),
+            Effect.mapError(unavailable),
+          ));
         const live =
           originRunId !== null &&
           thread.archivedAt === null &&
-          (thread.activeRunId === originRunId ||
-            (record.tool === "t3_thread_send" &&
-              (yield* AcceptedInputExecution) &&
-              (yield* threads.getRun(thread.id, originRunId).pipe(Effect.mapError(unavailable)))
-                ?.status === "completed"));
+          (thread.activeRunId === originRunId || sentByCompletedRun);
         if (!live) return yield* denied("The originating run is no longer active.");
       }
       const current = {
@@ -1719,6 +1738,7 @@ const make = Effect.gen(function* () {
         tool,
         readOnly,
         originRunId: origin?.activeRunId ?? null,
+        ...(tool === "t3_thread_send" ? sentInput(args) : {}),
         ...(pair ? { pair } : {}),
       };
       yield* save(record);
@@ -3171,9 +3191,13 @@ const make = Effect.gen(function* () {
       if (frame.body.type === "undelivered") {
         const notice = frame.body;
         const record = yield* readInteractive(notice.envelope.recordId);
+        // The envelope is this environment's own record, sent only to this peer; a renewed
+        // link still reports refusals of sends made under the old generation.
         if (
           record.sessionId !== null ||
           record.localThreadId === null ||
+          record.tool !== "t3_thread_send" ||
+          record.sent === undefined ||
           record.peer.environmentId !== peer ||
           json(record.envelope) !== json(notice.envelope)
         )
@@ -3182,10 +3206,10 @@ const make = Effect.gen(function* () {
         if (Option.isNone(delivery)) return yield* unavailable();
         yield* delivery.value.undelivered({
           senderThreadId: record.localThreadId,
-          destination: { environmentId: peer, threadId: notice.threadId },
-          message: notice.message,
+          destination: { environmentId: peer, threadId: record.sent.threadId },
+          message: record.sent.message,
           reason: notice.reason,
-          identity: yield* hash({ record: record.id, frame: frame.id }),
+          identity: yield* hash({ undelivered: record.id }),
         });
         return { notified: true };
       }
@@ -3533,21 +3557,27 @@ const make = Effect.gen(function* () {
     }
     if (record === undefined && migrated === undefined) return;
     if (migrated !== undefined) yield* activeSession(migrated.sessionId);
-    const effectTypes = yield* sql<{
-      effect_type: string;
-    }>`SELECT effect_type FROM orchestration_v2_effect_outbox WHERE effect_id=${effectId}`.pipe(
-      Effect.mapError(unavailable),
-    );
-    const executesInput = [
-      "provider-turn.start",
-      "provider-turn.steer",
-      "provider-turn.restart",
-      "provider-runtime.continue",
-    ].includes(effectTypes[0]?.effect_type ?? "");
+    // Only the start of the exact message an incoming send delivered may outlive its sender's
+    // run; inherited owners, other runs and other effect types keep the live-run check.
+    const deliversSentMessage =
+      rows[0] !== undefined &&
+      record !== undefined &&
+      "envelope" in record &&
+      record.sessionId !== null &&
+      (yield* sql<{
+        record_id: string;
+      }>`SELECT owner.record_id FROM orchestration_v2_effect_outbox AS effect
+          JOIN orchestration_v2_projection_runs AS run
+            ON run.run_id = json_extract(effect.payload_json, '$.runId')
+          JOIN peer_message_authority AS owner
+            ON owner.message_id = json_extract(run.payload_json, '$.userMessageId')
+          WHERE effect.effect_id = ${effectId} AND effect.effect_type = 'provider-turn.start'`.pipe(
+        Effect.mapError(unavailable),
+      ))[0]?.record_id === record.id;
     const ceiling =
       record !== undefined
         ? yield* validate(record, undefined, coverage).pipe(
-            Effect.provideService(AcceptedInputExecution, rows[0] !== undefined && executesInput),
+            Effect.provideService(AcceptedInputExecution, deliversSentMessage),
           )
         : migrated !== undefined
           ? migrated.ceiling
@@ -3608,7 +3638,7 @@ const make = Effect.gen(function* () {
   });
   const reportUndelivered: PeerAuthority["Service"]["reportUndelivered"] = Effect.fn(
     "PeerAuthority.reportUndelivered",
-  )(function* (effectId, threadId, runId, reason) {
+  )(function* (effectId, reason) {
     const rows = yield* sql<{
       record_id: string;
     }>`SELECT record_id FROM peer_effect_authority WHERE effect_id = ${effectId}`.pipe(
@@ -3625,15 +3655,14 @@ const make = Effect.gen(function* () {
         ? [{ sessionId: record.sessionId, envelope: record.envelope, id: record.id }]
         : [],
     );
-    if (sources.length === 0) return;
-    const run = yield* threads.getRun(threadId, runId).pipe(Effect.mapError(unavailable));
-    const message =
-      run === undefined
-        ? undefined
-        : (yield* threads
-            .getMessagesById(threadId, [run.userMessageId])
-            .pipe(Effect.mapError(unavailable))).get(run.userMessageId);
-    for (const source of sources)
+    for (const source of sources) {
+      const channel = yield* sql<{
+        notice_version: number;
+      }>`SELECT notice_version FROM peer_authority_sessions WHERE session_id=${source.sessionId}`.pipe(
+        Effect.mapError(unavailable),
+      );
+      // An older source cannot decode the frame, and an undecodable frame stalls its mailbox.
+      if (channel[0]?.notice_version !== 1) continue;
       yield* ask(
         source.sessionId,
         {
@@ -3641,14 +3670,13 @@ const make = Effect.gen(function* () {
           body: {
             type: "undelivered",
             envelope: source.envelope,
-            threadId,
-            message: (message?.text ?? "").slice(0, UNDELIVERED_EXCERPT),
             reason: reason.slice(0, UNDELIVERED_EXCERPT),
           },
         },
         // The frame waits in the link's mailbox; the source answers when it next drains.
         { queued: true },
       );
+    }
   });
   const checkBinding = Effect.fn("PeerAuthority.checkBinding")(function* (
     scope: Invocation.McpInvocationScope,

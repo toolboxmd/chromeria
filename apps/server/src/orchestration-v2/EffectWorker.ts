@@ -1100,21 +1100,14 @@ export const layerWithOptions = (
                           Effect.andThen(
                             effect.request.type === "provider-turn.start" ||
                               effect.request.type === "provider-turn.restart"
-                              ? authority.value
-                                  .reportUndelivered(
-                                    effect.id,
-                                    effect.threadId,
-                                    effect.request.runId,
-                                    refusal.message,
-                                  )
-                                  .pipe(
-                                    Effect.catch((cause) =>
-                                      Effect.logWarning("Undelivered notice was not sent", {
-                                        effectId: effect.id,
-                                        cause,
-                                      }),
-                                    ),
-                                  )
+                              ? authority.value.reportUndelivered(effect.id, refusal.message).pipe(
+                                  Effect.catch((cause) =>
+                                    Effect.logWarning("Undelivered notice was not sent", {
+                                      effectId: effect.id,
+                                      cause,
+                                    }),
+                                  ),
+                                )
                               : Effect.void,
                           ),
                         ),
