@@ -386,6 +386,36 @@ describe("pull request toolkit handlers", () => {
     }),
   );
 
+  it.effect("a mismatched stored PR URL cannot select or clear its unrelated reference", () =>
+    Effect.gen(function* () {
+      const key = { host: "github.com", repository: "t3tools/t3code", number: 5 };
+      for (const [kind, path] of [
+        ["issue", "issues"],
+        ["pr", "pull"],
+      ] as const) {
+        const url = `https://github.com/t3tools/t3code/${path}/9`;
+        const thread = makeThread([makeLink(5, { url, headBranch: "feature" })]);
+        const link = yield* makeHarness({ thread });
+        yield* link.call("link_pull_request", key);
+        expect(yield* Ref.get(link.commands)).toEqual([]);
+        const purposeSelection = {
+          revision: 1,
+          scope: { type: "single" as const, reference: { ...key, kind, number: 9 } },
+        };
+        const remove = yield* makeHarness({ thread, purposeSelection });
+        yield* remove.call("unlink_pull_request", key);
+        expect(yield* Ref.get(remove.commands)).toMatchObject([
+          { type: "thread.pull-request.unlink", number: 5 },
+        ]);
+        const batch = yield* makeHarness({ thread, purposeSelection });
+        yield* batch.call("unlink_pull_requests", { states: ["open"] });
+        expect(yield* Ref.get(batch.commands)).toMatchObject([
+          { type: "thread.pull-request.unlink", number: 5 },
+        ]);
+      }
+    }),
+  );
+
   it.effect("an already linked PR can declare a purpose without using the thread selection", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ thread: makeThread([makeLink(123)]) });

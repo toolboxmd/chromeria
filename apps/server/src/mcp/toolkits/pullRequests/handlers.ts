@@ -198,6 +198,13 @@ function linkedTarget(thread: OrchestrationV2ThreadShell, target: ResolvedTarget
   );
 }
 
+function prPurposeUrls(
+  key: Pick<ResolvedTarget, "host" | "repository" | "number">,
+  storedUrl: string | undefined,
+) {
+  return trackingReferenceUrl({ ...key, kind: "pr" }) === storedUrl ? [storedUrl] : [];
+}
+
 function entryOf(
   link: ThreadPullRequestLink,
   chains: ReturnType<typeof resolveThreadPullRequestChains>,
@@ -563,8 +570,8 @@ const make = Effect.gen(function* () {
   const applyLinkedPrPurpose = (id: ThreadId, targets: ReadonlyArray<ResolvedTarget>) =>
     targets.length === 1
       ? updateAgentLinkPurpose(engine, id, (thread) => {
-          const stored = linkedTarget(thread, targets[0]!);
-          return { type: "link", urls: stored ? [stored.url] : [] };
+          const target = targets[0]!;
+          return { type: "link", urls: prPurposeUrls(target, linkedTarget(thread, target)?.url) };
         })
       : Effect.void;
 
@@ -1005,7 +1012,7 @@ const make = Effect.gen(function* () {
             : undefined;
         let removalPrefix: string | undefined;
         const removedUrl = stored?.url ?? target.url;
-        let urls = [removedUrl];
+        let urls = prPurposeUrls(target, removedUrl);
         if (
           !request &&
           !caller.client &&
@@ -1055,7 +1062,9 @@ const make = Effect.gen(function* () {
             yield* updateAgentLinkPurpose(
               engine,
               thread.id,
-              phase.unlinkUrl === null ? change : { type: "unlink", urls: [phase.unlinkUrl] },
+              phase.unlinkUrl === null
+                ? change
+                : { type: "unlink", urls: prPurposeUrls(target, phase.unlinkUrl) },
             );
           }
           yield* phase.finish;
@@ -1095,7 +1104,7 @@ const make = Effect.gen(function* () {
         const removalId = (state: PullRequestState) =>
           CommandId.make(`mcp:unlink-selected:${thread.id}:${selection.revision}:${state}`);
         const threads = yield* ThreadManagementService;
-        const urls = matching.map((link) => link.url);
+        const urls = matching.flatMap((link) => prPurposeUrls(link, link.url));
         if (selected && !visible.some((link) => threadPullRequestKeysEqual(link, selected))) {
           for (const state of input.states) {
             if (yield* threads.hasReceipt(removalId(state))) {
@@ -1109,7 +1118,10 @@ const make = Effect.gen(function* () {
             yield* engine.dispatch({
               type: "thread.pull-request.unlink",
               commandId:
-                url === selectedUrl && !(yield* threads.hasReceipt(removalId(state)))
+                selected &&
+                threadPullRequestKeysEqual(selected, { host, repository, number }) &&
+                url === selectedUrl &&
+                !(yield* threads.hasReceipt(removalId(state)))
                   ? removalId(state)
                   : yield* commandId("mcp-pr-unlink", thread.id),
               threadId: thread.id,
