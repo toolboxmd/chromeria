@@ -14,7 +14,6 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   ThreadId,
-  TurnItemId,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderThread,
 } from "@t3tools/contracts";
@@ -23,9 +22,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
-import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
-import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -43,7 +40,6 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { GrokProviderCapabilitiesV2 } from "@t3tools/provider-grok/testing";
 import * as EffectWorker from "./EffectWorker.ts";
-import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -308,9 +304,6 @@ it.effect.each([
   { row: "cut with its continuation owed", settles: false },
   { row: "cut and continued by a successor", settles: true },
   { row: "cut and its successor cut again before it started", settles: false },
-  { row: "cut and its successor failed to start", settles: false },
-  { row: "cut and its successor failed to start for good", settles: true },
-  { row: "cut and its successor failed to start under start-up recovery", settles: true },
   { row: "cut and its continuation declined", settles: true },
   { row: "cut and its continuation failed", settles: true },
   { row: "cut and then stopped", settles: true },
@@ -427,7 +420,7 @@ it.effect.each([
           const successor = successors[0]!;
           if (row === "cut and continued by a successor") {
             yield* complete(successor);
-          } else if (row === "cut and its successor cut again before it started") {
+          } else {
             const secondCut = CommandId.make(`command:runtime-reconcile:${name}:second`);
             yield* sink.commitCommand({
               commandId: secondCut,
@@ -459,74 +452,6 @@ it.effect.each([
                 },
               ],
             });
-          } else {
-            // Start-up recovery's command prefix keeps the failure from the completion reaction,
-            // so no retry is ever written. An ordinary failure is the reaction's to answer,
-            // whichever of it and settlement takes the thread lock first, even when a clock
-            // corrected backwards dates it before this server started.
-            const recovered =
-              row === "cut and its successor failed to start under start-up recovery";
-            const failedAt = recovered ? now : DateTime.subtract(now, { minutes: 1 });
-            yield* sink.write({
-              commandId: CommandId.make(
-                recovered ? `command:runtime-reconcile:${name}:failed` : `${name}:failed`,
-              ),
-              events: [
-                {
-                  id: EventId.make(`${successor.id}:failed`),
-                  type: "run.updated",
-                  threadId,
-                  runId: successor.id,
-                  occurredAt: now,
-                  payload: { ...successor, status: "failed", completedAt: failedAt },
-                },
-                ...(row === "cut and its successor failed to start for good"
-                  ? [
-                      {
-                        id: EventId.make(`${successor.id}:usage-limit`),
-                        type: "turn-item.updated" as const,
-                        threadId,
-                        occurredAt: now,
-                        payload: {
-                          id: TurnItemId.make(`${successor.id}:usage-limit`),
-                          type: "error" as const,
-                          threadId,
-                          runId: successor.id,
-                          nodeId: successor.rootNodeId,
-                          providerThreadId: null,
-                          providerTurnId: null,
-                          nativeItemRef: null,
-                          parentItemId: null,
-                          ordinal: 1,
-                          status: "failed" as const,
-                          title: "Usage limit reached",
-                          startedAt: now,
-                          completedAt: now,
-                          updatedAt: now,
-                          failure: {
-                            class: "usage_limit" as const,
-                            message: "Plan limit reached.",
-                            code: "usageLimitExceeded",
-                            retryable: null,
-                            resetAt: null,
-                          },
-                        },
-                      },
-                    ]
-                  : []),
-              ],
-            });
-            const retryId = `effect:restart-continuation:${successor.id}`;
-            if (recovered)
-              assert.isTrue(
-                Option.isNone(yield* (yield* EffectOutbox.EffectOutboxV2).get(retryId)),
-              );
-            // Whether or not the reaction has written its retry yet, settlement must find it owed.
-            else
-              yield* sql`DELETE FROM orchestration_v2_effect_outbox WHERE effect_id = ${retryId}`;
-            // The reaction has no deadline while this server runs.
-            if (row === "cut and its successor failed to start")
-              yield* TestClock.adjust("3 minutes");
           }
         } else if (row === "cut and its continuation declined") {
           yield* orchestrator.recordRestartCutDecline(

@@ -901,7 +901,6 @@ function delegatedTasksStopEffect(command: {
 const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 /** How long automatic settlement waits for a queued turn to start. */
 export const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
-const RUNTIME_RECONCILE_COMMAND_PREFIX = "command:runtime-reconcile:";
 
 /** The newest run of a restart continuation chain; a second restart can cut a successor. */
 function restartChainTail(
@@ -17843,39 +17842,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
-  // A start failure is published before its completion reaction persists the retry, and that
-  // reaction has no deadline, so the same retry decision holds settlement until it does. Only a
-  // failure this process's reaction stream admits can still get one; an earlier one is not owed.
-  const restartContinuationOwed = Effect.fn("Orchestrator.restartContinuationOwed")(function* (
-    run: OrchestrationV2Run,
-    runs: ReadonlyArray<OrchestrationV2Run>,
-  ) {
-    const intent = yield* effectOutbox.get(`effect:restart-continuation:${run.id}`);
-    if (Option.isSome(intent))
-      return intent.value.status === "pending" || intent.value.status === "running";
-    if (run.status !== "failed" || run.restartContinuationOfRunId === undefined) return false;
-    const admitted = yield* forkSql<{ readonly found: number }>`
-      SELECT 1 AS found FROM orchestration_events
-        INDEXED BY idx_orchestration_events_agent_stream_sequence
-      WHERE stream_id = ${run.threadId}
-        AND sequence > ${terminalEventsAfterSequence}
-        AND application_event_version = 2
-        AND aggregate_kind = 'thread'
-        AND event_type = 'run.updated'
-        AND json_extract(payload_json, '$.id') = ${run.id}
-        AND json_extract(payload_json, '$.status') = 'failed'
-        AND substr(coalesce(command_id, ''), 1, ${RUNTIME_RECONCILE_COMMAND_PREFIX.length}) !=
-          ${RUNTIME_RECONCILE_COMMAND_PREFIX}
-      LIMIT 1`;
-    if (admitted.length === 0) return false;
-    const records = yield* projectionStore.getThreadRecords(
-      run.threadId,
-      ["providerTurns", "turnItems"],
-      { turnItemTypes: ["error"], turnItemRunIds: [run.id] },
-    );
-    return continuationStartRetryDelayMs(run, { runs, ...records }) !== undefined;
-  });
-
   const childAwaitsRestartContinuation = (
     runs: ReadonlyArray<OrchestrationV2Run>,
     resultRun: OrchestrationV2Run,
@@ -19368,8 +19334,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: `Thread ${command.threadId} changed before automatic settlement.`,
           });
         }
-        // The completion reaction starts or holds the queue just after a run ends; settling
-        // first would cancel an automatic wake it was about to start.
         const { runs } = yield* loadProjectionForCommand(command, ["runs"]);
         const latest = latestExecutedRun(runs);
         // A restart continuation still owed resumes here, and it declines in a settled thread.
@@ -19378,7 +19342,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (
           tail !== undefined &&
           tail.restartCut?.continuation !== "declined" &&
-          (yield* restartContinuationOwed(tail, runs).pipe(mapDispatchError(command))) &&
+          (yield* awaitsRestartContinuation(tail).pipe(mapDispatchError(command))) &&
           !(yield* stopReachedRun(command, command.threadId, tail.id))
         ) {
           return yield* new OrchestratorDispatchError({
@@ -19387,6 +19351,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: `Thread ${command.threadId} has a restart continuation that may still start.`,
           });
         }
+        // The completion reaction starts or holds the queue just after a run ends; settling
+        // first would cancel an automatic wake it was about to start.
         const endedAt = latest?.completedAt;
         if (
           endedAt != null &&
@@ -20985,7 +20951,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       Stream.filter(
         (stored) =>
           stored.event.type === "run.updated" &&
-          (!String(stored.commandId).startsWith(RUNTIME_RECONCILE_COMMAND_PREFIX) ||
+          (!String(stored.commandId).startsWith("command:runtime-reconcile:") ||
             (stored.event.payload.delegatedTaskId !== undefined &&
               stored.event.payload.status === "queued" &&
               stored.event.payload.queueHeld === true)) &&
