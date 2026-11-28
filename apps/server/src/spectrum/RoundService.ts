@@ -67,30 +67,25 @@ const make = Effect.gen(function* () {
       ),
     );
   /**
-   * Why a start was refused with nothing of it committed, so its command can never commit,
-   * or null for a failure a replay may still get past.
+   * A start refused with nothing of it committed. A rejected receipt is final, so that command
+   * can never commit; admission holds the start until its instance is usable again.
    */
   const refusal = Effect.fn("SpectrumRound.refusal")(function* (
     commandId: CommandId,
-    error: { readonly _tag: string; readonly code?: string; readonly message?: string },
+    error: { readonly _tag: string; readonly code?: string },
   ) {
     if (
       error._tag === "ThreadManagementProviderInstanceDisabledError" ||
       (error._tag === "OrchestratorMcpFailure" &&
         (error.code === "provider_unavailable" || error.code === "model_unavailable"))
     )
-      return error.message ?? error._tag;
-    // The thread cannot switch to this candidate, such as a bare Color's thread with history.
-    for (let cause: unknown = error; typeof cause === "object" && cause !== null;) {
-      const { _tag, cause: inner } = cause as { _tag?: unknown; cause?: unknown };
-      if (_tag === "ProviderSwitchPlanError")
-        return `its thread cannot switch provider${typeof inner === "string" ? ` (${inner})` : ""}`;
-      cause = inner;
-    }
+      return { final: false } as const;
     const [receipt] = yield* sql<{ readonly status: string; readonly error: string | null }>`
       SELECT status, error FROM orchestration_command_receipts WHERE command_id = ${commandId}
     `;
-    return receipt?.status === "rejected" ? (receipt.error ?? "the start was rejected") : null;
+    return receipt?.status === "rejected"
+      ? ({ final: true, reason: receipt.error ?? "the start was rejected" } as const)
+      : null;
   });
   const persist = Effect.fn("SpectrumRound.persist")(function* (
     commandId: CommandId,
@@ -217,13 +212,13 @@ const make = Effect.gen(function* () {
             const refused = yield* refusal(pending.commandId, error);
             if (refused === null) return yield* error;
             const fallback = fallBack(current, pending.commandId);
-            if (fallback === null)
-              return yield* new SpectrumRoundRefused({
-                threadId,
-                cause: launchRefusedCause(label, refused),
-                round: planned,
-              });
-            return { type: "fallback" as const, fallback };
+            if (fallback !== null) return { type: "fallback" as const, fallback };
+            if (!refused.final) return yield* error;
+            return yield* new SpectrumRoundRefused({
+              threadId,
+              cause: launchRefusedCause(label, refused.reason),
+              round: planned,
+            });
           }),
         ),
       );

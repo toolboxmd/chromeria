@@ -1,6 +1,7 @@
 import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
 import { assert, it } from "@effect/vitest";
 import {
+  CommandId,
   EventId,
   MessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -12,6 +13,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as CommandReceipts from "../orchestration-v2/CommandReceiptStore.ts";
 import * as Events from "../orchestration-v2/EventSink.ts";
 import * as Projection from "../orchestration-v2/ProjectionStore.ts";
 import { layer as serialization } from "../orchestration-v2/ThreadCommandExecutor.ts";
@@ -265,20 +267,25 @@ it.effect("a relay round whose input is over the limit is never dispatched", () 
   }).pipe(Effect.provide(runtime)),
 );
 
-it.effect("a Color start refused after a complete round ends the council with its cause", () =>
+it.effect("a Color start rejected for good after a complete round ends the council", () =>
   Effect.gen(function* () {
     yield* setup;
     yield* initializeRecoveryHistory;
     const state = yield* (yield* Launch.SpectrumLaunchService).register(council(3));
-    const sql = yield* SqlClient.SqlClient;
-    // Blue's provider goes away before the relay round starts.
+    const blue = state.participants[0]!.threadId;
+    // A rejected receipt is final: this start can never commit, and Blue has no fallback.
+    const reject = (yield* CommandReceipts.CommandReceiptStoreV2).upsert({
+      commandId: CommandId.make(`spectrum:${state.threadId}:0:0:1:${blue}:start`),
+      threadId: blue,
+      commandType: "message.dispatch",
+      acceptedAt: NOW,
+      resultSequence: 0,
+      status: "rejected",
+      error: "bare history transfer unsupported",
+    });
     const { state: ended, inputs } = yield* drive(state.threadId, (label, step) =>
       step === 0 && label === "Green"
-        ? sql`UPDATE fork_spectra SET payload_json = json_set(payload_json,
-            '$.participants[0].selection.instanceId', 'codex-gone') WHERE thread_id = ${state.threadId}`.pipe(
-            Effect.orDie,
-            Effect.as(`${label} said ${step}`),
-          )
+        ? reject.pipe(Effect.orDie, Effect.as(`${label} said ${step}`))
         : `${label} said ${step}`,
     );
     assert.deepStrictEqual(
@@ -288,7 +295,7 @@ it.effect("a Color start refused after a complete round ends the council with it
     assert.strictEqual(ended.status, "retired");
     const text = ended.report!.text;
     const expected =
-      "Spectrum could not finish: Blue's start was refused: No V2 provider adapter is registered for codex-gone. What the completed rounds said follows.";
+      "Spectrum could not finish: Blue's start was refused: bare history transfer unsupported. What the completed rounds said follows.";
     assert.strictEqual(text.slice(0, expected.length), expected);
     for (const label of ["Blue", "Red", "Green"])
       assert.include(text, `[${label}]\n${label} said 0`);
