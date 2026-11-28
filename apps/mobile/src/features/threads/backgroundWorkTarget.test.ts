@@ -37,6 +37,9 @@ describe("backgroundWorkThreadTarget", () => {
       threadId,
       linked: { viaEnvironmentId: parent, label: "Remote box" },
     });
+    expect(
+      backgroundWorkThreadTarget(item, parent, () => ({ connected: false }), noLink),
+    ).toBeNull();
   });
 
   it("wants the link names of remote children this app is not connected to", () => {

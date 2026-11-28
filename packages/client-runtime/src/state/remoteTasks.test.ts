@@ -1,6 +1,6 @@
 import { BearerConnectionTarget } from "../connection/model.ts";
 import { expect, it } from "@effect/vitest";
-import { vi } from "vite-plus/test";
+import { it as unitTest, vi } from "vite-plus/test";
 import {
   EnvironmentId,
   ThreadId,
@@ -26,10 +26,58 @@ import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import { AVAILABLE_CONNECTION_STATE } from "../connection/model.ts";
 import type { RpcSession } from "../rpc/session.ts";
-import { createRemoteTaskState, hasSourceRemoteTaskView } from "./remoteTasks.ts";
+import {
+  createRemoteTaskState,
+  hasSourceRemoteTaskView,
+  resolveSubagentOpen,
+} from "./remoteTasks.ts";
 
 const isPeerTaskSnapshot = Schema.is(PeerTaskSnapshot);
 const decodeRemoteTaskLaunch = Schema.decodeUnknownEffect(OrchestrationV2RemoteTaskLaunch);
+
+const source = EnvironmentId.make("source");
+const destination = EnvironmentId.make("destination");
+const child = { environmentId: destination, threadId: ThreadId.make("child"), label: "Remote" };
+const negotiatedChild = {
+  ...child,
+  launch: {
+    lifecycleVersion: 1 as const,
+    requestNamespace: "delegation",
+    clientRequestId: "request",
+    linkIdentity: "link",
+    projectId: ProjectId.make("project"),
+    title: "Remote job",
+    delegatedFrom: { environmentId: source, threadId: ThreadId.make("parent"), title: "Parent" },
+  },
+};
+
+unitTest.each([
+  {
+    name: "opens the destination thread when connected",
+    connected: true,
+    remote: negotiatedChild,
+    kind: "direct",
+  },
+  {
+    name: "opens the source viewer when disconnected",
+    connected: false,
+    remote: negotiatedChild,
+    kind: "source",
+  },
+  {
+    name: "opens a legacy child read-only when disconnected",
+    connected: false,
+    remote: child,
+    kind: "linked",
+  },
+])("$name", ({ connected, remote, kind }) => {
+  const target = subagentChildTarget({ childThreadId: null, remoteChild: remote });
+  const open = resolveSubagentOpen(target, remote, source, (id) => connected && id === destination);
+  expect(open?.kind).toBe(kind);
+  if (open?.kind === "direct" || open?.kind === "linked") {
+    expect(open.target).toMatchObject({ environmentId: destination, threadId: child.threadId });
+  }
+});
 
 vi.mock("./session.ts", () => ({
   createEnvironmentSessionAtoms: () => ({ sessionStateAtom: sessions }),

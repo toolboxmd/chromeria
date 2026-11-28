@@ -1,5 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
+import { useState } from "react";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   presentPendingBackgroundWork,
@@ -17,8 +20,9 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { useEnvironments } from "../../state/environments";
 import { useLinkedEnvironments } from "../../state/peerLinks";
-import { environmentThreadShells } from "../../state/threads";
+import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
 import { backgroundWorkLinkTargets, backgroundWorkThreadTarget } from "./backgroundWorkTarget";
+import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import type { SubagentThreadTarget } from "./threadAgentsPresentation";
 import { useOpenLinkedThreadRead } from "./useOpenLinkedThread";
 
@@ -37,9 +41,14 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
   const gt = useGT();
   const m = useMessages();
   const target = route.params;
-  const thread = useAtomValue(
-    environmentThreadShells.threadShellAtom(scopeThreadRef(target.environmentId, target.threadId)),
+  const parentRef = scopeThreadRef(target.environmentId, target.threadId);
+  const thread = useAtomValue(environmentThreadShells.threadShellAtom(parentRef));
+  const projection = useAtomValue(
+    environmentThreadDetails.threadAtom(parentRef),
+    (detail) => detail?.projection,
   );
+  const [viewingTaskId, setViewingTaskId] = useState<string | null>(null);
+  const viewingTask = projection?.subagents.find((agent) => agent.id === viewingTaskId);
   const presentation = presentPendingBackgroundWork(thread?.pendingBackgroundTasks ?? [], m);
   const openLinkedRead = useOpenLinkedThreadRead();
   const { presentationById } = useEnvironments();
@@ -76,16 +85,49 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
           <T>Nothing running in the background.</T>
         </Text>
       ) : (
-        presentation.items.map((item) => (
-          <BackgroundWorkRow
-            key={item.taskId}
-            item={item}
-            target={backgroundWorkThreadTarget(item, target.environmentId, ownConnection, (id) =>
-              links.get(id),
-            )}
-            onOpen={openThread}
-          />
-        ))
+        presentation.items.map((item) => {
+          const turnItem =
+            item.kind === "subagent"
+              ? projection?.turnItems.findLast(
+                  (candidate) =>
+                    (candidate.nativeItemRef?.nativeId || candidate.id) === item.taskId,
+                )
+              : undefined;
+          const taskId = turnItem?.type === "subagent" ? turnItem.subagentId : item.taskId;
+          const agent =
+            item.kind === "subagent"
+              ? projection?.subagents.find((candidate) => candidate.id === taskId)
+              : undefined;
+          const route =
+            agent === undefined
+              ? null
+              : resolveSubagentOpen(
+                  subagentChildTarget(agent),
+                  agent.remoteChild,
+                  target.environmentId,
+                  (id) => ownConnection(id)?.connected === true,
+                );
+          const child =
+            route?.kind === "direct"
+              ? {
+                  threadId: route.target.threadId,
+                  environmentId: route.target.environmentId ?? target.environmentId,
+                }
+              : route?.kind === "linked"
+                ? { ...route.target, linked: route.target }
+                : agent === undefined
+                  ? backgroundWorkThreadTarget(item, target.environmentId, ownConnection, (id) =>
+                      links.get(id),
+                    )
+                  : null;
+          const onOpen =
+            route?.kind === "source"
+              ? () => setViewingTaskId(taskId)
+              : child === null
+                ? undefined
+                : () => openThread(child, item.label);
+          return <BackgroundWorkRow key={item.taskId} item={item} onOpen={onOpen} />;
+        })
       )}
     </ScrollView>
   );
@@ -93,16 +135,22 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
     <View collapsable={false} className="flex-1 bg-sheet">
       <SheetHeader title={gt("Background work")} onClose={() => navigation.goBack()} />
       <ScreenContent>{content}</ScreenContent>
+      {viewingTask ? (
+        <RemoteTaskViewer
+          environmentId={target.environmentId}
+          task={viewingTask}
+          onClose={() => setViewingTaskId(null)}
+        />
+      ) : null}
     </View>
   );
 }
 
 function BackgroundWorkRow(props: {
   readonly item: PendingBackgroundWorkItem;
-  readonly target: SubagentThreadTarget | null;
-  readonly onOpen: (child: SubagentThreadTarget, title: string) => void;
+  readonly onOpen: (() => void) | undefined;
 }) {
-  const { item, target } = props;
+  const { item, onOpen } = props;
   const gt = useGT();
   const m = useMessages();
   const row = (
@@ -119,18 +167,18 @@ function BackgroundWorkRow(props: {
         <Text className="font-t3-medium text-sm text-foreground">{item.label}</Text>
         <Text className="text-xs text-foreground-muted">{m(KIND_LABELS[item.kind])}</Text>
       </View>
-      {target === null ? null : (
+      {onOpen === undefined ? null : (
         <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
       )}
     </View>
   );
-  return target === null ? (
+  return onOpen === undefined ? (
     <View accessible>{row}</View>
   ) : (
     <Pressable
       accessibilityRole="link"
       accessibilityLabel={gt("Open subagent {label}", { label: item.label })}
-      onPress={() => props.onOpen(target, item.label)}
+      onPress={onOpen}
       className="active:opacity-70"
     >
       {row}

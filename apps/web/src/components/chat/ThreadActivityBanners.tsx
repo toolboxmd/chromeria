@@ -255,7 +255,7 @@ export function backgroundWorkNowItem(
     readonly onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
     /** Environments this client is connected to; a remote child elsewhere cannot open. */
     readonly reachableEnvironments: { readonly has: (environmentId: EnvironmentId) => boolean };
-    /** With the parent, items open through its owned task first (the source viewer for remote work). */
+    /** With the parent, items resolve their live task before opening. */
     readonly parentRef?: ScopedThreadRef | null;
   },
   resolve: MessageResolver = m,

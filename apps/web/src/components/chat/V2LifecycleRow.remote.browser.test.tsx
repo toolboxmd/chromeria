@@ -223,7 +223,7 @@ it("opens a remote notification read-only until the client connects there", asyn
 
 const entries = ["transcript", "notification", "background"] as const;
 it.each([false, true].flatMap((connected) => entries.map((entry) => ({ connected, entry }))))(
-  "opens $entry through A for a negotiated job when B connected=$connected",
+  "opens a negotiated job from $entry when B connected=$connected",
   async ({ connected, entry }) => {
     using _cleanup = {
       [Symbol.dispose]: () => {
@@ -283,6 +283,14 @@ it.each([false, true].flatMap((connected) => entries.map((entry) => ({ connected
     )[0];
     expect(button).toBeDefined();
     await act(async () => button!.click());
+    if (connected) {
+      expect(onOpenThread).toHaveBeenCalledWith(
+        ThreadId.make("remote-child"),
+        EnvironmentId.make("cavallo"),
+      );
+      expect(state.queries).toEqual([]);
+      return;
+    }
     expect(onOpenThread).not.toHaveBeenCalled();
     expect(state.queries).toContainEqual({
       environmentId: EnvironmentId.make("test"),

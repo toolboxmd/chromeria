@@ -1,3 +1,4 @@
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import { ChildThreadApprovals } from "./ChildThreadApprovals";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
@@ -16,6 +17,8 @@ import { resourcesFromToolItem, type ToolResource } from "@t3tools/shared/toolOu
 import { useRefreshAssetUrl } from "../../state/assets";
 import { downloadAndShareAttachment } from "../../lib/attachmentDownload";
 import { AppText } from "../../components/ui/AppText";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { mobilePreferencesAtom } from "../../state/preferences";
@@ -232,7 +235,7 @@ import { ThreadGuestShareBar } from "./ThreadGuestShareBar";
 import { ThreadSideChatsRow } from "./ThreadSideChatsRow";
 import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-scroll-position";
-import { useOpenLinkedThread } from "./useOpenLinkedThread";
+import { useOpenLinkedThread, useOpenLinkedThreadRead } from "./useOpenLinkedThread";
 import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
 import type { OrchestrationV2ProviderSession } from "@t3tools/contracts";
 import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input";
@@ -529,6 +532,7 @@ function ThreadDetailBody(
   if (sidebarSearchActive && composerOwnsKeyboard) setComposerOwnsKeyboard(false);
   const navigation = useNavigation();
   const openLinkedThread = useOpenLinkedThread();
+  const openLinkedRead = useOpenLinkedThreadRead();
   const openInspector = useOpenThreadInspector();
   const promachosChat =
     usePromachosChatModels({
@@ -649,7 +653,8 @@ function ThreadDetailBody(
     ? (preferences.value.toolCallVisibility ?? "showAll")
     : "showAll";
   const queuedCount = useThreadQueuedCount(props.selectedThreadDetailRef);
-  const pendingRemoteTasks = usePendingRemoteTasks(props.selectedThreadDetailRef);
+  const pendingRemoteTask = usePendingRemoteTasks(props.selectedThreadDetailRef)[0];
+  const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
   const [viewingRemoteInput, setViewingRemoteInput] = useState(false);
   const turnSubagents = useThreadTurnSubagents(props.selectedThreadDetailRef);
   const agentsSegment = resolveSubagentPillSegment(turnSubagents, messages);
@@ -1009,7 +1014,7 @@ function ThreadDetailBody(
     if (props.creationState?.kind === "failed") {
       return null;
     }
-    const remoteInput = pendingRemoteTasks[0];
+    const remoteInput = pendingRemoteTask;
     if (remoteInput && contentPresentationKind === "ready")
       return {
         kind: "child-input",
@@ -1019,7 +1024,22 @@ function ThreadDetailBody(
         }),
         onPress: () => {
           Keyboard.dismiss();
-          setViewingRemoteInput(true);
+          const route = resolveSubagentOpen(
+            subagentChildTarget(remoteInput),
+            remoteInput.remoteChild,
+            props.environmentId,
+            (id) => connectedEnvironmentIds.includes(id),
+          );
+          if (route?.kind === "direct") {
+            openLinkedThread({
+              environmentId: route.target.environmentId ?? props.environmentId,
+              threadId: route.target.threadId,
+            });
+          } else if (route?.kind === "source") {
+            setViewingRemoteInput(true);
+          } else if (route?.kind === "linked") {
+            openLinkedRead(route.target, route.target, remoteInput.title);
+          }
         },
       };
     const childInput = childThreadInputs[0];
@@ -1654,10 +1674,10 @@ function ThreadDetailBody(
   return (
     <View className="flex-1" onLayout={handleScreenLayout}>
       <ThreadStreamHaptics threadRef={props.selectedThreadDetailRef} />
-      {viewingRemoteInput && pendingRemoteTasks[0] ? (
+      {viewingRemoteInput && pendingRemoteTask ? (
         <RemoteTaskViewer
           environmentId={props.environmentId}
-          task={pendingRemoteTasks[0]}
+          task={pendingRemoteTask}
           onClose={() => setViewingRemoteInput(false)}
         />
       ) : null}

@@ -17,7 +17,6 @@ import {
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import { isJavaScriptReplTool } from "@t3tools/shared/toolActivity";
 import { useAtomValue } from "@effect/atom-react";
 import { ExternalLinkIcon } from "lucide-react";
@@ -306,9 +305,8 @@ function SubagentOpenButton(props: {
   );
   const navigation = useSubagentOpen(
     scopeThreadRef(props.environmentId, props.parentThreadId),
-    agent,
+    agent ?? { ...props.item, id: props.item.subagentId },
     props.onOpenThread,
-    subagentChildTarget(props.item),
   );
   if (!navigation.canOpen) return null;
   return (

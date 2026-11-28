@@ -10,7 +10,6 @@ import {
 import { use, type KeyboardEventHandler, type ReactNode } from "react";
 import { useThreadShell, useProject } from "../../state/entities";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
-import { hasSourceRemoteTaskView } from "@t3tools/client-runtime/state/remote-tasks";
 import { SideThreadsOpenContext, useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { useAtomValue } from "@effect/atom-react";
@@ -201,10 +200,8 @@ export function V2LifecycleRow(props: {
         progress={item.progress}
         startedAt={item.startedAt}
         completedAt={item.completedAt}
-        threadId={item.childThreadId ?? item.remoteChild?.threadId ?? null}
-        childEnvironmentId={
-          item.childThreadId === null ? item.remoteChild?.environmentId : undefined
-        }
+        threadId={item.childThreadId}
+        remoteChild={item.remoteChild}
         onOpenThread={props.onOpenThread}
       />
     );
@@ -438,8 +435,8 @@ export function SubagentNotificationLink(props: {
       progress={agent.progress}
       startedAt={agent.startedAt}
       completedAt={agent.completedAt}
-      threadId={childThreadId}
-      childEnvironmentId={target?.environmentId ?? undefined}
+      threadId={agent.childThreadId}
+      remoteChild={agent.remoteChild}
       onOpenThread={props.onOpenThread}
       {...(resumed
         ? {}
@@ -506,8 +503,7 @@ function SubagentTimelineLink(props: {
   readonly startedAt: DateTime.Utc | null;
   readonly completedAt: DateTime.Utc | null;
   readonly threadId: ThreadId | null;
-  /** The linked environment the child thread runs in, when it is not local. */
-  readonly childEnvironmentId?: EnvironmentId | undefined;
+  readonly remoteChild?: OrchestrationV2RemoteTaskChild | undefined;
   readonly onOpenThread: (
     threadId: ThreadId,
     environmentId?: EnvironmentId,
@@ -528,37 +524,24 @@ function SubagentTimelineLink(props: {
   const m = useMessages();
   // The live record outranks the turn item: a remote launch attaches its
   // thread there after the item was first projected.
-  const remote = agent?.remoteChild;
-  const liveTarget = agent === null ? null : subagentChildTarget(agent);
-  const targetThreadId = agent === null ? props.threadId : (liveTarget?.threadId ?? null);
-  const childEnvironmentId =
-    liveTarget !== null ? (liveTarget.environmentId ?? undefined) : props.childEnvironmentId;
-  const navigation = useSubagentOpen(
-    props.parentRef,
-    agent,
-    props.onOpenThread,
-    targetThreadId === null
-      ? null
-      : { threadId: targetThreadId, environmentId: childEnvironmentId ?? null },
-  );
+  const openAgent = agent ?? {
+    id: props.subagentId,
+    threadId: props.parentRef.threadId,
+    childThreadId: props.threadId,
+    remoteChild: props.remoteChild,
+    title: props.title,
+    result: props.result,
+  };
+  const remote = openAgent.remoteChild;
+  const navigation = useSubagentOpen(props.parentRef, openAgent, props.onOpenThread);
   const trigger = useSideThreadTrigger();
-  const canOpen = use(SideThreadsOpenContext);
-  // The source viewer comes first: a task it can show opens there, not in the linked environment.
-  const sourceView = hasSourceRemoteTaskView(agent ?? undefined);
-  const local = targetThreadId !== null && childEnvironmentId === undefined;
-  // A connected remote child opens in its own environment; an unconnected one
-  // opens read-only through this environment.
-  const open: ((intent: SideThreadOpenIntent) => void) | null = !canOpen
+  const localThreadId = openAgent.childThreadId;
+  const open: ((intent: SideThreadOpenIntent) => void) | null = !navigation.canOpen
     ? null
-    : sourceView
-      ? () => navigation.open()
-      : local
-        ? (intent) => props.onOpenThread(targetThreadId, undefined, intent)
-        : navigation.canOpen
-          ? navigation.openWithIntent
-          : null;
-  // A task on a connected linked environment opens there, on the main screen only.
-  const panel = !sourceView && (local || navigation.readOnly);
+    : localThreadId !== null
+      ? (intent) => props.onOpenThread(localThreadId, undefined, intent)
+      : navigation.openWithIntent;
+  const panel = localThreadId !== null || navigation.readOnly;
   const liveStatus = agent?.status ?? props.status;
   const status = props.event ? props.event.status : liveStatus;
   const statusLabel = props.event?.label ?? m(subagentStatusVisual(liveStatus).label);
@@ -663,9 +646,8 @@ function SubagentTimelineLink(props: {
         <ThreadHoverCardPopup>
           <SubagentTimelineTooltip
             {...props}
-            remote={remote}
-            threadId={targetThreadId}
-            childEnvironmentId={childEnvironmentId}
+            remoteChild={remote}
+            threadId={localThreadId}
             elapsed={
               agent ? <AgentElapsed agent={projectedSubagentsToRuntime([agent])[0]!} /> : null
             }
@@ -686,11 +668,14 @@ function SubagentTimelineTooltip(
     model: string | null;
     modelSelection: OrchestrationV2Subagent["modelSelection"];
     elapsed: ReactNode;
-    remote: OrchestrationV2RemoteTaskChild | undefined;
   },
 ) {
   const environmentId = props.parentRef.environmentId;
-  const childEnvironmentId = props.childEnvironmentId ?? environmentId;
+  const target = subagentChildTarget({
+    childThreadId: props.threadId,
+    remoteChild: props.remoteChild,
+  });
+  const childEnvironmentId = target?.environmentId ?? environmentId;
   // The popup only mounts while open, so the full provider list is read here
   // instead of in every timeline row.
   const providers =
@@ -698,7 +683,7 @@ function SubagentTimelineTooltip(
     EMPTY_SERVER_PROVIDERS;
   const parent = useThreadShell(props.parentRef)?.source;
   const child = useThreadShell(
-    props.threadId ? scopeThreadRef(childEnvironmentId, props.threadId) : null,
+    target === null ? null : scopeThreadRef(childEnvironmentId, target.threadId),
   )?.source;
   const parentProject = useProject(
     parent ? scopeProjectRef(environmentId, parent.projectId) : null,
@@ -708,7 +693,7 @@ function SubagentTimelineTooltip(
   );
   const matched = providers.find((provider) => provider.instanceId === props.providerInstanceId);
   const iconDriver = subagentIconDriver({
-    remote: props.remote,
+    remote: props.remoteChild,
     driver: props.driver,
     resolvedDriver: matched?.driver,
   });

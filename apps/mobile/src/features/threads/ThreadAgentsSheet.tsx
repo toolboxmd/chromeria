@@ -1,4 +1,5 @@
-import { hasSourceRemoteTaskView } from "@t3tools/client-runtime/state/remote-tasks";
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
 import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -31,8 +32,8 @@ import { useVisibleSecondClock } from "./use-visible-second-clock";
 import { SubagentStopButton } from "./SubagentStopButton";
 import { ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
 import { ScreenContent } from "../../components/ui/ScreenContent";
-import { subagentThreadTarget, type SubagentThreadTarget } from "./threadAgentsPresentation";
-import { useLinkedThreadReach } from "../../state/linkedThread";
+import type { SubagentThreadTarget } from "./threadAgentsPresentation";
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
 import { useOpenLinkedThreadRead } from "./useOpenLinkedThread";
@@ -163,26 +164,35 @@ function AgentRow(props: {
   const { subagent } = props;
   const gt = useGT();
   const [viewRemote, setViewRemote] = useState(false);
-  const reach = useLinkedThreadReach(props.environmentId, [subagent]);
-  const target = subagentThreadTarget(
-    subagent,
+  const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
+  const route = resolveSubagentOpen(
+    subagentChildTarget(subagent),
+    subagent.remoteChild,
     props.environmentId,
-    reach.ownConnection,
-    reach.isLinked,
+    (id) => connectedEnvironmentIds.includes(id),
   );
+  const target: SubagentThreadTarget | null =
+    route?.kind === "direct"
+      ? {
+          threadId: route.target.threadId,
+          environmentId: route.target.environmentId ?? props.environmentId,
+        }
+      : route?.kind === "linked"
+        ? { ...route.target, linked: route.target }
+        : null;
 
   const row = (
     <View className="py-3.5">
       <SubagentRow
         environmentId={props.environmentId}
         subagent={subagent}
-        canOpenRemote={target !== null}
+        canOpenRemote={route !== null}
         elapsed={<AgentElapsed subagent={subagent} tickSeconds={props.tickSeconds} />}
       />
     </View>
   );
 
-  if (hasSourceRemoteTaskView(subagent))
+  if (route?.kind === "source")
     return (
       <>
         <Pressable

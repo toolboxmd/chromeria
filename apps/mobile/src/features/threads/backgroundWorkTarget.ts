@@ -1,4 +1,4 @@
-import { resolveLinkedThreadOpen } from "@t3tools/client-runtime/linked-thread";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
 import type { PendingBackgroundWorkItem } from "@t3tools/client-runtime/state/thread-execution";
 import type { EnvironmentId } from "@t3tools/contracts";
 
@@ -16,18 +16,24 @@ export function backgroundWorkThreadTarget(
   linkLabel: (environmentId: EnvironmentId) => string | undefined,
 ): SubagentThreadTarget | null {
   if (item.childThreadId === undefined) return null;
-  const childEnvironmentId = item.childEnvironmentId ?? environmentId;
-  const target = { environmentId: childEnvironmentId, threadId: item.childThreadId };
-  const label = linkLabel(childEnvironmentId);
-  const open = resolveLinkedThreadOpen({
-    environmentId: childEnvironmentId,
-    viaEnvironmentId: environmentId,
-    own: ownConnection(childEnvironmentId),
-    linked: label !== undefined,
-  });
-  return open === "linked" && label !== undefined
-    ? { ...target, linked: { viaEnvironmentId: environmentId, label } }
-    : target;
+  const target = {
+    environmentId: item.childEnvironmentId ?? environmentId,
+    threadId: item.childThreadId,
+  };
+  const label = linkLabel(target.environmentId);
+  const route = resolveSubagentOpen(
+    target,
+    label === undefined ? undefined : { ...target, label },
+    environmentId,
+    (id) => ownConnection(id)?.connected === true,
+  );
+  if (route?.kind === "direct") return target;
+  if (route?.kind === "linked")
+    return {
+      ...target,
+      linked: { viaEnvironmentId: route.target.viaEnvironmentId, label: route.target.label },
+    };
+  return null;
 }
 
 /** The remote children's environments this app is not connected to, whose link names a read needs. */

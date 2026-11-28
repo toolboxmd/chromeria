@@ -1,4 +1,5 @@
-import { hasSourceRemoteTaskView } from "@t3tools/client-runtime/state/remote-tasks";
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
 import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { useAtomValue } from "@effect/atom-react";
 import { useGT, useMessages } from "gt-react-native";
@@ -33,8 +34,7 @@ import { subagentCardElapsed } from "./subagent-card-presentation";
 import { useServerConfigs } from "../../state/entities";
 import { SubagentRow } from "./SubagentRow";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
-import { subagentThreadTarget } from "./threadAgentsPresentation";
-import { useLinkedThreadReach } from "../../state/linkedThread";
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import { WorkLogBlock } from "./work-log-layout";
 
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
@@ -149,7 +149,6 @@ export function ThreadSubagentGroup(props: {
       remoteChild: live?.remoteChild ?? item.remoteChild,
     };
   });
-  const reach = useLinkedThreadReach(props.environmentId, agents);
   const selectedRemote = agents.find((agent) => agent.item.subagentId === remoteTaskId);
   const grouped = agents.length > 1;
   const label = gt("{count, plural, one {{count} subagent} other {{count} subagents}}", {
@@ -161,6 +160,7 @@ export function ThreadSubagentGroup(props: {
   );
   const expanded = props.expandedRows[props.anchorKey] ?? false;
   const serverConfigs = useServerConfigs();
+  const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
   // A task in a linked environment runs a provider instance of that environment.
   const configOf = (item: SubagentItem) =>
     item.remoteChild === undefined ? config : serverConfigs.get(item.remoteChild.environmentId);
@@ -228,23 +228,23 @@ export function ThreadSubagentGroup(props: {
         <View className="mb-1 gap-px rounded-xl border border-border bg-card/30 p-1">
           {agents.map((agent) => {
             // A task in a linked environment opens there, if this app is connected to it.
-            const target = subagentThreadTarget(
-              agent,
+            const route = resolveSubagentOpen(
+              subagentChildTarget(agent),
+              agent.remoteChild,
               props.environmentId,
-              reach.ownConnection,
-              reach.isLinked,
+              (id) => connectedEnvironmentIds.includes(id),
             );
             return (
               <Pressable
                 key={agent.item.id}
                 accessible
-                accessibilityRole={target === null ? undefined : "link"}
+                accessibilityRole={route === null ? undefined : "link"}
                 accessibilityHint={
-                  hasSourceRemoteTaskView(agent) && target?.linked !== undefined
+                  route?.kind === "source"
                     ? gt("Runs on {label}, available through this conversation", {
-                        label: agent.remoteChild.label,
+                        label: agent.remoteChild?.label,
                       })
-                    : target === null
+                    : route === null
                       ? agent.remoteChild
                         ? gt(
                             "Running on {label}. Its thread opens once the launch there is attached",
@@ -253,21 +253,21 @@ export function ThreadSubagentGroup(props: {
                             },
                           )
                         : gt("Provider-managed agent")
-                      : target.linked === undefined
+                      : route.kind === "direct"
                         ? gt("Opens this agent's thread")
                         : gt("Opens a read-only view of this agent's thread on {label}", {
-                            label: target.linked.label,
+                            label: route.target.label,
                           })
                 }
-                disabled={target === null}
+                disabled={route === null}
                 onPress={() => {
-                  if (agent.remoteChild?.threadId !== undefined && hasSourceRemoteTaskView(agent)) {
+                  if (route?.kind === "source") {
                     setRemoteTaskId(agent.item.subagentId);
                     return;
                   }
-                  if (target === null) return;
-                  if (target.linked !== undefined) {
-                    openLinkedRead(target, target.linked, agent.title, {
+                  if (route === null) return;
+                  if (route.kind === "linked") {
+                    openLinkedRead(route.target, route.target, agent.title, {
                       source: {
                         environmentId: props.environmentId,
                         threadId: members[0]!.threadId,
@@ -275,21 +275,23 @@ export function ThreadSubagentGroup(props: {
                     });
                     return;
                   }
+                  const threadId = route.target.threadId;
+                  const environmentId = route.target.environmentId ?? props.environmentId;
                   if (
                     openInspector(
                       { environmentId: props.environmentId, threadId: members[0]!.threadId },
                       {
                         type: "thread",
-                        environmentId: target.environmentId,
-                        threadId: target.threadId,
+                        environmentId,
+                        threadId,
                       },
                     )
                   )
                     return;
                   navigation.dispatch(
                     StackActions.push("Thread", {
-                      environmentId: String(target.environmentId),
-                      threadId: String(target.threadId),
+                      environmentId: String(environmentId),
+                      threadId: String(threadId),
                     }),
                   );
                 }}
@@ -298,7 +300,7 @@ export function ThreadSubagentGroup(props: {
                 <SubagentRow
                   environmentId={props.environmentId}
                   subagent={agent}
-                  canOpenRemote={target !== null}
+                  canOpenRemote={route !== null}
                   elapsed={<SubagentElapsed agents={[agent]} />}
                 />
               </Pressable>
