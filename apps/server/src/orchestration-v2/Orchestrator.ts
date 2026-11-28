@@ -17843,8 +17843,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
 
   // A start failure is published before its completion reaction persists the retry, and that
-  // reaction has no deadline, so the same retry decision holds settlement until it does. A
-  // resolved row is pruned only after retention, so within it a missing row is still owed.
+  // reaction has no deadline, so the same retry decision holds settlement until it does. Only
+  // this process's reaction stream can still write it, so an earlier failure is not owed.
   const restartContinuationOwed = Effect.fn("Orchestrator.restartContinuationOwed")(function* (
     run: OrchestrationV2Run,
     runs: ReadonlyArray<OrchestrationV2Run>,
@@ -17856,8 +17856,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       run.status !== "failed" ||
       run.restartContinuationOfRunId === undefined ||
       run.completedAt === null ||
-      DateTime.toEpochMillis(yield* DateTime.now) - DateTime.toEpochMillis(run.completedAt) >=
-        Duration.toMillis(EffectOutbox.SETTLED_EFFECT_RETENTION)
+      DateTime.toEpochMillis(run.completedAt) < DateTime.toEpochMillis(runReactionsSince)
     )
       return false;
     const records = yield* projectionStore.getThreadRecords(
@@ -20969,6 +20968,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const threadReactions = yield* KeyedLock.makeRunner<ThreadId>();
 
   // Projections already contain historical terminals; replaying them delays startup queue promotion with database size.
+  const runReactionsSince = yield* DateTime.now;
   const terminalEventsAfterSequence = yield* eventSink.latestSequence().pipe(Effect.orDie);
   // Filter run updates before buffering so blocked queue promotion does not retain unrelated tool bodies.
   yield* eventSink

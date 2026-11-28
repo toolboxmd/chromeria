@@ -25,6 +25,7 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -309,7 +310,7 @@ it.effect.each([
   { row: "cut and its successor cut again before it started", settles: false },
   { row: "cut and its successor failed to start", settles: false },
   { row: "cut and its successor failed to start for good", settles: true },
-  { row: "cut and its successor failed to start, its retry resolved and pruned", settles: true },
+  { row: "cut and its successor failed to start before this server started", settles: true },
   { row: "cut and its continuation declined", settles: true },
   { row: "cut and its continuation failed", settles: true },
   { row: "cut and then stopped", settles: true },
@@ -460,14 +461,11 @@ it.effect.each([
             });
           } else {
             // The recovery command prefix skips the completion reaction, so settlement runs
-            // between the published failure and its persisted retry. That reaction has no
-            // deadline short of outbox retention, so the failure is dated days back.
-            const failedAt = DateTime.subtract(now, {
-              days:
-                row === "cut and its successor failed to start, its retry resolved and pruned"
-                  ? 8
-                  : 6,
-            });
+            // between the published failure and its persisted retry.
+            const failedAt =
+              row === "cut and its successor failed to start before this server started"
+                ? DateTime.subtract(now, { minutes: 1 })
+                : now;
             yield* sink.write({
               commandId: CommandId.make(`command:runtime-reconcile:${name}:failed`),
               events: [
@@ -522,31 +520,9 @@ it.effect.each([
                 ),
               ),
             );
-            if (row === "cut and its successor failed to start, its retry resolved and pruned") {
-              const retryId = `effect:restart-continuation:${successor.id}`;
-              const retryCommand = CommandId.make(
-                `command:restart-continuation-retry:${successor.id}`,
-              );
-              yield* sink.writeWithEffects({
-                commandId: retryCommand,
-                events: [],
-                effects: [
-                  {
-                    id: retryId,
-                    commandId: retryCommand,
-                    threadId,
-                    request: { type: "provider-runtime.continue", sourceRunId: successor.id },
-                  },
-                ],
-              });
-              const outbox = yield* EffectOutbox.EffectOutboxV2;
-              yield* sql`UPDATE orchestration_v2_effect_outbox
-                SET status = 'succeeded',
-                  completed_at = ${DateTime.formatIso(DateTime.add(failedAt, { hours: 1 }))}
-                WHERE effect_id = ${retryId}`;
-              assert.isAbove(yield* outbox.pruneSettled, 0);
-              assert.isTrue(Option.isNone(yield* outbox.get(retryId)));
-            }
+            // That reaction has no deadline while this server runs.
+            if (row === "cut and its successor failed to start")
+              yield* TestClock.adjust("3 minutes");
           }
         } else if (row === "cut and its continuation declined") {
           yield* orchestrator.recordRestartCutDecline(
