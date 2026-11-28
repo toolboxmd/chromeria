@@ -370,7 +370,7 @@ it.effect("a failed Color and a retired caller each leave a terminal row with a 
     assert.strictEqual((yield* controller.resume(failing.threadId)).status, "retired");
     const failed = yield* service.taskStatus(callerScope, failing.delegatedTaskId!);
     assert.strictEqual(failed.status, "failed");
-    assert.strictEqual(failed.summary, "Spectrum could not finish: Blue's run was interrupted.");
+    assert.strictEqual(failed.summary, "Spectrum could not finish: Blue's run was cancelled.");
 
     const retiring = yield* launch.register({
       ...agentStart,

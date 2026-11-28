@@ -225,11 +225,9 @@ it.effect("a refused relay run ends the council with the completed rounds and it
     );
     assert.strictEqual(ended.status, "retired");
     const text = ended.report!.text;
-    assert.isTrue(
-      text.startsWith(
-        "Spectrum could not finish: Blue's run failed: Message exceeds 120,000 characters after expanding quotes. Shorten it and try again. What the completed rounds said follows.",
-      ),
-    );
+    const expected =
+      "Spectrum could not finish: Blue's run failed: Message exceeds 120,000 characters after expanding quotes. Shorten it and try again. What the completed rounds said follows.";
+    assert.strictEqual(text.slice(0, expected.length), expected);
     for (const label of ["Blue", "Red", "Green"])
       for (const step of [0, 1]) assert.include(text, `[${label}]\n${label} said ${step}`);
   }).pipe(Effect.provide(runtime)),
@@ -250,11 +248,9 @@ it.effect("a relay round whose input is over the limit is never dispatched", () 
     assert.strictEqual(ended.status, "retired");
     const text = ended.report!.text;
     assert.isAtMost(text.length, LIMIT);
-    assert.isTrue(
-      text.startsWith(
-        "Spectrum could not finish: Blue's relay input is over the 120,000 character limit. What the completed rounds said follows.",
-      ),
-    );
+    const expected =
+      "Spectrum could not finish: Blue's relay input is over the 120,000 character limit. What the completed rounds said follows.";
+    assert.strictEqual(text.slice(0, expected.length), expected);
     assert.include(text, "Green at step 0:");
     const projections = yield* Projection.ProjectionStoreV2;
     for (const color of ended.participants) {
