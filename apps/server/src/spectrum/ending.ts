@@ -49,6 +49,8 @@ function withTranscript(header: string, said: ReadonlyArray<string>): string {
     ]
       .filter(Boolean)
       .join("\n\n");
+  const whole = compose(0, said);
+  if (!providerPromptExceedsInputLimit({ text: whole })) return whole;
   const kept: string[] = [];
   for (let index = said.length - 1; index >= 0; index--) {
     // Checked with the widest omission notice, so the final notice only ever shrinks.

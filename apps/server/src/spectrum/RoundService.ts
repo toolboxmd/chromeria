@@ -22,6 +22,7 @@ import { spectrumPlan } from "./spectrumPlan.ts";
 import { providerPromptExceedsInputLimit } from "../scheduledTaskChecks/runPrompt.ts";
 import { inputTooLongCause, launchRefusedCause } from "./ending.ts";
 import { oversizedInput, roundInputs } from "./roundInput.ts";
+import { startRefusal } from "./startRefusal.ts";
 import { memberOf, SpectrumRound, type SpectrumState } from "./state.ts";
 import { readSpectrum } from "./store.ts";
 
@@ -66,27 +67,10 @@ const make = Effect.gen(function* () {
         () => new SpectrumRoundError({ threadId, cause: "Spectrum is not registered" }),
       ),
     );
-  /**
-   * A start refused with nothing of it committed. A rejected receipt is final, so that command
-   * can never commit; admission holds the start until its instance is usable again.
-   */
-  const refusal = Effect.fn("SpectrumRound.refusal")(function* (
-    commandId: CommandId,
-    error: { readonly _tag: string; readonly code?: string },
-  ) {
-    if (
-      error._tag === "ThreadManagementProviderInstanceDisabledError" ||
-      (error._tag === "OrchestratorMcpFailure" &&
-        (error.code === "provider_unavailable" || error.code === "model_unavailable"))
-    )
-      return { final: false } as const;
-    const [receipt] = yield* sql<{ readonly status: string; readonly error: string | null }>`
-      SELECT status, error FROM orchestration_command_receipts WHERE command_id = ${commandId}
-    `;
-    return receipt?.status === "rejected"
-      ? ({ final: true, reason: receipt.error ?? "the start was rejected" } as const)
-      : null;
-  });
+  const rejected = (commandId: CommandId) =>
+    sql<{ readonly status: string }>`
+      SELECT status FROM orchestration_command_receipts WHERE command_id = ${commandId}
+    `.pipe(Effect.map((rows) => rows[0]?.status === "rejected"));
   const persist = Effect.fn("SpectrumRound.persist")(function* (
     commandId: CommandId,
     old: SpectrumState,
@@ -209,11 +193,14 @@ const make = Effect.gen(function* () {
         Effect.catch((error) =>
           Effect.gen(function* () {
             if (error._tag === "SpectrumRoundRefused") return yield* error;
-            const refused = yield* refusal(pending.commandId, error);
-            if (refused === null) return yield* error;
-            const fallback = fallBack(current, pending.commandId);
+            const refused = startRefusal(error, yield* rejected(pending.commandId));
+            if (refused.type === "retry") return yield* error;
+            const fallback =
+              refused.type === "hold" || refused.tryFallback
+                ? fallBack(current, pending.commandId)
+                : null;
             if (fallback !== null) return { type: "fallback" as const, fallback };
-            if (!refused.final) return yield* error;
+            if (refused.type === "hold") return yield* error;
             return yield* new SpectrumRoundRefused({
               threadId,
               cause: launchRefusedCause(label, refused.reason),

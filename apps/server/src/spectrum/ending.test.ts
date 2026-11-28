@@ -74,6 +74,14 @@ describe("endingReport", () => {
     expect(text).toContain("1 transcript entry is left out");
   });
 
+  it("keeps every entry, White's synthesis included, when the whole report fits", () => {
+    const short = Array.from({ length: 6 }, (_, index) => `[${index % 2 ? "B" : "A"}]\nx`);
+    const white = `[White]\n${"w".repeat(119_890)}`;
+    const text = endingReport(state, { type: "completed" }, [...short, white]);
+    expect(text).toBe(["Spectrum completed.", ...short, white].join("\n\n"));
+    expect(text.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+  });
+
   it("leaves out an entry too long to fit without dropping the older ones", () => {
     const huge = `[Green]\n${"g".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS)}`;
     const text = endingReport(state, { type: "failed", cause: tooLong, round: round(1, "relay") }, [

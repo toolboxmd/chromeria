@@ -281,7 +281,7 @@ it.effect("a Color start rejected for good after a complete round ends the counc
       acceptedAt: NOW,
       resultSequence: 0,
       status: "rejected",
-      error: "bare history transfer unsupported",
+      error: "The Color thread was deleted.",
     });
     const { state: ended, inputs } = yield* drive(state.threadId, (label, step) =>
       step === 0 && label === "Green"
@@ -295,7 +295,7 @@ it.effect("a Color start rejected for good after a complete round ends the counc
     assert.strictEqual(ended.status, "retired");
     const text = ended.report!.text;
     const expected =
-      "Spectrum could not finish: Blue's start was refused: bare history transfer unsupported. What the completed rounds said follows.";
+      "Spectrum could not finish: Blue's start was refused: The Color thread was deleted. What the completed rounds said follows.";
     assert.strictEqual(text.slice(0, expected.length), expected);
     for (const label of ["Blue", "Red", "Green"])
       assert.include(text, `[${label}]\n${label} said 0`);

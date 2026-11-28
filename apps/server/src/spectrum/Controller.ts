@@ -325,7 +325,7 @@ const make = Effect.gen(function* () {
             "user",
             `spectrum:${id}:question`,
           );
-        if ((yield* refusedRound(id, rounds.prepare(id))) !== null) return yield* drain(id);
+        state = (yield* refusedRound(id, rounds.prepare(id))) ?? state;
         continue;
       }
       let accepted = false;
@@ -432,7 +432,7 @@ const make = Effect.gen(function* () {
       if (accepted) continue;
       if (state.round !== null && barrierComplete(state.round)) {
         if (nextRound(state) !== null) {
-          if ((yield* refusedRound(id, rounds.prepare(id))) !== null) return yield* drain(id);
+          state = (yield* refusedRound(id, rounds.prepare(id))) ?? state;
           continue;
         }
         yield* reports.settle(id, yield* report(state, { type: "completed" }));

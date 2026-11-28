@@ -83,6 +83,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/spectrum/runtimeLayer.integration.test.ts",
     "apps/server/src/spectrum/spectrumPlan.test.ts",
     "apps/server/src/spectrum/spectrumPlan.ts",
+    "apps/server/src/spectrum/startRefusal.test.ts",
+    "apps/server/src/spectrum/startRefusal.ts",
     "apps/server/src/spectrum/state.ts",
     "apps/server/src/spectrum/store.test.ts",
     "apps/server/src/spectrum/store.ts",
