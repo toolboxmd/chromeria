@@ -1123,6 +1123,7 @@ describe("Run groups", () => {
             task: "Attack this plan.",
             prismRole: "roast",
             clientRequestId: "roast-r",
+            title: "\n  Roast the plan  \nwith every detail",
           };
           const first = yield* group(yield* invoke("delegate_task", args));
           const retry = yield* group(yield* invoke("delegate_task", args));
@@ -1130,6 +1131,11 @@ describe("Run groups", () => {
           expect(retry.tasks.map((task) => task.taskId)).toEqual(
             first.tasks.map((task) => task.taskId),
           );
+          for (const task of first.tasks) {
+            expect(
+              (yield* orchestrator.getThreadProjection(task.childThreadId!)).thread.title,
+            ).toBe("Roast the plan");
+          }
           const parent = yield* orchestrator.getThreadProjection(parentThreadId);
           expect(parent.subagents.filter((task) => task.origin === "app_owned")).toHaveLength(2);
         }),
