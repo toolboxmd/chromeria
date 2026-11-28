@@ -191,6 +191,12 @@ function checksSummary(checks: ReadonlyArray<PullRequestCheck>) {
   return { passed, pending, failed, ...(incomplete ? { incomplete: true as const } : {}) };
 }
 
+function linkedTarget(thread: OrchestrationV2ThreadShell, target: ResolvedTarget) {
+  return threadPullRequestsOf(thread).find(
+    (link) => link.source !== "stack-dismissed" && threadPullRequestKeysEqual(link, target),
+  );
+}
+
 function entryOf(
   link: ThreadPullRequestLink,
   chains: ReturnType<typeof resolveThreadPullRequestChains>,
@@ -874,14 +880,10 @@ const make = Effect.gen(function* () {
         const project = yield* projectOf(thread, PullRequestLinkFailedError);
         const target = yield* resolveKeyedLinkTarget(thread.id, resolveTarget(input, project));
         const request = yield* negotiatedRequest;
-        const existing = threadPullRequestsOf(thread).find((link) =>
-          threadPullRequestKeysEqual(link, target),
-        );
-        const wasLinked = existing !== undefined && existing.source !== "stack-dismissed";
-        const updatePurpose = updateAgentLinkPurpose(engine, thread.id, {
-          type: "link",
-          urls: [target.url],
-        });
+        const existing = linkedTarget(thread, target);
+        const wasLinked = existing !== undefined;
+        const change = { type: "link" as const, urls: [existing?.url ?? target.url] };
+        const updatePurpose = updateAgentLinkPurpose(engine, thread.id, change);
         if (request === undefined && wasLinked && input.purposeDelivery === undefined) {
           yield* updatePurpose;
           return { ...target, ...next, alreadyLinked: true };
@@ -889,7 +891,7 @@ const make = Effect.gen(function* () {
         const id = yield* commandId("mcp-pr-link", thread.id);
         const replay =
           request !== undefined && (yield* (yield* ThreadManagementService).hasReceipt(id));
-        const phase = yield* resumeLinkPurpose(thread.id, replay);
+        const phase = yield* resumeLinkPurpose(thread.id, replay, change);
         const alreadyLinked = yield* engine
           .dispatch({
             type: "thread.pull-request.link",
@@ -940,11 +942,7 @@ const make = Effect.gen(function* () {
           else if (!targets.some((seen) => threadPullRequestKeysEqual(seen, target.value)))
             targets.push(target.value);
         }
-        const links = threadPullRequestsOf(thread);
-        const isLinked = (target: ResolvedTarget) =>
-          links.some(
-            (link) => link.source !== "stack-dismissed" && threadPullRequestKeysEqual(link, target),
-          );
+        const isLinked = (target: ResolvedTarget) => linkedTarget(thread, target) !== undefined;
         const fresh = targets.filter((target) => !isLinked(target));
         const alreadyLinked = targets.filter(isLinked);
         yield* Effect.forEach(fresh, (target) =>
@@ -963,7 +961,7 @@ const make = Effect.gen(function* () {
         );
         yield* updateAgentLinkPurpose(engine, thread.id, {
           type: "link",
-          urls: targets.map((target) => target.url),
+          urls: targets.map((target) => linkedTarget(thread, target)?.url ?? target.url),
         });
         const byRepository = (prs: ReadonlyArray<ResolvedTarget>) =>
           [...Map.groupBy(prs, (pr) => `${pr.host}/${pr.repository}`).values()].map((group) => ({
@@ -986,19 +984,26 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const thread = yield* requireThread(PullRequestUnlinkFailedError, input.threadId);
         const project = yield* projectOf(thread, PullRequestUnlinkFailedError);
-        const target = yield* resolveKeyedLinkTarget(thread.id, resolveTarget(input, project));
-        const request = yield* negotiatedRequest;
-        const isLinked = threadPullRequestsOf(thread).some(
-          (link) => link.source !== "stack-dismissed" && threadPullRequestKeysEqual(link, target),
+        const target = yield* resolveKeyedLinkTarget(
+          thread.id,
+          resolveTarget(input, project).pipe(
+            Effect.map((target) => ({
+              ...target,
+              // A retry may run after the unlink removed the stored URL.
+              url:
+                linkedTarget(thread, target)?.url ??
+                trackingReferenceUrl({ ...target, kind: "pr" }),
+            })),
+          ),
         );
+        const request = yield* negotiatedRequest;
+        const isLinked = linkedTarget(thread, target) !== undefined;
         const hasDelivery =
           thread.purposeDeliveries?.some((entry) =>
             threadPullRequestKeysEqual(entry.pullRequest, target),
           ) ?? false;
-        const updatePurpose = updateAgentLinkPurpose(engine, thread.id, {
-          type: "unlink",
-          urls: [target.url],
-        });
+        const change = { type: "unlink" as const, urls: [target.url] };
+        const updatePurpose = updateAgentLinkPurpose(engine, thread.id, change);
         if (request === undefined && !isLinked && !hasDelivery) {
           yield* updatePurpose;
           return {
@@ -1011,7 +1016,7 @@ const make = Effect.gen(function* () {
         const id = yield* commandId("mcp-pr-unlink", thread.id);
         const replay =
           request !== undefined && (yield* (yield* ThreadManagementService).hasReceipt(id));
-        const phase = yield* resumeLinkPurpose(thread.id, replay);
+        const phase = yield* resumeLinkPurpose(thread.id, replay, change);
         yield* engine
           .dispatch({
             type: "thread.pull-request.unlink",
@@ -1383,7 +1388,10 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const current = yield* requireThread(PullRequestForgeError, thread.id);
             yield* linkToThread(current, target);
-            yield* updateAgentLinkPurpose(engine, thread.id, { type: "link", urls: [target.url] });
+            yield* updateAgentLinkPurpose(engine, thread.id, {
+              type: "link",
+              urls: [linkedTarget(current, target)?.url ?? target.url],
+            });
           }),
         );
         return {

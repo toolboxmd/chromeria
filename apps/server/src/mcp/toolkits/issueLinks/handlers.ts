@@ -2,7 +2,7 @@ import * as Option from "effect/Option";
 import { CurrentRequest, McpRequestReceipts } from "../../McpRequestReceipts.ts";
 import * as Effect from "effect/Effect";
 
-import { issueUrlFor, issueKeysEqual } from "@t3tools/contracts";
+import { issueKeysEqual } from "@t3tools/contracts";
 import { ThreadManagementService } from "../../../orchestration-v2/ThreadManagementService.ts";
 import {
   updateAgentLinkPurpose,
@@ -43,18 +43,15 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const threadId = yield* callerThread;
           const replay = yield* replayingIssueMutation;
-          const phase = yield* resumeLinkPurpose(threadId, replay);
-          let boundTarget = target;
-          if (target.url === undefined && (yield* CurrentRequest) !== undefined) {
-            const { host, repository, number } = yield* resolveKeyedLinkTarget(
-              threadId,
-              links.resolveTarget(threadId, target),
-            );
-            boundTarget = { host, repository, number };
-          }
+          const { url, ...issue } = yield* resolveKeyedLinkTarget(
+            threadId,
+            links.resolveTarget(threadId, target),
+          );
+          const change = { type: "link" as const, urls: [url] };
+          const phase = yield* resumeLinkPurpose(threadId, replay, change);
           const { link, alreadyLinked } = yield* links.link({
             threadId,
-            target: boundTarget,
+            target: issue,
             source: "agent",
           });
           if (
@@ -62,10 +59,7 @@ const make = Effect.gen(function* () {
             (!replay ||
               (yield* links.forThread(threadId)).some((item) => issueKeysEqual(item, link)))
           )
-            yield* updateAgentLinkPurpose(yield* ThreadManagementService, threadId, {
-              type: "link",
-              urls: [issueUrlFor(link)],
-            });
+            yield* updateAgentLinkPurpose(yield* ThreadManagementService, threadId, change);
           if (phase.pending) yield* phase.finish;
           return { ...link, alreadyLinked };
         }),
@@ -81,17 +75,15 @@ const make = Effect.gen(function* () {
             links.resolveTarget(threadId, target),
           );
           const replay = yield* replayingIssueMutation;
-          const phase = yield* resumeLinkPurpose(threadId, replay);
+          const change = { type: "unlink" as const, urls: [url] };
+          const phase = yield* resumeLinkPurpose(threadId, replay, change);
           const { wasLinked } = yield* links.unlink({ threadId, issue });
           if (
             phase.pending &&
             (!replay ||
               !(yield* links.forThread(threadId)).some((item) => issueKeysEqual(item, issue)))
           )
-            yield* updateAgentLinkPurpose(yield* ThreadManagementService, threadId, {
-              type: "unlink",
-              urls: [url],
-            });
+            yield* updateAgentLinkPurpose(yield* ThreadManagementService, threadId, change);
           if (phase.pending) yield* phase.finish;
           return { ...issue, wasLinked };
         }),

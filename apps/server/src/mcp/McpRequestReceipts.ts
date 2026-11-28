@@ -120,7 +120,7 @@ export class McpRequestReceipts extends Context.Service<
     ) => Effect.Effect<void, OrchestratorMcpFailure>;
     readonly linkPurposePhase: (
       request: RequestIdentity,
-      previouslyApplied: boolean,
+      initiallyComplete: boolean,
     ) => Effect.Effect<RequestIdentity, OrchestratorMcpFailure>;
     readonly replay: <A>(
       identity: RequestIdentity,
@@ -454,27 +454,28 @@ const make = Effect.gen(function* () {
     replay,
     external,
     sqlMutation,
-    linkPurposePhase: Effect.fn("McpRequestReceipts.linkPurposePhase")(
-      function* (request, previouslyApplied) {
-        const phase = { ...request, id: requestDigest(["agent-link-purpose", request.id]) };
-        // A pre-upgrade link receipt has no pending purpose write. A phase reserved
-        // before a new link remains pending across restart until the second write finishes.
-        yield* sql`INSERT INTO mcp_request_receipts (id,generation,input_digest,state,result_json)
-        VALUES (${phase.id},${phase.generation},${phase.inputDigest},${previouslyApplied ? "completed" : "bound"},${previouslyApplied ? json({ value: true }) : null})
-        ON CONFLICT DO NOTHING`.pipe(Effect.mapError(unavailable));
-        if (previouslyApplied) {
-          // The command and its accepted receipt commit together. A crash before the
-          // phase finishes must never reapply that command over a later selection.
-          yield* sql`UPDATE mcp_request_receipts SET state='completed', result_json=${json({ value: true })}
+    linkPurposePhase: Effect.fn("McpRequestReceipts.linkPurposePhase")(function* (
+      request,
+      initiallyComplete,
+    ) {
+      const phase = { ...request, id: requestDigest(["agent-link-purpose", request.id]) };
+      // A pre-upgrade link receipt has no pending purpose write. A phase reserved
+      // before a new link remains pending across restart until the second write finishes.
+      yield* sql`INSERT INTO mcp_request_receipts (id,generation,input_digest,state,result_json)
+        VALUES (${phase.id},${phase.generation},${phase.inputDigest},${initiallyComplete ? "completed" : "bound"},${initiallyComplete ? json({ value: true }) : null})
+        ON CONFLICT DO NOTHING`;
+      if (initiallyComplete) {
+        // The command and its accepted receipt commit together. A crash before the
+        // phase finishes must never reapply that command over a later selection.
+        yield* sql`UPDATE mcp_request_receipts SET state='completed', result_json=${json({ value: true })}
             WHERE id=${phase.id} AND state='bound' AND EXISTS (
               SELECT 1 FROM orchestration_command_receipts
               WHERE command_id GLOB ${linkPurposeCommandPrefix(request) + "*"}
                 AND command_type='thread.metadata.update' AND status='accepted'
-            )`.pipe(Effect.mapError(unavailable));
-        }
-        return phase;
-      },
-    ),
+            )`;
+      }
+      return phase;
+    }, Effect.mapError(unavailable)),
     bindDestination,
     destination,
   });

@@ -7,6 +7,7 @@ import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EnvironmentId,
+  IssueLinkError,
   type IssueKey,
   type PurposeSelection,
   ProviderInstanceId,
@@ -852,6 +853,7 @@ describe("issue MCP tools", () => {
         const target = { number: 14 };
         const key = yield* receipts.identify(scope, "link_issue", target, "revision");
         let revision = 0;
+        let currentScope: PurposeSelection["scope"] = { type: "unscoped", reason: "deliberate" };
         const ids: string[] = [];
         const sql = yield* SqlClient.SqlClient;
         const threads = Layer.mock(ThreadManagementService)({
@@ -859,7 +861,7 @@ describe("issue MCP tools", () => {
           getThreadShell: (id) =>
             Effect.succeed({
               ...McpToolAccessTestkit.liveThreadShell(id),
-              purposeSelection: { revision, scope: { type: "unscoped", reason: "deliberate" } },
+              purposeSelection: { revision, scope: currentScope },
             }),
           dispatch: (command) =>
             Effect.gen(function* () {
@@ -907,6 +909,32 @@ describe("issue MCP tools", () => {
           Effect.provideService(Receipts.CurrentRequest, nestedKey),
         );
         expect(result).toEqual({ ...nested, alreadyLinked: false });
+        expect(ids).toHaveLength(2);
+
+        const another = { number: 15 };
+        const noOpKey = yield* receipts.identify(scope, "link_issue", another, "keep-other-issue");
+        const links = yield* IssueLinks.IssueLinks;
+        const noOp = call("link_issue", another, ["pull-requests"], THREAD, threads).pipe(
+          Effect.provideService(Receipts.CurrentRequest, noOpKey),
+        );
+        currentScope = { type: "single", reference: { ...issue(99), kind: "issue" } };
+        yield* noOp.pipe(
+          Effect.provideService(IssueLinks.IssueLinks, {
+            ...links,
+            link: (input) =>
+              links
+                .link(input)
+                .pipe(
+                  Effect.andThen(
+                    Effect.fail(new IssueLinkError({ detail: "interrupted after link commit" })),
+                  ),
+                ),
+          }),
+          Effect.flip,
+        );
+        revision++;
+        currentScope = { type: "unscoped", reason: "deliberate" };
+        yield* noOp;
         expect(ids).toHaveLength(2);
       }).pipe(
         Effect.provide(

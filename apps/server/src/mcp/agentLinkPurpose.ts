@@ -25,6 +25,9 @@ import {
 import { newCommandId } from "./threadAccess.ts";
 import { McpInvocationContext } from "./McpInvocationContext.ts";
 
+const purposeFailure = (error: { readonly message: string }) =>
+  new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message });
+
 export const withAgentLinkLock = Effect.fn("Mcp.withAgentLinkLock")(function* <A, E, R>(
   target: ThreadId | undefined,
   effect: Effect.Effect<A, E, R>,
@@ -67,6 +70,7 @@ export const resolveKeyedLinkTarget = Effect.fn("Mcp.resolveKeyedLinkTarget")(fu
 export const resumeLinkPurpose = Effect.fn("Mcp.resumeLinkPurpose")(function* (
   threadId: ThreadId,
   previouslyApplied: boolean,
+  change: AgentLinkChange,
 ) {
   const request = yield* CurrentRequest;
   const caller = yield* McpInvocationContext;
@@ -78,7 +82,15 @@ export const resumeLinkPurpose = Effect.fn("Mcp.resumeLinkPurpose")(function* (
       code: "orchestration_error",
       message: "The durable link receipt is unavailable.",
     });
-  const phase = yield* owner.value.linkPurposePhase(request, previouslyApplied);
+  let initiallyComplete = previouslyApplied;
+  if (!previouslyApplied) {
+    const thread = yield* (yield* ThreadManagementService)
+      .getThreadShell(threadId)
+      .pipe(Effect.mapError(purposeFailure));
+    const scope = purposeSelectionOf(thread ?? {}).scope;
+    initiallyComplete = purposeScopesEqual(scope, purposeAfterAgentLink(scope, change));
+  }
+  const phase = yield* owner.value.linkPurposePhase(request, initiallyComplete);
   const completed = yield* owner.value.replay(phase);
   return {
     pending: Option.isNone(completed),
@@ -120,9 +132,6 @@ export const updateAgentLinkPurpose = Effect.fn("Mcp.updateAgentLinkPurpose")(fu
         error.cause.reason === "selection_changed",
       () => update,
     ),
-    Effect.mapError(
-      (error) =>
-        new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message }),
-    ),
+    Effect.mapError(purposeFailure),
   );
 });

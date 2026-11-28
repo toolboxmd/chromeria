@@ -519,23 +519,23 @@ describe("pull request toolkit handlers", () => {
 
   it.effect("unlinks a linked pull request and reports a missing one as wasLinked=false", () =>
     Effect.gen(function* () {
+      const purposeSelection = {
+        revision: 1,
+        scope: {
+          type: "single",
+          reference: { kind: "pr", host: "github.com", repository: "t3tools/t3code", number: 5 },
+        },
+      } as const;
       const harness = yield* makeHarness({
         thread: makeThread([makeLink(5)]),
-        purposeSelection: {
-          revision: 1,
-          scope: {
-            type: "single",
-            reference: { kind: "pr", host: "github.com", repository: "t3tools/t3code", number: 5 },
-          },
-        },
+        purposeSelection,
         reject: (command) =>
           command.type === "thread.pull-request.unlink" && command.number !== 5
             ? "not linked"
             : null,
       });
       const linked = yield* harness.call("unlink_pull_request", {
-        repository: "t3tools/t3code",
-        number: 5,
+        url: "https://github.com/t3tools/t3code/pull/5/files",
       });
       expect(linked).toEqual({
         host: "github.com",
@@ -543,6 +543,16 @@ describe("pull request toolkit handlers", () => {
         number: 5,
         wasLinked: true,
       });
+      const interrupted = yield* makeHarness({ purposeSelection });
+      yield* interrupted.call("unlink_pull_request", {
+        url: "https://github.com/t3tools/t3code/pull/5/files",
+      });
+      expect(yield* Ref.get(interrupted.commands)).toMatchObject([
+        {
+          type: "thread.metadata.update",
+          purposeSelection: { scope: { type: "unscoped", reason: "deliberate" } },
+        },
+      ]);
       const missing = yield* harness.call("unlink_pull_request", {
         url: "https://github.com/t3tools/t3code/pull/9",
       });
