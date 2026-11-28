@@ -118,6 +118,9 @@ export class McpRequestReceipts extends Context.Service<
       environmentId: string,
       generation: string,
     ) => Effect.Effect<void, OrchestratorMcpFailure>;
+    readonly latestPrRemoval: (
+      prefix: string,
+    ) => Effect.Effect<string | undefined, OrchestratorMcpFailure>;
     readonly linkPurposePhase: (
       request: RequestIdentity,
       initiallyComplete: boolean,
@@ -454,6 +457,14 @@ const make = Effect.gen(function* () {
     replay,
     external,
     sqlMutation,
+    latestPrRemoval: Effect.fn("McpRequestReceipts.latestPrRemoval")(function* (prefix) {
+      const rows = yield* sql<{
+        command_id: string;
+      }>`SELECT command_id FROM orchestration_command_receipts
+        WHERE command_id GLOB ${prefix + "*"} AND command_type='thread.pull-request.unlink' AND status='accepted'
+        ORDER BY result_sequence DESC LIMIT 1`;
+      return rows[0]?.command_id;
+    }, Effect.mapError(unavailable)),
     linkPurposePhase: Effect.fn("McpRequestReceipts.linkPurposePhase")(function* (
       request,
       initiallyComplete,

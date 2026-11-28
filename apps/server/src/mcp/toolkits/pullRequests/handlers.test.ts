@@ -43,6 +43,7 @@ import * as PullRequestService from "../../../pullRequest/PullRequestService.ts"
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpClientInput from "../../McpClientInput.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import { McpRequestReceipts } from "../../McpRequestReceipts.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { ThreadManagementService } from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
@@ -234,6 +235,15 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     Layer.mock(GitManager.GitManager)(options.git ?? {}),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
     ServerSettings.layerTest({}, options.managedPolicy),
+    Layer.mock(McpRequestReceipts)({
+      latestPrRemoval: (prefix) =>
+        Effect.succeed(
+          options.priorCommands?.findLast(
+            (command) =>
+              command.type === "thread.pull-request.unlink" && command.commandId.startsWith(prefix),
+          )?.commandId,
+        ),
+    }),
     Layer.mock(ThreadManagementService)({
       getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
       withAgentLinkLock: (_id, effect) => effect,
@@ -543,16 +553,29 @@ describe("pull request toolkit handlers", () => {
         number: 5,
         wasLinked: true,
       });
-      const interrupted = yield* makeHarness({ purposeSelection });
-      yield* interrupted.call("unlink_pull_request", {
-        url: "https://github.com/t3tools/t3code/pull/5/files",
+      const alias = "https://github.com/t3tools/t3code/pull/5/files";
+      const accepted = yield* Ref.get(harness.commands);
+      const interrupted = yield* makeHarness({
+        purposeSelection,
+        priorCommands: accepted.slice(0, 1),
       });
+      yield* interrupted.call("unlink_pull_request", { url: alias });
       expect(yield* Ref.get(interrupted.commands)).toMatchObject([
         {
           type: "thread.metadata.update",
           purposeSelection: { scope: { type: "unscoped", reason: "deliberate" } },
         },
       ]);
+      const unsupported = yield* makeHarness({
+        purposeSelection,
+        thread: makeThread([makeLink(5, { url: alias })]),
+      });
+      yield* unsupported.call("unlink_pull_request", { url: alias });
+      const removed = yield* Ref.get(unsupported.commands);
+      expect(removed).toMatchObject([{ type: "thread.pull-request.unlink" }]);
+      const replay = yield* makeHarness({ purposeSelection, priorCommands: removed });
+      yield* replay.call("unlink_pull_request", { url: alias });
+      expect(yield* Ref.get(replay.commands)).toEqual([]);
       const missing = yield* harness.call("unlink_pull_request", {
         url: "https://github.com/t3tools/t3code/pull/9",
       });

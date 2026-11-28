@@ -39,6 +39,16 @@ export const withAgentLinkLock = Effect.fn("Mcp.withAgentLinkLock")(function* <A
   return yield* (yield* ThreadManagementService).withAgentLinkLock(own, effect);
 });
 
+export const linkReceipts = Effect.gen(function* () {
+  const owner = yield* Effect.serviceOption(McpRequestReceipts);
+  if (Option.isNone(owner))
+    return yield* new OrchestratorMcpFailure({
+      code: "orchestration_error",
+      message: "The durable link receipt is unavailable.",
+    });
+  return owner.value;
+});
+
 /** A short target depends on the project's current remote. Bind its resolved identity before writing. */
 export const resolveKeyedLinkTarget = Effect.fn("Mcp.resolveKeyedLinkTarget")(function* <A, E, R>(
   threadId: ThreadId,
@@ -48,22 +58,17 @@ export const resolveKeyedLinkTarget = Effect.fn("Mcp.resolveKeyedLinkTarget")(fu
   const caller = yield* McpInvocationContext;
   if (!request || caller.client !== undefined || caller.thread?.threadId !== threadId)
     return yield* resolve;
-  const owner = yield* Effect.serviceOption(McpRequestReceipts);
-  if (Option.isNone(owner))
-    return yield* new OrchestratorMcpFailure({
-      code: "orchestration_error",
-      message: "The durable link receipt is unavailable.",
-    });
-  const identity = yield* owner.value.identify(
+  const owner = yield* linkReceipts;
+  const identity = yield* owner.identify(
     caller,
     "agent-link-target",
     { operation: request.id },
     request.id,
   );
-  const prior = yield* owner.value.replay<A>(identity);
+  const prior = yield* owner.replay<A>(identity);
   if (Option.isSome(prior)) return prior.value;
   const value = yield* resolve;
-  return yield* owner.value.sqlMutation(identity, Effect.succeed(value));
+  return yield* owner.sqlMutation(identity, Effect.succeed(value));
 });
 
 /** Reserve before writing the link, then confirm after purpose is applied. */
@@ -76,12 +81,7 @@ export const resumeLinkPurpose = Effect.fn("Mcp.resumeLinkPurpose")(function* (
   const caller = yield* McpInvocationContext;
   if (!request || caller.client !== undefined || caller.thread?.threadId !== threadId)
     return { pending: true, finish: Effect.void };
-  const owner = yield* Effect.serviceOption(McpRequestReceipts);
-  if (Option.isNone(owner))
-    return yield* new OrchestratorMcpFailure({
-      code: "orchestration_error",
-      message: "The durable link receipt is unavailable.",
-    });
+  const owner = yield* linkReceipts;
   let initiallyComplete = previouslyApplied;
   if (!previouslyApplied) {
     const thread = yield* (yield* ThreadManagementService)
@@ -90,11 +90,11 @@ export const resumeLinkPurpose = Effect.fn("Mcp.resumeLinkPurpose")(function* (
     const scope = purposeSelectionOf(thread ?? {}).scope;
     initiallyComplete = purposeScopesEqual(scope, purposeAfterAgentLink(scope, change));
   }
-  const phase = yield* owner.value.linkPurposePhase(request, initiallyComplete);
-  const completed = yield* owner.value.replay(phase);
+  const phase = yield* owner.linkPurposePhase(request, initiallyComplete);
+  const completed = yield* owner.replay(phase);
   return {
     pending: Option.isNone(completed),
-    finish: owner.value.sqlMutation(phase, Effect.succeed(true)),
+    finish: owner.sqlMutation(phase, Effect.succeed(true)),
   };
 });
 
