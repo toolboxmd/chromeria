@@ -491,6 +491,7 @@ const make = Effect.gen(function* () {
       environmentId: self,
       generation: resolved.link.launchIdentity,
       automationVersion: 1,
+      noticeVersion: 1,
     };
     const handleFrame = Effect.fn("PeerMcpClient.handleFrame")(function* (
       current: PeerLinks.ResolvedPeerLink,
@@ -795,6 +796,7 @@ const make = Effect.gen(function* () {
       environmentId: self,
       generation: resolved.link.launchIdentity,
       automationVersion: 1,
+      noticeVersion: 1,
     };
     yield* openSession(resolved, {
       [PeerAuthority.LINK_HEADER]: json(peerHeader),
@@ -859,6 +861,7 @@ const make = Effect.gen(function* () {
         environmentId: input.authority?.environmentId,
         generation: resolved.link.launchIdentity,
         automationVersion: 1,
+        noticeVersion: 1,
       };
       const limitHeader: Record<string, string> = {
         [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,

@@ -8,6 +8,10 @@ import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as Schema from "effect/Schema";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
@@ -42,6 +46,7 @@ import {
   decodeLaunchReceipt,
   decodeScheduledTaskCreation,
   decodeScheduledTaskList,
+  decodeSend,
   decodeTaskReceipt,
   delegate,
   instanceId,
@@ -783,6 +788,312 @@ it.live("review: queued sends must retain authority when promoted after link rev
         guard: checked._tag,
         executed: (yield* Ref.get(executed)).includes(effectId),
       }).toEqual({ guard: "Failure", executed: false });
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+const inactive = "The originating run is no longer active.";
+const ceilingExceeded = "The destination effect exceeds the current originating authority ceiling.";
+it.live.each([
+  { name: "remote, sender's run ended", target: "remote", sender: "ended", refusal: null },
+  { name: "remote, sender's run still active", target: "remote", sender: "active", refusal: null },
+  { name: "local, sender's run ended", target: "local", sender: "ended", refusal: null },
+  {
+    name: "remote, sender's modes narrowed below the target's",
+    target: "remote",
+    sender: "narrowed",
+    refusal: ceilingExceeded,
+    notice: "sent",
+  },
+  // The source rolls back to a build that cannot decode the notice frame.
+  {
+    name: "remote, source rolled back to a build without notices",
+    target: "remote",
+    sender: "ended",
+    refusal: null,
+    notice: "unsupported",
+  },
+  // Stop retires the sender, which then accepts no message that would wake it.
+  {
+    name: "remote, sender stopped by the user",
+    target: "remote",
+    sender: "stopped",
+    refusal: inactive,
+    notice: "retired",
+  },
+  {
+    name: "remote, sender stopped after its run ended",
+    target: "remote",
+    sender: "ended-then-stopped",
+    refusal: inactive,
+    notice: "retired",
+  },
+  // Resume does not revive a send that a Stop after it withdrew.
+  {
+    name: "remote, sender stopped and resumed after its run ended",
+    target: "remote",
+    sender: "ended-stopped-resumed",
+    refusal: inactive,
+    notice: "sent",
+  },
+  // The destination can no longer reach the source.
+  {
+    name: "remote, link removed",
+    target: "remote",
+    sender: "unlinked",
+    refusal: "The peer grant expired or was revoked.",
+    notice: "unreachable",
+  },
+] as const)("#1064: a queued send is delivered or reported ($name)", (row) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const key = `q1064-${row.name.replace(/[^a-z]+/g, "-")}`;
+      const b = yield* makeNode(descriptorOf(`${key}-b`, "B", { peerAuthority: 1 }));
+      const a = yield* makeNode(descriptorOf(`${key}-a`, "A", { peerAuthority: 1 }));
+      yield* linkTo(a.links, b, "full-access");
+      const node = row.target === "remote" ? b : a;
+      const parent = ThreadId.make(`${key}-sender`);
+      const target = ThreadId.make(`${key}-target`);
+      const message = `Follow-up for ${key}`;
+      yield* seedParent(a, parent);
+      yield* seedParent(node, target);
+      if (row.target === "remote")
+        yield* a.forwarding.call(
+          caller(a, parent),
+          ProjectToolkit.tools.t3_project_list,
+          b.environmentId,
+          {},
+        );
+      const sent = yield* nativeCall(a, parent, "t3_thread_send", {
+        ...(row.target === "remote" ? { environmentId: b.environmentId } : {}),
+        threadId: target,
+        message,
+        mode: "queue",
+        clientRequestId: key,
+      });
+      expect(sent.isError, json(sent.content)).not.toBe(true);
+      expect((yield* decodeSend(sent.structuredContent)).delivery).toBe("queued");
+      const runs = (yield* node.threads.getThreadRecords(target, ["runs"])).runs;
+      const queued = runs.find((run) => run.status === "queued")!;
+      const active = runs.find((run) => run.status === "running")!;
+      const source = (yield* a.threads.getThreadRecords(parent, ["runs"])).runs.at(-1)!;
+      const endSource = Effect.gen(function* () {
+        const endedAt = yield* DateTime.now;
+        yield* a.sink.write({
+          events: [
+            {
+              id: EventId.make(`${key}-source-ended`),
+              type: "run.updated",
+              threadId: parent,
+              runId: source.id,
+              providerInstanceId: instanceId,
+              occurredAt: endedAt,
+              payload: { ...source, status: "completed", completedAt: endedAt },
+            },
+          ],
+        });
+      });
+      const stopSource = a.threads.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make(`${key}-stop`),
+        threadId: parent,
+      });
+      if (
+        row.sender === "ended" ||
+        row.sender === "ended-then-stopped" ||
+        row.sender === "ended-stopped-resumed"
+      )
+        yield* endSource;
+      if (
+        row.sender === "stopped" ||
+        row.sender === "ended-then-stopped" ||
+        row.sender === "ended-stopped-resumed"
+      )
+        yield* stopSource;
+      if (row.sender === "ended-stopped-resumed")
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${key}-resume`),
+          threadId: parent,
+          messageId: MessageId.make(`${key}-resume`),
+          text: "Carry on",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+      if (row.sender === "narrowed") {
+        yield* endSource;
+        yield* a.threads.dispatch({
+          type: "thread.runtime-mode.set",
+          commandId: CommandId.make(`${key}-narrow`),
+          threadId: parent,
+          runtimeMode: "approval-required",
+        });
+      }
+      if (row.sender === "unlinked") yield* a.links.unlink(b.environmentId);
+      const sql = Context.get(node.database, SqlClient.SqlClient);
+      const now = yield* DateTime.now;
+      yield* node.sink.write({
+        events: [
+          {
+            id: EventId.make(`${key}-target-finished`),
+            type: "run.updated",
+            threadId: target,
+            runId: active.id,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...active, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      yield* node.orchestrator
+        .streamStoredEventsFrom({ threadId: target, afterSequence: 0, eventType: "run.updated" })
+        .pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "run.updated" &&
+              stored.event.payload.id === queued.id &&
+              stored.event.payload.status !== "queued",
+          ),
+          Stream.runHead,
+          Effect.flatMap(Effect.fromOption),
+        );
+      // Acquire the same lock so promotion has committed its outbox effect.
+      yield* node.threads.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make(`${key}-barrier`),
+        threadId: target,
+        runtimeMode: "full-access",
+      });
+      const effects = yield* sql<{
+        effect_id: string;
+      }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='provider-turn.start' AND json_extract(payload_json, '$.runId')=${queued.id}`;
+      expect(effects).toHaveLength(1);
+      const effectId = effects[0]!.effect_id;
+      const undeliveredFrames = sql<{
+        id: string;
+      }>`SELECT id FROM peer_control_frames WHERE json_extract(frame_json, '$.body.type')='undelivered'`;
+      if ("notice" in row && row.notice === "unsupported") {
+        yield* a.stopConnections;
+        const owner = (yield* sql<{
+          record_id: string;
+        }>`SELECT record_id FROM peer_effect_authority WHERE effect_id=${effectId}`)[0]!;
+        // Queued while the source still advertised notices.
+        yield* node.authority.reportUndelivered(effectId, ceilingExceeded);
+        expect(yield* undeliveredFrames).toHaveLength(1);
+        const resolved = yield* a.links.resolve(b.environmentId);
+        const oldHeader = {
+          environmentId: a.environmentId,
+          generation: resolved.link.launchIdentity,
+          automationVersion: 1,
+        };
+        const drained = yield* HttpClient.execute(
+          HttpClientRequest.post(`${resolved.url}/mcp/peer-control`).pipe(
+            HttpClientRequest.setHeaders({
+              authorization: `Bearer ${resolved.token}`,
+              [PeerAuthority.LINK_HEADER]: json(oldHeader),
+            }),
+            HttpClientRequest.setBody(
+              HttpBody.text(json({ ...oldHeader, answers: [], wait: false }), "application/json"),
+            ),
+          ),
+        ).pipe(
+          Effect.flatMap((response) => response.text),
+          Effect.provide(FetchHttpClient.layer),
+        );
+        expect(drained).not.toContain('"undelivered"');
+        const secondEffect = `effect:${key}-second-refusal`;
+        yield* sql`INSERT INTO peer_effect_authority (effect_id, record_id) VALUES (${secondEffect}, ${owner.record_id})`;
+        yield* node.authority.reportUndelivered(secondEffect, ceilingExceeded);
+        expect(yield* undeliveredFrames).toHaveLength(1);
+        return;
+      }
+      const executed = yield* Ref.make<ReadonlyArray<string>>([]);
+      const refusals = yield* Ref.make<ReadonlyArray<readonly [string, string]>>([]);
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2.pipe(
+        Effect.provide(
+          EffectWorker.layerWithOptions({ maxAttempts: 1 }).pipe(
+            Layer.provide(
+              Layer.succeed(EffectWorker.OrchestrationEffectExecutorV2, {
+                execute: (effect) => Ref.update(executed, (ids) => [...ids, effect.id]),
+                settleRefusedRun: (effect, refusal) =>
+                  Ref.update(refusals, (all) => [...all, [effect.id, refusal] as const]),
+              }),
+            ),
+            Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, node.authority)),
+            Layer.provide(Layer.succeedContext(node.runtime)),
+          ),
+        ),
+      );
+      yield* worker.drain();
+      expect({
+        delivered: (yield* Ref.get(executed)).includes(effectId),
+        refusal: (yield* Ref.get(refusals)).find(([id]) => id === effectId)?.[1] ?? null,
+      }).toEqual({ delivered: row.refusal === null, refusal: row.refusal });
+      // A removed link has no mailbox left to carry the report.
+      expect(yield* undeliveredFrames).toHaveLength(
+        "notice" in row && row.notice !== "unreachable" ? 1 : 0,
+      );
+      if (row.target === "remote" && row.sender === "ended") {
+        // Only that exact message outlives the sender's run: another run the same send owns
+        // keeps the live-run check.
+        const owner = (yield* sql<{
+          record_id: string;
+        }>`SELECT record_id FROM peer_effect_authority WHERE effect_id=${effectId}`)[0]!;
+        const otherRun = RunId.make(`${key}-other-run`);
+        const otherEffect = `effect:${key}-other-run`;
+        yield* b.sink.writeWithEffects({
+          events: [
+            {
+              id: EventId.make(`${key}-other-run`),
+              type: "run.created",
+              threadId: target,
+              runId: otherRun,
+              providerInstanceId: instanceId,
+              occurredAt: yield* DateTime.now,
+              payload: {
+                ...queued,
+                id: otherRun,
+                ordinal: queued.ordinal + 1,
+                userMessageId: MessageId.make(`${key}-other-message`),
+                status: "starting",
+                queuePosition: null,
+              },
+            },
+          ],
+          effects: [
+            {
+              id: otherEffect,
+              commandId: CommandId.make(`${key}-other-run`),
+              threadId: target,
+              request: { type: "provider-turn.start", runId: otherRun },
+            },
+          ],
+        });
+        yield* sql`INSERT INTO peer_effect_authority (effect_id, record_id) VALUES (${otherEffect}, ${owner.record_id})`;
+        const other = yield* Effect.flip(b.authority.checkEffect(otherEffect, target));
+        expect(other.message).toBe(inactive);
+      }
+      if (!("notice" in row) || row.notice !== "sent") return;
+      const notice = yield* a.orchestrator
+        .streamStoredEventsFrom({
+          threadId: parent,
+          afterSequence: 0,
+          eventType: "message.updated",
+        })
+        .pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "message.updated" &&
+              stored.event.payload.text.includes("was not delivered"),
+          ),
+          Stream.runHead,
+          Effect.flatMap(Effect.fromOption),
+        );
+      expect(notice.event.type === "message.updated" && notice.event.payload.text).toBe(
+        `Your message to thread ${target} on environment ${b.environmentId} was not delivered: ${row.refusal}\n\nMessage: ${message}`,
+      );
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );

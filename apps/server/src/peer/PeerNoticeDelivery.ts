@@ -1,9 +1,11 @@
 import {
   CommandId,
+  type EnvironmentId,
   MessageId,
   OrchestratorMcpFailure,
   OrchestratorMcpThreadSendResult,
   type RunId,
+  type ThreadId,
   type PeerReturnPair,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -22,17 +24,28 @@ export class PeerNoticeDelivery extends Context.Service<
       mode: "auto" | "queue",
       identity: string,
     ) => Effect.Effect<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure>;
+    /** Tells a sending thread that a message it queued in a linked environment was refused. */
+    readonly undelivered: (input: {
+      readonly senderThreadId: ThreadId;
+      readonly destination: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
+      readonly message: string;
+      readonly reason: string;
+      readonly identity: string;
+    }) => Effect.Effect<void, OrchestratorMcpFailure>;
   }
 >()("t3/peer/PeerNoticeDelivery") {}
 
+const noticeUnavailable = () =>
+  Effect.fail(
+    new OrchestratorMcpFailure({
+      code: "orchestration_error",
+      message: "The parent notice service is unavailable.",
+    }),
+  );
+
 export const unavailable: PeerNoticeDelivery["Service"] = {
-  deliver: () =>
-    Effect.fail(
-      new OrchestratorMcpFailure({
-        code: "orchestration_error",
-        message: "The parent notice service is unavailable.",
-      }),
-    ),
+  deliver: noticeUnavailable,
+  undelivered: noticeUnavailable,
 };
 
 export const layer = Layer.effect(
@@ -80,6 +93,32 @@ export const layer = Layer.effect(
                 code: "orchestration_error",
                 message: "The parent notice was not accepted.",
               }),
+        ),
+      ),
+      undelivered: Effect.fn("PeerNoticeDelivery.undelivered")(
+        function* (input) {
+          const sender = yield* threads.getThreadShell(input.senderThreadId);
+          // A sender that is gone or archived has no one left to tell.
+          if (!sender || sender.deletedAt !== null || sender.archivedAt !== null) return;
+          const quoted = input.message.trim().length === 0 ? "" : `\n\nMessage: ${input.message}`;
+          yield* threads.sendToThread({
+            projectId: sender.projectId,
+            threadId: sender.id,
+            commandId: CommandId.make(`peer-undelivered:${input.identity}`),
+            messageId: MessageId.make(`peer-undelivered:${input.identity}`),
+            text: `Your message to thread ${input.destination.threadId} on environment ${input.destination.environmentId} was not delivered: ${input.reason}${quoted}`,
+            attachments: [],
+            mode: "queue",
+            createdBy: "system",
+            creationSource: "server",
+          });
+        },
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "The undelivered notice was not accepted.",
+            }),
         ),
       ),
     });
