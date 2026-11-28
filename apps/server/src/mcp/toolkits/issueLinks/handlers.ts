@@ -1,5 +1,15 @@
+import * as Option from "effect/Option";
+import { CurrentRequest, McpRequestReceipts } from "../../McpRequestReceipts.ts";
 import * as Effect from "effect/Effect";
 
+import { issueKeysEqual } from "@t3tools/contracts";
+import { ThreadManagementService } from "../../../orchestration-v2/ThreadManagementService.ts";
+import {
+  updateAgentLinkPurpose,
+  resumeLinkPurpose,
+  resolveKeyedLinkTarget,
+  withAgentLinkLock,
+} from "../../agentLinkPurpose.ts";
 import * as IssueLinks from "../../../issueLinks/IssueLinks.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -12,23 +22,72 @@ const callerThread = McpInvocationContext.requireMcpCapability("pull-requests").
   Effect.map((scope) => scope.thread.threadId),
 );
 
+// A keyed retry returns the original SQL result even if a later call removed the link.
+const replayingIssueMutation = Effect.gen(function* () {
+  const request = yield* CurrentRequest;
+  if (
+    request === undefined ||
+    (yield* McpInvocationContext.McpInvocationContext).client !== undefined
+  )
+    return false;
+  const receipts = yield* Effect.serviceOption(McpRequestReceipts);
+  return Option.isSome(receipts) && Option.isSome(yield* receipts.value.replay(request));
+});
+
 const make = Effect.gen(function* () {
   const links = yield* IssueLinks.IssueLinks;
   return {
     link_issue: McpToolAccess.actsAsCaller((target) =>
-      Effect.gen(function* () {
-        const threadId = yield* callerThread;
-        const { link, alreadyLinked } = yield* links.link({ threadId, target, source: "agent" });
-        return { ...link, alreadyLinked };
-      }),
+      withAgentLinkLock(
+        undefined,
+        Effect.gen(function* () {
+          const threadId = yield* callerThread;
+          const replay = yield* replayingIssueMutation;
+          const { url, ...issue } = yield* resolveKeyedLinkTarget(
+            threadId,
+            links.resolveTarget(threadId, target),
+          );
+          const change = { type: "link" as const, urls: [url] };
+          const phase = yield* resumeLinkPurpose(threadId, replay, change);
+          const { link, alreadyLinked } = yield* links.link({
+            threadId,
+            target: issue,
+            source: "agent",
+          });
+          if (
+            phase.pending &&
+            (!replay ||
+              (yield* links.forThread(threadId)).some((item) => issueKeysEqual(item, link)))
+          )
+            yield* updateAgentLinkPurpose(yield* ThreadManagementService, threadId, change);
+          if (phase.pending) yield* phase.finish;
+          return { ...link, alreadyLinked };
+        }),
+      ),
     ),
     unlink_issue: McpToolAccess.actsAsCaller((target) =>
-      Effect.gen(function* () {
-        const threadId = yield* callerThread;
-        const { url: _url, ...issue } = yield* links.resolveTarget(threadId, target);
-        const { wasLinked } = yield* links.unlink({ threadId, issue });
-        return { ...issue, wasLinked };
-      }),
+      withAgentLinkLock(
+        undefined,
+        Effect.gen(function* () {
+          const threadId = yield* callerThread;
+          const { url, ...issue } = yield* resolveKeyedLinkTarget(
+            threadId,
+            links.resolveTarget(threadId, target),
+          );
+          const replay = yield* replayingIssueMutation;
+          const change = { type: "unlink" as const, urls: [url] };
+          const phase = yield* resumeLinkPurpose(threadId, replay, change);
+          const { wasLinked } = yield* links.unlink({ threadId, issue });
+          if (
+            phase.pending &&
+            (!replay ||
+              !(yield* links.forThread(threadId)).some((item) => issueKeysEqual(item, issue)))
+          )
+            yield* updateAgentLinkPurpose(yield* ThreadManagementService, threadId, change);
+          if (phase.pending) yield* phase.finish;
+          return { ...issue, wasLinked };
+        }),
+      ),
     ),
     list_thread_issues: McpToolAccess.readsAsCaller(() =>
       Effect.gen(function* () {

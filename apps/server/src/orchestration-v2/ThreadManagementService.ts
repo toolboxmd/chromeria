@@ -471,6 +471,7 @@ export type ThreadManagementError = typeof ThreadManagementError.Type;
 type ThreadManagementFailure = ThreadManagementError | Orchestrator.OrchestratorV2Error;
 
 export interface ThreadManagementServiceShape {
+  readonly withAgentLinkLock: ThreadCommandExecutor.ThreadCommandExecutor["Service"]["withLinkLock"];
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
   ) => Stream.Stream<OrchestrationV2SearchThreadResult, Orchestrator.OrchestratorV2Error>;
@@ -2172,6 +2173,7 @@ const make = Effect.gen(function* () {
   });
 
   return ThreadManagementService.of({
+    withAgentLinkLock: threadDispatch.withLinkLock,
     ensureLegacyTranscript,
     searchThreadStream: (input) =>
       Stream.unwrap(

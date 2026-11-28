@@ -242,6 +242,7 @@ import {
   runGroupWakeDetail,
 } from "./RunGroups.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { AgentBatchUnlinkState, selectedPrRemovalPlan } from "./selectedPrRemoval.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   DispatchModeLimit,
@@ -6936,6 +6937,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         } satisfies PendingOrchestrationEffectV2,
       ]);
     }
+    return selectedPrRemovalPlan(thread, updatedThread, yield* AgentBatchUnlinkState);
   });
 
   const dispatchProviderSessionDetach = Effect.fn("orchestrationV2.dispatch.providerSessionDetach")(
@@ -8890,9 +8892,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const resolvedPurpose = yield* ExecutionPurpose.resolvePurposeIntent({
       intent:
-        // With no work left to steer, admit the message under the current
-        // selection just as an ordinary next message, within this dispatch lock.
-        isLateDelivery && command.purposeIntent?.intent.type === "target"
+        // A person may have composed before an agent linked its Issue. Resolve the
+        // current selection under this dispatch lock, including for a late steer.
+        (isLateDelivery && command.purposeIntent?.intent.type === "target") ||
+        (isPersonSteering(command) && command.purposeIntent?.intent.type === "selection")
           ? {
               version: 1,
               intent: {
@@ -14710,10 +14713,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const ordinaryHumanSend =
       isPersonSteering(queuedMessage) &&
       queuedMessage.scheduledTaskId === undefined &&
-      queuedPurpose.scope.type === "unscoped" &&
-      (queuedPurpose.scope.reason === "deliberate" ||
-        queuedPurpose.scope.reason === "legacy_no_intent") &&
-      (queuedPurpose.provenance.type === "selection" || queuedPurpose.provenance.type === "legacy");
+      (queuedPurpose.provenance.type === "selection" ||
+        (queuedPurpose.provenance.type === "legacy" &&
+          queuedPurpose.scope.type === "unscoped" &&
+          (queuedPurpose.scope.reason === "deliberate" ||
+            queuedPurpose.scope.reason === "legacy_no_intent")));
     if (target !== undefined && !ordinaryHumanSend) {
       const targetScope = executionPurposeOf(target).scope;
       if (!purposeScopesJoinable(queuedPurpose.scope, targetScope)) {
@@ -19299,6 +19303,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       | undefined;
     let updateDelegatedCompletionOnlyRunId: RunId | undefined;
+    let removal: ForkCommitPlan | undefined;
     switch (command.type) {
       case "thread.create": {
         yield* dispatchThreadCreate(command, events);
@@ -19504,12 +19509,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.interaction-mode.set":
       case "thread.model-selection.set":
       case "provider.switch":
-        yield* dispatchThreadMutation(command, events, effects);
+        removal = yield* dispatchThreadMutation(command, events, effects);
         break;
       case "thread.metadata.update": {
         const continuation = metadataUpdateContinuation(command);
         if (continuation !== undefined) yield* refuseNativeSubagentMessage(command);
-        yield* dispatchThreadMutation(command, events, effects);
+        removal = yield* dispatchThreadMutation(command, events, effects);
         if (continuation !== undefined) {
           cancelUnsettledEffects = yield* dispatchMessage(continuation, events, effects);
           yield* recordSubagentFollowup(continuation, events).pipe(mapDispatchError(command));
@@ -19822,6 +19827,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       events: yield* Ref.get(events),
       effects: yield* Ref.get(effects),
       restartCutDecline: yield* Ref.get(restartCutDecline),
+      ...(removal ? { forkPlans: [removal] } : {}),
       ...(cancelUnsettledEffects === undefined ? {} : { cancelUnsettledEffects }),
       ...(updateDelegatedCompletionOnlyRunId === undefined
         ? {}
@@ -21495,7 +21501,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     awaitRestartContinuation: Effect.fn("OrchestratorV2.awaitRestartContinuation")(function (run) {
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
-    dispatch: dispatchWithReceipt,
+    dispatch: Effect.fnUntraced(function* (command: OrchestrationV2ServerCommand) {
+      const dispatch = dispatchWithReceipt(command);
+      // Keep the stored URL and state stable between an MCP reservation and its mutation.
+      if (
+        command.type === "thread.pull-request.link" ||
+        command.type === "thread.pull-request.unlink" ||
+        command.type === "thread.pull-request-link.sync" ||
+        (command.type === "thread.pull-request.watch" &&
+          command.watching &&
+          command.link !== undefined) ||
+        ((command.type === "thread.metadata.update" ||
+          command.type === "thread.pull-request.sync") &&
+          command.linkedPullRequest !== undefined)
+      )
+        return yield* threadDispatch.withLinkLock(command.threadId, dispatch);
+      return yield* dispatch;
+    }),
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
         input.threadId,

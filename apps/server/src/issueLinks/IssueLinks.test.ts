@@ -1,12 +1,21 @@
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import * as Deferred from "effect/Deferred";
+import * as Ref from "effect/Ref";
+import * as Fiber from "effect/Fiber";
+import * as Receipts from "../mcp/McpRequestReceipts.ts";
+import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EnvironmentId,
+  IssueLinkError,
   type IssueKey,
+  type PurposeSelection,
   ProviderInstanceId,
   ThreadId,
   type ThreadGitHubIssueLink,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -17,6 +26,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type { Tool } from "effect/ai";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as IssueLinksHandlers from "../mcp/toolkits/issueLinks/handlers.ts";
@@ -663,6 +673,11 @@ describe("issue MCP tools", () => {
     capabilities: ReadonlyArray<McpInvocationContext.McpCapability> = ["pull-requests"],
     /** Null for an MCP client signed in from outside a T3 thread. */
     thread: ThreadId | null = THREAD,
+    threads = Layer.mock(ThreadManagementService)({
+      withAgentLinkLock: (_id, effect) => effect,
+      getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+      dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+    }),
   ) =>
     IssueLinksToolkit.pipe(
       Effect.flatMap((toolkit) => toolkit.handle(name, params as never)),
@@ -677,7 +692,7 @@ describe("issue MCP tools", () => {
       ),
       Effect.provide(
         McpToolAccess.HandlersLayer.layer(IssueLinksHandlers.layer).pipe(
-          Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provideMerge(Layer.merge(threads, SecureRandom.layerWebCrypto)),
         ),
       ),
     );
@@ -707,6 +722,227 @@ describe("issue MCP tools", () => {
         { issue: "acme/web#28", sources: ["branch"] },
       ]);
     }).pipe(Effect.provide(services)),
+  );
+
+  it.effect(
+    "recovers a keyed purpose write, serializes unlink, and preserves the historical replay",
+    () =>
+      Effect.gen(function* () {
+        yield* seed;
+        const links = yield* IssueLinks.IssueLinks;
+        yield* links.link({ threadId: THREAD, target: { number: 41 }, source: "manual" });
+        const receipts = yield* Receipts.McpRequestReceipts;
+        const scope = invocation(["pull-requests"], THREAD);
+        const key = yield* receipts.identify(scope, "link_issue", { number: 41 }, "link-41");
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const competing = yield* Deferred.make<void>();
+        const lock = yield* KeyedLock.make<ThreadId>();
+        let failFirst = true;
+        let selection: PurposeSelection = {
+          revision: 0,
+          scope: { type: "unscoped", reason: "deliberate" },
+        };
+        const threads = Layer.mock(ThreadManagementService)({
+          withAgentLinkLock: (id, effect) =>
+            Effect.gen(function* () {
+              if ((yield* lock.activeKeys).includes(id))
+                yield* Deferred.succeed(competing, undefined);
+              return yield* lock.withLock(id, effect);
+            }),
+          getThreadShell: (id) =>
+            Effect.succeed({
+              ...McpToolAccessTestkit.liveThreadShell(id),
+              purposeSelection: selection,
+            }),
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (command.type !== "thread.metadata.update" || !command.purposeSelection)
+                throw new Error("Expected purpose update");
+              if (failFirst) {
+                failFirst = false;
+                return yield* new OrchestratorDispatchError({
+                  commandType: command.type,
+                  commandId: command.commandId,
+                  cause: "interrupted purpose write",
+                });
+              }
+              if (command.purposeSelection.scope.type === "single") {
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(release);
+              }
+              expect(command.purposeSelection.expectedRevision).toBe(selection.revision);
+              selection = {
+                revision: selection.revision + 1,
+                scope: command.purposeSelection.scope,
+              };
+              return { sequence: 1, storedEvents: [] };
+            }),
+        });
+        const link = call("link_issue", { number: 41 }, ["pull-requests"], THREAD, threads).pipe(
+          Effect.provideService(Receipts.CurrentRequest, key),
+        );
+        expect((yield* Effect.result(link))._tag).toBe("Failure");
+        const resumed = yield* link.pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        const unlink = yield* call(
+          "unlink_issue",
+          { number: 41 },
+          ["pull-requests"],
+          THREAD,
+          threads,
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(competing);
+        yield* Deferred.succeed(release, undefined);
+        expect((yield* Fiber.join(resumed)).alreadyLinked).toBe(true);
+        expect((yield* Fiber.join(unlink)).wasLinked).toBe(true);
+        expect(selection).toEqual({
+          revision: 2,
+          scope: { type: "unscoped", reason: "deliberate" },
+        });
+        expect((yield* link).alreadyLinked).toBe(true);
+        expect(selection.revision).toBe(2);
+
+        yield* call("link_issue", { number: 41 }, ["pull-requests"], THREAD, threads);
+        const unlinkKey = yield* receipts.identify(
+          scope,
+          "unlink_issue",
+          { number: 41 },
+          "unlink-41",
+        );
+        const keyedUnlink = call(
+          "unlink_issue",
+          { number: 41 },
+          ["pull-requests"],
+          THREAD,
+          threads,
+        ).pipe(Effect.provideService(Receipts.CurrentRequest, unlinkKey));
+        failFirst = true;
+        expect((yield* Effect.result(keyedUnlink))._tag).toBe("Failure");
+        const afterRemoteChange = yield* keyedUnlink.pipe(
+          Effect.provideService(IssueLinks.IssueLinks, {
+            ...links,
+            resolveTarget: () =>
+              Effect.succeed({
+                ...issue(41, "another/repo"),
+                url: "https://github.com/another/repo/issues/41",
+              }),
+          }),
+        );
+        expect(afterRemoteChange).toMatchObject({ ...issue(41), wasLinked: true });
+        expect(selection).toEqual({
+          revision: 4,
+          scope: { type: "unscoped", reason: "deliberate" },
+        });
+      }).pipe(
+        Effect.provide(
+          Receipts.layer.pipe(
+            Layer.provideMerge(Layer.merge(services, SecureRandom.layerWebCrypto)),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "a retry after a rejected metadata write uses the new revision and preserves structured Issue keys",
+    () =>
+      Effect.gen(function* () {
+        yield* seed;
+        const receipts = yield* Receipts.McpRequestReceipts;
+        const scope = invocation(["pull-requests"], THREAD);
+        const target = { number: 14 };
+        const key = yield* receipts.identify(scope, "link_issue", target, "revision");
+        let revision = 0;
+        let currentScope: PurposeSelection["scope"] = { type: "unscoped", reason: "deliberate" };
+        const ids: string[] = [];
+        const sql = yield* SqlClient.SqlClient;
+        const threads = Layer.mock(ThreadManagementService)({
+          withAgentLinkLock: (_id, effect) => effect,
+          getThreadShell: (id) =>
+            Effect.succeed({
+              ...McpToolAccessTestkit.liveThreadShell(id),
+              purposeSelection: { revision, scope: currentScope },
+            }),
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              ids.push(command.commandId);
+              if (revision === 0) {
+                revision = 1;
+                return yield* new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause: "interrupted after selection revision moved",
+                });
+              }
+              if (revision === 1) {
+                yield* sql`INSERT INTO orchestration_command_receipts
+                  (command_id, aggregate_id, aggregate_kind, command_type, accepted_at, result_sequence, status)
+                  VALUES (${command.commandId}, ${THREAD}, 'thread', ${command.type}, '2026-09-01T00:00:00.000Z', 1, 'accepted')`.pipe(
+                  Effect.orDie,
+                );
+                // The first write selected the Issue. Later selections left the thread unscoped.
+                revision = 3;
+                return yield* new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause: "lost response after the metadata command committed",
+                });
+              }
+              return { sequence: 1, storedEvents: [] };
+            }),
+        });
+        const invoke = Effect.gen(function* () {
+          const index = yield* Ref.make(0);
+          return yield* call("link_issue", target, ["pull-requests"], THREAD, threads).pipe(
+            Effect.provideService(Receipts.CurrentRequest, key),
+            Effect.provideService(Receipts.CommandIndex, index),
+          );
+        });
+        yield* invoke.pipe(Effect.flip);
+        yield* invoke.pipe(Effect.flip);
+        yield* invoke;
+        expect(ids).toHaveLength(2);
+        expect(ids[1]).not.toBe(ids[0]);
+        const nested = { host: "github.com:443", repository: "group/sub/project", number: 14 };
+        const nestedKey = yield* receipts.identify(scope, "link_issue", nested, "nested");
+        const result = yield* call("link_issue", nested, ["pull-requests"], THREAD, threads).pipe(
+          Effect.provideService(Receipts.CurrentRequest, nestedKey),
+        );
+        expect(result).toEqual({ ...nested, alreadyLinked: false });
+        expect(ids).toHaveLength(2);
+
+        const another = { number: 15 };
+        const noOpKey = yield* receipts.identify(scope, "link_issue", another, "keep-other-issue");
+        const links = yield* IssueLinks.IssueLinks;
+        const noOp = call("link_issue", another, ["pull-requests"], THREAD, threads).pipe(
+          Effect.provideService(Receipts.CurrentRequest, noOpKey),
+        );
+        currentScope = { type: "single", reference: { ...issue(99), kind: "issue" } };
+        yield* noOp.pipe(
+          Effect.provideService(IssueLinks.IssueLinks, {
+            ...links,
+            link: (input) =>
+              links
+                .link(input)
+                .pipe(
+                  Effect.andThen(
+                    Effect.fail(new IssueLinkError({ detail: "interrupted after link commit" })),
+                  ),
+                ),
+          }),
+          Effect.flip,
+        );
+        revision++;
+        currentScope = { type: "unscoped", reason: "deliberate" };
+        yield* noOp;
+        expect(ids).toHaveLength(2);
+      }).pipe(
+        Effect.provide(
+          Receipts.layer.pipe(
+            Layer.provideMerge(Layer.merge(services, SecureRandom.layerWebCrypto)),
+          ),
+        ),
+      ),
   );
 
   it.effect("refuses a credential without the pull-requests capability", () =>

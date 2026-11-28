@@ -553,7 +553,10 @@ const make = Effect.gen(function* () {
     if (target.number === undefined) {
       return yield* new IssueLinkError({ detail: "Pass either url, or number." });
     }
-    const context = yield* projectContext(threadId);
+    const context =
+      target.repository === undefined || target.host === undefined
+        ? yield* projectContext(threadId)
+        : undefined;
     const repository = target.repository?.toLowerCase() ?? context?.repository?.repository;
     const host = target.host?.toLowerCase() ?? context?.repository?.host ?? "github.com";
     if (repository === undefined || !repository.includes("/")) {

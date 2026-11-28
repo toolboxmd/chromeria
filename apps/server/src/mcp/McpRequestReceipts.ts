@@ -1,3 +1,4 @@
+import { latestPrRemoval } from "../orchestration-v2/selectedPrRemoval.ts";
 import { interactiveAuthority } from "../peer/PeerAuthorityRecord.ts";
 import { isSqlError } from "effect/sql/SqlError";
 import { CommandId, OrchestratorMcpFailure } from "@t3tools/contracts";
@@ -50,6 +51,17 @@ export interface RequestIdentity {
   readonly inputDigest: string;
   readonly clientRequestId: string;
 }
+
+export type LinkPurposeAttempt =
+  | { readonly type: "replay" }
+  | {
+      readonly type: "apply";
+      readonly needsPurpose: boolean;
+      readonly unlinkUrl?: string | undefined;
+    };
+
+export const linkPurposeCommandPrefix = (request: RequestIdentity) =>
+  `mcp:link-purpose:${request.id}:`;
 
 export class CurrentRequest extends Context.Reference<RequestIdentity | undefined>(
   "t3/mcp/CurrentRequest",
@@ -115,6 +127,19 @@ export class McpRequestReceipts extends Context.Service<
       environmentId: string,
       generation: string,
     ) => Effect.Effect<void, OrchestratorMcpFailure>;
+    readonly hasCommandReceipt: (
+      commandId: CommandId,
+    ) => Effect.Effect<boolean, OrchestratorMcpFailure>;
+    readonly latestPrRemoval: (
+      ...args: Parameters<typeof latestPrRemoval>
+    ) => Effect.Effect<Effect.Success<ReturnType<typeof latestPrRemoval>>, OrchestratorMcpFailure>;
+    readonly linkPurposePhase: (
+      request: RequestIdentity,
+      attempt: LinkPurposeAttempt,
+    ) => Effect.Effect<
+      { identity: RequestIdentity; pending: boolean; unlinkUrl: string | null },
+      OrchestratorMcpFailure
+    >;
     readonly replay: <A>(
       identity: RequestIdentity,
     ) => Effect.Effect<Option.Option<A>, OrchestratorMcpFailure>;
@@ -447,6 +472,46 @@ const make = Effect.gen(function* () {
     replay,
     external,
     sqlMutation,
+    hasCommandReceipt: Effect.fn("McpRequestReceipts.hasCommandReceipt")(function* (commandId) {
+      const rows =
+        yield* sql`SELECT 1 FROM orchestration_command_receipts WHERE command_id=${commandId}`;
+      return rows.length > 0;
+    }, Effect.mapError(unavailable)),
+    latestPrRemoval: Effect.fn("McpRequestReceipts.latestPrRemoval")((threadId, revision) =>
+      latestPrRemoval(threadId, revision).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.mapError(unavailable),
+      ),
+    ),
+    linkPurposePhase: Effect.fn("McpRequestReceipts.linkPurposePhase")(function* (
+      request,
+      attempt,
+    ) {
+      const phase = { ...request, id: requestDigest(["agent-link-purpose", request.id]) };
+      const replay = attempt.type === "replay";
+      const initiallyComplete = replay || !attempt.needsPurpose;
+      const value = initiallyComplete ? true : attempt.unlinkUrl;
+      // A pre-upgrade link receipt has no pending purpose write. A phase reserved
+      // before a new link remains pending across restart until the second write finishes.
+      yield* sql`INSERT INTO mcp_request_receipts (id,generation,input_digest,state,result_json)
+        VALUES (${phase.id},${phase.generation},${phase.inputDigest},${initiallyComplete ? "completed" : "bound"},${json({ value })})
+        ON CONFLICT (id) DO UPDATE SET state=excluded.state, result_json=excluded.result_json
+        WHERE ${replay ? 0 : 1}=1`;
+      if (replay) {
+        // The command and its accepted receipt commit together. A crash before the
+        // phase finishes must never reapply that command over a later selection.
+        yield* sql`UPDATE mcp_request_receipts SET state='completed', result_json=${json({ value: true })}
+            WHERE id=${phase.id} AND state='bound' AND EXISTS (
+              SELECT 1 FROM orchestration_command_receipts
+              WHERE command_id GLOB ${linkPurposeCommandPrefix(request) + "*"}
+                AND command_type='thread.metadata.update' AND status='accepted'
+            )`;
+      }
+      const [row] = yield* sql<{ state: string; unlinkUrl: string | null }>`SELECT state,
+        CASE WHEN state='bound' THEN json_extract(result_json,'$.value') END AS "unlinkUrl"
+        FROM mcp_request_receipts WHERE id=${phase.id}`;
+      return { identity: phase, pending: row!.state === "bound", unlinkUrl: row!.unlinkUrl };
+    }, Effect.mapError(unavailable)),
     bindDestination,
     destination,
   });
