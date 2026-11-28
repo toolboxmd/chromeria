@@ -111,13 +111,6 @@ export function retryWhiteCall(state: SpectrumState): FreeProgress | null {
 export const isWhiteCall = (round: SpectrumRound) =>
   round.phase === "moderation" || round.phase === "summary";
 
-export function failedSummaryText(reason: string, discussion: string) {
-  return `Spectrum ended without White's summary: ${reason}.\n\n${discussion}`;
-}
-
-export const stoppedText = (state: SpectrumState) =>
-  state.mode === "free" ? "Spectrum stopped before White's summary." : "Spectrum stopped.";
-
 /** The White-only prompt for a moderation, re-ask or summary call. */
 export function whiteInstruction(state: SpectrumState, phase: SpectrumRound["phase"]): string {
   const progress = freeProgress(state);

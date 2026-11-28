@@ -14,7 +14,6 @@ import {
   ThreadId,
   type NodeId,
   type OrchestrationV2Run,
-  OrchestratorMcpFailure,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -370,7 +369,7 @@ it.effect("a failed Color and a retired caller each leave a terminal row with a 
     assert.strictEqual((yield* controller.resume(failing.threadId)).status, "retired");
     const failed = yield* service.taskStatus(callerScope, failing.delegatedTaskId!);
     assert.strictEqual(failed.status, "failed");
-    assert.strictEqual(failed.summary, "Spectrum could not finish: run-ended.");
+    assert.strictEqual(failed.summary, "Spectrum could not finish: Blue's run was cancelled.");
 
     const retiring = yield* launch.register({
       ...agentStart,
@@ -472,9 +471,7 @@ it.effect(
     }).pipe(Effect.provide(runtime)),
 );
 
-const isControllerError = Schema.is(Controller.SpectrumControllerError);
-const isRoundError = Schema.is(Round.SpectrumRoundError);
-const isMcpFailure = Schema.is(OrchestratorMcpFailure);
+const isRoundRefused = Schema.is(Round.SpectrumRoundRefused);
 
 it.effect.each(
   (["Color", "White"] as const).flatMap((member) =>
@@ -610,19 +607,20 @@ it.effect.each(
           runs.map((run) => run.modelSelection),
           [backup],
         );
-      } else {
+      } else if (member === "Color") {
+        // The malformed candidate stops this start for good; it never skips to the next one.
         assert.strictEqual(result._tag, "Failure");
         if (result._tag !== "Failure") return;
-        const error =
-          member === "White" && isControllerError(result.failure)
-            ? result.failure.cause
-            : result.failure;
-        assert.isTrue(isRoundError(error));
-        if (!isRoundError(error)) return;
-        assert.isTrue(isMcpFailure(error.cause));
-        if (!isMcpFailure(error.cause)) return;
-        assert.strictEqual(error.cause.code, "invalid_request");
-        assert.include(error.cause.message, option.error);
+        assert.isTrue(isRoundRefused(result.failure));
+        if (!isRoundRefused(result.failure)) return;
+        assert.include(result.failure.cause, option.error);
+      } else {
+        // White's start can never run, so the council ends with its cause and the rounds' answers.
+        assert.strictEqual(result._tag, "Success");
+        if (result._tag !== "Success") return;
+        assert.strictEqual(result.success.status, "retired");
+        assert.include(result.success.report!.text, "White's start was refused:");
+        assert.include(result.success.report!.text, option.error);
         assert.deepStrictEqual(runs, []);
       }
     }).pipe(

@@ -29,13 +29,9 @@ import * as Rounds from "./RoundService.ts";
 import * as Transcript from "./TranscriptService.ts";
 import { spectrumPlan } from "./spectrumPlan.ts";
 import { lifecycleEvents, lifecyclePlan } from "./lifecycle.ts";
-import {
-  acceptFreeReply,
-  failedSummaryText,
-  isWhiteCall,
-  retryWhiteCall,
-  stoppedText,
-} from "./freeMode.ts";
+import { acceptFreeReply, isWhiteCall, retryWhiteCall } from "./freeMode.ts";
+import { endingReport, failedRunCause, type SpectrumEnding } from "./ending.ts";
+import { questionEntryId, replyEntryId } from "./roundInput.ts";
 import { spectrumTaskUpdate } from "./delegatedTask.ts";
 import { makeInitialReport } from "./reportPolicy.ts";
 import { readSpectrum } from "./store.ts";
@@ -218,9 +214,47 @@ const make = Effect.gen(function* () {
       `spectrum:${state.threadId}:${state.generation}:drain:${state.revision}`,
     );
   });
+  const report = Effect.fn("SpectrumController.report")(function* (
+    state: SpectrumState,
+    ending: SpectrumEnding,
+  ) {
+    const records = yield* projections.getThreadRecords(state.threadId, ["messages"]);
+    const said = records.messages.filter(
+      (message) => state.transcript.includes(message.id) && message.role === "assistant",
+    );
+    return endingReport(state, ending, said);
+  });
+  /** A council that cannot go on ends here, with what its completed rounds said and why. */
+  const end = Effect.fn("SpectrumController.end")(function* (
+    state: SpectrumState,
+    key: string,
+    ending: Extract<SpectrumEnding, { type: "failed" }>,
+    plans: ReadonlyArray<ForkCommitPlan> = [],
+  ) {
+    const text = yield* report(state, ending);
+    return yield* cancelOwned(state, key, { text, outcome: "failed" }, plans);
+  });
+  /** Ends the Spectrum when `step` refuses its round, which then never runs; null otherwise. */
+  const refusedRound = Effect.fn("SpectrumController.refusedRound")(function* (
+    id: ThreadId,
+    step: Effect.Effect<unknown, Rounds.SpectrumRoundError | Rounds.SpectrumRoundRefused>,
+  ) {
+    const refused = yield* step.pipe(
+      Effect.as(null),
+      Effect.catchTags({ SpectrumRoundRefused: (error) => Effect.succeed(error) }),
+    );
+    if (refused === null) return null;
+    const state = yield* read(id);
+    return yield* end(state, `spectrum:${id}:${state.generation}:refused:${refused.round.step}`, {
+      type: "failed",
+      cause: refused.cause,
+      round: refused.round,
+    });
+  });
   const drain = Effect.fn("SpectrumController.drain")(function* (id: ThreadId) {
     let state = yield* read(id);
-    for (const command of state.outbox) {
+    const queue = [...state.outbox];
+    for (let command = queue.shift(); command !== undefined; command = queue.shift()) {
       if (command.type === "spectrum.transcript.append") {
         yield* transcript.dispatch(id, command.commandId);
       } else if (command.type === "run.interrupt" || command.type === "queued-run.cancel") {
@@ -244,18 +278,17 @@ const make = Effect.gen(function* () {
       } else if (state.report?.commandId === command.commandId) {
         if (state.status !== "retired" || (yield* ownedWorkDrained(id))) yield* reports.deliver(id);
       } else if (command.type === "message.dispatch") {
-        yield* rounds.dispatch(id, command.commandId);
+        const ended = yield* refusedRound(id, rounds.dispatch(id, command.commandId));
+        // Ending replaced the outbox with the round's cancellations and the report.
+        if (ended !== null) queue.splice(0, queue.length, ...ended.outbox);
       }
       state = yield* read(id);
     }
     return state;
   });
-  const discussion = Effect.fn("SpectrumController.discussion")(function* (state: SpectrumState) {
-    const records = yield* projections.getThreadRecords(state.threadId, ["messages"]);
-    return records.messages
-      .filter((message) => state.transcript.includes(message.id) && message.role === "assistant")
-      .map((message) => message.text)
-      .join("\n\n");
+  const fail = Effect.fn("SpectrumController.fail")(function* (...input: Parameters<typeof end>) {
+    yield* end(...input);
+    return yield* drain(input[0].threadId);
   });
   const pump = Effect.fn("SpectrumController.resume")(function* (id: ThreadId) {
     let state = yield* read(id);
@@ -272,7 +305,7 @@ const make = Effect.gen(function* () {
     );
     if (state.status === "active" && (retirement.retired || !retirement.complete)) {
       state = yield* cancelOwned(state, `spectrum:${id}:${state.generation}:retirement`, {
-        text: stoppedText(state),
+        text: endingReport(state, { type: "stopped" }, []),
         outcome: "cancelled",
       });
     }
@@ -287,12 +320,12 @@ const make = Effect.gen(function* () {
         if (state.transcript.length === 0)
           state = yield* append(
             state,
-            MessageId.make(`spectrum:${id}:question`),
+            questionEntryId(id),
             `[User]\n${state.question}`,
             "user",
             `spectrum:${id}:question`,
           );
-        yield* rounds.prepare(id);
+        state = (yield* refusedRound(id, rounds.prepare(id))) ?? state;
         continue;
       }
       let accepted = false;
@@ -302,7 +335,11 @@ const make = Effect.gen(function* () {
           Effect.provideService(SqlClient.SqlClient, sql),
         );
         if (end.kind === "waiting") continue;
-        const records = yield* projections.getThreadRecords(slot.threadId, ["runs", "messages"]);
+        const records = yield* projections.getThreadRecords(slot.threadId, [
+          "runs",
+          "messages",
+          "turnItems",
+        ]);
         const run = records.runs.find((candidate) => candidate.id === end.runId);
         if (run === undefined) continue;
         const completion = runEndUnchanged(id, slot.runId, end);
@@ -343,19 +380,24 @@ const make = Effect.gen(function* () {
             accepted = true;
             break;
           }
-          const text = white
-            ? failedSummaryText(reply.reason, yield* discussion(state))
-            : `Spectrum could not finish: ${reply.reason}.`;
-          state = yield* cancelOwned(
+          return yield* fail(
             state,
             `spectrum:${id}:${state.generation}:failed:${slot.commandId}`,
-            { text, outcome: "failed" },
+            {
+              type: "failed",
+              cause: failedRunCause(
+                memberOf(state, slot.threadId)!.label,
+                reply.reason,
+                run,
+                records.turnItems,
+              ),
+              round: state.round,
+            },
             [completion],
           );
-          return yield* drain(id);
         }
         if (reply.type !== "accepted") continue;
-        const key = `${slot.commandId}:reply`;
+        const key = replyEntryId(slot);
         const revision = state.revision + 1;
         const label = memberOf(state, slot.threadId)!.label;
         const text = reply.messages.map((message) => message.text).join("\n\n");
@@ -390,10 +432,10 @@ const make = Effect.gen(function* () {
       if (accepted) continue;
       if (state.round !== null && barrierComplete(state.round)) {
         if (nextRound(state) !== null) {
-          yield* rounds.prepare(id);
+          state = (yield* refusedRound(id, rounds.prepare(id))) ?? state;
           continue;
         }
-        yield* reports.settle(id, `Spectrum completed.\n\n${yield* discussion(state)}`);
+        yield* reports.settle(id, yield* report(state, { type: "completed" }));
         return yield* drain(id);
       }
       return state;

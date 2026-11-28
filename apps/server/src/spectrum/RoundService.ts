@@ -17,10 +17,13 @@ import * as ProviderAdapters from "../orchestration-v2/ProviderAdapterRegistry.t
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Prism from "../prism/PrismService.ts";
 import { bindRun, fallBack, nextRound } from "./barrier.ts";
-import { whiteInstruction } from "./freeMode.ts";
 import { spectrumLaunchAdmission } from "./launchAdmission.ts";
 import { spectrumPlan } from "./spectrumPlan.ts";
-import { memberOf, type SpectrumState } from "./state.ts";
+import { providerPromptExceedsInputLimit } from "../scheduledTaskChecks/runPrompt.ts";
+import { inputTooLongCause, launchRefusedCause } from "./ending.ts";
+import { oversizedInput, roundInputs } from "./roundInput.ts";
+import { startRefusal } from "./startRefusal.ts";
+import { memberOf, SpectrumRound, type SpectrumState } from "./state.ts";
 import { readSpectrum } from "./store.ts";
 
 export class SpectrumRoundError extends Schema.TaggedError<SpectrumRoundError>()(
@@ -28,14 +31,22 @@ export class SpectrumRoundError extends Schema.TaggedError<SpectrumRoundError>()
   { threadId: ThreadId, cause: Schema.Defect() },
 ) {}
 
+/** A Color start that can never commit, so `round` cannot run. */
+export class SpectrumRoundRefused extends Schema.TaggedError<SpectrumRoundRefused>()(
+  "SpectrumRoundRefused",
+  { threadId: ThreadId, cause: Schema.String, round: SpectrumRound },
+) {}
+
 export class SpectrumRoundService extends Context.Service<
   SpectrumRoundService,
   {
-    readonly prepare: (threadId: ThreadId) => Effect.Effect<SpectrumState, SpectrumRoundError>;
+    readonly prepare: (
+      threadId: ThreadId,
+    ) => Effect.Effect<SpectrumState, SpectrumRoundError | SpectrumRoundRefused>;
     readonly dispatch: (
       threadId: ThreadId,
       commandId: CommandId,
-    ) => Effect.Effect<SpectrumState, SpectrumRoundError>;
+    ) => Effect.Effect<SpectrumState, SpectrumRoundError | SpectrumRoundRefused>;
   }
 >()("t3/spectrum/RoundService/SpectrumRoundService") {}
 
@@ -56,18 +67,10 @@ const make = Effect.gen(function* () {
         () => new SpectrumRoundError({ threadId, cause: "Spectrum is not registered" }),
       ),
     );
-  /** Admission refused the start: nothing of it committed, and its command can never commit. */
-  const refusedBeforeCommit = (
-    commandId: CommandId,
-    error: { readonly _tag: string; readonly code?: string },
-  ) =>
-    error._tag === "ThreadManagementProviderInstanceDisabledError" ||
-    (error._tag === "OrchestratorMcpFailure" &&
-      (error.code === "provider_unavailable" || error.code === "model_unavailable"))
-      ? Effect.succeed(true)
-      : sql<{ readonly status: string }>`
-          SELECT status FROM orchestration_command_receipts WHERE command_id = ${commandId}
-        `.pipe(Effect.map((rows) => rows[0]?.status === "rejected"));
+  const rejected = (commandId: CommandId) =>
+    sql<{ readonly status: string }>`
+      SELECT status FROM orchestration_command_receipts WHERE command_id = ${commandId}
+    `.pipe(Effect.map((rows) => rows[0]?.status === "rejected"));
   const persist = Effect.fn("SpectrumRound.persist")(function* (
     commandId: CommandId,
     old: SpectrumState,
@@ -98,45 +101,27 @@ const make = Effect.gen(function* () {
     });
     if (round === null) return state;
     const records = yield* projections.getThreadRecords(threadId, ["messages"]);
-    const discussion = records.messages
-      .filter(
-        (message) =>
-          state.transcript.includes(message.id) &&
-          (round.phase !== "independent" || message.role === "user"),
-      )
-      .map((message) => message.text)
-      .join("\n\n");
-    const commands: ReadonlyArray<OrchestrationV2Command> = round.slots.map((slot) => {
-      const participant = memberOf(state, slot.threadId)!;
-      const instruction =
-        round.phase === "moderation" || round.phase === "summary"
-          ? whiteInstruction(state, round.phase)
-          : round.phase === "synthesis"
-            ? "Synthesize the council's final answer."
-            : round.phase === "independent"
-              ? "Answer independently before reading other Colors."
-              : "Respond to the discussion and improve the answer.";
-      return {
-        type: "message.dispatch",
-        commandId: slot.commandId,
-        messageId: slot.messageId,
-        threadId: slot.threadId,
-        senderThreadId: threadId,
-        createdBy: "system",
-        creationSource: "server",
-        attachments: [],
-        modelSelection: participant.selection,
-        dispatchMode: { type: "start_immediately" },
-        text: [
-          participant.instructions ?? "",
-          instruction,
-          `Question:\n${state.question}`,
-          discussion.length === 0 ? "" : `Discussion:\n${discussion}`,
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
-      };
-    });
+    const inputs = roundInputs(state, round, records.messages);
+    const oversized = oversizedInput(inputs);
+    if (oversized !== undefined)
+      return yield* new SpectrumRoundRefused({
+        threadId,
+        cause: inputTooLongCause(oversized.label, round),
+        round,
+      });
+    const commands: ReadonlyArray<OrchestrationV2Command> = inputs.map(({ slot, text }) => ({
+      type: "message.dispatch",
+      commandId: slot.commandId,
+      messageId: slot.messageId,
+      threadId: slot.threadId,
+      senderThreadId: threadId,
+      createdBy: "system",
+      creationSource: "server",
+      attachments: [],
+      modelSelection: memberOf(state, slot.threadId)!.selection,
+      dispatchMode: { type: "start_immediately" },
+      text,
+    }));
     return yield* persist(
       CommandId.make(
         `spectrum:${threadId}:${state.generation}:${state.cycle}:${round.step}:prepare`,
@@ -175,10 +160,19 @@ const make = Effect.gen(function* () {
               current.automationCertificateId,
               pending.commandId,
             );
+      const label = memberOf(current, pending.threadId)!.label;
+      const planned = current.round;
       // Fiber-local admission is rebuilt on every replay. No captured scope survives a restart.
       const outcome = yield* Effect.gen(function* () {
         // Replays bind an already accepted run; only a new start needs fresh validation.
         if (!committed) {
+          // A command persisted before the input guard existed meets it here.
+          if (providerPromptExceedsInputLimit(pending))
+            return yield* new SpectrumRoundRefused({
+              threadId,
+              cause: inputTooLongCause(label, planned),
+              round: planned,
+            });
           if (pending.modelSelection === undefined)
             return yield* new SpectrumRoundError({
               threadId,
@@ -198,10 +192,20 @@ const make = Effect.gen(function* () {
         Effect.map((result) => ({ type: "dispatched" as const, result })),
         Effect.catch((error) =>
           Effect.gen(function* () {
-            const fallback = fallBack(current, pending.commandId);
-            if (fallback === null || !(yield* refusedBeforeCommit(pending.commandId, error)))
-              return yield* error;
-            return { type: "fallback" as const, fallback };
+            if (error._tag === "SpectrumRoundRefused") return yield* error;
+            const refused = startRefusal(error, yield* rejected(pending.commandId));
+            if (refused.type === "retry") return yield* error;
+            const fallback =
+              refused.type === "hold" || refused.tryFallback
+                ? fallBack(current, pending.commandId)
+                : null;
+            if (fallback !== null) return { type: "fallback" as const, fallback };
+            if (refused.type === "hold") return yield* error;
+            return yield* new SpectrumRoundRefused({
+              threadId,
+              cause: launchRefusedCause(label, refused.reason),
+              round: planned,
+            });
           }),
         ),
       );
@@ -244,12 +248,24 @@ const make = Effect.gen(function* () {
     prepare: Effect.fn("SpectrumRoundService.prepare")((threadId) =>
       locks
         .withLock(threadId, prepare(threadId))
-        .pipe(Effect.mapError((cause) => new SpectrumRoundError({ threadId, cause }))),
+        .pipe(
+          Effect.mapError((cause) =>
+            cause._tag === "SpectrumRoundRefused"
+              ? cause
+              : new SpectrumRoundError({ threadId, cause }),
+          ),
+        ),
     ),
     dispatch: Effect.fn("SpectrumRoundService.dispatch")((threadId, commandId) =>
       locks
         .withLock(threadId, dispatch(threadId, commandId))
-        .pipe(Effect.mapError((cause) => new SpectrumRoundError({ threadId, cause }))),
+        .pipe(
+          Effect.mapError((cause) =>
+            cause._tag === "SpectrumRoundRefused"
+              ? cause
+              : new SpectrumRoundError({ threadId, cause }),
+          ),
+        ),
     ),
   });
 });

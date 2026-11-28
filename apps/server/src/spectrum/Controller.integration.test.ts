@@ -351,7 +351,10 @@ it.effect.each(["completed", "cancelled"] as const)(
       const ended = yield* controller.resume(state.threadId);
       assert.strictEqual(ended.status, "retired");
       assert.isNull(ended.round);
-      assert.strictEqual(ended.report!.text, "Spectrum could not finish: run-ended.");
+      assert.strictEqual(
+        ended.report!.text,
+        "Spectrum could not finish: Blue's run was interrupted.",
+      );
       const transcript = yield* projections.getThreadRecords(state.threadId, ["messages"]);
       assert.isFalse(transcript.messages.some((message) => message.text.includes("Partial reply")));
     }).pipe(Effect.provide(runtime)),
