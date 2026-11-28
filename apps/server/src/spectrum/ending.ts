@@ -15,11 +15,16 @@ export type SpectrumEnding =
 
 const LIMIT = PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US");
 
+const LABEL_CHARS = 80;
+/** A label is caller text, so a cause names it briefly and keeps room for the reason. */
+const named = (label: string) =>
+  label.length <= LABEL_CHARS ? label : `${label.slice(0, LABEL_CHARS - 1)}…`;
+
 export const inputTooLongCause = (label: string, round: SpectrumRound) =>
-  `${label}'s ${round.phase} input is over the ${LIMIT} character limit`;
+  `${named(label)}'s ${round.phase} input is over the ${LIMIT} character limit`;
 
 export const launchRefusedCause = (label: string, reason: string) =>
-  `${label}'s start was refused: ${reason.replace(/\.+$/, "")}`;
+  `${named(label)}'s start was refused: ${reason.replace(/\.+$/, "")}`;
 
 /** Why a Color's run gave no reply, from its own records. */
 export function failedRunCause(
@@ -28,11 +33,12 @@ export function failedRunCause(
   run: OrchestrationV2Run,
   turnItems: Parameters<typeof latestRootProviderFailure>[1],
 ): string {
-  if (reason === "missing-reply") return `${label} finished without a reply`;
+  const who = named(label);
+  if (reason === "missing-reply") return `${who} finished without a reply`;
   const failure = latestRootProviderFailure(run, turnItems);
-  if (failure !== null) return `${label}'s run failed: ${failure.message.replace(/\.+$/, "")}`;
+  if (failure !== null) return `${who}'s run failed: ${failure.message.replace(/\.+$/, "")}`;
   const outcome = runOutcome(run);
-  return `${label}'s run ${outcome === "failed" ? "failed" : `was ${outcome.replace("_", " ")}`}`;
+  return `${who}'s run ${outcome === "failed" ? "failed" : `was ${outcome.replace("_", " ")}`}`;
 }
 
 const CAUSE_CHARS = 1_000;
@@ -79,9 +85,9 @@ function withTranscript(
   const whole = compose(said, 0, 0);
   if (!providerPromptExceedsInputLimit({ text: whole })) return whole;
   const latest = new Set(new Map(entries.map((entry, index) => [entry.speaker, index])).values());
-  const notice = compose([], said.length, said.length).length - header.length;
-  // Citation expansion can lengthen the text, so a refused fit retries with less room.
-  for (let room = PROVIDER_SEND_TURN_MAX_INPUT_CHARS - header.length - notice; room > 0;) {
+  const notice = (omitted: number, cut: number) => compose([], omitted, cut).length - header.length;
+  const fits = (text: string) => !providerPromptExceedsInputLimit({ text });
+  const select = (room: number) => {
     const kept = new Map<number, string>();
     // Each kept entry also costs its two-character separator.
     const required = [...latest].sort((a, b) => said[a]!.length - said[b]!.length);
@@ -100,14 +106,29 @@ function withTranscript(
         free -= said[index]!.length + 2;
       }
     const ordered = [...kept.keys()].sort((a, b) => a - b);
+    const omitted = said.length - ordered.length;
     const cut = ordered.filter((index) => kept.get(index) !== said[index]).length;
-    const text = compose(
-      ordered.map((index) => kept.get(index)!),
-      said.length - ordered.length,
+    return {
+      omitted,
       cut,
-    );
-    if (!providerPromptExceedsInputLimit({ text })) return text;
-    room = Math.floor(room * 0.9);
+      text: compose(
+        ordered.map((index) => kept.get(index)!),
+        omitted,
+        cut,
+      ),
+    };
+  };
+  const widest = notice(said.length, said.length);
+  // Citation expansion can lengthen the text, so a refused fit retries with less room.
+  for (let room = PROVIDER_SEND_TURN_MAX_INPUT_CHARS - header.length - widest; room > 0;) {
+    const first = select(room);
+    if (!fits(first.text)) {
+      room = Math.floor(room * 0.9);
+      continue;
+    }
+    // The notice was reserved at its widest; a second pass spends what it did not need.
+    const wider = select(room + widest - notice(first.omitted, first.cut));
+    return fits(wider.text) ? wider.text : first.text;
   }
   return compose([], said.length, 0);
 }

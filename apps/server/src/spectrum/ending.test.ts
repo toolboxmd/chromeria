@@ -203,6 +203,37 @@ describe("endingReport", () => {
     expect(text).not.toContain("BBBB");
   });
 
+  it("names a long label briefly so the cause keeps its reason", () => {
+    const cause = inputTooLongCause("L".repeat(1_000), round(2, "relay"));
+    const text = endingReport(
+      state,
+      { type: "failed", cause, round: round(2, "relay") },
+      entries(said),
+    );
+    expect(text).toContain("'s relay input is over the 120,000 character limit.");
+  });
+
+  it("spends the room a shorter omission notice leaves on a newer entry", () => {
+    const kept = [
+      fill("Blue", 20_000),
+      fill("Red", 20_000),
+      fill("Blue", 20_000),
+      fill("Red", 20_000),
+      fill("White", 1_000),
+    ];
+    const notice =
+      "(1 transcript entry is left out and 0 cut to fit this report; the Spectrum thread keeps them all whole.)";
+    const rest = ["Spectrum completed.", notice, ...kept].join("\n\n").length + 2;
+    const red = fill("Red", L - rest - "[Red]\n".length);
+    const text = endingReport(
+      state,
+      { type: "completed" },
+      entries([fill("Blue", 200), red, ...kept]),
+    );
+    expect(text).toBe(["Spectrum completed.", notice, red, ...kept].join("\n\n"));
+    expect(text.length).toBe(L);
+  });
+
   it("bounds a cause that echoes oversized input", () => {
     const cause = `White's start was refused: Unknown option ${"o".repeat(L)}`;
     const text = endingReport(

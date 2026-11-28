@@ -60,6 +60,10 @@ const before = (step: number, overrides: Partial<SpectrumState> = {}) => ({
   inbox: step === 0 ? [question.id] : [],
   ...overrides,
 });
+const kit = "Use the reviewer kit.";
+const withKit = colors.map((color) =>
+  color.label === "Blue" ? { ...color, instructions: kit } : color,
+);
 const inputFor = (state: SpectrumState, round: SpectrumRound, label: string) =>
   roundInputs(state, round, messages).find((input) => input.label === label)!.text;
 
@@ -67,20 +71,25 @@ describe("roundInputs", () => {
   it.each([
     {
       row: "independent round, to a Color",
-      text: () => inputFor(before(0), roundAt(0, "independent", false), "Blue"),
-      contains: [base.question],
+      text: () =>
+        inputFor(before(0, { participants: withKit }), roundAt(0, "independent", false), "Blue"),
+      contains: [kit, base.question],
       lacks: ["round 0 answer", "[User]", "Messages from the user"],
     },
     {
       row: "relay round, to a Color whose thread holds its earlier turns",
       text: () =>
         inputFor(
-          before(3, { transcript: [...before(3).transcript, followUp.id], inbox: [followUp.id] }),
+          before(3, {
+            participants: withKit,
+            transcript: [...before(3).transcript, followUp.id],
+            inbox: [followUp.id],
+          }),
           roundAt(3, "relay", false),
           "Blue",
         ),
       contains: ["round 2 answer from Red", "round 2 answer from Green", followUp.text],
-      lacks: [base.question, "round 2 answer from Blue", "round 1 answer", "round 0 answer"],
+      lacks: [kit, base.question, "round 2 answer from Blue", "round 1 answer", "round 0 answer"],
     },
     {
       // Its thread's provider-switch handoff carries the earlier turns, within the handoff budget.

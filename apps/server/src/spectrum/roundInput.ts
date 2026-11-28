@@ -92,7 +92,13 @@ export function roundInputs(
     return {
       slot,
       label: participant.label,
-      text: [participant.instructions ?? "", ...sections].filter(Boolean).join("\n\n"),
+      // A relay goes to a thread that already holds the Color's instructions.
+      text: [
+        state.mode === "council" && round.phase === "relay" ? "" : (participant.instructions ?? ""),
+        ...sections,
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
     };
   });
 }
