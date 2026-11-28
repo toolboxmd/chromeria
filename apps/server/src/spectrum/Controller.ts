@@ -219,9 +219,9 @@ const make = Effect.gen(function* () {
     ending: SpectrumEnding,
   ) {
     const records = yield* projections.getThreadRecords(state.threadId, ["messages"]);
-    const said = records.messages
-      .filter((message) => state.transcript.includes(message.id) && message.role === "assistant")
-      .map((message) => message.text);
+    const said = records.messages.filter(
+      (message) => state.transcript.includes(message.id) && message.role === "assistant",
+    );
     return endingReport(state, ending, said);
   });
   /** A council that cannot go on ends here, with what its completed rounds said and why. */

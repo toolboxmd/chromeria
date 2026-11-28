@@ -326,3 +326,26 @@ it.effect("a pending oversized Color start from an earlier build is never dispat
       );
   }).pipe(Effect.provide(runtime)),
 );
+
+it.effect("a failed round's own long reply never displaces the completed answers", () =>
+  Effect.gen(function* () {
+    yield* setup;
+    yield* initializeRecoveryHistory;
+    const state = yield* (yield* Launch.SpectrumLaunchService).register(council(3));
+    const { state: ended } = yield* drive(state.threadId, (label, step) =>
+      step === 0
+        ? long(label, step, 30_000)
+        : label === "Blue"
+          ? long(label, step, 100_000)
+          : label === "Red"
+            ? null
+            : `${label} said ${step}`,
+    );
+    assert.strictEqual(ended.status, "retired");
+    const text = ended.report!.text;
+    assert.isAtMost(text.length, LIMIT);
+    for (const label of ["Blue", "Red", "Green"])
+      assert.include(text, `[${label}]\n${long(label, 0, 30_000)}`);
+    assert.notInclude(text, "Blue at step 1:");
+  }).pipe(Effect.provide(runtime)),
+);
