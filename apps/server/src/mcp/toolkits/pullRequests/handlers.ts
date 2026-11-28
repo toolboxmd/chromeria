@@ -1,5 +1,4 @@
 import { interactiveAuthority } from "../../../peer/PeerAuthorityRecord.ts";
-import { ThreadManagementService } from "../../../orchestration-v2/ThreadManagementService.ts";
 import {
   updateAgentLinkPurpose,
   linkReceipts,
@@ -906,7 +905,7 @@ const make = Effect.gen(function* () {
         }
         const id = yield* commandId("mcp-pr-link", thread.id);
         const replay =
-          request !== undefined && (yield* (yield* ThreadManagementService).hasReceipt(id));
+          request !== undefined && (yield* (yield* linkReceipts).hasCommandReceipt(id));
         const phase = yield* resumeLinkPurpose(thread.id, replay, "link-pr");
         const alreadyLinked = yield* engine
           .dispatch({
@@ -1033,7 +1032,7 @@ const make = Effect.gen(function* () {
         }
         const id = yield* commandId("mcp-pr-unlink", thread.id);
         const replay =
-          request !== undefined && (yield* (yield* ThreadManagementService).hasReceipt(id));
+          request !== undefined && (yield* (yield* linkReceipts).hasCommandReceipt(id));
         const phase = yield* resumeLinkPurpose(thread.id, replay, change);
         yield* engine
           .dispatch({

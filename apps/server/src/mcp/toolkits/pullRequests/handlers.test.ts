@@ -1,6 +1,7 @@
 import {
   EnvironmentId,
   CommandId,
+  OrchestratorMcpFailure,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -286,15 +287,15 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
             ),
         }),
     Layer.mock(ThreadManagementService)({
-      getThreadShell:
-        options.engine?.getThreadShell ??
-        ((id) =>
-          Effect.succeed({
-            ...McpToolAccessTestkit.liveThreadShell(id),
-            ...(options.purposeSelection ? { purposeSelection: options.purposeSelection } : {}),
-          })),
+      getThreadShell: (id) =>
+        Effect.gen(function* () {
+          const shell = McpToolAccessTestkit.liveThreadShell(id);
+          const selection = options.engine
+            ? (yield* options.engine.getThreadShell(id))?.purposeSelection
+            : options.purposeSelection;
+          return { ...shell, ...(selection ? { purposeSelection: selection } : {}) };
+        }),
       withAgentLinkLock: (_id, effect) => effect,
-      hasReceipt: () => Effect.succeed(false),
     }),
   );
   const toolkit = yield* PullRequestsToolkit.pipe(
@@ -897,6 +898,37 @@ describe("pull request toolkit handlers", () => {
               : { type: "single", reference },
           );
         }
+        yield* link(url, "historical");
+        yield* harness.call("link_pull_request", { url });
+        const key = yield* receipts.identify(
+          invocation(["pull-requests"]),
+          "unlink_pull_request",
+          { url },
+          "historical",
+        );
+        const unlink = (client: typeof harness) =>
+          client
+            .call("unlink_pull_request", { url })
+            .pipe(Effect.provideService(CurrentRequest, key));
+        yield* unlink(harness);
+        yield* harness.call("link_pull_request", { url });
+        const failure = new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: "Receipt read failed",
+        });
+        const unavailable = yield* makeHarness({
+          engine,
+          receipts: { ...receipts, hasCommandReceipt: () => Effect.fail(failure) },
+        });
+        expect(yield* unlink(unavailable).pipe(Effect.result)).toMatchObject({ _tag: "Failure" });
+        expect((yield* engine.getThreadShell(THREAD_ID))?.purposeSelection?.scope).toEqual({
+          type: "single",
+          reference,
+        });
+        yield* unlink(harness);
+        const final = yield* engine.getThreadShell(THREAD_ID);
+        expect(final?.pullRequests?.map((link) => link.url)).toEqual([url]);
+        expect(final?.purposeSelection?.scope).toEqual({ type: "single", reference });
       }).pipe(
         Effect.provide(
           Layer.merge(
