@@ -27,6 +27,12 @@ describe("purpose request boundary", () => {
       ...reference,
       kind: "pr",
     });
+    expect(parseTrackingReferenceUrl("https://github.com/org/pull/pull/7")).toEqual({
+      host: "github.com",
+      repository: "org/pull",
+      kind: "pr",
+      number: 7,
+    });
     for (const url of [
       "https://github.com/example/repo/issues/0",
       "https://github.com/example/repo/issues/9007199254740992",

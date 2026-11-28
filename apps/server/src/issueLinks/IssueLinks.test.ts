@@ -853,6 +853,7 @@ describe("issue MCP tools", () => {
         const key = yield* receipts.identify(scope, "link_issue", target, "revision");
         let revision = 0;
         const ids: string[] = [];
+        const sql = yield* SqlClient.SqlClient;
         const threads = Layer.mock(ThreadManagementService)({
           withAgentLinkLock: (_id, effect) => effect,
           getThreadShell: (id) =>
@@ -871,6 +872,20 @@ describe("issue MCP tools", () => {
                   cause: "interrupted after selection revision moved",
                 });
               }
+              if (revision === 1) {
+                yield* sql`INSERT INTO orchestration_command_receipts
+                  (command_id, aggregate_id, aggregate_kind, command_type, accepted_at, result_sequence, status)
+                  VALUES (${command.commandId}, ${THREAD}, 'thread', ${command.type}, '2026-09-01T00:00:00.000Z', 1, 'accepted')`.pipe(
+                  Effect.orDie,
+                );
+                // The first write selected the Issue. Later selections left the thread unscoped.
+                revision = 3;
+                return yield* new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause: "lost response after the metadata command committed",
+                });
+              }
               return { sequence: 1, storedEvents: [] };
             }),
         });
@@ -881,6 +896,7 @@ describe("issue MCP tools", () => {
             Effect.provideService(Receipts.CommandIndex, index),
           );
         });
+        yield* invoke.pipe(Effect.flip);
         yield* invoke.pipe(Effect.flip);
         yield* invoke;
         expect(ids).toHaveLength(2);

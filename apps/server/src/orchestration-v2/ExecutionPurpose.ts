@@ -11,7 +11,7 @@ import {
   type PurposeIntent,
   PurposeSelection,
   purposeScopeLabel,
-  parseTrackingReferenceUrl,
+  trackingReferenceForLink,
   trackingReferenceUrl,
   purposeScopesEqual,
   purposeScopesJoinable,
@@ -80,8 +80,8 @@ export function purposeAfterAgentLink(
   if (change.urls.length !== 1 || (scope.type === "single" && scope.reference.kind === "issue"))
     return scope;
   const url = change.urls[0]!;
-  const reference = parseTrackingReferenceUrl(url);
-  if (reference === null || trackingReferenceUrl(reference) !== url) return scope;
+  const reference = trackingReferenceForLink(url);
+  if (reference === null) return scope;
   return scope.type === "unscoped" || reference.kind === "issue"
     ? { type: "single", reference }
     : scope;

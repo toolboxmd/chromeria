@@ -6,7 +6,11 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import { CurrentRequest, McpRequestReceipts } from "./McpRequestReceipts.ts";
+import {
+  CurrentRequest,
+  linkPurposeCommandPrefix,
+  McpRequestReceipts,
+} from "./McpRequestReceipts.ts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -91,6 +95,7 @@ export const updateAgentLinkPurpose = Effect.fn("Mcp.updateAgentLinkPurpose")(fu
 ) {
   const caller = yield* McpInvocationContext;
   if (caller.client !== undefined || caller.thread?.threadId !== threadId) return;
+  const request = yield* CurrentRequest;
   const update = Effect.gen(function* () {
     const thread = yield* threads.getThreadShell(threadId);
     if (thread === null) return;
@@ -100,7 +105,10 @@ export const updateAgentLinkPurpose = Effect.fn("Mcp.updateAgentLinkPurpose")(fu
     yield* threads.dispatch({
       type: "thread.metadata.update",
       threadId,
-      commandId: CommandId.make(`${yield* newCommandId()}:selection:${selection.revision}`),
+      commandId:
+        request === undefined
+          ? yield* newCommandId()
+          : CommandId.make(`${linkPurposeCommandPrefix(request)}${selection.revision}`),
       purposeSelection: { expectedRevision: selection.revision, scope },
     });
   });

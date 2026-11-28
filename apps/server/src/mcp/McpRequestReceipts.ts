@@ -51,6 +51,9 @@ export interface RequestIdentity {
   readonly clientRequestId: string;
 }
 
+export const linkPurposeCommandPrefix = (request: RequestIdentity) =>
+  `mcp:link-purpose:${request.id}:`;
+
 export class CurrentRequest extends Context.Reference<RequestIdentity | undefined>(
   "t3/mcp/CurrentRequest",
   { defaultValue: () => undefined },
@@ -459,6 +462,16 @@ const make = Effect.gen(function* () {
         yield* sql`INSERT INTO mcp_request_receipts (id,generation,input_digest,state,result_json)
         VALUES (${phase.id},${phase.generation},${phase.inputDigest},${previouslyApplied ? "completed" : "bound"},${previouslyApplied ? json({ value: true }) : null})
         ON CONFLICT DO NOTHING`.pipe(Effect.mapError(unavailable));
+        if (previouslyApplied) {
+          // The command and its accepted receipt commit together. A crash before the
+          // phase finishes must never reapply that command over a later selection.
+          yield* sql`UPDATE mcp_request_receipts SET state='completed', result_json=${json({ value: true })}
+            WHERE id=${phase.id} AND state='bound' AND EXISTS (
+              SELECT 1 FROM orchestration_command_receipts
+              WHERE command_id GLOB ${linkPurposeCommandPrefix(request) + "*"}
+                AND command_type='thread.metadata.update' AND status='accepted'
+            )`.pipe(Effect.mapError(unavailable));
+        }
         return phase;
       },
     ),

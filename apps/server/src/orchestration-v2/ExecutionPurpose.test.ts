@@ -13,6 +13,12 @@ const prUrl = "https://github.com/example/repo/pull/1";
 it.each([
   [unscoped, "link", [issueUrl], issue],
   [unscoped, "link", [prUrl], pr],
+  [
+    unscoped,
+    "link",
+    ["https://github.com:443/example/repo/issues/1"],
+    { type: "single", reference: { ...issue.reference, host: "github.com:443" } },
+  ],
   [unscoped, "link", [prUrl, prUrl + "2"], unscoped],
   [pr, "link", [issueUrl], issue],
   [issue, "link", [issueUrl + "2"], issue],

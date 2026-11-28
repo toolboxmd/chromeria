@@ -11,7 +11,6 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { parseIssueUrl } from "./issueLinks.ts";
 
 /** An outcome's identity. Navigation links and delivery PRs do not change it. */
 export const TrackingReference = Schema.Struct({
@@ -269,19 +268,31 @@ export function trackingReferenceUrl(reference: TrackingReference): string {
   return `https://${reference.host}/${reference.repository}/${reference.kind === "issue" ? "issues" : "pull"}/${reference.number}`;
 }
 
+function trackingReferenceFromPath(host: string, path: string): TrackingReference | null {
+  const match = /^\/([^/]+\/[^/]+)\/(issues|pull)\/([0-9]+)\/?$/u.exec(path);
+  if (!match) return null;
+  const candidate = {
+    host,
+    repository: match[1],
+    kind: match[2] === "issues" ? "issue" : "pr",
+    number: Number(match[3]),
+  };
+  return isTrackingReference(candidate) ? normalizeTrackingReference(candidate) : null;
+}
+
+/** URL normalization can discard part of a stored key, including an explicit default port. */
+export function trackingReferenceForLink(url: string): TrackingReference | null {
+  const match = /^https:\/\/([^/]+)(\/.*)$/u.exec(url);
+  if (!match) return null;
+  const reference = trackingReferenceFromPath(match[1]!, match[2]!);
+  return reference !== null && trackingReferenceUrl(reference) === url ? reference : null;
+}
+
 export function parseTrackingReferenceUrl(url: string): TrackingReference | null {
-  const issue = parseIssueUrl(url);
-  if (issue !== null) {
-    const candidate = { ...issue, kind: "issue" };
-    return isTrackingReference(candidate) ? normalizeTrackingReference(candidate) : null;
-  }
   try {
     const parsed = new URL(url.trim());
-    if (!/^\/[^/]+\/[^/]+\/pull\/[0-9]+\/?$/u.test(parsed.pathname)) return null;
-    parsed.pathname = parsed.pathname.replace("/pull/", "/issues/");
-    const pr = parseIssueUrl(parsed.href);
-    const candidate = pr === null ? null : { ...pr, kind: "pr" };
-    return isTrackingReference(candidate) ? normalizeTrackingReference(candidate) : null;
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    return trackingReferenceFromPath(parsed.host, parsed.pathname);
   } catch {
     return null;
   }
