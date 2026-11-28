@@ -308,6 +308,7 @@ it.effect.each([
   { row: "cut and its continuation failed", settles: true },
   { row: "cut and then stopped", settles: true },
   { row: "not cut", settles: true },
+  { row: "not cut but owed a provider-exit note", settles: true },
 ] as const)(
   "automatic settlement of a thread whose current run is $row settles: $settles",
   ({ row, settles }) => {
@@ -375,6 +376,38 @@ it.effect.each([
         });
       if (row === "not cut") {
         yield* complete(source);
+      } else if (row === "not cut but owed a provider-exit note") {
+        // A provider exit that stopped awaited work reuses the continuation's effect id.
+        yield* complete(source);
+        yield* sink.writeWithEffects({
+          events: [
+            {
+              id: EventId.make(`${name}:background-work-cancelled`),
+              type: "run.background-work-cancelled",
+              threadId,
+              runId: source.id,
+              occurredAt: now,
+              payload: {
+                runId: source.id,
+                restartCancelledBackgroundWork: [
+                  { kind: "monitor", id: "lost", label: "Awaited work", awaited: true },
+                ],
+              },
+            },
+          ],
+          effects: [
+            {
+              id: `effect:restart-continuation:${source.id}`,
+              commandId: CommandId.make(`command:provider-exit-continuation:${source.id}`),
+              threadId,
+              request: {
+                type: "provider-runtime.continue",
+                sourceRunId: source.id,
+                cause: "provider_exit",
+              },
+            },
+          ],
+        });
       } else {
         const commandId = CommandId.make(`command:runtime-reconcile:${name}`);
         const effectId = `effect:restart-continuation:${source.id}`;

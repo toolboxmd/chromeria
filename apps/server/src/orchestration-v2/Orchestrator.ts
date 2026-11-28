@@ -19337,11 +19337,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const { runs } = yield* loadProjectionForCommand(command, ["runs"]);
         const latest = latestExecutedRun(runs);
         // A restart continuation still owed resumes here, and it declines in a settled thread.
-        // Explicit Stop of that run gives the continuation up.
+        // Explicit Stop of that run gives the continuation up. A provider-exit note shares the
+        // effect id without a restart cut and settles as before.
         const tail = latest === null ? undefined : restartChainTail(runs, latest);
         if (
           tail !== undefined &&
-          tail.restartCut?.continuation !== "declined" &&
+          tail.restartCut?.continuation === "scheduled" &&
           (yield* awaitsRestartContinuation(tail).pipe(mapDispatchError(command))) &&
           !(yield* stopReachedRun(command, command.threadId, tail.id))
         ) {
