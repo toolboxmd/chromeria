@@ -96,6 +96,8 @@ const laptop = descriptorOf("routing-laptop", "Laptop");
 const box = descriptorOf("routing-box", "Box");
 const threadId = ThreadId.make("routing-thread");
 const projectId = ProjectId.make("routing-project");
+const issueKey = { host: "github.com", repository: "toolboxmd/chromeria", number: 302 };
+const issueUrl = "https://github.com/toolboxmd/chromeria/issues/302";
 const capabilities = new Set<Invocation.McpCapability>([
   "orchestration",
   "preview",
@@ -250,20 +252,8 @@ const makeFixture = (realHtml = false) =>
         }),
         Layer.mock(IssueLinks.IssueLinks)({
           forThread: () => record("issue-list", []),
-          link: (input) =>
-            record(
-              "issue-link",
-              {
-                alreadyLinked: false,
-                link: {
-                  host: "github.com",
-                  repository: "toolboxmd/chromeria",
-                  number: 302,
-                  url: "https://github.com/toolboxmd/chromeria/issues/302",
-                },
-              } as never,
-              input,
-            ),
+          resolveTarget: () => Effect.succeed({ ...issueKey, url: issueUrl }),
+          link: (input) => record("issue-link", { alreadyLinked: false, link: issueKey }, input),
         }),
         Layer.mock(SpectrumLaunch.SpectrumLaunchService)({
           register: (input) =>
@@ -287,20 +277,25 @@ const makeFixture = (realHtml = false) =>
         Layer.mock(SecretStore.ServerSecretStore)({
           getOrCreateRandom: () => record("attachment-prepare", new Uint8Array(32).fill(7)),
         }),
-        Layer.mock(ThreadManagement.ThreadManagementService)({
-          getThreadShell: (id) =>
-            id !== threadId
-              ? Effect.succeed(null)
-              : environmentId === laptop.environmentId
-                ? Effect.succeed({ ...liveThreadShell(threadId), projectId })
-                : shell,
-          getProjectThreadRecords: () => projection as never,
-          getMessagesById: () => Effect.succeed(new Map()),
-          listActiveShellIndex: () => Effect.succeed([]),
-          stopWorkflow: (input) => record("workflow-stop", undefined, input),
-          dispatch: (command) =>
-            record(command.type, { sequence: 7, storedEvents: [] } as never, command),
-        }),
+        Layer.unwrap(
+          Effect.map(ThreadCommandExecutor.ThreadCommandExecutor, ({ withLinkLock }) =>
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              withAgentLinkLock: withLinkLock,
+              getThreadShell: (id) =>
+                id !== threadId
+                  ? Effect.succeed(null)
+                  : environmentId === laptop.environmentId
+                    ? Effect.succeed({ ...liveThreadShell(threadId), projectId })
+                    : shell,
+              getProjectThreadRecords: () => projection as never,
+              getMessagesById: () => Effect.succeed(new Map()),
+              listActiveShellIndex: () => Effect.succeed([]),
+              stopWorkflow: (input) => record("workflow-stop", undefined, input),
+              dispatch: (command) =>
+                record(command.type, { sequence: 7, storedEvents: [] } as never, command),
+            }),
+          ),
+        ).pipe(Layer.provide(ThreadCommandExecutor.layer)),
         Layer.mock(ThreadSearch.ThreadSearch)({
           search: (input) => record("search", { matches: [] }, input),
           searchThreads: (input) => record("search", { matches: [] }, input),
@@ -599,7 +594,7 @@ const cases = [
   {
     group: "Issue links",
     name: "link_issue",
-    args: { url: "https://github.com/toolboxmd/chromeria/issues/302" },
+    args: { url: issueUrl },
     operation: "issue-link",
     context: true,
   },
