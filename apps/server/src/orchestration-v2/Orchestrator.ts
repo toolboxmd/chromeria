@@ -901,6 +901,7 @@ function delegatedTasksStopEffect(command: {
 const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 /** How long automatic settlement waits for a queued turn to start. */
 export const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
+const RUNTIME_RECONCILE_COMMAND_PREFIX = "command:runtime-reconcile:";
 
 /** The newest run of a restart continuation chain; a second restart can cut a successor. */
 function restartChainTail(
@@ -17843,8 +17844,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
 
   // A start failure is published before its completion reaction persists the retry, and that
-  // reaction has no deadline, so the same retry decision holds settlement until it does. Only
-  // this process's reaction stream can still write it, so an earlier failure is not owed.
+  // reaction has no deadline, so the same retry decision holds settlement until it does. Only a
+  // failure this process's reaction stream admits can still get one; an earlier one is not owed.
   const restartContinuationOwed = Effect.fn("Orchestrator.restartContinuationOwed")(function* (
     run: OrchestrationV2Run,
     runs: ReadonlyArray<OrchestrationV2Run>,
@@ -17852,13 +17853,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const intent = yield* effectOutbox.get(`effect:restart-continuation:${run.id}`);
     if (Option.isSome(intent))
       return intent.value.status === "pending" || intent.value.status === "running";
-    if (
-      run.status !== "failed" ||
-      run.restartContinuationOfRunId === undefined ||
-      run.completedAt === null ||
-      DateTime.toEpochMillis(run.completedAt) < DateTime.toEpochMillis(runReactionsSince)
-    )
-      return false;
+    if (run.status !== "failed" || run.restartContinuationOfRunId === undefined) return false;
+    const admitted = yield* forkSql<{ readonly found: number }>`
+      SELECT 1 AS found FROM orchestration_events
+        INDEXED BY idx_orchestration_events_agent_stream_sequence
+      WHERE stream_id = ${run.threadId}
+        AND sequence > ${terminalEventsAfterSequence}
+        AND application_event_version = 2
+        AND aggregate_kind = 'thread'
+        AND event_type = 'run.updated'
+        AND json_extract(payload_json, '$.id') = ${run.id}
+        AND json_extract(payload_json, '$.status') = 'failed'
+        AND substr(coalesce(command_id, ''), 1, ${RUNTIME_RECONCILE_COMMAND_PREFIX.length}) !=
+          ${RUNTIME_RECONCILE_COMMAND_PREFIX}
+      LIMIT 1`;
+    if (admitted.length === 0) return false;
     const records = yield* projectionStore.getThreadRecords(
       run.threadId,
       ["providerTurns", "turnItems"],
@@ -20968,7 +20977,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const threadReactions = yield* KeyedLock.makeRunner<ThreadId>();
 
   // Projections already contain historical terminals; replaying them delays startup queue promotion with database size.
-  const runReactionsSince = yield* DateTime.now;
   const terminalEventsAfterSequence = yield* eventSink.latestSequence().pipe(Effect.orDie);
   // Filter run updates before buffering so blocked queue promotion does not retain unrelated tool bodies.
   yield* eventSink
@@ -20977,7 +20985,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       Stream.filter(
         (stored) =>
           stored.event.type === "run.updated" &&
-          (!String(stored.commandId).startsWith("command:runtime-reconcile:") ||
+          (!String(stored.commandId).startsWith(RUNTIME_RECONCILE_COMMAND_PREFIX) ||
             (stored.event.payload.delegatedTaskId !== undefined &&
               stored.event.payload.status === "queued" &&
               stored.event.payload.queueHeld === true)) &&

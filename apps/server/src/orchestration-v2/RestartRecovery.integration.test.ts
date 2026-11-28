@@ -310,7 +310,7 @@ it.effect.each([
   { row: "cut and its successor cut again before it started", settles: false },
   { row: "cut and its successor failed to start", settles: false },
   { row: "cut and its successor failed to start for good", settles: true },
-  { row: "cut and its successor failed to start before this server started", settles: true },
+  { row: "cut and its successor failed to start under start-up recovery", settles: true },
   { row: "cut and its continuation declined", settles: true },
   { row: "cut and its continuation failed", settles: true },
   { row: "cut and then stopped", settles: true },
@@ -460,14 +460,17 @@ it.effect.each([
               ],
             });
           } else {
-            // The recovery command prefix skips the completion reaction, so settlement runs
-            // between the published failure and its persisted retry.
-            const failedAt =
-              row === "cut and its successor failed to start before this server started"
-                ? DateTime.subtract(now, { minutes: 1 })
-                : now;
+            // Start-up recovery's command prefix keeps the failure from the completion reaction,
+            // so no retry is ever written. An ordinary failure is the reaction's to answer,
+            // whichever of it and settlement takes the thread lock first, even when a clock
+            // corrected backwards dates it before this server started.
+            const recovered =
+              row === "cut and its successor failed to start under start-up recovery";
+            const failedAt = recovered ? now : DateTime.subtract(now, { minutes: 1 });
             yield* sink.write({
-              commandId: CommandId.make(`command:runtime-reconcile:${name}:failed`),
+              commandId: CommandId.make(
+                recovered ? `command:runtime-reconcile:${name}:failed` : `${name}:failed`,
+              ),
               events: [
                 {
                   id: EventId.make(`${successor.id}:failed`),
@@ -513,14 +516,15 @@ it.effect.each([
                   : []),
               ],
             });
-            assert.isTrue(
-              Option.isNone(
-                yield* (yield* EffectOutbox.EffectOutboxV2).get(
-                  `effect:restart-continuation:${successor.id}`,
-                ),
-              ),
-            );
-            // That reaction has no deadline while this server runs.
+            const retryId = `effect:restart-continuation:${successor.id}`;
+            if (recovered)
+              assert.isTrue(
+                Option.isNone(yield* (yield* EffectOutbox.EffectOutboxV2).get(retryId)),
+              );
+            // Whether or not the reaction has written its retry yet, settlement must find it owed.
+            else
+              yield* sql`DELETE FROM orchestration_v2_effect_outbox WHERE effect_id = ${retryId}`;
+            // The reaction has no deadline while this server runs.
             if (row === "cut and its successor failed to start")
               yield* TestClock.adjust("3 minutes");
           }
@@ -552,6 +556,8 @@ it.effect.each([
         })
         .pipe(Effect.exit);
       assert.equal(exit._tag, settles ? "Success" : "Failure");
+      if (exit._tag === "Failure")
+        assert.include(String(exit.cause), "has a restart continuation that may still start");
       assert.equal(
         (yield* orchestrator.getThreadProjection(threadId)).thread.settledOverride,
         settles ? "settled" : null,
