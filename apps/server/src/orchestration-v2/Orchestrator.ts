@@ -901,6 +901,25 @@ function delegatedTasksStopEffect(command: {
 const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 /** How long automatic settlement waits for a queued turn to start. */
 export const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
+
+/** The newest run of a restart continuation chain; a second restart can cut a successor. */
+function restartChainTail(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  run: OrchestrationV2Run,
+): OrchestrationV2Run {
+  const seen = new Set<RunId>();
+  let current = run;
+  while (!seen.has(current.id)) {
+    seen.add(current.id);
+    const sourceId = current.id;
+    const next = runs
+      .filter((candidate) => candidate.restartContinuationOfRunId === sourceId)
+      .toSorted((a, b) => b.ordinal - a.ordinal)[0];
+    if (next === undefined) break;
+    current = next;
+  }
+  return current;
+}
 const RUNTIME_REQUEST_DELIVERY_FAILED_MESSAGE =
   "T3 Code could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again.";
 
@@ -17823,6 +17842,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
+  // A start failure is published before its completion reaction persists the retry.
+  const restartContinuationOwed = Effect.fn("Orchestrator.restartContinuationOwed")(function* (
+    run: OrchestrationV2Run,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const intent = yield* effectOutbox.get(`effect:restart-continuation:${run.id}`);
+    if (Option.isSome(intent))
+      return intent.value.status === "pending" || intent.value.status === "running";
+    if (
+      run.status !== "failed" ||
+      run.completedAt === null ||
+      Math.abs(
+        DateTime.toEpochMillis(yield* DateTime.now) - DateTime.toEpochMillis(run.completedAt),
+      ) >= QUEUED_TURN_START_GRACE_MS
+    )
+      return false;
+    const records = yield* projectionStore.getThreadRecords(
+      run.threadId,
+      ["providerTurns", "turnItems"],
+      { turnItemTypes: ["error"], turnItemRunIds: [run.id] },
+    );
+    return continuationStartRetryDelayMs(run, { runs, ...records }) !== undefined;
+  });
+
   const childAwaitsRestartContinuation = (
     runs: ReadonlyArray<OrchestrationV2Run>,
     resultRun: OrchestrationV2Run,
@@ -19319,14 +19362,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // first would cancel an automatic wake it was about to start.
         const { runs } = yield* loadProjectionForCommand(command, ["runs"]);
         const latest = latestExecutedRun(runs);
-        // A restart-cut run whose continuation is still owed resumes here, and the continuation
-        // declines in a settled thread. An explicit Stop of that run gives up the continuation.
+        // A restart continuation still owed resumes here, and it declines in a settled thread.
+        // Explicit Stop of that run gives the continuation up.
+        const tail = latest === null ? undefined : restartChainTail(runs, latest);
         if (
-          latest !== null &&
-          latest.restartCut?.continuation !== "declined" &&
-          !runs.some((run) => run.restartContinuationOfRunId === latest.id) &&
-          (yield* awaitsRestartContinuation(latest).pipe(mapDispatchError(command))) &&
-          !(yield* stopReachedRun(command, command.threadId, latest.id))
+          tail !== undefined &&
+          tail.restartCut?.continuation !== "declined" &&
+          (yield* restartContinuationOwed(tail, runs).pipe(mapDispatchError(command))) &&
+          !(yield* stopReachedRun(command, command.threadId, tail.id))
         ) {
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,

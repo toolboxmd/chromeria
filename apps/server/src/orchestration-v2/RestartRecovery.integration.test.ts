@@ -14,6 +14,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderThread,
 } from "@t3tools/contracts";
@@ -22,6 +23,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -40,6 +42,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { GrokProviderCapabilitiesV2 } from "@t3tools/provider-grok/testing";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -303,6 +306,9 @@ it.effect.each(["none", "restart-cut", "user-stop"] as const)(
 it.effect.each([
   { row: "cut with its continuation owed", settles: false },
   { row: "cut and continued by a successor", settles: true },
+  { row: "cut and its successor cut again before it started", settles: false },
+  { row: "cut and its successor failed to start", settles: false },
+  { row: "cut and its successor failed to start for good", settles: true },
   { row: "cut and its continuation declined", settles: true },
   { row: "cut and its continuation failed", settles: true },
   { row: "cut and then stopped", settles: true },
@@ -409,14 +415,106 @@ it.effect.each([
         });
         const effectStatus = (status: "running" | "succeeded" | "failed") =>
           sql`UPDATE orchestration_v2_effect_outbox SET status = ${status} WHERE effect_id = ${effectId}`;
-        if (row === "cut and continued by a successor") {
+        if (row.startsWith("cut and continued") || row.startsWith("cut and its successor")) {
           yield* continueRestartedRun({ threadId, sourceRunId: source.id });
           yield* effectStatus("succeeded");
           const successors = (yield* orchestrator.getThreadProjection(threadId)).runs.filter(
             (run) => run.restartContinuationOfRunId === source.id,
           );
           assert.lengthOf(successors, 1);
-          yield* complete(successors[0]!);
+          const successor = successors[0]!;
+          if (row === "cut and continued by a successor") {
+            yield* complete(successor);
+          } else if (row === "cut and its successor cut again before it started") {
+            const secondCut = CommandId.make(`command:runtime-reconcile:${name}:second`);
+            yield* sink.commitCommand({
+              commandId: secondCut,
+              threadId,
+              commandType: "provider-runtime.reconcile",
+              acceptedAt: now,
+              events: [
+                {
+                  id: EventId.make(`${name}:second-cut`),
+                  type: "run.updated",
+                  threadId,
+                  runId: successor.id,
+                  occurredAt: now,
+                  payload: {
+                    ...successor,
+                    status: "cancelled",
+                    startedAt: null,
+                    completedAt: now,
+                    restartCut: { continuation: "scheduled", cutAt: now },
+                  },
+                },
+              ],
+              effects: [
+                {
+                  id: `effect:restart-continuation:${successor.id}`,
+                  commandId: secondCut,
+                  threadId,
+                  request: { type: "provider-runtime.continue", sourceRunId: successor.id },
+                },
+              ],
+            });
+          } else {
+            // The recovery command prefix skips the completion reaction, so settlement runs
+            // between the published failure and its persisted retry.
+            yield* sink.write({
+              commandId: CommandId.make(`command:runtime-reconcile:${name}:failed`),
+              events: [
+                {
+                  id: EventId.make(`${successor.id}:failed`),
+                  type: "run.updated",
+                  threadId,
+                  runId: successor.id,
+                  occurredAt: now,
+                  payload: { ...successor, status: "failed", completedAt: now },
+                },
+                ...(row === "cut and its successor failed to start for good"
+                  ? [
+                      {
+                        id: EventId.make(`${successor.id}:usage-limit`),
+                        type: "turn-item.updated" as const,
+                        threadId,
+                        occurredAt: now,
+                        payload: {
+                          id: TurnItemId.make(`${successor.id}:usage-limit`),
+                          type: "error" as const,
+                          threadId,
+                          runId: successor.id,
+                          nodeId: successor.rootNodeId,
+                          providerThreadId: null,
+                          providerTurnId: null,
+                          nativeItemRef: null,
+                          parentItemId: null,
+                          ordinal: 1,
+                          status: "failed" as const,
+                          title: "Usage limit reached",
+                          startedAt: now,
+                          completedAt: now,
+                          updatedAt: now,
+                          failure: {
+                            class: "usage_limit" as const,
+                            message: "Plan limit reached.",
+                            code: "usageLimitExceeded",
+                            retryable: null,
+                            resetAt: null,
+                          },
+                        },
+                      },
+                    ]
+                  : []),
+              ],
+            });
+            assert.isTrue(
+              Option.isNone(
+                yield* (yield* EffectOutbox.EffectOutboxV2).get(
+                  `effect:restart-continuation:${successor.id}`,
+                ),
+              ),
+            );
+          }
         } else if (row === "cut and its continuation declined") {
           yield* orchestrator.recordRestartCutDecline(
             threadId,

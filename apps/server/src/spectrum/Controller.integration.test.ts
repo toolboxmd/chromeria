@@ -317,10 +317,13 @@ it.effect(
           answer,
         );
       assert.include(transcript, `[White]\nsynthesis ${state.white!.threadId}`);
+      const synthesis = `synthesis ${state.white!.threadId}`;
+      assert.include(current.report!.text, synthesis);
       const caller = yield* projections.getThreadRecords(input.callerThreadId, ["messages"]);
-      assert.lengthOf(
-        caller.messages.filter((message) => message.id === current.report!.messageId),
-        1,
+      const reports = caller.messages.filter((message) => message.text.includes(synthesis));
+      assert.deepStrictEqual(
+        reports.map((message) => message.id),
+        [current.report!.messageId],
       );
     }).pipe(Effect.provide(runtime)),
 );
