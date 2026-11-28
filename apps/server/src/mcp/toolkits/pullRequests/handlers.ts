@@ -7,7 +7,8 @@ import {
   resolveKeyedLinkTarget,
   withAgentLinkLock,
 } from "../../agentLinkPurpose.ts";
-import { CurrentRequest, requestDigest } from "../../McpRequestReceipts.ts";
+import { AgentBatchUnlinkState } from "../../../orchestration-v2/selectedPrRemoval.ts";
+import { CurrentRequest } from "../../McpRequestReceipts.ts";
 import {
   CommandId,
   NonNegativeInt,
@@ -204,11 +205,6 @@ function prPurposeUrls(
 ) {
   return trackingReferenceUrl({ ...key, kind: "pr" }) === storedUrl ? [storedUrl] : [];
 }
-
-const prRemovalPrefix = (threadId: ThreadId, revision: number) =>
-  `mcp:pr-unlink:${requestDigest([threadId, revision])}:`;
-
-const removalUrlPrefix = (prefix: string, url: string) => `${prefix}${requestDigest(url)}:`;
 
 function entryOf(
   link: ThreadPullRequestLink,
@@ -1015,27 +1011,15 @@ const make = Effect.gen(function* () {
           selection.scope.type === "single" && selection.scope.reference.kind === "pr"
             ? selection.scope.reference
             : undefined;
-        let removalPrefix: string | undefined;
-        const removedUrl = stored?.url ?? target.url;
-        let urls = prPurposeUrls(target, removedUrl);
-        if (
-          !request &&
+        const previous =
+          !isLinked &&
           !caller.client &&
           caller.thread?.threadId === thread.id &&
           selected &&
           threadPullRequestKeysEqual(selected, target)
-        ) {
-          const prefix = prRemovalPrefix(thread.id, selection.revision);
-          if (isLinked) {
-            removalPrefix = removalUrlPrefix(prefix, removedUrl) + "single:";
-          } else {
-            const last = yield* (yield* linkReceipts).latestPrRemoval(prefix);
-            if (last !== undefined) {
-              const url = trackingReferenceUrl(selected);
-              urls = last.startsWith(removalUrlPrefix(prefix, url)) ? [url] : [];
-            }
-          }
-        }
+            ? yield* (yield* linkReceipts).latestPrRemoval(thread.id, selection.revision)
+            : undefined;
+        const urls = prPurposeUrls(target, stored?.url ?? previous?.url ?? target.url);
         const change = { type: "unlink" as const, urls };
         const updatePurpose = updateAgentLinkPurpose(engine, thread.id, change);
         if (request === undefined && !isLinked && !hasDelivery) {
@@ -1047,8 +1031,7 @@ const make = Effect.gen(function* () {
             wasLinked: false,
           };
         }
-        const baseId = yield* commandId("mcp-pr-unlink", thread.id);
-        const id = removalPrefix === undefined ? baseId : CommandId.make(removalPrefix + baseId);
+        const id = yield* commandId("mcp-pr-unlink", thread.id);
         const replay =
           request !== undefined && (yield* (yield* ThreadManagementService).hasReceipt(id));
         const phase = yield* resumeLinkPurpose(thread.id, replay, change);
@@ -1063,7 +1046,7 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.catchCause(dispatchFailure(PullRequestUnlinkFailedError)));
         if (phase.pending) {
-          if (!replay || !isLinked) {
+          if (!replay || (!isLinked && (previous === undefined || urls.length > 0))) {
             yield* updateAgentLinkPurpose(
               engine,
               thread.id,
@@ -1103,35 +1086,33 @@ const make = Effect.gen(function* () {
           selection.scope.reference.kind === "pr"
             ? selection.scope.reference
             : undefined;
-        const prefix = prRemovalPrefix(thread.id, selection.revision);
         const urls = matching.flatMap((link) => prPurposeUrls(link, link.url));
         if (selected && !visible.some((link) => threadPullRequestKeysEqual(link, selected))) {
-          const url = trackingReferenceUrl(selected);
-          const latest = yield* (yield* linkReceipts).latestPrRemoval(prefix);
-          if (
-            latest &&
-            input.states.some((state) =>
-              latest.startsWith(removalUrlPrefix(prefix, url) + state + ":"),
-            )
-          ) {
-            urls.push(url);
+          const latest = yield* (yield* linkReceipts).latestPrRemoval(
+            thread.id,
+            selection.revision,
+          );
+          if (latest?.batchState && input.states.includes(latest.batchState)) {
+            urls.push(...prPurposeUrls(selected, latest.url));
           }
         }
-        yield* Effect.forEach(matching, ({ host, repository, number, state, url }) =>
+        yield* Effect.forEach(matching, ({ host, repository, number, state }) =>
           Effect.gen(function* () {
             const id = yield* commandId("mcp-pr-unlink", thread.id);
             const removesSelection =
               selected && threadPullRequestKeysEqual(selected, { host, repository, number });
-            yield* engine.dispatch({
-              type: "thread.pull-request.unlink",
-              commandId: removesSelection
-                ? CommandId.make(`${removalUrlPrefix(prefix, url)}${state}:${id}`)
-                : id,
-              threadId: thread.id,
-              host,
-              repository,
-              number,
-            });
+            yield* engine
+              .dispatch({
+                type: "thread.pull-request.unlink",
+                commandId: id,
+                threadId: thread.id,
+                host,
+                repository,
+                number,
+              })
+              .pipe(
+                Effect.provideService(AgentBatchUnlinkState, removesSelection ? state : undefined),
+              );
           }).pipe(Effect.catchCause(dispatchFailure(PullRequestUnlinkFailedError))),
         );
         yield* updateAgentLinkPurpose(engine, thread.id, {

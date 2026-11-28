@@ -3331,6 +3331,7 @@ sources and reasons.
   "newFiles": [
     "apps/mobile/src/features/threads/ExecutionPurposePicker.tsx",
     "apps/server/src/mcp/agentLinkPurpose.ts",
+    "apps/server/src/orchestration-v2/selectedPrRemoval.ts",
     "apps/server/src/orchestration-v2/ExecutionPurpose.test.ts",
     "apps/server/src/orchestration-v2/ExecutionPurpose.integration.test.ts",
     "apps/server/src/orchestration-v2/ExecutionPurpose.ts",
