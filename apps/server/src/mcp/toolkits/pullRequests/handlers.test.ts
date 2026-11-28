@@ -44,7 +44,12 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpClientInput from "../../McpClientInput.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { threadPullRequestKeysEqual } from "../../../sourceControl/threadPullRequests.ts";
-import { McpRequestReceipts } from "../../McpRequestReceipts.ts";
+import * as Sqlite from "../../../persistence/Sqlite.ts";
+import {
+  CurrentRequest,
+  layer as receiptLayer,
+  McpRequestReceipts,
+} from "../../McpRequestReceipts.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { ThreadManagementService } from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
@@ -151,6 +156,7 @@ function makeLink(
 }
 
 interface HarnessOptions {
+  readonly receipts?: McpRequestReceipts["Service"];
   readonly thread?: PullRequestTestThread | null;
   readonly priorCommands?: ReadonlyArray<OrchestrationCommand>;
   readonly purposeSelection?: OrchestrationV2ThreadShell["purposeSelection"];
@@ -254,17 +260,24 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     Layer.mock(GitManager.GitManager)(options.git ?? {}),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
     ServerSettings.layerTest({}, options.managedPolicy),
-    Layer.mock(McpRequestReceipts)({
-      latestPrRemoval: (prefix) =>
-        Effect.succeed(
-          options.priorCommands?.findLast(
-            (command) =>
-              command.type === "thread.pull-request.unlink" && command.commandId.startsWith(prefix),
-          )?.commandId,
-        ),
-    }),
+    options.receipts
+      ? Layer.succeed(McpRequestReceipts, options.receipts)
+      : Layer.mock(McpRequestReceipts)({
+          latestPrRemoval: (prefix) =>
+            Effect.succeed(
+              options.priorCommands?.findLast(
+                (command) =>
+                  command.type === "thread.pull-request.unlink" &&
+                  command.commandId.startsWith(prefix),
+              )?.commandId,
+            ),
+        }),
     Layer.mock(ThreadManagementService)({
-      getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+      getThreadShell: (id) =>
+        Effect.succeed({
+          ...McpToolAccessTestkit.liveThreadShell(id),
+          ...(options.purposeSelection ? { purposeSelection: options.purposeSelection } : {}),
+        }),
       withAgentLinkLock: (_id, effect) => effect,
       hasReceipt: (id) =>
         Effect.succeed(options.priorCommands?.some((command) => command.commandId === id) ?? false),
@@ -630,6 +643,48 @@ describe("pull request toolkit handlers", () => {
         },
       ]);
     }),
+  );
+
+  it.effect("a keyed unlink uses the URL present when removal is accepted", () =>
+    Effect.gen(function* () {
+      const receipts = yield* McpRequestReceipts;
+      const url = "https://github.com/t3tools/t3code/pull/5";
+      const scope = invocation(["pull-requests"]);
+      const key = yield* receipts.identify(scope, "unlink_pull_request", { url }, "remove-five");
+      const purposeSelection = {
+        revision: 1,
+        scope: {
+          type: "single",
+          reference: { kind: "pr", host: "github.com", repository: "t3tools/t3code", number: 5 },
+        },
+      } as const;
+      const interrupted = yield* makeHarness({
+        receipts,
+        purposeSelection,
+        reject: (command) =>
+          command.type === "thread.pull-request.unlink" ? "stopped before dispatch" : null,
+      });
+      yield* interrupted
+        .call("unlink_pull_request", { url })
+        .pipe(Effect.provideService(CurrentRequest, key), Effect.flip);
+      const retry = yield* makeHarness({
+        receipts,
+        purposeSelection,
+        thread: makeThread([makeLink(5, { url: url + "/files" })]),
+      });
+      yield* retry
+        .call("unlink_pull_request", { url })
+        .pipe(Effect.provideService(CurrentRequest, key));
+      expect(yield* Ref.get(retry.commands)).toMatchObject([
+        { type: "thread.pull-request.unlink", number: 5 },
+      ]);
+    }).pipe(
+      Effect.provide(
+        receiptLayer.pipe(
+          Layer.provide(Layer.merge(Sqlite.layerMemory, SecureRandom.layerWebCrypto)),
+        ),
+      ),
+    ),
   );
 
   it.effect(

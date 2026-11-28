@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import {
   CurrentRequest,
   linkPurposeCommandPrefix,
+  type LinkPurposeAttempt,
   McpRequestReceipts,
 } from "./McpRequestReceipts.ts";
 import * as Option from "effect/Option";
@@ -80,25 +81,29 @@ export const resumeLinkPurpose = Effect.fn("Mcp.resumeLinkPurpose")(function* (
   const request = yield* CurrentRequest;
   const caller = yield* McpInvocationContext;
   if (!request || caller.client !== undefined || caller.thread?.threadId !== threadId)
-    return { pending: true, finish: Effect.void };
+    return { pending: true, finish: Effect.void, unlinkUrl: null };
   const owner = yield* linkReceipts;
-  let initiallyComplete = previouslyApplied;
+  let attempt: LinkPurposeAttempt = { type: "replay" };
   if (!previouslyApplied) {
     const thread = yield* (yield* ThreadManagementService)
       .getThreadShell(threadId)
       .pipe(Effect.mapError(purposeFailure));
     const scope = purposeSelectionOf(thread ?? {}).scope;
     // A competing writer can supply the retained PR URL during dispatch.
-    initiallyComplete =
-      change === "link-pr"
-        ? scope.type === "single"
-        : purposeScopesEqual(scope, purposeAfterAgentLink(scope, change));
+    attempt = {
+      type: "apply",
+      needsPurpose:
+        change === "link-pr"
+          ? scope.type === "unscoped"
+          : !purposeScopesEqual(scope, purposeAfterAgentLink(scope, change)),
+      unlinkUrl: change !== "link-pr" && change.type === "unlink" ? change.urls[0] : undefined,
+    };
   }
-  const phase = yield* owner.linkPurposePhase(request, initiallyComplete);
-  const completed = yield* owner.replay(phase);
+  const phase = yield* owner.linkPurposePhase(request, attempt);
   return {
-    pending: Option.isNone(completed),
-    finish: owner.sqlMutation(phase, Effect.succeed(true)),
+    pending: phase.pending,
+    unlinkUrl: phase.unlinkUrl,
+    finish: owner.sqlMutation(phase.identity, Effect.succeed(true)),
   };
 });
 

@@ -989,17 +989,10 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const thread = yield* requireThread(PullRequestUnlinkFailedError, input.threadId);
         const project = yield* projectOf(thread, PullRequestUnlinkFailedError);
-        const target = yield* resolveKeyedLinkTarget(
-          thread.id,
-          resolveTarget(input, project).pipe(
-            Effect.map((target) => ({
-              ...target,
-              url: linkedTarget(thread, target)?.url ?? target.url,
-            })),
-          ),
-        );
+        const target = yield* resolveKeyedLinkTarget(thread.id, resolveTarget(input, project));
         const request = yield* negotiatedRequest;
-        const isLinked = linkedTarget(thread, target) !== undefined;
+        const stored = linkedTarget(thread, target);
+        const isLinked = stored !== undefined;
         const hasDelivery =
           thread.purposeDeliveries?.some((entry) =>
             threadPullRequestKeysEqual(entry.pullRequest, target),
@@ -1011,7 +1004,8 @@ const make = Effect.gen(function* () {
             ? selection.scope.reference
             : undefined;
         let removalPrefix: string | undefined;
-        let urls = [target.url];
+        const removedUrl = stored?.url ?? target.url;
+        let urls = [removedUrl];
         if (
           !request &&
           !caller.client &&
@@ -1021,7 +1015,7 @@ const make = Effect.gen(function* () {
         ) {
           const prefix = `mcp:pr-unlink:${requestDigest([thread.id, selection.revision])}:`;
           if (isLinked) {
-            removalPrefix = `${prefix}${requestDigest(target.url)}:`;
+            removalPrefix = `${prefix}${requestDigest(removedUrl)}:`;
           } else {
             const last = yield* (yield* linkReceipts).latestPrRemoval(prefix);
             if (last !== undefined) {
@@ -1057,7 +1051,13 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.catchCause(dispatchFailure(PullRequestUnlinkFailedError)));
         if (phase.pending) {
-          if (!replay || !isLinked) yield* updatePurpose;
+          if (!replay || !isLinked) {
+            yield* updateAgentLinkPurpose(
+              engine,
+              thread.id,
+              phase.unlinkUrl === null ? change : { type: "unlink", urls: [phase.unlinkUrl] },
+            );
+          }
           yield* phase.finish;
         }
         return request === undefined
