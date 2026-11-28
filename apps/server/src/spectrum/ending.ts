@@ -54,12 +54,22 @@ type Said = { readonly id: string; readonly text: string };
  * Who said an entry, from the member thread its slot's command id names; labels can hold any
  * text, so the entry text cannot tell. An entry no member claims counts as its own speaker.
  */
-function speakerOf(state: SpectrumState, entry: Said): string {
-  const claims = membersOf(state)
-    .map((member) => member.threadId)
-    .filter((threadId) => entry.id.includes(`:${threadId}:start`))
-    .sort((a, b) => b.length - a.length);
-  return claims[0] ?? entry.id;
+function speakerOf(state: SpectrumState, entry: Said) {
+  const [member] = membersOf(state)
+    .filter((candidate) => entry.id.includes(`:${candidate.threadId}:start`))
+    .sort((a, b) => b.threadId.length - a.threadId.length);
+  return member === undefined
+    ? { speaker: entry.id, label: undefined }
+    : { speaker: member.threadId, label: member.label };
+}
+
+/** Cuts an entry to `room`; a long label shrinks first so the room goes to the answer. */
+function cutTo(entry: { readonly label: string | undefined; readonly text: string }, room: number) {
+  const prefix = entry.label === undefined ? "" : `[${entry.label}]\n`;
+  const labelled = prefix.length > 0 && entry.text.startsWith(prefix);
+  const head = labelled ? `[${named(entry.label!)}]\n` : "";
+  const body = labelled ? entry.text.slice(prefix.length) : entry.text;
+  return `${head}${body.slice(0, Math.max(0, room - head.length - CUT.length))}${CUT}`;
 }
 
 /**
@@ -69,7 +79,11 @@ function speakerOf(state: SpectrumState, entry: Said): string {
  */
 function withTranscript(
   header: string,
-  entries: ReadonlyArray<{ readonly speaker: string; readonly text: string }>,
+  entries: ReadonlyArray<{
+    readonly speaker: string;
+    readonly label: string | undefined;
+    readonly text: string;
+  }>,
 ): string {
   const said = entries.map((entry) => entry.text);
   const compose = (kept: ReadonlyArray<string>, omitted: number, cut: number) =>
@@ -95,8 +109,7 @@ function withTranscript(
     required.forEach((index, position) => {
       const share = Math.floor(free / (required.length - position));
       const text = said[index]!;
-      const taken =
-        text.length <= share ? text : `${text.slice(0, Math.max(0, share - CUT.length))}${CUT}`;
+      const taken = text.length <= share ? text : cutTo(entries[index]!, share);
       kept.set(index, taken);
       free -= taken.length;
     });
@@ -146,7 +159,7 @@ export function endingReport(
   if (ending.type === "stopped")
     return state.mode === "free" ? "Spectrum stopped before White's summary." : "Spectrum stopped.";
   const attributed = (kept: ReadonlyArray<Said>) =>
-    kept.map((entry) => ({ speaker: speakerOf(state, entry), text: entry.text }));
+    kept.map((entry) => ({ ...speakerOf(state, entry), text: entry.text }));
   if (ending.type === "completed") return withTranscript("Spectrum completed.", attributed(said));
   const cause = bounded(ending.cause);
   const partial = new Set<string>(ending.round.slots.map(replyEntryId));

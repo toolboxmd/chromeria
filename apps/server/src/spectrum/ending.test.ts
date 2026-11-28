@@ -203,6 +203,22 @@ describe("endingReport", () => {
     expect(text).not.toContain("BBBB");
   });
 
+  it("cuts a long label before the answer it carries", () => {
+    const labels = ["A", "B", "C"].map((letter) => letter.repeat(65_000));
+    const labelled: SpectrumState = {
+      ...state,
+      participants: labels.map((label, index) => member(label, `color-${index}`)),
+    };
+    const texts = labels.map((label, index) => `[${label}]\nanswer ${index} is short`);
+    const text = endingReport(
+      labelled,
+      { type: "failed", cause: tooLong, round: round(1, "relay") },
+      entriesFor(labelled, texts),
+    );
+    expect(text.length).toBeLessThanOrEqual(L);
+    for (const index of [0, 1, 2]) expect(text).toContain(`answer ${index} is short`);
+  });
+
   it("names a long label briefly so the cause keeps its reason", () => {
     const cause = inputTooLongCause("L".repeat(1_000), round(2, "relay"));
     const text = endingReport(
