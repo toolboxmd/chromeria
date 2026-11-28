@@ -21497,7 +21497,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     awaitRestartContinuation: Effect.fn("OrchestratorV2.awaitRestartContinuation")(function (run) {
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
-    dispatch: dispatchWithReceipt,
+    dispatch: Effect.fnUntraced(function* (command: OrchestrationV2ServerCommand) {
+      const dispatch = dispatchWithReceipt(command);
+      // Keep the stored URL and state stable between an MCP reservation and its mutation.
+      if (
+        command.type === "thread.pull-request.link" ||
+        command.type === "thread.pull-request.unlink" ||
+        command.type === "thread.pull-request-link.sync" ||
+        (command.type === "thread.pull-request.watch" &&
+          command.watching &&
+          command.link !== undefined) ||
+        ((command.type === "thread.metadata.update" ||
+          command.type === "thread.pull-request.sync") &&
+          command.linkedPullRequest !== undefined)
+      )
+        return yield* threadDispatch.withLinkLock(command.threadId, dispatch);
+      return yield* dispatch;
+    }),
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
         input.threadId,

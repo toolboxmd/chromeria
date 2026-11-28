@@ -3343,6 +3343,7 @@ sources and reasons.
     "packages/contracts/src/nativeExecution.ts"
   ],
   "upstreamFiles": [
+    "apps/server/src/orchestration-v2/ThreadCommandExecutor.ts",
     "apps/server/src/mcp/McpToolAccess.testkit.ts",
     "apps/mobile/src/features/threads/useStartSideChat.ts",
     "apps/server/src/provider/ClaudeTurnTokenUsage.ts",

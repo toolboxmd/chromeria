@@ -5,7 +5,11 @@ import { ProviderThreadId, type NativeExecutionSegment } from "@t3tools/contract
 import * as DateTime from "effect/DateTime";
 import * as EventSink from "./EventSink.ts";
 import { EventId, NodeId, type OrchestrationV2Run } from "@t3tools/contracts";
-import { withCreationProvenance } from "./ThreadManagementService.ts";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
+import { vi } from "vite-plus/test";
+import { ThreadCommandExecutor } from "./ThreadCommandExecutor.ts";
+import { ThreadManagementService, withCreationProvenance } from "./ThreadManagementService.ts";
 import { assert, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -92,6 +96,61 @@ const createThread = (threadId: ThreadId) =>
       }),
     ),
   );
+
+it.effect("a manual PR link waits for the agent unlink that reserved the thread", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threads = yield* ThreadManagementService;
+    const executor = yield* ThreadCommandExecutor;
+    const threadId = ThreadId.make("thread:purpose-pr-interleaving");
+    yield* createThread(threadId);
+    const target = { host: "github.com", repository: "example/repo", number: 5 };
+    const url = "https://github.com/example/repo/pull/5/files";
+    const reserved = yield* Deferred.make<void>();
+    const proceed = yield* Deferred.make<void>();
+    const queued = yield* Deferred.make<void>();
+    const agent = yield* threads
+      .withAgentLinkLock(
+        threadId,
+        Effect.gen(function* () {
+          yield* Deferred.succeed(reserved, undefined);
+          yield* Deferred.await(proceed);
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.unlink",
+            threadId,
+            ...target,
+            commandId: CommandId.make("agent-unlink-five"),
+          });
+        }),
+      )
+      .pipe(Effect.forkChild);
+    yield* Deferred.await(reserved);
+    const withLinkLock = executor.withLinkLock;
+    const observe: typeof withLinkLock = (id, effect) =>
+      Deferred.succeed(queued, undefined).pipe(Effect.andThen(withLinkLock(id, effect)));
+    using _watch = vi.spyOn(executor, "withLinkLock").mockImplementation(observe);
+    const manual = yield* orchestrator
+      .dispatch({
+        type: "thread.pull-request.link",
+        threadId,
+        ...target,
+        url,
+        source: "manual",
+        commandId: CommandId.make("manual-link-five"),
+      })
+      .pipe(Effect.forkChild);
+    yield* Effect.raceFirst(
+      Deferred.await(queued),
+      Fiber.join(manual).pipe(
+        Effect.andThen(Effect.die("Manual PR link committed inside the agent unlink reservation")),
+      ),
+    );
+    yield* Deferred.succeed(proceed, undefined);
+    yield* Fiber.join(agent);
+    yield* Fiber.join(manual);
+    assert.equal((yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.url, url);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 function message(
   threadId: ThreadId,
