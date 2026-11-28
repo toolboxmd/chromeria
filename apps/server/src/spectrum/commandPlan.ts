@@ -25,7 +25,7 @@ import {
   ForkProviderlessMessageReadError,
 } from "../fork/ForkProviderlessMessages.ts";
 import { ownedActiveRuns, ownedThreads, ownedRunsDrainedPlan } from "./cancellationPlan.ts";
-import { stoppedText } from "./freeMode.ts";
+import { endingReport } from "./ending.ts";
 import { lifecycleEvents } from "./lifecycle.ts";
 import { spectrumTaskUpdate } from "./delegatedTask.ts";
 import { membersOf } from "./state.ts";
@@ -114,11 +114,12 @@ const plan = Effect.fn("Spectrum.commandPlan")(function* (
         ],
       };
       if (state.report === null) {
-        next = makeInitialReport(next, stoppedText(state), true);
+        const stopped = endingReport(state, { type: "stopped" }, []);
+        next = makeInitialReport(next, stopped, true);
         events.push(
           ...(yield* spectrumTaskUpdate(
             next,
-            { status: "cancelled", result: stoppedText(state) },
+            { status: "cancelled", result: stopped },
             command.commandId,
             now,
           )),

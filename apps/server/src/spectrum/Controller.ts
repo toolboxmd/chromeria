@@ -29,13 +29,9 @@ import * as Rounds from "./RoundService.ts";
 import * as Transcript from "./TranscriptService.ts";
 import { spectrumPlan } from "./spectrumPlan.ts";
 import { lifecycleEvents, lifecyclePlan } from "./lifecycle.ts";
-import {
-  acceptFreeReply,
-  failedSummaryText,
-  isWhiteCall,
-  retryWhiteCall,
-  stoppedText,
-} from "./freeMode.ts";
+import { acceptFreeReply, isWhiteCall, retryWhiteCall } from "./freeMode.ts";
+import { endingReport, failedRunCause, inputTooLongCause, type SpectrumEnding } from "./ending.ts";
+import { questionEntryId, replyEntryId } from "./roundInput.ts";
 import { spectrumTaskUpdate } from "./delegatedTask.ts";
 import { makeInitialReport } from "./reportPolicy.ts";
 import { readSpectrum } from "./store.ts";
@@ -250,12 +246,45 @@ const make = Effect.gen(function* () {
     }
     return state;
   });
-  const discussion = Effect.fn("SpectrumController.discussion")(function* (state: SpectrumState) {
+  const report = Effect.fn("SpectrumController.report")(function* (
+    state: SpectrumState,
+    ending: SpectrumEnding,
+  ) {
     const records = yield* projections.getThreadRecords(state.threadId, ["messages"]);
-    return records.messages
+    const said = records.messages
       .filter((message) => state.transcript.includes(message.id) && message.role === "assistant")
-      .map((message) => message.text)
-      .join("\n\n");
+      .map((message) => message.text);
+    return endingReport(state, ending, said);
+  });
+  /** A council that cannot go on ends here, with what its completed rounds said and why. */
+  const fail = Effect.fn("SpectrumController.fail")(function* (
+    state: SpectrumState,
+    key: string,
+    ending: Extract<SpectrumEnding, { type: "failed" }>,
+    plans: ReadonlyArray<ForkCommitPlan> = [],
+  ) {
+    const text = yield* report(state, ending);
+    yield* cancelOwned(state, key, { text, outcome: "failed" }, plans);
+    return yield* drain(state.threadId);
+  });
+  /** Plans the next round, or ends the Spectrum when one of its inputs is over the limit. */
+  const prepare = Effect.fn("SpectrumController.prepare")(function* (state: SpectrumState) {
+    const refused = yield* rounds
+      .prepare(state.threadId)
+      .pipe(
+        Effect.as(null),
+        Effect.catchTags({ SpectrumRoundInputTooLong: (error) => Effect.succeed(error) }),
+      );
+    if (refused === null) return null;
+    return yield* fail(
+      state,
+      `spectrum:${state.threadId}:${state.generation}:too-long:${refused.round.step}`,
+      {
+        type: "failed",
+        cause: inputTooLongCause(refused.label, refused.round),
+        round: refused.round,
+      },
+    );
   });
   const pump = Effect.fn("SpectrumController.resume")(function* (id: ThreadId) {
     let state = yield* read(id);
@@ -272,7 +301,7 @@ const make = Effect.gen(function* () {
     );
     if (state.status === "active" && (retirement.retired || !retirement.complete)) {
       state = yield* cancelOwned(state, `spectrum:${id}:${state.generation}:retirement`, {
-        text: stoppedText(state),
+        text: endingReport(state, { type: "stopped" }, []),
         outcome: "cancelled",
       });
     }
@@ -287,12 +316,13 @@ const make = Effect.gen(function* () {
         if (state.transcript.length === 0)
           state = yield* append(
             state,
-            MessageId.make(`spectrum:${id}:question`),
+            questionEntryId(id),
             `[User]\n${state.question}`,
             "user",
             `spectrum:${id}:question`,
           );
-        yield* rounds.prepare(id);
+        const ended = yield* prepare(state);
+        if (ended !== null) return ended;
         continue;
       }
       let accepted = false;
@@ -302,7 +332,11 @@ const make = Effect.gen(function* () {
           Effect.provideService(SqlClient.SqlClient, sql),
         );
         if (end.kind === "waiting") continue;
-        const records = yield* projections.getThreadRecords(slot.threadId, ["runs", "messages"]);
+        const records = yield* projections.getThreadRecords(slot.threadId, [
+          "runs",
+          "messages",
+          "turnItems",
+        ]);
         const run = records.runs.find((candidate) => candidate.id === end.runId);
         if (run === undefined) continue;
         const completion = runEndUnchanged(id, slot.runId, end);
@@ -343,19 +377,24 @@ const make = Effect.gen(function* () {
             accepted = true;
             break;
           }
-          const text = white
-            ? failedSummaryText(reply.reason, yield* discussion(state))
-            : `Spectrum could not finish: ${reply.reason}.`;
-          state = yield* cancelOwned(
+          return yield* fail(
             state,
             `spectrum:${id}:${state.generation}:failed:${slot.commandId}`,
-            { text, outcome: "failed" },
+            {
+              type: "failed",
+              cause: failedRunCause(
+                memberOf(state, slot.threadId)!.label,
+                reply.reason,
+                run,
+                records.turnItems,
+              ),
+              round: state.round,
+            },
             [completion],
           );
-          return yield* drain(id);
         }
         if (reply.type !== "accepted") continue;
-        const key = `${slot.commandId}:reply`;
+        const key = replyEntryId(slot);
         const revision = state.revision + 1;
         const label = memberOf(state, slot.threadId)!.label;
         const text = reply.messages.map((message) => message.text).join("\n\n");
@@ -390,10 +429,11 @@ const make = Effect.gen(function* () {
       if (accepted) continue;
       if (state.round !== null && barrierComplete(state.round)) {
         if (nextRound(state) !== null) {
-          yield* rounds.prepare(id);
+          const ended = yield* prepare(state);
+          if (ended !== null) return ended;
           continue;
         }
-        yield* reports.settle(id, `Spectrum completed.\n\n${yield* discussion(state)}`);
+        yield* reports.settle(id, yield* report(state, { type: "completed" }));
         return yield* drain(id);
       }
       return state;

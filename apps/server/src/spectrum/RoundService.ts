@@ -17,10 +17,10 @@ import * as ProviderAdapters from "../orchestration-v2/ProviderAdapterRegistry.t
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Prism from "../prism/PrismService.ts";
 import { bindRun, fallBack, nextRound } from "./barrier.ts";
-import { whiteInstruction } from "./freeMode.ts";
 import { spectrumLaunchAdmission } from "./launchAdmission.ts";
 import { spectrumPlan } from "./spectrumPlan.ts";
-import { memberOf, type SpectrumState } from "./state.ts";
+import { oversizedInput, roundInputs } from "./roundInput.ts";
+import { memberOf, SpectrumRound, type SpectrumState } from "./state.ts";
 import { readSpectrum } from "./store.ts";
 
 export class SpectrumRoundError extends Schema.TaggedError<SpectrumRoundError>()(
@@ -28,10 +28,18 @@ export class SpectrumRoundError extends Schema.TaggedError<SpectrumRoundError>()
   { threadId: ThreadId, cause: Schema.Defect() },
 ) {}
 
+/** A round input the provider-turn start guard would refuse; nothing of the round committed. */
+export class SpectrumRoundInputTooLong extends Schema.TaggedError<SpectrumRoundInputTooLong>()(
+  "SpectrumRoundInputTooLong",
+  { threadId: ThreadId, label: Schema.String, round: SpectrumRound },
+) {}
+
 export class SpectrumRoundService extends Context.Service<
   SpectrumRoundService,
   {
-    readonly prepare: (threadId: ThreadId) => Effect.Effect<SpectrumState, SpectrumRoundError>;
+    readonly prepare: (
+      threadId: ThreadId,
+    ) => Effect.Effect<SpectrumState, SpectrumRoundError | SpectrumRoundInputTooLong>;
     readonly dispatch: (
       threadId: ThreadId,
       commandId: CommandId,
@@ -98,45 +106,23 @@ const make = Effect.gen(function* () {
     });
     if (round === null) return state;
     const records = yield* projections.getThreadRecords(threadId, ["messages"]);
-    const discussion = records.messages
-      .filter(
-        (message) =>
-          state.transcript.includes(message.id) &&
-          (round.phase !== "independent" || message.role === "user"),
-      )
-      .map((message) => message.text)
-      .join("\n\n");
-    const commands: ReadonlyArray<OrchestrationV2Command> = round.slots.map((slot) => {
-      const participant = memberOf(state, slot.threadId)!;
-      const instruction =
-        round.phase === "moderation" || round.phase === "summary"
-          ? whiteInstruction(state, round.phase)
-          : round.phase === "synthesis"
-            ? "Synthesize the council's final answer."
-            : round.phase === "independent"
-              ? "Answer independently before reading other Colors."
-              : "Respond to the discussion and improve the answer.";
-      return {
-        type: "message.dispatch",
-        commandId: slot.commandId,
-        messageId: slot.messageId,
-        threadId: slot.threadId,
-        senderThreadId: threadId,
-        createdBy: "system",
-        creationSource: "server",
-        attachments: [],
-        modelSelection: participant.selection,
-        dispatchMode: { type: "start_immediately" },
-        text: [
-          participant.instructions ?? "",
-          instruction,
-          `Question:\n${state.question}`,
-          discussion.length === 0 ? "" : `Discussion:\n${discussion}`,
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
-      };
-    });
+    const inputs = roundInputs(state, round, records.messages);
+    const oversized = oversizedInput(inputs);
+    if (oversized !== undefined)
+      return yield* new SpectrumRoundInputTooLong({ threadId, label: oversized.label, round });
+    const commands: ReadonlyArray<OrchestrationV2Command> = inputs.map(({ slot, text }) => ({
+      type: "message.dispatch",
+      commandId: slot.commandId,
+      messageId: slot.messageId,
+      threadId: slot.threadId,
+      senderThreadId: threadId,
+      createdBy: "system",
+      creationSource: "server",
+      attachments: [],
+      modelSelection: memberOf(state, slot.threadId)!.selection,
+      dispatchMode: { type: "start_immediately" },
+      text,
+    }));
     return yield* persist(
       CommandId.make(
         `spectrum:${threadId}:${state.generation}:${state.cycle}:${round.step}:prepare`,
@@ -244,7 +230,13 @@ const make = Effect.gen(function* () {
     prepare: Effect.fn("SpectrumRoundService.prepare")((threadId) =>
       locks
         .withLock(threadId, prepare(threadId))
-        .pipe(Effect.mapError((cause) => new SpectrumRoundError({ threadId, cause }))),
+        .pipe(
+          Effect.mapError((cause) =>
+            cause._tag === "SpectrumRoundInputTooLong"
+              ? cause
+              : new SpectrumRoundError({ threadId, cause }),
+          ),
+        ),
     ),
     dispatch: Effect.fn("SpectrumRoundService.dispatch")((threadId, commandId) =>
       locks
