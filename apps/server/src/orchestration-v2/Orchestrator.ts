@@ -901,6 +901,25 @@ function delegatedTasksStopEffect(command: {
 const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 /** How long automatic settlement waits for a queued turn to start. */
 export const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
+
+/** The newest run of a restart continuation chain; a second restart can cut a successor. */
+function restartChainTail(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  run: OrchestrationV2Run,
+): OrchestrationV2Run {
+  const seen = new Set<RunId>();
+  let current = run;
+  while (!seen.has(current.id)) {
+    seen.add(current.id);
+    const sourceId = current.id;
+    const next = runs
+      .filter((candidate) => candidate.restartContinuationOfRunId === sourceId)
+      .toSorted((a, b) => b.ordinal - a.ordinal)[0];
+    if (next === undefined) break;
+    current = next;
+  }
+  return current;
+}
 const RUNTIME_REQUEST_DELIVERY_FAILED_MESSAGE =
   "T3 Code could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again.";
 
@@ -19315,10 +19334,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: `Thread ${command.threadId} changed before automatic settlement.`,
           });
         }
+        const { runs } = yield* loadProjectionForCommand(command, ["runs"]);
+        const latest = latestExecutedRun(runs);
+        // A restart continuation still owed resumes here, and it declines in a settled thread.
+        // Explicit Stop of that run gives the continuation up. A provider-exit note shares the
+        // effect id without a restart cut and settles as before.
+        const tail = latest === null ? undefined : restartChainTail(runs, latest);
+        if (
+          tail !== undefined &&
+          tail.restartCut?.continuation === "scheduled" &&
+          (yield* awaitsRestartContinuation(tail).pipe(mapDispatchError(command))) &&
+          !(yield* stopReachedRun(command, command.threadId, tail.id))
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Thread ${command.threadId} has a restart continuation that may still start.`,
+          });
+        }
         // The completion reaction starts or holds the queue just after a run ends; settling
         // first would cancel an automatic wake it was about to start.
-        const { runs } = yield* loadProjectionForCommand(command, ["runs"]);
-        const endedAt = latestExecutedRun(runs)?.completedAt;
+        const endedAt = latest?.completedAt;
         if (
           endedAt != null &&
           runs.some((run) => run.status === "queued") &&
