@@ -17843,7 +17843,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
 
   // A start failure is published before its completion reaction persists the retry, and that
-  // reaction has no deadline, so the same retry decision holds settlement until it does.
+  // reaction has no deadline, so the same retry decision holds settlement until it does. A
+  // resolved row is pruned only after retention, so within it a missing row is still owed.
   const restartContinuationOwed = Effect.fn("Orchestrator.restartContinuationOwed")(function* (
     run: OrchestrationV2Run,
     runs: ReadonlyArray<OrchestrationV2Run>,
@@ -17851,7 +17852,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const intent = yield* effectOutbox.get(`effect:restart-continuation:${run.id}`);
     if (Option.isSome(intent))
       return intent.value.status === "pending" || intent.value.status === "running";
-    if (run.status !== "failed" || run.restartContinuationOfRunId === undefined) return false;
+    if (
+      run.status !== "failed" ||
+      run.restartContinuationOfRunId === undefined ||
+      run.completedAt === null ||
+      DateTime.toEpochMillis(yield* DateTime.now) - DateTime.toEpochMillis(run.completedAt) >=
+        Duration.toMillis(EffectOutbox.SETTLED_EFFECT_RETENTION)
+    )
+      return false;
     const records = yield* projectionStore.getThreadRecords(
       run.threadId,
       ["providerTurns", "turnItems"],
