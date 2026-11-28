@@ -939,6 +939,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
                   .deliver(...args)
                   .pipe(Effect.tapError((error) => Deferred.succeed(noticeFailure, error))),
             ),
+            undelivered: delivery.undelivered,
           };
         }),
       ).pipe(Layer.provide(PeerNoticeDelivery.layer));

@@ -1800,6 +1800,7 @@ effectIt.effect.each(["provider-turn.start", "provider-turn.restart"] as const)(
                 Effect.fail(
                   new OrchestratorMcpFailure({ code: "capability_denied", message: refusal }),
                 ),
+              reportUndelivered: () => Effect.void,
             }),
           ),
         ),

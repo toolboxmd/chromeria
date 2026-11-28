@@ -42,6 +42,7 @@ import {
   decodeLaunchReceipt,
   decodeScheduledTaskCreation,
   decodeScheduledTaskList,
+  decodeSend,
   decodeTaskReceipt,
   delegate,
   instanceId,
@@ -783,6 +784,173 @@ it.live("review: queued sends must retain authority when promoted after link rev
         guard: checked._tag,
         executed: (yield* Ref.get(executed)).includes(effectId),
       }).toEqual({ guard: "Failure", executed: false });
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live.each([
+  { name: "remote, sender's run ended", target: "remote", sender: "ended", refusal: null },
+  { name: "remote, sender's run still active", target: "remote", sender: "active", refusal: null },
+  { name: "local, sender's run ended", target: "local", sender: "ended", refusal: null },
+  {
+    name: "remote, sender's modes narrowed below the target's",
+    target: "remote",
+    sender: "narrowed",
+    refusal: "The destination effect exceeds the current originating authority ceiling.",
+  },
+  // Stop retires the sender, which then accepts no message that would wake it.
+  { name: "remote, sender stopped by the user", target: "remote", sender: "stopped", refusal: "" },
+  // The destination can no longer reach the source.
+  { name: "remote, link removed", target: "remote", sender: "unlinked", refusal: "" },
+] as const)("#1064: a queued send is delivered or reported ($name)", (row) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const key = `q1064-${row.target}-${row.sender}`;
+      const b = yield* makeNode(descriptorOf(`${key}-b`, "B", { peerAuthority: 1 }));
+      const a = yield* makeNode(descriptorOf(`${key}-a`, "A", { peerAuthority: 1 }));
+      yield* linkTo(a.links, b, "full-access");
+      const node = row.target === "remote" ? b : a;
+      const parent = ThreadId.make(`${key}-sender`);
+      const target = ThreadId.make(`${key}-target`);
+      const message = `Follow-up for ${key}`;
+      yield* seedParent(a, parent);
+      yield* seedParent(node, target);
+      if (row.target === "remote")
+        yield* a.forwarding.call(
+          caller(a, parent),
+          ProjectToolkit.tools.t3_project_list,
+          b.environmentId,
+          {},
+        );
+      const sent = yield* nativeCall(a, parent, "t3_thread_send", {
+        ...(row.target === "remote" ? { environmentId: b.environmentId } : {}),
+        threadId: target,
+        message,
+        mode: "queue",
+        clientRequestId: key,
+      });
+      expect(sent.isError, json(sent.content)).not.toBe(true);
+      expect((yield* decodeSend(sent.structuredContent)).delivery).toBe("queued");
+      const runs = (yield* node.threads.getThreadRecords(target, ["runs"])).runs;
+      const queued = runs.find((run) => run.status === "queued")!;
+      const active = runs.find((run) => run.status === "running")!;
+      const source = (yield* a.threads.getThreadRecords(parent, ["runs"])).runs.at(-1)!;
+      const endSource = Effect.gen(function* () {
+        const endedAt = yield* DateTime.now;
+        yield* a.sink.write({
+          events: [
+            {
+              id: EventId.make(`${key}-source-ended`),
+              type: "run.updated",
+              threadId: parent,
+              runId: source.id,
+              providerInstanceId: instanceId,
+              occurredAt: endedAt,
+              payload: { ...source, status: "completed", completedAt: endedAt },
+            },
+          ],
+        });
+      });
+      if (row.sender === "ended") yield* endSource;
+      if (row.sender === "stopped")
+        yield* a.threads.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make(`${key}-stop`),
+          threadId: parent,
+        });
+      if (row.sender === "narrowed") {
+        yield* endSource;
+        yield* a.threads.dispatch({
+          type: "thread.runtime-mode.set",
+          commandId: CommandId.make(`${key}-narrow`),
+          threadId: parent,
+          runtimeMode: "approval-required",
+        });
+      }
+      if (row.sender === "unlinked") yield* a.links.unlink(b.environmentId);
+      const now = yield* DateTime.now;
+      yield* node.sink.write({
+        events: [
+          {
+            id: EventId.make(`${key}-target-finished`),
+            type: "run.updated",
+            threadId: target,
+            runId: active.id,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...active, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      yield* node.orchestrator
+        .streamStoredEventsFrom({ threadId: target, afterSequence: 0, eventType: "run.updated" })
+        .pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "run.updated" &&
+              stored.event.payload.id === queued.id &&
+              stored.event.payload.status !== "queued",
+          ),
+          Stream.runHead,
+          Effect.flatMap(Effect.fromOption),
+        );
+      // Acquire the same lock so promotion has committed its outbox effect.
+      yield* node.threads.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make(`${key}-barrier`),
+        threadId: target,
+        runtimeMode: "full-access",
+      });
+      const sql = Context.get(node.database, SqlClient.SqlClient);
+      const effects = yield* sql<{
+        effect_id: string;
+      }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='provider-turn.start' AND json_extract(payload_json, '$.runId')=${queued.id}`;
+      expect(effects).toHaveLength(1);
+      const executed = yield* Ref.make<ReadonlyArray<string>>([]);
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2.pipe(
+        Effect.provide(
+          EffectWorker.layerWithOptions({ maxAttempts: 1 }).pipe(
+            Layer.provide(
+              Layer.succeed(EffectWorker.OrchestrationEffectExecutorV2, {
+                execute: (effect) => Ref.update(executed, (ids) => [...ids, effect.id]),
+                settleRefusedRun: () => Effect.void,
+              }),
+            ),
+            Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, node.authority)),
+            Layer.provide(Layer.succeedContext(node.runtime)),
+          ),
+        ),
+      );
+      yield* worker.drain();
+      expect((yield* Ref.get(executed)).includes(effects[0]!.effect_id)).toBe(row.refusal === null);
+      if (row.refusal === "")
+        expect(
+          (yield* a.threads.getThreadRecords(parent, ["messages"])).messages.some((stored) =>
+            stored.text.includes("was not delivered"),
+          ),
+        ).toBe(false);
+      if (row.refusal === null || row.refusal === "") return;
+      const notice = yield* a.orchestrator
+        .streamStoredEventsFrom({
+          threadId: parent,
+          afterSequence: 0,
+          eventType: "message.updated",
+        })
+        .pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "message.updated" &&
+              stored.event.payload.text.includes("was not delivered"),
+          ),
+          Stream.runHead,
+          Effect.flatMap(Effect.fromOption),
+        );
+      expect(notice.event.type === "message.updated" && notice.event.payload.text).toEqual(
+        expect.stringContaining(message),
+      );
+      expect(notice.event.type === "message.updated" && notice.event.payload.text).toEqual(
+        expect.stringContaining(row.refusal),
+      );
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );

@@ -1096,7 +1096,28 @@ export const layerWithOptions = (
                   Effect.tapError((refusal) =>
                     effect.attemptCount < maxAttempts || executor.settleRefusedRun === undefined
                       ? Effect.void
-                      : executor.settleRefusedRun(effect, refusal.message),
+                      : executor.settleRefusedRun(effect, refusal.message).pipe(
+                          Effect.andThen(
+                            effect.request.type === "provider-turn.start" ||
+                              effect.request.type === "provider-turn.restart"
+                              ? authority.value
+                                  .reportUndelivered(
+                                    effect.id,
+                                    effect.threadId,
+                                    effect.request.runId,
+                                    refusal.message,
+                                  )
+                                  .pipe(
+                                    Effect.catch((cause) =>
+                                      Effect.logWarning("Undelivered notice was not sent", {
+                                        effectId: effect.id,
+                                        cause,
+                                      }),
+                                    ),
+                                  )
+                              : Effect.void,
+                          ),
+                        ),
                   ),
                   Effect.mapError((cause) =>
                     isOrchestrationEffectExecutionError(cause)
