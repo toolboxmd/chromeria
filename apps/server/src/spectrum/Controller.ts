@@ -335,11 +335,7 @@ const make = Effect.gen(function* () {
           Effect.provideService(SqlClient.SqlClient, sql),
         );
         if (end.kind === "waiting") continue;
-        const records = yield* projections.getThreadRecords(slot.threadId, [
-          "runs",
-          "messages",
-          "turnItems",
-        ]);
+        const records = yield* projections.getThreadRecords(slot.threadId, ["runs", "messages"]);
         const run = records.runs.find((candidate) => candidate.id === end.runId);
         if (run === undefined) continue;
         const completion = runEndUnchanged(id, slot.runId, end);
@@ -389,7 +385,11 @@ const make = Effect.gen(function* () {
                 memberOf(state, slot.threadId)!.label,
                 reply.reason,
                 run,
-                records.turnItems,
+                // Only a failure reads its run's error items, never the thread's other output.
+                (yield* projections.getThreadRecords(slot.threadId, ["turnItems"], {
+                  turnItemRunIds: [run.id],
+                  turnItemTypes: ["error"],
+                })).turnItems,
               ),
               round: state.round,
             },
