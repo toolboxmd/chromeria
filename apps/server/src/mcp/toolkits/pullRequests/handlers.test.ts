@@ -807,6 +807,25 @@ describe("pull request toolkit handlers", () => {
         yield* first.call("unlink_pull_requests", { states: ["open"] }).pipe(Effect.flip);
         const priorCommands = yield* Ref.get(first.commands);
         expect(priorCommands).toMatchObject([{ type: "thread.pull-request.unlink", number: 3 }]);
+        const relink = yield* makeHarness({
+          thread: makeThread([
+            makeLink(3, {
+              headBranch: "selected",
+              url: "https://github.com/t3tools/t3code/pull/3/files",
+            }),
+          ]),
+          purposeSelection,
+          priorCommands,
+        });
+        yield* relink.call("unlink_pull_requests", { states: ["open"] });
+        const subsequent = yield* Ref.get(relink.commands);
+        expect(subsequent).toMatchObject([{ type: "thread.pull-request.unlink", number: 3 }]);
+        const superseded = yield* makeHarness({
+          purposeSelection,
+          priorCommands: [...priorCommands, ...subsequent],
+        });
+        yield* superseded.call("unlink_pull_requests", { states: ["open"] });
+        expect(yield* Ref.get(superseded.commands)).toEqual([]);
         const retry = yield* makeHarness({
           thread: makeThread([]),
           purposeSelection,

@@ -205,6 +205,11 @@ function prPurposeUrls(
   return trackingReferenceUrl({ ...key, kind: "pr" }) === storedUrl ? [storedUrl] : [];
 }
 
+const prRemovalPrefix = (threadId: ThreadId, revision: number) =>
+  `mcp:pr-unlink:${requestDigest([threadId, revision])}:`;
+
+const removalUrlPrefix = (prefix: string, url: string) => `${prefix}${requestDigest(url)}:`;
+
 function entryOf(
   link: ThreadPullRequestLink,
   chains: ReturnType<typeof resolveThreadPullRequestChains>,
@@ -1020,14 +1025,14 @@ const make = Effect.gen(function* () {
           selected &&
           threadPullRequestKeysEqual(selected, target)
         ) {
-          const prefix = `mcp:pr-unlink:${requestDigest([thread.id, selection.revision])}:`;
+          const prefix = prRemovalPrefix(thread.id, selection.revision);
           if (isLinked) {
-            removalPrefix = `${prefix}${requestDigest(removedUrl)}:`;
+            removalPrefix = removalUrlPrefix(prefix, removedUrl) + "single:";
           } else {
             const last = yield* (yield* linkReceipts).latestPrRemoval(prefix);
             if (last !== undefined) {
               const url = trackingReferenceUrl(selected);
-              urls = last.startsWith(`${prefix}${requestDigest(url)}:`) ? [url] : [];
+              urls = last.startsWith(removalUrlPrefix(prefix, url)) ? [url] : [];
             }
           }
         }
@@ -1098,32 +1103,30 @@ const make = Effect.gen(function* () {
           selection.scope.reference.kind === "pr"
             ? selection.scope.reference
             : undefined;
-        const selectedUrl = selected && trackingReferenceUrl(selected);
-        // An unkeyed state filter loses removed links on retry. Its accepted command
-        // receipt identifies the selected link and state until the selection revision moves.
-        const removalId = (state: PullRequestState) =>
-          CommandId.make(`mcp:unlink-selected:${thread.id}:${selection.revision}:${state}`);
-        const threads = yield* ThreadManagementService;
+        const prefix = prRemovalPrefix(thread.id, selection.revision);
         const urls = matching.flatMap((link) => prPurposeUrls(link, link.url));
         if (selected && !visible.some((link) => threadPullRequestKeysEqual(link, selected))) {
-          for (const state of input.states) {
-            if (yield* threads.hasReceipt(removalId(state))) {
-              urls.push(trackingReferenceUrl(selected));
-              break;
-            }
+          const url = trackingReferenceUrl(selected);
+          const latest = yield* (yield* linkReceipts).latestPrRemoval(prefix);
+          if (
+            latest &&
+            input.states.some((state) =>
+              latest.startsWith(removalUrlPrefix(prefix, url) + state + ":"),
+            )
+          ) {
+            urls.push(url);
           }
         }
         yield* Effect.forEach(matching, ({ host, repository, number, state, url }) =>
           Effect.gen(function* () {
+            const id = yield* commandId("mcp-pr-unlink", thread.id);
+            const removesSelection =
+              selected && threadPullRequestKeysEqual(selected, { host, repository, number });
             yield* engine.dispatch({
               type: "thread.pull-request.unlink",
-              commandId:
-                selected &&
-                threadPullRequestKeysEqual(selected, { host, repository, number }) &&
-                url === selectedUrl &&
-                !(yield* threads.hasReceipt(removalId(state)))
-                  ? removalId(state)
-                  : yield* commandId("mcp-pr-unlink", thread.id),
+              commandId: removesSelection
+                ? CommandId.make(`${removalUrlPrefix(prefix, url)}${state}:${id}`)
+                : id,
               threadId: thread.id,
               host,
               repository,
