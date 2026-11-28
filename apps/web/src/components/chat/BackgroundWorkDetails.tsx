@@ -6,6 +6,7 @@ import {
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
+import { findBackgroundSubagentItem } from "@t3tools/client-runtime/state/remote-tasks";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -126,12 +127,15 @@ export function BackgroundWorkDetails(props: {
         <DialogPanel>
           <div className="space-y-5">
             {props.tasks.map((task) => {
-              const item = props.turnItems.findLast((candidate) =>
-                task.itemId === undefined
-                  ? (candidate.nativeItemRef?.nativeId || candidate.id) ===
-                    (task.nativeItemId ?? task.taskId)
-                  : candidate.id === task.itemId,
-              );
+              const item =
+                task.kind === "subagent"
+                  ? findBackgroundSubagentItem(props.turnItems, task.taskId, task.itemId)
+                  : props.turnItems.findLast((candidate) =>
+                      task.itemId === undefined
+                        ? (candidate.nativeItemRef?.nativeId || candidate.id) ===
+                          (task.nativeItemId ?? task.taskId)
+                        : candidate.id === task.itemId,
+                    );
               const command =
                 task.command ?? (item?.type === "command_execution" ? item.input : undefined);
               const description = task.description?.trim();

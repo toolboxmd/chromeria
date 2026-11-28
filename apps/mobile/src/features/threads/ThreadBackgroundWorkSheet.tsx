@@ -1,7 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { useState, type ComponentProps } from "react";
-import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
+import {
+  findBackgroundSubagentItem,
+  resolveSubagentOpen,
+} from "@t3tools/client-runtime/state/remote-tasks";
 import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -90,20 +93,17 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
       ) : (
         presentation.items.map((item) => {
           const turnItem =
-            item.kind === "subagent"
-              ? projection?.turnItems.findLast(
-                  (candidate) =>
-                    (candidate.nativeItemRef?.nativeId || candidate.id) === item.taskId,
-                )
+            item.kind === "subagent" && projection !== undefined
+              ? findBackgroundSubagentItem(projection.turnItems, item.taskId)
               : undefined;
-          const taskId = turnItem?.type === "subagent" ? turnItem.subagentId : item.taskId;
+          const taskId = turnItem?.subagentId ?? item.taskId;
           const agent =
             item.kind === "subagent"
               ? projection?.subagents.find((candidate) => candidate.id === taskId)
               : undefined;
           const subagent =
             agent ??
-            (turnItem?.type === "subagent" ? { ...turnItem, id: turnItem.subagentId } : undefined);
+            (turnItem === undefined ? undefined : { ...turnItem, id: turnItem.subagentId });
           const route =
             subagent === undefined
               ? null

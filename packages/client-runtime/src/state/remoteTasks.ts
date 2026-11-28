@@ -2,11 +2,13 @@ import {
   type EnvironmentId,
   type OrchestrationV2Subagent,
   type ThreadId,
+  type TurnItemId,
   WS_METHODS,
 } from "@t3tools/contracts";
 import type * as Atom from "effect/reactivity/Atom";
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import type { LinkedThreadTarget } from "../linkedThread.ts";
+import type { ThreadStructureTurnItem } from "./models.ts";
 import { createEnvironmentRpcCommand, createEnvironmentRpcQueryAtomFamily } from "./runtime.ts";
 import type { SubagentChildTarget } from "./threadRelationships.ts";
 
@@ -41,6 +43,20 @@ export function hasSourceRemoteTaskView(
 } {
   return (
     task?.remoteChild?.threadId !== undefined && task.remoteChild.launch?.lifecycleVersion === 1
+  );
+}
+
+export function findBackgroundSubagentItem(
+  items: ReadonlyArray<ThreadStructureTurnItem>,
+  taskId: string,
+  itemId?: TurnItemId,
+) {
+  return items.findLast(
+    (item): item is Extract<ThreadStructureTurnItem, { type: "subagent" }> =>
+      item.type === "subagent" &&
+      (itemId === undefined
+        ? item.subagentId === taskId || (item.nativeItemRef?.nativeId || item.id) === taskId
+        : item.id === itemId),
   );
 }
 
