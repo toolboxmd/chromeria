@@ -1,5 +1,6 @@
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Deferred from "effect/Deferred";
+import * as Ref from "effect/Ref";
 import * as Fiber from "effect/Fiber";
 import * as Receipts from "../mcp/McpRequestReceipts.ts";
 import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
@@ -832,6 +833,65 @@ describe("issue MCP tools", () => {
           revision: 4,
           scope: { type: "unscoped", reason: "deliberate" },
         });
+      }).pipe(
+        Effect.provide(
+          Receipts.layer.pipe(
+            Layer.provideMerge(Layer.merge(services, SecureRandom.layerWebCrypto)),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "a retry after a rejected metadata write uses the new revision and preserves structured Issue keys",
+    () =>
+      Effect.gen(function* () {
+        yield* seed;
+        const receipts = yield* Receipts.McpRequestReceipts;
+        const scope = invocation(["pull-requests"], THREAD);
+        const target = { number: 14 };
+        const key = yield* receipts.identify(scope, "link_issue", target, "revision");
+        let revision = 0;
+        const ids: string[] = [];
+        const threads = Layer.mock(ThreadManagementService)({
+          withAgentLinkLock: (_id, effect) => effect,
+          getThreadShell: (id) =>
+            Effect.succeed({
+              ...McpToolAccessTestkit.liveThreadShell(id),
+              purposeSelection: { revision, scope: { type: "unscoped", reason: "deliberate" } },
+            }),
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              ids.push(command.commandId);
+              if (revision === 0) {
+                revision = 1;
+                return yield* new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause: "interrupted after selection revision moved",
+                });
+              }
+              return { sequence: 1, storedEvents: [] };
+            }),
+        });
+        const invoke = Effect.gen(function* () {
+          const index = yield* Ref.make(0);
+          return yield* call("link_issue", target, ["pull-requests"], THREAD, threads).pipe(
+            Effect.provideService(Receipts.CurrentRequest, key),
+            Effect.provideService(Receipts.CommandIndex, index),
+          );
+        });
+        yield* invoke.pipe(Effect.flip);
+        yield* invoke;
+        expect(ids).toHaveLength(2);
+        expect(ids[1]).not.toBe(ids[0]);
+        const nested = { host: "github.com:443", repository: "group/sub/project", number: 14 };
+        const nestedKey = yield* receipts.identify(scope, "link_issue", nested, "nested");
+        const result = yield* call("link_issue", nested, ["pull-requests"], THREAD, threads).pipe(
+          Effect.provideService(Receipts.CurrentRequest, nestedKey),
+        );
+        expect(result).toEqual({ ...nested, alreadyLinked: false });
+        expect(ids).toHaveLength(2);
       }).pipe(
         Effect.provide(
           Receipts.layer.pipe(

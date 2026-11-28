@@ -1,4 +1,5 @@
 import {
+  CommandId,
   OrchestratorMcpFailure,
   purposeSelectionOf,
   purposeScopesEqual,
@@ -99,7 +100,7 @@ export const updateAgentLinkPurpose = Effect.fn("Mcp.updateAgentLinkPurpose")(fu
     yield* threads.dispatch({
       type: "thread.metadata.update",
       threadId,
-      commandId: yield* newCommandId(),
+      commandId: CommandId.make(`${yield* newCommandId()}:selection:${selection.revision}`),
       purposeSelection: { expectedRevision: selection.revision, scope },
     });
   });

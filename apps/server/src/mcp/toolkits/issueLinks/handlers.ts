@@ -44,15 +44,14 @@ const make = Effect.gen(function* () {
           const threadId = yield* callerThread;
           const replay = yield* replayingIssueMutation;
           const phase = yield* resumeLinkPurpose(threadId, replay);
-          const boundTarget =
-            target.url === undefined && (yield* CurrentRequest) !== undefined
-              ? {
-                  url: (yield* resolveKeyedLinkTarget(
-                    threadId,
-                    links.resolveTarget(threadId, target),
-                  )).url,
-                }
-              : target;
+          let boundTarget = target;
+          if (target.url === undefined && (yield* CurrentRequest) !== undefined) {
+            const { host, repository, number } = yield* resolveKeyedLinkTarget(
+              threadId,
+              links.resolveTarget(threadId, target),
+            );
+            boundTarget = { host, repository, number };
+          }
           const { link, alreadyLinked } = yield* links.link({
             threadId,
             target: boundTarget,
