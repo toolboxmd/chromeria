@@ -5,7 +5,7 @@ import { runOutcome } from "../orchestration-v2/RestartBackgroundNote.ts";
 import { providerPromptExceedsInputLimit } from "../scheduledTaskChecks/runPrompt.ts";
 import { isWhiteCall } from "./freeMode.ts";
 import { replyEntryId } from "./roundInput.ts";
-import type { SpectrumRound, SpectrumState } from "./state.ts";
+import { membersOf, type SpectrumRound, type SpectrumState } from "./state.ts";
 
 /** How a Spectrum ended. `round` is the round that failed or could not start. */
 export type SpectrumEnding =
@@ -42,14 +42,30 @@ const CUT = "\n[Cut to fit this report.]";
 const bounded = (cause: string) =>
   cause.length <= CAUSE_CHARS ? cause : `${cause.slice(0, CAUSE_CHARS - 1)}…`;
 
-const speaker = (text: string) => /^\[([^\]\n]+)\]\n/.exec(text)?.[1] ?? text;
+type Said = { readonly id: string; readonly text: string };
+
+/**
+ * Who said an entry, from the member thread its slot's command id names; labels can hold any
+ * text, so the entry text cannot tell. An entry no member claims counts as its own speaker.
+ */
+function speakerOf(state: SpectrumState, entry: Said): string {
+  const claims = membersOf(state)
+    .map((member) => member.threadId)
+    .filter((threadId) => entry.id.includes(`:${threadId}:start`))
+    .sort((a, b) => b.length - a.length);
+  return claims[0] ?? entry.id;
+}
 
 /**
  * The report is itself a turn on the caller's thread, so it fits the provider input limit.
  * Each member's latest entry (White's synthesis included) always appears: whole when all fit,
  * otherwise sharing the room equally, longer ones cut. Earlier entries follow while they fit.
  */
-function withTranscript(header: string, said: ReadonlyArray<string>): string {
+function withTranscript(
+  header: string,
+  entries: ReadonlyArray<{ readonly speaker: string; readonly text: string }>,
+): string {
+  const said = entries.map((entry) => entry.text);
   const compose = (kept: ReadonlyArray<string>, omitted: number, cut: number) =>
     [
       header,
@@ -62,13 +78,14 @@ function withTranscript(header: string, said: ReadonlyArray<string>): string {
       .join("\n\n");
   const whole = compose(said, 0, 0);
   if (!providerPromptExceedsInputLimit({ text: whole })) return whole;
-  const latest = new Set(new Map(said.map((text, index) => [speaker(text), index])).values());
+  const latest = new Set(new Map(entries.map((entry, index) => [entry.speaker, index])).values());
   const notice = compose([], said.length, said.length).length - header.length;
   // Citation expansion can lengthen the text, so a refused fit retries with less room.
   for (let room = PROVIDER_SEND_TURN_MAX_INPUT_CHARS - header.length - notice; room > 0;) {
     const kept = new Map<number, string>();
-    let free = room - 2 * said.length;
+    // Each kept entry also costs its two-character separator.
     const required = [...latest].sort((a, b) => said[a]!.length - said[b]!.length);
+    let free = room - 2 * required.length;
     required.forEach((index, position) => {
       const share = Math.floor(free / (required.length - position));
       const text = said[index]!;
@@ -78,9 +95,9 @@ function withTranscript(header: string, said: ReadonlyArray<string>): string {
       free -= taken.length;
     });
     for (let index = said.length - 1; index >= 0; index--)
-      if (!kept.has(index) && said[index]!.length <= free) {
+      if (!kept.has(index) && said[index]!.length + 2 <= free) {
         kept.set(index, said[index]!);
-        free -= said[index]!.length;
+        free -= said[index]!.length + 2;
       }
     const ordered = [...kept.keys()].sort((a, b) => a - b);
     const cut = ordered.filter((index) => kept.get(index) !== said[index]).length;
@@ -103,18 +120,16 @@ function withTranscript(header: string, said: ReadonlyArray<string>): string {
 export function endingReport(
   state: SpectrumState,
   ending: SpectrumEnding,
-  said: ReadonlyArray<{ readonly id: string; readonly text: string }>,
+  said: ReadonlyArray<Said>,
 ): string {
   if (ending.type === "stopped")
     return state.mode === "free" ? "Spectrum stopped before White's summary." : "Spectrum stopped.";
-  if (ending.type === "completed")
-    return withTranscript(
-      "Spectrum completed.",
-      said.map((entry) => entry.text),
-    );
+  const attributed = (kept: ReadonlyArray<Said>) =>
+    kept.map((entry) => ({ speaker: speakerOf(state, entry), text: entry.text }));
+  if (ending.type === "completed") return withTranscript("Spectrum completed.", attributed(said));
   const cause = bounded(ending.cause);
   const partial = new Set<string>(ending.round.slots.map(replyEntryId));
-  const completed = said.filter((entry) => !partial.has(entry.id)).map((entry) => entry.text);
+  const completed = attributed(said.filter((entry) => !partial.has(entry.id)));
   if (state.mode === "free")
     return isWhiteCall(ending.round)
       ? withTranscript(`Spectrum ended without White's summary: ${cause}.`, completed)

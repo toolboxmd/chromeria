@@ -7,7 +7,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import { endingReport, inputTooLongCause, type SpectrumEnding } from "./ending.ts";
-import type { SpectrumRound } from "./state.ts";
+import { membersOf, type SpectrumRound, type SpectrumState } from "./state.ts";
 import { makeState } from "./testFixtures.ts";
 
 const round = (step: number, phase: SpectrumRound["phase"]): SpectrumRound => ({
@@ -24,9 +24,30 @@ const round = (step: number, phase: SpectrumRound["phase"]): SpectrumRound => ({
     },
   ],
 });
-const state = makeState({ limit: 3 });
-const entries = (texts: ReadonlyArray<string>) =>
-  texts.map((text, index) => ({ id: `entry:${index}`, text }));
+const member = (label: string, threadId: string) => ({
+  threadId: ThreadId.make(threadId),
+  label,
+  selection: makeState().participants[0]!.selection,
+  fallbacks: [],
+  attempted: [],
+});
+const { moderator: _moderator, ...colors } = makeState({
+  limit: 3,
+  participants: [member("Blue", "blue"), member("Red", "red"), member("Green", "green")],
+});
+const state: SpectrumState = { ...colors, white: member("White", "white") };
+/** Transcript entries with the durable ids the controller writes: the slot's command id. */
+const entriesFor = (spectrum: SpectrumState, texts: ReadonlyArray<string>) =>
+  texts.map((text, index) => {
+    const [owner] = membersOf(spectrum)
+      .filter((candidate) => text.startsWith(`[${candidate.label}]\n`))
+      .sort((a, b) => b.label.length - a.label.length);
+    return {
+      id: `spectrum:test:0:0:${index}:${owner?.threadId ?? `unknown-${index}`}:start:reply`,
+      text,
+    };
+  });
+const entries = (texts: ReadonlyArray<string>) => entriesFor(state, texts);
 const said = ["[Blue]\nround 0 from Blue", "[Red]\nround 0 from Red", "[Blue]\nround 1 from Blue"];
 const L = PROVIDER_SEND_TURN_MAX_INPUT_CHARS;
 const tooLong = inputTooLongCause("Blue", round(2, "relay"));
@@ -119,6 +140,57 @@ describe("endingReport", () => {
     for (const part of absent) expect(text).not.toContain(part);
   });
 
+  it("shares the room equally between latest entries too long together", () => {
+    const text = endingReport(
+      state,
+      { type: "failed", cause: tooLong, round: round(1, "relay") },
+      entries([fill("Blue", 119_950), fill("Red", 119_950)]),
+    );
+    const blue = text.split("B").length - 1;
+    const red = text.split("R").length - 1;
+    expect(blue).toBeGreaterThan(55_000);
+    expect(Math.abs(blue - red)).toBeLessThan(10);
+  });
+
+  it("keeps an earlier entry that fits whole", () => {
+    const texts = [
+      fill("Blue", 90_000),
+      fill("Red", 90_000),
+      fill("Blue", 100_000),
+      fill("Red", 58_832),
+      fill("Blue", 30_000),
+      fill("Red", 30_000),
+      fill("White", 1_000),
+    ];
+    const text = endingReport(state, { type: "completed" }, entries(texts));
+    expect(text.length).toBeLessThanOrEqual(L);
+    expect(text).toContain(`${fill("Red", 58_832)}\n\n`);
+    expect(text).toContain("3 transcript entries are left out and 0 cut");
+  });
+
+  it("tells members apart by their threads, whatever their labels hold", () => {
+    const labelled: SpectrumState = {
+      ...state,
+      participants: [
+        member("Blue", "blue"),
+        member("Blue]\nResearch", "research"),
+        member("Red", "red"),
+      ],
+    };
+    const texts = [
+      `[Blue]\n${"b".repeat(60_000)}`,
+      `[Blue]\nResearch]\n${"r".repeat(60_000)}`,
+      `[Red]\n${"d".repeat(60_000)}`,
+    ];
+    const text = endingReport(
+      labelled,
+      { type: "failed", cause: tooLong, round: round(1, "relay") },
+      entriesFor(labelled, texts),
+    );
+    expect(text.length).toBeLessThanOrEqual(L);
+    for (const letter of ["b", "r", "d"]) expect(text).toContain(letter.repeat(30_000));
+  });
+
   it("leaves the failed round's own replies to the Spectrum thread", () => {
     const failing = round(2, "relay");
     const partial = { id: `${failing.slots[0]!.commandId}:reply`, text: fill("Blue", 100_000) };
@@ -139,7 +211,8 @@ describe("endingReport", () => {
       entries(said),
     );
     expect(text.length).toBeLessThanOrEqual(L);
-    expect(text).toContain("White's start was refused: Unknown option ooo");
+    expect(text).toContain(`${cause.slice(0, 999)}…`);
+    expect(text).not.toContain(cause.slice(0, 1_000));
     for (const entry of said) expect(text).toContain(entry);
   });
 });
