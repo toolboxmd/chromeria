@@ -43,6 +43,7 @@ import * as PullRequestService from "../../../pullRequest/PullRequestService.ts"
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpClientInput from "../../McpClientInput.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import { threadPullRequestKeysEqual } from "../../../sourceControl/threadPullRequests.ts";
 import { McpRequestReceipts } from "../../McpRequestReceipts.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { ThreadManagementService } from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -175,7 +176,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
 ) {
   const commands = yield* Ref.make<ReadonlyArray<OrchestrationCommand>>([]);
   const guideRequests = yield* Ref.make<ReadonlyArray<PullRequestRef>>([]);
-  const thread = options.thread === undefined ? makeThread([]) : options.thread;
+  let thread = options.thread === undefined ? makeThread([]) : options.thread;
   const project = options.project === undefined ? makeProject() : options.project;
   const dispatch: Orchestrator.OrchestratorV2Shape["dispatch"] = (command) =>
     Effect.gen(function* () {
@@ -186,6 +187,24 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
           commandType: command.type,
           cause: rejection,
         });
+      if (thread && command.type === "thread.pull-request.link") {
+        const links = thread.pullRequests;
+        const same = (link: ThreadPullRequestLink) => threadPullRequestKeysEqual(link, command);
+        if (!links.some((link) => same(link) && link.source !== "stack-dismissed")) {
+          thread = {
+            ...thread,
+            pullRequests: [
+              ...links.filter((link) => !same(link)),
+              makeLink(command.number, {
+                host: command.host,
+                repository: command.repository,
+                url: command.url,
+                source: command.source,
+              }),
+            ],
+          };
+        }
+      }
       yield* Ref.update(commands, (recorded) => [...recorded, command]);
       return { sequence: 1, storedEvents: [] };
     });
@@ -331,6 +350,25 @@ describe("pull request toolkit handlers", () => {
           number: 123,
           source: "agent",
         },
+      ]);
+    }),
+  );
+
+  it.effect("uses the stored URL when a competing link wins before dispatch", () =>
+    Effect.gen(function* () {
+      const visible: ThreadPullRequestLink[] = [];
+      const url = "https://github.com/t3tools/t3code/pull/5";
+      const harness = yield* makeHarness({
+        thread: makeThread(visible),
+        reject: (command) => {
+          if (command.type === "thread.pull-request.link")
+            visible.push(makeLink(5, { url: url + "/files" }));
+          return null;
+        },
+      });
+      yield* harness.call("link_pull_request", { url });
+      expect(yield* Ref.get(harness.commands)).toMatchObject([
+        { type: "thread.pull-request.link" },
       ]);
     }),
   );

@@ -560,6 +560,14 @@ const make = Effect.gen(function* () {
     handle: (params: P) => Effect.Effect<A, E, R>,
   ) => writesThread((params: P) => withAgentLinkLock(params.threadId, handle(params)));
 
+  const applyLinkedPrPurpose = (id: ThreadId, targets: ReadonlyArray<ResolvedTarget>) =>
+    targets.length === 1
+      ? updateAgentLinkPurpose(engine, id, (thread) => {
+          const stored = linkedTarget(thread, targets[0]!);
+          return { type: "link", urls: stored ? [stored.url] : [] };
+        })
+      : Effect.void;
+
   const forgeFailure = (error: { readonly message: string }) =>
     new PullRequestForgeError({ detail: error.message, cause: error });
 
@@ -883,8 +891,7 @@ const make = Effect.gen(function* () {
         const request = yield* negotiatedRequest;
         const existing = linkedTarget(thread, target);
         const wasLinked = existing !== undefined;
-        const change = { type: "link" as const, urls: [existing?.url ?? target.url] };
-        const updatePurpose = updateAgentLinkPurpose(engine, thread.id, change);
+        const updatePurpose = applyLinkedPrPurpose(thread.id, [target]);
         if (request === undefined && wasLinked && input.purposeDelivery === undefined) {
           yield* updatePurpose;
           return { ...target, ...next, alreadyLinked: true };
@@ -892,7 +899,7 @@ const make = Effect.gen(function* () {
         const id = yield* commandId("mcp-pr-link", thread.id);
         const replay =
           request !== undefined && (yield* (yield* ThreadManagementService).hasReceipt(id));
-        const phase = yield* resumeLinkPurpose(thread.id, replay, change);
+        const phase = yield* resumeLinkPurpose(thread.id, replay, "link-pr");
         const alreadyLinked = yield* engine
           .dispatch({
             type: "thread.pull-request.link",
@@ -960,10 +967,7 @@ const make = Effect.gen(function* () {
             });
           }).pipe(Effect.catchCause(dispatchFailure(PullRequestLinkFailedError))),
         );
-        yield* updateAgentLinkPurpose(engine, thread.id, {
-          type: "link",
-          urls: targets.map((target) => linkedTarget(thread, target)?.url ?? target.url),
-        });
+        yield* applyLinkedPrPurpose(thread.id, targets);
         const byRepository = (prs: ReadonlyArray<ResolvedTarget>) =>
           [...Map.groupBy(prs, (pr) => `${pr.host}/${pr.repository}`).values()].map((group) => ({
             host: group[0]!.host,
@@ -1413,10 +1417,7 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const current = yield* requireThread(PullRequestForgeError, thread.id);
             yield* linkToThread(current, target);
-            yield* updateAgentLinkPurpose(engine, thread.id, {
-              type: "link",
-              urls: [linkedTarget(current, target)?.url ?? target.url],
-            });
+            yield* applyLinkedPrPurpose(thread.id, [target]);
           }),
         );
         return {

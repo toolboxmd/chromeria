@@ -4,6 +4,7 @@ import {
   purposeSelectionOf,
   purposeScopesEqual,
   type ThreadId,
+  type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import {
@@ -33,10 +34,9 @@ export const withAgentLinkLock = Effect.fn("Mcp.withAgentLinkLock")(function* <A
   effect: Effect.Effect<A, E, R>,
 ) {
   const caller = yield* McpInvocationContext;
-  const own = caller.thread?.threadId;
-  if (caller.client !== undefined || own === undefined || (target !== undefined && target !== own))
-    return yield* effect;
-  return yield* (yield* ThreadManagementService).withAgentLinkLock(own, effect);
+  const id = target ?? caller.thread?.threadId;
+  if (id === undefined) return yield* effect;
+  return yield* (yield* ThreadManagementService).withAgentLinkLock(id, effect);
 });
 
 export const linkReceipts = Effect.gen(function* () {
@@ -75,7 +75,7 @@ export const resolveKeyedLinkTarget = Effect.fn("Mcp.resolveKeyedLinkTarget")(fu
 export const resumeLinkPurpose = Effect.fn("Mcp.resumeLinkPurpose")(function* (
   threadId: ThreadId,
   previouslyApplied: boolean,
-  change: AgentLinkChange,
+  change: AgentLinkChange | "link-pr",
 ) {
   const request = yield* CurrentRequest;
   const caller = yield* McpInvocationContext;
@@ -88,7 +88,11 @@ export const resumeLinkPurpose = Effect.fn("Mcp.resumeLinkPurpose")(function* (
       .getThreadShell(threadId)
       .pipe(Effect.mapError(purposeFailure));
     const scope = purposeSelectionOf(thread ?? {}).scope;
-    initiallyComplete = purposeScopesEqual(scope, purposeAfterAgentLink(scope, change));
+    // A competing writer can supply the retained PR URL during dispatch.
+    initiallyComplete =
+      change === "link-pr"
+        ? scope.type === "single"
+        : purposeScopesEqual(scope, purposeAfterAgentLink(scope, change));
   }
   const phase = yield* owner.linkPurposePhase(request, initiallyComplete);
   const completed = yield* owner.replay(phase);
@@ -103,7 +107,7 @@ const isPurposeAdmissionError = Schema.is(PurposeAdmissionError);
 export const updateAgentLinkPurpose = Effect.fn("Mcp.updateAgentLinkPurpose")(function* (
   threads: Pick<ThreadManagementServiceShape, "dispatch" | "getThreadShell">,
   threadId: ThreadId,
-  change: AgentLinkChange,
+  change: AgentLinkChange | ((thread: OrchestrationV2ThreadShell) => AgentLinkChange),
 ) {
   const caller = yield* McpInvocationContext;
   if (caller.client !== undefined || caller.thread?.threadId !== threadId) return;
@@ -112,7 +116,10 @@ export const updateAgentLinkPurpose = Effect.fn("Mcp.updateAgentLinkPurpose")(fu
     const thread = yield* threads.getThreadShell(threadId);
     if (thread === null) return;
     const selection = purposeSelectionOf(thread);
-    const scope = purposeAfterAgentLink(selection.scope, change);
+    const scope = purposeAfterAgentLink(
+      selection.scope,
+      typeof change === "function" ? change(thread) : change,
+    );
     if (purposeScopesEqual(scope, selection.scope)) return;
     yield* threads.dispatch({
       type: "thread.metadata.update",
