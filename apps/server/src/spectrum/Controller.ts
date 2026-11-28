@@ -30,7 +30,7 @@ import * as Transcript from "./TranscriptService.ts";
 import { spectrumPlan } from "./spectrumPlan.ts";
 import { lifecycleEvents, lifecyclePlan } from "./lifecycle.ts";
 import { acceptFreeReply, isWhiteCall, retryWhiteCall } from "./freeMode.ts";
-import { endingReport, failedRunCause, inputTooLongCause, type SpectrumEnding } from "./ending.ts";
+import { endingReport, failedRunCause, type SpectrumEnding } from "./ending.ts";
 import { questionEntryId, replyEntryId } from "./roundInput.ts";
 import { spectrumTaskUpdate } from "./delegatedTask.ts";
 import { makeInitialReport } from "./reportPolicy.ts";
@@ -214,9 +214,47 @@ const make = Effect.gen(function* () {
       `spectrum:${state.threadId}:${state.generation}:drain:${state.revision}`,
     );
   });
+  const report = Effect.fn("SpectrumController.report")(function* (
+    state: SpectrumState,
+    ending: SpectrumEnding,
+  ) {
+    const records = yield* projections.getThreadRecords(state.threadId, ["messages"]);
+    const said = records.messages
+      .filter((message) => state.transcript.includes(message.id) && message.role === "assistant")
+      .map((message) => message.text);
+    return endingReport(state, ending, said);
+  });
+  /** A council that cannot go on ends here, with what its completed rounds said and why. */
+  const end = Effect.fn("SpectrumController.end")(function* (
+    state: SpectrumState,
+    key: string,
+    ending: Extract<SpectrumEnding, { type: "failed" }>,
+    plans: ReadonlyArray<ForkCommitPlan> = [],
+  ) {
+    const text = yield* report(state, ending);
+    return yield* cancelOwned(state, key, { text, outcome: "failed" }, plans);
+  });
+  /** Ends the Spectrum when `step` refuses its round, which then never runs; null otherwise. */
+  const refusedRound = Effect.fn("SpectrumController.refusedRound")(function* (
+    id: ThreadId,
+    step: Effect.Effect<unknown, Rounds.SpectrumRoundError | Rounds.SpectrumRoundRefused>,
+  ) {
+    const refused = yield* step.pipe(
+      Effect.as(null),
+      Effect.catchTags({ SpectrumRoundRefused: (error) => Effect.succeed(error) }),
+    );
+    if (refused === null) return null;
+    const state = yield* read(id);
+    return yield* end(state, `spectrum:${id}:${state.generation}:refused:${refused.round.step}`, {
+      type: "failed",
+      cause: refused.cause,
+      round: refused.round,
+    });
+  });
   const drain = Effect.fn("SpectrumController.drain")(function* (id: ThreadId) {
     let state = yield* read(id);
-    for (const command of state.outbox) {
+    const queue = [...state.outbox];
+    for (let command = queue.shift(); command !== undefined; command = queue.shift()) {
       if (command.type === "spectrum.transcript.append") {
         yield* transcript.dispatch(id, command.commandId);
       } else if (command.type === "run.interrupt" || command.type === "queued-run.cancel") {
@@ -240,51 +278,17 @@ const make = Effect.gen(function* () {
       } else if (state.report?.commandId === command.commandId) {
         if (state.status !== "retired" || (yield* ownedWorkDrained(id))) yield* reports.deliver(id);
       } else if (command.type === "message.dispatch") {
-        yield* rounds.dispatch(id, command.commandId);
+        const ended = yield* refusedRound(id, rounds.dispatch(id, command.commandId));
+        // Ending replaced the outbox with the round's cancellations and the report.
+        if (ended !== null) queue.splice(0, queue.length, ...ended.outbox);
       }
       state = yield* read(id);
     }
     return state;
   });
-  const report = Effect.fn("SpectrumController.report")(function* (
-    state: SpectrumState,
-    ending: SpectrumEnding,
-  ) {
-    const records = yield* projections.getThreadRecords(state.threadId, ["messages"]);
-    const said = records.messages
-      .filter((message) => state.transcript.includes(message.id) && message.role === "assistant")
-      .map((message) => message.text);
-    return endingReport(state, ending, said);
-  });
-  /** A council that cannot go on ends here, with what its completed rounds said and why. */
-  const fail = Effect.fn("SpectrumController.fail")(function* (
-    state: SpectrumState,
-    key: string,
-    ending: Extract<SpectrumEnding, { type: "failed" }>,
-    plans: ReadonlyArray<ForkCommitPlan> = [],
-  ) {
-    const text = yield* report(state, ending);
-    yield* cancelOwned(state, key, { text, outcome: "failed" }, plans);
-    return yield* drain(state.threadId);
-  });
-  /** Plans the next round, or ends the Spectrum when one of its inputs is over the limit. */
-  const prepare = Effect.fn("SpectrumController.prepare")(function* (state: SpectrumState) {
-    const refused = yield* rounds
-      .prepare(state.threadId)
-      .pipe(
-        Effect.as(null),
-        Effect.catchTags({ SpectrumRoundInputTooLong: (error) => Effect.succeed(error) }),
-      );
-    if (refused === null) return null;
-    return yield* fail(
-      state,
-      `spectrum:${state.threadId}:${state.generation}:too-long:${refused.round.step}`,
-      {
-        type: "failed",
-        cause: inputTooLongCause(refused.label, refused.round),
-        round: refused.round,
-      },
-    );
+  const fail = Effect.fn("SpectrumController.fail")(function* (...input: Parameters<typeof end>) {
+    yield* end(...input);
+    return yield* drain(input[0].threadId);
   });
   const pump = Effect.fn("SpectrumController.resume")(function* (id: ThreadId) {
     let state = yield* read(id);
@@ -321,8 +325,7 @@ const make = Effect.gen(function* () {
             "user",
             `spectrum:${id}:question`,
           );
-        const ended = yield* prepare(state);
-        if (ended !== null) return ended;
+        if ((yield* refusedRound(id, rounds.prepare(id))) !== null) return yield* drain(id);
         continue;
       }
       let accepted = false;
@@ -429,8 +432,7 @@ const make = Effect.gen(function* () {
       if (accepted) continue;
       if (state.round !== null && barrierComplete(state.round)) {
         if (nextRound(state) !== null) {
-          const ended = yield* prepare(state);
-          if (ended !== null) return ended;
+          if ((yield* refusedRound(id, rounds.prepare(id))) !== null) return yield* drain(id);
           continue;
         }
         yield* reports.settle(id, yield* report(state, { type: "completed" }));

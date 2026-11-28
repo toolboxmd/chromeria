@@ -71,6 +71,19 @@ describe("endingReport", () => {
     expect(text).toContain(big("White"));
     expect(text).toContain(big("Red"));
     expect(text).not.toContain("[Blue]");
-    expect(text).toContain("1 earlier transcript entry is left out");
+    expect(text).toContain("1 transcript entry is left out");
+  });
+
+  it("leaves out an entry too long to fit without dropping the older ones", () => {
+    const huge = `[Green]\n${"g".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS)}`;
+    const text = endingReport(state, { type: "failed", cause: tooLong, round: round(1, "relay") }, [
+      said[0]!,
+      said[1]!,
+      huge,
+    ]);
+    expect(text).toContain(said[0]!);
+    expect(text).toContain(said[1]!);
+    expect(text).not.toContain("[Green]");
+    expect(text).toContain("1 transcript entry is left out");
   });
 });

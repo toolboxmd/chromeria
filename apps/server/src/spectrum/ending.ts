@@ -17,6 +17,9 @@ const LIMIT = PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US");
 export const inputTooLongCause = (label: string, round: SpectrumRound) =>
   `${label}'s ${round.phase} input is over the ${LIMIT} character limit`;
 
+export const launchRefusedCause = (label: string, reason: string) =>
+  `${label}'s start was refused: ${reason.replace(/\.+$/, "")}`;
+
 /** Why a Color's run gave no reply, from its own records. */
 export function failedRunCause(
   label: string,
@@ -32,8 +35,8 @@ export function failedRunCause(
 }
 
 /**
- * The newest transcript entries that fit the report under the provider input limit: the
- * report is itself a turn on the caller's thread. Entries are never cut, only left out.
+ * The newest whole entries that fit the report under the provider input limit, since the report
+ * is itself a turn on the caller's thread. An entry too long to fit is left out, never cut.
  */
 function withTranscript(header: string, said: ReadonlyArray<string>): string {
   const compose = (omitted: number, kept: ReadonlyArray<string>) =>
@@ -41,20 +44,19 @@ function withTranscript(header: string, said: ReadonlyArray<string>): string {
       header,
       omitted === 0
         ? ""
-        : `(${omitted} earlier transcript ${omitted === 1 ? "entry is" : "entries are"} left out to fit this report; the Spectrum thread keeps them all.)`,
+        : `(${omitted} transcript ${omitted === 1 ? "entry is" : "entries are"} left out to fit this report; the Spectrum thread keeps them all.)`,
       ...kept,
     ]
       .filter(Boolean)
       .join("\n\n");
-  let kept = 0;
-  while (
-    kept < said.length &&
-    !providerPromptExceedsInputLimit({
-      text: compose(said.length - kept - 1, said.slice(said.length - kept - 1)),
-    })
-  )
-    kept++;
-  return compose(said.length - kept, said.slice(said.length - kept));
+  const kept: string[] = [];
+  for (let index = said.length - 1; index >= 0; index--) {
+    // Checked with the widest omission notice, so the final notice only ever shrinks.
+    const candidate = [said[index]!, ...kept];
+    if (!providerPromptExceedsInputLimit({ text: compose(said.length, candidate) }))
+      kept.unshift(said[index]!);
+  }
+  return compose(said.length - kept.length, kept);
 }
 
 /**

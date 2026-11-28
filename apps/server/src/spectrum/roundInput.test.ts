@@ -33,14 +33,23 @@ const roundAt = (step: number, phase: SpectrumRound["phase"], done: boolean): Sp
   })),
 });
 const base = makeState({ participants: colors, limit: 3, moderator: 1 });
-const question = { id: questionEntryId(base.threadId), text: `[User]\n${base.question}` };
+const question = {
+  id: questionEntryId(base.threadId),
+  role: "user" as const,
+  text: `[User]\n${base.question}`,
+};
 const reply = (step: number, label: string) => ({
   id: replyEntryId(
     roundAt(step, "relay", true).slots.find((slot) => slot.threadId === label.toLowerCase())!,
   ),
+  role: "assistant" as const,
   text: `[${label}]\nround ${step} answer from ${label}`,
 });
-const followUp = { id: MessageId.make("user:follow-up"), text: "Consider cost too." };
+const followUp = {
+  id: MessageId.make("user:follow-up"),
+  role: "user" as const,
+  text: "Consider cost too.",
+};
 const said = [0, 1, 2, 3].flatMap((step) => colors.map((color) => reply(step, color.label)));
 const messages = [question, followUp, ...said];
 /** The state as `prepare` sees it: the previous round complete, `next` not yet persisted. */
@@ -92,10 +101,17 @@ describe("roundInputs", () => {
       lacks: [base.question, "round 2 answer from Blue", "round 1 answer", "round 0 answer"],
     },
     {
+      // The follow-up reopened this cycle; its independent round already cleared the inbox.
       row: "White's synthesis",
-      text: () => inputFor(before(4), roundAt(4, "synthesis", false), "Red"),
+      text: () =>
+        inputFor(
+          before(4, { transcript: [question.id, followUp.id, ...before(4).transcript.slice(1)] }),
+          roundAt(4, "synthesis", false),
+          "Red",
+        ),
       contains: [
         base.question,
+        followUp.text,
         "round 3 answer from Blue",
         "round 3 answer from Red",
         "round 3 answer from Green",

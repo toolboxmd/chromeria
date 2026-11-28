@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Events from "../orchestration-v2/EventSink.ts";
 import * as Projection from "../orchestration-v2/ProjectionStore.ts";
 import { layer as serialization } from "../orchestration-v2/ThreadCommandExecutor.ts";
@@ -145,7 +146,7 @@ const refuse = Effect.fn("test.Council.refuse")(function* (run: OrchestrationV2R
  */
 const drive = Effect.fn("test.Council.drive")(function* (
   threadId: ThreadId,
-  answer: (label: string, step: number) => string | null,
+  answer: (label: string, step: number) => string | null | Effect.Effect<string>,
 ) {
   const controller = yield* Controller.SpectrumController;
   const projections = yield* Projection.ProjectionStoreV2;
@@ -181,7 +182,11 @@ const drive = Effect.fn("test.Council.drive")(function* (
     const slot = round.slots.find((candidate) => candidate.replyIds === null)!;
     const child = yield* projections.getThreadRecords(slot.threadId, ["runs"]);
     const run = child.runs.find((candidate) => candidate.id === slot.runId)!;
-    const reply = answer(round.phase === "synthesis" ? "White" : label(slot.threadId), round.step);
+    const produced = answer(
+      round.phase === "synthesis" ? "White" : label(slot.threadId),
+      round.step,
+    );
+    const reply = Effect.isEffect(produced) ? yield* produced : produced;
     if (reply === null) yield* refuse(run);
     else yield* finish(run, reply);
     current = yield* controller.resume(threadId);
@@ -257,5 +262,60 @@ it.effect("a relay round whose input is over the limit is never dispatched", () 
       const runs = (yield* projections.getThreadRecords(color.threadId, ["runs"])).runs;
       assert.strictEqual(runs.length, 1, color.label);
     }
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a Color start refused after a complete round ends the council with its cause", () =>
+  Effect.gen(function* () {
+    yield* setup;
+    yield* initializeRecoveryHistory;
+    const state = yield* (yield* Launch.SpectrumLaunchService).register(council(3));
+    const sql = yield* SqlClient.SqlClient;
+    // Blue's provider goes away before the relay round starts.
+    const { state: ended, inputs } = yield* drive(state.threadId, (label, step) =>
+      step === 0 && label === "Green"
+        ? sql`UPDATE fork_spectra SET payload_json = json_set(payload_json,
+            '$.participants[0].selection.instanceId', 'codex-gone') WHERE thread_id = ${state.threadId}`.pipe(
+            Effect.orDie,
+            Effect.as(`${label} said ${step}`),
+          )
+        : `${label} said ${step}`,
+    );
+    assert.deepStrictEqual(
+      inputs.map((entry) => entry.step),
+      [0, 0, 0],
+    );
+    assert.strictEqual(ended.status, "retired");
+    const text = ended.report!.text;
+    const expected =
+      "Spectrum could not finish: Blue's start was refused: No V2 provider adapter is registered for codex-gone. What the completed rounds said follows.";
+    assert.strictEqual(text.slice(0, expected.length), expected);
+    for (const label of ["Blue", "Red", "Green"])
+      assert.include(text, `[${label}]\n${label} said 0`);
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a pending oversized Color start from an earlier build is never dispatched", () =>
+  Effect.gen(function* () {
+    yield* setup;
+    yield* initializeRecoveryHistory;
+    const state = yield* (yield* Launch.SpectrumLaunchService).register(council(3));
+    yield* (yield* Round.SpectrumRoundService).prepare(state.threadId);
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE fork_spectra SET payload_json = json_set(payload_json,
+      '$.outbox[0].text', ${"x".repeat(LIMIT + 1)}) WHERE thread_id = ${state.threadId}`;
+    const ended = yield* (yield* Controller.SpectrumController).resume(state.threadId);
+    assert.strictEqual(ended.status, "retired");
+    assert.strictEqual(
+      ended.report!.text,
+      "Spectrum could not finish: Blue's independent input is over the 120,000 character limit.",
+    );
+    const projections = yield* Projection.ProjectionStoreV2;
+    for (const color of ended.participants)
+      assert.deepStrictEqual(
+        (yield* projections.getThreadRecords(color.threadId, ["runs"])).runs,
+        [],
+        color.label,
+      );
   }).pipe(Effect.provide(runtime)),
 );

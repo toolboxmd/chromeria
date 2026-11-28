@@ -16,12 +16,13 @@ export const questionEntryId = (threadId: ThreadId) =>
 export const replyEntryId = (slot: Pick<SpectrumSlot, "commandId">) =>
   MessageId.make(`${slot.commandId}:reply`);
 
-type Entry = Pick<OrchestrationV2ConversationMessage, "id" | "text">;
+type Entry = Pick<OrchestrationV2ConversationMessage, "id" | "text" | "role">;
 
 /**
  * Each slot's input, planned while `state.round` is still the previous round. A Color's thread
  * holds its earlier turns (a provider switch hands them over), so a relay input carries only the
- * other Colors' previous replies and new user messages; White gets each latest answer.
+ * other Colors' previous replies and new user messages. White gets the question, every user
+ * message and each latest answer.
  */
 export function roundInputs(
   state: SpectrumState,
@@ -39,7 +40,11 @@ export function roundInputs(
       .map((message) => message.text)
       .join("\n\n");
   const question = questionEntryId(state.threadId);
-  const fromUser = pick(new Set(state.inbox.filter((id) => id !== question)));
+  const fromUser = (ids: ReadonlyArray<string>) => {
+    const text = pick(new Set(ids.filter((id) => id !== question)));
+    return text.length === 0 ? "" : `Messages from the user:\n${text}`;
+  };
+  const user = fromUser(state.inbox);
   const previous = state.round?.slots ?? [];
   return round.slots.map((slot) => {
     const participant = memberOf(state, slot.threadId)!;
@@ -54,7 +59,6 @@ export function roundInputs(
           discussion.length === 0 ? "" : `Discussion:\n${discussion}`,
         ];
       }
-      const user = fromUser.length === 0 ? "" : `Messages from the user:\n${fromUser}`;
       if (round.phase === "independent")
         return [
           "Answer independently before reading other Colors.",
@@ -73,8 +77,11 @@ export function roundInputs(
         return [
           "Synthesize the council's final answer.",
           `Question:\n${state.question}`,
+          // A separate White never saw the follow-ups that reopened later cycles.
+          fromUser(
+            transcript.filter((message) => message.role === "user").map((message) => message.id),
+          ),
           `Each Color's latest answer:\n${replies(false)}`,
-          user,
         ];
       return [
         "Respond to the other Colors' latest answers and improve your answer.",
