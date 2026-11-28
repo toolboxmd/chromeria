@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import { useState } from "react";
+import { useState, type ComponentProps } from "react";
 import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
 import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -47,8 +47,11 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
     environmentThreadDetails.threadAtom(parentRef),
     (detail) => detail?.projection,
   );
-  const [viewingTaskId, setViewingTaskId] = useState<string | null>(null);
-  const viewingTask = projection?.subagents.find((agent) => agent.id === viewingTaskId);
+  const [selectedTask, setSelectedTask] = useState<
+    ComponentProps<typeof RemoteTaskViewer>["task"] | null
+  >(null);
+  const viewingTask =
+    projection?.subagents.find((agent) => agent.id === selectedTask?.id) ?? selectedTask;
   const presentation = presentPendingBackgroundWork(thread?.pendingBackgroundTasks ?? [], m);
   const openLinkedRead = useOpenLinkedThreadRead();
   const { presentationById } = useEnvironments();
@@ -98,12 +101,15 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
             item.kind === "subagent"
               ? projection?.subagents.find((candidate) => candidate.id === taskId)
               : undefined;
+          const subagent =
+            agent ??
+            (turnItem?.type === "subagent" ? { ...turnItem, id: turnItem.subagentId } : undefined);
           const route =
-            agent === undefined
+            subagent === undefined
               ? null
               : resolveSubagentOpen(
-                  subagentChildTarget(agent),
-                  agent.remoteChild,
+                  subagentChildTarget(subagent),
+                  subagent.remoteChild,
                   target.environmentId,
                   (id) => ownConnection(id)?.connected === true,
                 );
@@ -115,14 +121,14 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
                 }
               : route?.kind === "linked"
                 ? { ...route.target, linked: route.target }
-                : agent === undefined
+                : subagent === undefined
                   ? backgroundWorkThreadTarget(item, target.environmentId, ownConnection, (id) =>
                       links.get(id),
                     )
                   : null;
           const onOpen =
-            route?.kind === "source"
-              ? () => setViewingTaskId(taskId)
+            route?.kind === "source" && subagent !== undefined
+              ? () => setSelectedTask(subagent)
               : child === null
                 ? undefined
                 : () => openThread(child, item.label);
@@ -139,7 +145,7 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
         <RemoteTaskViewer
           environmentId={target.environmentId}
           task={viewingTask}
-          onClose={() => setViewingTaskId(null)}
+          onClose={() => setSelectedTask(null)}
         />
       ) : null}
     </View>

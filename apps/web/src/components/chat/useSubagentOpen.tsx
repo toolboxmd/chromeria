@@ -14,7 +14,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-relationships";
 import { SideThreadsOpenContext } from "../../hooks/useSideThreadTrigger";
 import { openLinkedThreadRead } from "../../lib/sideChatPane";
-import { useServerConfigs } from "../../state/entities";
+import { useConnectedEnvironmentIds } from "../../state/environments";
 import { RemoteTaskViewer } from "./RemoteTaskViewer";
 
 export function useSubagentOpen(
@@ -28,12 +28,12 @@ export function useSubagentOpen(
 ) {
   const [viewing, setViewing] = useState(false);
   const navigate = useNavigate();
-  const configs = useServerConfigs();
+  const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const route = resolveSubagentOpen(
     agent === null ? fallback : subagentChildTarget(agent),
     agent?.remoteChild,
     parentRef?.environmentId,
-    (id) => configs.has(id),
+    (id) => connectedEnvironmentIds.includes(id),
   );
   // Read-only timelines (guest page, linked pane) cannot open another thread.
   const canOpen = use(SideThreadsOpenContext) && route !== null;

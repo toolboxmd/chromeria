@@ -8,6 +8,7 @@ import { expect, it, vi } from "vite-plus/test";
 const state = vi.hoisted(() => ({
   subagents: [] as unknown[],
   configs: new Map<string, unknown>(),
+  connected: [] as EnvironmentId[],
   queries: [] as unknown[],
 }));
 
@@ -27,6 +28,11 @@ vi.mock("../../state/entities", () => {
     useProject: () => null,
   };
 });
+
+vi.mock("../../state/environments", async (original) => ({
+  ...(await original<typeof import("../../state/environments")>()),
+  useConnectedEnvironmentIds: () => state.connected,
+}));
 
 vi.mock("../ui/tooltip", () => ({
   Tooltip: ({ children }: { children: ReactNode }) => children,
@@ -131,6 +137,7 @@ it("opens a remote delegated task's notification card in its own environment", a
 
   state.subagents = [];
   state.configs = new Map();
+  state.connected = [];
   state.queries = [];
 
   await using screen = await render(null);
@@ -143,6 +150,7 @@ it("opens a remote delegated task's notification card in its own environment", a
 
   state.subagents = [remoteAgent];
   state.configs = new Map([["cavallo", {}]]);
+  state.connected = [EnvironmentId.make("cavallo")];
   const onOpenThread = vi.fn();
   await act(async () => {
     screen.rerender(
@@ -176,6 +184,7 @@ it("opens a remote notification read-only until the client connects there", asyn
 
   state.subagents = [];
   state.configs = new Map();
+  state.connected = [];
   state.queries = [];
   useRightPanelStore.setState({ byThreadKey: {} });
 
@@ -206,9 +215,9 @@ it("opens a remote notification read-only until the client connects there", asyn
   expect(onOpenThread).not.toHaveBeenCalled();
   expect(readOnlyViews()).toEqual([expect.objectContaining(remoteChildReadOnlyView)]);
 
-  // The native config atom publishes a new snapshot when membership changes.
-  // In-place edits hide those changes from the compiler's cached consumer.
+  // The connection summary publishes a new snapshot when membership changes.
   state.configs = new Map([["cavallo", {}]]);
+  state.connected = [EnvironmentId.make("cavallo")];
   await rerender();
   const buttons = buttonsByLabel("Open subagent thread");
   expect(buttons).toHaveLength(1);
@@ -222,9 +231,15 @@ it("opens a remote notification read-only until the client connects there", asyn
 });
 
 const entries = ["transcript", "notification", "background"] as const;
-it.each([false, true].flatMap((connected) => entries.map((entry) => ({ connected, entry }))))(
-  "opens a negotiated job from $entry when B connected=$connected",
-  async ({ connected, entry }) => {
+it.each(
+  [
+    { connected: false, cached: false },
+    { connected: false, cached: true },
+    { connected: true, cached: true },
+  ].flatMap((connection) => entries.map((entry) => ({ ...connection, entry }))),
+)(
+  "opens a negotiated job from $entry when B connected=$connected cached=$cached",
+  async ({ connected, cached, entry }) => {
     using _cleanup = {
       [Symbol.dispose]: () => {
         vi.restoreAllMocks();
@@ -234,6 +249,7 @@ it.each([false, true].flatMap((connected) => entries.map((entry) => ({ connected
 
     state.subagents = [];
     state.configs = new Map();
+    state.connected = [];
     state.queries = [];
 
     await using screen = await render(null);
@@ -249,7 +265,8 @@ it.each([false, true].flatMap((connected) => entries.map((entry) => ({ connected
         remoteChild: { ...remoteAgent.remoteChild, launch: { lifecycleVersion: 1 } },
       },
     ];
-    if (connected) state.configs.set("cavallo", {});
+    if (cached) state.configs.set("cavallo", {});
+    if (connected) state.connected = [EnvironmentId.make("cavallo")];
     const onOpenThread = vi.fn();
     const common = { parentRef, subagentId: NodeId.make("remote-agent"), onOpenThread };
     await act(async () => {
@@ -321,6 +338,7 @@ it.each(
 
     state.subagents = [];
     state.configs = new Map();
+    state.connected = [];
     state.queries = [];
     useRightPanelStore.setState({ byThreadKey: {} });
 
@@ -340,7 +358,10 @@ it.each(
           }
         : remoteAgent,
     ];
-    if (connected) state.configs.set("cavallo", {});
+    if (connected) {
+      state.configs.set("cavallo", {});
+      state.connected = [EnvironmentId.make("cavallo")];
+    }
     const onOpenThread = vi.fn();
     const common = { parentRef, subagentId: NodeId.make("remote-agent"), onOpenThread };
     await act(async () => {

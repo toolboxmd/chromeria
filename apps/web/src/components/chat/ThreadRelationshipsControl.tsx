@@ -78,12 +78,15 @@ import {
   useProjects,
   useQuietThreadProjection,
   useQuietThreadShell,
-  useServerConfigs,
   useThreadRelationshipShells,
   useHiddenThreadKeys,
   useAnyEnvironmentHiding,
 } from "../../state/entities";
-import { useEnvironment, useEnvironmentProviders } from "../../state/environments";
+import {
+  useConnectedEnvironmentIds,
+  useEnvironment,
+  useEnvironmentProviders,
+} from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import {
   applyProviderInstanceSettings,
@@ -547,7 +550,7 @@ export function ThreadRelationshipsPanel(props: {
   const providersByEnvironment = useEnvironmentProviders();
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(props.environmentId));
   const selectedRemoteTask = projection?.subagents.find((task) => task.id === viewingRemoteTask);
-  const serverConfigs = useServerConfigs();
+  const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const relationshipShells = useThreadRelationshipShells(ref);
   const hiddenKeys = useHiddenThreadKeys();
   const hidingAnywhere = useAnyEnvironmentHiding();
@@ -928,12 +931,12 @@ export function ThreadRelationshipsPanel(props: {
     const remoteEnvironmentId = !isParent ? rowEnvironment : null;
     const rowEnvironmentId = remoteEnvironmentId ?? props.environmentId;
     const remoteUnreachable =
-      remoteEnvironmentId !== null && !serverConfigs.has(remoteEnvironmentId);
+      remoteEnvironmentId !== null && !connectedEnvironmentIds.includes(remoteEnvironmentId);
     const route = resolveSubagentOpen(
       { threadId, environmentId: remoteEnvironmentId },
       agent?.remoteChild,
       props.environmentId,
-      (id) => serverConfigs.has(id),
+      (id) => connectedEnvironmentIds.includes(id),
     );
     const sourceViewable = route?.kind === "source";
     const readOnlyChild = route?.kind === "linked" ? route.target : null;
