@@ -25,6 +25,7 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -514,6 +515,8 @@ it.effect.each([
                 ),
               ),
             );
+            // The reaction that persists the retry has no deadline, so settlement has none.
+            yield* TestClock.adjust("3 minutes");
           }
         } else if (row === "cut and its continuation declined") {
           yield* orchestrator.recordRestartCutDecline(
