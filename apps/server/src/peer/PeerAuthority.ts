@@ -50,6 +50,7 @@ import {
   ScheduledTaskId,
   OrchestrationV2LinkOrigin,
   type OrchestrationV2ThreadShell,
+  type CommandId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Result from "effect/Result";
@@ -135,11 +136,15 @@ const ReturnNotice = Schema.Struct({
 const decodeSentInput = Schema.decodeUnknownOption(
   Schema.Struct({ threadId: ThreadId, message: Schema.String }),
 );
-const sentInput = (args: unknown) =>
+const sentInput = (args: unknown, stopToken: CommandId | undefined) =>
   Option.match(decodeSentInput(args), {
     onNone: () => ({}),
     onSome: (sent) => ({
-      sent: { threadId: sent.threadId, message: sent.message.slice(0, UNDELIVERED_EXCERPT) },
+      sent: {
+        threadId: sent.threadId,
+        message: sent.message.slice(0, UNDELIVERED_EXCERPT),
+        ...(stopToken === undefined ? {} : { stopToken }),
+      },
     }),
   });
 /** The destination refused a queued input this source sent; the source tells its sender. */
@@ -744,10 +749,6 @@ const make = Effect.gen(function* () {
           Effect.mapError(unavailable),
         );
       }
-      if (peer.noticeVersion === 1)
-        yield* sql`UPDATE peer_authority_sessions SET notice_version=1 WHERE session_id=${sessionId}`.pipe(
-          Effect.mapError(unavailable),
-        );
       const rows = yield* sql<{
         environment_id: string;
         generation: string;
@@ -824,6 +825,12 @@ const make = Effect.gen(function* () {
       yield* enroll(scope, input);
       if (scope.client?.linked !== true) return yield* denied("An authenticated peer is required.");
       const sessionId = scope.client.sessionId;
+      // The reader's own header decides, so a source rolled back to an older build stops
+      // receiving frames it cannot decode, including ones queued before the rollback.
+      const readsNotices = input.noticeVersion === 1 ? 1 : 0;
+      yield* sql`UPDATE peer_authority_sessions SET notice_version=${readsNotices} WHERE session_id=${sessionId}`.pipe(
+        Effect.mapError(unavailable),
+      );
       for (const answer of input.answers) {
         yield* sql`UPDATE peer_control_frames SET answer_json = ${json(answer.result)} WHERE id = ${answer.id} AND session_id = ${sessionId} AND answer_json IS NULL`.pipe(
           Effect.mapError(unavailable),
@@ -834,7 +841,7 @@ const make = Effect.gen(function* () {
         sql<{
           frame_json: string;
           cursor: number;
-        }>`SELECT rowid AS cursor, frame_json FROM peer_control_frames WHERE session_id = ${sessionId} AND answer_json IS NULL AND rowid > ${input.after ?? 0} ORDER BY rowid LIMIT 32`.pipe(
+        }>`SELECT rowid AS cursor, frame_json FROM peer_control_frames WHERE session_id = ${sessionId} AND answer_json IS NULL AND rowid > ${input.after ?? 0} AND (${readsNotices} = 1 OR json_extract(frame_json, '$.body.type') <> 'undelivered') ORDER BY rowid LIMIT 32`.pipe(
           Effect.mapError(unavailable),
         );
       const pendingSignal =
@@ -1006,8 +1013,39 @@ const make = Effect.gen(function* () {
     purpose?: "local" | "interactive",
     replacements?: ReadonlyMap<string, Automation.AutomationCertificate>,
     capabilityView?: "operation" | "contributor",
+  ) => Effect.Effect<PeerCeiling, OrchestratorMcpFailure> = Effect.fn(
+    "PeerAuthority.validateEntry",
+  )(function* (
+    record: ExecutionRecord,
+    stop?: StopValidation,
+    coverage?: Coverage,
+    purpose?: "local" | "interactive",
+    replacements?: ReadonlyMap<string, Automation.AutomationCertificate>,
+    capabilityView?: "operation" | "contributor",
+  ) {
+    const acceptedInput = yield* AcceptedInputExecution;
+    // Only the record checked first may use the accepted-input exception, never its owners.
+    return yield* validateRecord(
+      acceptedInput,
+      record,
+      stop,
+      coverage,
+      purpose,
+      replacements,
+      capabilityView,
+    ).pipe(Effect.provideService(AcceptedInputExecution, false));
+  });
+  const validateRecord: (
+    acceptedInput: boolean,
+    record: ExecutionRecord,
+    stop?: StopValidation,
+    coverage?: Coverage,
+    purpose?: "local" | "interactive",
+    replacements?: ReadonlyMap<string, Automation.AutomationCertificate>,
+    capabilityView?: "operation" | "contributor",
   ) => Effect.Effect<PeerCeiling, OrchestratorMcpFailure> = Effect.fn("PeerAuthority.validate")(
     function* (
+      acceptedInput: boolean,
       record: ExecutionRecord,
       stop?: StopValidation,
       coverage?: Coverage,
@@ -1263,7 +1301,7 @@ const make = Effect.gen(function* () {
           body: {
             type: "validate",
             envelope: record.envelope,
-            ...((yield* AcceptedInputExecution) ? { acceptedInput: true as const } : {}),
+            ...(acceptedInput ? { acceptedInput: true as const } : {}),
             ...(stop === undefined ||
             record.envelope.environmentId !== stop.pair.parentEnvironmentId ||
             here !== stop.pair.childEnvironmentId
@@ -1343,9 +1381,12 @@ const make = Effect.gen(function* () {
         const sentByCompletedRun =
           originRunId !== null &&
           record.tool === "t3_thread_send" &&
-          (yield* AcceptedInputExecution) &&
+          acceptedInput &&
           (yield* threads.getRun(thread.id, originRunId).pipe(Effect.mapError(unavailable)))
             ?.status === "completed" &&
+          // Any Stop since the send withdraws it, even one the user later resumed.
+          (yield* threads.getThread(thread.id).pipe(Effect.mapError(unavailable))).forkRetirement
+            ?.token === record.sent?.stopToken &&
           !(yield* isThreadRetired(thread.id).pipe(
             Effect.provideService(ProjectionStore.ProjectionStoreV2, threads),
             Effect.mapError(unavailable),
@@ -1738,7 +1779,16 @@ const make = Effect.gen(function* () {
         tool,
         readOnly,
         originRunId: origin?.activeRunId ?? null,
-        ...(tool === "t3_thread_send" ? sentInput(args) : {}),
+        ...(tool === "t3_thread_send"
+          ? sentInput(
+              args,
+              scope.thread === undefined
+                ? undefined
+                : (yield* threads
+                    .getThread(scope.thread.threadId)
+                    .pipe(Effect.mapError(unavailable))).forkRetirement?.token,
+            )
+          : {}),
         ...(pair ? { pair } : {}),
       };
       yield* save(record);

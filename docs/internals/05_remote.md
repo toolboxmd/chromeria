@@ -57,8 +57,9 @@ side lists and revokes it in Sharing & access like any other session, and owns i
   it again. The caller inspects the destination and chooses a new request key.
 - **A queued message can start after its sender's run.** A forwarded action's authority normally
   ends with the run that made it. One exception: a busy thread may still start a queued
-  `t3_thread_send` message after the sender's run completed normally. A stopped, failed or
-  archived sender, narrowed modes and a removed link still refuse it. The run it starts keeps the
+  `t3_thread_send` message after the sender's run completed normally. Any Stop since the send
+  (even one later resumed), a failed or archived sender, narrowed modes and a removed link still
+  refuse it. The run it starts keeps the
   sender's ceilings, and its own tool calls that depend on the sender fail once that run has ended.
   The destination reports a refusal through the link mailbox, and the source queues a notice in
   the sending thread. No notice reaches a sender that Stop retired, over a removed link, or to a

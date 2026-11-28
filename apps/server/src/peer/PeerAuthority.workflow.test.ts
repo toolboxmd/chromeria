@@ -8,6 +8,10 @@ import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as Schema from "effect/Schema";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
@@ -801,9 +805,9 @@ it.live.each([
     refusal: ceilingExceeded,
     notice: "sent",
   },
-  // An older source never advertised that it can decode the notice frame.
+  // The source rolls back to a build that cannot decode the notice frame.
   {
-    name: "remote, source without notice support",
+    name: "remote, source rolled back to a build without notices",
     target: "remote",
     sender: "ended",
     refusal: null,
@@ -823,6 +827,14 @@ it.live.each([
     sender: "ended-then-stopped",
     refusal: inactive,
     notice: "retired",
+  },
+  // Resume does not revive a send that a Stop after it withdrew.
+  {
+    name: "remote, sender stopped and resumed after its run ended",
+    target: "remote",
+    sender: "ended-stopped-resumed",
+    refusal: inactive,
+    notice: "sent",
   },
   // The destination can no longer reach the source.
   {
@@ -886,8 +898,30 @@ it.live.each([
         commandId: CommandId.make(`${key}-stop`),
         threadId: parent,
       });
-      if (row.sender === "ended" || row.sender === "ended-then-stopped") yield* endSource;
-      if (row.sender === "stopped" || row.sender === "ended-then-stopped") yield* stopSource;
+      if (
+        row.sender === "ended" ||
+        row.sender === "ended-then-stopped" ||
+        row.sender === "ended-stopped-resumed"
+      )
+        yield* endSource;
+      if (
+        row.sender === "stopped" ||
+        row.sender === "ended-then-stopped" ||
+        row.sender === "ended-stopped-resumed"
+      )
+        yield* stopSource;
+      if (row.sender === "ended-stopped-resumed")
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${key}-resume`),
+          threadId: parent,
+          messageId: MessageId.make(`${key}-resume`),
+          text: "Carry on",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
       if (row.sender === "narrowed") {
         yield* endSource;
         yield* a.threads.dispatch({
@@ -941,11 +975,38 @@ it.live.each([
         id: string;
       }>`SELECT id FROM peer_control_frames WHERE json_extract(frame_json, '$.body.type')='undelivered'`;
       if ("notice" in row && row.notice === "unsupported") {
-        // Stop the source's channel first: its next enrollment would advertise support again.
         yield* a.stopConnections;
-        yield* sql`UPDATE peer_authority_sessions SET notice_version=0`;
+        const owner = (yield* sql<{
+          record_id: string;
+        }>`SELECT record_id FROM peer_effect_authority WHERE effect_id=${effectId}`)[0]!;
+        // Queued while the source still advertised notices.
         yield* node.authority.reportUndelivered(effectId, ceilingExceeded);
-        expect(yield* undeliveredFrames).toHaveLength(0);
+        expect(yield* undeliveredFrames).toHaveLength(1);
+        const resolved = yield* a.links.resolve(b.environmentId);
+        const oldHeader = {
+          environmentId: a.environmentId,
+          generation: resolved.link.launchIdentity,
+          automationVersion: 1,
+        };
+        const drained = yield* HttpClient.execute(
+          HttpClientRequest.post(`${resolved.url}/mcp/peer-control`).pipe(
+            HttpClientRequest.setHeaders({
+              authorization: `Bearer ${resolved.token}`,
+              [PeerAuthority.LINK_HEADER]: json(oldHeader),
+            }),
+            HttpClientRequest.setBody(
+              HttpBody.text(json({ ...oldHeader, answers: [], wait: false }), "application/json"),
+            ),
+          ),
+        ).pipe(
+          Effect.flatMap((response) => response.text),
+          Effect.provide(FetchHttpClient.layer),
+        );
+        expect(drained).not.toContain('"undelivered"');
+        const secondEffect = `effect:${key}-second-refusal`;
+        yield* sql`INSERT INTO peer_effect_authority (effect_id, record_id) VALUES (${secondEffect}, ${owner.record_id})`;
+        yield* node.authority.reportUndelivered(secondEffect, ceilingExceeded);
+        expect(yield* undeliveredFrames).toHaveLength(1);
         return;
       }
       const executed = yield* Ref.make<ReadonlyArray<string>>([]);
