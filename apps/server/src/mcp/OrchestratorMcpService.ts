@@ -3022,6 +3022,7 @@ const make = Effect.gen(function* () {
               Effect.map((runtimeMode) => ({ modelSelection, runtimeMode })),
             ),
         );
+        const title = firstLineTitle(input.title);
         yield* threadManagement
           .dispatch({
             type: "delegated_task.group.request",
@@ -3034,7 +3035,7 @@ const make = Effect.gen(function* () {
             parentNodeId: parentRun.rootNodeId,
             groupId,
             task: [colors.kitText, taskPrompt(input)].filter(Boolean).join("\n\n"),
-            ...(input.title === undefined ? {} : { title: input.title }),
+            ...(title === undefined ? {} : { title }),
             members: [first!, ...rest],
             interactionMode: yield* resolveInteractionMode(
               parent.thread.interactionMode,
