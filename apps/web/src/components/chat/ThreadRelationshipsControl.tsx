@@ -1,4 +1,4 @@
-import { hasSourceRemoteTaskView } from "@t3tools/client-runtime/state/remote-tasks";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
 import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { useAtomValue } from "@effect/atom-react";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
@@ -78,12 +78,15 @@ import {
   useProjects,
   useQuietThreadProjection,
   useQuietThreadShell,
-  useServerConfigs,
   useThreadRelationshipShells,
   useHiddenThreadKeys,
   useAnyEnvironmentHiding,
 } from "../../state/entities";
-import { useEnvironment, useEnvironmentProviders } from "../../state/environments";
+import {
+  useConnectedEnvironmentIds,
+  useEnvironment,
+  useEnvironmentProviders,
+} from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import {
   applyProviderInstanceSettings,
@@ -547,7 +550,7 @@ export function ThreadRelationshipsPanel(props: {
   const providersByEnvironment = useEnvironmentProviders();
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(props.environmentId));
   const selectedRemoteTask = projection?.subagents.find((task) => task.id === viewingRemoteTask);
-  const serverConfigs = useServerConfigs();
+  const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const relationshipShells = useThreadRelationshipShells(ref);
   const hiddenKeys = useHiddenThreadKeys();
   const hidingAnywhere = useAnyEnvironmentHiding();
@@ -928,14 +931,16 @@ export function ThreadRelationshipsPanel(props: {
     const remoteEnvironmentId = !isParent ? rowEnvironment : null;
     const rowEnvironmentId = remoteEnvironmentId ?? props.environmentId;
     const remoteUnreachable =
-      remoteEnvironmentId !== null && !serverConfigs.has(remoteEnvironmentId);
-    const sourceViewable = hasSourceRemoteTaskView(agent);
-    // An unconnected remote child reads read-only through this environment.
-    const readOnlyChild =
-      remoteUnreachable && !sourceViewable && agent?.remoteChild !== undefined
-        ? agent.remoteChild
-        : null;
-    const rowUnavailable = remoteUnreachable && !sourceViewable && readOnlyChild === null;
+      remoteEnvironmentId !== null && !connectedEnvironmentIds.includes(remoteEnvironmentId);
+    const route = resolveSubagentOpen(
+      { threadId, environmentId: remoteEnvironmentId },
+      agent?.remoteChild,
+      props.environmentId,
+      (id) => connectedEnvironmentIds.includes(id),
+    );
+    const sourceViewable = route?.kind === "source";
+    const readOnlyChild = route?.kind === "linked" ? route.target : null;
+    const rowUnavailable = route === null;
     const canStop =
       agent &&
       agent.remoteChild === undefined &&
@@ -1008,42 +1013,30 @@ export function ThreadRelationshipsPanel(props: {
         : !sourceViewable
           ? gt("Runs on {label}, which this client is not connected to", { label: remoteLabel })
           : gt("Runs on {label}, available through this conversation", {
-              label: agent.remoteChild.label,
+              label: remoteLabel,
             })
       : remoteEnvironmentId !== null
         ? relationshipRemoteHint(edge, props.threadId, isSideChat, remoteLabel, m)
         : relationshipHint(edge, props.threadId, isSideChat, m);
-    const sourceRemoteTask = projection?.subagents.find(
-      (task) =>
-        task.id === agent?.id &&
-        task.remoteChild?.threadId !== undefined &&
-        hasSourceRemoteTaskView(task),
-    );
     const openRow = () => {
-      if (rowUnavailable) return;
-      if (sourceRemoteTask) setViewingRemoteTask(sourceRemoteTask.id);
-      else openThread(threadId, rowEnvironmentId);
+      if (route?.kind === "source" && agent !== undefined) setViewingRemoteTask(agent.id);
+      else if (route?.kind === "direct") openThread(threadId, rowEnvironmentId);
     };
     // A local side chat or subagent opens beside this thread or in its place, as the click asks.
     const openProps =
-      readOnlyChild !== null && remoteEnvironmentId !== null
+      readOnlyChild !== null
         ? trigger((intent) =>
             openLinkedThreadRead({
               panelRef: ref,
               target: {
-                viaEnvironmentId: props.environmentId,
-                environmentId: remoteEnvironmentId,
-                threadId,
-                label: readOnlyChild.label,
+                ...readOnlyChild,
                 title: threadTitle,
               },
               intent,
               navigate,
             }),
           )
-        : sourceRemoteTask === undefined &&
-            remoteEnvironmentId === null &&
-            (isSideChat || (isSubagent && !isParent))
+        : remoteEnvironmentId === null && (isSideChat || (isSubagent && !isParent))
           ? trigger((intent) => openSideThreadRow(threadId, intent))
           : { onClick: openRow };
     const RelationshipPopup = agent ? ThreadHoverCardPopup : TooltipPopup;
@@ -1174,17 +1167,7 @@ export function ThreadRelationshipsPanel(props: {
                     part="primary"
                     aria-label={`${threadTitle} ${threadRelationshipStatusLabel(rowStatus, m)}`}
                     aria-disabled={rowUnavailable || undefined}
-                    onClick={() => {
-                      if (rowUnavailable) return;
-                      const remoteTask = projection?.subagents.find(
-                        (task) =>
-                          task.id === agent?.id &&
-                          task.remoteChild?.threadId !== undefined &&
-                          hasSourceRemoteTaskView(task),
-                      );
-                      if (remoteTask) setViewingRemoteTask(remoteTask.id);
-                      else openThread(threadId, rowEnvironmentId);
-                    }}
+                    {...openProps}
                   />
                 }
               >

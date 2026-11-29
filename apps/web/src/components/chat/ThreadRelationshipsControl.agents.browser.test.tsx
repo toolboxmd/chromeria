@@ -14,6 +14,7 @@ const state = vi.hoisted(() => ({
   projects: [] as unknown[],
   configs: new Map<string, unknown>(),
   disabledEnvironments: new Set<string>(),
+  offlineEnvironments: new Set<string>(),
   showTooltips: false,
   command: vi.fn().mockResolvedValue({ _tag: "Success" }),
   workflowCommand: vi.fn().mockResolvedValue({ _tag: "Success" }),
@@ -39,6 +40,10 @@ vi.mock(import("../../state/entities"), async (original) => ({
 }));
 vi.mock(import("../../state/environments"), async (original) => ({
   ...(await original()),
+  useConnectedEnvironmentIds: (() =>
+    [...state.configs.keys()].filter(
+      (id) => !state.disabledEnvironments.has(id) && !state.offlineEnvironments.has(id),
+    )) as never,
   useEnvironmentProviders: (() =>
     new Map(
       [...state.configs].map(([id, config]) => [id, (config as { providers: unknown }).providers]),
@@ -116,6 +121,7 @@ it("shows a child delegated to a linked environment and opens it there", async (
   state.projects = [];
   state.configs.clear();
   state.disabledEnvironments.clear();
+  state.offlineEnvironments.clear();
   state.showTooltips = false;
   state.navigate.mockClear();
   state.command.mockClear();
@@ -244,7 +250,7 @@ it("shows a child delegated to a linked environment and opens it there", async (
 
   state.navigate.mockClear();
   useRightPanelStore.setState({ byThreadKey: {} });
-  state.configs.delete("cavallo");
+  state.offlineEnvironments.add("cavallo");
   await update();
   const disconnectedRowButton = buttons().find((button) =>
     button.textContent?.includes("Remote roast thread"),
@@ -334,6 +340,7 @@ it.each([
     state.projects = [];
     state.configs.clear();
     state.disabledEnvironments.clear();
+    state.offlineEnvironments.clear();
     state.showTooltips = false;
     state.projection = {
       thread: {

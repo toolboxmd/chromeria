@@ -1,6 +1,7 @@
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { Button } from "../../components/ui/Button";
-import { hasSourceRemoteTaskView } from "@t3tools/client-runtime/state/remote-tasks";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
 import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { ThreadSubagentGroup } from "./thread-subagent-group";
 import { ProposedPlanCard } from "./ProposedPlanCard";
@@ -58,7 +59,6 @@ import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import * as DateTime from "effect/DateTime";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { useServerConfigs } from "../../state/entities";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { toolActivityFaviconUrl } from "@t3tools/shared/favicon";
@@ -120,7 +120,7 @@ import Animated, {
 } from "react-native-reanimated";
 import { useAssetUrl } from "../../state/assets";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
-import { useOpenLinkedThread } from "./useOpenLinkedThread";
+import { useOpenLinkedThread, useOpenLinkedThreadRead } from "./useOpenLinkedThread";
 import { startShimmerSteps } from "./work-shimmer-steps";
 
 const SHIMMER_WIDTH = 72;
@@ -903,6 +903,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   const gt = useGT();
   const messages = useMessages();
   const openLinkedThread = useOpenLinkedThread();
+  const openLinkedRead = useOpenLinkedThreadRead();
   const canSignInToMcp = useAtomValue(
     threadEnvironment.mcpSignInStart.permissionAtom(props.environmentId),
   );
@@ -925,7 +926,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
       ? { environmentId: props.environmentId, row: row.projectedItem }
       : null,
   );
-  const serverConfigs = useServerConfigs();
+  const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
   // A remote delegated task's notification names only the task, so resolve
   // its work through the parent's live record, including negotiated source viewing.
   const notifiedTaskId =
@@ -1060,20 +1061,16 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
       : null;
   // Signed in, the notice is an ordinary row again.
   const opensMcpSignIn = mcpSignInTarget !== null && !mcpSignedIn;
-  const sourceView = hasSourceRemoteTaskView(notifiedAgent ?? undefined);
-  const remoteTarget = notifiedAgent === null ? null : subagentChildTarget(notifiedAgent);
-  const notifiedTarget =
-    notifiedSubagentThreadId !== undefined
-      ? { threadId: notifiedSubagentThreadId, environmentId: props.environmentId }
-      : remoteTarget !== null &&
-          (sourceView ||
-            remoteTarget.environmentId === null ||
-            serverConfigs.has(remoteTarget.environmentId))
-        ? {
-            threadId: remoteTarget.threadId,
-            environmentId: remoteTarget.environmentId ?? props.environmentId,
-          }
-        : null;
+  const notifiedTarget = resolveSubagentOpen(
+    notifiedAgent !== null
+      ? subagentChildTarget(notifiedAgent)
+      : notifiedSubagentThreadId === undefined
+        ? null
+        : { threadId: notifiedSubagentThreadId, environmentId: null },
+    notifiedAgent?.remoteChild,
+    props.environmentId,
+    (id) => connectedEnvironmentIds.includes(id),
+  );
   // A sign-in notice opens its sheet instead; a nested button would be out of VoiceOver's reach.
   const canExpand = row.canExpand && notifiedTarget === null && !opensMcpSignIn;
   const reasoning = row.projectedItem.item.type === "reasoning" ? row.projectedItem.item : null;
@@ -1172,15 +1169,23 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
         }
         accessibilityState={canExpand ? { expanded } : undefined}
         onPress={() => {
-          if (sourceView) {
+          if (notifiedTarget?.kind === "source") {
             setViewRemote(true);
             return;
           }
-          if (notifiedTarget !== null) {
+          if (notifiedTarget?.kind === "direct") {
             openLinkedThread({
-              environmentId: String(notifiedTarget.environmentId),
-              threadId: String(notifiedTarget.threadId),
+              environmentId: notifiedTarget.target.environmentId ?? props.environmentId,
+              threadId: notifiedTarget.target.threadId,
             });
+            return;
+          }
+          if (notifiedTarget?.kind === "linked") {
+            openLinkedRead(
+              notifiedTarget.target,
+              notifiedTarget.target,
+              notifiedAgent?.title ?? null,
+            );
             return;
           }
           if (opensMcpSignIn) {
@@ -1452,7 +1457,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
           ) : null}
         </Animated.View>
       ) : null}
-      {viewRemote && sourceView && notifiedAgent !== null ? (
+      {viewRemote && notifiedAgent !== null ? (
         <RemoteTaskViewer
           environmentId={props.environmentId}
           task={notifiedAgent}
