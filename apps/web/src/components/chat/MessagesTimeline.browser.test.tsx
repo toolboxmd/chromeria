@@ -71,10 +71,10 @@ import {
 import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 
 const remoteConnection = vi.hoisted(() => ({ connected: true }));
-vi.mock(import("../../state/entities"), async (original) => ({
+vi.mock(import("../../state/environments"), async (original) => ({
   ...(await original()),
-  useServerConfigs: (() =>
-    remoteConnection.connected ? new Map([["environment-cavallo", {}]]) : new Map()) as never,
+  useConnectedEnvironmentIds: (() =>
+    remoteConnection.connected ? ["environment-cavallo"] : []) as never,
 }));
 const environmentQuery = vi.hoisted(() => ({
   error: "Pull request not found" as string | null,
@@ -3044,7 +3044,7 @@ it("shows T3 Code's push hooks approval as its own question and another server's
   expect(onRespondToApproval).toHaveBeenLastCalledWith(otherRequest, "decline");
 });
 
-it("opens a remote child in its environment and disables the link after disconnect", async () => {
+it("opens a remote child in its environment, and read-only through this one after disconnect", async () => {
   const onOpenThread = vi.fn();
   const entries = [
     {
@@ -3085,7 +3085,7 @@ it("opens a remote child in its environment and disables the link after disconne
     const disconnectedFold = screen.buttons(/^Worked for/)[0];
     if (disconnectedFold) await click(disconnectedFold);
     await vi.waitFor(() => expect(screen.text()).toContain("Remote roast"));
-    expect(screen.buttons("Open Remote roast")).toHaveLength(0);
+    await click(screen.button("Open Remote roast"));
     expect(onOpenThread).not.toHaveBeenCalled();
   } finally {
     remoteConnection.connected = true;
