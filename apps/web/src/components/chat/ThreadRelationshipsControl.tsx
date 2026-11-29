@@ -329,6 +329,20 @@ function LineageSubagentTooltip({
   );
 }
 
+/** A linked machine stops listing an idle child's shell; its current title is then read there. */
+function UnlistedRemoteChildTitle(props: {
+  readonly childRef: ScopedThreadRef;
+  readonly children: (title: string | undefined) => ReactNode;
+}) {
+  const titles = useEnvironmentQuery(
+    orchestrationEnvironment.threadTitles({
+      environmentId: props.childRef.environmentId,
+      input: { threadIds: [props.childRef.threadId] },
+    }),
+  );
+  return props.children(titles.data?.[props.childRef.threadId]);
+}
+
 function currentSubagent<Agent extends RuntimeSubagent>(
   agent: Agent | undefined,
   childThread: OrchestrationV2ThreadShell | null | undefined,
@@ -374,20 +388,6 @@ function RemoteSubagentRow(props: {
   const gt = useGT();
   const m = useMessages();
   const { remoteChild } = props.agent;
-  const childRef =
-    remoteChild.threadId === undefined
-      ? null
-      : scopeThreadRef(remoteChild.environmentId, remoteChild.threadId);
-  const child = useQuietThreadShell(childRef);
-  const connected = useEnvironment(remoteChild.environmentId)?.connection.phase === "connected";
-  const titles = useEnvironmentQuery(
-    connected && child === null && childRef !== null
-      ? orchestrationEnvironment.threadTitles({
-          environmentId: childRef.environmentId,
-          input: { threadIds: [childRef.threadId] },
-        })
-      : null,
-  );
   const status = props.agent.status;
   const failed = status === "failed";
   const timing = {
@@ -397,11 +397,7 @@ function RemoteSubagentRow(props: {
   };
   const showElapsed = !failed && deriveSubagentElapsedMs(timing, 0) !== null;
   const title = relationshipThreadTitle({
-    title:
-      child?.title ??
-      (childRef === null ? undefined : titles.data?.[childRef.threadId]) ??
-      props.agent.title ??
-      gt("Subagent"),
+    title: props.agent.title ?? gt("Subagent"),
     isSubagent: true,
   });
   // A launch still pending on the linked environment has no thread to open yet.
@@ -937,11 +933,10 @@ export function ThreadRelationshipsPanel(props: {
         ? null
         : (graph.nodes.get(mergeTargetThreadId)?.thread?.title ?? null);
 
-  const renderRelationshipRow = ({
-    threadId,
-    environmentId: rowEnvironment,
-    edge,
-  }: ThreadRelationshipWalkRow) => {
+  const renderRelationshipRow = (
+    { threadId, environmentId: rowEnvironment, edge }: ThreadRelationshipWalkRow,
+    unlistedRemoteTitle?: string,
+  ) => {
     const node = getThreadRelationshipNode(graph, threadId, rowEnvironment);
     const isSubagent = edge.kind === "subagent";
     // The merge target is a local thread; a same-id child in a
@@ -1007,6 +1002,7 @@ export function ThreadRelationshipsPanel(props: {
         workflowGroup?.workflow.workflowName ??
         (remoteEnvironmentId === null ? resolvedThreadTitles[threadId] : undefined) ??
         node?.thread?.title ??
+        unlistedRemoteTitle ??
         agent?.title ??
         threadId,
       isSubagent,
@@ -1316,6 +1312,26 @@ export function ThreadRelationshipsPanel(props: {
     );
   };
 
+  const renderLineageRow = (row: ThreadRelationshipWalkRow) => {
+    const remoteEnvironmentId = isParentThreadRelationship(row.edge, props.threadId)
+      ? null
+      : row.environmentId;
+    if (
+      remoteEnvironmentId == null ||
+      !connectedEnvironmentIds.includes(remoteEnvironmentId) ||
+      getThreadRelationshipNode(graph, row.threadId, row.environmentId)?.thread != null
+    )
+      return renderRelationshipRow(row);
+    return (
+      <UnlistedRemoteChildTitle
+        key={threadRelationshipNodeKey(row.threadId, row.environmentId)}
+        childRef={scopeThreadRef(remoteEnvironmentId, row.threadId)}
+      >
+        {(title) => renderRelationshipRow(row, title)}
+      </UnlistedRemoteChildTitle>
+    );
+  };
+
   return (
     <TooltipProvider>
       {lineageVisible ? (
@@ -1394,7 +1410,7 @@ export function ThreadRelationshipsPanel(props: {
                       anyInstanceBadge={hasInstanceBadge(providerEntries)}
                     />
                   ) : (
-                    renderRelationshipRow(row)
+                    renderLineageRow(row)
                   ),
                 )
               }
@@ -1418,7 +1434,7 @@ export function ThreadRelationshipsPanel(props: {
             rows={sideChats}
             expanded
           >
-            {(visibleRows) => visibleRows.map(renderRelationshipRow)}
+            {(visibleRows) => visibleRows.map(renderLineageRow)}
           </ThreadLineageGroup>
         </ThreadDetailsSection>
       ) : null}
