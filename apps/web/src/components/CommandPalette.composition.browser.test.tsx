@@ -169,6 +169,7 @@ vi.mock("../state/query", async (original) => ({
     isPending: scopes.isBrowsePending,
   }),
 }));
+vi.mock("./issues/issuePaletteThreads", () => ({ usePaletteIssueThreads: () => [] }));
 vi.mock("./settings/useAvailableSettingsSearchItems", () => ({
   useAvailableSettingsSearchItems: () => [],
 }));
