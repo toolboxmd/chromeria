@@ -81,7 +81,8 @@ vi.mock(import("../../state/environments"), () => ({
       ? { label: "Linked machine", connection: { phase: "connected" } }
       : null) as never,
   useEnvironmentProviders: () => state.providers,
-  useConnectedEnvironmentIds: (() => []) as never,
+  useConnectedEnvironmentIds: (() =>
+    state.connectedEnvironment === null ? [] : [state.connectedEnvironment]) as never,
 }));
 vi.mock(import("../../state/peerLinks"), () => ({
   peerLinkEnvironment: { readThread: {} } as never,
@@ -580,7 +581,7 @@ it("shows a remote subagent's current title and reads it when its environment is
     }),
   ]);
 
-  // The fork reads a remote child's current title from its environment's shell in the graph.
+  // A listed remote child's current title comes from its environment's shell in the graph.
   const renamed = "Renamed remote child";
   state.relatedShells = [
     ...state.relatedShells,
@@ -601,6 +602,15 @@ it("shows a remote subagent's current title and reads it when its environment is
   await vi.waitFor(() =>
     expect(document.querySelector('[data-slot="tooltip-popup"]')?.textContent).toContain(renamed),
   );
+
+  // Once its connected machine stops listing the idle child, the title is read from there.
+  state.relatedShells = state.relatedShells.filter((entry) => !("shell" in (entry as object)));
+  state.connectedEnvironment = remoteEnvId;
+  state.threadTitles[remoteThreadId] = "Renamed idle remote child";
+  await screen.rerender(panel());
+  await expect
+    .element(screen.getByRole("button", { name: /Renamed idle remote child/ }))
+    .toBeVisible();
 });
 
 it("shows how long a running remote subagent has been running, as a local one does", async () => {
