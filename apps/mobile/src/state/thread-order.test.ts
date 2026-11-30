@@ -33,6 +33,10 @@ vi.mock("./server", async () => {
   const { Atom } = await import("effect/reactivity");
   return { environmentServerConfigsAtom: Atom.make(new Map()).pipe(Atom.keepAlive) };
 });
+vi.mock("./preferences", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { mobileThreadSortOrderAtom: Atom.make("updated_at") };
+});
 vi.mock("./use-thread-outbox", async () => {
   const { Atom } = await import("effect/reactivity");
   return { queuedThreadKeysAtom: Atom.make(new Set<string>()).pipe(Atom.keepAlive) };
@@ -68,6 +72,7 @@ function fixture() {
   const pending = createPendingThreadOrder({
     section: "active",
     ordered: rows,
+    threadSortOrder: "updated_at",
     movedId: "env:b",
     direction: "up",
     assignments: [

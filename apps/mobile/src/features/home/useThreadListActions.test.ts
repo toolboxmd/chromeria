@@ -69,6 +69,10 @@ vi.mock("../archive/useArchivedThreadSnapshots", () => ({
     state.onArchivedRefresh?.();
   },
 }));
+vi.mock("../../state/preferences", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { mobileThreadSortOrderAtom: Atom.make("updated_at") };
+});
 vi.mock("../../state/session", () => ({
   readEnvironmentScope: (environmentId: string, scope: string) =>
     state.scopes.get(environmentId)?.has(scope) === true,

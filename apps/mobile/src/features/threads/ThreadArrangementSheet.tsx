@@ -5,7 +5,6 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import { sortInboxThreadsByReturn } from "@t3tools/client-runtime/state/thread-inbox";
 import { msg, T, useGT, useMessages } from "gt-react-native";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, Modal, Pressable, useWindowDimensions, View } from "react-native";
@@ -28,6 +27,7 @@ import {
   threadDropBusyAtom,
   threadArrangementOpenAtom,
 } from "../../state/thread-order";
+import { mobileThreadSortOrderAtom } from "../../state/preferences";
 import { queuedThreadKeysAtom } from "../../state/use-thread-outbox";
 import { useThreadListActions } from "../home/useThreadListActions";
 import {
@@ -190,6 +190,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const promachosHomeRefs = useAtomValue(promachosHomeRefsAtom);
   const queuedThreadKeys = useAtomValue(queuedThreadKeysAtom);
   const pendingOrder = useAtomValue(pendingThreadOrderAtom);
+  const threadSortOrder = useAtomValue(mobileThreadSortOrderAtom);
   const dropBusy = useAtomValue(threadDropBusyAtom);
   const holdingRows = useAtomValue(steadyShellsHoldingAtom);
   const { moveThread } = useThreadListActions();
@@ -212,6 +213,9 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       now,
       queuedThreadKeys,
       pendingOrder,
+      threadSortOrder,
+      workingShelfEnabled,
+      inboxReturnAt: threadListInboxReturns.returnedAt,
       settlementEnvironmentIds: new Set(configs.keys()),
       snoozeEnvironmentIds: new Set(configs.keys()),
     };
@@ -231,9 +235,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     );
     return {
       pinned,
-      active: workingShelfEnabled
-        ? sortInboxThreadsByReturn(active, threadListInboxReturns.returnedAt)
-        : active,
+      active,
       snoozed: parked.filter((thread) => effectiveSnoozed(thread, { now })),
       settled: sortSettledThreads(parked.filter((thread) => !effectiveSnoozed(thread, { now }))),
     };
@@ -244,6 +246,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     now,
     queuedThreadKeys,
     pendingOrder,
+    threadSortOrder,
     workingShelfEnabled,
   ]);
   const listedSettled = sections.settled.filter(olderSettledShelf.isListed);
@@ -255,6 +258,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       createThreadMovePlanner({
         promachosHomeRefs,
         ordered: sections[section],
+        threadSortOrder,
         allThreads: threads,
         section,
         reorderableEnvironmentIds:
@@ -265,7 +269,14 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
               : listEnvironments.activeReorderEnvironmentIds,
       });
     return { pinned: planner("pinned"), active: planner("active") };
-  }, [sections, threads, promachosHomeRefs, listEnvironments, workingShelfEnabled]);
+  }, [
+    sections,
+    threads,
+    promachosHomeRefs,
+    listEnvironments,
+    threadSortOrder,
+    workingShelfEnabled,
+  ]);
   const rows = useMemo(() => {
     const result: Row[] = [];
     let offset = 0;
