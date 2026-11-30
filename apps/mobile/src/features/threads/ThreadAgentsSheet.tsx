@@ -1,3 +1,6 @@
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
+import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { useAtomValue } from "@effect/atom-react";
 import {
   deriveWorkflowGroups,
@@ -17,7 +20,7 @@ import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
 import { T, useGT, useMessages } from "gt-react-native";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -29,8 +32,8 @@ import { useVisibleSecondClock } from "./use-visible-second-clock";
 import { SubagentStopButton } from "./SubagentStopButton";
 import { ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
 import { ScreenContent } from "../../components/ui/ScreenContent";
-import { subagentThreadTarget, type SubagentThreadTarget } from "./threadAgentsPresentation";
-import { useLinkedThreadReach } from "../../state/linkedThread";
+import type { SubagentThreadTarget } from "./threadAgentsPresentation";
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
 import { useOpenLinkedThreadRead } from "./useOpenLinkedThread";
@@ -46,6 +49,15 @@ export function useThreadTurnSubagents(target: AgentsTarget | null): ThreadTurnS
     target === null
       ? EMPTY_TURN_SUBAGENTS_ATOM
       : environmentThreadDetails.turnSubagentsAtom(target),
+  );
+}
+
+const EMPTY_PENDING_REMOTE_TASKS = Atom.make<ReadonlyArray<OrchestrationV2Subagent>>([]);
+export function usePendingRemoteTasks(target: AgentsTarget | null) {
+  return useAtomValue(
+    target === null
+      ? EMPTY_PENDING_REMOTE_TASKS
+      : environmentThreadDetails.pendingRemoteTasksAtom(target),
   );
 }
 
@@ -151,25 +163,54 @@ function AgentRow(props: {
 }) {
   const { subagent } = props;
   const gt = useGT();
-  const reach = useLinkedThreadReach(props.environmentId, [subagent]);
-  const target = subagentThreadTarget(
-    subagent,
+  const [viewRemote, setViewRemote] = useState(false);
+  const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
+  const route = resolveSubagentOpen(
+    subagentChildTarget(subagent),
+    subagent.remoteChild,
     props.environmentId,
-    reach.ownConnection,
-    reach.isLinked,
+    (id) => connectedEnvironmentIds.includes(id),
   );
+  const target: SubagentThreadTarget | null =
+    route?.kind === "direct"
+      ? {
+          threadId: route.target.threadId,
+          environmentId: route.target.environmentId ?? props.environmentId,
+        }
+      : route?.kind === "linked"
+        ? { ...route.target, linked: route.target }
+        : null;
 
   const row = (
     <View className="py-3.5">
       <SubagentRow
         environmentId={props.environmentId}
         subagent={subagent}
-        canOpenRemote={target !== null}
+        canOpenRemote={route !== null}
         elapsed={<AgentElapsed subagent={subagent} tickSeconds={props.tickSeconds} />}
       />
     </View>
   );
 
+  if (route?.kind === "source")
+    return (
+      <>
+        <Pressable
+          accessibilityRole="link"
+          accessibilityHint={gt("Opens remote work through this conversation")}
+          onPress={() => setViewRemote(true)}
+        >
+          {row}
+        </Pressable>
+        {viewRemote ? (
+          <RemoteTaskViewer
+            environmentId={props.environmentId}
+            task={subagent}
+            onClose={() => setViewRemote(false)}
+          />
+        ) : null}
+      </>
+    );
   const content =
     target === null ? (
       <View

@@ -41,6 +41,8 @@ import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadImportService from "../../orchestration-v2/ThreadImportService.ts";
+import * as BareLaunch from "../../orchestration-v2/BareLaunch.ts";
+import * as ProjectCloneTracker from "../../project/ProjectCloneTracker.ts";
 import * as ThreadLaunch from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import {
@@ -220,6 +222,8 @@ const unusedServices = Layer.mergeAll(
   Layer.mock(PeerLinks.PeerLinks)({}),
   // The box takes moves; it never starts one.
   Layer.mock(ThreadHandoff.ThreadHandoff)({}),
+  Layer.mock(BareLaunch.BareLaunch)({}),
+  Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({ get: () => Effect.succeed(null) }),
 );
 
 /** The box: its real tools on a real /mcp, with uploads, on its own repo. */
@@ -450,7 +454,7 @@ const until = (
   id: ThreadId,
   done: (projection: OrchestrationV2ThreadProjection) => boolean,
 ) =>
-  orchestrator.streamStoredEvents.pipe(
+  orchestrator.streamStoredEventsFrom({ afterSequence: 0 }).pipe(
     Stream.filter((stored) => stored.event.threadId === id),
     Stream.mapEffect(() => orchestrator.getThreadProjection(id)),
     Stream.filter(done),
@@ -1038,7 +1042,7 @@ it.live("a restart does not settle turns that ended before it", () =>
       yield* Queue.offer(releases, undefined);
       yield* seedThread(a, laptopRepo);
       // A finished turn writes two terminal run updates; both belong to the history.
-      yield* a.orchestrator.streamStoredEvents.pipe(
+      yield* a.orchestrator.streamStoredEventsFrom({ afterSequence: 0 }).pipe(
         Stream.filter(
           (stored) =>
             stored.event.type === "run.updated" && stored.event.payload.status === "completed",

@@ -28,6 +28,7 @@ const state = vi.hoisted(() => ({
   providers: new Map<EnvironmentId, ReadonlyArray<ServerProvider>>(),
   threadTitles: {} as Record<string, string>,
   archivedThreads: [] as unknown[],
+  hiddenKeys: new Set<string>(),
 }));
 
 vi.mock(import("../../state/query"), async (original) => ({
@@ -68,7 +69,7 @@ vi.mock(import("../../state/entities"), () => ({
       ? []
       : [(state.projection as { thread: unknown }).thread, ...state.relatedShells]) as never,
   useProjects: (() => []) as never,
-  useHiddenThreadKeys: (() => new Set()) as never,
+  useHiddenThreadKeys: (() => state.hiddenKeys) as never,
   useAnyEnvironmentHiding: (() => false) as never,
 }));
 vi.mock(import("../../state/environments"), () => ({
@@ -80,6 +81,8 @@ vi.mock(import("../../state/environments"), () => ({
       ? { label: "Linked machine", connection: { phase: "connected" } }
       : null) as never,
   useEnvironmentProviders: () => state.providers,
+  useConnectedEnvironmentIds: (() =>
+    state.connectedEnvironment === null ? [] : [state.connectedEnvironment]) as never,
 }));
 vi.mock(import("../../state/peerLinks"), () => ({
   peerLinkEnvironment: { readThread: {} } as never,
@@ -120,6 +123,7 @@ function setup() {
   state.providers = new Map();
   state.threadTitles = { source: "Source" };
   state.archivedThreads = [];
+  state.hiddenKeys = new Set();
   state.projection = {
     thread: {
       id: threadId,
@@ -486,11 +490,19 @@ it("shows a side chat's full title in its tooltip", async () => {
   );
 });
 
-it("shows a remote subagent's current title and falls back when disconnected", async () => {
+it("shows a remote subagent's current title and reads it when its environment is unavailable", async () => {
   setup();
   const longTitle = "Investigate a remote subagent issue across linked environments";
   const remoteEnvId = EnvironmentId.make("remote-env");
   const remoteThreadId = ThreadId.make("remote-thread");
+  state.hiddenKeys = new Set([`${environmentId}\u0000${remoteThreadId}`]);
+  state.relatedShells = [
+    {
+      id: remoteThreadId,
+      title: "Hidden local side chat with the same ID",
+      lineage: { parentThreadId: threadId, relationshipToParent: "fork", sideChat: true },
+    },
+  ];
   const now = DateTime.makeUnsafe("2026-10-31T20:00:00.000Z");
   state.projection = {
     ...(state.projection as Record<string, unknown>),
@@ -549,17 +561,39 @@ it("shows a remote subagent's current title and falls back when disconnected", a
   await vi.waitFor(() =>
     expect(document.querySelector('[data-slot="tooltip-popup"]')?.textContent).toContain(longTitle),
   );
-  // This client is not connected there, so the row reads the thread through this environment.
   expect(document.querySelector('[data-slot="tooltip-popup"]')?.textContent).toContain(
     "Read the thread on Remote VM with a long machine name in the office",
   );
 
-  await row.click({ force: true });
+  await row.click();
   expect(screen.router?.state.location.pathname).toBe("/environment/fork");
+  expect(
+    selectThreadRightPanelState(
+      useRightPanelStore.getState().byThreadKey,
+      scopeThreadRef(environmentId, threadId),
+    ).surfaces.filter((surface) => surface.kind === "linked-thread"),
+  ).toEqual([
+    expect.objectContaining({
+      viaEnvironmentId: environmentId,
+      environmentId: remoteEnvId,
+      threadId: remoteThreadId,
+      label: "Remote VM with a long machine name in the office",
+    }),
+  ]);
 
+  // A listed remote child's current title comes from its environment's shell in the graph.
   const renamed = "Renamed remote child";
-  state.connectedEnvironment = remoteEnvId;
-  state.remoteShells.set(`${remoteEnvId}/${remoteThreadId}`, { title: renamed });
+  state.relatedShells = [
+    ...state.relatedShells,
+    {
+      environmentId: remoteEnvId,
+      shell: {
+        id: remoteThreadId,
+        title: renamed,
+        lineage: { parentThreadId: threadId, relationshipToParent: "subagent", sideChat: false },
+      },
+    },
+  ];
   await screen.rerender(panel());
   const renamedRow = screen.getByRole("button", { name: new RegExp(renamed) });
   await expect.element(renamedRow).toBeVisible();
@@ -569,7 +603,9 @@ it("shows a remote subagent's current title and falls back when disconnected", a
     expect(document.querySelector('[data-slot="tooltip-popup"]')?.textContent).toContain(renamed),
   );
 
-  state.remoteShells.clear();
+  // Once its connected machine stops listing the idle child, the title is read from there.
+  state.relatedShells = state.relatedShells.filter((entry) => !("shell" in (entry as object)));
+  state.connectedEnvironment = remoteEnvId;
   state.threadTitles[remoteThreadId] = "Renamed idle remote child";
   await screen.rerender(panel());
   await expect
