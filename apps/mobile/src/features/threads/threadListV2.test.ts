@@ -2041,12 +2041,19 @@ describe("Working section beta", () => {
     }
   });
 
-  it("orders the inbox by the latest return this device observed", () => {
+  it("orders the inbox by the latest observed return while preserving saved drag keys", () => {
     const layout = build({
+      threads: threads.map((thread) =>
+        thread.id === "finished-early" ? { ...thread, activeOrderKey: "m" } : thread,
+      ),
+      threadSortOrder: "updated_at",
       inboxReturnAt: (thread) =>
         thread.id === "finished-early" ? Date.parse("2026-06-01T04:00:00.000Z") : undefined,
     });
     expect(ids(layout).slice(1)).toEqual(["finished-early", "finished-late", "asks-approval"]);
+    expect(
+      layout.items.find(({ thread }) => thread.id === "finished-early")?.thread.activeOrderKey,
+    ).toBe("m");
   });
 
   it("places the shelf after queued tasks and before snoozed and settled threads", () => {

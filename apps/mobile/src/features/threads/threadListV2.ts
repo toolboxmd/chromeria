@@ -391,7 +391,7 @@ function sortThreadListV2ActiveRows(
   if (!workingShelfEnabled || threadSortOrder === "created_at") {
     return sortActiveThreadsByOrderKey(threads, threadSortOrder);
   }
-  // A return from Working counts as activity even if the thread's last message is old.
+  // The automatic inbox order counts returns from Working and ignores saved drag positions.
   return sortActiveThreadsByOrderKey(
     threads.map((thread) => {
       const returnedAt = Math.max(
@@ -404,7 +404,7 @@ function sortThreadListV2ActiveRows(
         returnedAt > parseTimestampMs(thread.unsettledAt ?? "")
           ? new Date(returnedAt).toISOString()
           : thread.unsettledAt;
-      return { ...thread, unsettledAt, thread };
+      return { ...thread, unsettledAt, activeOrderKey: null, thread };
     }),
     "updated_at",
   ).map(({ thread }) => thread);
