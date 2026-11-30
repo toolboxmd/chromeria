@@ -18,6 +18,7 @@ import {
   shellCommandHistoryInvalidated,
 } from "./shell.ts";
 import { createThreadTriageOutbox } from "./threadTriageOutbox.ts";
+import { withGuardedRequests } from "../spectrumStop.ts";
 import * as DateTime from "effect/DateTime";
 
 import {
@@ -431,7 +432,9 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     interruptTurn: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:interrupt-turn",
-      execute: interruptTurn,
+      // Fork (toolboxmd/chromeria#176): Stop may send the guarded Spectrum bridge.
+      execute: (input: InterruptThreadTurnInput, registry) =>
+        interruptTurn(input).pipe(withGuardedRequests(runtime, registry)),
       scheduler,
       concurrency,
     }),
