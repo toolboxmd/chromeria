@@ -1,3 +1,5 @@
+import { useAtomValue } from "@effect/atom-react";
+import { isThreadVisibleInNavigation } from "@t3tools/client-runtime/state/models";
 import type { OlderSettledScope } from "@t3tools/client-runtime/state/threads";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
@@ -16,6 +18,7 @@ import {
   threadListInboxReturns,
   threadListV2LayoutTime,
 } from "./threadListV2";
+import { mobileThreadSortOrderAtom } from "../../state/preferences";
 import { computeThreadMoveAvailability } from "./threadOrder";
 
 /**
@@ -66,7 +69,12 @@ function observeInbox(
  * its own memo boundary to preserve the list's identity during unrelated navigation renders.
  */
 export function useThreadListV2(input: {
+  /** Candidates for the list; navigation visibility and search decide which are shown. */
   readonly threads: LayoutInput["threads"];
+  /** The threads navigation tracks: inbox returns and move availability read these. */
+  readonly navigationThreads: LayoutInput["threads"];
+  /** The Promachos home's projects, whose threads sit in his shelf. */
+  readonly promachosHomeRefs: LayoutInput["promachosHomeRefs"];
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly environmentId: EnvironmentId | null;
   readonly projectRefs: LayoutInput["projectRefs"];
@@ -84,11 +92,13 @@ export function useThreadListV2(input: {
   readonly shelfPreferencesLoaded: boolean;
   readonly workingShelfEnabled: boolean;
   readonly workingShelfExpanded: boolean;
+  readonly promachosShelfExpanded: boolean;
   readonly snoozedShelfExpanded: boolean;
   readonly settledShelfExpanded: boolean;
   readonly selectedThreadKey: string | null;
 }) {
-  const { threads, workingShelfEnabled } = input;
+  const { threads, navigationThreads, workingShelfEnabled } = input;
+  const threadSortOrder = useAtomValue(mobileThreadSortOrderAtom);
   const layoutTime = useMemo(
     () => threadListV2LayoutTime({ threads, now: input.now, searchQuery: input.searchQuery }),
     [threads, input.now, input.searchQuery],
@@ -99,20 +109,24 @@ export function useThreadListV2(input: {
     threadListInboxReturns.getSnapshot,
   );
   const inbox = useMemo(
-    () => observeInbox(workingShelfEnabled ? threads : null, inboxVersion),
-    [threads, workingShelfEnabled, inboxVersion],
+    () => observeInbox(workingShelfEnabled ? navigationThreads : null, inboxVersion),
+    [navigationThreads, workingShelfEnabled, inboxVersion],
   );
   // Compute move availability per section; per-row planning is quadratic.
   const moveAvailability = useMemo(() => {
     const sectionAvailability = (section: "pinned" | "active") =>
       computeThreadMoveAvailability({
-        allThreads: threads,
+        allThreads: navigationThreads,
+        threadSortOrder,
         section,
         pendingOrder: input.pendingOrder,
         reorderableEnvironmentIds:
           section === "pinned" ? input.pinReorderEnvironmentIds : input.activeReorderEnvironmentIds,
         ordered: getThreadListV2OrderedSection({
-          threads,
+          // Search must not offer moves against rows default navigation does not show.
+          threads: navigationThreads,
+          threadSortOrder,
+          promachosHomeRefs: input.promachosHomeRefs,
           section,
           pendingOrder: input.pendingOrder,
           now: layoutTime,
@@ -126,7 +140,9 @@ export function useThreadListV2(input: {
       ...(workingShelfEnabled ? [] : sectionAvailability("active")),
     ]);
   }, [
-    threads,
+    navigationThreads,
+    threadSortOrder,
+    input.promachosHomeRefs,
     input.pendingOrder,
     input.pinReorderEnvironmentIds,
     input.activeReorderEnvironmentIds,
@@ -157,7 +173,13 @@ export function useThreadListV2(input: {
     () =>
       buildThreadListV2Items({
         pendingOrder: input.pendingOrder,
-        threads: threads.filter((thread) => thread.archivedAt === null),
+        threadSortOrder,
+        promachosHomeRefs: input.promachosHomeRefs,
+        promachosShelfExpanded: input.promachosShelfExpanded,
+        threads:
+          input.searchQuery.trim().length === 0
+            ? navigationThreads
+            : threads.filter((thread) => isThreadVisibleInNavigation(thread, input.searchQuery)),
         environmentId: input.environmentId,
         projectRefs: input.projectRefs,
         searchQuery: input.searchQuery,
@@ -188,8 +210,12 @@ export function useThreadListV2(input: {
         ),
       }),
     [
+      input.promachosShelfExpanded,
+      input.promachosHomeRefs,
       input.pendingOrder,
+      threadSortOrder,
       threads,
+      navigationThreads,
       input.environmentId,
       input.projectRefs,
       input.searchQuery,
@@ -235,6 +261,9 @@ export function useThreadListV2(input: {
     () =>
       buildThreadListV2ListItems({
         items: layout.items,
+        promachosCount: layout.promachosCount,
+        promachosShelfExpanded: input.promachosShelfExpanded || input.searchQuery.trim().length > 0,
+        promachosShelfHeaderIndex: layout.promachosShelfHeaderIndex,
         pendingTasks,
         workingCount: layout.workingCount,
         workingShelfExpanded: input.workingShelfExpanded,
@@ -255,6 +284,8 @@ export function useThreadListV2(input: {
     [
       layout,
       pendingTasks,
+      input.promachosShelfExpanded,
+      input.searchQuery,
       input.workingShelfExpanded,
       input.snoozedShelfExpanded,
       input.settledShelfExpanded,
