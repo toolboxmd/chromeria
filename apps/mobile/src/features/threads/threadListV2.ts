@@ -26,7 +26,6 @@ import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/sh
 import {
   createInboxReturnTracker,
   isThreadWorking,
-  sortInboxThreadsByReturn,
   sortWorkingThreadsBySend,
 } from "@t3tools/client-runtime/state/thread-inbox";
 import {
@@ -41,6 +40,7 @@ import {
   type EnvironmentId,
   type ProjectId,
   type ScopedProjectRef,
+  type SidebarThreadSortOrder,
 } from "@t3tools/contracts";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import type { MenuAction } from "@react-native-menu/menu";
@@ -382,17 +382,32 @@ function parseTimestampMs(isoDate: string): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-function sortThreadsForListV2<
-  T extends {
-    readonly id: string;
-    readonly createdAt: string;
-    readonly updatedAt: string;
-    readonly unsettledAt?: string | null | undefined;
-    readonly activeOrderKey?: string | null | undefined;
-    readonly environmentId?: string | undefined;
-  },
->(threads: readonly T[]): T[] {
-  return sortActiveThreadsByOrderKey(threads);
+function sortThreadListV2ActiveRows(
+  threads: readonly EnvironmentThreadShell[],
+  threadSortOrder: SidebarThreadSortOrder | undefined,
+  workingShelfEnabled: boolean,
+  inboxReturnAt?: (thread: EnvironmentThreadShell) => number | undefined,
+): EnvironmentThreadShell[] {
+  if (!workingShelfEnabled || threadSortOrder === "created_at") {
+    return sortActiveThreadsByOrderKey(threads, threadSortOrder);
+  }
+  // The automatic inbox order counts returns from Working and ignores saved drag positions.
+  return sortActiveThreadsByOrderKey(
+    threads.map((thread) => {
+      const returnedAt = Math.max(
+        parseTimestampMs(thread.createdAt),
+        parseTimestampMs(thread.latestRun?.requestedAt ?? ""),
+        parseTimestampMs(thread.latestRun?.completedAt ?? ""),
+        inboxReturnAt?.(thread) ?? 0,
+      );
+      const unsettledAt =
+        returnedAt > parseTimestampMs(thread.unsettledAt ?? "")
+          ? new Date(returnedAt).toISOString()
+          : thread.unsettledAt;
+      return { ...thread, unsettledAt, activeOrderKey: null, thread };
+    }),
+    "updated_at",
+  ).map(({ thread }) => thread);
 }
 
 /** The Promachos home's projects, whose unpinned threads sit in his shelf. */
@@ -406,10 +421,13 @@ export function getThreadListV2OrderedSection(input: {
   readonly promachosHomeRefs?: ReadonlyArray<ScopedProjectRef>;
   readonly section: "pinned" | "active";
   readonly pendingOrder?: PendingThreadOrder | null;
+  readonly threadSortOrder?: SidebarThreadSortOrder;
   readonly now: string;
   readonly settlementEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly snoozeEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly queuedThreadKeys?: ReadonlySet<string>;
+  readonly workingShelfEnabled?: boolean;
+  readonly inboxReturnAt?: (thread: EnvironmentThreadShell) => number | undefined;
 }): EnvironmentThreadShell[] {
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
   const promachosKeys = promachosProjectKeys(input.promachosHomeRefs);
@@ -438,10 +456,15 @@ export function getThreadListV2OrderedSection(input: {
   const ordered =
     input.section === "pinned"
       ? sortPinnedThreadsByOrderKey(threads)
-      : sortActiveThreadsByOrderKey(threads);
+      : sortThreadListV2ActiveRows(
+          threads,
+          input.threadSortOrder,
+          input.workingShelfEnabled === true,
+          input.inboxReturnAt,
+        );
   const pending =
     input.pendingOrder?.section === input.section
-      ? reconcilePendingThreadOrder(input.pendingOrder, ordered)
+      ? reconcilePendingThreadOrder(input.pendingOrder, ordered, input.threadSortOrder)
       : null;
   return applyPendingThreadOrder(ordered, input.section, pending);
 }
@@ -789,6 +812,7 @@ function sortSettledThreadsReusingLast(
 
 export function buildThreadListV2Items(input: {
   readonly pendingOrder?: PendingThreadOrder | null;
+  readonly threadSortOrder?: SidebarThreadSortOrder;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly promachosHomeRefs?: ReadonlyArray<ScopedProjectRef>;
   readonly environmentId: EnvironmentId | null;
@@ -829,6 +853,7 @@ export function buildThreadListV2Items(input: {
             section: input.pendingOrder.section,
             pendingOrder: null,
           }),
+          input.threadSortOrder,
         );
   const query = foldSearchQuery(input.searchQuery);
   const nowMs = Date.parse(now);
@@ -947,16 +972,23 @@ export function buildThreadListV2Items(input: {
     };
   }
 
-  const orderedActive = workingShelfEnabled
-    ? sortInboxThreadsByReturn(active, input.inboxReturnAt)
-    : applyPendingThreadOrder(sortThreadsForListV2(active), "active", pending);
+  const orderedActive = applyPendingThreadOrder(
+    sortThreadListV2ActiveRows(
+      active,
+      input.threadSortOrder,
+      workingShelfEnabled,
+      input.inboxReturnAt,
+    ),
+    "active",
+    workingShelfEnabled ? null : pending,
+  );
   const orderedWorking = sortWorkingThreadsBySend(working);
   const orderedSnoozed = [...snoozed].sort(
     (left, right) =>
       parseTimestampMs(left.snoozedUntil ?? "") - parseTimestampMs(right.snoozedUntil ?? ""),
   );
   const selectedThreadKey = input.selectedThreadKey ?? null;
-  const orderedPromachos = sortThreadsForListV2(promachos);
+  const orderedPromachos = sortActiveThreadsByOrderKey(promachos, input.threadSortOrder);
   const visiblePromachos =
     input.promachosShelfExpanded === true || query.length > 0
       ? orderedPromachos

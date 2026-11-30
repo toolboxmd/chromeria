@@ -4000,11 +4000,19 @@ sources and reasons.
 ```json
 {
   "id": "sidebar-thread-sort-order",
-  "purpose": "The web sidebar orders undragged Active and Promachos shelf threads by the Thread sort order setting instead of creation. Drop when upstream sorts the Active section by sidebarThreadSortOrder.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/733"],
+  "purpose": "Web and mobile can choose the order of undragged Active and Promachos shelf threads. Retire each surface’s changes when upstream offers equivalent ordering.",
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/733",
+    "https://github.com/toolboxmd/chromeria/issues/1080"
+  ],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/735"],
   "newFiles": [],
   "upstreamFiles": [
+    "apps/mobile/src/features/home/ThreadListFilters.tsx",
+    "apps/mobile/src/features/home/home-list-filter-menu.ts",
+    "apps/mobile/src/features/home/home-list-options.test.tsx",
+    "apps/mobile/src/features/home/home-list-options.ts",
+    "apps/mobile/src/state/preferences.ts",
     "packages/client-runtime/src/state/threadSort.ts",
     "packages/client-runtime/src/state/threadSort.test.ts"
   ],

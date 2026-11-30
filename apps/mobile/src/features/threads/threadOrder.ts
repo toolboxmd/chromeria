@@ -6,7 +6,7 @@ import {
   planPinnedReorder,
 } from "@t3tools/client-runtime/state/thread-sort";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import type { EnvironmentId, ScopedProjectRef } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedProjectRef, SidebarThreadSortOrder } from "@t3tools/contracts";
 import { msg } from "gt-react-native";
 
 import { m, type MessageResolver } from "../../i18n/messages";
@@ -78,15 +78,20 @@ function storedKey(row: OrderRow, section: PendingThreadOrder["section"]) {
   return (section === "pinned" ? row.pinOrderKey : row.activeOrderKey) ?? null;
 }
 
-function rowOrder(row: OrderRow, section: PendingThreadOrder["section"]) {
+function rowOrder(
+  row: OrderRow,
+  section: PendingThreadOrder["section"],
+  threadSortOrder: SidebarThreadSortOrder | undefined,
+) {
   return {
-    key: section === "pinned" ? storedKey(row, section) : activeThreadSortKey(row),
+    key: section === "pinned" ? storedKey(row, section) : activeThreadSortKey(row, threadSortOrder),
     anchor: section === "pinned" ? (row.pinnedAt ?? "") : (row.unsettledAt ?? row.createdAt),
   };
 }
 
 export function createThreadMovePlanner(input: {
   readonly ordered: readonly OrderRow[];
+  readonly threadSortOrder?: SidebarThreadSortOrder;
   readonly allThreads?: readonly (OrderRow & Partial<Pick<EnvironmentThreadShell, "projectId">>)[];
   readonly promachosHomeRefs?: ReadonlyArray<ScopedProjectRef>;
   readonly section: PendingThreadOrder["section"];
@@ -109,7 +114,9 @@ export function createThreadMovePlanner(input: {
     ...(input.allThreads ?? input.ordered).map(
       (row) => [rowId(row), storedKey(row, input.section)] as const,
     ),
-    ...input.ordered.map((row) => [rowId(row), rowOrder(row, input.section).key] as const),
+    ...input.ordered.map(
+      (row) => [rowId(row), rowOrder(row, input.section, input.threadSortOrder).key] as const,
+    ),
   ]);
   const writableIds = new Set(
     (input.allThreads ?? input.ordered)
@@ -139,6 +146,7 @@ export interface ThreadMoveAvailability {
 export function computeThreadMoveAvailability(input: {
   readonly ordered: readonly OrderRow[];
   readonly allThreads?: readonly OrderRow[];
+  readonly threadSortOrder?: SidebarThreadSortOrder;
   readonly section: PendingThreadOrder["section"];
   readonly reorderableEnvironmentIds: ReadonlySet<EnvironmentId>;
   readonly pendingOrder?: PendingThreadOrder | null;
@@ -164,7 +172,8 @@ export function computeThreadMoveAvailability(input: {
     keysById.set(id, storedKey(row, input.section));
     if (input.reorderableEnvironmentIds.has(row.environmentId)) writableIds.add(id);
   }
-  for (const row of rows) keysById.set(rowId(row), rowOrder(row, input.section).key);
+  for (const row of rows)
+    keysById.set(rowId(row), rowOrder(row, input.section, input.threadSortOrder).key);
   const reservedKeys = new Set<string>();
   keysById.forEach((key, id) => {
     if (key != null && !indexById.has(id)) reservedKeys.add(key);
@@ -246,6 +255,7 @@ export function computeThreadMoveAvailability(input: {
 export function createPendingThreadOrder(input: {
   readonly section: PendingThreadOrder["section"];
   readonly ordered: readonly OrderRow[];
+  readonly threadSortOrder?: SidebarThreadSortOrder;
   readonly movedId: string;
   readonly direction: ThreadMoveDestination;
   readonly assignments: readonly { readonly id: string; readonly orderKey: string }[];
@@ -255,7 +265,9 @@ export function createPendingThreadOrder(input: {
   return {
     section: input.section,
     orderedIds,
-    before: new Map(input.ordered.map((row) => [rowId(row), rowOrder(row, input.section)])),
+    before: new Map(
+      input.ordered.map((row) => [rowId(row), rowOrder(row, input.section, input.threadSortOrder)]),
+    ),
     assignments: new Map(input.assignments.map(({ id, orderKey }) => [id, orderKey])),
     confirmed: new Set(),
     commandsComplete: false,
@@ -267,13 +279,14 @@ export function createPendingThreadOrder(input: {
 export function reconcilePendingThreadOrder(
   pending: PendingThreadOrder,
   ordered: readonly OrderRow[],
+  threadSortOrder?: SidebarThreadSortOrder,
 ): PendingThreadOrder | null {
   if (ordered.length !== pending.before.size) return null;
   const confirmed = new Set(pending.confirmed);
   for (const row of ordered) {
     const id = rowId(row);
     const before = pending.before.get(id);
-    const current = rowOrder(row, pending.section);
+    const current = rowOrder(row, pending.section, threadSortOrder);
     if (before === undefined || current.anchor !== before.anchor) return null;
     const assigned = pending.assignments.get(id);
     if (assigned !== undefined && current.key === assigned) confirmed.add(id);

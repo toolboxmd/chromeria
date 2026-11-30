@@ -469,6 +469,58 @@ describe("getThreadListV2OrderedSection", () => {
 });
 
 describe("buildThreadListV2Items", () => {
+  it.each([
+    ["updated_at", ["old", "middle", "new"]],
+    ["created_at", ["new", "middle", "old"]],
+  ] as const)("uses %s for both active rows and move keys", (threadSortOrder, expected) => {
+    const threads = [
+      makeThread({
+        id: ThreadId.make("old"),
+        title: "old",
+        createdAt: "2026-06-01T09:00:00.000Z",
+        updatedAt: "2026-06-02T11:00:00.000Z",
+      }),
+      makeThread({
+        id: ThreadId.make("middle"),
+        title: "middle",
+        createdAt: "2026-06-01T10:00:00.000Z",
+        updatedAt: "2026-06-02T10:00:00.000Z",
+      }),
+      makeThread({
+        id: ThreadId.make("new"),
+        title: "new",
+        createdAt: "2026-06-01T11:00:00.000Z",
+        updatedAt: "2026-06-02T09:00:00.000Z",
+      }),
+    ];
+    const layout = { environmentId: null, searchQuery: "", now: NOW, threadSortOrder };
+    const listIds = (rows: typeof threads) =>
+      buildThreadListV2Items({ ...layout, threads: rows }).items.map(({ thread }) => thread.id);
+    const section = { threads, section: "active", now: NOW, threadSortOrder } as const;
+    const ordered = getThreadListV2OrderedSection(section);
+    expect(listIds(threads)).toEqual(expected);
+    expect(
+      buildThreadListV2Items({ ...layout, threads, workingShelfEnabled: true }).items.map(
+        ({ thread }) => thread.id,
+      ),
+    ).toEqual(expected);
+    expect(ordered.map(({ id }) => id)).toEqual(expected);
+
+    const movedId = `${environmentId}:${expected[0]}`;
+    const plan = createThreadMovePlanner({
+      ordered,
+      section: "active",
+      threadSortOrder,
+      reorderableEnvironmentIds: new Set([environmentId]),
+    });
+    const assignments = plan(movedId, "down") ?? [];
+    expect(assignments.map(({ id }) => id)).toEqual([movedId]);
+    const reordered = threads.map((thread) =>
+      thread.id === expected[0] ? { ...thread, activeOrderKey: assignments[0]!.orderKey } : thread,
+    );
+    expect(listIds(reordered)).toEqual([expected[1], expected[0], expected[2]]);
+  });
+
   it("hides snoozed threads and counts them — visibility parity with web", () => {
     const layout = buildThreadListV2Items({
       threads: [
@@ -1989,12 +2041,19 @@ describe("Working section beta", () => {
     }
   });
 
-  it("orders the inbox by the latest return this device observed", () => {
+  it("orders the inbox by the latest observed return while preserving saved drag keys", () => {
     const layout = build({
+      threads: threads.map((thread) =>
+        thread.id === "finished-early" ? { ...thread, activeOrderKey: "m" } : thread,
+      ),
+      threadSortOrder: "updated_at",
       inboxReturnAt: (thread) =>
         thread.id === "finished-early" ? Date.parse("2026-06-01T04:00:00.000Z") : undefined,
     });
     expect(ids(layout).slice(1)).toEqual(["finished-early", "finished-late", "asks-approval"]);
+    expect(
+      layout.items.find(({ thread }) => thread.id === "finished-early")?.thread.activeOrderKey,
+    ).toBe("m");
   });
 
   it("places the shelf after queued tasks and before snoozed and settled threads", () => {

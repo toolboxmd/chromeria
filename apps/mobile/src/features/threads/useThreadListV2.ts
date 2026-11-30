@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { isThreadVisibleInNavigation } from "@t3tools/client-runtime/state/models";
 import type { OlderSettledScope } from "@t3tools/client-runtime/state/threads";
 import type { EnvironmentId } from "@t3tools/contracts";
@@ -14,6 +15,7 @@ import {
   threadListInboxReturns,
   threadListV2LayoutTime,
 } from "./threadListV2";
+import { mobileThreadSortOrderAtom } from "../../state/preferences";
 import { computeThreadMoveAvailability } from "./threadOrder";
 
 /**
@@ -75,6 +77,7 @@ export function useThreadListV2(input: {
   readonly selectedThreadKey: string | null;
 }) {
   const { threads, navigationThreads, workingShelfEnabled } = input;
+  const threadSortOrder = useAtomValue(mobileThreadSortOrderAtom);
   const layoutTime = useMemo(
     () => threadListV2LayoutTime({ threads, now: input.now, searchQuery: input.searchQuery }),
     [threads, input.now, input.searchQuery],
@@ -93,6 +96,7 @@ export function useThreadListV2(input: {
     const sectionAvailability = (section: "pinned" | "active") =>
       computeThreadMoveAvailability({
         allThreads: navigationThreads,
+        threadSortOrder,
         section,
         pendingOrder: input.pendingOrder,
         reorderableEnvironmentIds:
@@ -100,6 +104,7 @@ export function useThreadListV2(input: {
         ordered: getThreadListV2OrderedSection({
           // Search must not offer moves against rows default navigation does not show.
           threads: navigationThreads,
+          threadSortOrder,
           promachosHomeRefs: input.promachosHomeRefs,
           section,
           pendingOrder: input.pendingOrder,
@@ -115,6 +120,7 @@ export function useThreadListV2(input: {
     ]);
   }, [
     navigationThreads,
+    threadSortOrder,
     input.promachosHomeRefs,
     input.pendingOrder,
     input.pinReorderEnvironmentIds,
@@ -146,6 +152,7 @@ export function useThreadListV2(input: {
     () =>
       buildThreadListV2Items({
         pendingOrder: input.pendingOrder,
+        threadSortOrder,
         promachosHomeRefs: input.promachosHomeRefs,
         promachosShelfExpanded: input.promachosShelfExpanded,
         threads:
@@ -185,6 +192,7 @@ export function useThreadListV2(input: {
       input.promachosShelfExpanded,
       input.promachosHomeRefs,
       input.pendingOrder,
+      threadSortOrder,
       threads,
       navigationThreads,
       input.environmentId,

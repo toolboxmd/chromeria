@@ -168,6 +168,8 @@ vi.mock("../layout/workspace/useSelectWorkspaceDetail", () => ({
 }));
 vi.mock("./home-list-options", () => ({
   useHomeListOptions: () => ({
+    threadSortOrder: "updated_at",
+    setThreadSortOrder: () => {},
     options: {
       selectedEnvironmentId: null,
       selectedProjectKey: null,
