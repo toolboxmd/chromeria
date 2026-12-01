@@ -6,7 +6,7 @@ import { useEffect, type ReactNode } from "react";
 
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { useWorkspaceTabs } from "../layout/workspace/WorkspaceTabsContext";
+import { useWorkspaceTabsSelector } from "../layout/workspace/WorkspaceTabsContext";
 import { PromachosChatContext } from "./PromachosBubbles";
 import { usePromachosChatModels } from "./promachosHome";
 import { promachosConversationMembershipAtom } from "./promachosLaunch";
@@ -25,7 +25,8 @@ export function PromachosChatScope(props: {
   const chat =
     usePromachosChatModels({ environmentId: props.environmentId, projectId: props.projectId }) !==
     null;
-  const promachosTab = useWorkspaceTabs()?.state.selectedTab === "promachos";
+  const promachosTab =
+    useWorkspaceTabsSelector((state) => state.selectedTab === "promachos") === true;
   const focused = useIsFocused();
   const remember = chat && promachosTab && focused;
   const preferences = useAtomValue(mobilePreferencesAtom);
