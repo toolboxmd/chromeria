@@ -58,7 +58,7 @@ import {
 import { THREAD_LIST_V2_SETTLED_PAGE_COUNT } from "../threads/threadListV2";
 import { useThreadListNow } from "../threads/use-thread-list-now";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
-import { useWorkspaceTabs } from "../layout/workspace/WorkspaceTabsContext";
+import { useWorkspaceTabControls } from "../layout/workspace/WorkspaceTabsContext";
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 import { PromachosConversationRow } from "./PromachosConversationRow";
 import { PromachosConversationSwipe } from "./PromachosConversationSwipe";
@@ -74,7 +74,7 @@ export function PromachosTabScreen() {
   const gt = useGT();
   const navigation = useNavigation();
   const { start, refs } = usePromachosHome();
-  const bottomClearance = useWorkspaceTabs()?.bottomClearance ?? 0;
+  const bottomClearance = useWorkspaceTabControls()?.bottomClearance ?? 0;
   return (
     <ScrollView
       contentInsetAdjustmentBehavior="automatic"
