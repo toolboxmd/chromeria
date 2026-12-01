@@ -3597,6 +3597,91 @@ it.effect("SQL shells read a subagent family and a worktree's threads", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([layerTest, ProjectionStore.layerMemory])(
+  "lists a root family's live subagents and side chats with their parents",
+  (layer) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const id = (name: string) => ThreadId.make(`thread:nested:${name}`);
+      const payloadOf = (input: {
+        readonly name: string;
+        readonly parent?: string;
+        readonly root?: string;
+        readonly relationship?: "fork" | "subagent";
+        readonly sideChat?: boolean;
+        readonly archived?: boolean;
+      }) =>
+        ({
+          createdBy: "user",
+          creationSource: input.parent === undefined ? "web" : "mcp",
+          id: id(input.name),
+          projectId: ProjectId.make("project:nested"),
+          title: input.name,
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            parentThreadId: input.parent === undefined ? null : id(input.parent),
+            relationshipToParent:
+              input.parent === undefined ? null : (input.relationship ?? "subagent"),
+            rootThreadId: id(input.root ?? input.name),
+            ...(input.sideChat === true ? { sideChat: true } : {}),
+          },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: input.archived === true ? now : null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        }) as const;
+      const createThread = (input: Parameters<typeof payloadOf>[0]) =>
+        store.apply({
+          id: EventId.make(`event:nested:${input.name}`),
+          type: "thread.created",
+          threadId: id(input.name),
+          occurredAt: now,
+          payload: payloadOf(input),
+        });
+      yield* createThread({ name: "root" });
+      yield* createThread({ name: "child", parent: "root", root: "root" });
+      yield* createThread({ name: "grandchild", parent: "child", root: "root", archived: true });
+      yield* createThread({
+        name: "side",
+        parent: "root",
+        root: "root",
+        relationship: "fork",
+        sideChat: true,
+      });
+      yield* createThread({ name: "fork", parent: "root", root: "root", relationship: "fork" });
+      yield* createThread({ name: "gone", parent: "root", root: "root" });
+      yield* createThread({ name: "other", parent: "elsewhere", root: "elsewhere" });
+      yield* store.apply({
+        id: EventId.make("event:nested:gone-deleted"),
+        type: "thread.deleted",
+        threadId: id("gone"),
+        occurredAt: now,
+        payload: { ...payloadOf({ name: "gone", parent: "root", root: "root" }), deletedAt: now },
+      });
+
+      const expected = [
+        { threadId: id("child"), parentThreadId: id("root") },
+        { threadId: id("grandchild"), parentThreadId: id("child") },
+        { threadId: id("side"), parentThreadId: id("root") },
+      ];
+      // Any member names its whole root family.
+      assert.deepEqual(yield* store.listLiveNestedThreads(id("root")), expected);
+      assert.deepEqual(yield* store.listLiveNestedThreads(id("grandchild")), expected);
+      assert.deepEqual(yield* store.listLiveNestedThreads(id("missing")), []);
+    }).pipe(Effect.provide(layer)),
+);
+
 it.effect("SQL list older settled threads below a cursor", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
