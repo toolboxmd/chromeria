@@ -10976,7 +10976,24 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
             ),
           ),
         ),
-      listLiveNestedThreads: () => Effect.succeed([]),
+      listLiveNestedThreads: (threadId) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) => {
+            const rootThreadId = state.projections.get(threadId)?.thread.lineage.rootThreadId;
+            if (rootThreadId === undefined) return [];
+            return [...state.projections.values()]
+              .flatMap(({ thread }) =>
+                thread.lineage.rootThreadId === rootThreadId &&
+                thread.deletedAt === null &&
+                thread.lineage.parentThreadId !== null &&
+                (thread.lineage.relationshipToParent === "subagent" ||
+                  thread.lineage.sideChat === true)
+                  ? [{ threadId: thread.id, parentThreadId: thread.lineage.parentThreadId }]
+                  : [],
+              )
+              .toSorted((a, b) => (a.threadId < b.threadId ? -1 : a.threadId > b.threadId ? 1 : 0));
+          }),
+        ),
       listAppOwnedChildThreadIds: (threadId) =>
         service
           .getThreadProjection(threadId)
