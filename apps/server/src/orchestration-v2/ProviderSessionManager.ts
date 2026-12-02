@@ -267,6 +267,7 @@ export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
   readonly open: (input: {
+    readonly waitForInstallation?: ProviderInstallationGate.InstallationWait<Error>;
     readonly newSessionInstructions?: string;
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
@@ -3659,6 +3660,8 @@ export const layerWithOptions = (
                             input.initialProviderItemIdentityVersion,
                         }),
                   }),
+                  input.waitForInstallation,
+                  adapter.retired,
                 )
                 .pipe(
                   Effect.provideService(Scope.Scope, sessionScope),

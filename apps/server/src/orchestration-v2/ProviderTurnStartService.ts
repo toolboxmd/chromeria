@@ -36,6 +36,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import { makeTurnInstallationWait } from "./turnInstallationWait.ts";
+import { ProviderUpdateWaitEnded } from "../provider/ProviderInstallationGate.ts";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -367,6 +369,8 @@ const RESUME_PROMPT = "Continue where you left off.";
 
 const START_GAVE_UP_MESSAGE =
   "T3 Code could not start this turn. Send the message again; if it keeps failing, check the server logs.";
+
+const isProviderUpdateWaitEnded = Schema.is(ProviderUpdateWaitEnded);
 
 const startFailureMessage = (error: Error): string => {
   const nestedCause = "cause" in error ? error.cause : undefined;
@@ -1237,6 +1241,7 @@ export const layer: Layer.Layer<
       if (instructionStage !== undefined) onInstructionsStaged(instructionStage.reservation);
       const sessionResult = yield* Effect.result(
         providerSessions.open({
+          waitForInstallation: makeTurnInstallationWait(run, attempt.id, eventSink, idAllocator),
           ...(instructionStage?.text === undefined
             ? {}
             : { newSessionInstructions: instructionStage.text }),
@@ -1266,7 +1271,12 @@ export const layer: Layer.Layer<
           isProviderAdapterOpenSessionError(failure.cause) &&
           failure.cause.requiresSignIn === true;
         const workspaceMissing = failure._tag === "ProviderWorkspaceMissingError";
-        if (input.willRetry === true && !requiresSignIn && !workspaceMissing) return yield* failure;
+        const gateFailure =
+          "cause" in failure && isProviderUpdateWaitEnded(failure.cause)
+            ? failure.cause
+            : undefined;
+        if (input.willRetry === true && !requiresSignIn && !workspaceMissing && !gateFailure)
+          return yield* failure;
         yield* settleStartFailure({
           signal: "provider-session-open-failure",
           title: "Provider session failed to open",
@@ -1274,6 +1284,7 @@ export const layer: Layer.Layer<
           ...(workspaceMissing
             ? { code: WORKSPACE_MISSING_ERROR_CODE, message: failure.message }
             : {}),
+          ...(gateFailure ? { message: gateFailure.message } : {}),
         });
         return;
       }

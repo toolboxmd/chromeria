@@ -990,3 +990,7 @@ apps/server/src/provider/Drivers/AntigravityDriver.ts
 apps/server/src/provider/antigravityAuthSupport.test.ts
 apps/server/src/provider/antigravityAuthSupport.ts
 docs/user/providers-antigravity.md
+apps/server/src/provider/ProviderInstallationGate.test.ts
+apps/server/src/provider/ProviderInstallationGate.ts
+apps/server/src/provider/providerMaintenanceRunner.test.ts
+apps/server/src/provider/providerMaintenanceRunner.ts

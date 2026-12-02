@@ -2,6 +2,8 @@ import { executionPurposeOf } from "@t3tools/contracts";
 import { BareLaunchError } from "@t3tools/provider-core/server/bareLaunch";
 import { bareNoticeMessage } from "@t3tools/provider-core/server/bareLaunch";
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
+import { makeTurnInstallationWait } from "./turnInstallationWait.ts";
+import { TurnInstallationWait } from "../provider/ProviderInstallationGate.ts";
 import * as StreamClock from "../prism/streamClock.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -2607,7 +2609,18 @@ export const layer: Layer.Layer<
                             ),
                     ),
                   );
-        yield* Effect.andThen(shouldStart, Effect.andThen(writeBareReceipt(true), startTurn)).pipe(
+        yield* Effect.andThen(
+          shouldStart,
+          Effect.andThen(
+            writeBareReceipt(true),
+            startTurn.pipe(
+              Effect.provideService(
+                TurnInstallationWait,
+                makeTurnInstallationWait(input.run, input.attempt.id, eventSink, idAllocator),
+              ),
+            ),
+          ),
+        ).pipe(
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
           Effect.tap(() =>

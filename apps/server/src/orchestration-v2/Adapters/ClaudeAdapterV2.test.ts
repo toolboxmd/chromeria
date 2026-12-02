@@ -1915,6 +1915,10 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
+        const gate = yield* ProviderInstallationGate.ProviderInstallationGate.pipe(
+          Effect.provide(ProviderInstallationGate.layer),
+        );
+        const waiting = yield* Deferred.make<void>();
         const log: Array<string> = [];
         const instanceId = ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID;
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
@@ -1927,10 +1931,16 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
           random: yield* SecureRandom.SecureRandom,
           idAllocator: yield* IdAllocator.IdAllocatorV2,
           installationGate: ProviderInstallationGate.ProviderInstallationGate.of({
-            execute: (gatedInstanceId, effect) =>
-              Effect.sync(() => log.push(`enter ${gatedInstanceId}`)).pipe(
-                Effect.andThen(effect),
-                Effect.ensuring(Effect.sync(() => log.push("exit"))),
+            execute: (id, effect, wait) =>
+              gate.execute(
+                id,
+                Effect.sync(() => log.push(`enter ${id}`)).pipe(
+                  Effect.andThen(effect),
+                  Effect.ensuring(Effect.sync(() => log.push("exit"))),
+                ),
+                wait &&
+                  ((permit) =>
+                    Deferred.succeed(waiting, undefined).pipe(Effect.andThen(wait(permit)))),
               ),
             update: () => Effect.die("unused"),
           }),
@@ -1987,7 +1997,7 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
         // No CLI runs until a turn launches one, and turn start publishes this record.
         assert.equal(runtime.providerSession.startupPhase, "launch");
 
-        yield* runtime.startTurn(
+        const start = runtime.startTurn(
           makeClaudeTestTurnInput({
             threadId,
             providerThread,
@@ -1998,6 +2008,25 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
             runtimePolicy,
           }),
         );
+
+        const release = yield* Deferred.make<void>();
+        const updating = yield* gate
+          .update([instanceId], Deferred.await(release))
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        const blocked = yield* start.pipe(Effect.exit, Effect.forkScoped);
+        yield* Deferred.await(waiting);
+        yield* TestClock.adjust("45 seconds");
+        const exit = yield* Fiber.join(blocked);
+        assert.isTrue(Exit.isFailure(exit));
+        if (Exit.isFailure(exit))
+          assert.include(
+            makeProviderFailure({ cause: exit.cause }).message,
+            "Waiting for provider update",
+          );
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(updating);
+        assert.deepStrictEqual(log, []);
+        yield* start;
 
         assert.deepStrictEqual(log, [`enter ${instanceId}`, "open query", "exit"]);
         // Once the open's own step ends, the CLI is still launching when the turn runs.

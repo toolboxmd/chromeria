@@ -640,6 +640,7 @@ const OrchestratorMcpRunRecovery = Schema.Union([
 ]);
 
 export const OrchestratorMcpThreadRun = Schema.Struct({
+  statusDetail: Schema.optional(Schema.String),
   purpose: Schema.optional(ExecutionPurpose),
   runId: RunId,
   ordinal: PositiveInt,
