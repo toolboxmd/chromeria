@@ -7,7 +7,7 @@ import {
   type KeepWarmMode,
   type KeepWarmStopReason,
   type ServerSettingsError,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -25,7 +25,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { readWightThread } from "../wight/admission.ts";
-import { makeKeepWarm, type KeepWarmThread } from "./keepWarm.ts";
+import { makeKeepWarm, type DelegatingThread, type KeepWarmThread } from "./keepWarm.ts";
 
 export class KeepWarmUnsupportedError extends Schema.TaggedError<KeepWarmUnsupportedError>()(
   "KeepWarmUnsupportedError",
@@ -100,6 +100,59 @@ export const readLatestRequest = Effect.fn("KeepWarm.readLatestRequest")(functio
   return latest;
 });
 
+/**
+ * Threads that own an open app-owned delegated task (delegate_task and Spectrum rows): one with no
+ * result yet, whose child still exists, or a finished one a follow-up set working again.
+ */
+export const readDelegatingThreads = Effect.fn("KeepWarm.readDelegatingThreads")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ readonly id: string; readonly delegatedAt: string }>`
+    SELECT open.thread_id AS "id", MAX(open.delegated_at) AS "delegatedAt" FROM (
+      SELECT task.thread_id, coalesce(task.started_at, task.updated_at) AS delegated_at
+      FROM orchestration_v2_projection_subagents AS task
+      LEFT JOIN orchestration_v2_projection_threads AS child
+        ON child.thread_id = task.child_thread_id
+      -- completed_at is written with the result; checking it first skips parsing settled rows.
+      WHERE task.completed_at IS NULL
+        AND task.origin = 'app_owned'
+        AND json_extract(task.payload_json, '$.result') IS NULL
+        AND (
+          (child.thread_id IS NOT NULL AND child.deleted_at IS NULL
+            AND json_extract(child.payload_json, '$.archivedAt') IS NULL)
+          OR (task.child_thread_id IS NULL
+            AND json_extract(task.payload_json, '$.remoteChild.threadId') IS NOT NULL
+            AND json_extract(task.payload_json, '$.remoteChild.stop') IS NULL)
+        )
+      UNION ALL
+      SELECT task.thread_id, followup.requested_at
+      -- CROSS JOIN keeps SQLite starting from the few live runs, not every task.
+      FROM orchestration_v2_projection_runs AS followup
+      CROSS JOIN orchestration_v2_projection_subagents AS task
+        ON task.subagent_id = json_extract(followup.payload_json, '$.delegatedTaskId')
+        AND task.child_thread_id = followup.thread_id
+      JOIN orchestration_v2_projection_threads AS child ON child.thread_id = followup.thread_id
+      WHERE followup.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+        AND json_extract(followup.payload_json, '$.queueHeld') IS NOT 1
+        AND task.origin = 'app_owned'
+        AND child.deleted_at IS NULL
+        AND json_extract(child.payload_json, '$.archivedAt') IS NULL
+      UNION ALL
+      SELECT task.thread_id, task.updated_at
+      FROM orchestration_v2_projection_subagents AS task
+      WHERE task.child_thread_id IS NULL
+        AND task.origin = 'app_owned'
+        AND json_extract(task.payload_json, '$.remoteChild.stop') IS NULL
+        AND json_extract(task.payload_json, '$.remoteChild.snapshot.workState')
+          IN ('working', 'waiting_for_children')
+    ) AS open
+    GROUP BY open.thread_id
+  `;
+  return rows.map((row): DelegatingThread => ({
+    id: ThreadId.make(row.id),
+    delegatedAt: row.delegatedAt,
+  }));
+});
+
 const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const registry = yield* ProviderRegistry.ProviderRegistry;
@@ -148,6 +201,7 @@ const make = Effect.gen(function* () {
   >({
     settings: settings.getSettings,
     providers: registry.getProviders,
+    delegating: readDelegatingThreads().pipe(Effect.provideService(SqlClient.SqlClient, sql)),
     retired: (id) =>
       isThreadRetired(id).pipe(
         Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
@@ -162,7 +216,7 @@ const make = Effect.gen(function* () {
         reason === null ? null : { ...mode, stopped: { at, reason } },
       );
     }),
-    ping: Effect.fn("KeepWarm.ping")(function* (thread, mode, dueMs) {
+    ping: Effect.fn("KeepWarm.ping")(function* (thread, mode, dueMs, trigger) {
       const messageId = keepWarmPingMessageId(thread.id, mode, dueMs);
       yield* threads
         .dispatch({
@@ -181,6 +235,7 @@ const make = Effect.gen(function* () {
             updatedAt: DateTime.toEpochMillis(thread.updatedAt),
             providerInstanceId: thread.providerInstanceId,
             enabledAt: mode.enabledAt,
+            ...(trigger === "delegatedTasks" ? { trigger } : {}),
           },
         })
         .pipe(
@@ -242,6 +297,7 @@ const make = Effect.gen(function* () {
             (event) =>
               event.type === "run.updated" ||
               event.type === "run.created" ||
+              event.type === "subagent.updated" ||
               event.type === "thread.archived" ||
               event.type === "thread.deleted" ||
               event.type === "thread.settled" ||

@@ -4744,6 +4744,8 @@ export type OrchestrationV2ServerCommand =
         readonly updatedAt: number;
         readonly providerInstanceId: ProviderInstanceId;
         readonly enabledAt: string;
+        /** Keep-warm derived from open delegated tasks, which has no settings entry to match. */
+        readonly trigger?: "delegatedTasks";
       };
     })
   | OrchestrationV2InternalCommand;

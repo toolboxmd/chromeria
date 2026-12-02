@@ -8,6 +8,7 @@ import {
   type OrchestrationV2ThreadShell,
   type ServerProvider,
   type ServerSettings,
+  type ThreadIdleMode,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -78,15 +79,56 @@ export function decideKeepWarm(input: {
   return { type: "ping", dueMs: nextPingAt };
 }
 
-const keepWarmActivations = (settings: ServerSettings) =>
-  Object.entries(settings.threadIdleModes).flatMap(([id, mode]) =>
-    mode.type === "keepWarm" && mode.stopped === null ? [[ThreadId.make(id), mode] as const] : [],
-  );
+/**
+ * Why a thread is warmed: the user's switch (a settings entry), or open delegated tasks it owns
+ * (derived on every pass, never written, so it ends by itself with the last task).
+ */
+type KeepWarmActivation = {
+  readonly id: ThreadId;
+  readonly mode: KeepWarmMode;
+  readonly trigger: "switch" | "delegatedTasks";
+};
+
+/** Open delegated tasks warm a thread only when it has no active idle choice of its own. */
+export const warmsForDelegatedTasks = (own: ThreadIdleMode | undefined): boolean =>
+  own === undefined || (own.type === "keepWarm" && own.stopped !== null);
+
+const keepWarmActivations = (
+  settings: ServerSettings,
+  delegating: ReadonlyArray<DelegatingThread>,
+): ReadonlyArray<KeepWarmActivation> => [
+  ...Object.entries(settings.threadIdleModes).flatMap(([id, mode]) =>
+    mode.type === "keepWarm" && mode.stopped === null
+      ? [{ id: ThreadId.make(id), mode, trigger: "switch" as const }]
+      : [],
+  ),
+  ...delegating.flatMap(({ id, delegatedAt }) =>
+    warmsForDelegatedTasks(settings.threadIdleModes[id])
+      ? [
+          {
+            id,
+            // The 24 hours run from the latest delegation, as from turning the switch on.
+            mode: {
+              type: "keepWarm" as const,
+              enabledAt: delegatedAt,
+              hiddenRequestAt: null,
+              stopped: null,
+            },
+            trigger: "delegatedTasks" as const,
+          },
+        ]
+      : [],
+  ),
+];
+
+/** A thread that owns at least one open delegated task, and when it last delegated work. */
+export type DelegatingThread = { readonly id: ThreadId; readonly delegatedAt: string };
 
 /** One serialized reconciler, driven by domain/settings/provider changes, with one deadline wake. */
 export const makeKeepWarm = Effect.fnUntraced(function* <E, R>(deps: {
   readonly settings: Effect.Effect<ServerSettings, E, R>;
   readonly providers: Effect.Effect<ReadonlyArray<ServerProvider>, E, R>;
+  readonly delegating: Effect.Effect<ReadonlyArray<DelegatingThread>, E, R>;
   readonly retired: (id: ThreadId) => Effect.Effect<boolean, E, R>;
   readonly thread: (id: ThreadId) => Effect.Effect<KeepWarmThread | undefined, E, R>;
   /** Writes `stopped`, or removes the entry when `reason` is null, if `mode` is still current. */
@@ -105,6 +147,7 @@ export const makeKeepWarm = Effect.fnUntraced(function* <E, R>(deps: {
     thread: KeepWarmThread,
     mode: KeepWarmMode,
     dueMs: number,
+    trigger: KeepWarmActivation["trigger"],
   ) => Effect.Effect<void, E, R>;
 }) {
   const scope = yield* Scope.Scope;
@@ -112,16 +155,18 @@ export const makeKeepWarm = Effect.fnUntraced(function* <E, R>(deps: {
   let deadline: number | null = null;
   let timer: Fiber.Fiber<void, never> | undefined;
   const reconcile = Effect.fn("KeepWarm.reconcile")(function* (): Effect.fn.Return<void, E, R> {
-    const activations = keepWarmActivations(yield* deps.settings);
+    const activations = keepWarmActivations(yield* deps.settings, yield* deps.delegating);
     const providers = activations.length === 0 ? [] : yield* deps.providers;
     let nextDeadline: number | null = null;
-    for (const [id, activation] of activations) {
+    for (const { id, mode: activation, trigger } of activations) {
       const thread = yield* deps.thread(id);
+      const fromSwitch = trigger === "switch";
       let mode = activation;
       // Clients schedule from the shell's presented run, which hides pings and idle compactions
       // and can be older than a queued turn that started later: record the later start.
       const hidden = thread?.latestRunAt ?? null;
       if (
+        fromSwitch &&
         hidden !== null &&
         hidden > (thread?.shownRunAt ?? "") &&
         hidden > (mode.hiddenRequestAt ?? "")
@@ -138,12 +183,15 @@ export const makeKeepWarm = Effect.fnUntraced(function* <E, R>(deps: {
         now,
       });
       let wake: number | null = null;
-      if (decision.type === "remove") yield* deps.end(id, mode, null);
-      else if (decision.type === "stop") yield* deps.end(id, mode, decision.reason);
-      else if (decision.type === "wait") wake = decision.until;
+      // A derived activation has no entry to end: it simply stops pinging.
+      if (decision.type === "remove") {
+        if (fromSwitch) yield* deps.end(id, mode, null);
+      } else if (decision.type === "stop") {
+        if (fromSwitch) yield* deps.end(id, mode, decision.reason);
+      } else if (decision.type === "wait") wake = decision.until;
       else if (thread !== undefined) {
         // The ping's run is a new hidden request, recorded when its events reconcile again.
-        yield* deps.ping(thread, mode, decision.dueMs);
+        yield* deps.ping(thread, mode, decision.dueMs, trigger);
         wake = now + PING_RETRY_MS;
       }
       if (wake !== null) nextDeadline = nextDeadline === null ? wake : Math.min(nextDeadline, wake);

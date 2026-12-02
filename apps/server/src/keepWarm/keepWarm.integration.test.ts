@@ -6,9 +6,13 @@ import {
   KEEP_WARM_PING_TEXT,
   keepWarmPingMessageId,
   MessageId,
+  NodeId,
+  OrchestrationV2Run,
+  OrchestrationV2Subagent,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   type KeepWarmMode,
   type ServerProvider,
@@ -17,6 +21,7 @@ import type { ProviderAdapterV2 } from "@t3tools/provider-core/server/ProviderAd
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ClaudeProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
@@ -77,6 +82,9 @@ const dependencies = Layer.mergeAll(
   Layer.succeed(ServerActivation, Effect.never),
 );
 const layer = Layer.mergeAll(dependencies, KeepWarm.layer.pipe(Layer.provide(dependencies)));
+
+const encodeRun = Schema.encodeSync(Schema.fromJsonString(OrchestrationV2Run));
+const encodeSubagent = Schema.encodeSync(Schema.fromJsonString(OrchestrationV2Subagent));
 
 const mode: KeepWarmMode = {
   type: "keepWarm",
@@ -200,4 +208,134 @@ it.effect("the latest request survives cancelled queued runs and a reordered que
       at(20),
     );
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect("an open delegated task warms its idle parent without the switch, until it settles", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const settings = yield* Settings.ServerSettingsService;
+    const keepWarm = yield* KeepWarm.KeepWarm;
+    const sql = yield* SqlClient.SqlClient;
+    const parentId = ThreadId.make("keep-warm:parent");
+    const childId = ThreadId.make("keep-warm:child");
+    for (const id of [parentId, childId])
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${id}`),
+        threadId: id,
+        projectId: ProjectId.make("project:keep-warm"),
+        title: id,
+        modelSelection: { instanceId, model: "claude-haiku-4-5" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+    const delegatedAt = "1970-01-01T00:00:00.000Z";
+    const task = (result: string | null) =>
+      encodeSubagent({
+        id: NodeId.make("task:1"),
+        threadId: parentId,
+        runId: null,
+        parentNodeId: NodeId.make("task:1"),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver,
+        providerInstanceId: instanceId,
+        providerThreadId: null,
+        childThreadId: childId,
+        nativeTaskRef: null,
+        prompt: "Work.",
+        title: null,
+        model: null,
+        status: result === null ? "running" : "completed",
+        result,
+        startedAt: DateTime.makeUnsafe(0),
+        completedAt: null,
+        updatedAt: DateTime.makeUnsafe(0),
+      });
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_subagents
+        (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status,
+         started_at, updated_at, payload_json)
+      VALUES ('task:1', ${parentId}, 'task:1', 'claudeAgent', ${childId}, 'app_owned', 'running',
+        ${delegatedAt}, ${delegatedAt}, ${task(null)})`;
+    assert.deepEqual(yield* KeepWarm.readDelegatingThreads(), [{ id: parentId, delegatedAt }]);
+    // The parent's turn that delegated the task, finished at the same instant.
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+      VALUES ('run:parent', ${parentId}, 1, 'claudeAgent', 'completed', ${delegatedAt},
+        ${delegatedAt}, ${encodeRun({
+          id: RunId.make("run:parent"),
+          threadId: parentId,
+          ordinal: 1,
+          providerInstanceId: instanceId,
+          modelSelection: { instanceId, model: "claude-haiku-4-5" },
+          providerThreadId: null,
+          userMessageId: MessageId.make("message:parent"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: DateTime.makeUnsafe(0),
+          startedAt: DateTime.makeUnsafe(0),
+          completedAt: DateTime.makeUnsafe(0),
+          checkpointId: null,
+          contextHandoffId: null,
+        })})`;
+
+    yield* TestClock.adjust(KEEP_WARM_INTERVAL_MS);
+    yield* keepWarm.reconcile;
+    const pinged = yield* orchestrator.getThreadProjection(parentId);
+    assert.deepEqual(
+      pinged.messages.map((message) => message.text),
+      [KEEP_WARM_PING_TEXT],
+    );
+    // Nothing is written: the idle control still reads Off.
+    assert.deepEqual((yield* settings.getSettings).threadIdleModes, {});
+    assert.deepEqual(yield* keepWarm.read(parentId), { enabled: false });
+
+    yield* sql`
+      UPDATE orchestration_v2_projection_subagents
+      SET payload_json = ${task("Done.")}, status = 'completed'
+      WHERE subagent_id = 'task:1'`;
+    assert.deepEqual(yield* KeepWarm.readDelegatingThreads(), []);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "the admission hook refuses task-derived warming when the thread has its own idle choice",
+  () =>
+    Effect.gen(function* () {
+      const settings = yield* Settings.ServerSettingsService;
+      const hooks = yield* Hooks.AdmissionHooks;
+      const command = {
+        type: "message.dispatch" as const,
+        threadId,
+        commandId: CommandId.make("keep-warm:admission"),
+        messageId: MessageId.make("keep-warm:admission"),
+        text: KEEP_WARM_PING_TEXT,
+        attachments: [],
+        dispatchMode: { type: "start_immediately" as const },
+        createdBy: "agent" as const,
+        creationSource: "server" as const,
+        idleAdmission: {
+          mode: "keepWarm" as const,
+          latestRunId: null,
+          updatedAt: 0,
+          providerInstanceId: instanceId,
+          enabledAt: "1970-01-01T00:00:00.000Z",
+          trigger: "delegatedTasks" as const,
+        },
+      };
+      assert.isTrue(yield* hooks.permits(command));
+      yield* settings.updateSettings({
+        threadIdleModes: {
+          [threadId]: { type: "wight", enabledAt: "1970-01-01T00:00:00.000Z", expiresAt: null },
+        },
+      });
+      assert.isFalse(yield* hooks.permits(command));
+    }).pipe(Effect.provide(layer)),
 );
