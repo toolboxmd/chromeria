@@ -574,6 +574,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
       yield* fs.makeDirectory(helperAcp, { recursive: true });
       const helperToken = path.join(helperAcp, "acp_token.json");
       yield* fs.writeFileString(helperToken, "Windows copy fixture");
+      const stagingDirectory = path.join(helperAcp, "t3-auth-fixture");
+      yield* fs.makeDirectory(stagingDirectory);
+      const stagedToken = path.join(stagingDirectory, "antigravity-oauth-token");
+      yield* fs.writeFileString(stagedToken, "interrupted Windows copy fixture");
       const harness = yield* makeHarness({ profileDirectory });
       const processScope = yield* Scope.make();
       yield* Effect.addFinalizer(() => Scope.close(processScope, Exit.void));
@@ -595,6 +599,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
       const result = yield* harness.auth.controller.logout(stopSessions);
       assert.equal(result.phase, "idle");
       assert.isFalse(yield* fs.exists(helperToken));
+      assert.isFalse(yield* fs.exists(stagedToken));
       assert.deepEqual(harness.events, [
         "sessions-stop",
         "chat-close",

@@ -7,6 +7,7 @@ import { isAntigravityTextGenerationAvailable } from "../textGeneration/Antigrav
 import { prepareAntigravityRuntimeProfile } from "./antigravityAuthSupport.ts";
 
 const authFiles = ["antigravity-oauth-token", "acp_token.json", "installation_id"] as const;
+const authCopyDirectoryPrefix = "t3-auth-";
 const readEntry = (fs: FileSystem.FileSystem, file: string) =>
   fs.lstat(file).pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
 
@@ -48,8 +49,15 @@ export const clearAntigravityHelperAuth = Effect.fn("clearAntigravityHelperAuth"
   for (const directory of [helperDirectory, helperAcp]) {
     if ((yield* readEntry(fs, directory))?.type !== "Directory") return;
   }
-  for (const name of authFiles) {
-    yield* fs.remove(path.join(helperAcp, name), { force: true });
+  const helperEntries = yield* fs.readDirectory(helperAcp);
+  const copyDirectories = helperEntries
+    .filter((name) => name.startsWith(authCopyDirectoryPrefix))
+    .map((name) => path.join(helperAcp, name));
+  for (const directory of [helperAcp, ...copyDirectories]) {
+    if ((yield* readEntry(fs, directory))?.type !== "Directory") continue;
+    for (const name of authFiles) {
+      yield* fs.remove(path.join(directory, name), { force: true });
+    }
   }
 });
 
@@ -116,7 +124,7 @@ export const prepareAntigravityHelperProfile = Effect.fn("prepareAntigravityHelp
             Effect.gen(function* () {
               const temporaryDirectory = yield* fs.makeTempDirectoryScoped({
                 directory: helperAcp,
-                prefix: "t3-auth-",
+                prefix: authCopyDirectoryPrefix,
               });
               const copy = path.join(temporaryDirectory, name);
               yield* fs.copyFile(source, copy);
