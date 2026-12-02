@@ -16,7 +16,12 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
-import { decideKeepWarm, makeKeepWarm, type KeepWarmThread } from "./keepWarm.ts";
+import {
+  decideKeepWarm,
+  makeKeepWarm,
+  type DelegatingThread,
+  type KeepWarmThread,
+} from "./keepWarm.ts";
 
 const INSTANCE = ProviderInstanceId.make("claudeAgent");
 const ID = ThreadId.make("keep-warm-test");
@@ -77,7 +82,8 @@ const harness = (initial: ServerSettings, initialThread = thread()) =>
     let settings = initial;
     let providers = [provider(20)];
     let current: KeepWarmThread | undefined = initialThread;
-    const pings: Array<{ dueMs: number; messageId: string }> = [];
+    let delegating: ReadonlyArray<DelegatingThread> = [];
+    const pings: Array<{ dueMs: number; messageId: string; trigger?: string }> = [];
     const write = (mode: KeepWarmMode | null) => {
       const { [ID]: _removed, ...rest } = settings.threadIdleModes;
       settings = { ...settings, threadIdleModes: mode === null ? rest : { ...rest, [ID]: mode } };
@@ -85,6 +91,7 @@ const harness = (initial: ServerSettings, initialThread = thread()) =>
     const runtime = yield* makeKeepWarm({
       settings: Effect.sync(() => settings),
       providers: Effect.sync(() => providers),
+      delegating: Effect.sync(() => delegating),
       retired: () => Effect.succeed(false),
       thread: () => Effect.sync(() => current),
       end: (_id, mode, reason) =>
@@ -94,11 +101,11 @@ const harness = (initial: ServerSettings, initialThread = thread()) =>
           ),
         ),
       record: (_id, _mode, next) => Effect.sync(() => write(next)),
-      ping: (_thread, mode, dueMs) =>
+      ping: (_thread, mode, dueMs, trigger) =>
         Clock.currentTimeMillis.pipe(
           Effect.map((now) => {
             const messageId = keepWarmPingMessageId(ID, mode, dueMs);
-            pings.push({ dueMs, messageId });
+            pings.push({ dueMs, messageId, ...(trigger === "switch" ? {} : { trigger }) });
             current =
               current === undefined
                 ? undefined
@@ -115,6 +122,9 @@ const harness = (initial: ServerSettings, initialThread = thread()) =>
       },
       providers: (next: ServerProvider[]) => {
         providers = next;
+      },
+      delegating: (delegatedAt: number | null) => {
+        delegating = delegatedAt === null ? [] : [{ id: ID, delegatedAt: iso(delegatedAt) }];
       },
     };
   });
@@ -188,6 +198,91 @@ describe("Keep cache warm", () => {
       yield* TestClock.adjust(3 * HOUR);
       yield* h.reconcile();
       expect(h.pings).toHaveLength(0);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("open delegated tasks warm an idle thread without the switch until they end", () =>
+    Effect.gen(function* () {
+      const h = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+      h.delegating(0);
+      yield* h.reconcile();
+      yield* TestClock.adjust(KEEP_WARM_INTERVAL_MS);
+      expect(h.pings).toEqual([
+        {
+          dueMs: KEEP_WARM_INTERVAL_MS,
+          messageId: `keep-warm:${ID}:0:${KEEP_WARM_INTERVAL_MS}`,
+          trigger: "delegatedTasks",
+        },
+      ]);
+      // Derived, never written: the user's idle control still reads Off.
+      expect(h.mode()).toBeUndefined();
+      h.delegating(null);
+      yield* h.reconcile();
+      yield* TestClock.adjust(3 * HOUR);
+      expect(h.pings).toHaveLength(1);
+      expect(h.mode()).toBeUndefined();
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "open delegated tasks warm for 24 hours from the delegation, whatever the user writes",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+        h.delegating(0);
+        yield* h.reconcile();
+        yield* TestClock.adjust(20 * HOUR);
+        // The user writes to the parent at hour 20; a switch would now run until hour 44.
+        h.thread({ latestUserMessageAt: iso(20 * HOUR), latestRunAt: iso(20 * HOUR) });
+        yield* h.reconcile();
+        yield* TestClock.adjust(20 * HOUR);
+        expect(h.pings.length).toBeGreaterThan(0);
+        expect(h.pings.every((ping) => ping.dueMs < KEEP_WARM_MAX_AWAY_MS)).toBe(true);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("a thread with no open delegated task and no switch is never pinged", () =>
+    Effect.gen(function* () {
+      const h = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+      yield* h.reconcile();
+      yield* TestClock.adjust(3 * HOUR);
+      yield* h.reconcile();
+      expect(h.pings).toHaveLength(0);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("open delegated tasks never warm a non-Claude thread", () =>
+    Effect.gen(function* () {
+      const h = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+      h.providers([provider(0, "codex")]);
+      h.delegating(0);
+      yield* TestClock.adjust(3 * HOUR);
+      yield* h.reconcile();
+      expect(h.pings).toHaveLength(0);
+      expect(h.mode()).toBeUndefined();
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("the thread's own idle choice wins while active; open tasks warm after it stops", () =>
+    Effect.gen(function* () {
+      const switched = yield* harness(withMode(warm()));
+      switched.delegating(0);
+      yield* TestClock.adjust(KEEP_WARM_INTERVAL_MS);
+      yield* switched.reconcile();
+      expect(switched.pings.map((ping) => ping.trigger ?? "switch")).toEqual(["switch"]);
+
+      const wight = yield* harness(withMode({ type: "wight", enabledAt: iso(0), expiresAt: null }));
+      wight.delegating(0);
+      yield* wight.reconcile();
+      expect(wight.pings).toHaveLength(0);
+
+      const stopped = yield* harness(
+        withMode(warm({ stopped: { at: iso(0), reason: "userAway" } })),
+      );
+      stopped.delegating(0);
+      yield* stopped.reconcile();
+      expect(stopped.pings.map((ping) => ping.trigger)).toEqual(["delegatedTasks"]);
+      expect(stopped.mode()).toMatchObject({ stopped: { reason: "userAway" } });
     }).pipe(Effect.scoped),
   );
 

@@ -1689,10 +1689,11 @@ Child creation paths are owned by child-threads and shared with thread-people.
 ```json
 {
   "id": "wight-mode",
-  "purpose": "Thread idle modes: Wight continues idle threads until their timer or instance quota pauses them, preserving retirement and stored effort; keep-warm pings an idle Claude thread every 55 minutes so its prompt cache survives, for up to 24 hours without a user message. One variant per thread.",
+  "purpose": "Thread idle modes: Wight continues idle threads until their timer or instance quota pauses them, preserving retirement and stored effort; keep-warm pings an idle Claude thread every 55 minutes so its prompt cache survives, for up to 24 hours without a user message, and automatically while a Claude thread with no idle choice of its own waits on open delegated tasks. One variant per thread.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/173",
-    "https://github.com/toolboxmd/chromeria/issues/928"
+    "https://github.com/toolboxmd/chromeria/issues/928",
+    "https://github.com/toolboxmd/chromeria/issues/1094"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/fork/v2...feat/173-wight-v2"],
   "newFiles": [

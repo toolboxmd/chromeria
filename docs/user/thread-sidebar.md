@@ -62,6 +62,15 @@ the thread. The control says which. Only Claude threads offer it, because other
 providers' caches do not last an hour. On a Claude API key the cache lasts 5
 minutes, so the ping does not help there.
 
+A Claude thread that is waiting for its delegated tasks, including Spectrum tasks,
+gets the same pings without the switch, so their reports land on a warm cache.
+This warming ends with the thread's last open task, or 24 hours after the newest
+open task started (a child working in Wight mode counts as starting again with
+each turn), even if you write to the thread meanwhile. The control keeps showing
+your own choice:
+**Off** does not stop it while tasks are open, and choosing **Wight** or **Keep
+cache warm** takes over.
+
 ### Keep a thread working with Wight mode
 
 Wight sends “continue” with the current time whenever the thread becomes idle.

@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
-import { keepWarmPaused } from "../keepWarm/keepWarm.ts";
+import { keepWarmPaused, warmsForDelegatedTasks } from "../keepWarm/keepWarm.ts";
 import { wightPaused } from "./wightMode.ts";
 
 type IdleCommand = Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>;
@@ -31,15 +31,18 @@ export const layer = Layer.effect(
           if (admission === undefined) return true;
           const current = yield* settings.getSettings;
           const active = current.threadIdleModes[command.threadId];
+          const provider = (yield* registry.getProviders).find(
+            (entry) => entry.instanceId === admission.providerInstanceId,
+          );
+          // The thread's own idle choice wins; the tasks themselves were read when the ping was due.
+          if (admission.trigger === "delegatedTasks")
+            return warmsForDelegatedTasks(active) && !keepWarmPaused(provider);
           if (
             active === undefined ||
             active.type !== admission.mode ||
             active.enabledAt !== admission.enabledAt
           )
             return false;
-          const provider = (yield* registry.getProviders).find(
-            (entry) => entry.instanceId === admission.providerInstanceId,
-          );
           if (active.type === "keepWarm")
             return active.stopped === null && !keepWarmPaused(provider);
           const now = yield* Clock.currentTimeMillis;
