@@ -101,8 +101,9 @@ export const readLatestRequest = Effect.fn("KeepWarm.readLatestRequest")(functio
 });
 
 /**
- * Threads that own an open app-owned delegated task (delegate_task and Spectrum rows): one with no
- * result yet, whose child still exists, or a finished one a follow-up set working again.
+ * Threads owning an open app-owned delegated task (delegate_task or Spectrum): unsettled with a
+ * live child, or settled with a child working again. Each delegation time is a start that remote
+ * observations never move, so the 24-hour cap holds.
  */
 export const readDelegatingThreads = Effect.fn("KeepWarm.readDelegatingThreads")(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -121,7 +122,8 @@ export const readDelegatingThreads = Effect.fn("KeepWarm.readDelegatingThreads")
             AND json_extract(child.payload_json, '$.archivedAt') IS NULL)
           OR (task.child_thread_id IS NULL
             AND json_extract(task.payload_json, '$.remoteChild.threadId') IS NOT NULL
-            AND json_extract(task.payload_json, '$.remoteChild.stop') IS NULL)
+            AND json_extract(task.payload_json, '$.remoteChild.stop') IS NULL
+            AND json_extract(task.payload_json, '$.remoteChild.availability') IS NOT 'lost')
         )
       UNION ALL
       SELECT task.thread_id, followup.requested_at
@@ -136,14 +138,27 @@ export const readDelegatingThreads = Effect.fn("KeepWarm.readDelegatingThreads")
         AND task.origin = 'app_owned'
         AND child.deleted_at IS NULL
         AND json_extract(child.payload_json, '$.archivedAt') IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_messages AS monitor
+          WHERE monitor.message_id = json_extract(followup.payload_json, '$.userMessageId')
+            AND json_extract(monitor.payload_json, '$.notification.source.kind') = 'monitor'
+        )
       UNION ALL
-      SELECT task.thread_id, task.updated_at
+      -- Same predicate as the remote arm of pendingDelegatedChildQuery, minus lost children.
+      SELECT task.thread_id, coalesce(task.started_at, task.updated_at)
       FROM orchestration_v2_projection_subagents AS task
       WHERE task.child_thread_id IS NULL
         AND task.origin = 'app_owned'
+        AND json_extract(task.payload_json, '$.result') IS NOT NULL
+        AND json_extract(task.payload_json, '$.remoteChild.threadId') IS NOT NULL
         AND json_extract(task.payload_json, '$.remoteChild.stop') IS NULL
+        AND json_extract(task.payload_json, '$.remoteChild.availability') IS NOT 'lost'
         AND json_extract(task.payload_json, '$.remoteChild.snapshot.workState')
           IN ('working', 'waiting_for_children')
+        AND (
+          json_extract(task.payload_json, '$.completionDelivery.state') IS NOT 'disposed'
+          OR json_extract(task.payload_json, '$.completionDelivery.disposedBy') = 'stop'
+        )
     ) AS open
     GROUP BY open.thread_id
   `;

@@ -339,3 +339,129 @@ it.effect(
       assert.isFalse(yield* hooks.permits(command));
     }).pipe(Effect.provide(layer)),
 );
+
+it.effect(
+  "only open delegated tasks count, each with a delegation time observations never move",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const started = "2026-12-02T10:00:00.000Z";
+      const observed = "2026-12-02T15:00:00.000Z";
+      const followupAt = "2026-12-02T12:00:00.000Z";
+      const remote = (patch: object) => ({
+        environmentId: "env:other",
+        threadId: "remote:thread",
+        label: "Other",
+        ...patch,
+      });
+      const snapshot = (workState: string) => ({ snapshot: { workState } });
+      // [parent, task payload, local child: "alive" | "archived" | null, follow-up run, expected]
+      const rows: ReadonlyArray<
+        readonly [
+          string,
+          object,
+          "alive" | "archived" | null,
+          "live" | "monitor" | null,
+          string | null,
+        ]
+      > = [
+        ["local-open", { result: null }, "alive", null, started],
+        ["local-open-archived-child", { result: null }, "archived", null, null],
+        ["local-settled", { result: "Done." }, "alive", null, null],
+        ["local-followup", { result: "Done." }, "alive", "live", followupAt],
+        ["local-monitor-wake", { result: "Done." }, "alive", "monitor", null],
+        ["remote-open", { result: null, remoteChild: remote({}) }, null, null, started],
+        [
+          "remote-open-stopped",
+          { result: null, remoteChild: remote({ stop: { requestId: "s" } }) },
+          null,
+          null,
+          null,
+        ],
+        [
+          "remote-open-lost",
+          { result: null, remoteChild: remote({ availability: "lost" }) },
+          null,
+          null,
+          null,
+        ],
+        [
+          "remote-working-again",
+          { result: "Done.", remoteChild: remote(snapshot("working")) },
+          null,
+          null,
+          started,
+        ],
+        [
+          "remote-lost-working",
+          {
+            result: "Failed.",
+            remoteChild: remote({ ...snapshot("working"), availability: "lost" }),
+          },
+          null,
+          null,
+          null,
+        ],
+        [
+          "remote-disposed",
+          {
+            result: "Done.",
+            remoteChild: remote(snapshot("waiting_for_children")),
+            completionDelivery: { state: "disposed", disposedBy: "parent" },
+          },
+          null,
+          null,
+          null,
+        ],
+        [
+          "remote-result-available",
+          { result: "Done.", remoteChild: remote(snapshot("result_available")) },
+          null,
+          null,
+          null,
+        ],
+      ];
+      for (const [parent, payload, child, followup] of rows) {
+        const task = `task:${parent}`;
+        const childId = child === null ? null : `child:${parent}`;
+        if (childId !== null)
+          yield* sql`
+          INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+             created_at, updated_at, archived_at, payload_json)
+          VALUES (${childId}, 'p', 't', 'claudeAgent', 'full-access', 'default', ${started},
+            ${started}, ${child === "archived" ? started : null},
+            ${JSON.stringify({ archivedAt: child === "archived" ? started : null })})`;
+        const settled = "result" in payload && payload.result !== null;
+        // A remote observation rewrites updated_at; the delegation time must not follow it.
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_subagents
+          (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status,
+           started_at, completed_at, updated_at, payload_json)
+        VALUES (${task}, ${parent}, ${task}, 'claudeAgent', ${childId}, 'app_owned',
+          ${settled ? "completed" : "running"}, ${started}, ${settled ? started : null},
+          ${observed}, ${JSON.stringify(payload)})`;
+        if (followup !== null && childId !== null) {
+          const messageId = `message:${parent}`;
+          yield* sql`
+          INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${`run:${parent}`}, ${childId}, 2, 'claudeAgent', 'running', ${followupAt},
+            ${JSON.stringify({ delegatedTaskId: task, userMessageId: messageId })})`;
+          if (followup === "monitor")
+            yield* sql`
+            INSERT INTO orchestration_v2_projection_messages
+              (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+            VALUES (${messageId}, ${childId}, 'user', 0, ${followupAt}, ${followupAt},
+              ${JSON.stringify({ notification: { source: { kind: "monitor" } } })})`;
+        }
+      }
+      const open = new Map(
+        (yield* KeepWarm.readDelegatingThreads()).map((row) => [row.id as string, row.delegatedAt]),
+      );
+      assert.deepEqual(
+        rows.map(([parent]) => [parent, open.get(parent) ?? null]),
+        rows.map(([parent, , , , expected]) => [parent, expected]),
+      );
+    }).pipe(Effect.provide(layer)),
+);
