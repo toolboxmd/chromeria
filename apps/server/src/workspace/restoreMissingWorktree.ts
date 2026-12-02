@@ -22,7 +22,7 @@ import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
-import { withWorkspaceLease } from "./workspaceLease.ts";
+import { withWorkspaceStartLease } from "./workspaceLease.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import { TerminalCwdRecovery } from "../terminal/Manager.ts";
 
@@ -360,7 +360,9 @@ export const layerThreadWorktreeRestore = Layer.effect(
       restore: Effect.fn("ThreadWorktreeRestore.restore")((thread: WorktreeThread) =>
         thread.worktreePath === null
           ? restoreLeased(thread)
-          : withWorkspaceLease(path.resolve(thread.worktreePath), restoreLeased(thread)),
+          : withWorkspaceStartLease(path.resolve(thread.worktreePath), (prepare) =>
+              prepare.withPermit(restoreLeased(thread)),
+            ),
       ),
       restoreLeased,
       markSetupPending,

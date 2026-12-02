@@ -672,6 +672,9 @@ it.effect.each([
         startedAt,
         rootNodeId,
         activeAttemptId: attemptId,
+        ...(status === "starting" || status === "running"
+          ? { waitingForProviderUpdate: attemptId }
+          : {}),
         userMessageId: MessageId.make("message_queued_restart"),
         queuePosition: 1,
         providerInstanceId: ProviderInstanceId.make("codex"),
@@ -826,6 +829,7 @@ it.effect.each([
       status: terminalized ? "cancelled" : resent ? "starting" : "queued",
       startedAt: scenario === "starting-steered" ? startedAt : null,
     });
+    if (!terminalized) assert.isUndefined(runEvent?.payload.waitingForProviderUpdate);
     assert.isEmpty(command.effects);
     assert.deepEqual(
       written.map((effect) => effect.request),

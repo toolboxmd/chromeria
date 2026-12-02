@@ -15420,6 +15420,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   adapterOptions.instanceId,
                   openQueryRuntime,
                   yield* ProviderInstallationGate.TurnInstallationWait,
+                  ProviderInstallationGate.failWhenRetired(input.retired),
                 )
           ).pipe(
             Effect.onError(() =>

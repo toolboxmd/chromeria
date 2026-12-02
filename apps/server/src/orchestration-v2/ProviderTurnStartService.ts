@@ -47,7 +47,7 @@ import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
 } from "./Adapters/ClaudeAdapterV2.ts";
-import { withTurnStartReservation, withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import { withTurnStartReservation, withWorkspaceStartLease } from "../workspace/workspaceLease.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -726,6 +726,7 @@ export const layer: Layer.Layer<
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
       onInstructionsStaged: (reservation: string | null) => void,
+      workspacePreparation?: Semaphore.Semaphore,
     ) {
       const { runId, threadId } = input;
       const projection = yield* projectionStore.getTurnStartContext(input.threadId, runId);
@@ -1012,7 +1013,17 @@ export const layer: Layer.Layer<
           return;
         }
       }
-      const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
+      // The setup marker lands under the preparation permit, so a sibling start cannot miss it.
+      const restore = restoreMissingWorktree(projection.thread).pipe(
+        Effect.tap((result) =>
+          result === undefined
+            ? Effect.void
+            : worktreeRestore.markSetupPending(result.worktreePath),
+        ),
+      );
+      const recreateResult = yield* Effect.result(
+        workspacePreparation ? workspacePreparation.withPermit(restore) : restore,
+      );
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
         yield* settleStartFailure({
@@ -1023,8 +1034,6 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      if (recreateResult.success !== undefined)
-        yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
       const recreated =
         recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread));
       if (recreated !== undefined) {
@@ -1239,9 +1248,20 @@ export const layer: Layer.Layer<
             })
           : undefined;
       if (instructionStage !== undefined) onInstructionsStaged(instructionStage.reservation);
+      const publishWait = makeTurnInstallationWait(run, attempt.id, eventSink, idAllocator);
+      let waitedForUpdate = false;
       const sessionResult = yield* Effect.result(
         providerSessions.open({
-          waitForInstallation: makeTurnInstallationWait(run, attempt.id, eventSink, idAllocator),
+          waitForInstallation: (permit) => {
+            waitedForUpdate = true;
+            return publishWait(permit);
+          },
+          canRetryInstallationOpen: Effect.gen(function* () {
+            return (
+              (yield* isCurrentAttemptInStatus("starting")) &&
+              !(yield* runControls.hasUnpairedRunInterruptRequest())
+            );
+          }).pipe(Effect.orElseSucceed(() => false)),
           ...(instructionStage?.text === undefined
             ? {}
             : { newSessionInstructions: instructionStage.text }),
@@ -1275,7 +1295,13 @@ export const layer: Layer.Layer<
           "cause" in failure && isProviderUpdateWaitEnded(failure.cause)
             ? failure.cause
             : undefined;
-        if (input.willRetry === true && !requiresSignIn && !workspaceMissing && !gateFailure)
+        if (
+          input.willRetry === true &&
+          !requiresSignIn &&
+          !workspaceMissing &&
+          !gateFailure &&
+          !waitedForUpdate
+        )
           return yield* failure;
         yield* settleStartFailure({
           signal: "provider-session-open-failure",
@@ -2566,6 +2592,7 @@ export const layer: Layer.Layer<
       };
       const runningRun: OrchestrationV2Run = {
         ...run,
+        waitingForProviderUpdate: undefined,
         status: "running",
         startedAt: run.startedAt ?? now,
       };
@@ -3175,22 +3202,23 @@ export const layer: Layer.Layer<
               .getById(thread.projectId, { includeDeleted: true })
               .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot)));
           // Settling a turn a restart cut off changes what a start reads, so it starts once more.
-          const startup = start(input, captureStartingRun, onInstructionsStaged).pipe(
-            Effect.filterOrElse(
-              (started) => started !== CUT_TURN_SETTLED,
-              () => start(input, captureStartingRun, onInstructionsStaged),
-            ),
-            Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
-          );
+          const startup = (prepare?: Semaphore.Semaphore) =>
+            start(input, captureStartingRun, onInstructionsStaged, prepare).pipe(
+              Effect.filterOrElse(
+                (started) => started !== CUT_TURN_SETTLED,
+                () => start(input, captureStartingRun, onInstructionsStaged, prepare),
+              ),
+              Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
+            );
           const providerTurn = yield* cwd === undefined
-            ? startup
+            ? startup()
             : withTurnStartReservation(
                 fileSystem,
                 path,
                 path.resolve(cwd),
                 thread.worktreePath === null
-                  ? startup
-                  : withWorkspaceLease(path.resolve(thread.worktreePath), startup),
+                  ? startup()
+                  : withWorkspaceStartLease(path.resolve(thread.worktreePath), startup),
               );
           if (providerTurn !== undefined && "worktreeSetup" in providerTurn) {
             yield* providerTurn.worktreeSetup;

@@ -38,6 +38,9 @@ export class ProviderUpdateWaitEnded extends Schema.TaggedError<ProviderUpdateWa
   }
 }
 
+export const failWhenRetired = (retired: Effect.Effect<void> | undefined) =>
+  retired?.pipe(Effect.andThen(Effect.fail(new ProviderUpdateWaitEnded({ reason: "retired" }))));
+
 export type InstallationWait<E> = (
   permit: Effect.Effect<void, ProviderUpdateWaitEnded>,
 ) => Effect.Effect<void, E>;
@@ -55,7 +58,8 @@ export class ProviderInstallationGate extends Context.Service<
       instanceId: ProviderInstanceId,
       effect: Effect.Effect<A, E, R>,
       wait?: InstallationWait<WaitError>,
-      retired?: Effect.Effect<void>,
+      retired?: Effect.Effect<never, WaitError>,
+      retryOpen?: (error: E) => Effect.Effect<boolean>,
     ) => Effect.Effect<A, E | WaitError, R>;
     /** Runs an installation update after the instances' in-flight work, excluding new work. */
     readonly update: <A, E, R>(
@@ -93,10 +97,11 @@ export const layer = Layer.effect(
       instanceId: ProviderInstanceId,
       effect: Effect.Effect<A, E, R>,
       wait?: InstallationWait<WaitError>,
-      retired?: Effect.Effect<void>,
+      retired?: Effect.Effect<never, WaitError>,
+      retryOpen?: (error: E) => Effect.Effect<boolean>,
     ) {
       const gate = yield* gateFor(instanceId);
-      return yield* Effect.scopedWith((scope) =>
+      const open = Effect.scopedWith((scope) =>
         Effect.gen(function* () {
           const room = Scope.provide(scope)(gate.room.takeScoped(1));
           if (!wait) {
@@ -104,11 +109,13 @@ export const layer = Layer.effect(
             return yield* effect;
           }
           const started = clock.monotonicTimeNanosUnsafe();
+          let retryDeadline: bigint | undefined;
           if (Option.isNone(yield* gate.turnstile.withPermitsIfAvailable(1)(room))) {
             const budget = Math.min(
               MAX_START_WAIT_MS,
               Math.max(FALLBACK_START_MS, ...gate.healthyStartMs.map((ms) => ms * 2)),
             );
+            retryDeadline = started + BigInt(Math.ceil(budget * 1e6));
             const permit = gate.turnstile.withPermit(room).pipe(
               Effect.timeoutOrElse({
                 duration: budget,
@@ -116,25 +123,31 @@ export const layer = Layer.effect(
               }),
               Effect.provideService(Clock.Clock, clock),
             );
-            yield* wait(
-              retired === undefined
-                ? permit
-                : Effect.raceFirst(
-                    permit,
-                    retired.pipe(
-                      Effect.andThen(
-                        Effect.fail(new ProviderUpdateWaitEnded({ reason: "retired" })),
-                      ),
-                    ),
-                  ),
-            );
+            yield* wait(permit);
           }
-          const opened = yield* effect;
+          const deadline = retryDeadline;
+          const opened = yield* deadline === undefined || retryOpen === undefined
+            ? effect
+            : effect.pipe(
+                Effect.catch((error) =>
+                  Effect.gen(function* () {
+                    if (
+                      !(yield* retryOpen(error)) ||
+                      clock.monotonicTimeNanosUnsafe() >= deadline ||
+                      Option.isNone(yield* gate.turnstile.withPermitsIfAvailable(1)(Effect.void))
+                    )
+                      return yield* Effect.fail(error);
+                    // The original permit still pins this installation and selection.
+                    return yield* effect;
+                  }),
+                ),
+              );
           gate.healthyStartMs.push(Number(clock.monotonicTimeNanosUnsafe() - started) / 1e6);
           if (gate.healthyStartMs.length > 32) gate.healthyStartMs.shift();
           return opened;
         }),
       );
+      return yield* retired === undefined ? open : Effect.raceFirst(retired, open);
     });
 
     const update = Effect.fn("ProviderInstallationGate.update")(function* <A, E, R>(

@@ -994,3 +994,5 @@ apps/server/src/provider/ProviderInstallationGate.test.ts
 apps/server/src/provider/ProviderInstallationGate.ts
 apps/server/src/provider/providerMaintenanceRunner.test.ts
 apps/server/src/provider/providerMaintenanceRunner.ts
+apps/server/src/workspace/restoreMissingWorktree.ts
+apps/server/src/workspace/workspaceLease.ts

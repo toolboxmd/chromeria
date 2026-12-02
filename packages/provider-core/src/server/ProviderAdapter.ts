@@ -575,6 +575,8 @@ export const ProviderAdapterV2Error = Schema.Union([
 export type ProviderAdapterV2Error = typeof ProviderAdapterV2Error.Type;
 
 export interface ProviderAdapterV2OpenSessionInput {
+  /** Cancels deferred process opens when the configured adapter is replaced. */
+  readonly retired?: Effect.Effect<void>;
   /** Per-call creation text; cached and loaded sessions never replace their native head. */
   readonly newSessionInstructions?: string;
   readonly threadId: ThreadId;

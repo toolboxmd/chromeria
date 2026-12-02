@@ -1911,13 +1911,15 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
 });
 
 describe("ClaudeAdapterV2 provider installation gate", () => {
-  it.effect("opens each turn's Claude process inside the installation gate", () =>
+  const testEnding = it.effect.each(["expiry", "retirement"] as const);
+  testEnding("bounds Claude query admission on %s", (ending) =>
     Effect.scoped(
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const gate = yield* ProviderInstallationGate.ProviderInstallationGate.pipe(
           Effect.provide(ProviderInstallationGate.layer),
         );
+        const retired = yield* Deferred.make<void>();
         const waiting = yield* Deferred.make<void>();
         const log: Array<string> = [];
         const instanceId = ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID;
@@ -1925,13 +1927,15 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
           instanceId,
           settings: DEFAULT_CLAUDE_SETTINGS,
           environment: {},
-          attachmentsDir: yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-gate-" }),
+          attachmentsDir: yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-gate-",
+          }),
           fileSystem,
           path: yield* Path.Path,
           random: yield* SecureRandom.SecureRandom,
           idAllocator: yield* IdAllocator.IdAllocatorV2,
           installationGate: ProviderInstallationGate.ProviderInstallationGate.of({
-            execute: (id, effect, wait) =>
+            execute: (id, effect, wait, retiredSignal) =>
               gate.execute(
                 id,
                 Effect.sync(() => log.push(`enter ${id}`)).pipe(
@@ -1941,6 +1945,7 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
                 wait &&
                   ((permit) =>
                     Deferred.succeed(waiting, undefined).pipe(Effect.andThen(wait(permit)))),
+                retiredSignal,
               ),
             update: () => Effect.die("unused"),
           }),
@@ -1983,6 +1988,7 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
         });
         const threadId = ThreadId.make("thread-claude-gate");
         const runtime = yield* adapter.openSession({
+          retired: Deferred.await(retired),
           threadId,
           providerSessionId: ProviderSessionId.make("provider-session-claude-gate"),
           modelSelection: CLAUDE_TEST_MODEL_SELECTION,
@@ -2015,17 +2021,24 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
           .pipe(Effect.forkScoped({ startImmediately: true }));
         const blocked = yield* start.pipe(Effect.exit, Effect.forkScoped);
         yield* Deferred.await(waiting);
+        if (ending === "retirement") yield* Deferred.succeed(retired, undefined);
         yield* TestClock.adjust("45 seconds");
         const exit = yield* Fiber.join(blocked);
         assert.isTrue(Exit.isFailure(exit));
         if (Exit.isFailure(exit))
           assert.include(
             makeProviderFailure({ cause: exit.cause }).message,
-            "Waiting for provider update",
+            ending === "retirement" ? "retired" : "Waiting for provider update",
           );
         yield* Deferred.succeed(release, undefined);
         yield* Fiber.join(updating);
         assert.deepStrictEqual(log, []);
+        if (ending === "retirement") {
+          const stale = yield* Effect.exit(start);
+          assert.isTrue(Exit.isFailure(stale));
+          assert.deepStrictEqual(log, []);
+          return;
+        }
         yield* start;
 
         assert.deepStrictEqual(log, [`enter ${instanceId}`, "open query", "exit"]);

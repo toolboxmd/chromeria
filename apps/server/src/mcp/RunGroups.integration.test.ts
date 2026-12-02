@@ -132,6 +132,9 @@ function adapter(
     turn: ProviderAdapter.ProviderAdapterV2TurnInput,
     instanceId: ProviderInstanceId,
   ) => Effect.Effect<TurnOutcome>,
+  beforeOpen?: (
+    input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
+  ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterOpenSessionError>,
 ): ProviderAdapter.ProviderAdapterV2["Service"] {
   const driver = ProviderDriverKind.make(driverName);
   const unsupported = () =>
@@ -143,6 +146,7 @@ function adapter(
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (sessionInput) =>
       Effect.gen(function* () {
+        if (beforeOpen) yield* beforeOpen(sessionInput);
         const events = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const now = yield* DateTime.now;
         const providerSession: OrchestrationV2ProviderSession = {
@@ -381,6 +385,7 @@ const withParent = <A, E>(
   }) => Effect.Effect<A, E, Orchestrator.OrchestratorV2>,
   purposeIntent?: PurposeIntent,
   installationGateLayer?: typeof ProviderInstallationGate.layer,
+  beforeOpen?: Parameters<typeof adapter>[4],
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -394,7 +399,7 @@ const withParent = <A, E>(
           : outcome(turn, instanceId);
       const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
         adapter(codex, "codex", CodexProviderCapabilitiesV2, childOutcome),
-        adapter(claude, "claudeAgent", ClaudeProviderCapabilitiesV2, childOutcome),
+        adapter(claude, "claudeAgent", ClaudeProviderCapabilitiesV2, childOutcome, beforeOpen),
       ]);
       const offers = yield* Ref.make<
         ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
@@ -506,8 +511,7 @@ const withParent = <A, E>(
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
-          // A worktree lease serializes sibling startups. The gate fixture needs independent starts.
-          worktreePath: installationGateLayer === undefined ? cwd : null,
+          worktreePath: cwd,
         });
         yield* orchestrator.dispatch({
           type: "message.dispatch",
@@ -1031,7 +1035,7 @@ describe("Run groups", () => {
       }),
   );
 
-  it.live.each(["expiry", "Stop", "release"] as const)(
+  it.live.each(["expiry", "Stop", "release", "open failure"] as const)(
     "a provider update wait ends on %s and releases the group once",
     (ending) =>
       Effect.scoped(
@@ -1048,8 +1052,9 @@ describe("Run groups", () => {
             .update([claude], Deferred.await(release))
             .pipe(Effect.forkScoped({ startImmediately: true }));
           const launches: ProviderInstanceId[] = [];
+          const selections: string[] = [];
           yield* withParent(
-            roastRun([codexColor, claudeColor], 2),
+            roastRun([claudeColor, codexColor], 2),
             (_turn, instance) =>
               Effect.sync(() => {
                 launches.push(instance);
@@ -1063,14 +1068,14 @@ describe("Run groups", () => {
                     prismRole: "roast",
                   }),
                 );
-                const held = started.tasks[1]!;
+                const held = started.tasks[0]!;
                 yield* waitForProjection(orchestrator, held.childThreadId!, (projection) =>
                   projection.runs.some((run) => run.waitingForProviderUpdate !== undefined),
                 );
                 const status = yield* group(
                   yield* invoke("task_status", { taskId: started.groupId }),
                 );
-                expect(status.tasks[1]).toMatchObject({
+                expect(status.tasks[0]).toMatchObject({
                   status: "starting",
                   summary: "Waiting for provider update",
                 });
@@ -1078,14 +1083,15 @@ describe("Run groups", () => {
                   orchestrator,
                   parentThreadId,
                   (projection) =>
-                    subagent(projection, started.tasks[0]!.taskId)?.status === "completed",
+                    subagent(projection, started.tasks[1]!.taskId)?.status === "completed",
                 );
                 if (ending === "expiry") yield* clock.adjust("3 minutes");
                 if (ending === "Stop")
                   expect((yield* invoke("task_cancel", { taskId: held.taskId })).isError).toBe(
                     false,
                   );
-                if (ending === "release") yield* Deferred.succeed(release, undefined);
+                if (ending === "release" || ending === "open failure")
+                  yield* Deferred.succeed(release, undefined);
                 yield* parentOffer;
                 yield* drain;
                 const parent = yield* orchestrator.getThreadProjection(parentThreadId);
@@ -1095,6 +1101,9 @@ describe("Run groups", () => {
                 if (ending === "expiry") {
                   expect(detail).toContain("Waiting for provider update");
                   expect(member?.status).toBe("failed");
+                } else if (ending === "open failure") {
+                  expect(member?.status).toBe("failed");
+                  expect(selections).toEqual([claudeModel, claudeModel]);
                 } else if (ending === "Stop") {
                   expect(["cancelled", "interrupted"]).toContain(member?.status);
                 } else {
@@ -1111,6 +1120,18 @@ describe("Run groups", () => {
               }),
             undefined,
             Layer.succeed(ProviderInstallationGate.ProviderInstallationGate, gate),
+            (input) =>
+              Effect.suspend(() => {
+                if (ending !== "open failure") return Effect.void;
+                selections.push(input.modelSelection.model);
+                return Effect.fail(
+                  new ProviderAdapter.ProviderAdapterOpenSessionError({
+                    driver: ProviderDriverKind.make("claudeAgent"),
+                    providerSessionId: input.providerSessionId,
+                    cause: "CLI unavailable",
+                  }),
+                );
+              }),
           );
         }),
       ),
