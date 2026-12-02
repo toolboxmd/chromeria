@@ -31,10 +31,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import {
-  isAntigravityTextGenerationAvailable,
-  makeAntigravityTextGeneration,
-} from "../../textGeneration/AntigravityTextGeneration.ts";
+import { makeAntigravityTextGeneration } from "../../textGeneration/AntigravityTextGeneration.ts";
 import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
@@ -50,6 +47,7 @@ import {
   type AntigravityAuthConfig,
 } from "../antigravityAuthSupport.ts";
 import {
+  isAntigravityHelperProfileAvailable,
   prepareAntigravityHelperProfile,
   resolveAntigravityHelperProfileDirectory,
 } from "../antigravityHelperProfile.ts";
@@ -584,6 +582,7 @@ export const AntigravityDriver: ProviderDriver<
 
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
+      profileDirectory,
       makeRuntime: makeDisposableRuntime,
       onAuthenticated: publishCatalog,
       onSignedOut: Effect.suspend(() => provider.onSignedOut),
@@ -673,7 +672,7 @@ export const AntigravityDriver: ProviderDriver<
           Effect.catch(() => Effect.logWarning("Could not save Antigravity permission modes.")),
         ),
       ...(rememberedMetadata ? { rememberedMetadata } : {}),
-      supportsTextGeneration: isAntigravityTextGenerationAvailable(helperProfileDirectory).pipe(
+      supportsTextGeneration: isAntigravityHelperProfileAvailable(helperProfileDirectory).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.orElseSucceed(() => false),

@@ -7,6 +7,8 @@ import { isAntigravityTextGenerationAvailable } from "../textGeneration/Antigrav
 import { prepareAntigravityRuntimeProfile } from "./antigravityAuthSupport.ts";
 
 const authFiles = ["antigravity-oauth-token", "acp_token.json", "installation_id"] as const;
+const readEntry = (fs: FileSystem.FileSystem, file: string) =>
+  fs.lstat(file).pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
 
 export function resolveAntigravityHelperProfileDirectory(
   path: Path.Path,
@@ -14,6 +16,42 @@ export function resolveAntigravityHelperProfileDirectory(
 ) {
   return `${path.resolve(profileDirectory)}-helper`;
 }
+
+export const isAntigravityHelperProfileAvailable = Effect.fn("isAntigravityHelperProfileAvailable")(
+  function* (helperDirectory: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const config = path.join(helperDirectory, "config");
+    for (const directory of [helperDirectory, config]) {
+      const entry = yield* readEntry(fs, directory);
+      if (entry !== undefined && entry.type !== "Directory") return false;
+    }
+    const plugins = path.join(config, "plugins");
+    const pluginEntry = yield* readEntry(fs, plugins);
+    if (
+      pluginEntry !== undefined &&
+      (pluginEntry.type !== "Directory" || (yield* fs.readDirectory(plugins)).length > 0)
+    ) {
+      return false;
+    }
+    return yield* isAntigravityTextGenerationAvailable(helperDirectory);
+  },
+);
+
+export const clearAntigravityHelperAuth = Effect.fn("clearAntigravityHelperAuth")(function* (
+  profileDirectory: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const helperDirectory = resolveAntigravityHelperProfileDirectory(path, profileDirectory);
+  const helperAcp = path.join(helperDirectory, "antigravity-acp");
+  for (const directory of [helperDirectory, helperAcp]) {
+    if ((yield* readEntry(fs, directory))?.type !== "Directory") return;
+  }
+  for (const name of authFiles) {
+    yield* fs.remove(path.join(helperAcp, name), { force: true });
+  }
+});
 
 export const prepareAntigravityHelperProfile = Effect.fn("prepareAntigravityHelperProfile")(
   function* (input: Parameters<typeof prepareAntigravityRuntimeProfile>[0]) {
@@ -23,27 +61,8 @@ export const prepareAntigravityHelperProfile = Effect.fn("prepareAntigravityHelp
     const helperDirectory = resolveAntigravityHelperProfileDirectory(path, input.profileDirectory);
     const helperAcp = path.join(helperDirectory, "antigravity-acp");
     const helperConfig = path.join(helperDirectory, "config");
-    const readEntry = (file: string) =>
-      fs.lstat(file).pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
-
     return yield* Effect.gen(function* () {
-      for (const directory of [helperDirectory, helperConfig]) {
-        const entry = yield* readEntry(directory);
-        if (entry !== undefined && entry.type !== "Directory") {
-          return yield* new AcpTransportError({
-            detail: "Antigravity helpers require their own profile and config directories.",
-            cause: undefined,
-          });
-        }
-      }
-
-      const plugins = path.join(helperConfig, "plugins");
-      const pluginEntry = yield* readEntry(plugins);
-      if (
-        (pluginEntry !== undefined &&
-          (pluginEntry.type !== "Directory" || (yield* fs.readDirectory(plugins)).length > 0)) ||
-        !(yield* isAntigravityTextGenerationAvailable(helperDirectory))
-      ) {
+      if (!(yield* isAntigravityHelperProfileAvailable(helperDirectory))) {
         return yield* new AcpTransportError({
           detail: "Antigravity helpers require a profile free of hooks, plugins and MCP servers.",
           cause: undefined,
@@ -51,17 +70,17 @@ export const prepareAntigravityHelperProfile = Effect.fn("prepareAntigravityHelp
       }
 
       // agy can prune plugin_data on startup. Migrate the directory link before any writes.
-      if ((yield* readEntry(helperAcp))?.type === "SymbolicLink") {
+      if ((yield* readEntry(fs, helperAcp))?.type === "SymbolicLink") {
         yield* fs.remove(helperAcp, { force: true }).pipe(
           Effect.catch((error) =>
             Effect.gen(function* () {
-              const entry = yield* readEntry(helperAcp);
+              const entry = yield* readEntry(fs, helperAcp);
               if (entry !== undefined && entry.type !== "Directory") return yield* error;
             }),
           ),
         );
       }
-      const settings = yield* readEntry(path.join(helperAcp, "settings.json"));
+      const settings = yield* readEntry(fs, path.join(helperAcp, "settings.json"));
       if (settings !== undefined && settings.type !== "File") {
         return yield* new AcpTransportError({
           detail: "Antigravity helpers require their own runtime settings file.",
@@ -77,8 +96,8 @@ export const prepareAntigravityHelperProfile = Effect.fn("prepareAntigravityHelp
       for (const name of authFiles) {
         const source = path.join(instanceAcp, name);
         const destination = path.join(helperAcp, name);
-        const sourceEntry = yield* readEntry(source);
-        const destinationEntry = yield* readEntry(destination);
+        const sourceEntry = yield* readEntry(fs, source);
+        const destinationEntry = yield* readEntry(fs, destination);
         if (sourceEntry === undefined) {
           if (destinationEntry !== undefined) yield* fs.remove(destination, { force: true });
           continue;

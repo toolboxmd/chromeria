@@ -13,6 +13,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -282,17 +283,18 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
         )),
   ] as const) {
     yield* Effect.gen(function* () {
+      const readTargetLink = fs
+        .readLink(link)
+        .pipe(Effect.map((value) => path.resolve(path.dirname(link), value)));
       // The harness creates these folders itself, and mkdir fails on a dangling link.
       if (!(yield* fs.exists(target))) {
-        const linked = yield* fs.readLink(link).pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
-        );
-        if (linked) yield* fs.remove(link);
+        const existing = yield* readTargetLink.pipe(Effect.orElseSucceed(() => undefined));
+        if (existing !== undefined && (type !== "file" || existing === target)) {
+          yield* fs.remove(link);
+        }
         return;
       }
-      const existing = yield* fs.readLink(link).pipe(
-        Effect.map((value): string | undefined => path.resolve(path.dirname(link), value)),
+      const existing = yield* readTargetLink.pipe(
         Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
         // An empty folder is the harness's placeholder from a launch without the link.
         // rmdir refuses a non-empty folder, so content added meanwhile is never deleted.
@@ -308,6 +310,7 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
       );
       if (existing === target) return;
       if (existing !== undefined) {
+        if (type === "file") return;
         yield* fs.remove(link);
       }
       yield* fs.makeDirectory(path.dirname(link), { recursive: true });
@@ -327,44 +330,80 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
   }
 });
 
-const RuleCopiesJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
+const RuleCopiesJson = Schema.fromJsonString(
+  Schema.Record(
+    Schema.String,
+    Schema.Union([Schema.String, Schema.Tuple([Schema.String, Schema.String])]),
+  ),
+);
 const decodeRuleCopies = Schema.decodeUnknownOption(RuleCopiesJson);
 const encodeRuleCopies = Schema.encodeSync(RuleCopiesJson);
+const configCopyLock = Semaphore.makeUnsafe(1);
 
 /** Copies refresh each launch; the recorded copy keeps a file the profile owns or edited untouched. */
 const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles")(
   function* (input: {
     readonly profileDirectory: string;
     readonly userHome: string;
-  }): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+  }): Effect.fn.Return<void, PlatformError.PlatformError, FileSystem.FileSystem | Path.Path> {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const manifestPath = path.join(input.profileDirectory, ".t3-rule-copies.json");
     const readOptional = (file: string) =>
-      fs.readFileString(file).pipe(Effect.orElseSucceed((): string | undefined => undefined));
+      fs
+        .readFileString(file)
+        .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+    const manifestEntry = yield* fs
+      .lstat(manifestPath)
+      .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+    if (manifestEntry !== undefined && manifestEntry.type !== "File") return;
     const manifestText = yield* readOptional(manifestPath);
-    const copies: Record<string, string> = {
+    const copies = {
       ...Option.getOrElse(decodeRuleCopies(manifestText), () => ({})),
     };
+    const writeManifest = Effect.suspend(() =>
+      writeFileStringAtomically({ filePath: manifestPath, contents: encodeRuleCopies(copies) }),
+    );
     for (const segments of antigravityUserConfigFiles) {
       const key = segments.join("/");
       const link = path.join(input.profileDirectory, ...segments);
       const target = path.join(input.userHome, ".gemini", ...segments);
       yield* Effect.gen(function* () {
+        const entry = yield* fs
+          .lstat(link)
+          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+        if (entry !== undefined && entry.type !== "File") return;
         const current = yield* readOptional(link);
-        if (current !== undefined && current !== copies[key]) {
-          delete copies[key];
+        const recorded = copies[key];
+        if (
+          current !== undefined &&
+          (typeof recorded === "string" ? current !== recorded : !recorded?.includes(current))
+        ) {
+          if (recorded !== undefined) {
+            delete copies[key];
+            yield* writeManifest;
+          }
           return;
         }
         const source = yield* readOptional(target);
         if (source === undefined) {
           if (current !== undefined) yield* fs.remove(link);
-          delete copies[key];
+          if (recorded !== undefined) {
+            delete copies[key];
+            yield* writeManifest;
+          }
           return;
         }
-        yield* fs.makeDirectory(path.dirname(link), { recursive: true });
-        yield* fs.writeFileString(link, source);
-        copies[key] = source;
+        if (current !== source) {
+          // Record both values before replacement so an interrupted update remains owned.
+          copies[key] = current === undefined ? source : [current, source];
+          yield* writeManifest;
+          yield* writeFileStringAtomically({ filePath: link, contents: source });
+        }
+        if (copies[key] !== source) {
+          copies[key] = source;
+          yield* writeManifest;
+        }
       }).pipe(
         Effect.catch((error) =>
           Effect.logWarning("Antigravity user configuration is not copied into the profile.", {
@@ -375,14 +414,11 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
         ),
       );
     }
-    yield* fs
-      .writeFileString(manifestPath, encodeRuleCopies(copies))
-      .pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("Antigravity rule copy record could not be written.", { error }),
-        ),
-      );
   },
+  configCopyLock.withPermits(1),
+  Effect.catch((error) =>
+    Effect.logWarning("Antigravity user configuration copy record could not be read.", { error }),
+  ),
 );
 
 export const prepareAntigravityRuntimeProfile = Effect.fn("Antigravity.profile")(function* (input: {

@@ -981,6 +981,8 @@ scripts/knip-check.ts
 scripts/release-smoke.ts
 scripts/scenarios/start-app.ts
 apps/mobile/src/features/home/home-list-filter-menu.test.ts
+apps/server/src/provider/AntigravityAuth.test.ts
+apps/server/src/provider/AntigravityAuth.ts
 apps/server/src/provider/AntigravityInstallation.ts
 apps/server/src/provider/Drivers/AntigravityDriver.test.ts
 apps/server/src/provider/Drivers/AntigravityDriver.ts

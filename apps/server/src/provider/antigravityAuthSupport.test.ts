@@ -35,7 +35,10 @@ import {
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
 } from "./antigravityAuthSupport.ts";
-import { prepareAntigravityHelperProfile } from "./antigravityHelperProfile.ts";
+import {
+  isAntigravityHelperProfileAvailable,
+  prepareAntigravityHelperProfile,
+} from "./antigravityHelperProfile.ts";
 
 const authorizationUrl =
   "https://accounts.google.com/o/oauth2/v2/auth?response_type=code" +
@@ -702,6 +705,15 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         yield* fs.writeFileString(profileHooks, '{"profile":{}}');
         yield* prepareAntigravityProfile({ profileDirectory, userHome });
         expect(yield* fs.readFileString(profileHooks)).toBe('{"profile":{}}');
+
+        const profileHookTarget = path.join(profileDirectory, "own-hooks.json");
+        yield* fs.rename(profileHooks, profileHookTarget);
+        yield* fs.symlink(profileHookTarget, profileHooks);
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.readLink(profileHooks)).toBe(profileHookTarget);
+        yield* fs.remove(userHooks);
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.readLink(profileHooks)).toBe(profileHookTarget);
       }),
   );
 
@@ -726,7 +738,7 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       yield* fs.writeFileString(userSkillsJson, '{"entries":[]}');
       yield* fs.writeFileString(userHooks, '{"global":{}}');
 
-      yield* prepare;
+      yield* Effect.all([prepare, prepare], { concurrency: "unbounded" });
       expect(yield* fs.readFileString(profileAgents)).toBe("global agents rule");
       expect(yield* fs.readFileString(profileGemini)).toBe("global gemini rule");
       expect(yield* fs.readFileString(profileSkillsJson)).toBe('{"entries":[]}');
@@ -757,6 +769,29 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       yield* fs.remove(userHooks);
       yield* prepare;
       expect(yield* fs.readFileString(profileHooks)).toBe('{"profile":{}}');
+    }),
+  );
+
+  it.effect("removes a Windows hook copy after interruption during a recorded update", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const profileDirectory = path.join(root, "profile");
+      const config = path.join(profileDirectory, "config");
+      const profileHooks = path.join(config, "hooks.json");
+      yield* fs.makeDirectory(config, { recursive: true });
+      yield* fs.writeFileString(profileHooks, '{"updated":{}}');
+      yield* fs.writeFileString(
+        path.join(profileDirectory, ".t3-rule-copies.json"),
+        JSON.stringify({ "config/hooks.json": ['{"global":{}}', '{"updated":{}}'] }),
+      );
+      yield* prepareAntigravityProfile({
+        profileDirectory,
+        userHome: path.join(root, "home"),
+        platform: "win32",
+      });
+      expect(yield* fs.exists(profileHooks)).toBe(false);
     }),
   );
 
@@ -823,6 +858,33 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       yield* fs.remove(source);
       yield* prepare;
       expect(yield* fs.exists(copied)).toBe(false);
+    }),
+  );
+
+  it.effect("refuses a helper profile containing hooks, MCP configuration, or plugins", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const profileDirectory = path.join(root, "profile");
+      const helperDirectory = `${profileDirectory}-helper`;
+      const config = path.join(helperDirectory, "config");
+      const fixtures = [
+        ["hooks.json", '{"hook":{}}'],
+        ["mcp_config.json", '{"mcpServers":{"fixture":{}}}'],
+        [path.join("plugins", "fixture", "plugin.json"), '{"name":"fixture"}'],
+      ] as const;
+      for (const [name, content] of fixtures) {
+        const file = path.join(config, name);
+        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+        yield* fs.writeFileString(file, content);
+        expect(yield* isAntigravityHelperProfileAvailable(helperDirectory)).toBe(false);
+        const rejected = yield* prepareAntigravityHelperProfile({ profileDirectory }).pipe(
+          Effect.flip,
+        );
+        expect(rejected.detail).toContain("free of hooks, plugins and MCP servers");
+        yield* fs.remove(file);
+      }
     }),
   );
 
