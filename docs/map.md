@@ -93,6 +93,8 @@ flowchart TD
     %% RO: #456 PR #457
     PU["Provider updates"]
     %% PU: #638
+    AGH["Antigravity global hooks"]
+    %% AGH: #1092
     RS["Resume after restart"]
     %% RS: #264 #255 PR #417
     SN["Child notices"]
@@ -178,6 +180,7 @@ flowchart TD
     T3S --- TIW
     T3S --- RO
     T3P --- PU
+    T3P --- AGH
     T3T --- RS
     T3T --- SN
     T3T --- ST

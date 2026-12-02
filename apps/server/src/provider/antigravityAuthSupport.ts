@@ -2,6 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 
 import type { AntigravityAuthMethod, ProviderInstanceId } from "@t3tools/contracts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
 import * as Digest from "effect/crypto/Digest";
@@ -251,9 +252,9 @@ const antigravityUserConfigFiles = [
   ["AGENTS.md"],
   ["GEMINI.md"],
   ["config", "skills.json"],
+  ["config", "hooks.json"],
 ] as const;
 
-/** Private GEMINI_HOME isolates credentials/hooks/MCP; link global skills and rules from the real ~/.gemini. */
 const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(function* (input: {
   readonly profileDirectory: string;
   readonly userHome: string;
@@ -384,26 +385,18 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
   },
 );
 
-export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(function* (input: {
+export const prepareAntigravityRuntimeProfile = Effect.fn("Antigravity.profile")(function* (input: {
   readonly profileDirectory: string;
   readonly baseEnv?: NodeJS.ProcessEnv;
   readonly runtimeExecutablePath?: string;
   readonly platform?: NodeJS.Platform;
   readonly auth?: AntigravityAuthConfig;
-  readonly userHome?: string;
 }) {
   const auth = input.auth ?? ANTIGRAVITY_PERSONAL_AUTH;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = input.platform ?? (yield* HostProcess.Platform);
-  const userHome =
-    input.userHome ??
-    resolveAntigravityUserHome(
-      platform,
-      input.baseEnv ?? process.env,
-      yield* HostProcess.HomeDirectory,
-    );
   const runtimeExecutablePath =
     input.runtimeExecutablePath ??
     (yield* resolveNodeExecutable("Antigravity sign-in", input.baseEnv).pipe(
@@ -520,16 +513,35 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         );
     }
   }
-  yield* fs
-    .writeFileString(path.join(acpDirectory, "settings.json"), antigravityProfileSettings(auth))
-    .pipe(
-      Effect.mapError(() =>
-        authSupportError("The Antigravity profile settings could not be written."),
-      ),
+  yield* writeFileStringAtomically({
+    filePath: path.join(acpDirectory, "settings.json"),
+    contents: antigravityProfileSettings(auth),
+  }).pipe(
+    Effect.mapError(() =>
+      authSupportError("The Antigravity profile settings could not be written."),
+    ),
+  );
+  return profile;
+});
+
+export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(function* (
+  input: Parameters<typeof prepareAntigravityRuntimeProfile>[0] & { readonly userHome?: string },
+) {
+  const profile = yield* prepareAntigravityRuntimeProfile(input);
+  const userHome =
+    input.userHome ??
+    resolveAntigravityUserHome(
+      profile.platform,
+      input.baseEnv ?? process.env,
+      yield* HostProcess.HomeDirectory,
     );
-  yield* linkAntigravityUserConfig({ profileDirectory: geminiHome, userHome, platform });
-  if (platform === "win32") {
-    yield* copyAntigravityUserConfigFiles({ profileDirectory: geminiHome, userHome });
+  yield* linkAntigravityUserConfig({
+    profileDirectory: profile.geminiHome,
+    userHome,
+    platform: profile.platform,
+  });
+  if (profile.platform === "win32") {
+    yield* copyAntigravityUserConfigFiles({ profileDirectory: profile.geminiHome, userHome });
   }
   return profile;
 });
