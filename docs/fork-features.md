@@ -4432,6 +4432,30 @@ sources and reasons.
 }
 ```
 
+## antigravity-global-hooks
+
+```json
+{
+  "id": "antigravity-global-hooks",
+  "purpose": "Load user hooks in Antigravity chat while isolating background helpers from chat configuration.",
+  "issues": ["https://github.com/toolboxmd/chromeria/issues/1092"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1093"],
+  "newFiles": ["apps/server/src/provider/antigravityHelperProfile.ts"],
+  "upstreamFiles": [
+    "apps/server/src/provider/AntigravityAuth.test.ts",
+    "apps/server/src/provider/AntigravityAuth.ts",
+    "apps/server/src/provider/AntigravityInstallation.ts",
+    "apps/server/src/provider/Drivers/AntigravityDriver.test.ts",
+    "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+    "apps/server/src/provider/antigravityAuthSupport.test.ts",
+    "apps/server/src/provider/antigravityAuthSupport.ts",
+    "docs/user/providers-antigravity.md"
+  ],
+  "sharedFiles": ["apps/server/src/textGeneration/AntigravityTextGeneration.ts"],
+  "keywords": ["Antigravity", "prepareAntigravityHelperProfile", "hooks.json"]
+}
+```
+
 ## evaluate-world
 
 ```json

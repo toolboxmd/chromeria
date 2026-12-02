@@ -386,6 +386,9 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
     () =>
       Effect.gen(function* () {
         const h = yield* makeHarness();
+        const chatConfig = h.path.join(h.profileDirectory, "config");
+        yield* h.fs.makeDirectory(chatConfig, { recursive: true });
+        yield* h.fs.writeFileString(h.path.join(chatConfig, "hooks.json"), '{"profile":{}}');
         yield* h.refresh();
         const snapshot = yield* h.instance.snapshot.getSnapshot;
         expect(snapshot.status).toBe("ready");
@@ -406,6 +409,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           { binaryPath: "", path: h.instancePath },
         ]);
         const agentLaunches = h.launches.filter((launch) => launch.agent);
+        const helperProfile = `${h.profileDirectory}-helper`;
         expect(agentLaunches.map((launch) => launch.command)).toEqual([
           h.first.executablePath,
           h.second.executablePath,
@@ -414,11 +418,11 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           expect(launch.args).toEqual([
             "acp",
             "--gemini-dir",
-            h.profileDirectory,
+            helperProfile,
             "--app-data-dir",
             "antigravity-acp",
           ]);
-          expect(launch.profileDirectory).toBe(h.profileDirectory);
+          expect(launch.profileDirectory).toBe(helperProfile);
           expect(launch.forceFileStorage).toBe("1");
           expect(launch.extendEnv).toBe(false);
         }
@@ -466,6 +470,9 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           runtimePolicy,
         });
         yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+        expect(
+          h.launches.filter((launch) => launch.agent).map((launch) => launch.profileDirectory),
+        ).toEqual([helperProfile, helperProfile, helperProfile, h.profileDirectory]);
 
         const helper = {
           fs: { readTextFile: false, writeTextFile: false },
