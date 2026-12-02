@@ -138,6 +138,10 @@ export const readDelegatingThreads = Effect.fn("KeepWarm.readDelegatingThreads")
         AND task.origin = 'app_owned'
         AND child.deleted_at IS NULL
         AND json_extract(child.payload_json, '$.archivedAt') IS NULL
+        AND (
+          json_extract(task.payload_json, '$.completionDelivery.state') IS NOT 'disposed'
+          OR json_extract(task.payload_json, '$.completionDelivery.disposedBy') = 'stop'
+        )
         AND NOT EXISTS (
           SELECT 1 FROM orchestration_v2_projection_messages AS monitor
           WHERE monitor.message_id = json_extract(followup.payload_json, '$.userMessageId')

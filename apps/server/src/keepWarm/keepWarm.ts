@@ -177,7 +177,10 @@ export const makeKeepWarm = Effect.fnUntraced(function* <E, R>(deps: {
       const now = yield* Clock.currentTimeMillis;
       const decision = decideKeepWarm({
         mode,
-        thread,
+        // Derived warming counts its 24 hours from the delegation alone: a user message to the
+        // parent must not renew warming for a task that may never settle.
+        thread:
+          fromSwitch || thread === undefined ? thread : { ...thread, latestUserMessageAt: null },
         retired: thread === undefined ? false : yield* deps.retired(id),
         provider: providers.find((entry) => entry.instanceId === thread?.providerInstanceId),
         now,

@@ -224,6 +224,23 @@ describe("Keep cache warm", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect(
+    "open delegated tasks warm for 24 hours from the delegation, whatever the user writes",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+        h.delegating(0);
+        yield* h.reconcile();
+        yield* TestClock.adjust(20 * HOUR);
+        // The user writes to the parent at hour 20; a switch would now run until hour 44.
+        h.thread({ latestUserMessageAt: iso(20 * HOUR), latestRunAt: iso(20 * HOUR) });
+        yield* h.reconcile();
+        yield* TestClock.adjust(20 * HOUR);
+        expect(h.pings.length).toBeGreaterThan(0);
+        expect(h.pings.every((ping) => ping.dueMs < KEEP_WARM_MAX_AWAY_MS)).toBe(true);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("a thread with no open delegated task and no switch is never pinged", () =>
     Effect.gen(function* () {
       const h = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });

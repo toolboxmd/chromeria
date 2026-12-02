@@ -370,6 +370,13 @@ it.effect(
         ["local-settled", { result: "Done." }, "alive", null, null],
         ["local-followup", { result: "Done." }, "alive", "live", followupAt],
         ["local-monitor-wake", { result: "Done." }, "alive", "monitor", null],
+        [
+          "local-followup-disposed",
+          { result: "Done.", completionDelivery: { state: "disposed", disposedBy: "parent" } },
+          "alive",
+          "live",
+          null,
+        ],
         ["remote-open", { result: null, remoteChild: remote({}) }, null, null, started],
         [
           "remote-open-stopped",
