@@ -29,6 +29,7 @@ import { SharedTooltipProvider } from "../ui/shared-tooltip";
 import { ThemeImportDialog } from "./ThemeImportDialog";
 import { ThemeLibrary } from "./ThemeSettings";
 import { useThemeEditorStore } from "./themeEditorStore";
+import { APP_BASE_NAME } from "../../branding";
 
 const searchOpenVsxThemes = vi.hoisted(() => vi.fn());
 
@@ -462,9 +463,9 @@ it("names a duplicated theme in the UI language", async () => {
     </GTProvider>,
   );
 
-  await page.getByRole("button", { name: "T3 Code duplizieren" }).click();
+  await page.getByRole("button", { name: `${APP_BASE_NAME} duplizieren` }).click();
 
-  expect(useThemeEditorStore.getState().session?.seedName).toBe("T3 Code Kopie");
+  expect(useThemeEditorStore.getState().session?.seedName).toBe(`${APP_BASE_NAME} Kopie`);
 });
 
 it.each(["failed read", "batch install"])(
