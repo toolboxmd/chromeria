@@ -3712,3 +3712,38 @@ it.live(
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
+
+it.live("a write whose tool declares no request key still runs on a linked environment", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* makeNode(descriptorOf("keyless-b", "B", { peerAuthority: 1 }), "memory", {
+        attachmentRequests: true,
+      });
+      const a = yield* makeNode(descriptorOf("keyless-a", "A", { peerAuthority: 1 }), "memory", {
+        attachmentRequests: true,
+      });
+      yield* linkTo(a.links, b, "full-access");
+      const parent = ThreadId.make("keyless-parent");
+      yield* seedParent(a, parent);
+      const clone = { remoteUrl: "https://example.test/repo.git", destinationPath: "/repo" };
+      const cloned = yield* a.forwarding.call(
+        caller(a, parent),
+        ProjectToolkit.tools.t3_project_clone,
+        b.environmentId,
+        clone,
+      );
+      expect(cloned.cwd).toBe("/repo");
+      // The import's own handler refuses the date, so the call got past the argument check.
+      const refused = yield* a.forwarding
+        .call(caller(a, parent), ProjectToolkit.tools.t3_thread_import, b.environmentId, {
+          source: { environmentId: a.environmentId, threadId: parent, handoffId: "keyless" },
+          projectId: b.project.id,
+          title: "Moved",
+          modelSelection: selection,
+          messages: [{ role: "user", text: "Work", createdAt: "not a date" }],
+        })
+        .pipe(Effect.flip);
+      expect(refused.message).toBe("Every message needs a createdAt that is a date.");
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
