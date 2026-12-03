@@ -450,7 +450,10 @@ describe("sidebar render isolation", () => {
       new Map([
         [
           activeProject.environmentId,
-          { environment: { capabilities: {} } } as unknown as EnvironmentServerConfig,
+          {
+            environment: { capabilities: {} },
+            settings: { promachosHome: null },
+          } as unknown as EnvironmentServerConfig,
         ],
       ]),
     );
@@ -943,6 +946,7 @@ describe("sidebar settled pagination", () => {
           {
             scratchWorkspaceRoot: null,
             shellThreadFamilies: false,
+            settings: { promachosHome: null },
           } as unknown as EnvironmentServerConfig,
         ],
       ]),
@@ -1310,6 +1314,8 @@ describe("sidebar thread card layout", () => {
     // A server config is what lets rows show linked pull requests and issues.
     const serverConfig = {
       environment: { capabilities: {} },
+      // Fork: Promachos mode reads each environment's home.
+      settings: { promachosHome: null },
     } as unknown as EnvironmentServerConfig;
     vi.mocked(useServerConfigs).mockReturnValue(
       new Map([
