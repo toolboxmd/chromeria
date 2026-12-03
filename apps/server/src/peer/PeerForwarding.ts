@@ -49,6 +49,7 @@ import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SchemaAST from "effect/SchemaAST";
 import * as Tool from "effect/ai/Tool";
 
 import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
@@ -191,6 +192,12 @@ const decodeSecretReceiptQuery = Schema.decodeUnknownEffect(
   Schema.fromJsonString(RemoteSecretReceiptQuery),
 );
 const decodeSecretSchedule = Schema.decodeUnknownEffect(OrchestratorMcpScheduleTaskInput);
+
+/** Destinations refuse arguments a tool does not declare, so only declared keys are added. */
+const declaresRequestKey = ({ ast }: Schema.Top) =>
+  SchemaAST.isObjects(ast) &&
+  ast.propertySignatures.some((property) => property.name === "clientRequestId");
+
 const make = Effect.gen(function* () {
   const peers = yield* PeerMcpClient.PeerMcpClient;
   const secretSql = yield* Effect.serviceOption(SqlClient.SqlClient);
@@ -406,7 +413,12 @@ const make = Effect.gen(function* () {
       }
       const caller = yield* forwardingCaller(scope);
       const limits = caller.limits;
-      if (!readOnly && Option.isSome(requestOwner) && typeof args.clientRequestId !== "string")
+      if (
+        !readOnly &&
+        Option.isSome(requestOwner) &&
+        typeof args.clientRequestId !== "string" &&
+        declaresRequestKey(parameters)
+      )
         args.clientRequestId = yield* random.uuidV4().pipe(Effect.orDie);
       const callerRequestId =
         typeof args.clientRequestId === "string" ? args.clientRequestId : undefined;

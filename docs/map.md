@@ -119,7 +119,7 @@ flowchart TD
     %% DNC: PR #546 #379 #386
     PGR --> DNC
     PAR["Peer attachments and request recovery"]
-    %% PAR: #382 PR #563
+    %% PAR: #382 #1110 PR #563
     RTL --> PAR
     RPR["Remote descendant requests and notices"]
     %% RPR: #369 #379 #532 #587 PR #420 PR #539 PR #531

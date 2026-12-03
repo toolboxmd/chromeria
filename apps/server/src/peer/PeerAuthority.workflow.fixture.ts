@@ -2205,7 +2205,14 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
                 resolveDefaultBranchName: () => Effect.succeed("main"),
                 resolveCommit: () => Effect.succeed({ commitSha: "fixture-commit" }),
               }),
-              Layer.mock(Repositories.SourceControlRepositoryService)({}),
+              Layer.mock(Repositories.SourceControlRepositoryService)({
+                cloneRepository: ({ destinationPath, remoteUrl }) =>
+                  Effect.succeed({
+                    cwd: destinationPath,
+                    remoteUrl: remoteUrl ?? "",
+                    repository: null,
+                  }),
+              }),
               Layer.mock(ProjectClone.ProjectCloneTracker)({ get: () => Effect.succeed(null) }),
               AssetSigner.layer.pipe(
                 Layer.provide(Secrets.layer.pipe(Layer.provide(nodeConfig))),
