@@ -356,32 +356,37 @@ jobs:
           exit "$(cat "$RUNNER_TEMP/apt-status")"
 
       # `changes` lists the affected packages, or nothing when all of them are.
-      # Fork: run client-runtime alone so its large approval-text test does not
-      # compete with other packages' Vitest workers on the 4-vCPU runner (#1033).
-      - name: Test client-runtime
-        if: ${{ needs.changes.outputs.test_packages == '' || contains(format(' {0} ', needs.changes.outputs.test_packages), ' @t3tools/client-runtime ') }}
-        run: |
-          set -o pipefail
-          # The runner's trace writer can crash on surrogate pairs in test output.
-          vp run --filter @t3tools/client-runtime test 2>&1 | python3 -u -c '
-          import sys
-          for line in sys.stdin:
-              sys.stdout.write(line.encode("ascii", "backslashreplace").decode("ascii"))
-          '
-
-      - name: Test
-        if: ${{ needs.changes.outputs.test_packages != '@t3tools/client-runtime' }}
+      # Fork: these run alone so client-runtime's large approval-text test (#1033) and the
+      # real Knip runs in scripts (#1099) do not compete with other packages' Vitest workers
+      # on the 4-vCPU runner.
+      - name: Test client-runtime and scripts
         env:
           TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
         run: |
           set -o pipefail
-          filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' --filter '!@t3tools/client-runtime')
+          for package in @t3tools/client-runtime @t3tools/scripts; do
+            [[ -z "$TEST_PACKAGES" || " $TEST_PACKAGES " == *" $package "* ]] || continue
+            # The runner's trace writer can crash on surrogate pairs in test output.
+            vp run --filter "$package" test 2>&1 | python3 -u -c '
+          import sys
+          for line in sys.stdin:
+              sys.stdout.write(line.encode("ascii", "backslashreplace").decode("ascii"))
+          '
+          done
+
+      - name: Test
+        env:
+          TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
+        run: |
+          set -o pipefail
+          filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' --filter '!@t3tools/client-runtime' --filter '!@t3tools/scripts')
           if [[ -n "$TEST_PACKAGES" ]]; then
             filters=()
             for package in $TEST_PACKAGES; do
-              [[ "$package" == '@t3tools/client-runtime' ]] && continue
+              [[ "$package" == '@t3tools/client-runtime' || "$package" == '@t3tools/scripts' ]] && continue
               filters+=(--filter "$package")
             done
+            [[ ${#filters[@]} -gt 0 ]] || exit 0
           fi
           # The runner's trace writer can crash on surrogate pairs in test output.
           vp run --parallel --concurrency-limit 4 "${filters[@]}" test 2>&1 | python3 -u -c '
