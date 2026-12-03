@@ -1,4 +1,5 @@
 import {
+  awaitsLimitRecovery,
   isKeepWarmPingOf,
   keepWarmSchedule,
   supportsKeepWarm,
@@ -61,7 +62,7 @@ export function decideKeepWarm(input: {
   if (provider !== undefined && !supportsKeepWarm(provider.driver))
     return { type: "stop", reason: "unsupportedProvider" };
   if (
-    thread.limitRecovery != null ||
+    awaitsLimitRecovery(thread) ||
     thread.lastErrorClass === "usage_limit" ||
     // Only this activation's ping: an earlier one's failure must not stop a fresh activation.
     (thread.latestRunFailureClass === "usage_limit" &&

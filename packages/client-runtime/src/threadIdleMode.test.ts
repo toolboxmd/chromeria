@@ -1,3 +1,4 @@
+import { RunId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { threadIdleChoice, wightThreadWait, wightUsageStatus } from "./threadIdleMode.ts";
 
@@ -7,6 +8,7 @@ const thread = {
   hasActionableProposedPlan: false,
   status: "idle" as const,
   lastErrorClass: null,
+  latestRunId: RunId.make("latest"),
   limitRecovery: null,
 };
 
@@ -28,6 +30,15 @@ describe("Wight user status", () => {
     ).toContain("failed");
     expect(wightThreadWait({ ...thread, status: "interrupted" })).toContain("interrupted");
     expect(wightThreadWait({ ...thread, status: "completed" })).toBeNull();
+    const limitRecovery = {
+      runId: thread.latestRunId,
+      resetAt: "2026-12-05T19:00:00.000Z",
+      autoResume: true,
+    };
+    expect(wightThreadWait({ ...thread, limitRecovery })).toContain("reset");
+    expect(
+      wightThreadWait({ ...thread, latestRunId: RunId.make("newer"), limitRecovery }),
+    ).toBeNull();
     expect(wightThreadWait({ ...thread, hasActionableProposedPlan: true })).toContain("plan");
   });
 });
