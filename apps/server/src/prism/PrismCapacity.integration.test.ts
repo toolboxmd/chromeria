@@ -117,8 +117,11 @@ const dependencies = (
     usedPercent: 10,
   },
   driverKind = "codex",
-) =>
-  Layer.mergeAll(
+  /** What a usage check at 11:00 reads for every window; by default the check fails. */
+  readUsedPercent?: number,
+) => {
+  let read: number | undefined;
+  return Layer.mergeAll(
     recoveryTestLayer,
     Settings.layerTest({
       autoResumeLimitedThreads: false,
@@ -130,6 +133,10 @@ const dependencies = (
       },
     }),
     Layer.mock(Providers.ProviderRegistry)({
+      refreshUsageLimits: () =>
+        Effect.sync(() => {
+          read = readUsedPercent;
+        }),
       getProviders: Effect.map(
         buildUnavailableProviderSnapshot({
           driverKind: ProviderDriverKind.make(driverKind),
@@ -151,11 +158,12 @@ const dependencies = (
             ...(staleWindow
               ? {
                   usageLimits: {
-                    checkedAt: "2026-10-08T10:00:00Z",
+                    checkedAt: read === undefined ? "2026-10-08T10:00:00Z" : "2026-10-08T11:00:00Z",
                     windows: [window].flat().map((shown) => ({
                       kind: "session" as const,
                       resetsAt: resetAt,
                       ...shown,
+                      ...(read === undefined ? {} : { usedPercent: read }),
                     })),
                   },
                 }
@@ -164,6 +172,7 @@ const dependencies = (
       ),
     }),
   );
+};
 
 const withRedemptions = (deps: ReturnType<typeof dependencies>) =>
   Layer.mergeAll(
@@ -376,6 +385,21 @@ describe("Prism capacity from durable run failures", () => {
       yield* seed({ ...failure, ...observed });
       const result = yield* Effect.result(resolve());
       assert.strictEqual(result._tag, released ? "Success" : "Failure");
+    }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
+  });
+
+  // Claude refills a window without moving its reset time, so only a fresh reading tells.
+  it.effect.each([
+    { case: "releases a limit whose window a fresh check shows refilled", used: 0, released: true },
+    { case: "holds a limit whose window a fresh check shows spent", used: 100, released: false },
+    { case: "holds a limit when the usage check fails", used: undefined, released: false },
+  ])("$case", ({ used, released }) => {
+    const deps = dependencies(true, [limited], weekly, "codex", used);
+    return Effect.gen(function* () {
+      yield* seed();
+      const result = yield* Effect.result(resolve());
+      assert.strictEqual(result._tag, released ? "Success" : "Failure");
+      assert.lengthOf(yield* voided, released ? 1 : 0);
     }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
   });
 

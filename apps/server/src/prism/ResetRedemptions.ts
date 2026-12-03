@@ -102,6 +102,57 @@ export const blockingUsageLimitFailures = Effect.fn("ResetRedemptions.blockingFa
     `;
 });
 
+const voidFailures = Effect.fnUntraced(function* (
+  failures: ReadonlyArray<UsageLimitFailure>,
+  redeemedAt: DateTime.DateTime,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* Effect.forEach(
+    failures,
+    (failure) =>
+      sql`INSERT OR IGNORE INTO fork_prism_reset_voided_failures
+        (turn_item_id, provider_instance_id, driver, redeemed_at)
+        VALUES (${failure.turn_item_id}, ${failure.provider_instance_id}, ${failure.driver},
+          ${DateTime.formatIso(redeemedAt)})`,
+    { discard: true },
+  );
+});
+
+/**
+ * Whether the window that set the failure's reset time shows room. Only a reading taken after the
+ * failure proves a refill: `clearRefilled` takes one.
+ */
+export function limitShowsRoom(
+  provider: Pick<ServerProvider, "usageLimits"> | undefined,
+  failure: Pick<UsageLimitFailure, "reset_at">,
+) {
+  // Providers report one reset a few milliseconds to a minute apart.
+  const limiting = (provider?.usageLimits?.windows ?? []).filter(
+    (window) =>
+      Math.abs(Date.parse(window.resetsAt ?? "") - Date.parse(failure.reset_at)) <= 60_000,
+  );
+  return limiting.length > 0 && limiting.every((window) => window.usedPercent < 100);
+}
+
+/** Voids the failures whose window a new usage reading shows refilled, as Claude's resets do. */
+export const clearRefilled = Effect.fn("ResetRedemptions.clearRefilled")(function* (
+  failures: ReadonlyArray<UsageLimitFailure>,
+  readUsage: Effect.Effect<ServerProvider | undefined>,
+) {
+  const started = yield* DateTime.now;
+  const provider = yield* readUsage;
+  const limits = provider?.usageLimits;
+  if (
+    !limits ||
+    limits.unavailable ||
+    !(Date.parse(limits.checkedAt) >= DateTime.toEpochMillis(started))
+  )
+    return [];
+  const refilled = failures.filter((failure) => limitShowsRoom(provider, failure));
+  yield* voidFailures(refilled, started);
+  return refilled;
+});
+
 /**
  * A confirmed reset-credit redemption voids exactly the failures that blocked its instance when
  * it started, by identity, so clocks and later rewrites of those failures do not matter.
@@ -150,20 +201,6 @@ const make = Effect.gen(function* () {
         ),
       ),
     );
-  const voidFailures = (
-    instance: { readonly instanceId: ProviderInstanceId; readonly driver: ProviderDriverKind },
-    failures: ReadonlyArray<UsageLimitFailure>,
-    redeemedAt: DateTime.DateTime,
-  ) =>
-    Effect.forEach(
-      failures,
-      (failure) =>
-        sql`INSERT OR IGNORE INTO fork_prism_reset_voided_failures
-          (turn_item_id, provider_instance_id, driver, redeemed_at)
-          VALUES (${failure.turn_item_id}, ${instance.instanceId}, ${instance.driver},
-            ${DateTime.formatIso(redeemedAt)})`,
-      { discard: true },
-    );
   const redeem = Effect.fn("ResetRedemptions.redeem")(function* <E, R>(
     instance: { readonly instanceId: ProviderInstanceId; readonly driver: ProviderDriverKind },
     consume: Effect.Effect<ProviderConsumeResetCreditOutcome, E, R>,
@@ -179,7 +216,8 @@ const make = Effect.gen(function* () {
     );
     const outcome = yield* consume;
     if (outcome === "reset")
-      yield* voidFailures(instance, blocking, started).pipe(
+      yield* voidFailures(blocking, started).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
         Effect.catchCause(unrecorded(instance.instanceId)),
       );
     return outcome;
@@ -202,7 +240,9 @@ const make = Effect.gen(function* () {
     );
     const now = yield* DateTime.now;
     const blocking = yield* blockingOn(instance, now).pipe(
-      Effect.tap((failures) => voidFailures(instance, failures, now)),
+      Effect.tap((failures) =>
+        voidFailures(failures, now).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+      ),
       Effect.catchCause((cause) =>
         unrecorded(instance.instanceId)(cause).pipe(
           Effect.as<ReadonlyArray<UsageLimitFailure>>([]),
