@@ -291,6 +291,9 @@ const invokeRouted: <P, A, E, R>(
     const environmentId = PeerForwarding.remoteTarget(scope, decoded.value.environmentId);
     if (environmentId !== undefined && scope.linkedEnvironments === false)
       return yield* denied(LINKED_ENVIRONMENTS_OFF);
+    // The machine a move suggests is its subject: the calling thread and its card are here.
+    if (tool.name === "t3_thread_handoff" && environmentId !== undefined)
+      return yield* handle(params);
     if ((tool.name === "web_read" || tool.name === "web_search") && environmentId !== undefined)
       return yield* new OrchestratorMcpFailure({
         code: "invalid_request",
