@@ -5972,6 +5972,8 @@ interface ActiveClaudeTurnContext {
   nativeWakeStarted: boolean;
   gatedFramesBeforeEcho: number;
   readonly heldRootFrames: Array<SDKMessage>;
+  // Finished work no request has carried yet; Claude starts a wake turn for what is left.
+  readonly uncarriedNotices: Array<SDKTaskNotificationMessage>;
   // Steers Claude has not started or echoed yet, by prompt uuid. Claude holds
   // a steer behind a running foreground tool call without saying so, and Stop
   // drops it unread.
@@ -7034,7 +7036,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           {
             readonly turn: ActiveClaudeTurnContext;
             readonly tasks: Map<string, OrchestrationV2PendingBackgroundTask>;
-            readonly notices: Array<SDKTaskNotificationMessage>;
           }
         >();
         const opaqueBackgroundTaskReplayTombstonesByNativeThread = yield* Ref.make(
@@ -11786,14 +11787,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             sdkMessageLock.withPermits(1)(retireOfferedWake(nativeThreadId, token));
           const wakeStart = buffered?.messages.find(isClaudeTurnStartMessage);
           const held = heldTurnNotificationsByNativeThread.get(nativeThreadId);
-          // Claude owes these a wake turn, but a Monitor event or due ScheduleWakeup opens the same one.
+          // Only a buffered turn start shows that no Monitor event or due ScheduleWakeup opened it.
           const owedNotices =
             held === undefined ||
             held.turn === (yield* Ref.get(activeTurn)) ||
-            (wakeStart !== undefined &&
-              (monitorEventWakeStarts.has(wakeStart) || possibleScheduledWakeStarts.has(wakeStart)))
+            wakeStart === undefined ||
+            monitorEventWakeStarts.has(wakeStart) ||
+            possibleScheduledWakeStarts.has(wakeStart)
               ? []
-              : held.notices;
+              : held.turn.uncarriedNotices;
           const notices = [
             ...owedNotices,
             ...((yield* Ref.get(wakeBuffers))
@@ -12334,6 +12336,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     .get(input.nativeThreadId)
                     ?.pendingBackgroundTasks?.find((task) => task.taskId === message.task_id))
                 : undefined;
+            // A replayed notice already woke this turn.
+            const replayed = (yield* Ref.get(wakeBuffers))
+              .get(input.nativeThreadId)
+              ?.messages.includes(message);
+            if (
+              turn !== null &&
+              (notifiedTask !== undefined ||
+                (replayed !== true &&
+                  (yield* Ref.get(sessionSubagentsByTaskId)).has(message.task_id) &&
+                  !(yield* isNestedSubagentTask(message.task_id))))
+            ) {
+              turn.uncarriedNotices.push(message);
+            }
             const removed = yield* clearPendingBackgroundTask(
               input.nativeThreadId,
               message.task_id,
@@ -12345,15 +12360,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             );
             if (turn !== null && notifiedTask !== undefined) {
               const held = heldTurnNotificationsByNativeThread.get(input.nativeThreadId);
-              if (held?.turn === turn) {
-                held.tasks.set(notifiedTask.taskId, notifiedTask);
-                held.notices.push(message);
-              } else {
+              if (held?.turn === turn) held.tasks.set(notifiedTask.taskId, notifiedTask);
+              else {
                 yield* releaseHeldTurnNotifications(input.nativeThreadId);
                 heldTurnNotificationsByNativeThread.set(input.nativeThreadId, {
                   turn,
                   tasks: new Map([[notifiedTask.taskId, notifiedTask]]),
-                  notices: [message],
                 });
               }
             }
@@ -12631,10 +12643,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (
               message.type === "user" &&
               message.parent_tool_use_id == null &&
-              claudeToolResultBlocksFromUserMessage(message).length > 0 &&
-              heldTurnNotificationsByNativeThread.get(liveQuery.nativeThreadId)?.turn === context
+              claudeToolResultBlocksFromUserMessage(message).length > 0
             ) {
-              heldTurnNotificationsByNativeThread.delete(liveQuery.nativeThreadId);
+              context.uncarriedNotices.length = 0;
+              if (
+                heldTurnNotificationsByNativeThread.get(liveQuery.nativeThreadId)?.turn === context
+              ) {
+                heldTurnNotificationsByNativeThread.delete(liveQuery.nativeThreadId);
+              }
             }
             const lifecycle = claudePromptLifecycle(message);
             if (
@@ -15887,6 +15903,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               nativeWakeStarted: false,
               gatedFramesBeforeEcho: 0,
               heldRootFrames: [],
+              uncarriedNotices: [],
               pendingSteers: new Map(),
               steerUuids: new Set(),
               heldResult: undefined,
