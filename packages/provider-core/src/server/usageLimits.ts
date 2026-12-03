@@ -78,11 +78,14 @@ export function applyUsageLimitsUpdate(input: {
       changed = true;
     }
   }
-  if (!changed && previous !== undefined) {
+  const unavailable = update.clearsProbeFailure
+    ? undefined
+    : previous === undefined
+      ? { reason: "probeFailed" as const }
+      : previous.unavailable;
+  if (!changed && previous !== undefined && unavailable === previous.unavailable) {
     return previous;
   }
-  const unavailable =
-    previous === undefined ? { reason: "probeFailed" as const } : previous.unavailable;
   return {
     ...makeUsageLimits({ checkedAt: input.checkedAt, windows: merged.values() }),
     ...(previous?.resetCredits !== undefined ? { resetCredits: previous.resetCredits } : {}),
@@ -133,7 +136,7 @@ export function resolveUsageLimitsAfterProbe(input: {
 }
 
 /** What a provider reports when its limits need the user's usage access first. */
-const needsUsageAccessLimits: Effect.Effect<ServerProviderUsageLimits> = Effect.map(
+export const needsUsageAccessLimits: Effect.Effect<ServerProviderUsageLimits> = Effect.map(
   DateTime.now,
   (now) => ({ checkedAt: DateTime.formatIso(now), windows: [], needsUsageAccess: true }),
 );
