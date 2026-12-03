@@ -1,4 +1,3 @@
-import { resolveLinkedThreadOpen } from "@t3tools/client-runtime/linked-thread";
 import {
   formatSubagentDisplayTitle,
   resolveSubagentMetadata,
@@ -15,11 +14,18 @@ import { REASONING_EFFORT_OPTION_IDS } from "@t3tools/client-runtime/state/threa
 import type {
   EnvironmentId,
   OrchestrationV2Subagent,
+  OrchestrationV2ThreadShell,
   ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 import { msg } from "gt-react-native";
+
+import {
+  threadRelationshipLiveStatus,
+  threadRelationshipLiveStatusLabel,
+  subagentChildTarget,
+} from "@t3tools/client-runtime/state/thread-relationships";
 
 import { m, type MessageResolver } from "../../i18n/messages";
 
@@ -41,36 +47,6 @@ export interface SubagentThreadTarget {
   readonly threadId: ThreadId;
   /** Set when the thread is read through the environment that links to it, not opened there. */
   readonly linked?: { readonly viaEnvironmentId: EnvironmentId; readonly label: string };
-}
-
-/**
- * Where an agent's thread opens: here, in the linked environment that runs it when this app is
- * connected there, or read-only through this environment's link. Once the link is gone a saved
- * environment opens in place, where the app can reconnect to it; with neither, the read-only view
- * says what to link again. Null when there is no thread.
- */
-export function subagentThreadTarget(
-  subagent: Pick<OrchestrationV2Subagent, "childThreadId" | "remoteChild">,
-  environmentId: EnvironmentId,
-  ownConnection: (environmentId: EnvironmentId) => { readonly connected: boolean } | undefined,
-  /** Whether `environmentId` still holds a link to the given environment. */
-  isLinked: (environmentId: EnvironmentId) => boolean,
-): SubagentThreadTarget | null {
-  if (subagent.childThreadId !== null) {
-    return { environmentId, threadId: subagent.childThreadId };
-  }
-  const remote = subagent.remoteChild;
-  if (remote === undefined) return null;
-  const target = { environmentId: remote.environmentId, threadId: remote.threadId };
-  const open = resolveLinkedThreadOpen({
-    environmentId: remote.environmentId,
-    viaEnvironmentId: environmentId,
-    own: ownConnection(remote.environmentId),
-    linked: isLinked(remote.environmentId),
-  });
-  return open === "direct"
-    ? target
-    : { ...target, linked: { viaEnvironmentId: environmentId, label: remote.label } };
 }
 
 function rowTitle(
@@ -119,18 +95,37 @@ export function resolveSubagentRowPresentation(
     OrchestrationV2Subagent,
     "title" | "prompt" | "status" | "progress" | "result" | "childThreadId" | "remoteChild"
   >,
-  canOpenRemote = false,
+  _canOpenRemote = false,
+  child?: OrchestrationV2ThreadShell | null,
   resolve: MessageResolver = m,
 ): SubagentRowPresentation {
-  const live = isActiveSubagentStatus(subagent.status);
+  const liveStatus = threadRelationshipLiveStatus(child, subagent.remoteChild);
+  const shellStatus = child?.activityRunStatus ?? child?.status;
+  const status =
+    subagent.remoteChild !== undefined && shellStatus != null
+      ? shellStatus === "queued" || shellStatus === "preparing" || shellStatus === "starting"
+        ? "pending"
+        : shellStatus === "rolled_back"
+          ? "interrupted"
+          : shellStatus
+      : subagent.remoteChild?.snapshot !== undefined &&
+          subagent.remoteChild.snapshot.workState !== "result_available"
+        ? "running"
+        : (subagent.remoteChild?.latestResult?.status ?? subagent.status);
+  const live = liveStatus !== null || isActiveSubagentStatus(status);
   return {
     title: rowTitle(subagent, resolve),
     detail: subagentDetailPreview(subagent),
-    statusLabel: rowStatusLabel(subagent.status, resolve),
-    tone: rowTone(subagent.status),
+    statusLabel:
+      subagent.remoteChild?.availability === "stale"
+        ? resolve(msg("Last known state"))
+        : subagent.remoteChild?.stop && !live
+          ? resolve(msg`Stop ${{ state: subagent.remoteChild.stop.state }}`)
+          : (threadRelationshipLiveStatusLabel(liveStatus, resolve) ??
+            rowStatusLabel(status, resolve)),
+    tone: liveStatus === null ? rowTone(status) : "working",
     live,
-    canOpenThread:
-      subagent.childThreadId !== null || (subagent.remoteChild !== undefined && canOpenRemote),
+    canOpenThread: subagentChildTarget(subagent) !== null,
     runsOn: subagent.remoteChild?.label ?? null,
   };
 }
