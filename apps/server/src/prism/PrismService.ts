@@ -30,6 +30,7 @@ import {
   blockingUsageLimitFailures,
   exhaustedWindow,
   initializeResetRedemptions,
+  limitRestarted,
   type UsageLimitFailure,
 } from "./ResetRedemptions.ts";
 
@@ -277,7 +278,7 @@ const make = Effect.gen(function* () {
       const now = DateTime.toEpochMillis(instant);
       // Recovery preferences and stopping a child do not restore its subscription capacity.
       // A reset the owner redeemed in Chromeria voids the failures that blocked then.
-      const failures = yield* blockingUsageLimitFailures(instant).pipe(
+      const recorded = yield* blockingUsageLimitFailures(instant).pipe(
         Effect.provideService(SqlClient.SqlClient, sql),
         Effect.mapError(
           () =>
@@ -286,6 +287,13 @@ const make = Effect.gen(function* () {
               message: "Unable to read known provider capacity limits.",
             }),
         ),
+      );
+      const failures = recorded.filter(
+        (f) =>
+          !limitRestarted(
+            providers.find((p) => p.instanceId === f.provider_instance_id),
+            f,
+          ),
       );
       const candidates =
         preferences.length > 0 ? preferences : input.inherited ? [input.inherited] : [];

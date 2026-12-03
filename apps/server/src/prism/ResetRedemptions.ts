@@ -45,6 +45,27 @@ export interface UsageLimitFailure {
 }
 
 /**
+ * Whether every usage window that could have set the failure's reset time restarted after the
+ * failure: the limit was reset early, in Chromeria or anywhere else. A window's own times prove
+ * it; `checkedAt` does not, as an update to one window renews it for all of them.
+ */
+export function limitRestarted(
+  provider: Pick<ServerProvider, "usageLimits"> | undefined,
+  failure: Pick<UsageLimitFailure, "failed_at" | "reset_at">,
+) {
+  const failedAt = Date.parse(failure.failed_at);
+  const started = (resetsAt: string | undefined, minutes: number | undefined) =>
+    Date.parse(resetsAt ?? "") - (minutes ?? Number.NaN) * 60_000;
+  const suspects = (provider?.usageLimits?.windows ?? []).filter(
+    (window) => !(started(failure.reset_at, window.windowDurationMins) > failedAt),
+  );
+  return (
+    suspects.length > 0 &&
+    suspects.every((window) => started(window.resetsAt, window.windowDurationMins) > failedAt)
+  );
+}
+
+/**
  * Unexpired usage-limit failures that still block their instance: each failed run's latest root
  * error, by the executing run's instance, minus those a confirmed reset voided.
  */
