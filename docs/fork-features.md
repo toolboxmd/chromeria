@@ -4485,3 +4485,42 @@ sources and reasons.
   "keywords": ["evaluatedIn", "PreviewEvaluateWorld", "t3-agent"]
 }
 ```
+
+## provider-update-wait
+
+```json
+{
+  "id": "provider-update-wait",
+  "purpose": "Bound turn startup behind an installation update and deliver the cause through delegated task status and terminal results. Keep the installer exclusive through exit.",
+  "issues": ["https://github.com/toolboxmd/chromeria/issues/1090"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1091"],
+  "newFiles": ["apps/server/src/orchestration-v2/turnInstallationWait.ts"],
+  "upstreamFiles": [
+    "apps/server/src/provider/ProviderInstallationGate.test.ts",
+    "apps/server/src/provider/ProviderInstallationGate.ts",
+    "apps/server/src/provider/providerMaintenanceRunner.test.ts",
+    "apps/server/src/provider/providerMaintenanceRunner.ts",
+    "apps/server/src/workspace/restoreMissingWorktree.ts",
+    "apps/server/src/workspace/workspaceLease.ts"
+  ],
+  "sharedFiles": [
+    "apps/server/src/mcp/OrchestratorMcpService.ts",
+    "apps/server/src/mcp/RunGroups.integration.test.ts",
+    "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts",
+    "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+    "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts",
+    "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts",
+    "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
+    "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
+    "apps/server/src/orchestration-v2/RunExecutionService.ts",
+    "apps/server/src/orchestration-v2/testkit/ProviderReplayHarness.ts",
+    "apps/server/src/peer/RemoteDelegation.ts",
+    "packages/contracts/src/orchestrationV2.ts",
+    "packages/contracts/src/orchestratorMcp.ts",
+    "packages/provider-core/src/server/ProviderAdapter.ts",
+    "packages/provider-core/src/server/failure.ts"
+  ],
+  "keywords": ["ProviderInstallationGate", "ProviderUpdateWaitEnded", "waitingForProviderUpdate"]
+}
+```

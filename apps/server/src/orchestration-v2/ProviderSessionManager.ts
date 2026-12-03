@@ -267,6 +267,8 @@ export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
   readonly open: (input: {
+    readonly waitForInstallation?: ProviderInstallationGate.InstallationWait<Error>;
+    readonly canRetryInstallationOpen?: Effect.Effect<boolean>;
     readonly newSessionInstructions?: string;
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
@@ -3633,10 +3635,12 @@ export const layerWithOptions = (
               const sessionClosed = yield* Deferred.make<void>();
               yield* Scope.addFinalizer(sessionScope, Deferred.done(sessionClosed, Exit.void));
               yield* agentScope.clear(input.threadId);
-              const runtime = yield* installationGate
-                .execute(
-                  input.modelSelection.instanceId,
-                  adapter.openSession({
+              let openCleanedUp = false;
+              const open = Effect.gen(function* () {
+                const openScope = yield* Scope.fork(sessionScope);
+                return yield* adapter
+                  .openSession({
+                    ...(adapter.retired === undefined ? {} : { retired: adapter.retired }),
                     ...(input.runtimePolicy.bare !== undefined ||
                     input.newSessionInstructions === undefined
                       ? {}
@@ -3658,10 +3662,37 @@ export const layerWithOptions = (
                           initialProviderItemIdentityVersion:
                             input.initialProviderItemIdentityVersion,
                         }),
-                  }),
+                  })
+                  .pipe(
+                    Scope.provide(openScope),
+                    Effect.onError(() =>
+                      closeScopeWithin(openScope, {
+                        providerSessionId: input.providerSessionId,
+                        reason: "open_failed",
+                      }).pipe(
+                        Effect.tap((closed) =>
+                          Effect.sync(() => {
+                            openCleanedUp = Option.isSome(closed) && Exit.isSuccess(closed.value);
+                          }),
+                        ),
+                      ),
+                    ),
+                  );
+              });
+              const runtime = yield* installationGate
+                .execute(
+                  input.modelSelection.instanceId,
+                  open,
+                  input.waitForInstallation,
+                  ProviderInstallationGate.failWhenRetired(adapter.retired),
+                  (error) =>
+                    !openCleanedUp ||
+                    error._tag !== "ProviderAdapterOpenSessionError" ||
+                    error.requiresSignIn === true
+                      ? Effect.succeed(false)
+                      : (input.canRetryInstallationOpen ?? Effect.succeed(false)),
                 )
                 .pipe(
-                  Effect.provideService(Scope.Scope, sessionScope),
                   // Bound scope close after cleanup; a wedged finalizer must not hold the open lock or interrupter.
                   Effect.onError(() =>
                     dropReservation.pipe(

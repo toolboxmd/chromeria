@@ -528,7 +528,7 @@ export const make = Effect.gen(function* () {
           });
           continue;
         }
-        resentRuns.push(run);
+        resentRuns.push({ ...run, waitingForProviderUpdate: undefined });
         resends.push({
           id: `effect:restart-resend:${run.id}:${commandId}`,
           commandId: resendCommandId,
@@ -635,6 +635,7 @@ export const make = Effect.gen(function* () {
           payload: {
             ...run,
             status: "queued",
+            waitingForProviderUpdate: undefined,
             queueHeld: true,
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },

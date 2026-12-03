@@ -39,7 +39,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
-  type ProviderSessionId,
+  ProviderSessionId,
   ThreadId,
   ServerSettingsError,
   type ThreadToolOverrides,
@@ -1387,6 +1387,9 @@ it.effect("ProviderSessionManagerV2 releases sessions when their provider instan
     const state = yield* Ref.make(emptyState);
     const eventStreamsEnded = yield* Queue.unbounded<ProviderSessionId>();
     const retired = yield* Deferred.make<void>();
+    const gate = yield* ProviderInstallationGate.ProviderInstallationGate.pipe(
+      Effect.provide(ProviderInstallationGate.layer),
+    );
     const effect = Effect.gen(function* () {
       const eventSink = yield* EventSink.EventSinkV2;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -1403,15 +1406,47 @@ it.effect("ProviderSessionManagerV2 releases sessions when their provider instan
       yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
       assert.isTrue(yield* manager.isLive(providerSessionId));
 
+      const release = yield* Deferred.make<void>();
+      const update = yield* gate
+        .update([modelSelection.instanceId], Deferred.await(release))
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const waiting = yield* Deferred.make<void>();
+      const blocked = yield* manager
+        .open({
+          threadId,
+          providerSessionId: ProviderSessionId.make("retiring-session"),
+          modelSelection,
+          runtimePolicy,
+          waitForInstallation: (permit) =>
+            Deferred.succeed(waiting, undefined).pipe(Effect.andThen(permit)),
+        })
+        .pipe(Effect.result, Effect.forkScoped);
+      yield* Deferred.await(waiting);
       yield* Deferred.succeed(retired, undefined);
 
       assert.equal(yield* Queue.take(eventStreamsEnded), providerSessionId);
       assert.isFalse(yield* manager.isLive(providerSessionId));
+      const result = yield* Fiber.join(blocked);
+      assert.isTrue(result._tag === "Failure");
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(update);
+      assert.equal((yield* Ref.get(state)).openCount, 1);
       assert.equal((yield* Ref.get(state)).closeCount, 1);
     });
 
     yield* effect.pipe(
-      Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, eventStreamsEnded, retired })),
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          eventStreamsEnded,
+          retired,
+          installationGateLayer: Layer.succeed(
+            ProviderInstallationGate.ProviderInstallationGate,
+            gate,
+          ),
+        }),
+      ),
     );
   }),
 );

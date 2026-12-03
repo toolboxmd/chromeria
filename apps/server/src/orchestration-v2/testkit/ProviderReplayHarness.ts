@@ -298,6 +298,7 @@ export function layerWithRegistry<Error>(
       MigrationError | PlatformError.PlatformError | SqlError
     >;
     readonly runEffectWorker?: boolean;
+    readonly installationGateLayer?: typeof ProviderInstallationGate.layer | undefined;
     readonly effectWorkerOptions?: EffectWorker.OrchestrationEffectWorkerOptions;
     // Start continuation runs for provider wake turns, as the live runtime does.
     // Off by default: most fixtures record no wake turn.
@@ -492,7 +493,7 @@ export function layerWithRegistry<Error>(
         McpSessionRegistryTestkit.layer,
         layerProviderEventIngestorProvided,
         layerStores,
-        ProviderInstallationGate.layer,
+        options.installationGateLayer ?? ProviderInstallationGate.layer,
       ),
     ),
   );

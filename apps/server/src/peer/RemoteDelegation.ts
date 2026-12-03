@@ -190,7 +190,7 @@ export class RemoteDelegation extends Context.Service<
     readonly runStatus: (
       scope: ThreadScope,
       task: OrchestrationV2Subagent,
-    ) => Effect.Effect<OrchestratorMcpThreadRun["status"] | null>;
+    ) => Effect.Effect<Pick<OrchestratorMcpThreadRun, "status" | "statusDetail"> | null>;
     /** Restores lifecycle observation and outstanding Stop obligations after a restart. */
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
   }
@@ -2281,7 +2281,7 @@ const make = Effect.gen(function* () {
         remote.environmentId,
         { threadId: remote.threadId, limit: 1, runLimit: 50 },
       );
-      return read.recentRuns.find((run) => run.runId === remote.runId)?.status ?? null;
+      return read.recentRuns.find((run) => run.runId === remote.runId) ?? null;
     },
     Effect.orElseSucceed(() => null),
   );

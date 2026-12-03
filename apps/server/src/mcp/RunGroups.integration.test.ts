@@ -35,6 +35,9 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as Clock from "effect/Clock";
+import * as TestClock from "effect/testing/TestClock";
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -129,6 +132,9 @@ function adapter(
     turn: ProviderAdapter.ProviderAdapterV2TurnInput,
     instanceId: ProviderInstanceId,
   ) => Effect.Effect<TurnOutcome>,
+  beforeOpen?: (
+    input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
+  ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterOpenSessionError>,
 ): ProviderAdapter.ProviderAdapterV2["Service"] {
   const driver = ProviderDriverKind.make(driverName);
   const unsupported = () =>
@@ -140,6 +146,7 @@ function adapter(
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (sessionInput) =>
       Effect.gen(function* () {
+        if (beforeOpen) yield* beforeOpen(sessionInput);
         const events = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const now = yield* DateTime.now;
         const providerSession: OrchestrationV2ProviderSession = {
@@ -377,6 +384,8 @@ const withParent = <A, E>(
     readonly drain: Effect.Effect<number, EffectWorker.OrchestrationEffectWorkerError>;
   }) => Effect.Effect<A, E, Orchestrator.OrchestratorV2>,
   purposeIntent?: PurposeIntent,
+  installationGateLayer?: typeof ProviderInstallationGate.layer,
+  beforeOpen?: Parameters<typeof adapter>[4],
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -390,7 +399,7 @@ const withParent = <A, E>(
           : outcome(turn, instanceId);
       const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
         adapter(codex, "codex", CodexProviderCapabilitiesV2, childOutcome),
-        adapter(claude, "claudeAgent", ClaudeProviderCapabilitiesV2, childOutcome),
+        adapter(claude, "claudeAgent", ClaudeProviderCapabilitiesV2, childOutcome, beforeOpen),
       ]);
       const offers = yield* Ref.make<
         ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
@@ -427,6 +436,7 @@ const withParent = <A, E>(
           },
         },
         layerRegistry,
+        { installationGateLayer },
       ).pipe(Layer.provide(layerOffers));
       const layerSettings = ServerSettings.layerTest(settings);
       const layerOrchestration = Layer.merge(
@@ -1023,6 +1033,108 @@ describe("Run groups", () => {
           parentIntent,
         );
       }),
+  );
+
+  it.live.each(["expiry", "Stop", "release", "open failure"] as const)(
+    "a provider update wait ends on %s and releases the group once",
+    (ending) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const clock = yield* TestClock.make();
+          const gateLayer = ProviderInstallationGate.layer.pipe(
+            Layer.provide(Layer.succeed(Clock.Clock, clock)),
+          );
+          const gate = yield* ProviderInstallationGate.ProviderInstallationGate.pipe(
+            Effect.provide(gateLayer),
+          );
+          const release = yield* Deferred.make<void>();
+          const update = yield* gate
+            .update([claude], Deferred.await(release))
+            .pipe(Effect.forkScoped({ startImmediately: true }));
+          const launches: ProviderInstanceId[] = [];
+          const selections: string[] = [];
+          yield* withParent(
+            roastRun([claudeColor, codexColor], 2),
+            (_turn, instance) =>
+              Effect.sync(() => {
+                launches.push(instance);
+                return "complete" as const;
+              }),
+            ({ orchestrator, invoke, parentOffer, offers, drain }) =>
+              Effect.gen(function* () {
+                const started = yield* group(
+                  yield* invoke("delegate_task", {
+                    task: "Report your result.",
+                    prismRole: "roast",
+                  }),
+                );
+                const held = started.tasks[0]!;
+                yield* waitForProjection(orchestrator, held.childThreadId!, (projection) =>
+                  projection.runs.some((run) => run.waitingForProviderUpdate !== undefined),
+                );
+                const status = yield* group(
+                  yield* invoke("task_status", { taskId: started.groupId }),
+                );
+                expect(status.tasks[0]).toMatchObject({
+                  status: "starting",
+                  summary: "Waiting for provider update",
+                });
+                yield* waitForProjection(
+                  orchestrator,
+                  parentThreadId,
+                  (projection) =>
+                    subagent(projection, started.tasks[1]!.taskId)?.status === "completed",
+                );
+                if (ending === "expiry") yield* clock.adjust("3 minutes");
+                if (ending === "Stop")
+                  expect((yield* invoke("task_cancel", { taskId: held.taskId })).isError).toBe(
+                    false,
+                  );
+                if (ending === "release" || ending === "open failure")
+                  yield* Deferred.succeed(release, undefined);
+                yield* parentOffer;
+                yield* drain;
+                const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+                const detail = runGroupWakeDetail(parent, started.groupId);
+                expect(detail).toContain("codex answered.");
+                const member = subagent(parent, held.taskId);
+                if (ending === "expiry") {
+                  expect(detail).toContain("Waiting for provider update");
+                  expect(member?.status).toBe("failed");
+                } else if (ending === "open failure") {
+                  expect(member?.status).toBe("failed");
+                  expect(selections).toEqual([claudeModel, claudeModel]);
+                } else if (ending === "Stop") {
+                  expect(["cancelled", "interrupted"]).toContain(member?.status);
+                } else {
+                  expect(member?.status).toBe("completed");
+                  expect(detail).toContain("claudeAgent answered.");
+                }
+                expect(
+                  (yield* Ref.get(offers)).filter((offer) => offer.threadId === parentThreadId),
+                ).toHaveLength(1);
+                yield* Deferred.succeed(release, undefined);
+                yield* Fiber.join(update);
+                yield* drain;
+                expect(launches).toEqual(ending === "release" ? [codex, claude] : [codex]);
+              }),
+            undefined,
+            Layer.succeed(ProviderInstallationGate.ProviderInstallationGate, gate),
+            (input) =>
+              Effect.suspend(() => {
+                if (ending !== "open failure") return Effect.void;
+                selections.push(input.modelSelection.model);
+                return Effect.fail(
+                  new ProviderAdapter.ProviderAdapterOpenSessionError({
+                    driver: ProviderDriverKind.make("claudeAgent"),
+                    providerSessionId: input.providerSessionId,
+                    cause: "CLI unavailable",
+                  }),
+                );
+              }),
+          );
+        }),
+      ),
   );
 
   it.live("Run 2 Roast wakes the parent once with a failed and a cancelled member", () =>

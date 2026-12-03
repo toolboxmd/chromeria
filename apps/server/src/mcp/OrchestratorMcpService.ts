@@ -1236,6 +1236,13 @@ function runExecutedModel(
     : (latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId)?.model ?? null);
 }
 
+function runWaitingForUpdate(run: OrchestrationV2Run | undefined) {
+  return (
+    (run?.status === "starting" || run?.status === "running") &&
+    run.waitingForProviderUpdate === run.activeAttemptId
+  );
+}
+
 function threadRun(
   projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
   run: OrchestrationV2Run,
@@ -1248,6 +1255,7 @@ function threadRun(
     recovery,
     ordinal: run.ordinal,
     status: run.status,
+    ...(runWaitingForUpdate(run) ? { statusDetail: "Waiting for provider update" } : {}),
     providerInstanceId: run.modelSelection.instanceId,
     model: run.modelSelection.model,
     executedModel: runExecutedModel(projection, run),
@@ -2358,7 +2366,7 @@ const make = Effect.gen(function* () {
       model: modelSelection.model,
       executedModel: runExecutedModel(childControls, executionRun),
       options: modelSelection.options ?? [],
-      summary: derivedResult,
+      summary: runWaitingForUpdate(executionRun) ? "Waiting for provider update" : derivedResult,
       resultContextTransferId,
       latestTerminalRunId: terminalRun?.id ?? null,
       latestTerminalStatus:
@@ -2493,9 +2501,10 @@ const make = Effect.gen(function* () {
     waitTimedOut: boolean,
     acknowledgeTerminal: boolean,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
+    const remoteRun = task.result === null ? yield* remoteDelegation.runStatus(scope, task) : null;
     const status: OrchestratorMcpDelegateTaskResult["status"] =
       task.result === null
-        ? (yield* remoteDelegation.runStatus(scope, task)) === "starting"
+        ? remoteRun?.status === "starting"
           ? "starting"
           : "running"
         : task.status === "completed" ||
@@ -2595,7 +2604,7 @@ const make = Effect.gen(function* () {
       providerInstanceId: task.providerInstanceId,
       model: task.model,
       executedModel: task.executedModel ?? null,
-      summary: task.result,
+      summary: remoteRun?.statusDetail ?? task.result,
       resultContextTransferId: null,
       latestTerminalRunId: task.remoteChild?.latestResult?.runId ?? null,
       latestTerminalStatus: task.remoteChild?.latestResult?.status ?? null,
