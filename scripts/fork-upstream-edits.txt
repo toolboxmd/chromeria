@@ -129,6 +129,7 @@ apps/web/src/state/pullRequests.ts
 docs/user/source-control.md
 docs/user/updating.md
 knip.jsonc
+scripts/knip-check.test.ts
 packages/client-runtime/src/rpc/client.ts
 packages/client-runtime/src/state/runtime.test.ts
 packages/client-runtime/src/state/threadDetail.ts
