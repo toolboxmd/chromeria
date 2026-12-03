@@ -289,12 +289,17 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    name: Test
+    name: Test ${{ matrix.suite }}
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
     runs-on: ubuntu-24.04
     # Setup and uncached package suites can exceed ten minutes before teardown.
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Fork: one 4-vCPU runner took up to 14 minutes for both (#1103).
+        suite: [alone, parallel]
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -356,15 +361,16 @@ jobs:
           exit "$(cat "$RUNNER_TEMP/apt-status")"
 
       # `changes` lists the affected packages, or nothing when all of them are.
-      # Fork: these run alone so client-runtime's large approval-text test (#1033) and the
-      # real Knip runs in scripts (#1099) do not compete with other packages' Vitest workers
-      # on the 4-vCPU runner.
-      - name: Test client-runtime and scripts
+      # Fork: these run one at a time so client-runtime's large approval-text test (#1033) and
+      # the real Knip runs in scripts (#1099) do not compete with other packages' Vitest workers
+      # on the 4-vCPU runner. Mobile is the largest suite left, so it balances the two runners.
+      - name: Test client-runtime, scripts and mobile
+        if: ${{ matrix.suite == 'alone' }}
         env:
           TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
         run: |
           set -o pipefail
-          for package in @t3tools/client-runtime @t3tools/scripts; do
+          for package in @t3tools/client-runtime @t3tools/scripts @t3tools/mobile; do
             [[ -z "$TEST_PACKAGES" || " $TEST_PACKAGES " == *" $package "* ]] || continue
             # The runner's trace writer can crash on surrogate pairs in test output.
             vp run --filter "$package" test 2>&1 | python3 -u -c '
@@ -375,15 +381,16 @@ jobs:
           done
 
       - name: Test
+        if: ${{ matrix.suite == 'parallel' }}
         env:
           TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
         run: |
           set -o pipefail
-          filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' --filter '!@t3tools/client-runtime' --filter '!@t3tools/scripts')
+          filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' --filter '!@t3tools/client-runtime' --filter '!@t3tools/scripts' --filter '!@t3tools/mobile')
           if [[ -n "$TEST_PACKAGES" ]]; then
             filters=()
             for package in $TEST_PACKAGES; do
-              [[ "$package" == '@t3tools/client-runtime' || "$package" == '@t3tools/scripts' ]] && continue
+              [[ "$package" == '@t3tools/client-runtime' || "$package" == '@t3tools/scripts' || "$package" == '@t3tools/mobile' ]] && continue
               filters+=(--filter "$package")
             done
             [[ ${#filters[@]} -gt 0 ]] || exit 0
