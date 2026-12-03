@@ -1,4 +1,5 @@
 import {
+  awaitsLimitRecovery,
   DEFAULT_WIGHT_LIMIT_PERCENT,
   type OrchestrationV2ThreadShell,
   type ServerProvider,
@@ -51,7 +52,7 @@ export function wightIdle(thread: WightThread): boolean {
     !thread.hasActionableProposedPlan &&
     thread.activeRunId === null &&
     !thread.hasPendingRuns &&
-    thread.limitRecovery == null &&
+    !awaitsLimitRecovery(thread) &&
     (thread.status === "idle" || thread.status === "completed")
   );
 }

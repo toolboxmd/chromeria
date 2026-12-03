@@ -54,6 +54,12 @@ const thread = (patch: Partial<KeepWarmThread> = {}): KeepWarmThread => ({
   lastErrorClass: null,
   ...patch,
 });
+const limitRecovery = (runId: string): KeepWarmThread["limitRecovery"] => ({
+  runId: RunId.make(runId),
+  resetAt: iso(72 * HOUR),
+  autoResume: true,
+  snooze: false,
+});
 const provider = (usedPercent: number, driver = "claudeAgent") =>
   ({
     instanceId: INSTANCE,
@@ -311,7 +317,7 @@ describe("Keep cache warm", () => {
     ["settled", { settledOverride: "settled" as const }, { type: "stop", reason: "settled" }],
     [
       "in usage-limit recovery",
-      { limitRecovery: { resetAt: iso(HOUR) } as KeepWarmThread["limitRecovery"] },
+      { limitRecovery: limitRecovery("run-1") },
       { type: "stop", reason: "usageLimit" },
     ],
     [
@@ -332,6 +338,18 @@ describe("Keep cache warm", () => {
         now: 2 * HOUR,
       }),
     ).toEqual(decision);
+  });
+
+  it("a usage limit that newer runs got past does not stop the pings", () => {
+    expect(
+      decideKeepWarm({
+        mode: warm(),
+        thread: thread({ limitRecovery: limitRecovery("run-0") }),
+        retired: false,
+        provider: provider(64),
+        now: 2 * HOUR,
+      }),
+    ).toEqual({ type: "ping", dueMs: KEEP_WARM_INTERVAL_MS });
   });
 
   it("an earlier activation's refused ping does not stop a new activation", () => {

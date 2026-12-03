@@ -235,17 +235,18 @@ describe("Wight mode", () => {
         },
       }),
     ).toBe(false);
-    expect(
-      wightIdle({
-        ...thread(),
-        limitRecovery: {
-          runId: RunId.make("limited"),
-          resetAt: iso(3_600_000),
-          autoResume: true,
-          snooze: false,
-        },
-      }),
-    ).toBe(false);
+    const limited = {
+      ...thread(),
+      latestRunId: RunId.make("limited"),
+      limitRecovery: {
+        runId: RunId.make("limited"),
+        resetAt: iso(3_600_000),
+        autoResume: true,
+        snooze: false,
+      },
+    };
+    expect(wightIdle(limited)).toBe(false);
+    expect(wightIdle({ ...limited, latestRunId: RunId.make("newer") })).toBe(true);
   });
 
   it("holds archived, interrupted, pending input and queued turns; unknown providers and zero limits pause", () => {

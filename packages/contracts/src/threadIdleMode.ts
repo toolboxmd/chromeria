@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { IsoDateTime } from "./baseSchemas.ts";
+import type { OrchestrationV2ThreadShell } from "./orchestrationV2.ts";
 import { WightMode } from "./wight.ts";
 
 /** Pings keep a one-hour prompt cache warm; the margin covers the last request of a run. */
@@ -49,6 +50,11 @@ export const isKeepWarmPingMessage = (message: { readonly id: string }): boolean
 /** Whether a ping message id belongs to this activation, not an earlier one. */
 export const isKeepWarmPingOf = (messageId: string, threadId: string, mode: KeepWarmMode) =>
   messageId.startsWith(`${KEEP_WARM_MESSAGE_ID_PREFIX}${threadId}:${Date.parse(mode.enabledAt)}:`);
+
+/** `limitRecovery` outlives its run, so it blocks idle work only while that run is the latest. */
+export const awaitsLimitRecovery = (
+  thread: Pick<OrchestrationV2ThreadShell, "latestRunId" | "limitRecovery">,
+): boolean => thread.limitRecovery != null && thread.limitRecovery.runId === thread.latestRunId;
 
 const epoch = (value: string | null | undefined): number | null => {
   if (value == null) return null;

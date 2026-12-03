@@ -3,6 +3,7 @@
  * keep-warm's schedule. The server's `threadIdleModes` setting is the one authoritative fact.
  */
 import {
+  awaitsLimitRecovery,
   isKeepWarmPingMessage,
   keepWarmSchedule,
   supportsKeepWarm,
@@ -187,6 +188,7 @@ export function wightThreadWait(
     | "hasActionableProposedPlan"
     | "status"
     | "lastErrorClass"
+    | "latestRunId"
     | "limitRecovery"
   >,
   resolve: M = mFallback,
@@ -199,7 +201,7 @@ export function wightThreadWait(
   if (thread.hasActionableProposedPlan)
     return resolve(msg("Waiting for a decision on the proposed plan."));
   if (
-    thread.limitRecovery != null ||
+    awaitsLimitRecovery(thread) ||
     (thread.status === "failed" && thread.lastErrorClass === "usage_limit")
   )
     return resolve(msg("Waiting for usage-limit reset recovery."));
