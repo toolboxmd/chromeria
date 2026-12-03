@@ -4,6 +4,8 @@ import * as GitManager from "../git/GitManager.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
+import * as HandoffImport from "./handoff/HandoffImport.ts";
+import * as ThreadHandoff from "./handoff/ThreadHandoff.ts";
 import * as HandoffTestkit from "./handoff/ThreadHandoff.testkit.ts";
 import * as ThreadImportService from "../orchestration-v2/ThreadImportService.ts";
 import * as ThreadViewers from "../orchestration-v2/ThreadViewers.ts";
@@ -16,6 +18,7 @@ import { expect, it } from "@effect/vitest";
 import {
   CALM_HOST_PRESSURE,
   DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
   Project,
   ProjectId,
   ProviderInstanceId,
@@ -200,7 +203,7 @@ const registrations = Layer.mergeAll(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
-      HandoffTestkit.layerUnused,
+      Layer.mock(HandoffImport.HandoffImport)({}),
       Layer.mock(ThreadImportService.ThreadImportService)({}),
       ThreadViewers.layer,
     ),
@@ -379,6 +382,14 @@ const makeFixture = (realHtml = false) =>
             record("schedule-delete", { scheduledTaskId: input.scheduledTaskId, deleted: true }),
           createThreads: () => record("threads-create", { threads: [] }),
           requestSecret: () => record("secret-request", { status: "declined" as const }),
+        }),
+        Layer.mock(ThreadHandoff.ThreadHandoff)({
+          propose: (caller, input) =>
+            record(
+              "handoff-propose",
+              { environmentId: input.environmentId! },
+              { callingThread: caller.thread?.threadId, environmentId: input.environmentId },
+            ),
         }),
         Layer.mock(Metadata.ThreadMetadataMcpService)({}),
         Layer.mock(ScheduledTasks.ScheduledTaskService)({}),
@@ -795,6 +806,29 @@ it.effect("new native tools retain local execution when no environment is select
         { operation: "guide-write", environmentId: laptop.environmentId },
         { operation: "guide-read", environmentId: laptop.environmentId },
       ]);
+    }),
+  ).pipe(Effect.provide(Layer.merge(layerLoopbackServerTest, McpProviderSessions.layer))),
+);
+
+it.effect("asking to move a thread to another environment, linked or not, asks here", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.link("full-access");
+      for (const environmentId of [box.environmentId, EnvironmentId.make("unlinked")]) {
+        yield* Ref.set(f.seen, []);
+        const result = yield* f.call("t3_thread_handoff", {}, false, capabilities, environmentId);
+        expect(result.isError, JSON.stringify(result)).toBe(false);
+        expect(result.structuredContent).toMatchObject({ state: "proposed", environmentId });
+        expect(yield* Ref.get(f.seen)).toEqual([
+          {
+            operation: "handoff-propose",
+            environmentId: laptop.environmentId,
+            threadId,
+            input: { callingThread: threadId, environmentId },
+          },
+        ]);
+      }
     }),
   ).pipe(Effect.provide(Layer.merge(layerLoopbackServerTest, McpProviderSessions.layer))),
 );
