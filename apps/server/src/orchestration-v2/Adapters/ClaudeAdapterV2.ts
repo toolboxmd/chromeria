@@ -79,6 +79,7 @@ import {
   type SDKMessage,
   type SDKRateLimitInfo,
   type SDKResultMessage,
+  type SDKTaskNotificationMessage,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import type {
@@ -5971,6 +5972,8 @@ interface ActiveClaudeTurnContext {
   nativeWakeStarted: boolean;
   gatedFramesBeforeEcho: number;
   readonly heldRootFrames: Array<SDKMessage>;
+  // Finished work no request has carried yet; Claude starts a wake turn for what is left.
+  readonly uncarriedNotices: Array<SDKTaskNotificationMessage>;
   // Steers Claude has not started or echoed yet, by prompt uuid. Claude holds
   // a steer behind a running foreground tool call without saying so, and Stop
   // drops it unread.
@@ -11782,13 +11785,26 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           // A process reset can clear and re-latch this thread; a stale request must not retire the newer wake.
           const retire = (): Effect.Effect<void> =>
             sdkMessageLock.withPermits(1)(retireOfferedWake(nativeThreadId, token));
-          const notices =
-            (yield* Ref.get(wakeBuffers))
+          const wakeStart = buffered?.messages.find(isClaudeTurnStartMessage);
+          const held = heldTurnNotificationsByNativeThread.get(nativeThreadId);
+          // Only a buffered turn start shows that no Monitor event or due ScheduleWakeup opened it.
+          const owedNotices =
+            held === undefined ||
+            held.turn === (yield* Ref.get(activeTurn)) ||
+            wakeStart === undefined ||
+            monitorEventWakeStarts.has(wakeStart) ||
+            possibleScheduledWakeStarts.has(wakeStart)
+              ? []
+              : held.turn.uncarriedNotices;
+          const notices = [
+            ...owedNotices,
+            ...((yield* Ref.get(wakeBuffers))
               .get(nativeThreadId)
               ?.messages.filter(
-                (entry): entry is Extract<SDKMessage, { readonly subtype: "task_notification" }> =>
+                (entry): entry is SDKTaskNotificationMessage =>
                   entry.type === "system" && entry.subtype === "task_notification",
-              ) ?? [];
+              ) ?? []),
+          ];
           const registry = yield* Ref.get(sessionSubagentsByTaskId);
           const nativeCauses = notices.map((notice) => {
             const segment =
@@ -12097,41 +12113,39 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             context?.input.providerThread.nativeOperations ??
             [];
           let operations = previous;
+          const startedOperation = (
+            taskId: string,
+            callId: string | undefined,
+          ): NativeExecutionSegment => ({
+            version: 1,
+            id: `${nativeThreadId}:${taskId}:${callId ?? "missing-call"}`,
+            nativeSessionId: nativeThreadId,
+            nativeOperationId: callId ?? `task:${taskId}`,
+            nativeChildId: taskId,
+            kind: "background",
+            ...((context === null || callId === undefined
+              ? undefined
+              : findToolCall(context, callId)
+            )?.executionCause ?? unknownClaudeCause("background_start_call_not_observed")),
+            boundary: {
+              state: "unresolved",
+              reason: "background_native_usage_boundary_unavailable",
+            },
+            status: "running",
+            usageFinality: "unreconciled",
+            noticeIds: [],
+            wakeDispositions: [],
+            observedAt: DateTime.formatIso(now),
+          });
           if (
             message.type === "system" &&
             message.subtype === "task_started" &&
             isClaudeNonSubagentTask(message) &&
             message.is_backgrounded !== false
           ) {
-            const callId = message.tool_use_id;
-            const id = `${nativeThreadId}:${message.task_id}:${callId ?? "missing-call"}`;
-            if (!operations.some((operation) => operation.id === id)) {
-              const call =
-                context === null || callId === undefined
-                  ? undefined
-                  : findToolCall(context, callId);
-              operations = [
-                ...operations,
-                {
-                  version: 1,
-                  id,
-                  nativeSessionId: nativeThreadId,
-                  nativeOperationId: callId ?? `task:${message.task_id}`,
-                  nativeChildId: message.task_id,
-                  kind: "background",
-                  ...(call?.executionCause ??
-                    unknownClaudeCause("background_start_call_not_observed")),
-                  boundary: {
-                    state: "unresolved",
-                    reason: "background_native_usage_boundary_unavailable",
-                  },
-                  status: "running",
-                  usageFinality: "unreconciled",
-                  noticeIds: [],
-                  wakeDispositions: [],
-                  observedAt: DateTime.formatIso(now),
-                },
-              ];
+            const started = startedOperation(message.task_id, message.tool_use_id);
+            if (!operations.some((operation) => operation.id === started.id)) {
+              operations = [...operations, started];
             }
           } else if (message.type === "system" && message.subtype === "task_notification") {
             operations = operations.map((operation) => {
@@ -12175,26 +12189,32 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   ? { ...operation, status: "roster_absent" }
                   : operation,
               );
-              for (const id of ids)
-                if (!operations.some((operation) => operation.nativeChildId === id))
-                  operations = [
-                    ...operations,
-                    {
-                      version: 1,
-                      id: `${nativeThreadId}:${id}:roster-only`,
-                      nativeSessionId: nativeThreadId,
-                      nativeOperationId: `task:${id}`,
-                      nativeChildId: id,
-                      kind: "background",
-                      ...unknownClaudeCause("background_roster_without_start"),
-                      boundary: { state: "unresolved", reason: "background_start_not_observed" },
-                      status: "running",
-                      usageFinality: "unreconciled",
-                      noticeIds: [],
-                      wakeDispositions: [],
-                      observedAt: DateTime.formatIso(now),
-                    },
-                  ];
+              const toolUseIds = yield* Ref.get(toolUseIdsByTaskId);
+              for (const id of ids) {
+                if (operations.some((operation) => operation.nativeChildId === id)) continue;
+                // A foreground command Claude moved to the background started earlier.
+                const callId = toolUseIds.get(id);
+                operations = [
+                  ...operations,
+                  callId !== undefined
+                    ? startedOperation(id, callId)
+                    : {
+                        version: 1,
+                        id: `${nativeThreadId}:${id}:roster-only`,
+                        nativeSessionId: nativeThreadId,
+                        nativeOperationId: `task:${id}`,
+                        nativeChildId: id,
+                        kind: "background",
+                        ...unknownClaudeCause("background_roster_without_start"),
+                        boundary: { state: "unresolved", reason: "background_start_not_observed" },
+                        status: "running",
+                        usageFinality: "unreconciled",
+                        noticeIds: [],
+                        wakeDispositions: [],
+                        observedAt: DateTime.formatIso(now),
+                      },
+                ];
+              }
             }
           }
           nativeOperationsByNativeThread.set(nativeThreadId, operations);
@@ -12316,6 +12336,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     .get(input.nativeThreadId)
                     ?.pendingBackgroundTasks?.find((task) => task.taskId === message.task_id))
                 : undefined;
+            // A replayed notice already woke this turn.
+            const replayed = (yield* Ref.get(wakeBuffers))
+              .get(input.nativeThreadId)
+              ?.messages.includes(message);
+            if (
+              turn !== null &&
+              (notifiedTask !== undefined ||
+                (replayed !== true &&
+                  (yield* Ref.get(sessionSubagentsByTaskId)).has(message.task_id) &&
+                  !(yield* isNestedSubagentTask(message.task_id))))
+            ) {
+              turn.uncarriedNotices.push(message);
+            }
             const removed = yield* clearPendingBackgroundTask(
               input.nativeThreadId,
               message.task_id,
@@ -12610,10 +12643,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (
               message.type === "user" &&
               message.parent_tool_use_id == null &&
-              claudeToolResultBlocksFromUserMessage(message).length > 0 &&
-              heldTurnNotificationsByNativeThread.get(liveQuery.nativeThreadId)?.turn === context
+              claudeToolResultBlocksFromUserMessage(message).length > 0
             ) {
-              heldTurnNotificationsByNativeThread.delete(liveQuery.nativeThreadId);
+              context.uncarriedNotices.length = 0;
+              if (
+                heldTurnNotificationsByNativeThread.get(liveQuery.nativeThreadId)?.turn === context
+              ) {
+                heldTurnNotificationsByNativeThread.delete(liveQuery.nativeThreadId);
+              }
             }
             const lifecycle = claudePromptLifecycle(message);
             if (
@@ -15866,6 +15903,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               nativeWakeStarted: false,
               gatedFramesBeforeEcho: 0,
               heldRootFrames: [],
+              uncarriedNotices: [],
               pendingSteers: new Map(),
               steerUuids: new Set(),
               heldResult: undefined,

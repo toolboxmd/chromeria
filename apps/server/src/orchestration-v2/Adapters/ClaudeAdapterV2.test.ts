@@ -4147,6 +4147,31 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     return frame as SDKMessage;
   }
 
+  const wakePurpose = {
+    version: 1,
+    scope: {
+      type: "single",
+      reference: { host: "github.com", repository: "example/repo", kind: "issue", number: 11 },
+    },
+    provenance: { type: "declared" },
+  } as const;
+
+  const wakeToolCall = claudeSdkFrame({
+    type: "assistant",
+    message: {
+      model: "claude-sonnet-4-6",
+      id: "msg_wake_tool_call",
+      type: "message",
+      role: "assistant",
+      content: [
+        { type: "tool_use", id: WAKE_TOOL_USE_ID, name: "Bash", input: { command: "sleep 8" } },
+      ],
+    },
+    parent_tool_use_id: null,
+    uuid: "00000000-0000-4000-8000-000000002620",
+    session_id: WAKE_NATIVE_SESSION,
+  });
+
   const wakeTaskStarted = claudeSdkFrame({
     type: "system",
     subtype: "task_started",
@@ -17256,13 +17281,18 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect(
-    "a task that finishes during the turn's last model request keeps the session for its wake turn",
-    () =>
+  it.effect.each([
+    { alongside: "nothing", promptFirst: false },
+    { alongside: "a subagent", promptFirst: false },
+    { alongside: "a running Monitor", promptFirst: false },
+    { alongside: "a running Monitor", promptFirst: true },
+  ] as const)(
+    "a task that finishes during the turn's last model request keeps the session for its wake turn (alongside $alongside, prompt first=$promptFirst)",
+    ({ alongside, promptFirst }) =>
       Effect.gen(function* () {
         const harness = yield* makeWakeHarness;
-        yield* harness.runtime.startTurn(
-          makeClaudeTestTurnInput({
+        yield* harness.runtime.startTurn({
+          ...makeClaudeTestTurnInput({
             threadId: harness.threadId,
             providerThread: harness.providerThread,
             now: yield* DateTime.now,
@@ -17270,8 +17300,59 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             text: "Run the sleep in the background, then write the long reply.",
             attachments: [],
           }),
-        );
+          purpose: wakePurpose,
+        });
+        yield* Queue.offer(harness.sdkMessages, {
+          ...wakeToolCall,
+          user_message_uuid: harness.promptUuid(0),
+        } as SDKMessage);
         yield* Queue.offer(harness.sdkMessages, wakeTaskStarted);
+        const otherTaskId = "owed-wake-other";
+        const otherToolUseId = "toolu_owed_wake_other";
+        if (alongside !== "nothing") {
+          yield* Queue.offer(
+            harness.sdkMessages,
+            claudeSdkFrame({
+              ...wakeToolCall,
+              message: {
+                model: "claude-sonnet-4-6",
+                id: "msg_owed_wake_other",
+                type: "message",
+                role: "assistant",
+                content: [
+                  {
+                    type: "tool_use",
+                    id: otherToolUseId,
+                    name: alongside === "a subagent" ? "Agent" : "Monitor",
+                    input: { description: "other work", command: "./mutate.sh", prompt: "Look." },
+                  },
+                ],
+              },
+              uuid: "00000000-0000-4000-8000-000000002602",
+            }),
+          );
+          yield* Queue.offer(
+            harness.sdkMessages,
+            claudeSdkFrame({
+              ...wakeTaskStarted,
+              task_id: otherTaskId,
+              tool_use_id: otherToolUseId,
+              task_type: alongside === "a subagent" ? "local_agent" : "local_bash",
+              uuid: "00000000-0000-4000-8000-000000002603",
+            }),
+          );
+        }
+        if (alongside === "a subagent") {
+          yield* Queue.offer(
+            harness.sdkMessages,
+            claudeSdkFrame({
+              ...wakeNotification,
+              task_id: otherTaskId,
+              tool_use_id: otherToolUseId,
+              uuid: "00000000-0000-4000-8000-000000002604",
+            }),
+          );
+        }
         // The command finishes while the final reply streams; no tool step follows, so Claude
         // Code holds the notice and starts its own turn for it right after `result`.
         yield* Queue.offer(harness.sdkMessages, wakeNotification);
@@ -17291,12 +17372,44 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         );
         assert.deepStrictEqual(
           publishedRoster(harness).map((task) => task.taskId),
-          [WAKE_TASK_ID],
+          [...(alongside === "a running Monitor" ? [otherTaskId] : []), WAKE_TASK_ID],
         );
 
+        if (promptFirst) {
+          yield* harness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-claude-mid-turn-notification-prompt"),
+              text: "What else is running?",
+              attachments: [],
+              providerTurnOrdinal: 2,
+            }),
+          );
+        }
         yield* harness.offerAndWait(wakeTurnInit);
         yield* harness.offerAndWait(wakeAssistant);
+        if (promptFirst) yield* harness.offerAndWait(wakeResult);
         yield* harness.awaitContinuation(1);
+        const nativeCauses = harness.continuationRequests[0]?.nativeCauses;
+        // A Monitor event opens the same bare turn, so the wake cannot be traced to the notice.
+        if (alongside === "a running Monitor") {
+          assert.deepEqual(nativeCauses, []);
+          return;
+        }
+        const command = {
+          operationId: `${WAKE_NATIVE_SESSION}:${WAKE_TASK_ID}:${WAKE_TOOL_USE_ID}`,
+          purpose: wakePurpose,
+        };
+        if (alongside === "a subagent") {
+          assert.lengthOf(nativeCauses ?? [], 2);
+          assert.include(nativeCauses?.[0]?.operationId, otherTaskId);
+          assert.deepEqual(nativeCauses?.[0]?.purpose, wakePurpose);
+          assert.deepEqual(nativeCauses?.[1], command);
+          return;
+        }
+        assert.deepEqual(nativeCauses, [command]);
         yield* harness.runtime.startTurn(
           makeClaudeTestTurnInput({
             threadId: harness.threadId,
@@ -17314,6 +17427,69 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* harness.awaitTerminal(2);
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
         assert.deepStrictEqual(publishedRoster(harness), []);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  // regression: #1105 a command that outran its timeout woke a run without its task's purpose.
+  it.effect.each([true, false])(
+    "a foreground command Claude moved to the background wakes with its run's purpose (call observed=%s)",
+    (callObserved) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* harness.runtime.startTurn({
+          ...makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-moved-command"),
+            text: "Run the retention dry run.",
+            attachments: [],
+          }),
+          purpose: wakePurpose,
+        });
+        const roster = (tasks: ReadonlyArray<unknown>, uuid: string) =>
+          claudeSdkFrame({
+            type: "system",
+            subtype: "background_tasks_changed",
+            tasks,
+            uuid,
+            session_id: WAKE_NATIVE_SESSION,
+          });
+        if (callObserved) yield* harness.offerAndWait(wakeToolCall);
+        yield* harness.offerAndWait(claudeSdkFrame({ ...wakeTaskStarted, is_backgrounded: false }));
+        yield* harness.offerAndWait(
+          roster(
+            [
+              {
+                task_id: WAKE_TASK_ID,
+                task_type: "local_bash",
+                description: WAKE_TASK_DESCRIPTION,
+              },
+            ],
+            "00000000-0000-4000-8000-000000002621",
+          ),
+        );
+        yield* harness.offerAndWait(turnOneResult);
+        yield* harness.awaitTerminal(1);
+        yield* harness.offerAndWait(wakeNotification);
+        yield* harness.offerAndWait(roster([], "00000000-0000-4000-8000-000000002622"));
+        yield* harness.offerAndWait(wakeTurnInit);
+        yield* harness.awaitContinuation(1);
+        assert.deepEqual(harness.continuationRequests[0]?.nativeCauses, [
+          {
+            operationId: `${WAKE_NATIVE_SESSION}:${WAKE_TASK_ID}:${WAKE_TOOL_USE_ID}`,
+            ...(callObserved ? { purpose: wakePurpose } : {}),
+          },
+        ]);
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
