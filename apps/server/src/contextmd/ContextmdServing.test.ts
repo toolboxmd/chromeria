@@ -1380,12 +1380,14 @@ describe("ContextMD deadline phase diagnostics", () => {
           yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
           yield* Deferred.await(acquired);
           yield* Deferred.succeed(proceed, undefined);
-          yield* TestClock.adjust("950 millis");
+          // A user message that reached Cue has the longer, temporary limit.
+          const cutMs = phase === "cue_window" ? 1650 : 950;
+          yield* TestClock.adjust(cutMs);
           assert.equal((yield* Fiber.join(pending)).reply.status, 204);
           const row = h.db.prepare("SELECT reason FROM moments ORDER BY id DESC LIMIT 1").get();
           const diagnostic = decodeDeadline(String(row!.reason));
           assert.equal(diagnostic.phase, phase);
-          assert.equal(diagnostic.active_ms, 950);
+          assert.equal(diagnostic.active_ms, cutMs);
           assert.equal(diagnostic.completed_ms.config, 0);
           assert.notProperty(diagnostic.completed_ms, phase);
           yield* Deferred.succeed(release, undefined);
@@ -1394,7 +1396,11 @@ describe("ContextMD deadline phase diagnostics", () => {
       ),
   );
 
-  it.effect("distinguishes a Cue wait from building its window", () =>
+  // Only a user message gets the temporary longer Cue wait.
+  it.effect.each([
+    ["UserPromptSubmit", 1650],
+    ["PostToolUseFailure", 950],
+  ] as const)("distinguishes a %s Cue wait from building its window", ([event, cutMs]) =>
     withNode(
       Effect.gen(function* () {
         const h = yield* makeHarness();
@@ -1439,15 +1445,15 @@ describe("ContextMD deadline phase diagnostics", () => {
         ) VALUES ('public-user', 'thread-phase-cue-wait', 1, 'user_message', 'completed',
           '2026-01-01T00:00:00Z', ${JSON.stringify({ text: "Public request." })})`;
         const pending = yield* Effect.forkScoped(
-          h.moment("claude", "phase-cue-wait", { hook_event_name: "UserPromptSubmit" }),
+          h.moment("claude", "phase-cue-wait", { hook_event_name: event }),
         );
         const response = yield* Deferred.await(requested);
-        yield* TestClock.adjust("950 millis");
+        yield* TestClock.adjust(cutMs);
         assert.equal((yield* Fiber.join(pending)).reply.status, 204);
         const row = h.db.prepare("SELECT reason FROM moments ORDER BY id DESC LIMIT 1").get();
         const diagnostic = decodeDeadline(String(row!.reason));
         assert.equal(diagnostic.phase, "cue_wait");
-        assert.equal(diagnostic.active_ms, 950);
+        assert.equal(diagnostic.active_ms, cutMs);
         assert.equal(diagnostic.completed_ms.cue_window, 0);
         response.writeHead(503);
         response.end("{}");

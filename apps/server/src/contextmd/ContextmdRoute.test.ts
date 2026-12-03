@@ -1566,10 +1566,9 @@ describe("contextmd routes", () => {
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 
-  it.live("serves a slow Cue score that fits the moment's budget (#248)", () =>
+  it.live("serves a user message a slow Cue score that fits its longer budget (#248)", () =>
     Effect.gen(function* () {
-      // A 600 ms score timed out at the old 650 ms wait once the moment's own work was added.
-      const cue = yield* fakeCue({ "agentsmd-research": 2.5 }, undefined, 600);
+      const cue = yield* fakeCue({ "agentsmd-research": 2.5 }, undefined, 1200);
       const s = yield* serve(
         Effect.all([
           insertAttempt({ attempt: "a", run: "run-1", status: "running", native: servedSession }),

@@ -55,9 +55,10 @@ import {
 
 export const MAX_BODY_BYTES = 1_048_576;
 /**
- * Every moment replies within this many milliseconds of its arrival, whatever its steps cost. The hook
- * cuts the server off at 2 s; its spawn, connect, queueing and transfer took up to 600 ms at p99
- * (Grok, rocky, 2026-10-13), and 200 ms stay spare.
+ * Every moment replies within this many milliseconds of its arrival, whatever its steps cost; only a
+ * user message that asks Cue gets `USER_MESSAGE_EXTRA_MS` more. It fits a 2 s hook cut-off: the hook's
+ * spawn, connect, queueing and transfer took up to 600 ms at p99 (Grok, rocky, 2026-10-13), and 200 ms
+ * stay spare.
  */
 export const MOMENT_BUDGET_MS = 1200;
 /**
@@ -67,6 +68,12 @@ export const MOMENT_BUDGET_MS = 1200;
 const REPLY_RESERVE_MS = 250;
 /** A Cue wait ends this long before the moment's work is cut, so a late score still leaves it served. */
 const CUE_MARGIN_MS = 50;
+/**
+ * TEMPORARY (toolboxmd/chromeria#248): added to a user message's budget once it asks Cue, so it waits
+ * until 1.6 s. Remove when Cue answers at least 98% of user messages within the old limit (about
+ * 0.9 s) over one day on bestia and rocky. ContextMD's hook cut-off (2.7 s) must outlast it.
+ */
+const USER_MESSAGE_EXTRA_MS = 700;
 /** Bound authenticated startup payloads that outlive their hook, including outside sessions. */
 const STARTUP_TTL_SECONDS = 10;
 const STARTUP_LIMIT = 32;
@@ -1040,6 +1047,7 @@ const make = Effect.gen(function* () {
       const workLeft = Math.max(0, Math.round((workBy - (yield* nowSeconds)) * 1000));
       // What the moment knew of itself when it was cut, so its log row reads like any other.
       let known: Partial<Unserved> = {};
+      let extraMs = 0;
       const prepared = yield* Effect.gen(function* () {
         if (!(yield* during("authorization", request.authorized))) {
           yield* unserved("unauthorized");
@@ -1254,13 +1262,16 @@ const make = Effect.gen(function* () {
             "read_checks",
             checkReads(harness, selection.moment.session, join.threadId),
           );
+          // A recovered startup keeps the short limit: the run's next hook waits for it.
+          if (mode.type === "hook" && selection.moment.kind === "user_message")
+            extraMs = USER_MESSAGE_EXTRA_MS;
           const asked = yield* askCue(
             harness,
             selection,
             join.threadId,
             selected.config,
             selected.library,
-            workBy - CUE_MARGIN_MS / 1000,
+            workBy + (extraMs - CUE_MARGIN_MS) / 1000,
             enterPhase,
           ).pipe(
             Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -1289,7 +1300,15 @@ const make = Effect.gen(function* () {
           }
         }
         return { work: { delivery, harness, selection, join, readChecks, cue } };
-      }).pipe(Effect.timeoutOption(Duration.millis(workLeft)));
+      }).pipe(
+        Effect.asSome,
+        Effect.raceFirst(
+          Effect.sleep(Duration.millis(workLeft)).pipe(
+            Effect.andThen(Effect.suspend(() => Effect.sleep(Duration.millis(extraMs)))),
+            Effect.as(Option.none()),
+          ),
+        ),
+      );
       if (Option.isNone(prepared)) {
         yield* unserved("over_budget", {
           ...known,
