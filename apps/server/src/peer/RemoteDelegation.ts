@@ -113,7 +113,7 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   success: OrchestratorMcpCapabilitiesResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-});
+}).annotate(Tool.Readonly, true);
 
 /**
  * `delegate_task` to a linked environment. The task's child is an ordinary
