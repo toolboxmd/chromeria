@@ -53,9 +53,12 @@ const services = Layer.merge(
 );
 
 /** A at Run 2 for reviewers; B's reviewer kit lists two Colors and its own kit text. */
-const pair = Effect.fn("runGroups.pair")(function* (name: string) {
-  const b = yield* makeNode(descriptorOf(`${name}-b`, "B", { peerAuthority: 1 }), "disk");
-  const a = yield* makeNode(descriptorOf(`${name}-a`, "A", { peerAuthority: 1 }), "disk");
+const pair = Effect.fn("runGroups.pair")(function* (
+  name: string,
+  options?: Parameters<typeof makeNode>[2],
+) {
+  const b = yield* makeNode(descriptorOf(`${name}-b`, "B", { peerAuthority: 1 }), "disk", options);
+  const a = yield* makeNode(descriptorOf(`${name}-a`, "A", { peerAuthority: 1 }), "disk", options);
   yield* linkTo(a.links, b, "full-access");
   yield* a.fixtureSettings.updateSettings({
     prismRoles: { reviewer: { run: 2 } },
@@ -136,7 +139,7 @@ const destinationStops = (node: Node) =>
 it.live("runGroups751: a Run group to a linked environment starts B's Colors and wakes once", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { a, b, parentId } = yield* pair("rg-basic");
+      const { a, b, parentId } = yield* pair("rg-basic", { attachmentRequests: true });
       const receipt = yield* nativeCall(a, parentId, "delegate_task", {
         task: "Review the plan.",
         prismRole: "reviewer",
