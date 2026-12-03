@@ -117,7 +117,7 @@ const dependencies = (
     usedPercent: 10,
   },
   driverKind = "codex",
-  /** What a usage check at 11:00 reads for every window; by default the check fails. */
+  /** What a new usage check reads for every window; by default the check fails. */
   readUsedPercent?: number,
 ) => {
   let read: number | undefined;
@@ -158,7 +158,7 @@ const dependencies = (
             ...(staleWindow
               ? {
                   usageLimits: {
-                    checkedAt: read === undefined ? "2026-10-08T10:00:00Z" : "2026-10-08T11:00:00Z",
+                    checkedAt: read === undefined ? "2026-10-08T10:00:00Z" : "2026-10-08T11:30:00Z",
                     windows: [window].flat().map((shown) => ({
                       kind: "session" as const,
                       resetsAt: resetAt,
@@ -388,15 +388,23 @@ describe("Prism capacity from durable run failures", () => {
     }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
   });
 
-  // Claude refills a window without moving its reset time, so only a fresh reading tells.
+  // Claude refills a window without moving its reset time. Its CLI may answer with usage up to an
+  // hour old, so a reading proves a refill only for a failure older than that (10:01 here).
   it.effect.each([
-    { case: "releases a limit whose window a fresh check shows refilled", used: 0, released: true },
-    { case: "holds a limit whose window a fresh check shows spent", used: 100, released: false },
+    { case: "releases a limit whose window a check shows refilled", used: 0, released: true },
+    { case: "holds a limit whose window a check shows spent", used: 100, released: false },
     { case: "holds a limit when the usage check fails", used: undefined, released: false },
-  ])("$case", ({ used, released }) => {
+    {
+      case: "holds a limit whose room may be a reading from before the failure",
+      used: 99,
+      at: "2026-10-08T11:00:30Z",
+      released: false,
+    },
+  ])("$case", ({ used, released, at = "2026-10-08T11:01:30Z" }) => {
     const deps = dependencies(true, [limited], weekly, "codex", used);
     return Effect.gen(function* () {
       yield* seed();
+      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe(at)));
       const result = yield* Effect.result(resolve());
       assert.strictEqual(result._tag, released ? "Success" : "Failure");
       assert.lengthOf(yield* voided, released ? 1 : 0);

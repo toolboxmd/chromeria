@@ -118,20 +118,28 @@ const voidFailures = Effect.fnUntraced(function* (
   );
 });
 
+/** Claude's CLI answers a usage read from a stored copy up to this old, as if it were new. */
+const OLDEST_READING_MS = 60 * 60_000;
+
 /**
- * Whether the window that set the failure's reset time shows room. Only a reading taken after the
- * failure proves a refill: `clearRefilled` takes one.
+ * Whether a usage reading taken at `readAt` would be newer than the failure, and the window that
+ * set the failure's reset time shows room.
  */
 export function limitShowsRoom(
   provider: Pick<ServerProvider, "usageLimits"> | undefined,
-  failure: Pick<UsageLimitFailure, "reset_at">,
+  failure: Pick<UsageLimitFailure, "failed_at" | "reset_at">,
+  readAt: number,
 ) {
   // Providers report one reset a few milliseconds to a minute apart.
   const limiting = (provider?.usageLimits?.windows ?? []).filter(
     (window) =>
       Math.abs(Date.parse(window.resetsAt ?? "") - Date.parse(failure.reset_at)) <= 60_000,
   );
-  return limiting.length > 0 && limiting.every((window) => window.usedPercent < 100);
+  return (
+    readAt - Date.parse(failure.failed_at) > OLDEST_READING_MS &&
+    limiting.length > 0 &&
+    limiting.every((window) => window.usedPercent < 100)
+  );
 }
 
 /** Voids the failures whose window a new usage reading shows refilled, as Claude's resets do. */
@@ -140,15 +148,11 @@ export const clearRefilled = Effect.fn("ResetRedemptions.clearRefilled")(functio
   readUsage: Effect.Effect<ServerProvider | undefined>,
 ) {
   const started = yield* DateTime.now;
+  const startedAt = DateTime.toEpochMillis(started);
   const provider = yield* readUsage;
   const limits = provider?.usageLimits;
-  if (
-    !limits ||
-    limits.unavailable ||
-    !(Date.parse(limits.checkedAt) >= DateTime.toEpochMillis(started))
-  )
-    return [];
-  const refilled = failures.filter((failure) => limitShowsRoom(provider, failure));
+  if (!limits || limits.unavailable || !(Date.parse(limits.checkedAt) >= startedAt)) return [];
+  const refilled = failures.filter((failure) => limitShowsRoom(provider, failure, startedAt));
   yield* voidFailures(refilled, started);
   return refilled;
 });

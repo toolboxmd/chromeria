@@ -316,7 +316,8 @@ const make = Effect.gen(function* () {
           continue;
         }
         const showRoom = failures.filter(
-          (f) => f.provider_instance_id === candidate.instanceId && limitShowsRoom(provider, f),
+          (f) =>
+            f.provider_instance_id === candidate.instanceId && limitShowsRoom(provider, f, now),
         );
         if (showRoom.length > 0) {
           // A slow check outlives this decision and clears the limit for the next one.
