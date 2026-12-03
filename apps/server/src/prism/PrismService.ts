@@ -1,5 +1,5 @@
 import { colorModelSelection, invalidOptionSelections } from "./modelOptions.ts";
-import { codexCreditAdmission, type CodexCreditAdmission } from "./CodexCredits.ts";
+import { codexCreditAdmission, READ_BOUND, type CodexCreditAdmission } from "./CodexCredits.ts";
 import { unsupportedBare } from "@t3tools/provider-core/server/bareLaunch";
 import {
   DEFAULT_PRISM_LANE,
@@ -21,15 +21,20 @@ import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   blockingUsageLimitFailures,
+  clearRefilled,
   exhaustedWindow,
   initializeResetRedemptions,
+  limitRestarted,
+  limitShowsRoom,
   type UsageLimitFailure,
 } from "./ResetRedemptions.ts";
 
@@ -267,7 +272,7 @@ const make = Effect.gen(function* () {
           });
         return { modelSelection, modelSelections: [modelSelection], kitText };
       }
-      const providers = yield* registry.getProviders;
+      let providers = yield* registry.getProviders;
       if (ui && preferences.length === 0)
         return yield* new OrchestratorMcpFailure({
           code: "provider_unavailable",
@@ -277,7 +282,7 @@ const make = Effect.gen(function* () {
       const now = DateTime.toEpochMillis(instant);
       // Recovery preferences and stopping a child do not restore its subscription capacity.
       // A reset the owner redeemed in Chromeria voids the failures that blocked then.
-      const failures = yield* blockingUsageLimitFailures(instant).pipe(
+      const recorded = yield* blockingUsageLimitFailures(instant).pipe(
         Effect.provideService(SqlClient.SqlClient, sql),
         Effect.mapError(
           () =>
@@ -286,6 +291,13 @@ const make = Effect.gen(function* () {
               message: "Unable to read known provider capacity limits.",
             }),
         ),
+      );
+      let failures = recorded.filter(
+        (f) =>
+          !limitRestarted(
+            providers.find((p) => p.instanceId === f.provider_instance_id),
+            f,
+          ),
       );
       const candidates =
         preferences.length > 0 ? preferences : input.inherited ? [input.inherited] : [];
@@ -298,10 +310,39 @@ const make = Effect.gen(function* () {
         skipped.push(`${candidate.instanceId}/${candidate.model}: ${reason}`);
       for (const candidate of candidates) {
         if (started.length >= count) break;
-        const provider = providers.find((p) => p.instanceId === candidate.instanceId);
+        let provider = providers.find((p) => p.instanceId === candidate.instanceId);
         if (!provider?.enabled) {
           skip(candidate, provider ? "provider is disabled" : "provider is not configured");
           continue;
+        }
+        const showRoom = failures.filter(
+          (f) =>
+            f.provider_instance_id === candidate.instanceId && limitShowsRoom(provider, f, now),
+        );
+        if (showRoom.length > 0) {
+          // A slow check outlives this decision and clears the limit for the next one.
+          const clearing = yield* clearRefilled(
+            showRoom,
+            registry.refreshUsageLimits(candidate.instanceId).pipe(
+              Effect.andThen(registry.getProviders),
+              Effect.map((all) => all.find((p) => p.instanceId === candidate.instanceId)),
+            ),
+          ).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Prism could not check a refilled usage limit.", { cause }).pipe(
+                Effect.as<ReadonlyArray<UsageLimitFailure>>([]),
+              ),
+            ),
+            Effect.forkDetach,
+          );
+          const cleared = Option.getOrElse(
+            yield* Fiber.join(clearing).pipe(Effect.timeoutOption(READ_BOUND)),
+            (): ReadonlyArray<UsageLimitFailure> => [],
+          );
+          failures = failures.filter((f) => !cleared.includes(f));
+          providers = yield* registry.getProviders;
+          provider = providers.find((p) => p.instanceId === candidate.instanceId) ?? provider;
         }
         const block = usageBlock(provider, failures, now, candidate.model);
         if (block !== undefined) {

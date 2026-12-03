@@ -12,6 +12,7 @@ import {
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2TurnItem,
   type ProviderConsumeResetCreditOutcome,
+  type ServerProviderUsageWindow,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -104,17 +105,23 @@ const seed = Effect.fn("capacityTest.seed")(function* (
   yield* TestClock.setTime(DateTime.toEpochMillis(now));
 });
 
+type UsageWindow = Pick<ServerProviderUsageWindow, "id" | "label" | "usedPercent"> &
+  Partial<ServerProviderUsageWindow>;
+
 const dependencies = (
   staleWindow = false,
   candidates = [limited, spare],
-  window: { readonly id: string; readonly label: string; readonly usedPercent: number } = {
+  window: UsageWindow | ReadonlyArray<UsageWindow> = {
     id: "session",
     label: "Session",
     usedPercent: 10,
   },
   driverKind = "codex",
-) =>
-  Layer.mergeAll(
+  /** What a new usage check reads for every window; by default the check fails. */
+  readUsedPercent?: number,
+) => {
+  let read: number | undefined;
+  return Layer.mergeAll(
     recoveryTestLayer,
     Settings.layerTest({
       autoResumeLimitedThreads: false,
@@ -126,6 +133,10 @@ const dependencies = (
       },
     }),
     Layer.mock(Providers.ProviderRegistry)({
+      refreshUsageLimits: () =>
+        Effect.sync(() => {
+          read = readUsedPercent;
+        }),
       getProviders: Effect.map(
         buildUnavailableProviderSnapshot({
           driverKind: ProviderDriverKind.make(driverKind),
@@ -147,8 +158,13 @@ const dependencies = (
             ...(staleWindow
               ? {
                   usageLimits: {
-                    checkedAt: "2026-10-08T10:00:00Z",
-                    windows: [{ ...window, kind: "session" as const, resetsAt: resetAt }],
+                    checkedAt: read === undefined ? "2026-10-08T10:00:00Z" : "2026-10-08T11:30:00Z",
+                    windows: [window].flat().map((shown) => ({
+                      kind: "session" as const,
+                      resetsAt: resetAt,
+                      ...shown,
+                      ...(read === undefined ? {} : { usedPercent: read }),
+                    })),
                   },
                 }
               : {}),
@@ -156,6 +172,7 @@ const dependencies = (
       ),
     }),
   );
+};
 
 const withRedemptions = (deps: ReturnType<typeof dependencies>) =>
   Layer.mergeAll(
@@ -337,6 +354,63 @@ describe("Prism capacity from durable run failures", () => {
       assert.deepStrictEqual((yield* resolve()).modelSelection, limited);
     }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
   });
+  // The failure is at 10:01 on 8 October; a week or five hours before its reset lies before that.
+  const weekly = { id: "primary", label: "Weekly", usedPercent: 2, windowDurationMins: 10_080 };
+  const session = { id: "session", label: "Session", usedPercent: 2, windowDurationMins: 300 };
+  it.effect.each([
+    {
+      case: "releases a limit whose weekly window restarted after the failure",
+      windows: [{ ...weekly, resetsAt: "2026-10-15T10:30:00Z" }],
+      released: true,
+    },
+    {
+      case: "holds a limit whose weekly window still runs",
+      windows: [weekly],
+      released: false,
+    },
+    {
+      case: "holds a limit the weekly window may have set when only the session restarted",
+      windows: [weekly, { ...session, resetsAt: "2026-10-08T15:30:00Z" }],
+      released: false,
+    },
+    {
+      case: "holds a limit beyond the reach of the only restarted window",
+      windows: [{ ...session, resetsAt: "2026-10-08T15:30:00Z" }],
+      resetAt: "2026-10-11T12:00:00Z",
+      released: false,
+    },
+  ])("$case", ({ windows, released, ...observed }) => {
+    const deps = dependencies(true, [limited], windows);
+    return Effect.gen(function* () {
+      yield* seed({ ...failure, ...observed });
+      const result = yield* Effect.result(resolve());
+      assert.strictEqual(result._tag, released ? "Success" : "Failure");
+    }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
+  });
+
+  // Claude refills a window without moving its reset time. Its CLI may answer with usage up to an
+  // hour old, so a reading proves a refill only for a failure older than that (10:01 here).
+  it.effect.each([
+    { case: "releases a limit whose window a check shows refilled", used: 0, released: true },
+    { case: "holds a limit whose window a check shows spent", used: 100, released: false },
+    { case: "holds a limit when the usage check fails", used: undefined, released: false },
+    {
+      case: "holds a limit whose room may be a reading from before the failure",
+      used: 99,
+      at: "2026-10-08T11:00:30Z",
+      released: false,
+    },
+  ])("$case", ({ used, released, at = "2026-10-08T11:01:30Z" }) => {
+    const deps = dependencies(true, [limited], weekly, "codex", used);
+    return Effect.gen(function* () {
+      yield* seed();
+      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe(at)));
+      const result = yield* Effect.result(resolve());
+      assert.strictEqual(result._tag, released ? "Success" : "Failure");
+      assert.lengthOf(yield* voided, released ? 1 : 0);
+    }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
+  });
+
   it.effect("a reset redeemed after a failure voids it on that instance only", () => {
     const deps = dependencies(false, [limited]);
     return Effect.gen(function* () {
