@@ -12,12 +12,14 @@ import { Command } from "effect/cli";
 import { ChildProcessSpawner } from "effect/process";
 
 import packageJson from "../../package.json" with { type: "json" };
+import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
 import { browserCommand } from "./browser.ts";
 
 const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
-const BROWSER_ROOT = "/home/me/.t3/tools/chrome-headless-shell";
-const BROWSER = `${BROWSER_ROOT}/linux64/154/chrome-headless-shell`;
+// Fork: setup looks for the pinned Chrome for Testing release the preview browser installs.
+const RELEASE = PreviewBrowser.previewBrowserRelease("linux", "x64")!;
+const BROWSER = `/home/me/.t3/tools/${PreviewBrowser.PREVIEW_BROWSER_DIRECTORY}/${RELEASE.platform}/${RELEASE.version}/${RELEASE.executable}`;
 
 const notFound = (method: string, path: string) =>
   PlatformError.systemError({
@@ -44,10 +46,7 @@ const runSetupAsRoot = (input: {
   if (input.profile !== undefined) {
     files.set(PreviewBrowserHost.APPARMOR_PROFILE_PATH, input.profile);
   }
-  const directories = new Map([
-    [BROWSER_ROOT, ["linux64"]],
-    [`${BROWSER_ROOT}/linux64`, ["154"]],
-  ]);
+  const directories = new Map<string, Array<string>>();
   const commands: Array<string> = [];
   const fileSystem = FileSystem.makeNoop({
     exists: (path) => Effect.succeed(files.has(path)),
@@ -114,6 +113,7 @@ const runSetupAsRoot = (input: {
     };
   }).pipe(
     Effect.provideService(HostProcess.Platform, "linux"),
+    Effect.provideService(HostProcess.Architecture, "x64"),
     Effect.provideService(HostProcess.UserId, 0),
     Effect.provideService(HostProcess.Environment, environment),
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
