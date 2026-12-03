@@ -314,7 +314,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "https://github.com/toolboxmd/chromeria/issues/969",
     "https://github.com/toolboxmd/chromeria/issues/987",
     "https://github.com/toolboxmd/chromeria/issues/1041",
-    "https://github.com/toolboxmd/chromeria/issues/1099"
+    "https://github.com/toolboxmd/chromeria/issues/1099",
+    "https://github.com/toolboxmd/chromeria/issues/1103"
   ],
   "prs": [
     "https://github.com/toolboxmd/t3code/pull/9",
@@ -332,7 +333,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "https://github.com/toolboxmd/chromeria/compare/main...fix/956-html-render-dialog-test-hang",
     "https://github.com/toolboxmd/chromeria/compare/main...fix/963-desktop-cli-shim-flake",
     "https://github.com/toolboxmd/chromeria/pull/988",
-    "https://github.com/toolboxmd/chromeria/compare/main...fix/1099-knip-test-duration"
+    "https://github.com/toolboxmd/chromeria/compare/main...fix/1099-knip-test-duration",
+    "https://github.com/toolboxmd/chromeria/compare/main...fix/1103-ci-test-duration"
   ],
   "newFiles": [
     ".github/workflows/fork.yml",
