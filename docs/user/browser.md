@@ -69,6 +69,7 @@ desktop tabs. It fills only on https pages in the same registrable domain as one
 of the vault item's URIs, so `www.example.com` covers `portal.example.com`.
 An agent on another linked environment can use it only while that link's
 **Browser access** and **Use credential vault** permissions are both on.
+Browser tools mask a password or one-time code it filled in their text results.
 
 ## Defaults and settings
 

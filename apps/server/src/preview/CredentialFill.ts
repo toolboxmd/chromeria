@@ -84,6 +84,59 @@ const originOf = (frame: Frame) => {
   }
 };
 
+const FILLED_PLACEHOLDER = "[filled credential]";
+const HTML_ENTITIES: Readonly<Record<string, ReadonlyArray<string>>> = {
+  "&": ["&amp;"],
+  "<": ["&lt;"],
+  ">": ["&gt;"],
+  '"': ["&quot;"],
+  "'": ["&#39;"],
+};
+
+/** One character as plain text, or as JSON, HTML, a URL or the accessibility tree's YAML writes it. */
+const characterPattern = (character: string) => {
+  const percent = Array.from(
+    new TextEncoder().encode(character),
+    (byte) => `%${byte.toString(16).padStart(2, "0")}`,
+  ).join("");
+  const forms = [
+    percent,
+    percent.toUpperCase(),
+    JSON.stringify(character).slice(1, -1),
+    ...(HTML_ENTITIES[character] ?? []),
+    ...(character === "'" ? ["''"] : []),
+    ...(character === " " ? ["+"] : []),
+    character,
+  ];
+  return `(?:${[...new Set(forms)].map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`;
+};
+
+/** Replaces every filled value in the strings and keys of a JSON-like result. */
+export const maskFilledValues = <A>(result: A, values: Iterable<string>): A => {
+  // Longest first, so a value that contains another one is masked whole.
+  const patterns = [...new Set(values)]
+    .toSorted((left, right) => right.length - left.length)
+    .map((value) => Array.from(value, characterPattern).join(""));
+  if (patterns.length === 0) return result;
+  const filled = new RegExp(patterns.join("|"), "g");
+  const mask = (value: unknown): unknown => {
+    if (typeof value === "string") return value.replace(filled, FILLED_PLACEHOLDER);
+    if (Array.isArray(value)) return value.map(mask);
+    if (typeof value !== "object" || value === null) return value;
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) return value;
+    // A short value can occur in an image's base64 by chance, and masking it would break the image.
+    const image = "data" in value && "width" in value;
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [
+        mask(key),
+        image && key === "data" ? entry : mask(entry),
+      ]),
+    );
+  };
+  return mask(result) as A;
+};
+
 /**
  * Fills one input from the vault. The value is read only after the input's own
  * frame proved to be an https page of the item's sites, and is written only if
@@ -96,6 +149,8 @@ export const fillCredential = async (input: {
   readonly locate: (locator: string) => Locator;
   /** Runs just before the value enters the page, and may refuse. */
   readonly beforeTyping?: () => Promise<void>;
+  /** Collects each typed password or code, for `maskFilledValues`. */
+  readonly filledValues?: Set<string>;
 }): Promise<PreviewAutomationFillCredentialResult> => {
   const { request, tabId } = input;
   const timeout = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -131,8 +186,8 @@ export const fillCredential = async (input: {
     // The page may have navigated or moved the input while the vault answered.
     if (frame.isDetached() || originOf(frame) !== origin || (await handle.ownerFrame()) !== frame)
       throw refused("originMismatch", tabId);
-    // The value is typed and dropped: nothing keeps it after this call.
     await input.beforeTyping?.();
+    if (request.field !== "username") input.filledValues?.add(value);
     try {
       await handle.fill(value, { timeout });
     } catch {

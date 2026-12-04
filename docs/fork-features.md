@@ -3766,11 +3766,12 @@ sources and reasons.
 ```json
 {
   "id": "preview-credential-fill",
-  "purpose": "preview_fill_credential fills a login input in a server browser tab from the environment's rbw vault (credentialVault server setting) after an https and item-origin check, and returns only the outcome; the page stays readable while the agent signs in. Each attempt appends a value-free audit line. Drop when upstream fills credentials without exposing them to agents.",
+  "purpose": "preview_fill_credential fills a login input in a server browser tab from the environment's rbw vault (credentialVault server setting) after an https and item-origin check, and returns only the outcome; later browser results mask the filled password or code; the page stays readable while the agent signs in. Each attempt appends a value-free audit line. Drop when upstream fills credentials without exposing them to agents.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/557",
     "https://github.com/toolboxmd/chromeria/issues/692",
-    "https://github.com/toolboxmd/chromeria/issues/772"
+    "https://github.com/toolboxmd/chromeria/issues/772",
+    "https://github.com/toolboxmd/chromeria/issues/1131"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/561"],
   "newFiles": [
@@ -3790,6 +3791,7 @@ sources and reasons.
   "sharedFiles": [
     "apps/server/package.json",
     "apps/server/src/mcp/toolkits/preview/tools.ts",
+    "apps/server/src/mcp/toolkits/previewControls/handlers.ts",
     "apps/server/src/preview/ServerBrowser.test.ts",
     "apps/server/src/preview/ServerBrowser.ts",
     "apps/server/src/preview/ServerBrowserContexts.ts",

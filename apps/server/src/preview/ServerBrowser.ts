@@ -108,7 +108,7 @@ import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
-import { fillCredential, serverBrowserOnly } from "./CredentialFill.ts";
+import { fillCredential, maskFilledValues, serverBrowserOnly } from "./CredentialFill.ts";
 import { CredentialVault, protocolLoggingEnabled } from "./CredentialVault.ts";
 import { saveSecret, saveSecretServerBrowserOnly } from "./SecretCapture.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
@@ -442,6 +442,8 @@ export class ServerBrowser extends Context.Service<
       input: PreviewWatchReadInput,
       authorizeReader: Effect.Effect<void, OrchestratorMcpFailure, R>,
     ) => Effect.Effect<PreviewWatchReadResult, PreviewWatchError | OrchestratorMcpFailure, R>;
+    /** Masks the passwords and codes filled in the thread's tabs, for results built elsewhere. */
+    readonly maskFilled?: <A>(threadId: string, result: A) => A;
     readonly attachViewer: (input: {
       readonly threadId: string;
       readonly tabId: string;
@@ -613,6 +615,8 @@ interface ServerTab {
   readonly desktop: { readonly close: () => Promise<void> } | null;
   readonly profileId: string | undefined;
   readonly openerTabId: string | undefined;
+  /** Passwords and codes filled here, shared with popups; agent results mask them. */
+  readonly filledValues: Set<string>;
 
   readonly downloads: Array<ServerDownload>;
   fileChooser: {
@@ -1036,7 +1040,10 @@ const make = Effect.gen(function* () {
   const tabAuthorizations = new Map<string, () => Promise<void>>();
   /** Sessions closed while their tab was still opening; the open discards its page. */
   const closedPendingTabs = new Set<string>();
-  const adoptedPages = new Map<string, { readonly page: Page; readonly openerTabId: string }>();
+  const adoptedPages = new Map<
+    string,
+    { readonly page: Page; readonly openerTabId: string; readonly filledValues: Set<string> }
+  >();
   const siteHolds = new SiteHolds();
   // A tab holding its site waits for the person, so no automatic cleanup closes it.
   const mayCloseSettledTab = (tab: ServerTab) =>
@@ -1138,7 +1145,12 @@ const make = Effect.gen(function* () {
       if (!snapshot) {
         throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
       }
-      return createTab(snapshot, tabAuthorizations.get(key) ?? (async () => {}), tab.page.url());
+      return createTab(
+        snapshot,
+        tabAuthorizations.get(key) ?? (async () => {}),
+        tab.page.url(),
+        tab.filledValues,
+      );
     })().finally(() => {
       pendingTabs.delete(key);
       closedPendingTabs.delete(key);
@@ -1666,6 +1678,7 @@ const make = Effect.gen(function* () {
     snapshot: PreviewSessionSnapshot,
     authorize: () => Promise<void>,
     crashedUrl?: string,
+    filledValues = new Set<string>(),
   ): Promise<ServerTab> => {
     await authorize();
     const adopted = adoptedPages.get(tabKey(snapshot.threadId, snapshot.tabId));
@@ -1766,6 +1779,7 @@ const make = Effect.gen(function* () {
         desktop: desktop === null ? null : { close: desktop.close },
         profileId: snapshot.profileId,
         openerTabId: adopted?.openerTabId,
+        filledValues: adopted?.filledValues ?? filledValues,
         downloads: [],
         fileChooser: null,
         dialog: null,
@@ -2681,6 +2695,7 @@ const make = Effect.gen(function* () {
           adoptedPages.set(tabKey(snapshot.threadId, snapshot.tabId), {
             page: popup,
             openerTabId: opener.tabId,
+            filledValues: opener.filledValues,
           }),
       }),
     ).then(
@@ -4396,6 +4411,7 @@ const make = Effect.gen(function* () {
         request: input,
         locate: (locator) => ServerBrowserPage.targetLocator(tab.page, { locator })!,
         beforeTyping: authorize,
+        filledValues: tab.filledValues,
       }),
     );
   };
@@ -4788,6 +4804,14 @@ const make = Effect.gen(function* () {
     return result;
   };
 
+  const filledIn = (threadId: string) =>
+    [...tabs.values()].filter((tab) => tab.threadId === threadId).map((tab) => tab.filledValues);
+  const maskFilled = <A>(result: A, filled: ReadonlyArray<Set<string>>) =>
+    maskFilledValues(
+      result,
+      filled.flatMap((values) => [...values]),
+    );
+
   const handleRequest = Effect.fn("ServerBrowser.handleRequest")(
     function* (connectionId: string, request: PreviewAutomationRequest) {
       if (broker.requestAuthorization === undefined)
@@ -4824,8 +4848,10 @@ const make = Effect.gen(function* () {
         catch: ServerBrowserPage.toOperationError,
       });
     },
-    (effect, connectionId, request) =>
-      effect.pipe(
+    (effect, connectionId, request) => {
+      // A tab that closes during the request can still have its page text in the reply.
+      const filled = filledIn(request.threadId);
+      return effect.pipe(
         Effect.match({
           onSuccess: (result) => ({ ok: true as const, result }),
           onFailure: (error) => ({
@@ -4842,11 +4868,12 @@ const make = Effect.gen(function* () {
             clientId: SERVER_HOST_CLIENT_ID,
             connectionId,
             requestId: request.requestId,
-            ...outcome,
+            ...maskFilled(outcome, [...filled, ...filledIn(request.threadId)]),
           }),
         ),
         Effect.ignore,
-      ),
+      );
+    },
   );
 
   const mirrorManagerEvent = ({ event, authorize = async () => {} }: PreviewManager.ServerEvent) =>
@@ -5748,8 +5775,9 @@ const make = Effect.gen(function* () {
           isWatchReadFailure(cause)
             ? cause
             : new PreviewWatchError({ reason: "subscription_failed" }),
-      });
+      }).pipe(Effect.map((result) => maskFilled(result, filledIn(input.threadId))));
     }),
+    maskFilled: (threadId, result) => maskFilled(result, filledIn(threadId)),
     mirrorResets: Stream.fromPubSub(mirrorResets),
     mirrorCookies: Effect.fn("ServerBrowser.mirrorCookies")((batch) =>
       Effect.tryPromise({
