@@ -122,6 +122,21 @@ export const consumeSlot = Effect.fn("ScheduledTaskChecks.consumeSlot")(function
   `;
 });
 
+/** Shows why a due fire was refused, without consuming its slot; false when it already shows. */
+export const recordRefusedFire = Effect.fn("ScheduledTaskChecks.recordRefusedFire")(function* (
+  task: Pick<ScheduledTask, "id" | "createdAt" | "updatedAt">,
+  message: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql`
+    UPDATE scheduled_tasks SET last_run_status = 'failed', last_run_error = ${message}
+    WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
+      AND updated_at = ${task.updatedAt} AND last_run_error IS NOT ${message}
+    RETURNING task_id
+  `;
+  return rows.length > 0;
+});
+
 /** Whether upstream's row still matches the snapshot a fire read, so it is not acted on stale. */
 export const isCurrentTask = Effect.fn("ScheduledTaskChecks.isCurrentTask")(function* (
   task: Pick<ScheduledTask, "id" | "projectId" | "createdAt" | "updatedAt">,

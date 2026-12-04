@@ -104,7 +104,7 @@ export const CheckedRun = Schema.Struct({
   manualRequestId: Schema.optional(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))),
   id: TrimmedNonEmptyString,
   slot: IsoDateTime,
-  /** The pinned outcome check of an agent run; null when its task had none. */
+  /** The pinned outcome check of an agent run; command runs have none. */
   checkVersion: Schema.NullOr(PositiveInt),
   threadId: Schema.NullOr(ThreadId),
   /** Pinned at the first check from the run's thread workspace. */
@@ -131,7 +131,8 @@ export type CheckedRun = typeof CheckedRun.Type;
 
 /**
  * A fork task's state, one row per upstream task id. `agent` tasks keep their
- * pinned check versions, or none and a role; `command` tasks run `command` and have none.
+ * pinned check versions; one with only a role has none and no runs here, since
+ * upstream runs it. `command` tasks run `command` and have no checks.
  */
 const CheckStateValue = Schema.Struct({
   automationCertificateId: Schema.optionalKey(Schema.String),

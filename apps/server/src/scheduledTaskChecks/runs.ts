@@ -139,7 +139,9 @@ export const listTaskRuns = Effect.fn("ScheduledTaskRuns.list")(
     if (task === undefined) return { runs: [] } satisfies ScheduledTaskListRunsResult;
     const state = (yield* hasCheckStates) ? yield* readCheckState(taskId) : null;
     const drafts =
-      state === null ? yield* messageRunDrafts(taskId, task.created_at) : checkedRunDrafts(state);
+      state === null || state.runs.length === 0
+        ? yield* messageRunDrafts(taskId, task.created_at)
+        : checkedRunDrafts(state);
     const threadIds = [...new Set(drafts.flatMap((run) => run.threadId ?? []))];
     const threads =
       threadIds.length === 0

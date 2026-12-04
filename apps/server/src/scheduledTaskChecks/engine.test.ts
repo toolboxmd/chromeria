@@ -574,45 +574,29 @@ it.effect("a Prism pick selects the model of a new thread only and prefixes its 
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("a role needs no outcome check: its run ends with its work", () =>
+it.effect("a role needs no outcome check, until the task gets one", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
     const h = yield* harness({ role: "picked-model" });
     for (const half of [{ checkCommand: "check" }, { checkReason: "outcome" }]) {
-      const refused = yield* Effect.flip(h.save({ ...half, role: "computer-use" }, null, null));
+      const refused = yield* Effect.flip(h.save({ ...half, role: "computer-use" }));
       assert.include(refused.message, "both checkCommand and checkReason");
     }
+    yield* h.save({ role: "computer-use" });
     const launched = task({ threadId: null });
-    yield* h.save({ role: "computer-use" }, null, null);
-    yield* h.fire("scheduled", NOW, launched);
-    assert.equal(h.sent[0]?.modelSelection?.model, "picked-model");
-    assert.match(h.sent[0]!.text, /KIT\n\nDo the work\n\n/);
-    assert.notInclude(h.sent[0]!.text, "outcome check");
-    // A failed turn continues in its thread; a finished one ends the run.
-    h.set({ ...idle, runError: "provider failed" });
-    yield* h.runs.drive(launched);
-    assert.equal((yield* h.state()).runs[0]?.stage, "retry");
-    yield* TestClock.adjust(30_000);
-    yield* h.runs.drive(launched);
-    assert.equal(h.sent[1]?.kind, "continue");
-    // Nothing judges this run, so its own thread may edit the task.
-    const runThread = (yield* h.state()).runs[0]!.threadId;
-    yield* h.save({ lane: "hard" }, runThread, null);
-    h.set({ runError: null });
-    yield* h.runs.drive(launched);
-    assert.equal((yield* h.state()).runs[0]?.stage, "done");
-    assert.deepEqual(h.checks, []);
-    // Its first check is tested like any new one, and judges later runs.
+    assert.deepEqual(yield* h.decide("scheduled", NOW, launched), {
+      _tag: "upstream",
+      role: { modelSelection: { ...selection, model: "picked-model" }, kitText: "KIT" },
+    });
+    assert.deepEqual((yield* h.state()).runs, []);
+    // Its first check is tested like any new one, and judges the runs after it.
     h.pass(true);
     const check = { checkCommand: "check", checkReason: "outcome" };
-    assert.include((yield* Effect.flip(h.save(check, null, null))).message, "already passes");
+    assert.include((yield* Effect.flip(h.save(check))).message, "already passes");
     h.pass(false);
-    yield* h.save(check, null, null);
-    yield* h.fire("manual", NOW + 60_000, launched);
-    assert.deepEqual(
-      (yield* h.state()).runs.map((run) => run.checkVersion),
-      [null, 1],
-    );
+    yield* h.save(check);
+    assert.equal((yield* h.decide("manual", NOW + 1, launched))._tag, "fork");
+    assert.equal((yield* h.state()).runs[0]?.checkVersion, 1);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
