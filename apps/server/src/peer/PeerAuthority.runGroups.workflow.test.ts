@@ -22,6 +22,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import { descriptorOf, linkTo } from "./PeerLinks.testkit.ts";
@@ -316,14 +317,32 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { a, b, parentId } = yield* pair("rg-late");
+        const stopLookups = new Set<string>();
+        const recordStopLookups = Effect.withTracer(
+          Tracer.make({
+            span: (options) => {
+              const span = new Tracer.NativeSpan(options);
+              const setAttribute = span.attribute.bind(span);
+              span.attribute = (key, value) => {
+                setAttribute(key, value);
+                if (
+                  key === "db.query.text" &&
+                  /FROM orchestration_events[^]*\$\.remoteChild/.test(String(value))
+                )
+                  stopLookups.add(String(value));
+              };
+              return span;
+            },
+          }),
+        );
+        const { a, b, parentId } = yield* pair("rg-late").pipe(recordStopLookups);
         const { groupId, members } = yield* startGroup(a, b, parentId, "rg-late");
         // Unreachable at cancel: each member's Stop is recorded and stays unanswered.
         yield* a.stopConnections;
         const cancel = yield* nativeCall(a, parentId, "task_cancel", {
           taskId: groupId,
           clientRequestId: "rg-late-stop",
-        });
+        }).pipe(recordStopLookups);
         expect(cancel.isError, json(cancel.content)).not.toBe(true);
         for (const task of members)
           expect(
@@ -338,8 +357,10 @@ it.live(
           commandId: CommandId.make("rg-late-lower"),
           runtimeMode: "auto",
         });
-        const reconnected = yield* a.reconnect();
-        yield* Context.get(reconnected.services, RemoteDelegation.RemoteDelegation).start();
+        const reconnected = yield* a.reconnect().pipe(recordStopLookups);
+        yield* Context.get(reconnected.services, RemoteDelegation.RemoteDelegation)
+          .start()
+          .pipe(recordStopLookups);
         for (const task of members)
           yield* recorded(
             a,
@@ -355,6 +376,22 @@ it.live(
           yield* recorded(a, parentId, task.id, (current) => current.result !== null);
         expect((yield* committedWakes(a, parentId, ids(members))).size).toBe(1);
         expect(yield* destinationStops(b)).toBe(0);
+        // A lookup that walks every thread's events can outlive the Stop request on a busy machine.
+        const sql = Context.get(a.database, SqlClient.SqlClient);
+        const wholeLogLookups: Array<string> = [];
+        for (const query of stopLookups) {
+          const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`);
+          if (
+            plan.some(
+              ({ detail }) =>
+                detail.includes("orchestration_events") &&
+                !detail.includes("idx_orchestration_events_agent_stream_sequence (stream_id=?"),
+            )
+          )
+            wholeLogLookups.push(query);
+        }
+        expect(stopLookups.size).toBeGreaterThan(0);
+        expect(wholeLogLookups).toEqual([]);
       }),
     ).pipe(Effect.provide(services)),
 );
