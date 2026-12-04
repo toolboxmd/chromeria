@@ -20848,11 +20848,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : {}),
           });
     const forkPlans = retirementPlan === undefined ? [] : [retirementPlan];
-    if (command.type === "thread.stop" && "forkRetirementStop" in command)
+    if (
+      command.type === "thread.stop" &&
+      "forkRetirementStop" in command &&
+      command.forkRetirementStop.preCommit !== true
+    )
       forkPlans.push(propagatedStopAdmission(command.threadId, command.forkRetirementStop));
     if (
       command.type === "delegated_task.remote.observe" &&
-      command.forkRetirementStop !== undefined
+      command.forkRetirementStop !== undefined &&
+      command.forkRetirementStop.preCommit !== true
     )
       forkPlans.push(propagatedStopAdmission(command.parentThreadId, command.forkRetirementStop));
     if (command.type === "message.dispatch") {
@@ -22183,6 +22188,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* threadDispatch.withLock(
           command.threadId,
           Effect.gen(function* () {
+            // A committed Stop already queued delegated-tasks.stop; do not re-run pre-commit
+            // descendant stops on receipt replay after the thread has been resumed.
+            const existingReceipt = yield* commandReceipts
+              .getByCommandId(command.commandId)
+              .pipe(mapDispatchError(command));
+            if (Option.isSome(existingReceipt)) {
+              yield* replayCommandReceipt(command, existingReceipt.value);
+              return;
+            }
             // Hold intake closed until descendants stop and this thread's Stop commits.
             yield* input.stopDescendants((command) =>
               commandThreadId(command) === input.command.threadId

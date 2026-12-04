@@ -729,7 +729,7 @@ function delegatedTaskRun(
 
 function hasPendingChildRuns(
   childProjection: Pick<OrchestrationV2ThreadProjection, "runs"> &
-    Partial<Pick<OrchestrationV2ThreadProjection, "messages">>,
+    Partial<Pick<OrchestrationV2ThreadProjection, "messages" | "subagents">>,
   delegatedRun: OrchestrationV2Run | undefined,
 ): boolean {
   // Held queued runs wait for the user to resume the child; task_cancel holds them.
@@ -738,12 +738,17 @@ function hasPendingChildRuns(
       .filter((message) => message.notification?.source.kind === "monitor")
       .map((message) => message.runId),
   );
-  return childProjection.runs.some(
-    (run) =>
-      !ThreadManagementService.isTerminalRunStatus(run.status) &&
-      !monitorIds.has(run.id) &&
-      !(run.status === "queued" && run.queueHeld === true) &&
-      (delegatedRun === undefined || run.ordinal > delegatedRun.ordinal),
+  return (
+    childProjection.runs.some(
+      (run) =>
+        !ThreadManagementService.isTerminalRunStatus(run.status) &&
+        !monitorIds.has(run.id) &&
+        !(run.status === "queued" && run.queueHeld === true) &&
+        (delegatedRun === undefined || run.ordinal > delegatedRun.ordinal),
+    ) ||
+    (childProjection.subagents ?? []).some((subagent) =>
+      isOrchestrationV2WorkActive(subagent.status),
+    )
   );
 }
 
@@ -4670,6 +4675,7 @@ const make = Effect.gen(function* () {
                 commandId,
                 reason,
                 remoteDispatch,
+                beforeAncestorStop: true,
               }),
           })
           .pipe(
