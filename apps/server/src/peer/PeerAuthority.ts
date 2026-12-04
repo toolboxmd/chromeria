@@ -26,6 +26,7 @@ import {
 } from "./PeerAuthorityRecord.ts";
 export { ExecutionRecord as Authority, PeerSession } from "./PeerAuthorityRecord.ts";
 import { readStopDescendants } from "../childThreads/stopDescendants.ts";
+import { isThreadRetired } from "../childThreads/retirement.ts";
 import {
   initializePeerEffectAuthority,
   isStopTarget,
@@ -100,6 +101,12 @@ const StopControl = Schema.Struct({
 });
 type StopControl = typeof StopControl.Type;
 type StopValidation = StopControl & { readonly upstream?: StopControl };
+const RetainedSchedule = Schema.Struct({
+  audience: EnvironmentId,
+  resourceId: ScheduledTaskId,
+  certificateId: Schema.String,
+});
+type RetainedSchedule = typeof RetainedSchedule.Type;
 const AutomationCapture = Schema.Struct({
   type: Schema.Literal("capture-automation"),
   envelope: PeerAuthorityEnvelope,
@@ -107,6 +114,7 @@ const AutomationCapture = Schema.Struct({
   audience: EnvironmentId,
   binding: Automation.AutomationBinding,
   remaining: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 16 })),
+  retainedSchedule: Schema.optional(RetainedSchedule),
 });
 type AutomationCapture = typeof AutomationCapture.Type;
 const LegacyAutomationCapture = Schema.Struct({
@@ -124,6 +132,7 @@ const Validation = Schema.Struct({
   type: Schema.Literal("validate"),
   envelope: PeerAuthorityEnvelope,
   stop: Schema.optional(StopControl),
+  retainedSchedule: Schema.optional(RetainedSchedule),
 });
 const ReturnNotice = Schema.Struct({
   type: Schema.Literal("return"),
@@ -216,6 +225,11 @@ const vaultGrantOff =
 /** Link sessions whose grants an authority walk read; only `authorizeVault` collects them. */
 class GrantReads extends Context.Reference<Set<string> | undefined>(
   "t3/peer/PeerAuthority/GrantReads",
+  { defaultValue: () => undefined },
+) {}
+/** Set only while revalidating or recapturing contributors of an accepted schedule being edited. */
+class RetainedScheduleContext extends Context.Reference<RetainedSchedule | undefined>(
+  "t3/peer/PeerAuthority/RetainedSchedule",
   { defaultValue: () => undefined },
 ) {}
 const unavailable = () =>
@@ -989,6 +1003,43 @@ const make = Effect.gen(function* () {
       }
       return Object.assign(covered, { executions });
     });
+  const hasLiveRetainedScheduleObligation = Effect.fn(
+    "PeerAuthority.hasLiveRetainedScheduleObligation",
+  )(function* (record: InteractiveAuthority, retained: RetainedSchedule) {
+    const now = yield* Clock.currentTimeMillis;
+    const obligation = yield* sql<{
+      dependency_id: string;
+    }>`SELECT dependency_id FROM fork_automation_obligations
+      WHERE originating = 1
+        AND pending = 0
+        AND ack_json IS NULL
+        AND (expires_at IS NULL OR expires_at > ${now})
+        AND next_environment_id = ${record.peer.environmentId}
+        AND next_generation = ${record.peer.generation}
+        AND json_extract(dependency_json, '$.sourceEnvironmentId') = ${here}
+        AND json_extract(dependency_json, '$.destinationEnvironmentId') = ${retained.audience}
+        AND json_extract(dependency_json, '$.certificateId') = ${retained.certificateId}
+        AND json_extract(dependency_json, '$.recordId') = ${record.id}
+        AND json_extract(dependency_json, '$.resourceId') = ${retained.resourceId}
+        AND json_extract(dependency_json, '$.grantGeneration') = ${record.peer.generation}
+      LIMIT 1`.pipe(Effect.mapError(unavailable));
+    return obligation.length === 1;
+  });
+  const hasLiveRetainedScheduleContributor = Effect.fn(
+    "PeerAuthority.hasLiveRetainedScheduleContributor",
+  )(function* (
+    record: InteractiveAuthority,
+    thread: OrchestrationV2ThreadShell,
+    retained: RetainedSchedule,
+  ) {
+    if (record.originRunId === null || thread.archivedAt !== null) return false;
+    if (!(yield* hasLiveRetainedScheduleObligation(record, retained))) return false;
+    const retired = yield* isThreadRetired(thread.id).pipe(
+      Effect.provideService(ProjectionStore.ProjectionStoreV2, threads),
+      Effect.mapError(unavailable),
+    );
+    return !retired;
+  });
   const validate: (
     record: ExecutionRecord,
     stop?: StopValidation,
@@ -1248,6 +1299,7 @@ const make = Effect.gen(function* () {
       if (!("envelope" in record)) return yield* denied("Invalid local authority context.");
       if (record.sessionId !== null) {
         const current = yield* grant(record.sessionId);
+        const retainedSchedule = yield* RetainedScheduleContext;
         const upstream = yield* ask(record.sessionId, {
           id: `validate:${record.id}:${yield* crypto.uuidV4().pipe(Effect.orDie)}`,
           body: {
@@ -1264,6 +1316,7 @@ const make = Effect.gen(function* () {
                     ...(stop.reason === undefined ? {} : { reason: stop.reason }),
                   },
                 }),
+            ...(retainedSchedule === undefined ? {} : { retainedSchedule }),
           },
         });
         return intersect(
@@ -1331,7 +1384,11 @@ const make = Effect.gen(function* () {
           thread.activeRunId !== record.originRunId ||
           thread.archivedAt !== null)
       ) {
-        return yield* denied("The originating run is no longer active.");
+        const retained = yield* RetainedScheduleContext;
+        const retainedLive =
+          retained !== undefined &&
+          (yield* hasLiveRetainedScheduleContributor(record, thread, retained));
+        if (!retainedLive) return yield* denied("The originating run is no longer active.");
       }
       const current = {
         ...record.ceiling,
@@ -2270,14 +2327,14 @@ const make = Effect.gen(function* () {
     covered ? { kind: "automation-birth", sessionId } : sessionId;
   const captureLegacy: (
     owner: Automation.LegacyContributor,
-    input: Omit<AutomationCapture, "type" | "envelope">,
+    input: Omit<AutomationCapture, "type" | "envelope" | "retainedSchedule">,
     relay?: { readonly environmentId: EnvironmentId; readonly generation: string },
     birthFacts?: BirthFacts,
   ) => Effect.Effect<Automation.AcceptedGraph, OrchestratorMcpFailure> = Effect.fn(
     "PeerAuthority.captureLegacy",
   )(function* (
     owner: Automation.LegacyContributor,
-    input: Omit<AutomationCapture, "type" | "envelope">,
+    input: Omit<AutomationCapture, "type" | "envelope" | "retainedSchedule">,
     relay?: { readonly environmentId: EnvironmentId; readonly generation: string },
     birthFacts: BirthFacts = noBirthFacts(),
   ) {
@@ -2353,7 +2410,7 @@ const make = Effect.gen(function* () {
   });
   const captureRecord: (
     record: ExecutionRecord,
-    input: Omit<AutomationCapture, "type" | "envelope">,
+    input: Omit<AutomationCapture, "type" | "envelope" | "retainedSchedule">,
     ancestors?: ReadonlySet<string>,
     relay?: { readonly environmentId: EnvironmentId; readonly generation: string },
     replacements?: ReadonlyMap<string, Automation.AutomationCertificate>,
@@ -2362,7 +2419,7 @@ const make = Effect.gen(function* () {
     "PeerAuthority.captureRecord",
   )(function* (
     record: ExecutionRecord,
-    input: Omit<AutomationCapture, "type" | "envelope">,
+    input: Omit<AutomationCapture, "type" | "envelope" | "retainedSchedule">,
     ancestors: ReadonlySet<string> = new Set(),
     relay?: { readonly environmentId: EnvironmentId; readonly generation: string },
     replacements: ReadonlyMap<string, Automation.AutomationCertificate> = new Map(),
@@ -2471,6 +2528,7 @@ const make = Effect.gen(function* () {
             Effect.mapError(unavailable),
             Effect.tap(() => (relay === undefined ? Effect.void : wakeDisables)),
           );
+        const retainedSchedule = yield* RetainedScheduleContext;
         const upstream = yield* decodeAcceptedGraph(
           yield* ask(record.sessionId, {
             id: `capture:${input.certificateId}:${record.id}:${yield* crypto.uuidV4().pipe(Effect.orDie)}`,
@@ -2479,6 +2537,7 @@ const make = Effect.gen(function* () {
               envelope: record.envelope,
               ...input,
               remaining: input.remaining - 1,
+              ...(retainedSchedule === undefined ? {} : { retainedSchedule }),
             },
           }),
         ).pipe(Effect.mapError(unavailable));
@@ -2570,8 +2629,11 @@ const make = Effect.gen(function* () {
       Effect.mapError(unavailable),
     );
     const targetThreadId = binding.kind === "spectrum" ? binding.callerThreadId : binding.threadId;
-    const roots: ExecutionRecord[] = [];
-    if (scope?.authority !== undefined) roots.push(yield* read(scope.authority.id));
+    const roots: Array<{
+      readonly record: ExecutionRecord;
+      readonly retained?: RetainedSchedule;
+    }> = [];
+    if (scope?.authority !== undefined) roots.push({ record: yield* read(scope.authority.id) });
     const targetOwner = targetThreadId === null ? undefined : yield* forThread(targetThreadId);
     const currentSchedule =
       binding.kind === "schedule"
@@ -2579,6 +2641,7 @@ const make = Effect.gen(function* () {
         : Option.none<Automation.AutomationCertificate>();
     const retainedLegacy: Automation.AcceptedGraph["legacy"][number][] = [];
     let existingSchedule: ResourceBinding | undefined;
+    let retainedSchedule: RetainedSchedule | undefined;
     if (binding.kind === "schedule") {
       const found =
         yield* sql`SELECT task_id FROM scheduled_tasks WHERE task_id=${binding.resourceId}`.pipe(
@@ -2591,7 +2654,23 @@ const make = Effect.gen(function* () {
         });
       const previous = currentSchedule;
       if (Option.isSome(previous)) {
-        for (const id of previous.value.recordIds) roots.push(yield* read(id));
+        yield* automation.birth(previous.value.id);
+        if (
+          previous.value.audience === here &&
+          previous.value.binding.kind === "schedule" &&
+          previous.value.binding.resourceId === binding.resourceId
+        ) {
+          retainedSchedule = {
+            audience: here,
+            resourceId: ScheduledTaskId.make(binding.resourceId),
+            certificateId: previous.value.id,
+          };
+        }
+        for (const id of previous.value.recordIds)
+          roots.push({
+            record: yield* read(id),
+            ...(retainedSchedule === undefined ? {} : { retained: retainedSchedule }),
+          });
         retainedLegacy.push(
           ...previous.value.graph.legacy.filter((owner) => owner.environmentId === here),
         );
@@ -2652,7 +2731,9 @@ const make = Effect.gen(function* () {
             record.kind === "automation-execution" &&
             record.certificateId === previous.id
           ) {
-            yield* validate(record, undefined, undefined, "interactive");
+            yield* validate(record, undefined, undefined, "interactive").pipe(
+              Effect.provideService(RetainedScheduleContext, retainedSchedule),
+            );
             const birth = {
               ...record,
               kind: "automation-birth" as const,
@@ -2694,8 +2775,11 @@ const make = Effect.gen(function* () {
           yield* save(narrowed);
           return narrowed;
         });
-        roots.push(yield* retainTarget(targetOwner, new Set()));
-      } else roots.push(targetOwner);
+        roots.push({
+          record: yield* retainTarget(targetOwner, new Set()),
+          ...(retainedSchedule === undefined ? {} : { retained: retainedSchedule }),
+        });
+      } else roots.push({ record: targetOwner });
     }
     const replacements = new Map<string, Automation.AutomationCertificate>();
     if (binding.kind === "spectrum" && binding.workflowGeneration > 0) {
@@ -2760,7 +2844,7 @@ const make = Effect.gen(function* () {
         }
         for (const threadId of [binding.threadId, ...binding.memberThreadIds]) {
           const birth = yield* permanentForThread(threadId);
-          if (birth !== undefined) roots.push(birth);
+          if (birth !== undefined) roots.push({ record: birth });
         }
       }
     }
@@ -2768,23 +2852,29 @@ const make = Effect.gen(function* () {
     const input = { certificateId: id, audience: here, binding, remaining: 16 };
     let ceiling = limits;
     const graphs: Automation.AcceptedGraph[] = [];
-    for (const root of roots) {
-      const live = yield* validate(root, undefined, undefined, "interactive", replacements);
+    for (const { record: root, retained } of roots) {
+      const scoped = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        retained === undefined
+          ? effect
+          : Effect.provideService(effect, RetainedScheduleContext, retained);
+      const live = yield* scoped(validate(root, undefined, undefined, "interactive", replacements));
       ceiling = intersect(ceiling, live);
       if (existingSchedule !== undefined)
-        yield* checkResource(root, live, existingSchedule, undefined, emptyCoverage());
+        yield* scoped(checkResource(root, live, existingSchedule, undefined, emptyCoverage()));
       if (
         targetThreadId !== null &&
         !("certificateId" in root && replacements.has(root.certificateId))
       )
-        yield* checkResource(
-          root,
-          live,
-          yield* loadResource({ type: "thread", threadId: targetThreadId }),
-          undefined,
-          emptyCoverage(),
+        yield* scoped(
+          checkResource(
+            root,
+            live,
+            yield* loadResource({ type: "thread", threadId: targetThreadId }),
+            undefined,
+            emptyCoverage(),
+          ),
         );
-      graphs.push(yield* captureRecord(root, input, new Set(), undefined, replacements));
+      graphs.push(yield* scoped(captureRecord(root, input, new Set(), undefined, replacements)));
     }
     if (
       scope?.client?.linked === true &&
@@ -2905,7 +2995,7 @@ const make = Effect.gen(function* () {
         id,
         audience: here,
         binding,
-        recordIds: [...new Set(roots.map((root) => root.id))],
+        recordIds: [...new Set(roots.map(({ record }) => record.id))],
         graph,
         ceiling,
         ...(scope === undefined ? {} : { namespace: requestNamespace(scope) }),
@@ -2983,7 +3073,15 @@ const make = Effect.gen(function* () {
         return { dependency, expiresAt };
       }
       if (frame.body.type === "capture-automation") {
-        const { certificateId, audience, binding, remaining, envelope } = frame.body;
+        const { certificateId, audience, binding, remaining, envelope, retainedSchedule } =
+          frame.body;
+        if (
+          retainedSchedule !== undefined &&
+          (binding.kind !== "schedule" ||
+            retainedSchedule.audience !== audience ||
+            retainedSchedule.resourceId !== binding.resourceId)
+        )
+          return yield* denied("The retained schedule authority belongs to another automation.");
         const input = { certificateId, audience, binding, remaining };
         const record = yield* readInteractive(envelope.recordId);
         if (
@@ -2994,7 +3092,14 @@ const make = Effect.gen(function* () {
         )
           return yield* denied("The automation capture belongs to another action or link.");
         const next = { environmentId: peer, generation };
-        const graph = yield* captureRecord(record, input, new Set(), next);
+        const verifiedRetained =
+          retainedSchedule !== undefined &&
+          (yield* hasLiveRetainedScheduleObligation(record, retainedSchedule))
+            ? retainedSchedule
+            : undefined;
+        const graph = yield* captureRecord(record, input, new Set(), next).pipe(
+          Effect.provideService(RetainedScheduleContext, verifiedRetained),
+        );
         const dependency: Automation.AutomationDependency = {
           sourceEnvironmentId: here,
           destinationEnvironmentId: input.audience,
@@ -3239,7 +3344,14 @@ const make = Effect.gen(function* () {
           }
           return ceiling;
         }
-        return yield* validate(record, undefined, undefined, "interactive");
+        const verifiedRetained =
+          frame.body.retainedSchedule !== undefined &&
+          (yield* hasLiveRetainedScheduleObligation(record, frame.body.retainedSchedule))
+            ? frame.body.retainedSchedule
+            : undefined;
+        return yield* validate(record, undefined, undefined, "interactive").pipe(
+          Effect.provideService(RetainedScheduleContext, verifiedRetained),
+        );
       }
       const input = frame.body;
       const rows = yield* sql<{
