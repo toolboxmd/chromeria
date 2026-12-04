@@ -9,7 +9,11 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { ExecutionRecord as Authority, conjunction } from "./PeerAuthorityRecord.ts";
+import {
+  ExecutionRecord as Authority,
+  conjunction,
+  type Constraint,
+} from "./PeerAuthorityRecord.ts";
 import type { PendingOrchestrationEffectV2 } from "../orchestration-v2/EffectOutbox.ts";
 
 /** Set only by authenticated tool intake. The event sink persists it with the accepted input. */
@@ -27,6 +31,7 @@ export const PeerAcceptedAutomation = Context.Reference<string | undefined>(
 export class NativeAuthorityValidation extends Context.Service<
   NativeAuthorityValidation,
   {
+    /** `threadIds` starts with the command's own thread. */
     readonly preflight: (
       ownerIds: ReadonlyArray<string>,
       threadIds: ReadonlyArray<ThreadId>,
@@ -93,6 +98,23 @@ export const initializePeerEffectAuthority = Effect.gen(function* () {
 const decodeRecord = Schema.decodeUnknownEffect(Schema.fromJsonString(Authority));
 const json = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const encodeRecord = Schema.encodeSync(Schema.fromJsonString(Authority));
+
+/** A subagent can start below the task after its Stop was authorized, so its lineage counts too. */
+export const isStopTarget = Effect.fn("peerEffectAuthority.isStopTarget")(function* (
+  stop: Extract<typeof Constraint.Type, { readonly type: "task-stop" }>,
+  threadId: ThreadId,
+) {
+  if (stop.targets.some((target) => target.threadId === threadId)) return true;
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql`WITH RECURSIVE lineage(id) AS (
+      SELECT ${threadId}
+      UNION
+      SELECT json_extract(thread.payload_json, '$.lineage.parentThreadId')
+      FROM lineage JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = lineage.id
+      WHERE json_extract(thread.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+    ) SELECT 1 FROM lineage WHERE id = ${stop.pair.childThreadId}`;
+  return rows.length > 0;
+});
 
 export const recordPeerEffectAuthority = Effect.fn("peerEffectAuthority.recordPeerEffectAuthority")(
   function* (
@@ -221,7 +243,7 @@ export const recordPeerEffectAuthority = Effect.fn("peerEffectAuthority.recordPe
               "provider-session.detach",
               "delegated-tasks.stop",
             ].includes(effect.request.type) ||
-            !owner.context.targets.some((target) => target.threadId === effect.threadId)
+            !(yield* isStopTarget(owner.context, effect.threadId))
           )
             return yield* Effect.die(
               new Error(
@@ -236,7 +258,7 @@ export const recordPeerEffectAuthority = Effect.fn("peerEffectAuthority.recordPe
         ) {
           if (
             owner.context?.type === "task-stop" &&
-            !owner.context.targets.some((target) => target.threadId === event.threadId)
+            !(yield* isStopTarget(owner.context, event.threadId))
           )
             return yield* Effect.die(
               new Error("A stop obligation cannot own an unrelated source intent"),
