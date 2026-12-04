@@ -7,10 +7,12 @@ import {
   type ServerProvider,
   type ProviderOptionSelection,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as Database from "../persistence/Sqlite.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -828,6 +830,12 @@ describe("Codex on credits", () => {
     readonly patch?: (p: ServerProvider) => ServerProvider;
     readonly useCredits?: boolean;
     readonly colors?: ReadonlyArray<string>;
+    readonly at?: string;
+    readonly recordedFailure?: {
+      readonly runId: string;
+      readonly failedAt: string;
+      readonly resetAt: string;
+    };
     readonly drive?: (
       resolve: Resolve,
       started: Deferred.Deferred<void>,
@@ -837,6 +845,30 @@ describe("Codex on credits", () => {
     let reads = 0;
     const started = yield* Deferred.make<void>();
     const outcomes = yield* Effect.gen(function* () {
+      if (input.at) yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe(input.at)));
+      if (input.recordedFailure) {
+        const sql = yield* SqlClient.SqlClient;
+        const { runId, failedAt, resetAt } = input.recordedFailure;
+        const payload = JSON.stringify({
+          failure: {
+            class: "usage_limit",
+            code: "rate_limit",
+            message: "Subscription exhausted",
+            retryable: true,
+            resetAt,
+          },
+        });
+        yield* sql`INSERT INTO orchestration_v2_projection_runs (
+            run_id, thread_id, ordinal, provider, provider_instance_id, status, requested_at, completed_at, payload_json
+          ) VALUES (
+            ${runId}, 'thread:credits', 1, 'codex', ${instanceId}, 'failed', ${failedAt}, ${failedAt}, '{"rootNodeId":null}'
+          )`;
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items (
+            turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
+          ) VALUES (
+            ${`error:${runId}`}, 'thread:credits', ${runId}, NULL, 1, 'error', 'failed', ${failedAt}, ${payload}
+          )`;
+      }
       yield* registerCodexCreditRead(
         instanceId,
         Effect.suspend(() => {
@@ -857,31 +889,30 @@ describe("Codex on credits", () => {
       Effect.scoped,
       Effect.provideService(CodexCreditReads, new Map()),
       Effect.provide(
-        Prism.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              registry([
-                (input.patch ?? ((value) => value))({
-                  ...p,
-                  usageLimits: { checkedAt: "2026-11-26T00:00:00Z", windows: [weekly] },
-                }),
-              ]),
-              Settings.layerTest({
-                prismRoles: {
-                  reviewer: {
-                    models: (input.colors ?? ["configured"]).map((model) => ({
-                      instanceId,
-                      model,
-                    })),
-                  },
-                },
-                ...(input.useCredits === undefined
-                  ? {}
-                  : { prismUseCredits: { [instanceId]: input.useCredits } }),
+        (() => {
+          const deps = Layer.mergeAll(
+            registry([
+              (input.patch ?? ((value) => value))({
+                ...p,
+                usageLimits: { checkedAt: "2026-11-26T00:00:00Z", windows: [weekly] },
               }),
-            ),
-          ),
-        ),
+            ]),
+            Settings.layerTest({
+              prismRoles: {
+                reviewer: {
+                  models: (input.colors ?? ["configured"]).map((model) => ({
+                    instanceId,
+                    model,
+                  })),
+                },
+              },
+              ...(input.useCredits === undefined
+                ? {}
+                : { prismUseCredits: { [instanceId]: input.useCredits } }),
+            }),
+          );
+          return Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)));
+        })(),
       ),
     );
     return { outcomes, reads };
@@ -1144,6 +1175,137 @@ describe("Codex on credits", () => {
         outcomes: [skippedFor("the account has no credits", ["configured", "second"])],
         reads: 1,
       });
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "Use credits off skips without blaming a recent failure",
+      at: "2026-11-26T10:30:00Z",
+      recordedFailure: {
+        runId: "run:recent",
+        failedAt: "2026-11-26T10:00:00Z",
+        resetAt: "2026-12-01T00:00:00Z",
+      },
+      useCredits: false,
+      read: Effect.succeed(native({ credits: spendable })),
+      expected: skippedFor("Use credits is off for this instance"),
+      reads: 0,
+    },
+    {
+      name: "Use credits off stays skipped after the failure cools down",
+      at: "2026-11-26T11:30:00Z",
+      recordedFailure: {
+        runId: "run:old",
+        failedAt: "2026-11-26T10:00:00Z",
+        resetAt: "2026-12-01T00:00:00Z",
+      },
+      useCredits: false,
+      read: Effect.succeed(native({ credits: spendable })),
+      expected: skippedFor("Use credits is off for this instance"),
+      reads: 0,
+    },
+    {
+      name: "no credits stays skipped after the failure cools down",
+      at: "2026-11-26T11:30:00Z",
+      recordedFailure: {
+        runId: "run:old",
+        failedAt: "2026-11-26T10:00:00Z",
+        resetAt: "2026-12-01T00:00:00Z",
+      },
+      read: Effect.succeed(native({ credits: { hasCredits: false, unlimited: false } })),
+      expected: skippedFor("the account has no credits"),
+      reads: 1,
+    },
+    {
+      name: "a spent monthly credit cap stays skipped after the failure cools down",
+      at: "2026-11-26T11:30:00Z",
+      recordedFailure: {
+        runId: "run:old",
+        failedAt: "2026-11-26T10:00:00Z",
+        resetAt: "2026-12-01T00:00:00Z",
+      },
+      patch: (p: ServerProvider) => ({
+        ...p,
+        usageLimits: {
+          checkedAt: "2026-11-26T00:00:00Z",
+          windows: [
+            weekly,
+            {
+              ...weekly,
+              id: "individual",
+              kind: "monthly" as const,
+              label: "Monthly credit limit",
+            },
+          ],
+        },
+      }),
+      read: Effect.succeed(native({ credits: spendable })),
+      expected: skippedFor("the monthly credit cap is spent until 2026-12-01T00:00:00Z"),
+      reads: 0,
+    },
+    {
+      name: "a proxy route stays skipped after the failure cools down",
+      at: "2026-11-26T11:30:00Z",
+      recordedFailure: {
+        runId: "run:old",
+        failedAt: "2026-11-26T10:00:00Z",
+        resetAt: "2026-12-01T00:00:00Z",
+      },
+      patch: (p: ServerProvider) => ({
+        ...p,
+        usageLimits: {
+          checkedAt: "2026-11-26T00:00:00Z",
+          windows: [weekly],
+          unavailable: { reason: "unsupported" as const },
+        },
+      }),
+      read: Effect.succeed(native({ credits: spendable })),
+      expected: skippedFor("its route does not spend the Codex account's own quota"),
+      reads: 0,
+    },
+    {
+      name: "unparseable failure timestamp fails closed until resetAt",
+      at: "2026-11-26T11:30:00Z",
+      recordedFailure: {
+        runId: "run:bad-time",
+        failedAt: "not-a-timestamp",
+        resetAt: "2026-12-01T00:00:00Z",
+      },
+      read: Effect.succeed(native({ credits: spendable })),
+      expected: skippedFor(
+        "run run:bad-time hit a usage limit at not-a-timestamp, blocking credit checks until 2026-12-01T00:00:00Z",
+      ),
+      reads: 0,
+    },
+    {
+      name: "two Colors on one instance share a failure cooldown with no read",
+      at: "2026-11-26T10:30:00Z",
+      recordedFailure: {
+        runId: "run:recent",
+        failedAt: "2026-11-26T10:00:00Z",
+        resetAt: "2026-12-01T00:00:00Z",
+      },
+      patch: withSecondModel,
+      colors: ["configured", "second"],
+      read: Effect.succeed(native({ credits: spendable })),
+      expected: skippedFor(
+        "run run:recent hit a usage limit at 2026-11-26T10:00:00Z, blocking credit checks until 2026-11-26T11:00:00.000Z",
+        ["configured", "second"],
+      ),
+      reads: 0,
+    },
+  ])("$name", ({ at, recordedFailure, useCredits, patch, colors, read, expected, reads }) =>
+    Effect.gen(function* () {
+      const result = yield* resolveOnCredits({
+        at,
+        recordedFailure,
+        read: () => read,
+        ...(useCredits === undefined ? {} : { useCredits }),
+        ...(patch ? { patch } : {}),
+        ...(colors ? { colors } : {}),
+      });
+      assert.deepStrictEqual(result, { outcomes: [expected], reads });
     }),
   );
 

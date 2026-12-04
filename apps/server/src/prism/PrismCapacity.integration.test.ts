@@ -7,6 +7,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
+  RunId,
   TurnItemId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderFailure,
@@ -259,11 +260,183 @@ describe("Prism capacity from durable run failures", () => {
     },
   );
 
-  it.effect("keeps a recorded limit even when Codex credits could pay", () => {
-    const deps = dependencies();
+  const seedExtraFailure = Effect.fn("capacityTest.seedExtraFailure")(function* (input: {
+    readonly runId: string;
+    readonly failedAt: string;
+    readonly resetAt: string;
+    readonly ordinal: number;
+  }) {
+    const at = DateTime.makeUnsafe(input.failedAt);
+    const run = {
+      ...recoveryRun,
+      id: RunId.make(input.runId),
+      ordinal: input.ordinal,
+      providerThreadId,
+      requestedAt: at,
+      startedAt: at,
+      completedAt: at,
+    };
+    const error = {
+      ...(errorFor(run) as Extract<OrchestrationV2TurnItem, { type: "error" }>),
+      updatedAt: at,
+      failure: { ...failure, resetAt: input.resetAt },
+    };
+    yield* (yield* EventSink.EventSinkV2).commitCommand({
+      commandId: CommandId.make(`capacity:extra:${input.runId}`),
+      commandType: "fixture",
+      threadId: run.threadId,
+      acceptedAt: at,
+      events: [
+        {
+          id: EventId.make(`capacity:run:${input.runId}`),
+          threadId: run.threadId,
+          occurredAt: at,
+          type: "run.created",
+          payload: run,
+        },
+        {
+          id: EventId.make(`capacity:error:${input.runId}`),
+          threadId: run.threadId,
+          occurredAt: at,
+          type: "turn-item.updated",
+          payload: error,
+        },
+      ],
+      effects: [],
+    });
+  });
+
+  it.effect(
+    "holds Codex credits for an hour after a failure, then checks again and bounds retries",
+    () => {
+      const spentWeekly = {
+        id: "secondary",
+        kind: "weekly" as const,
+        label: "Weekly",
+        usedPercent: 100,
+        windowDurationMins: 10_080,
+      };
+      const deps = dependencies(true, [limited], spentWeekly);
+      let reads = 0;
+      return Effect.gen(function* () {
+        yield* seed();
+        yield* registerCodexCreditRead(
+          limited.instanceId,
+          Effect.sync(() => {
+            reads++;
+            return {
+              route: "native" as const,
+              rateLimits: { credits: { hasCredits: true, unlimited: false } },
+            };
+          }),
+        );
+        const before = yield* Effect.flip(resolve());
+        assert.strictEqual(
+          before.message,
+          "No eligible model with usage headroom for this Prism role and lane. Skipped: " +
+            "codex/fixed: Weekly usage window is exhausted until 2026-10-08T12:00:00Z; " +
+            "credits cannot cover it: run run:original hit a usage limit at 2026-10-08T10:01:00.000Z, " +
+            "blocking credit checks until 2026-10-08T11:01:00.000Z.",
+        );
+        assert.strictEqual(reads, 0);
+
+        yield* TestClock.setTime(
+          DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-08T11:00:59.999Z")),
+        );
+        assert.strictEqual((yield* Effect.flip(resolve())).code, "provider_unavailable");
+        assert.strictEqual(reads, 0);
+
+        yield* TestClock.setTime(
+          DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-08T11:01:00.000Z")),
+        );
+        assert.deepStrictEqual((yield* resolve()).modelSelection, limited);
+        assert.strictEqual(reads, 1);
+        assert.deepStrictEqual(yield* voided, []);
+
+        // A retry that hits the limit again restarts the cooldown and stops further reads.
+        yield* seedExtraFailure({
+          runId: "run:retry",
+          failedAt: "2026-10-08T11:02:00Z",
+          resetAt: "2026-10-08T14:00:00Z",
+          ordinal: 2,
+        });
+        yield* TestClock.setTime(
+          DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-08T11:03:00Z")),
+        );
+        const afterRetry = yield* Effect.flip(resolve());
+        assert.strictEqual(
+          afterRetry.message,
+          "No eligible model with usage headroom for this Prism role and lane. Skipped: " +
+            "codex/fixed: Weekly usage window is exhausted until 2026-10-08T12:00:00Z; " +
+            "credits cannot cover it: run run:retry hit a usage limit at 2026-10-08T11:02:00.000Z, " +
+            "blocking credit checks until 2026-10-08T12:02:00.000Z.",
+        );
+        assert.strictEqual(reads, 1);
+      }).pipe(
+        Effect.scoped,
+        Effect.provideService(CodexCreditReads, new Map()),
+        Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))),
+      );
+    },
+  );
+
+  it.effect.each([
+    {
+      case: "names the earlier reset time when it arrives before the hour ends",
+      observed: { ...failure, resetAt: "2026-10-08T10:30:00Z" },
+      at: "2026-10-08T10:15:00Z",
+      staleWindow: true,
+      expected:
+        "codex/fixed: Weekly usage window is exhausted until 2026-10-08T12:00:00Z; " +
+        "credits cannot cover it: run run:original hit a usage limit at 2026-10-08T10:01:00.000Z, " +
+        "blocking credit checks until 2026-10-08T10:30:00Z.",
+    },
+    {
+      case: "keeps the failure that blocks credits longest when a newer failure expires sooner",
+      observed: { ...failure, resetAt: "2026-10-08T14:00:00Z" },
+      extra: {
+        runId: "run:short",
+        failedAt: "2026-10-08T10:10:00Z",
+        resetAt: "2026-10-08T10:20:00Z",
+        ordinal: 2,
+      },
+      at: "2026-10-08T10:15:00Z",
+      staleWindow: true,
+      expected:
+        "codex/fixed: Weekly usage window is exhausted until 2026-10-08T12:00:00Z; " +
+        "credits cannot cover it: run run:original hit a usage limit at 2026-10-08T10:01:00.000Z, " +
+        "blocking credit checks until 2026-10-08T11:01:00.000Z.",
+    },
+    {
+      case: "holds the block when the clock steps back before the failure",
+      observed: failure,
+      at: "2026-10-08T09:50:00Z",
+      staleWindow: true,
+      expected:
+        "codex/fixed: Weekly usage window is exhausted until 2026-10-08T12:00:00Z; " +
+        "credits cannot cover it: run run:original hit a usage limit at 2026-10-08T10:01:00.000Z, " +
+        "blocking credit checks until 2026-10-08T11:01:00.000Z.",
+    },
+    {
+      case: "checks credits after an hour even without a usage snapshot",
+      observed: failure,
+      at: "2026-10-08T11:01:00Z",
+      staleWindow: false,
+      admitted: true,
+    },
+  ])("$case", ({ observed, extra, at, staleWindow, expected, admitted }) => {
+    const spentWeekly = {
+      id: "secondary",
+      kind: "weekly" as const,
+      label: "Weekly",
+      usedPercent: 100,
+      windowDurationMins: 10_080,
+    };
+    const deps = dependencies(staleWindow, [limited], spentWeekly);
     let reads = 0;
     return Effect.gen(function* () {
-      yield* seed();
+      yield* seed(observed);
+      if (extra) yield* seedExtraFailure(extra);
       yield* registerCodexCreditRead(
         limited.instanceId,
         Effect.sync(() => {
@@ -274,8 +447,18 @@ describe("Prism capacity from durable run failures", () => {
           };
         }),
       );
-      assert.deepStrictEqual((yield* resolve()).modelSelection, spare);
-      assert.strictEqual(reads, 0);
+      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe(at)));
+      if (admitted) {
+        assert.deepStrictEqual((yield* resolve()).modelSelection, limited);
+        assert.strictEqual(reads, 1);
+      } else {
+        const error = yield* Effect.flip(resolve());
+        assert.strictEqual(
+          error.message,
+          `No eligible model with usage headroom for this Prism role and lane. Skipped: ${expected}`,
+        );
+        assert.strictEqual(reads, 0);
+      }
     }).pipe(
       Effect.scoped,
       Effect.provideService(CodexCreditReads, new Map()),

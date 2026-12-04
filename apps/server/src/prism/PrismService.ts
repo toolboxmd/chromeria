@@ -346,17 +346,15 @@ const make = Effect.gen(function* () {
         }
         const block = usageBlock(provider, failures, now, candidate.model);
         if (block !== undefined) {
-          // Credits cover only spent plan windows, never a recorded usage-limit failure. No read
-          // for an unavailable instance or a Color whose model the provider does not advertise.
+          // No credit check for an unavailable instance or an unadvertised model.
           const mayUseCredits =
-            !failures.some((f) => f.provider_instance_id === candidate.instanceId) &&
             provider.availability !== "unavailable" &&
             provider.models.some(
               (m) => m.slug === candidate.model || m.aliases?.includes(candidate.model),
             );
           const credits: CodexCreditAdmission = mayUseCredits
             ? (creditAdmissions.get(candidate.instanceId) ??
-              (yield* codexCreditAdmission(provider, now, settings.getSettings)))
+              (yield* codexCreditAdmission(provider, now, settings.getSettings, failures)))
             : { admitted: false };
           if (mayUseCredits) creditAdmissions.set(candidate.instanceId, credits);
           if (!credits.admitted) {
