@@ -4537,11 +4537,10 @@ sources and reasons.
   "id": "dictation-startup",
   "purpose": "Start dictation without opening an output device or waiting for microphone discovery, reuse the suspended audio context between recordings, and keep an auto-mode tap recording when startup outlasts it. Related upstream PRs: pingdotgg/t3code#37690 and pingdotgg/t3code#42088.",
   "issues": ["https://github.com/toolboxmd/chromeria/issues/1142"],
-  "prs": [
-    "https://github.com/toolboxmd/chromeria/compare/main...fix/1142-dictation-startup-and-no-speech"
-  ],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1144"],
   "newFiles": ["apps/web/src/speech/browserMicrophones.test.ts"],
   "upstreamFiles": [
+    "apps/web/src/components/chat/AssistantCitationChip.browser.test.tsx",
     "apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx",
     "apps/web/src/speech/browserMicrophones.ts",
     "apps/web/src/speech/browserPcmCapture.browser.test.ts",

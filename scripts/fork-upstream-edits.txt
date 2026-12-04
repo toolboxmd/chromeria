@@ -997,6 +997,7 @@ apps/server/src/provider/providerMaintenanceRunner.test.ts
 apps/server/src/provider/providerMaintenanceRunner.ts
 apps/server/src/workspace/restoreMissingWorktree.ts
 apps/server/src/workspace/workspaceLease.ts
+apps/web/src/components/chat/AssistantCitationChip.browser.test.tsx
 apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
 apps/web/src/speech/browserMicrophones.ts
 apps/web/src/speech/browserPcmCapture.browser.test.ts
