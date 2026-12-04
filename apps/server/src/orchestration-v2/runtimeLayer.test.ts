@@ -11822,20 +11822,43 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         assert.equal(reserved.providerInstanceId, modelSelection.instanceId);
         assert.isNull(reserved.firstRunOrdinal);
         assert.isNull(reserved.nativeThreadRef);
-        // A thread changes instance only while no run is active. Fork: a held Stop retires
-        // the thread until an explicit message, so this Stop leaves the queue for the drain below.
+        // Stop holds the queue; a thread changes instance only while no run is active.
         yield* orchestrator.dispatch({
           type: "run.interrupt",
           commandId: CommandId.make(`${threadId}:stop`),
           threadId,
           runId: active.id,
-          holdQueue: false,
+          holdQueue: true,
         });
         yield* orchestrator.dispatch({
           type: "thread.model-selection.set",
           commandId: CommandId.make(`${threadId}:select-switched`),
           threadId,
           modelSelection: switchedSelection,
+        });
+        // Fork: a held Stop retires the thread until a person's message, which runs ahead of
+        // the released queue; stopping it without a hold hands the thread to the scheduled run.
+        const resumeMessageId = MessageId.make(`${threadId}:resume`);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:resume`),
+          threadId,
+          messageId: resumeMessageId,
+          text: "Resume",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const { runs } = yield* orchestrator.getThreadProjection(threadId);
+        const resumed = runs.find((run) => run.userMessageId === resumeMessageId)!;
+        assert.equal(runs.find((run) => run.id === queued.id)?.status, "queued");
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make(`${threadId}:stop-resumed`),
+          threadId,
+          runId: resumed.id,
+          holdQueue: false,
         });
         yield* orchestrator.resumeQueuedRuns;
 
@@ -11844,6 +11867,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         assert.equal(delivered.status, "starting");
         assert.isTrue(delivered.freshContext === true);
         assert.notEqual(delivered.providerThreadId, reserved.id);
+        assert.notEqual(delivered.providerThreadId, resumed.providerThreadId);
         assert.equal(
           after.providerThreads.find(
             (providerThread) => providerThread.id === delivered.providerThreadId,
