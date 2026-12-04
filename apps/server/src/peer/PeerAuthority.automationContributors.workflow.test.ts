@@ -31,11 +31,15 @@ import * as HttpBody from "effect/http/HttpBody";
 import * as Schema from "effect/Schema";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
+import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import {
   CommandId,
+  EventId,
   MessageId,
   OrchestratorMcpFailure,
   ProjectId,
+  ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -2650,6 +2654,413 @@ it.live(
         expect(
           (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
         ).toBe("Edited by broader link C");
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.merge(NodeServices.layer, layerFixtureHostServices),
+          FetchHttpClient.layer,
+        ),
+      ),
+    ),
+);
+
+it.live.each([
+  "creator-failed",
+  "creator-restart-cut",
+  "creator-cancelled-without-restart",
+  "creator-restart-stop-declined",
+  "editor-failed",
+  "editor-stopped",
+] as const)("issue1137: contributing run ending %s enforces retained-schedule rules", (ending) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* makeNode(
+        descriptorOf(`issue1137-ending-${ending}-source`, "Source", { peerAuthority: 1 }),
+        "disk",
+        { productionKernel: true, attachmentRequests: true },
+      );
+      const b = yield* makeNode(
+        descriptorOf(`issue1137-ending-${ending}-destination`, "Destination", {
+          peerAuthority: 1,
+        }),
+        "disk",
+        {
+          productionKernel: true,
+          attachmentRequests: true,
+          manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
+        },
+      );
+      yield* linkTo(a.links, b, "full-access");
+      const parent = ThreadId.make(`issue1137-ending-${ending}-parent`);
+      yield* seedParent(a, parent);
+      const run1 = (yield* a.threads.getThreadShell(parent))!.activeRunId!;
+
+      const created = yield* nativeCall(a, parent, "schedule_task", {
+        environmentId: b.environmentId,
+        projectId: b.project.id,
+        purposeIntent: { version: 1, intent: { type: "unscoped" } },
+        title: "Ending rules task",
+        prompt: "Original prompt",
+        schedule: { type: "fixed_time", timeOfDay: "09:00", daysOfMonth: [1] },
+        bindToCurrentThread: false,
+        clientRequestId: `issue1137-ending-${ending}-create`,
+      });
+      expect(created.isError, json(created)).not.toBe(true);
+      const { scheduledTaskId } = yield* decodeAutomationScheduleReceipt(created.structuredContent);
+
+      const startNextRun = (label: string) =>
+        Effect.gen(function* () {
+          yield* a.threads.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`issue1137-ending-${ending}-msg-${label}`),
+            threadId: parent,
+            messageId: MessageId.make(`issue1137-ending-${ending}-message-${label}`),
+            text: `Turn ${label}`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          return yield* activate(a, parent);
+        });
+
+      const cancelRun = (
+        runId: typeof run1,
+        label: string,
+        restartCut?:
+          | { readonly continuation: "scheduled"; readonly cutAt: DateTime.Utc }
+          | {
+              readonly continuation: "declined";
+              readonly cutAt: DateTime.Utc;
+              readonly reason: (typeof RESTART_CUT_REASONS)[keyof typeof RESTART_CUT_REASONS];
+            },
+      ) =>
+        Effect.gen(function* () {
+          const run = (yield* a.threads.getThreadRecords(parent, ["runs"])).runs.find(
+            (candidate) => candidate.id === runId,
+          )!;
+          const now = yield* DateTime.now;
+          yield* a.sink.write({
+            commandId: CommandId.make(`issue1137-ending-${ending}-cancel-${label}`),
+            events: [
+              {
+                id: EventId.make(`issue1137-ending-${ending}-cancel-event-${label}`),
+                type: "run.updated",
+                threadId: parent,
+                runId,
+                occurredAt: now,
+                payload: {
+                  ...run,
+                  status: "cancelled",
+                  completedAt: now,
+                  ...(restartCut === undefined ? {} : { restartCut }),
+                },
+              },
+            ],
+          });
+        });
+
+      if (ending === "creator-failed") {
+        yield* finishLifecycleRun(a, parent, `${ending}-run1`, "failed", "Failed", run1);
+        yield* startNextRun("run2");
+        const edited = yield* nativeCall(a, parent, "update_scheduled_task", {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          prompt: "Edited after failed creator run",
+          clientRequestId: `issue1137-ending-${ending}-edit`,
+        });
+        expect(edited.isError, json(edited)).not.toBe(true);
+        expect(
+          (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
+        ).toBe("Edited after failed creator run");
+      } else if (ending === "creator-restart-cut") {
+        const now = yield* DateTime.now;
+        yield* cancelRun(run1, "restart", { continuation: "scheduled", cutAt: now });
+        yield* startNextRun("run2");
+        const edited = yield* nativeCall(a, parent, "update_scheduled_task", {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          prompt: "Edited after restart-cut creator run",
+          clientRequestId: `issue1137-ending-${ending}-edit`,
+        });
+        expect(edited.isError, json(edited)).not.toBe(true);
+        expect(
+          (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
+        ).toBe("Edited after restart-cut creator run");
+      } else if (
+        ending === "creator-cancelled-without-restart" ||
+        ending === "creator-restart-stop-declined"
+      ) {
+        const now = yield* DateTime.now;
+        yield* cancelRun(
+          run1,
+          ending,
+          ending === "creator-restart-stop-declined"
+            ? {
+                continuation: "declined",
+                cutAt: now,
+                reason: RESTART_CUT_REASONS.STOP_REQUESTED,
+              }
+            : undefined,
+        );
+        yield* startNextRun("run2");
+        const refused = yield* nativeCall(a, parent, "update_scheduled_task", {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          prompt: "Must not save",
+          clientRequestId: `issue1137-ending-${ending}-edit`,
+        });
+        expect(refused.isError, json(refused)).toBe(true);
+        expect(json(refused)).toContain("The originating run is no longer active.");
+        expect(
+          (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
+        ).toBe("Original prompt");
+      } else {
+        yield* finishLifecycleRun(a, parent, `${ending}-run1`, "completed", "Done", run1);
+        const run2 = yield* startNextRun("run2");
+        const editedInRun2 = yield* nativeCall(a, parent, "update_scheduled_task", {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          prompt: "Edited in run 2",
+          clientRequestId: `issue1137-ending-${ending}-edit-run2`,
+        });
+        expect(editedInRun2.isError, json(editedInRun2)).not.toBe(true);
+
+        if (ending === "editor-failed") {
+          yield* finishLifecycleRun(a, parent, `${ending}-run2`, "failed", "Failed", run2);
+          yield* startNextRun("run3");
+          const editedInRun3 = yield* nativeCall(a, parent, "update_scheduled_task", {
+            environmentId: b.environmentId,
+            scheduledTaskId,
+            prompt: "Edited in run 3 after failed run 2",
+            clientRequestId: `issue1137-ending-${ending}-edit-run3`,
+          });
+          expect(editedInRun3.isError, json(editedInRun3)).not.toBe(true);
+          expect(
+            (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
+          ).toBe("Edited in run 3 after failed run 2");
+        } else {
+          yield* a.threads.dispatch({
+            type: "thread.stop",
+            threadId: parent,
+            commandId: CommandId.make(`issue1137-ending-${ending}-stop-run2`),
+          });
+          yield* startNextRun("run3");
+          const refusedInRun3 = yield* nativeCall(a, parent, "update_scheduled_task", {
+            environmentId: b.environmentId,
+            scheduledTaskId,
+            prompt: "Must not save after stopped edit run",
+            clientRequestId: `issue1137-ending-${ending}-edit-run3`,
+          });
+          expect(refusedInRun3.isError, json(refusedInRun3)).toBe(true);
+          expect(json(refusedInRun3)).toContain("The originating run is no longer active.");
+          expect(
+            (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
+          ).toBe("Edited in run 2");
+        }
+      }
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.merge(NodeServices.layer, layerFixtureHostServices),
+        FetchHttpClient.layer,
+      ),
+    ),
+  ),
+);
+
+it.live(
+  "issue1137: retained-schedule exemption stays bound to verified obligations and never covers the acting caller",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const a = yield* makeNode(
+          descriptorOf("issue1137-guards-source", "Source", { peerAuthority: 1 }),
+          "disk",
+          { productionKernel: true, attachmentRequests: true },
+        );
+        const b = yield* makeNode(
+          descriptorOf("issue1137-guards-destination", "Destination", { peerAuthority: 1 }),
+          "disk",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+            manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
+          },
+        );
+        yield* linkTo(a.links, b, "full-access");
+        const parent = ThreadId.make("issue1137-guards-parent");
+        yield* seedParent(a, parent);
+        const run1 = (yield* a.threads.getThreadShell(parent))!.activeRunId!;
+
+        const created = yield* nativeCall(a, parent, "schedule_task", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          purposeIntent: { version: 1, intent: { type: "unscoped" } },
+          title: "Guard proof task",
+          prompt: "Original prompt",
+          schedule: { type: "fixed_time", timeOfDay: "09:00", daysOfMonth: [1] },
+          bindToCurrentThread: false,
+          clientRequestId: "issue1137-guards-create",
+        });
+        expect(created.isError, json(created)).not.toBe(true);
+        const { scheduledTaskId } = yield* decodeAutomationScheduleReceipt(
+          created.structuredContent,
+        );
+
+        const link = Option.getOrThrow(yield* a.links.get(b.environmentId));
+        const unrelatedEnvelope = yield* a.authority.prepare(
+          caller(a, parent),
+          b.environmentId,
+          link.launchIdentity,
+          "t3_thread_send",
+          { threadId: "unrelated", message: "hello" },
+          { runtimeMode: "full-access", interactionMode: "default" },
+        );
+
+        const sqlB = Context.get(b.database, SqlClient.SqlClient);
+        const cert1 = (yield* AutomationAuthority.currentAutomationCertificate(
+          "schedule",
+          scheduledTaskId,
+        ).pipe(Effect.provideService(SqlClient.SqlClient, sqlB)))!;
+        const sourceRecord = cert1.graph.records.find(
+          (node) => node.environmentId === a.environmentId && "envelope" in node.record,
+        )!.record;
+        const destinationRecord = cert1.graph.records.find(
+          (node) => node.environmentId === b.environmentId && "envelope" in node.record,
+        )!.record;
+        if (!("envelope" in sourceRecord) || !("envelope" in destinationRecord))
+          return yield* Effect.die("Expected interactive contributor records");
+
+        yield* finishLifecycleRun(a, parent, "guards-run1", "completed", "Done", run1);
+
+        const retainedSchedule = {
+          audience: b.environmentId,
+          resourceId: scheduledTaskId,
+          certificateId: cert1.id,
+        };
+        const limits = {
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          resourceScope: "environment-resources" as const,
+          onward: true,
+          capabilities: ["orchestration", "worktree", "pull-requests"] as const,
+        };
+
+        // Control: destination capture with only retained contributors succeeds after run 1 completes.
+        const retainedOnly = yield* b.authority.captureAutomation(
+          undefined,
+          {
+            ...cert1.binding,
+            definitionGeneration: "guards-control",
+            definitionDigest: "guards-control",
+          },
+          { nativeCommandId: "guards-control" },
+          limits,
+        );
+        expect(retainedOnly).toBeDefined();
+
+        // Acting-caller guard: even a record with a valid retained obligation fails when passed as scope.authority.
+        const staleActing = yield* Effect.result(
+          b.authority.captureAutomation(
+            {
+              environmentId: b.environmentId,
+              requestNamespace: "fixture:stale-acting",
+              issuedAt: 0,
+              thread: undefined,
+              client: {
+                sessionId: destinationRecord.sessionId!,
+                label: "Source",
+                access: "full-access",
+                linked: true,
+              },
+              capabilities: new Set(["orchestration"]),
+              authority: destinationRecord,
+            },
+            {
+              ...cert1.binding,
+              definitionGeneration: "guards-stale-acting",
+              definitionDigest: "guards-stale-acting",
+            },
+            { nativeCommandId: "guards-stale-acting" },
+            limits,
+          ),
+        );
+        expect(staleActing._tag).toBe("Failure");
+        if (staleActing._tag === "Failure")
+          expect(staleActing.failure.message).toContain("The originating run is no longer active.");
+
+        // Source obligation guard: positive control passes for the registered schedule record.
+        const validAnswer = yield* a.authority.process(b.environmentId, link.launchIdentity, {
+          id: "guards-valid-validate",
+          body: {
+            type: "validate",
+            envelope: sourceRecord.envelope,
+            retainedSchedule,
+          },
+        });
+        expect(validAnswer.result.ok, json(validAnswer)).toBe(true);
+
+        // Unrelated record on the same completed run cannot borrow the schedule's obligation.
+        const unrelatedAnswer = yield* a.authority.process(b.environmentId, link.launchIdentity, {
+          id: "guards-unrelated-validate",
+          body: {
+            type: "validate",
+            envelope: unrelatedEnvelope,
+            retainedSchedule,
+          },
+        });
+        expect(unrelatedAnswer.result.ok, json(unrelatedAnswer)).toBe(false);
+        if (!unrelatedAnswer.result.ok)
+          expect(unrelatedAnswer.result.message).toContain(
+            "The originating run is no longer active.",
+          );
+
+        // Wrong resourceId fails the exact obligation match.
+        const wrongResourceAnswer = yield* a.authority.process(
+          b.environmentId,
+          link.launchIdentity,
+          {
+            id: "guards-wrong-resource-validate",
+            body: {
+              type: "validate",
+              envelope: sourceRecord.envelope,
+              retainedSchedule: {
+                ...retainedSchedule,
+                resourceId: ScheduledTaskId.make("scheduled-task:other"),
+              },
+            },
+          },
+        );
+        expect(wrongResourceAnswer.result.ok, json(wrongResourceAnswer)).toBe(false);
+        if (!wrongResourceAnswer.result.ok)
+          expect(wrongResourceAnswer.result.message).toContain(
+            "The originating run is no longer active.",
+          );
+
+        // capture-automation refuses a retainedSchedule targeting a different schedule binding.
+        const mismatchedCapture = yield* a.authority.process(b.environmentId, link.launchIdentity, {
+          id: "guards-mismatched-capture",
+          body: {
+            type: "capture-automation",
+            envelope: sourceRecord.envelope,
+            certificateId: "automation:guards-forged",
+            audience: b.environmentId,
+            binding: {
+              ...cert1.binding,
+              resourceId: ScheduledTaskId.make("scheduled-task:other"),
+            },
+            remaining: 16,
+            retainedSchedule,
+          },
+        });
+        expect(mismatchedCapture.result.ok, json(mismatchedCapture)).toBe(false);
+        if (!mismatchedCapture.result.ok)
+          expect(mismatchedCapture.result.message).toContain(
+            "The retained schedule authority belongs to another automation.",
+          );
       }),
     ).pipe(
       Effect.provide(

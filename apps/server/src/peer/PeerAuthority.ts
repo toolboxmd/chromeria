@@ -73,6 +73,7 @@ import * as PeerNoticeDelivery from "./PeerNoticeDelivery.ts";
 import * as Invocation from "../mcp/McpInvocationContext.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import { requestNamespace, requestGeneration } from "../mcp/requestIdentity.ts";
 import { requestDigest } from "../mcp/McpRequestReceipts.ts";
 import * as Environment from "../environment/ServerEnvironment.ts";
@@ -1037,7 +1038,16 @@ const make = Effect.gen(function* () {
     const originRun = yield* threads
       .getRun(thread.id, record.originRunId)
       .pipe(Effect.mapError(unavailable));
-    if (originRun?.status !== "completed") return false;
+    if (originRun === undefined) return false;
+    const restartCut =
+      originRun.status === "cancelled" &&
+      originRun.restartCut !== undefined &&
+      !(
+        originRun.restartCut.continuation === "declined" &&
+        originRun.restartCut.reason === RESTART_CUT_REASONS.STOP_REQUESTED
+      );
+    if (originRun.status !== "completed" && originRun.status !== "failed" && !restartCut)
+      return false;
     const retired = yield* isThreadRetired(thread.id).pipe(
       Effect.provideService(ProjectionStore.ProjectionStoreV2, threads),
       Effect.mapError(unavailable),
