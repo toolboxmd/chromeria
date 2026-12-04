@@ -1039,6 +1039,10 @@ const make = Effect.gen(function* () {
       .getRun(thread.id, record.originRunId)
       .pipe(Effect.mapError(unavailable));
     if (originRun === undefined) return false;
+    const stopReached = yield* threads
+      .hasRunInterruptRequest(thread.id, record.originRunId)
+      .pipe(Effect.mapError(unavailable));
+    if (stopReached) return false;
     const restartCut =
       originRun.status === "cancelled" &&
       originRun.restartCut !== undefined &&

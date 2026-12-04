@@ -32,13 +32,16 @@ import * as Schema from "effect/Schema";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as ProviderRuntimeRecovery from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
   CommandId,
   EventId,
   MessageId,
   OrchestratorMcpFailure,
   ProjectId,
+  ProviderTurnId,
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -71,6 +74,7 @@ import {
   decodePendingWsReply,
   decodeScheduledTaskList,
   decodeWorktreeBinding,
+  driver,
   finishAutomationRun,
   finishLifecycleRun,
   instanceId,
@@ -3061,6 +3065,219 @@ it.live(
           expect(mismatchedCapture.result.message).toContain(
             "The retained schedule authority belongs to another automation.",
           );
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.merge(NodeServices.layer, layerFixtureHostServices),
+          FetchHttpClient.layer,
+        ),
+      ),
+    ),
+);
+
+it.live.each([
+  "stop-then-restart-continuation-off",
+  "stop-then-restart-snoozed",
+  "stop-then-provider-failed",
+] as const)(
+  "issue1137: a creating run stopped before settling still refuses edits after %s",
+  (scenario) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const started: Adapter.ProviderAdapterV2TurnInput[] = [];
+        const opened: Adapter.ProviderAdapterV2OpenSessionInput[] = [];
+        let run1Turn: Adapter.ProviderAdapterV2TurnInput | undefined;
+        let run1Events: Queue.Queue<Adapter.ProviderAdapterV2Event> | undefined;
+        const a = yield* makeNode(
+          descriptorOf(`issue1137-stop-settle-${scenario}-source`, "Source", { peerAuthority: 1 }),
+          "disk",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+            ownerWorkspace: yield* automationWorkspace,
+            providerAdapter: automationAdapter(started, opened, (turn, events) =>
+              Effect.sync(() => {
+                if (run1Turn === undefined) {
+                  run1Turn = turn;
+                  run1Events = events;
+                }
+              }),
+            ),
+          },
+        );
+        const b = yield* makeNode(
+          descriptorOf(`issue1137-stop-settle-${scenario}-destination`, "Destination", {
+            peerAuthority: 1,
+          }),
+          "disk",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+            manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
+          },
+        );
+        yield* linkTo(a.links, b, "full-access");
+        const parent = ThreadId.make(`issue1137-stop-settle-${scenario}-parent`);
+        yield* a.threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`issue1137-stop-settle-${scenario}-create-thread`),
+          threadId: parent,
+          projectId: a.project.id,
+          title: parent,
+          modelSelection: selection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`issue1137-stop-settle-${scenario}-msg1`),
+          threadId: parent,
+          messageId: MessageId.make(`issue1137-stop-settle-${scenario}-message1`),
+          text: "Create the schedule",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* awaitAutomationRunning(a, parent);
+        const run1 = (yield* a.threads.getThreadShell(parent))!.activeRunId!;
+
+        const created = yield* nativeCall(a, parent, "schedule_task", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          purposeIntent: { version: 1, intent: { type: "unscoped" } },
+          title: "Stop-then-settle task",
+          prompt: "Original prompt",
+          schedule: { type: "fixed_time", timeOfDay: "09:00", daysOfMonth: [1] },
+          bindToCurrentThread: false,
+          clientRequestId: `issue1137-stop-settle-${scenario}-create`,
+        });
+        expect(created.isError, json(created)).not.toBe(true);
+        const { scheduledTaskId } = yield* decodeAutomationScheduleReceipt(
+          created.structuredContent,
+        );
+
+        // User presses Stop while run 1's provider turn is still running.
+        yield* a.threads.dispatch({
+          type: "thread.stop",
+          threadId: parent,
+          commandId: CommandId.make(`issue1137-stop-settle-${scenario}-stop`),
+        });
+
+        const recoveryOwner = Context.getOption(
+          a.runtime,
+          ProviderRuntimeRecovery.ProviderRuntimeRecoveryService,
+        );
+        if (Option.isNone(recoveryOwner))
+          return yield* Effect.die("Missing ProviderRuntimeRecoveryService on source node");
+
+        if (scenario === "stop-then-restart-continuation-off") {
+          yield* a.fixtureSettings.updateSettings({ continueThreadsAfterServerUpdate: false });
+          yield* recoveryOwner.value.reconcile("startup");
+          const settled = (yield* a.threads.getThreadRecords(parent, ["runs"])).runs.find(
+            (run) => run.id === run1,
+          )!;
+          expect(settled.status).toBe("cancelled");
+          expect(settled.restartCut).toMatchObject({
+            continuation: "declined",
+            reason: RESTART_CUT_REASONS.CONTINUATION_OFF,
+          });
+        } else if (scenario === "stop-then-restart-snoozed") {
+          const tomorrow = DateTime.formatIso(DateTime.add(yield* DateTime.now, { days: 1 }));
+          yield* a.threads.dispatch({
+            type: "thread.snooze",
+            commandId: CommandId.make(`issue1137-stop-settle-${scenario}-snooze`),
+            threadId: parent,
+            snoozedUntil: tomorrow,
+          });
+          yield* recoveryOwner.value.reconcile("startup");
+          const settled = (yield* a.threads.getThreadRecords(parent, ["runs"])).runs.find(
+            (run) => run.id === run1,
+          )!;
+          expect(settled.status).toBe("cancelled");
+          expect(settled.restartCut).toMatchObject({
+            continuation: "declined",
+            reason: RESTART_CUT_REASONS.NO_CONTINUATION,
+          });
+        } else {
+          if (run1Turn === undefined || run1Events === undefined)
+            return yield* Effect.die("Missing run 1 provider turn");
+          const now = yield* DateTime.now;
+          const providerTurnId = ProviderTurnId.make(`external-384:${run1Turn.runId}`);
+          const failedEvents: ReadonlyArray<Adapter.ProviderAdapterV2Event> = [
+            {
+              type: "provider_turn.updated",
+              driver,
+              threadId: run1Turn.threadId,
+              providerTurn: {
+                id: providerTurnId,
+                providerThreadId: run1Turn.providerThread.id,
+                nodeId: run1Turn.rootNodeId,
+                runAttemptId: run1Turn.attemptId,
+                nativeTurnRef: {
+                  driver,
+                  nativeId: `external-384:${run1Turn.runId}`,
+                  strength: "strong",
+                },
+                ordinal: run1Turn.providerTurnOrdinal,
+                status: "failed",
+                startedAt: now,
+                completedAt: now,
+              },
+            },
+            {
+              type: "turn.terminal",
+              driver,
+              providerThreadId: run1Turn.providerThread.id,
+              providerTurnId,
+              runOrdinal: run1Turn.runOrdinal,
+              failureItemOrdinal: run1Turn.runOrdinal * 100 + 2,
+              status: "failed",
+              failure: makeProviderFailure({
+                class: "provider_error",
+                message: "Provider failed after stop.",
+                code: "provider_failed",
+              }),
+              threadDisposition: "reusable",
+            },
+          ];
+          yield* Queue.offerAll(run1Events, failedEvents);
+          yield* finishAutomationRun(a, parent, run1);
+          const settled = (yield* a.threads.getThreadRecords(parent, ["runs"])).runs.find(
+            (run) => run.id === run1,
+          )!;
+          expect(settled.status).toBe("failed");
+        }
+
+        // Resume into run 2 and try editing the task; Stop on run 1 must still refuse.
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`issue1137-stop-settle-${scenario}-msg2`),
+          threadId: parent,
+          messageId: MessageId.make(`issue1137-stop-settle-${scenario}-message2`),
+          text: "Try editing after stop",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* awaitAutomationRunning(a, parent);
+        const refused = yield* nativeCall(a, parent, "update_scheduled_task", {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          prompt: "Must not save after stopped run settled",
+          clientRequestId: `issue1137-stop-settle-${scenario}-edit`,
+        });
+        expect(refused.isError, json(refused)).toBe(true);
+        expect(json(refused)).toContain("The originating run is no longer active.");
+        expect(
+          (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
+        ).toBe("Original prompt");
       }),
     ).pipe(
       Effect.provide(
