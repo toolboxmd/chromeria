@@ -178,6 +178,14 @@ const browserTestProject = {
         pointerUp: async ({ page }) => {
           await page.mouse.up();
         },
+        // Fork: real wheel input over an element, as a trackpad sends it; a dispatched
+        // WheelEvent scrolls nothing.
+        wheelOver: async ({ page, iframe }, selector: string, deltaX: number, deltaY: number) => {
+          const box = await iframe.locator(selector).boundingBox();
+          if (box === null) throw new Error(`wheelOver: no box for ${selector}`);
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          await page.mouse.wheel(deltaX, deltaY);
+        },
       },
     },
   },

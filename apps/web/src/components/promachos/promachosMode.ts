@@ -4,7 +4,7 @@
  * project the sidebar merges with one, so the Promachos runs on any machine.
  */
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import type { ScopedProjectRef } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ScopedProjectRef } from "@t3tools/contracts";
 import { useRouter } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 
@@ -104,6 +104,18 @@ export function usePromachosHome(active = true): {
     start: homes[0] ?? null,
     refs: promachosHomeRefs(projects, homes, groupingSettings),
   };
+}
+
+/**
+ * The project the landing page starts a draft in: the home while Promachos mode is on, so a
+ * discarded draft or a remembered conversation that is gone leaves the user in his chats.
+ */
+export function usePromachosLanding<T extends { environmentId: EnvironmentId; id: ProjectId }>(
+  mostRecent: T | null,
+): { environmentId: EnvironmentId; id: ProjectId } | null {
+  const [enabled] = usePromachosMode();
+  const { start } = usePromachosHome(enabled);
+  return start === null ? mostRecent : { environmentId: start.environmentId, id: start.projectId };
 }
 
 /** Whether a thread in `projectRef` renders as a Promachos chat right now. */

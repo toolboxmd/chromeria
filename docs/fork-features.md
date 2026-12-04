@@ -1820,6 +1820,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/auth/RpcAuthorization.test.ts",
     "apps/web/src/components/AppSidebarLayout.tsx",
     "apps/web/src/components/sidebar/SidebarThreadHeader.tsx",
+    "apps/web/src/routes/_chat.index.tsx",
     "apps/web/src/components/chat/ChatComposer.tsx",
     "apps/web/src/components/chat/ComposerPrimaryActions.tsx",
     "apps/web/src/components/chat/ComposerFooterControls.tsx",

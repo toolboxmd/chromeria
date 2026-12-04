@@ -17,7 +17,12 @@ let openRow: HTMLElement | null = null;
 
 const restLeft = (row: HTMLElement) => Number(row.dataset.restLeft);
 
+// A row scrolling back to rest still reads as open on the way; it must not count as the open row
+// then, or it would close the row whose opening closed it. The user's own swipe ends that.
+const closingRows = new WeakSet<HTMLElement>();
+
 function closeRow(row: HTMLElement) {
+  closingRows.add(row);
   row.scrollTo({ left: restLeft(row), behavior: "smooth" });
 }
 
@@ -36,6 +41,12 @@ function forgetOpenRow() {
 
 function trackOpenRow(row: HTMLElement) {
   const open = Math.abs(row.scrollLeft - restLeft(row)) > 1;
+  if (closingRows.has(row)) {
+    if (open) return;
+    closingRows.delete(row);
+    if (openRow === row) forgetOpenRow();
+    return;
+  }
   if (open && openRow !== row) {
     if (openRow?.isConnected) closeRow(openRow);
     else window.addEventListener("pointerdown", closeOnOutsidePress, true);
@@ -117,6 +128,10 @@ export function PromachosSwipeRow({
       data-promachos-swipe-row=""
       data-rest-left={leading === null ? 0 : ACTION_WIDTH_PX}
       onScroll={(event) => trackOpenRow(event.currentTarget)}
+      onWheel={(event) => {
+        if (event.deltaX !== 0) closingRows.delete(event.currentTarget);
+      }}
+      onTouchStart={(event) => closingRows.delete(event.currentTarget)}
       className="flex snap-x snap-mandatory overflow-x-auto overflow-y-hidden overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
     >
       {leading ? <SwipeAction action={leading} snap="snap-start" /> : null}
