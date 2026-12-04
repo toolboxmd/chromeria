@@ -73,7 +73,6 @@ import * as PeerNoticeDelivery from "./PeerNoticeDelivery.ts";
 import * as Invocation from "../mcp/McpInvocationContext.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import { requestNamespace, requestGeneration } from "../mcp/requestIdentity.ts";
 import { requestDigest } from "../mcp/McpRequestReceipts.ts";
 import * as Environment from "../environment/ServerEnvironment.ts";
@@ -1035,52 +1034,6 @@ const make = Effect.gen(function* () {
   ) {
     if (record.originRunId === null || thread.archivedAt !== null) return false;
     if (!(yield* hasLiveRetainedScheduleObligation(record, retained))) return false;
-    const originRun = yield* threads
-      .getRun(thread.id, record.originRunId)
-      .pipe(Effect.mapError(unavailable));
-    if (originRun === undefined) return false;
-    const restartCut =
-      originRun.status === "cancelled" &&
-      originRun.restartCut !== undefined &&
-      !(
-        originRun.restartCut.continuation === "declined" &&
-        originRun.restartCut.reason === RESTART_CUT_REASONS.STOP_REQUESTED
-      );
-    const endedNormally = originRun.status === "completed" || originRun.status === "failed";
-    if (!endedNormally && !restartCut) return false;
-    const stopReached = yield* threads
-      .hasRunInterruptRequest(thread.id, record.originRunId)
-      .pipe(Effect.mapError(unavailable));
-    if (stopReached) {
-      if (!endedNormally) return false;
-      // Stop on an idle thread or leftover background work marks the latest finished run
-      // after it has already ended; only a Stop requested before the run settled revokes it.
-      const stopRows = yield* sql<{
-        readonly stop_phase: string | null;
-        readonly started_at: string | null;
-      }>`SELECT
-          json_extract(payload_json, '$.stopPhase') AS stop_phase,
-          json_extract(payload_json, '$.startedAt') AS started_at
-        FROM orchestration_v2_projection_turn_items
-          INDEXED BY orchestration_v2_projection_turn_items_stop_request_idx
-        WHERE thread_id = ${thread.id}
-          AND run_id = ${record.originRunId}
-          AND type = 'run_interrupt_request'
-          AND status <> 'cancelled'`.pipe(Effect.mapError(unavailable));
-      if (stopRows.length === 0) return false;
-      for (const row of stopRows) {
-        if (row.stop_phase === "after_end") continue;
-        if (row.stop_phase !== null) return false;
-        // Pre-upgrade rows lack stopPhase; fall back to timestamps, failing closed on ties.
-        const parsedStop = row.started_at === null ? Option.none() : DateTime.make(row.started_at);
-        if (
-          originRun.completedAt === null ||
-          Option.isNone(parsedStop) ||
-          DateTime.toEpochMillis(parsedStop.value) <= DateTime.toEpochMillis(originRun.completedAt)
-        )
-          return false;
-      }
-    }
     const retired = yield* isThreadRetired(thread.id).pipe(
       Effect.provideService(ProjectionStore.ProjectionStoreV2, threads),
       Effect.mapError(unavailable),

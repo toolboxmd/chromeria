@@ -16377,8 +16377,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     for (const item of projection.turnItems) {
       if (
         item !== failureItem &&
-        item.type !== "run_interrupt_request" &&
-        item.type !== "run_interrupt_result"
+        (state.run.status !== "interrupted" ||
+          (item.type !== "run_interrupt_request" && item.type !== "run_interrupt_result"))
       )
         continue;
       yield* emitEvent({
@@ -16852,25 +16852,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     runId: RunId,
   ) => projectionStore.hasRunInterruptRequest(threadId, runId).pipe(mapDispatchError(command));
 
-  const interruptStopPhase = Effect.fnUntraced(function* (input: {
-    readonly command: Extract<
-      OrchestrationV2ServerCommand,
-      { readonly type: "run.interrupt" | "thread.stop" }
-    >;
-    readonly run: OrchestrationV2Run;
-  }) {
-    if (input.run.status === "completed") return "after_end" as const;
-    if (
-      input.run.status === "failed" &&
-      !(
-        input.run.restartContinuationOfRunId !== undefined &&
-        (yield* awaitsRestartContinuation(input.run).pipe(mapDispatchError(input.command)))
-      )
-    )
-      return "after_end" as const;
-    return "live" as const;
-  });
-
   const markStoppedRun = Effect.fnUntraced(function* (input: {
     readonly command: Extract<
       OrchestrationV2ServerCommand,
@@ -16892,7 +16873,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       return;
     }
-    const stopPhase = yield* interruptStopPhase({ command, run });
     yield* emit(
       events,
       command,
@@ -16920,7 +16900,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         updatedAt: now,
         type: "run_interrupt_request",
         message: command.reason ?? RUN_STOPPED_BY_USER_REASON,
-        stopPhase,
       },
     });
   });
@@ -17675,33 +17654,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
 
     const emitEvent = emit(events, command);
-    const interruptRequestId = idAllocator.derive.runSignalTurnItem({
-      runId: run.id,
-      signal: "interrupt-request",
-    });
-    const existingInterruptRequest = yield* projectionStore
-      .getTurnItem({ threadId: command.threadId, itemId: interruptRequestId })
-      .pipe(mapDispatchError(command));
-    const priorInterruptRequest =
-      existingInterruptRequest?.type === "run_interrupt_request" &&
-      existingInterruptRequest.status !== "cancelled"
-        ? existingInterruptRequest
-        : undefined;
-    const currentStopPhase = yield* interruptStopPhase({ command, run });
-    const priorStopPhase =
-      priorInterruptRequest === undefined
-        ? undefined
-        : (priorInterruptRequest.stopPhase ??
-          (priorInterruptRequest.startedAt !== null &&
-          run.completedAt !== null &&
-          DateTime.toEpochMillis(priorInterruptRequest.startedAt) >
-            DateTime.toEpochMillis(run.completedAt)
-            ? "after_end"
-            : "live"));
-    const stopPhase: "live" | "after_end" =
-      currentStopPhase === "live" || priorStopPhase === "live" ? "live" : "after_end";
     const interruptRequestItem: OrchestrationV2TurnItem = {
-      id: interruptRequestId,
+      id: idAllocator.derive.runSignalTurnItem({
+        runId: run.id,
+        signal: "interrupt-request",
+      }),
       threadId: command.threadId,
       runId: run.id,
       nodeId: rootNode.id,
@@ -17717,7 +17674,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       updatedAt: now,
       type: "run_interrupt_request",
       message: command.reason ?? RUN_STOPPED_BY_USER_REASON,
-      stopPhase,
     };
 
     const otherProviderInterrupts: Array<PendingOrchestrationEffectV2> = [];
