@@ -1811,7 +1811,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/promachos/promachosTimeline.ts",
     "apps/web/src/components/promachos/promachosViewSwitch.test.ts",
     "apps/web/src/components/promachos/promachosViewSwitch.ts",
-    "apps/web/src/components/promachos/useRouteTargetWhileShown.ts",
+    "apps/web/src/components/promachos/useCodeSidebarRoute.ts",
     "apps/web/src/components/settings/PromachosHomeSettings.tsx",
     "docs/user/promachos-mode.md",
     "packages/client-runtime/src/promachos/*",

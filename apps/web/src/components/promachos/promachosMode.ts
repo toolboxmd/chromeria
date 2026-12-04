@@ -16,14 +16,21 @@ import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useClientSettings } from "../../hooks/useSettings";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import { usePrimaryEnvironmentId } from "../../state/environments";
-import { useProjects, useServerConfigs, useThreadShell } from "../../state/entities";
+import {
+  useAllEnvironmentProjectSnapshotsReady,
+  useProjects,
+  useServerConfigs,
+  useThreadShell,
+} from "../../state/entities";
 import { useThreadRouteTarget } from "../../hooks/useThreadRouteTarget";
-import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../../threadRoutes";
+import { resolveThreadRouteTarget } from "../../threadRoutes";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import {
   NO_PROMACHOS_VIEW_PLACES,
   promachosViewPath,
   recordPromachosPlace,
+  threadRouteTargetHref,
+  threadRouteTargetKey,
   type PromachosView,
 } from "./promachosViewSwitch";
 import {
@@ -44,28 +51,37 @@ export function usePromachosMode(): [boolean, (enabled: boolean) => void] {
 let viewPlaces = NO_PROMACHOS_VIEW_PLACES;
 let openThread: { readonly view: PromachosView; readonly path: string } | null = null;
 
-// Set while a switch to Code is still navigating: the Code sidebar is shown but keeps the thread
-// it last showed until the route is back on Code's own page.
-let codeSidebarHeld = false;
-const codeSidebarHeldListeners = new Set<() => void>();
-function holdCodeSidebar(held: boolean) {
-  codeSidebarHeld = held;
-  for (const listener of codeSidebarHeldListeners) listener();
+// A switch to Code that is still navigating, with the thread it started on. Until the route leaves
+// that thread the Code sidebar keeps the thread it last showed. A navigation that never happens
+// (declined, failed) leaves it pending until the user opens something else.
+interface PendingCodeSwitch {
+  readonly fromKey: string | null;
+  /** Where the switch is going; only a thread that arrives there counts as put back by it. */
+  readonly toHref: string;
 }
-function subscribeCodeSidebarHeld(listener: () => void) {
-  codeSidebarHeldListeners.add(listener);
-  return () => codeSidebarHeldListeners.delete(listener);
+let pendingCodeSwitch: PendingCodeSwitch | null = null;
+const pendingCodeSwitchListeners = new Set<() => void>();
+function setPendingCodeSwitch(pending: PendingCodeSwitch | null) {
+  pendingCodeSwitch = pending;
+  for (const listener of pendingCodeSwitchListeners) listener();
+}
+function subscribePendingCodeSwitch(listener: () => void) {
+  pendingCodeSwitchListeners.add(listener);
+  return () => pendingCodeSwitchListeners.delete(listener);
 }
 
-/** Whether the Code sidebar must not follow the route yet; see `useSwitchPromachosView`. */
-export function useCodeSidebarHeld(): boolean {
-  return useSyncExternalStore(subscribeCodeSidebarHeld, () => codeSidebarHeld);
+export function usePendingCodeSwitch(): PendingCodeSwitch | null {
+  return useSyncExternalStore(subscribePendingCodeSwitch, () => pendingCodeSwitch);
+}
+
+/** Ends `pending` once the route has moved; a newer switch is left alone. */
+export function settleCodeSwitch(pending: PendingCodeSwitch): void {
+  if (pendingCodeSwitch === pending) setPendingCodeSwitch(null);
 }
 
 /**
  * Records the open thread or draft as the place of the view it belongs to. Mounted once by the
- * app shell, outside the two sidebars: a hidden sidebar runs no effects. The path is built from
- * the route's thread, not read from the location, which the router commits before its matches.
+ * app shell, outside the two sidebars: a hidden sidebar runs no effects.
  */
 export function useRecordPromachosViewPlace(): void {
   const target = useThreadRouteTarget();
@@ -76,24 +92,16 @@ export function useRecordPromachosViewPlace(): void {
   const { refs } = usePromachosHome();
   const router = useRouter();
   const open = thread ?? draft;
+  // Before its environment has answered with its settings, a home thread would read as Code's.
+  const configs = useServerConfigs();
+  const projectsReady = useAllEnvironmentProjectSnapshotsReady();
   const view: PromachosView | null =
-    target === null || !open
+    target === null || !open || !projectsReady || !configs.has(open.environmentId)
       ? null
       : isInPromachosHome(scopeProjectRef(open.environmentId, open.projectId), refs)
         ? "promachos"
         : "code";
-  const path =
-    target === null
-      ? null
-      : target.kind === "server"
-        ? router.buildLocation({
-            to: "/$environmentId/$threadId",
-            params: buildThreadRouteParams(target.threadRef),
-          }).href
-        : router.buildLocation({
-            to: "/draft/$draftId",
-            params: buildDraftThreadRouteParams(target.draftId),
-          }).href;
+  const path = target === null ? null : threadRouteTargetHref(router, target);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records the open thread in module state; links, history and the palette open threads, so no single handler can
   useEffect(() => {
     openThread = view === null || path === null ? null : { view, path };
@@ -106,7 +114,7 @@ export function useRecordPromachosViewPlace(): void {
 /**
  * Promachos mode and the switch that returns each view to the thread last open in it. The mode
  * changes first, so the page opened already belongs to the new view. The mounted Code sidebar must
- * never follow the route to a Promachos thread: it is hidden, or held, until the route is Code's.
+ * never follow the route to a Promachos thread: see `followCodeSidebarRoute`.
  */
 export function useSwitchPromachosView(): [boolean, (to: PromachosView) => void] {
   const [enabled, setEnabled] = usePromachosMode();
@@ -121,18 +129,17 @@ export function useSwitchPromachosView(): [boolean, (to: PromachosView) => void]
       openThreadView: openThread?.view ?? null,
     });
     if (to === "promachos") {
+      setPendingCodeSwitch(null);
       setEnabled(true);
       if (next !== path) void router.navigate({ href: next });
       return;
     }
-    if (next === path) {
-      setEnabled(false);
-      return;
+    if (next !== path) {
+      const target = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
+      setPendingCodeSwitch({ fromKey: threadRouteTargetKey(target), toHref: next });
     }
-    holdCodeSidebar(true);
     setEnabled(false);
-    // Released however the navigation ends, so a failed or superseded one cannot strand it.
-    void router.navigate({ href: next }).finally(() => holdCodeSidebar(false));
+    if (next !== path) void router.navigate({ href: next });
   };
   return [enabled, switchView];
 }

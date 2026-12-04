@@ -1,9 +1,6 @@
 import { PromachosSidebar } from "./promachos/PromachosSidebar";
-import {
-  useCodeSidebarHeld,
-  usePromachosMode,
-  useRecordPromachosViewPlace,
-} from "./promachos/promachosMode";
+import { usePromachosMode, useRecordPromachosViewPlace } from "./promachos/promachosMode";
+import { useCodeSidebarRoute } from "./promachos/useCodeSidebarRoute";
 import { useAtomValue } from "@effect/atom-react";
 import { useGT } from "gt-react";
 import * as Schema from "effect/Schema";
@@ -439,7 +436,7 @@ export function AppSidebarLayout({
     pendingKey: null,
   }));
   const [promachosMode] = usePromachosMode();
-  const codeSidebarHeld = useCodeSidebarHeld();
+  const codeSidebarRoute = useCodeSidebarRoute(promachosMode);
   useRecordPromachosViewPlace();
   // Each view's sidebar stays mounted once shown, hidden behind the other, so switching views
   // leaves its scroll position and open shelves where they were.
@@ -519,10 +516,7 @@ export function AppSidebarLayout({
               ) : null}
               {seenViews.code || !promachosMode ? (
                 <Activity mode={promachosMode ? "hidden" : "visible"}>
-                  <ThreadSidebar
-                    routeReveal={sidebarRouteReveal}
-                    hidden={promachosMode || codeSidebarHeld}
-                  />
+                  <ThreadSidebar routeReveal={sidebarRouteReveal} route={codeSidebarRoute} />
                 </Activity>
               ) : null}
               <SidebarRail onDoubleClick={resetSidebarWidth} />

@@ -175,6 +175,7 @@ import {
   buildThreadRouteParams,
   resolveActiveThreadRouteRef,
   resolveThreadRouteTarget,
+  type ThreadRouteTarget,
 } from "../threadRoutes";
 import type { SidebarThreadSummary } from "../types";
 import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
@@ -189,7 +190,6 @@ import {
   threadActionRequiresOperate,
 } from "./threadActionMenu.logic";
 import { usePromachosHome, usePromachosHomeKeys } from "./promachos/promachosMode";
-import { useRouteTargetWhileShown } from "./promachos/useRouteTargetWhileShown";
 import {
   applySidebarThreadDrop,
   filterSidebarV2VisibleThreads,
@@ -1009,11 +1009,11 @@ function readRouteThreadKey(router: AnyRouter): string | null {
 
 export default function Sidebar({
   routeReveal,
-  hidden = false,
+  route,
 }: {
   routeReveal: SidebarRouteReveal;
-  /** Fork: mounted behind Promachos mode, where it keeps the thread it last showed. */
-  hidden?: boolean;
+  /** Fork: the open thread as the app shell lets this sidebar see it across view switches. */
+  route?: { readonly target: ThreadRouteTarget | null; readonly restoredInPlace: boolean };
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -1109,10 +1109,8 @@ export default function Sidebar({
   const rangeSelectTo = useThreadSelectionStore((s) => s.rangeSelectTo);
   const acknowledgeWoke = useAcknowledgeThreadWoke();
   // A Settings or Usage modal keeps the thread behind it current.
-  const { target: routeTarget, returnedInPlace } = useRouteTargetWhileShown(
-    useShownThreadRouteTarget().shownTarget,
-    hidden,
-  );
+  const shownRouteTarget = useShownThreadRouteTarget().shownTarget;
+  const routeTarget = route === undefined ? shownRouteTarget : route.target;
   const routeDraftThread = useComposerDraftStore((store) =>
     routeTarget?.kind === "draft" ? store.getDraftSession(routeTarget.draftId) : null,
   );
@@ -1241,7 +1239,7 @@ export default function Sidebar({
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
-  const routeKeyInPlace = routeDraftThread?.promotedTo != null || returnedInPlace;
+  const routeKeyInPlace = routeDraftThread?.promotedTo != null || route?.restoredInPlace === true;
   // An unsent draft lists no row but is still a route, so returning to the
   // previous thread counts as a new route; null is left for Settings' gap.
   const routeRevealKey =
