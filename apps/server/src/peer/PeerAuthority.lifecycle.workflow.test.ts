@@ -52,6 +52,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { sha256 } from "@noble/hashes/sha2";
 import * as Hex from "effect/encoding/Hex";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import * as PeerAuthority from "./PeerAuthority.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
@@ -1533,7 +1534,16 @@ it.live(
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.provideService(RecoverySignals.RecoveryWaitSignals, b.signals),
         );
-        const recovered = yield* restored.execute(peerScope, request);
+        const eventReads: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+        const recordEventReads = Effect.provideService(
+          Statement.CurrentTransformer,
+          (statement: Statement.Statement<unknown>) => {
+            const compiled = statement.compile();
+            if (compiled[0].includes("FROM orchestration_events")) eventReads.push(compiled);
+            return Effect.succeed(statement);
+          },
+        );
+        const recovered = yield* restored.execute(peerScope, request).pipe(recordEventReads);
         expect(recovered).toMatchObject({
           type: "observation",
           observation: {
@@ -1541,6 +1551,31 @@ it.live(
             snapshot: { recoveryWaiting: false },
           },
         });
+        expect(
+          yield* restored
+            .settled(peerScope, {
+              environmentId: a.environmentId,
+              generation,
+              tasks: [{ pair, after, afterSnapshot: after }],
+            })
+            .pipe(recordEventReads),
+        ).toEqual({ active: [taskId] });
+        // A read that walks every thread's events outlives the source's request on a busy
+        // machine, so the source never learns that the job finished.
+        const wholeLogReads: Array<string> = [];
+        for (const [query, params] of eventReads) {
+          const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
+          if (
+            plan.some(({ detail }) =>
+              /^(SCAN|SEARCH) orchestration_events($| USING INTEGER PRIMARY KEY \(rowid[<>])/.test(
+                detail,
+              ),
+            )
+          )
+            wholeLogReads.push(query.slice(0, 120));
+        }
+        expect(eventReads.length).toBeGreaterThan(0);
+        expect(wholeLogReads).toEqual([]);
         const replay = yield* restored.execute(peerScope, request);
         if (replay.type !== "observation") return yield* Effect.die("Expected replay");
         if (recovered.type !== "observation") return yield* Effect.die("Expected result");
