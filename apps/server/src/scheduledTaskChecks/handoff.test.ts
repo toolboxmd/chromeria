@@ -467,6 +467,20 @@ it.effect("Spectrum binds to the scheduler run whose send started its caller, ex
     );
     const sql = yield* SqlClient.SqlClient;
     yield* sql`DELETE FROM fork_scheduled_task_checks`;
+    // A run without an outcome check has nothing for a report to hold.
+    const checked = schedulerState("running");
+    yield* writeCheckState(null, {
+      ...checked,
+      checks: [],
+      runs: checked.runs.map((entry) => ({ ...entry, checkVersion: null })),
+    });
+    assert.isNull(
+      yield* resolveSchedulerRun({
+        callerThreadId: threadId,
+        callerRunId: RunId.make("run:caller"),
+      }),
+    );
+    yield* sql`DELETE FROM fork_scheduled_task_checks`;
     yield* writeCheckState(null, schedulerState("done"));
     assert.isTrue(Exit.isFailure(yield* Effect.exit(schedulerRunOpenGuard(guard))));
     assert.isNull(

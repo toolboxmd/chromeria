@@ -104,7 +104,7 @@ export const CheckedRun = Schema.Struct({
   manualRequestId: Schema.optional(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))),
   id: TrimmedNonEmptyString,
   slot: IsoDateTime,
-  /** The pinned outcome check of an agent run; command runs have none. */
+  /** The pinned outcome check of an agent run; null when its task had none. */
   checkVersion: Schema.NullOr(PositiveInt),
   threadId: Schema.NullOr(ThreadId),
   /** Pinned at the first check from the run's thread workspace. */
@@ -130,8 +130,8 @@ export const CheckedRun = Schema.Struct({
 export type CheckedRun = typeof CheckedRun.Type;
 
 /**
- * A fork task's state, one row per upstream task id. `agent` tasks keep at
- * least one pinned check version; `command` tasks run `command` and have none.
+ * A fork task's state, one row per upstream task id. `agent` tasks keep their
+ * pinned check versions, or none and a role; `command` tasks run `command` and have none.
  */
 const CheckStateValue = Schema.Struct({
   automationCertificateId: Schema.optionalKey(Schema.String),
@@ -177,7 +177,7 @@ const RUNS_KEPT = 20;
 const CHECK_VERSIONS_KEPT = 20;
 export const CHECK_OUTPUT_BYTES = 16_384;
 
-export const activeCheck = (state: CheckState) => state.checks.at(-1)!;
+export const activeCheck = (state: CheckState) => state.checks.at(-1);
 
 /**
  * Whether a run still holds its task. An agent run holds it until its check
@@ -232,9 +232,10 @@ export const truncateOutput = (text: string) => {
   return output;
 };
 
-/** The read-model summary of an agent task's outcome check. */
-export function outcomeCheckSummary(state: CheckState): ScheduledTaskOutcomeCheck {
+/** The read-model summary of an agent task's outcome check, if it has one. */
+export function outcomeCheckSummary(state: CheckState): ScheduledTaskOutcomeCheck | undefined {
   const check = activeCheck(state);
+  if (check === undefined) return undefined;
   const run = unfinishedRun(state) ?? state.runs.at(-1);
   const verdict = state.runs.toReversed().find((entry) => entry.check !== null)?.check ?? null;
   return {
