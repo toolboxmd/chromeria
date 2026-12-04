@@ -89,6 +89,8 @@ const order = [
   "evaluate-world",
   "antigravity-global-hooks",
   "provider-update-wait",
+  "dictation-startup",
+  "usage-limits-state",
   "fork-maintenance",
 ];
 
