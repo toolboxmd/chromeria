@@ -50,8 +50,8 @@ import {
   consumeSlot,
   deleteCheckState,
   isCurrentTask,
+  postponeRefusedFire,
   readCheckState,
-  recordRefusedFire,
   writeCheckState,
 } from "./store.ts";
 
@@ -162,6 +162,9 @@ export interface CheckedRunDeps {
   ) => Effect.Effect<ReportFence, ScheduledTaskCheckError, SqlClient.SqlClient>;
   readonly changed: Effect.Effect<void>;
 }
+
+/** How long a scheduled fire waits after Prism could not place its role. */
+const REFUSED_FIRE_RETRY_MS = 300_000;
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const upstreamDecision: ScheduledTaskDispatchDecision = { _tag: "upstream" };
@@ -651,16 +654,19 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
             if (state === null) return upstreamDecision;
             // Nothing judges a role task without a check, so it runs as a plain task in its role.
             if (state.kind === "agent" && activeCheck(state) === undefined) {
-              const role = yield* deps.role(state, task, task.threadId === null).pipe(
-                // Refused before it is marked running, a scheduled fire stays due and is retried.
-                Effect.tapError((error) =>
-                  trigger === "scheduled"
-                    ? recordRefusedFire(task, error.message).pipe(
-                        Effect.flatMap((recorded) => (recorded ? deps.changed : Effect.void)),
-                      )
-                    : Effect.void,
-                ),
-              );
+              const role = yield* deps
+                .role(state, task, task.threadId === null)
+                .pipe(
+                  Effect.tapError((error) =>
+                    trigger === "scheduled"
+                      ? postponeRefusedFire(
+                          task,
+                          error.message,
+                          iso(DateTime.toEpochMillis(input.startedAt) + REFUSED_FIRE_RETRY_MS),
+                        ).pipe(Effect.andThen(deps.changed))
+                      : Effect.void,
+                  ),
+                );
               return { _tag: "upstream" as const, role: role ?? undefined };
             }
             // A retry observes its original admitted job. It never resumes a
@@ -993,7 +999,8 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     if (checkFields && commandField)
       return yield* fail("A command task runs a shell command and has no outcome check or role.");
     // A post keeps its thread's model, so only a task that launches can honor the ui lane.
-    if ((fields.lane ?? state?.lane) === "ui" && input.threadId !== null)
+    // Binding a task already on the lane is refused by `upsert`, which knows its current thread.
+    if (fields.lane === "ui" && state?.lane !== "ui" && input.threadId !== null)
       return yield* fail(
         "A ui lane task must launch its own thread on the ui lane's Colors. Set bindToCurrentThread to false.",
       );

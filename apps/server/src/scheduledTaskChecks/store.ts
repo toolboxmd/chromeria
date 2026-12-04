@@ -122,19 +122,19 @@ export const consumeSlot = Effect.fn("ScheduledTaskChecks.consumeSlot")(function
   `;
 });
 
-/** Shows why a due fire was refused, without consuming its slot; false when it already shows. */
-export const recordRefusedFire = Effect.fn("ScheduledTaskChecks.recordRefusedFire")(function* (
-  task: Pick<ScheduledTask, "id" | "createdAt" | "updatedAt">,
+/** Keeps a refused fire: the task shows why, and its next run moves on to `retryAt`. */
+export const postponeRefusedFire = Effect.fn("ScheduledTaskChecks.postponeRefusedFire")(function* (
+  task: Pick<ScheduledTask, "id" | "createdAt" | "updatedAt" | "nextRunAt">,
   message: string,
+  retryAt: string,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql`
-    UPDATE scheduled_tasks SET last_run_status = 'failed', last_run_error = ${message}
+  yield* sql`
+    UPDATE scheduled_tasks
+    SET last_run_status = 'failed', last_run_error = ${message}, next_run_at = ${retryAt}
     WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
-      AND updated_at = ${task.updatedAt} AND last_run_error IS NOT ${message}
-    RETURNING task_id
+      AND updated_at = ${task.updatedAt} AND next_run_at IS ${task.nextRunAt}
   `;
-  return rows.length > 0;
 });
 
 /** Whether upstream's row still matches the snapshot a fire read, so it is not acted on stale. */
