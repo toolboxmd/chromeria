@@ -887,7 +887,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
           return;
         } else if (stopped || run.stage === "running" || run.stage === "usage-limit") {
           // A passed check waits for bound reports before it is run again.
-          if (run.awaitingReports === true && fence.kind !== "released") return;
+          if (run.awaitingReports === true && fence.kind !== "released" && !stopped) return;
           const { result, cwd } = yield* check(task, state, run, now);
           if (result.passed || stopped) {
             const checked = state;
@@ -901,7 +901,8 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
                 const checkedRun = { ...settledRun, checkCwd: cwd, check: result, retryAt: null };
                 if (fence.kind === "needs-you")
                   return yield* reportNeedsYou(checked, checkedRun, fence.reason);
-                const released = fence.kind === "released";
+                // Stop holds a report that still waits, so a stopped run does not wait for it.
+                const released = stopped || fence.kind === "released";
                 yield* store(checked, {
                   ...replaceRun(checked, {
                     ...checkedRun,
