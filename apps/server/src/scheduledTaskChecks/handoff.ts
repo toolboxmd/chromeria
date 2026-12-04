@@ -6,6 +6,7 @@ import {
   type ScheduledTaskId,
   type ThreadId,
 } from "@t3tools/contracts";
+import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -65,10 +66,11 @@ const TERMINAL = new Set(["completed", "failed", "interrupted", "cancelled", "ro
 const SETTLED_RESTART_EFFECTS = new Set(["succeeded", "failed", "cancelled"]);
 const MAX_HOPS = 32;
 const decodeRunStatus = Schema.decodeUnknownSync(OrchestrationV2Run.fields.status);
-const decodeRestartWork = Schema.decodeUnknownSync(
+const decodeRestart = Schema.decodeUnknownSync(
   Schema.fromJsonString(
     Schema.Struct({
       restartCancelledBackgroundWork: OrchestrationV2Run.fields.restartCancelledBackgroundWork,
+      restartCut: Schema.optional(Schema.Struct({ reason: Schema.optional(Schema.String) })),
     }),
   ),
 );
@@ -108,14 +110,13 @@ const restartSuccessor = (sql: SqlClient.SqlClient, runId: string) =>
   `.pipe(Effect.map((rows) => rows[0]?.run_id));
 
 /**
- * Where a run's work stands after following its exact continuations:
- * - `waiting`: it or a continuation is not finished, or recovery is undecided;
- * - `completed`: it or an exact continuation completed;
- * - `ended`: it ended without completing and nothing will continue it.
+ * Where a run's work stands after following its exact continuations. Nothing will continue
+ * `stopped` work, which a person stopped, or `ended` work, which failed or a restart cut.
  */
 export type RunEnd =
   | { readonly kind: "waiting" }
   | { readonly kind: "completed"; readonly runId: string }
+  | { readonly kind: "stopped"; readonly runId: string }
   | { readonly kind: "ended"; readonly runId: string };
 
 export const followRun = Effect.fn("ScheduledTaskChecks.followRun")(function* (runId: string) {
@@ -137,14 +138,12 @@ export const followRun = Effect.fn("ScheduledTaskChecks.followRun")(function* (r
       WHERE effect_id = ${`effect:restart-continuation:${current}`}
     `)[0];
     const restarting = restart !== undefined && !SETTLED_RESTART_EFFECTS.has(restart.status);
-    const outcome = runOutcome({
-      status: decodeRunStatus(run.status),
-      ...decodeRestartWork(run.payload_json),
-    });
+    const { restartCut, ...restartWork } = decodeRestart(run.payload_json);
+    const outcome = runOutcome({ status: decodeRunStatus(run.status), ...restartWork });
     // Prism's recovery state for this run (D38). An admitted continuation, linked
     // from the successor run itself, is followed first; the index admits at most
     // one, so more is never chosen between. Pending recovery, such as a
-    // re-enabled reset, holds even over a recorded opt-out, as does no decision.
+    // re-enabled reset, holds even over a recorded opt-out, as does a failure without a decision.
     const recovery = yield* Recovery.readRecoveryState(RunId.make(current));
     const [admitted, ...more] = recovery.admittedContinuations;
     if (admitted !== undefined) {
@@ -160,9 +159,13 @@ export const followRun = Effect.fn("ScheduledTaskChecks.followRun")(function* (r
     if (decision?.outcome === "retried") return { kind: "waiting" } satisfies RunEnd;
     if (
       ((run.status === "completed" || run.status === "cancelled") && outcome === "interrupted") ||
-      (run.status === "cancelled" && restart !== undefined)
+      (run.status === "cancelled" &&
+        (restart !== undefined || restartCut !== undefined) &&
+        restartCut?.reason !== RESTART_CUT_REASONS.STOP_REQUESTED)
     )
       return { kind: "ended", runId: current } satisfies RunEnd;
+    // Prism recovers only failed runs, so a stopped one may never get a decision.
+    if (run.status !== "failed") return { kind: "stopped", runId: current } satisfies RunEnd;
     if (decision === null) return { kind: "waiting" } satisfies RunEnd;
     // Not retryable, or recovery abandoned it on its own: the scheduler decides now.
     return { kind: "ended", runId: current } satisfies RunEnd;

@@ -390,14 +390,15 @@ export const attemptOutcome = Effect.fn("SpectrumReport.attemptOutcome")(functio
     // Restart reconciliation comes first: a continuation may still follow, so its successor stays unresolved.
     if (command == null) return { kind: "held" };
     if (command.startsWith(RESTART_CANCEL))
-      return end.kind === "ended" && end.runId === tail.id
+      return (end.kind === "ended" || (tail.restartCut !== undefined && end.kind === "stopped")) &&
+        end.runId === tail.id
         ? { kind: "needs-you", reason: stopped ? REPORT_STOPPED : REPORT_NOT_RETRYABLE, chain }
         : { kind: "held" };
   }
   // Explicit Stop on the exact tail, or any other cancellation without a recovery decision.
   if (stopped || (tail.status === "cancelled" && recovery.decision === null))
     return { kind: "needs-you", reason: REPORT_STOPPED, chain };
-  if (end.kind !== "ended" || end.runId !== tail.id) return { kind: "held" };
+  if (end.kind === "waiting" || end.runId !== tail.id) return { kind: "held" };
   const decision = recovery.decision;
   if (decision?.status !== "decided" || decision.outcome === "retried") return { kind: "held" };
   if (decision.outcome === "abandoned")

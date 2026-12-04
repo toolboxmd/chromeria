@@ -683,6 +683,89 @@ const sentRun = (id: string, messageId: string): CheckState["runs"][number] => (
 const runOf = (id: string) =>
   readCheckState(ScheduledTaskId.make(id)).pipe(Effect.map((state) => state!.runs[0]!));
 
+it.effect.each(["interrupted", "cancelled", "completed"] as const)(
+  "a checked run stopped in the app whose turn was %s reports that it was stopped, and Run now starts a new run",
+  (status) =>
+    Effect.gen(function* () {
+      const database = yield* tempDatabase;
+      yield* TestClock.setTime(Date.parse(CANONICAL));
+      yield* Effect.gen(function* () {
+        const id = ScheduledTaskId.make("scheduled-task:stopped");
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const checks = yield* ScheduledTaskChecks.ScheduledTaskChecks;
+        yield* ensureSpectraFixture;
+        yield* createThreadIn(NodeOS.tmpdir());
+        yield* insertTask({ id, schedule: { type: "interval", everyMs: 3_600_000 }, next: null });
+        yield* writeCheckState(null, checkState(id));
+        yield* service.runNow({ id });
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const started = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("stopped:follow-up"),
+          messageId: MessageId.make("message:follow-up"),
+          threadId,
+          text: "Then do this",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        // Its Spectrum has a report that is not delivered yet.
+        yield* bindSpectrum({
+          callerThreadId: threadId,
+          schedulerRunId: (yield* runOf(id)).id,
+          status: "settled",
+          report: "held",
+        });
+        // The app's Stop button, which also retires the thread and holds the follow-up.
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stopped:stop"),
+          threadId,
+          runId: started.id,
+          holdQueue: true,
+        });
+        // A started turn keeps running until its provider ends it; the scheduler may look meanwhile.
+        const stopped = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* persist("stopped:ending", [
+          runEvent("run.updated", { ...stopped, status: "running", completedAt: null }, "ending"),
+        ]);
+        yield* checks.reconcile;
+        assert.equal((yield* runOf(id)).stage, "running");
+        yield* persist("stopped:end", [
+          runEvent(
+            "run.updated",
+            { ...stopped, status, completedAt: recoveryRun.completedAt },
+            "stopped",
+          ),
+        ]);
+        yield* checks.reconcile;
+        const task = (yield* service.list()).tasks.find((entry) => entry.id === id);
+        assert.equal(task?.lastRunStatus, "failed");
+        assert.equal(task?.lastRunError, "The run was stopped before its outcome check passed.");
+        // The stopped agent is never asked to continue.
+        yield* TestClock.adjust("59 minutes");
+        yield* checks.reconcile;
+        assert.equal((yield* messagesOf).length, 2);
+        yield* service.runNow({ id });
+        const restarted = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        // It starts at once: the stopped thread's queue does not hold it.
+        assert.deepEqual(
+          restarted.map((run) => run.status),
+          [status, "queued", "starting"],
+        );
+        assert.deepEqual(
+          (yield* readCheckState(id))!.runs.map((run) => run.stage),
+          ["done", "running"],
+        );
+      }).pipe(
+        Effect.provide(runtime(database, { check: Effect.succeed(1), spectra: fixtureSpectra() })),
+        Effect.scoped,
+      );
+    }).pipe(Effect.scoped),
+);
+
 it.effect.each([true, false])(
   "a Spectrum report turn only settles its scheduler-owned thread when the final check passes (%s)",
   (passes) =>
