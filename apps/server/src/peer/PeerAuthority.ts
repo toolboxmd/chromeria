@@ -1164,8 +1164,8 @@ const make = Effect.gen(function* () {
           );
         for (const target of control.targets) {
           const binding = yield* loadResource({ type: "thread", threadId: target.threadId });
-          if (binding.type !== "thread" || binding.thread.archivedAt !== null)
-            return yield* denied("The stop target was retired.");
+          // Archiving leaves a thread's work running, so a Stop still reaches it.
+          if (binding.type !== "thread") return yield* denied("The stop target is not a thread.");
           for (const id of control.recordIds) {
             const owner = yield* read(id);
             yield* checkResource(
@@ -3727,6 +3727,7 @@ const make = Effect.gen(function* () {
       );
     const expected = requestDigest(yield* grants());
     const roots: ExecutionRecord[] = [];
+    let stoppable: Effect.Effect<ReadonlySet<ThreadId>> | undefined;
     for (const id of ownerIds) {
       const rows = yield* sql<{
         record_json: string;
@@ -3744,6 +3745,11 @@ const make = Effect.gen(function* () {
       const stop = yield* stopRecordFor(root, threadIds[0]!);
       yield* validate(stop);
       roots.push(stop);
+      stoppable = Effect.filter(
+        root.context.targets.map((target) => target.threadId),
+        (threadId) =>
+          stopRecordFor(root, threadId).pipe(Effect.flatMap(validate), Effect.isSuccess),
+      ).pipe(Effect.map((ids) => new Set(ids)));
     }
     const pending = [...roots];
     const seen = new Set<string>();
@@ -3789,6 +3795,7 @@ const make = Effect.gen(function* () {
     }
     return {
       births,
+      ...(stoppable === undefined ? {} : { stoppable }),
       check: Effect.gen(function* () {
         if (births.size !== 0 && requestDigest(yield* grants()) !== expected)
           return yield* denied("An original contributor changed before native commit.");
