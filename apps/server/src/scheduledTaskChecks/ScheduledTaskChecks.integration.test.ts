@@ -683,8 +683,8 @@ const sentRun = (id: string, messageId: string): CheckState["runs"][number] => (
 const runOf = (id: string) =>
   readCheckState(ScheduledTaskId.make(id)).pipe(Effect.map((state) => state!.runs[0]!));
 
-it.effect.each(["interrupted", "cancelled"] as const)(
-  "a checked run whose turn was %s reports that it was stopped, and Run now starts a new run",
+it.effect.each(["interrupted", "cancelled", "completed"] as const)(
+  "a checked run stopped in the app whose turn was %s reports that it was stopped, and Run now starts a new run",
   (status) =>
     Effect.gen(function* () {
       const database = yield* tempDatabase;
@@ -699,7 +699,18 @@ it.effect.each(["interrupted", "cancelled"] as const)(
         yield* service.runNow({ id });
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const started = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
-        // The app's Stop button, which also retires the thread.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("stopped:follow-up"),
+          messageId: MessageId.make("message:follow-up"),
+          threadId,
+          text: "Then do this",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        // The app's Stop button, which also retires the thread and holds the follow-up.
         yield* orchestrator.dispatch({
           type: "run.interrupt",
           commandId: CommandId.make("stopped:stop"),
@@ -707,7 +718,13 @@ it.effect.each(["interrupted", "cancelled"] as const)(
           runId: started.id,
           holdQueue: true,
         });
+        // A started turn keeps running until its provider ends it; the scheduler may look meanwhile.
         const stopped = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* persist("stopped:ending", [
+          runEvent("run.updated", { ...stopped, status: "running", completedAt: null }, "ending"),
+        ]);
+        yield* checks.reconcile;
+        assert.equal((yield* runOf(id)).stage, "running");
         yield* persist("stopped:end", [
           runEvent(
             "run.updated",
@@ -722,13 +739,13 @@ it.effect.each(["interrupted", "cancelled"] as const)(
         // The stopped agent is never asked to continue.
         yield* TestClock.adjust("59 minutes");
         yield* checks.reconcile;
-        assert.equal((yield* messagesOf).length, 1);
+        assert.equal((yield* messagesOf).length, 2);
         yield* service.runNow({ id });
         const restarted = (yield* orchestrator.getThreadProjection(threadId)).runs;
         // It starts at once: the stopped thread's queue does not hold it.
         assert.deepEqual(
           restarted.map((run) => run.status),
-          [status, "starting"],
+          [status, "queued", "starting"],
         );
         assert.deepEqual(
           (yield* readCheckState(id))!.runs.map((run) => run.stage),

@@ -1,3 +1,4 @@
+import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import * as BareProjects from "../orchestration-v2/ProjectStore.ts";
 import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
 import { assert, it } from "@effect/vitest";
@@ -735,6 +736,32 @@ it.effect(
       assert.deepStrictEqual((yield* reports.deliver(other)).report, cancelled);
       assert.deepStrictEqual(yield* needsYou("cancelled"), {
         commandId: cancelled.commandId,
+        reason: REPORT_STOPPED,
+      });
+
+      // Stop was requested, then a restart cut the turn before it ended: nothing continues it.
+      const cut = yield* start("cut");
+      yield* reports.settle(cut, "Cut report");
+      const cutReport = (yield* reports.deliver(cut)).report!;
+      const cutRun = yield* runFor(cutReport.messageId);
+      yield* commit(
+        [
+          stopRequest(cutRun),
+          runEvent("run.updated", {
+            ...cutRun,
+            status: "cancelled",
+            completedAt: NOW,
+            restartCut: {
+              continuation: "declined",
+              reason: RESTART_CUT_REASONS.STOP_REQUESTED,
+              cutAt: NOW,
+            },
+          }),
+        ],
+        `command:runtime-reconcile:startup:${CALLER}:cut`,
+      );
+      assert.deepStrictEqual(yield* needsYou("cut"), {
+        commandId: cutReport.commandId,
         reason: REPORT_STOPPED,
       });
     }).pipe(Effect.provide(runtime)),
