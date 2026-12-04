@@ -824,7 +824,9 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
         if (run.stage === "needs-you") return;
         const now = yield* Clock.currentTimeMillis;
         const observation = yield* deps.observe(task, run);
-        if (observation.unavailable) {
+        const stopped = observation.stopped === true;
+        // Stop retires the thread, but a stopped run ends on its own.
+        if (observation.unavailable && !stopped) {
           yield* store(state, {
             ...replaceRun(state, {
               ...run,
@@ -862,7 +864,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
           state = yield* store(state, replaceRun(state, run));
         }
         if (observation.blocked) return;
-        if (observation.usageLimit !== null) {
+        if (observation.usageLimit !== null && !stopped) {
           const resetAt =
             observation.usageLimit.resetAt === null ? null : iso(observation.usageLimit.resetAt);
           if (run.stage !== "usage-limit" || run.retryAt !== resetAt) {
@@ -888,7 +890,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
           // A passed check waits for bound reports before it is run again.
           if (run.awaitingReports === true && fence.kind !== "released") return;
           const { result, cwd } = yield* check(task, state, run, now);
-          if (result.passed || observation.stopped === true) {
+          if (result.passed || stopped) {
             const checked = state;
             const settledRun = run;
             // Settle only in one transaction that re-evaluates the run's own work,

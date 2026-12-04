@@ -695,12 +695,25 @@ it.effect.each(["interrupted", "cancelled"] as const)(
         const checks = yield* ScheduledTaskChecks.ScheduledTaskChecks;
         yield* createThreadIn(NodeOS.tmpdir());
         yield* insertTask({ id, schedule: { type: "interval", everyMs: 3_600_000 }, next: null });
-        yield* writeCheckState(
-          null,
-          checkState(id, [sentRun(`${id}:${CANONICAL}`, "message:stopped")]),
-        );
-        yield* persist("stopped:run", [
-          runEvent("run.created", threadRun("run:stopped", "message:stopped", status), "stopped"),
+        yield* writeCheckState(null, checkState(id));
+        yield* service.runNow({ id });
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const started = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        // The app's Stop button, which also retires the thread.
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stopped:stop"),
+          threadId,
+          runId: started.id,
+          holdQueue: true,
+        });
+        const stopped = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* persist("stopped:end", [
+          runEvent(
+            "run.updated",
+            { ...stopped, status, completedAt: recoveryRun.completedAt },
+            "stopped",
+          ),
         ]);
         yield* checks.reconcile;
         const task = (yield* service.list()).tasks.find((entry) => entry.id === id);
@@ -709,9 +722,14 @@ it.effect.each(["interrupted", "cancelled"] as const)(
         // The stopped agent is never asked to continue.
         yield* TestClock.adjust("59 minutes");
         yield* checks.reconcile;
-        assert.deepEqual(yield* messagesOf, []);
-        yield* service.runNow({ id });
         assert.equal((yield* messagesOf).length, 1);
+        yield* service.runNow({ id });
+        const restarted = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        // It starts at once: the stopped thread's queue does not hold it.
+        assert.deepEqual(
+          restarted.map((run) => run.status),
+          [status, "starting"],
+        );
         assert.deepEqual(
           (yield* readCheckState(id))!.runs.map((run) => run.stage),
           ["done", "running"],

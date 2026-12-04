@@ -45,7 +45,7 @@ const run = (input: {
   readonly restartOf?: string;
   readonly prismSourceOf?: string;
   readonly restartCancelledBackgroundWork?: OrchestrationV2Run["restartCancelledBackgroundWork"];
-  readonly restartCutDeclined?: true;
+  readonly restartCutDeclined?: string;
 }) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -71,7 +71,7 @@ const run = (input: {
           : {
               restartCut: {
                 continuation: "declined",
-                reason: "Continuing threads after restarts is turned off.",
+                reason: input.restartCutDeclined,
                 cutAt: "2026-10-08T12:00:00.000Z",
               },
             }),
@@ -131,8 +131,13 @@ it.effect("an automatic abandon ends the work for the scheduler to decide", () =
 it.effect("a stopped turn is told apart from one a server restart cut without continuing", () =>
   Effect.gen(function* () {
     yield* setup;
-    yield* run({ id: "run:cut", status: "cancelled", restartCutDeclined: true });
-    assert.deepEqual(yield* followRun("run:cut"), { kind: "ended", runId: "run:cut" });
+    for (const [id, reason, kind] of [
+      ["run:cut", "Continuing threads after restarts is turned off.", "ended"],
+      ["run:cut-after-stop", "Stop was requested before the restart.", "stopped"],
+    ] as const) {
+      yield* run({ id, status: "cancelled", restartCutDeclined: reason });
+      assert.deepEqual(yield* followRun(id), { kind, runId: id });
+    }
     // A stopped Prism continuation has a decision; a plain stopped run never gets one.
     yield* run({ id: "run:limited", status: "failed" });
     yield* run({ id: "run:resumed", status: "interrupted", prismSourceOf: "run:limited" });

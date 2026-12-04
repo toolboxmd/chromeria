@@ -242,6 +242,12 @@ const makeEngine = Effect.gen(function* () {
   const shellOf = (threadId: ThreadId) =>
     projections.getThreadShell(threadId).pipe(Effect.mapError(checkError("Could not read thread")));
 
+  const retired = (threadId: ThreadId) =>
+    isThreadRetired(threadId).pipe(
+      Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
+      Effect.mapError(checkError("Could not read thread retirement")),
+    );
+
   const dispatchCheckedSend = Effect.fn("ScheduledTaskChecks.dispatchCheckedSend")(function* (
     taskId: ScheduledTaskId,
     run: CheckedRun,
@@ -303,6 +309,8 @@ const makeEngine = Effect.gen(function* () {
       ).pipe(Effect.mapError(checkError("Could not start the scheduled thread")));
       return;
     }
+    // A new run resumes a stopped thread, as any scheduled task does; a retry never does.
+    const resumes = send.index === 0 && (yield* retired(threadId));
     yield* threads
       .sendToThread({
         purposeSource: payload.purposeSource,
@@ -315,7 +323,7 @@ const makeEngine = Effect.gen(function* () {
         attachments: [],
         // Never interrupt the thread; its stored model and effort are kept.
         mode: "queue",
-        ...provenance,
+        ...(resumes ? ({ createdBy: "agent", creationSource: "mcp" } as const) : provenance),
       })
       .pipe(Effect.mapError(checkError("Could not send the scheduled message")));
   });
@@ -365,12 +373,6 @@ const makeEngine = Effect.gen(function* () {
             runError: null,
           };
         }
-        const retired =
-          shell.archivedAt !== null ||
-          (yield* isThreadRetired(threadId).pipe(
-            Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
-            Effect.mapError(checkError("Could not read thread retirement")),
-          ));
         const messageIds = run.sends.map((send) => send.messageId);
         const rows =
           messageIds.length === 0
@@ -386,6 +388,12 @@ const makeEngine = Effect.gen(function* () {
           WHERE thread_id = ${threadId} AND status = 'queued' LIMIT 1
         `.pipe(Effect.mapError(checkError("Could not read runs")));
         const last = run.sends.at(-1);
+        const landed =
+          last !== undefined && sendRuns.some((entry) => entry.userMessageId === last.messageId);
+        // A new run's first send resumes a retired thread once it lands.
+        const unavailable =
+          shell.archivedAt !== null ||
+          ((last?.index !== 0 || landed) && (yield* retired(threadId)));
         const limited = shell.status === "failed" && shell.lastErrorClass === "usage_limit";
         // The latest send's work, followed through exact continuations and recovery facts.
         const work =
@@ -395,10 +403,9 @@ const makeEngine = Effect.gen(function* () {
                 Effect.mapError(checkError("Could not follow the scheduled run")),
               );
         return {
-          unavailable: retired,
+          unavailable,
           threadMissing: false,
-          landed:
-            last !== undefined && sendRuns.some((entry) => entry.userMessageId === last.messageId),
+          landed,
           started: sendRuns.some((entry) => entry.startedAt !== null),
           busy:
             shell.activeRunId !== null ||
