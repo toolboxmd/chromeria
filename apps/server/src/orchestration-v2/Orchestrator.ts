@@ -22188,6 +22188,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* threadDispatch.withLock(
           command.threadId,
           Effect.gen(function* () {
+            // A committed Stop already queued delegated-tasks.stop; do not re-run pre-commit
+            // descendant stops on receipt replay after the thread has been resumed.
+            const existingReceipt = yield* commandReceipts
+              .getByCommandId(command.commandId)
+              .pipe(mapDispatchError(command));
+            if (Option.isSome(existingReceipt)) {
+              yield* replayCommandReceipt(command, existingReceipt.value);
+              return;
+            }
             // Hold intake closed until descendants stop and this thread's Stop commits.
             yield* input.stopDescendants((command) =>
               commandThreadId(command) === input.command.threadId

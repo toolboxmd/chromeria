@@ -2121,4 +2121,114 @@ describe("Run groups", () => {
           }),
       ),
   );
+
+  it.live(
+    "repeating task_cancel with the same clientRequestId does not stop Run group members started after resume",
+    () =>
+      withParent(
+        roastRun([codexColor, claudeColor], 2),
+        () => Effect.succeed<TurnOutcome>("hang"),
+        ({ orchestrator, invoke, invokeAs, drain }) =>
+          Effect.gen(function* () {
+            const workerCall = yield* invoke("delegate_task", {
+              task: "Implement and review.",
+              prismRole: "worker",
+            });
+            expect(workerCall.isError).toBe(false);
+            const workerTask = yield* decodeTask(workerCall.structuredContent).pipe(Effect.orDie);
+            const workerThreadId = workerTask.childThreadId!;
+            yield* waitForProjection(orchestrator, workerThreadId, (projection) =>
+              projection.providerTurns.some((turn) => turn.status === "running"),
+            );
+
+            const firstGroupCall = yield* invokeAs(workerThreadId, "delegate_task", {
+              task: "First review.",
+              prismRole: "roast",
+              clientRequestId: "review-group-1",
+            });
+            expect(firstGroupCall.isError).toBe(false);
+            const firstGroup = yield* decodeGroup(firstGroupCall.structuredContent).pipe(
+              Effect.orDie,
+            );
+            for (const member of firstGroup.tasks) {
+              yield* waitForProjection(orchestrator, member.childThreadId!, (projection) =>
+                projection.providerTurns.some((turn) => turn.status === "running"),
+              );
+            }
+
+            const firstCancel = yield* invoke("task_cancel", {
+              taskId: workerTask.taskId,
+              clientRequestId: "cancel-once",
+              reason: "Stop round 1.",
+            });
+            expect(firstCancel.isError).toBe(false);
+            yield* drain;
+            yield* waitForProjection(orchestrator, workerThreadId, (projection) =>
+              projection.runs.every((run) => run.status === "interrupted"),
+            );
+
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("command:resume-after-cancel"),
+              threadId: workerThreadId,
+              messageId: MessageId.make("message:resume-after-cancel"),
+              text: "Continue.",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+              dispatchMode: { type: "start_immediately" },
+            });
+            yield* waitForProjection(orchestrator, workerThreadId, (projection) =>
+              projection.providerTurns.some((turn) => turn.status === "running"),
+            );
+
+            const secondGroupCall = yield* invokeAs(workerThreadId, "delegate_task", {
+              task: "Second review.",
+              prismRole: "roast",
+              clientRequestId: "review-group-2",
+            });
+            expect(secondGroupCall.isError).toBe(false);
+            const secondGroup = yield* decodeGroup(secondGroupCall.structuredContent).pipe(
+              Effect.orDie,
+            );
+            const secondMemberIds = secondGroup.tasks.map((member) => member.childThreadId!);
+            for (const memberThreadId of secondMemberIds) {
+              yield* waitForProjection(orchestrator, memberThreadId, (projection) =>
+                projection.providerTurns.some((turn) => turn.status === "running"),
+              );
+            }
+
+            const replayCancel = yield* invoke("task_cancel", {
+              taskId: workerTask.taskId,
+              clientRequestId: "cancel-once",
+              reason: "Stop round 1.",
+            });
+            expect(replayCancel.isError).toBe(false);
+            yield* drain;
+            for (const memberThreadId of secondMemberIds) {
+              const member = yield* orchestrator.getThreadProjection(memberThreadId);
+              expect(member.runs.some((run) => run.status === "running")).toBe(true);
+              expect(member.turnItems.some((item) => item.type === "run_interrupt_request")).toBe(
+                false,
+              );
+            }
+
+            const freshCancel = yield* invoke("task_cancel", {
+              taskId: workerTask.taskId,
+              clientRequestId: "cancel-twice",
+              reason: "Stop round 2.",
+            });
+            expect(freshCancel.isError).toBe(false);
+            yield* drain;
+            for (const memberThreadId of secondMemberIds) {
+              const member = yield* waitForProjection(orchestrator, memberThreadId, (projection) =>
+                projection.runs.every((run) => run.status === "interrupted"),
+              );
+              expect(member.providerTurns.every((turn) => turn.status === "interrupted")).toBe(
+                true,
+              );
+            }
+          }),
+      ),
+  );
 });
