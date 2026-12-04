@@ -1676,17 +1676,27 @@ it.live(
         });
         expect(follow.isError, json(follow.content)).not.toBe(true);
         const laterRun = yield* activate(b, childId);
-        const nestedReceipt = yield* nativeCall(b, childId, "delegate_task", {
-          task: "Later nested work",
-          target: { providerInstanceId: instanceId, model: selection.model },
-          clientRequestId: "stop-nested381",
+        const nested = yield* Effect.forEach(["listed", "archived"], (key) =>
+          Effect.gen(function* () {
+            const nestedReceipt = yield* nativeCall(b, childId, "delegate_task", {
+              task: "Later nested work",
+              target: { providerInstanceId: instanceId, model: selection.model },
+              clientRequestId: `stop-nested381-${key}`,
+            });
+            expect(nestedReceipt.isError, json(nestedReceipt.content)).not.toBe(true);
+            const { taskId: nestedId } = yield* decodeTaskReceipt(nestedReceipt.structuredContent);
+            const threadId = (yield* b.threads.getThreadRecords(childId, [
+              "subagents",
+            ])).subagents.find((task) => task.id === nestedId)!.childThreadId!;
+            return { threadId, runId: yield* activate(b, threadId) };
+          }),
+        );
+        // Archiving a subagent leaves its run going.
+        yield* b.threads.dispatch({
+          type: "thread.archive",
+          threadId: nested[1]!.threadId,
+          commandId: CommandId.make("archive-nested381"),
         });
-        expect(nestedReceipt.isError, json(nestedReceipt.content)).not.toBe(true);
-        const { taskId: nestedId } = yield* decodeTaskReceipt(nestedReceipt.structuredContent);
-        const nested = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents.find(
-          (task) => task.id === nestedId,
-        )!;
-        const nestedRun = yield* activate(b, nested.childThreadId!);
         yield* a.threads.dispatch({
           type: "thread.stop",
           threadId: parentId,
@@ -1730,11 +1740,12 @@ it.live(
             (run) => run.id === laterRun,
           )?.status,
         ).toBe("interrupted");
-        expect(
-          (yield* b.threads.getThreadRecords(nested.childThreadId!, ["runs"])).runs.find(
-            (run) => run.id === nestedRun,
-          )?.status,
-        ).toBe("interrupted");
+        for (const { threadId, runId } of nested)
+          expect(
+            (yield* b.threads.getThreadRecords(threadId, ["runs"])).runs.find(
+              (run) => run.id === runId,
+            )?.status,
+          ).toBe("interrupted");
         yield* observed((task) => task.remoteChild?.latestResult?.runId === laterRun);
         const stopped = yield* a.threads.getThreadRecords(parentId, ["subagents", "messages"]);
         expect(stopped.subagents.find((task) => task.id === taskId)).toMatchObject({
@@ -1840,6 +1851,97 @@ it.live(
         expect(stopped).toMatchObject({
           _tag: "Failure",
           failure: { code: "runtime_mode_escalation_denied" },
+        });
+      }),
+    ).pipe(Effect.provide(lifecycleServices)),
+);
+
+it.live(
+  "lifecycle1127: a Stop cancels pending turns only on the threads it may stop when it is recorded",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* makeNode(
+          descriptorOf("raised-stop-b", "B", { peerAuthority: 1 }),
+          "memory",
+          {
+            productionKernel: true,
+          },
+        );
+        const a = yield* makeNode(descriptorOf("raised-stop-a", "A", { peerAuthority: 1 }));
+        yield* linkTo(a.links, b, "full-access");
+        const parentId = ThreadId.make("raised-stop-parent");
+        yield* seedParent(a, parentId);
+        const { taskId, childId } = yield* delegate(a, b, parentId, "raised-stop-job");
+        yield* activate(b, childId);
+        const startNested = Effect.fn("startNested")(function* (key: string) {
+          const receipt = yield* nativeCall(b, childId, "delegate_task", {
+            task: key,
+            target: { providerInstanceId: instanceId, model: selection.model },
+            clientRequestId: `raised-stop-${key}`,
+          });
+          const { taskId: nestedId } = yield* decodeTaskReceipt(receipt.structuredContent);
+          return (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents.find(
+            (task) => task.id === nestedId,
+          )!.childThreadId!;
+        });
+        const setMode = (
+          node: typeof a | typeof b,
+          threadId: ThreadId,
+          runtimeMode: "auto" | "full-access",
+        ) =>
+          node.threads.dispatch({
+            type: "thread.runtime-mode.set",
+            threadId,
+            commandId: CommandId.make(`raised-stop:${threadId}:${runtimeMode}`),
+            runtimeMode,
+          });
+        const withinId = yield* startNested("within");
+        const raisedId = yield* startNested("raised");
+        yield* setMode(a, parentId, "auto");
+        for (const threadId of [childId, withinId, raisedId]) yield* setMode(b, threadId, "auto");
+
+        const authorize = b.authority.authorizeTaskStop;
+        let lateId: ThreadId | undefined;
+        const spy = vi.spyOn(b.authority, "authorizeTaskStop").mockImplementation((scope, input) =>
+          authorize(scope, input).pipe(
+            Effect.tap(
+              Effect.gen(function* () {
+                lateId = yield* startNested("late");
+                yield* setMode(b, lateId, "full-access");
+                yield* setMode(b, raisedId, "full-access");
+              }).pipe(Effect.orDie),
+            ),
+          ),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+        yield* a.remote.requestStop(parentId, taskId, "raised-stop");
+        yield* a.orchestrator
+          .streamStoredEventsFrom({
+            threadId: parentId,
+            afterSequence: 0,
+            eventType: "subagent.updated",
+          })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "subagent.updated" &&
+                event.payload.remoteChild?.stop?.state === "acknowledged",
+            ),
+            Stream.runHead,
+          );
+        const sql = Context.get(b.database, SqlClient.SqlClient);
+        const starts = Effect.fn("starts")(function* (threadId: ThreadId) {
+          return yield* sql`SELECT status FROM orchestration_v2_effect_outbox WHERE thread_id=${threadId} AND effect_type='provider-turn.start'`;
+        });
+        expect({
+          within: yield* starts(withinId),
+          raised: yield* starts(raisedId),
+          late: yield* starts(lateId!),
+        }).toEqual({
+          within: [{ status: "cancelled" }],
+          raised: [{ status: "pending" }],
+          late: [{ status: "pending" }],
         });
       }),
     ).pipe(Effect.provide(lifecycleServices)),

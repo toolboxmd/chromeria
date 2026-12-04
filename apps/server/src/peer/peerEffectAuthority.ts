@@ -38,6 +38,8 @@ export class NativeAuthorityValidation extends Context.Service<
     ) => Effect.Effect<
       {
         readonly births: ReadonlySet<string>;
+        /** Set for a linked machine's Stop: the threads below it that it may stop right now. */
+        readonly stoppable?: Effect.Effect<ReadonlySet<ThreadId>>;
         readonly check: Effect.Effect<void, OrchestratorMcpFailure>;
       },
       OrchestratorMcpFailure

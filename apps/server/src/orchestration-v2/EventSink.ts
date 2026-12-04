@@ -998,6 +998,11 @@ const layerBase: Layer.Layer<
               ),
             )
           : undefined;
+      // A Stop from a linked machine leaves the turns of threads it may not stop.
+      const stoppable =
+        input.cancelUnsettledEffects?.includeSubagentDescendants === true
+          ? yield* admission?.stoppable ?? Effect.undefined
+          : undefined;
       const result = yield* commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
@@ -1231,7 +1236,7 @@ const layerBase: Layer.Layer<
                           ProjectionStoreThreadNotFoundError: () => Effect.succeedNone,
                         }),
                       ),
-                  )
+                  ).pipe(Effect.map((ids) => ids.filter((id) => stoppable?.has(id) ?? true)))
                 : []),
             ];
             for (const threadId of threadIds) {
