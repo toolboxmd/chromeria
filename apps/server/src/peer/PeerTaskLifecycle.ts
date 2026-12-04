@@ -137,6 +137,9 @@ const make = Effect.gen(function* () {
   const recovery = yield* RecoveryWaitState;
   yield* sql`CREATE TABLE IF NOT EXISTS peer_task_stop_receipts (command_id TEXT PRIMARY KEY, semantic_json TEXT NOT NULL)`;
   yield* sql`CREATE TABLE IF NOT EXISTS peer_task_observation_ack (task_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL)`;
+  // Left to choose, SQLite walks every thread's events by sequence; on a busy machine that
+  // outlives the source's request, and the source never learns the job finished.
+  const threadEvents = sql`orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence WHERE application_event_version=2 AND aggregate_kind='thread'`;
   const unavailable = () =>
     new OrchestratorMcpFailure({
       code: "orchestration_error",
@@ -325,7 +328,7 @@ const make = Effect.gen(function* () {
               observedThrough = sequence;
               const rootRevisions = yield* sql<{
                 sequence: number;
-              }>`SELECT COALESCE(MAX(sequence),0) AS sequence FROM orchestration_events WHERE stream_id=${pair.childThreadId} AND sequence<=${sequence} AND event_type IN ${sql.in(lifecycleTypes)} AND (event_type!='turn-item.updated' OR json_extract(payload_json,'$.type') IN ${sql.in(requestItemTypes)})`;
+              }>`SELECT COALESCE(MAX(sequence),0) AS sequence FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence} AND event_type IN ${sql.in(lifecycleTypes)} AND (event_type!='turn-item.updated' OR json_extract(payload_json,'$.type') IN ${sql.in(requestItemTypes)})`;
               const rootSequence = rootRevisions[0]?.sequence ?? 0;
               const child = yield* threads.getThreadRecords(
                 pair.childThreadId,
@@ -361,7 +364,7 @@ const make = Effect.gen(function* () {
               const revisions = yield* sql<{
                 request_id: string;
                 revision: number;
-              }>`SELECT CASE WHEN event_type='runtime-request.updated' THEN json_extract(payload_json, '$.id') ELSE json_extract(payload_json, '$.requestId') END AS request_id, MAX(sequence) AS revision FROM orchestration_events WHERE stream_id = ${pair.childThreadId} AND sequence <= ${sequence} AND (event_type = 'runtime-request.updated' OR (event_type='turn-item.updated' AND json_extract(payload_json,'$.requestId') IS NOT NULL)) GROUP BY request_id`;
+              }>`SELECT CASE WHEN event_type='runtime-request.updated' THEN json_extract(payload_json, '$.id') ELSE json_extract(payload_json, '$.requestId') END AS request_id, MAX(sequence) AS revision FROM ${threadEvents} AND stream_id = ${pair.childThreadId} AND sequence <= ${sequence} AND (event_type = 'runtime-request.updated' OR (event_type='turn-item.updated' AND json_extract(payload_json,'$.requestId') IS NOT NULL)) GROUP BY request_id`;
               const revisionById = new Map(revisions.map((row) => [row.request_id, row.revision]));
               let pendingChildren = 0;
               let queuedRuns = child.runs.filter(
@@ -508,7 +511,7 @@ const make = Effect.gen(function* () {
                 const nestedRevisions = yield* sql<{
                   request_id: string;
                   revision: number;
-                }>`SELECT CASE WHEN event_type='runtime-request.updated' THEN json_extract(payload_json, '$.id') ELSE json_extract(payload_json, '$.requestId') END AS request_id, MAX(sequence) AS revision FROM orchestration_events WHERE stream_id = ${task.childThreadId} AND sequence <= ${sequence} AND (event_type = 'runtime-request.updated' OR (event_type='turn-item.updated' AND json_extract(payload_json,'$.requestId') IS NOT NULL)) GROUP BY request_id`;
+                }>`SELECT CASE WHEN event_type='runtime-request.updated' THEN json_extract(payload_json, '$.id') ELSE json_extract(payload_json, '$.requestId') END AS request_id, MAX(sequence) AS revision FROM ${threadEvents} AND stream_id = ${task.childThreadId} AND sequence <= ${sequence} AND (event_type = 'runtime-request.updated' OR (event_type='turn-item.updated' AND json_extract(payload_json,'$.requestId') IS NOT NULL)) GROUP BY request_id`;
                 const nestedRevisionById = new Map(
                   nestedRevisions.map((row) => [row.request_id, row.revision]),
                 );
@@ -546,7 +549,7 @@ const make = Effect.gen(function* () {
                 !recoveryWaiting;
               const revisionsThrough = yield* sql<{
                 sequence: number;
-              }>`SELECT COALESCE(MAX(sequence),0) AS sequence FROM orchestration_events WHERE stream_id IN ${sql.in(executionThreads)} AND sequence<=${sequence} AND event_type IN ${sql.in(lifecycleTypes)} AND (event_type!='turn-item.updated' OR json_extract(payload_json,'$.type') IN ${sql.in(requestItemTypes)})`;
+              }>`SELECT COALESCE(MAX(sequence),0) AS sequence FROM ${threadEvents} AND stream_id IN ${sql.in(executionThreads)} AND sequence<=${sequence} AND event_type IN ${sql.in(lifecycleTypes)} AND (event_type!='turn-item.updated' OR json_extract(payload_json,'$.type') IN ${sql.in(requestItemTypes)})`;
               let stopExecution: PeerTaskSnapshot["stopExecution"];
               if (
                 (operation.type === "observe" || operation.type === "snapshot") &&
@@ -683,7 +686,7 @@ const make = Effect.gen(function* () {
                 sequence: number;
                 run_id: string;
                 status: "completed" | "failed" | "cancelled" | "interrupted";
-              }>`WITH transitions AS (SELECT sequence,json_extract(payload_json,'$.id') AS run_id,json_extract(payload_json,'$.status') AS status,LAG(json_extract(payload_json,'$.status')) OVER (PARTITION BY json_extract(payload_json,'$.id') ORDER BY sequence) AS previous_status FROM orchestration_events WHERE stream_id=${pair.childThreadId} AND sequence<=${sequence} AND event_type IN ('run.created','run.updated')) SELECT sequence,run_id,status FROM transitions WHERE sequence>${operation.after} AND status IN ('completed','failed','cancelled','interrupted') AND (previous_status IS NULL OR previous_status<>status) ORDER BY sequence LIMIT 32`;
+              }>`WITH transitions AS (SELECT sequence,json_extract(payload_json,'$.id') AS run_id,json_extract(payload_json,'$.status') AS status,LAG(json_extract(payload_json,'$.status')) OVER (PARTITION BY json_extract(payload_json,'$.id') ORDER BY sequence) AS previous_status FROM ${threadEvents} AND stream_id=${pair.childThreadId} AND sequence<=${sequence} AND event_type IN ('run.created','run.updated')) SELECT sequence,run_id,status FROM transitions WHERE sequence>${operation.after} AND status IN ('completed','failed','cancelled','interrupted') AND (previous_status IS NULL OR previous_status<>status) ORDER BY sequence LIMIT 32`;
 
               const predecessors = new Set(child.runs.map((run) => run.restartContinuationOfRunId));
               let cursor = operation.after;
@@ -867,7 +870,7 @@ const make = Effect.gen(function* () {
             // and a later revision anywhere in the job moves its snapshot.
             const later = yield* sql<{
               sequence: number;
-            }>`SELECT sequence FROM orchestration_events WHERE stream_id IN ${sql.in([...threadsOfJob])} AND (sequence>${afterSnapshot} OR (stream_id=${pair.childThreadId} AND sequence>${after})) AND event_type IN ${sql.in(lifecycleTypes)} AND (event_type!='turn-item.updated' OR json_extract(payload_json,'$.type') IN ${sql.in(requestItemTypes)}) LIMIT 1`;
+            }>`SELECT sequence FROM ${threadEvents} AND stream_id IN ${sql.in([...threadsOfJob])} AND (sequence>${afterSnapshot} OR (stream_id=${pair.childThreadId} AND sequence>${after})) AND event_type IN ${sql.in(lifecycleTypes)} AND (event_type!='turn-item.updated' OR json_extract(payload_json,'$.type') IN ${sql.in(requestItemTypes)}) LIMIT 1`;
             return later.length > 0 ? undefined : threadsOfJob;
           }).pipe(
             // A job that cannot be watched is named, so its own follower meets the refusal.
