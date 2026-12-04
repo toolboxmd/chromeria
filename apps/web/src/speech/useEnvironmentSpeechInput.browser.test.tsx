@@ -220,6 +220,7 @@ function mockPlatform(
       },
     },
     cancelRecording() {},
+    dispose() {},
     deleteRecording() {},
   };
 }
