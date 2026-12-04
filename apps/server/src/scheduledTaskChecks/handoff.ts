@@ -275,6 +275,8 @@ export const resolveSchedulerRun = Effect.fn("ScheduledTaskChecks.resolveSchedul
     if (origin?.user_message_id == null) return null;
     for (const state of yield* listCheckStates()) {
       for (const run of state.runs) {
+        // Reports hold a run back from its check; a run without one has nothing to hold.
+        if (run.checkVersion === null) continue;
         if (!holdsTask(state, run) || run.threadId !== input.callerThreadId) continue;
         if (run.sends.some((send) => send.messageId === origin.user_message_id))
           return { scheduledTaskId: state.taskId, schedulerRunId: run.id } as const;

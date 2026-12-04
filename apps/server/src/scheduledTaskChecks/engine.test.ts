@@ -380,7 +380,7 @@ it.effect("reports a dispatched but unchecked run as running, never as succeeded
     yield* h.fire("scheduled");
     const state = yield* h.state();
     assert.deepEqual(checkedRunStatus(state), { status: "running", error: null });
-    assert.equal(outcomeCheckSummary(state).run?.stage, "running");
+    assert.equal(outcomeCheckSummary(state)?.run?.stage, "running");
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
@@ -401,7 +401,7 @@ it.effect(
       yield* exhaust(h);
       const stuck = yield* h.state();
       assert.equal(stuck.runs[0]?.stage, "needs-you");
-      assert.isTrue(outcomeCheckSummary(stuck).run?.resumable === true);
+      assert.isTrue(outcomeCheckSummary(stuck)?.run?.resumable === true);
       assert.equal(checkedRunStatus(stuck)?.status, "failed");
       // Scheduled fires still skip; only Run now resumes, in the same run and thread.
       assert.equal((yield* h.decide("scheduled", NOW + 99_000_000))._tag, "skip");
@@ -574,6 +574,48 @@ it.effect("a Prism pick selects the model of a new thread only and prefixes its 
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect("a role needs no outcome check: its run ends with its work", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(NOW);
+    const h = yield* harness({ role: "picked-model" });
+    for (const half of [{ checkCommand: "check" }, { checkReason: "outcome" }]) {
+      const refused = yield* Effect.flip(h.save({ ...half, role: "computer-use" }, null, null));
+      assert.include(refused.message, "both checkCommand and checkReason");
+    }
+    const launched = task({ threadId: null });
+    yield* h.save({ role: "computer-use" }, null, null);
+    yield* h.fire("scheduled", NOW, launched);
+    assert.equal(h.sent[0]?.modelSelection?.model, "picked-model");
+    assert.match(h.sent[0]!.text, /KIT\n\nDo the work\n\n/);
+    assert.notInclude(h.sent[0]!.text, "outcome check");
+    // A failed turn continues in its thread; a finished one ends the run.
+    h.set({ ...idle, runError: "provider failed" });
+    yield* h.runs.drive(launched);
+    assert.equal((yield* h.state()).runs[0]?.stage, "retry");
+    yield* TestClock.adjust(30_000);
+    yield* h.runs.drive(launched);
+    assert.equal(h.sent[1]?.kind, "continue");
+    // Nothing judges this run, so its own thread may edit the task.
+    const runThread = (yield* h.state()).runs[0]!.threadId;
+    yield* h.save({ lane: "hard" }, runThread, null);
+    h.set({ runError: null });
+    yield* h.runs.drive(launched);
+    assert.equal((yield* h.state()).runs[0]?.stage, "done");
+    assert.deepEqual(h.checks, []);
+    // Its first check is tested like any new one, and judges later runs.
+    h.pass(true);
+    const check = { checkCommand: "check", checkReason: "outcome" };
+    assert.include((yield* Effect.flip(h.save(check, null, null))).message, "already passes");
+    h.pass(false);
+    yield* h.save(check, null, null);
+    yield* h.fire("manual", NOW + 60_000, launched);
+    assert.deepEqual(
+      (yield* h.state()).runs.map((run) => run.checkVersion),
+      [null, 1],
+    );
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("a ui-lane task cannot post into a bound thread, whose model is not the ui kit's", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
@@ -586,11 +628,14 @@ it.effect("a ui-lane task cannot post into a bound thread, whose model is not th
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("a ui-lane task without a role runs as a worker, so Prism places it", () =>
+it.effect("a ui-lane or unchecked task without a role runs as a worker, so Prism places it", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
     const created = yield* harness();
     yield* created.save({ checkCommand: "check", checkReason: "outcome", lane: "ui" }, null, null);
+    assert.equal((yield* created.state()).role, "worker");
+    yield* created.runs.removeTask(taskId, null, Effect.void);
+    yield* created.save({ lane: "hard" }, null, null);
     assert.equal((yield* created.state()).role, "worker");
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -1056,7 +1101,7 @@ it.effect("imported runs stay inert history and Run now starts a new run", () =>
       lastSuccessfulRunId: null,
     };
     yield* writeCheckState(null, imported);
-    const summary = outcomeCheckSummary(yield* h.state());
+    const summary = outcomeCheckSummary(yield* h.state())!;
     assert.isTrue(summary.run?.imported === true);
     assert.isFalse(summary.run?.resumable === true);
     assert.equal(checkedRunStatus(yield* h.state())?.status, "failed");

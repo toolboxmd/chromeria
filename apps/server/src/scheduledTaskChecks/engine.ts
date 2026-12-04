@@ -174,7 +174,7 @@ const sendIdentity = (run: CheckedRun, index: number) => ({
 });
 
 const runContext = (task: ScheduledTask, run: CheckedRun) =>
-  `Scheduled task ${task.id}, run ${run.id}. Immutable outcome check version ${run.checkVersion}.\n`;
+  `Scheduled task ${task.id}, run ${run.id}.${run.checkVersion === null ? "" : ` Immutable outcome check version ${run.checkVersion}.`}\n`;
 
 /** First sends carry the task prompt; continuations ask the same thread to finish. */
 function sendText(
@@ -591,7 +591,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
       manualRequestId === undefined ? `${task.id}:${slot}` : `${task.id}:manual:${manualRequestId}`,
     ...(manualRequestId === undefined ? {} : { manualRequestId }),
     slot,
-    checkVersion: state.kind === "agent" ? activeCheck(state).version : null,
+    checkVersion: activeCheck(state)?.version ?? null,
     threadId:
       state.kind === "agent"
         ? (task.threadId ??
@@ -884,8 +884,12 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
         } else if (run.stage === "running" || run.stage === "usage-limit") {
           // A passed check waits for bound reports before it is run again.
           if (run.awaitingReports === true && fence.kind !== "released") return;
-          const { result, cwd } = yield* check(task, state, run, now);
-          if (result.passed) {
+          // Without a pinned check, a run passes once its work ends without an error.
+          const { result, cwd } =
+            run.checkVersion === null
+              ? { result: null, cwd: null }
+              : yield* check(task, state, run, now);
+          if (result === null ? observation.runError === null : result.passed) {
             const checked = state;
             const passedRun = run;
             // Settle only in one transaction that re-evaluates the run's own work,
@@ -921,7 +925,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
               yield* retry(
                 failedState,
                 failedRun,
-                observation.runError ?? `Outcome check failed:\n${result.output}`,
+                observation.runError ?? `Outcome check failed:\n${result?.output}`,
                 now,
               );
             }),
@@ -937,7 +941,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
 
   const judgedGuard = (state: CheckState | null, actorThreadId: ThreadId | null) => {
     const run = state === null ? undefined : unfinishedRun(state);
-    return actorThreadId !== null && run?.threadId === actorThreadId
+    return actorThreadId !== null && run?.threadId === actorThreadId && run.checkVersion !== null
       ? Effect.fail(fail("A judged thread cannot change its own scheduled task or outcome check."))
       : Effect.void;
   };
@@ -1005,9 +1009,11 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
       }
       if (fields.revertCheckVersion !== undefined)
         return yield* fail("This task has no outcome check to revert.");
-      if (fields.checkCommand === undefined || fields.checkReason === undefined)
+      const { checkCommand, checkReason } = fields;
+      if ((checkCommand === undefined) !== (checkReason === undefined))
         return yield* fail("An outcome check needs both checkCommand and checkReason.");
-      if (!creationChecked)
+      const unchecked = checkCommand === undefined || checkReason === undefined;
+      if (!unchecked && !creationChecked)
         return yield* fail("The creation-time check has no matching live admission.");
       const stored = yield* writeCheckState(null, {
         version: 1,
@@ -1015,18 +1021,20 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
         revision: 0,
         kind: "agent",
         command: null,
-        role: fields.role ?? (fields.lane === "ui" ? "worker" : null),
+        role: fields.role ?? (unchecked || fields.lane === "ui" ? "worker" : null),
         lane: fields.lane ?? null,
-        checks: [
-          {
-            version: 1,
-            command: fields.checkCommand,
-            actor: input.actor,
-            reason: fields.checkReason,
-            createdAt: iso(now),
-            revertedFrom: null,
-          },
-        ],
+        checks: unchecked
+          ? []
+          : [
+              {
+                version: 1,
+                command: checkCommand,
+                actor: input.actor,
+                reason: checkReason,
+                createdAt: iso(now),
+                revertedFrom: null,
+              },
+            ],
         runs: [],
         failureStreak: 0,
         lastError: null,
@@ -1060,7 +1068,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
       checks = [
         ...checks,
         {
-          version: activeCheck(state).version + 1,
+          version: (activeCheck(state)?.version ?? 0) + 1,
           command,
           actor: input.actor,
           reason: fields.checkReason,
@@ -1085,7 +1093,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     let creationChecked = false;
     const fields = input.fields;
     if (
-      state === null &&
+      (state === null || (state.kind === "agent" && activeCheck(state) === undefined)) &&
       fields.command === undefined &&
       input.schedule.type !== "webhook" &&
       fields.revertCheckVersion === undefined &&

@@ -1348,6 +1348,19 @@ it.effect(
           timeZone: "Europe/Warsaw",
         });
         assert.equal("nextRunAt" in daily ? daily.nextRunAt : null, "2026-10-08T16:00:00.000Z");
+        // A role alone is no outcome check.
+        yield* service.scheduleTask(scope, {
+          purposeIntent: { version: 1, intent: { type: "unscoped" } },
+          projectId,
+          prompt: "Download the statement",
+          role: "computer-use",
+          schedule: { type: "fixed_time", timeOfDay: "09:00", monthDays: [1] },
+        });
+        const roleTask = (yield* service.listScheduledTasks(scope, { projectId })).tasks.find(
+          (entry) => entry.prompt === "Download the statement",
+        );
+        assert.equal(roleTask?.lastRunStatus, "never");
+        assert.isUndefined(roleTask?.outcomeCheck);
       }).pipe(Effect.provide(mcp), Effect.scoped);
     }).pipe(Effect.scoped),
 );
