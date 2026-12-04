@@ -1039,10 +1039,6 @@ const make = Effect.gen(function* () {
       .getRun(thread.id, record.originRunId)
       .pipe(Effect.mapError(unavailable));
     if (originRun === undefined) return false;
-    const stopReached = yield* threads
-      .hasRunInterruptRequest(thread.id, record.originRunId)
-      .pipe(Effect.mapError(unavailable));
-    if (stopReached) return false;
     const restartCut =
       originRun.status === "cancelled" &&
       originRun.restartCut !== undefined &&
@@ -1050,8 +1046,59 @@ const make = Effect.gen(function* () {
         originRun.restartCut.continuation === "declined" &&
         originRun.restartCut.reason === RESTART_CUT_REASONS.STOP_REQUESTED
       );
-    if (originRun.status !== "completed" && originRun.status !== "failed" && !restartCut)
-      return false;
+    const endedNormally = originRun.status === "completed" || originRun.status === "failed";
+    if (!endedNormally && !restartCut) return false;
+    const stopReached = yield* threads
+      .hasRunInterruptRequest(thread.id, record.originRunId)
+      .pipe(Effect.mapError(unavailable));
+    if (stopReached) {
+      if (!endedNormally) return false;
+      // Stop on an idle thread or leftover background work marks the latest finished run
+      // after it has already ended; only a Stop requested before the run settled revokes it.
+      const order = yield* sql<{
+        readonly stop_sequence: number | null;
+        readonly ended_sequence: number | null;
+      }>`SELECT
+          MIN(CASE
+            WHEN event_type = 'turn-item.updated'
+              AND json_extract(payload_json, '$.runId') = ${record.originRunId}
+              AND json_extract(payload_json, '$.type') = 'run_interrupt_request'
+              AND json_extract(payload_json, '$.status') <> 'cancelled'
+            THEN sequence
+          END) AS stop_sequence,
+          MIN(CASE
+            WHEN event_type = 'run.updated'
+              AND json_extract(payload_json, '$.id') = ${record.originRunId}
+              AND json_extract(payload_json, '$.status') IN ('completed', 'failed')
+            THEN sequence
+          END) AS ended_sequence
+        FROM ${threadEvents}
+        AND stream_id = ${thread.id}`.pipe(Effect.mapError(unavailable));
+      const timing = order[0];
+      if (timing !== undefined && timing.stop_sequence !== null && timing.ended_sequence !== null) {
+        if (timing.stop_sequence <= timing.ended_sequence) return false;
+      } else {
+        // Projection maintenance may have pruned old event rows; fall back to timestamps,
+        // failing closed on missing timestamps or ties.
+        if (originRun.completedAt === null) return false;
+        const stopRows = yield* sql<{ readonly started_at: string | null }>`
+          SELECT MIN(json_extract(payload_json, '$.startedAt')) AS started_at
+          FROM orchestration_v2_projection_turn_items
+            INDEXED BY orchestration_v2_projection_turn_items_stop_request_idx
+          WHERE thread_id = ${thread.id}
+            AND run_id = ${record.originRunId}
+            AND type = 'run_interrupt_request'
+            AND status <> 'cancelled'`.pipe(Effect.mapError(unavailable));
+        const startedAt = stopRows[0]?.started_at;
+        const parsedStop =
+          startedAt === null || startedAt === undefined ? Option.none() : DateTime.make(startedAt);
+        if (
+          Option.isNone(parsedStop) ||
+          DateTime.toEpochMillis(parsedStop.value) <= DateTime.toEpochMillis(originRun.completedAt)
+        )
+          return false;
+      }
+    }
     const retired = yield* isThreadRetired(thread.id).pipe(
       Effect.provideService(ProjectionStore.ProjectionStoreV2, threads),
       Effect.mapError(unavailable),
