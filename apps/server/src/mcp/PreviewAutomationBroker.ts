@@ -742,7 +742,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           return Effect.succeed([false, current] as const);
         }
         return recheckScope(input.scope, input.operation).pipe(
-          Effect.andThen(
+          Effect.andThen(() =>
             Queue.offer(connection.queue, {
               type: "request",
               connectionId: connection.connectionId,
@@ -755,6 +755,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
                 operation: input.operation,
                 input: input.input,
                 timeoutMs,
+                deadlineMs: performance.now() + timeoutMs,
               },
             }),
           ),
@@ -878,6 +879,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       ...(watch === undefined ? {} : { watch }),
       resource: recheckScope(pending.scope, pending.context.operation),
       dispatch: Effect.gen(function* () {
+        // Checked first: the caller can stop waiting while its authority is read.
+        yield* recheckScope(pending.scope, pending.context.operation);
         const latest = yield* SynchronizedRef.get(state);
         const host = latest.clients.get(input.clientId);
         if (
@@ -889,7 +892,6 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             code: "capability_denied",
             message: "The original preview request or execution host was retired.",
           });
-        yield* recheckScope(pending.scope, pending.context.operation);
       }),
     };
   });
