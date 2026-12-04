@@ -63,16 +63,21 @@ function restRow(row: HTMLElement | null) {
   const rest = () => {
     row.scrollLeft = restLeft(row);
   };
+  let stopWaiting: (() => void) | undefined;
   if (row.getClientRects().length > 0) {
     rest();
-    return undefined;
+  } else {
+    stopWaiting = observeResize(row, () => {
+      if (row.getClientRects().length === 0) return;
+      stopWaiting?.();
+      rest();
+    });
   }
-  const stopWaiting = observeResize(row, () => {
-    if (row.getClientRects().length === 0) return;
-    stopWaiting();
-    rest();
-  });
-  return stopWaiting;
+  // A row that leaves while open (settled, snoozed, hidden behind the other view) is forgotten.
+  return () => {
+    stopWaiting?.();
+    if (openRow === row) forgetOpenRow();
+  };
 }
 
 function SwipeAction({ action, snap }: { action: PromachosSwipeAction; snap: string }) {

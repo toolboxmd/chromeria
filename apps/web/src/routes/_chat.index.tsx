@@ -46,13 +46,13 @@ function IndexDraftLanding() {
   const startedAttemptRef = useRef<number | null>(null);
   const [startState, setStartState] = useState({ failed: false, retryRequest: 0 });
 
-  // Fork: in Promachos mode the landing page opens a conversation in the home.
+  // Fork: the landing page opens a conversation in the home in Promachos mode, and outside it in Code.
   const mostRecentProject = usePromachosLanding(
     sortScopedProjectsForSidebar(
       projects.filter((project) => project.archivedAt == null),
       threads,
       "updated_at",
-    )[0] ?? null,
+    ),
   );
   const attempt = startState.retryRequest;
 

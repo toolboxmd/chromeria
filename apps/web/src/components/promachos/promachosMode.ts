@@ -6,6 +6,7 @@
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ProjectId, ScopedProjectRef } from "@t3tools/contracts";
 import { useRouter } from "@tanstack/react-router";
+import { useEffect, useSyncExternalStore } from "react";
 import * as Schema from "effect/Schema";
 
 import { promachosMultipleModelSelections } from "@t3tools/client-runtime/promachos/start";
@@ -15,13 +16,14 @@ import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useClientSettings } from "../../hooks/useSettings";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import { usePrimaryEnvironmentId } from "../../state/environments";
-import { readThreadShell, useProjects, useServerConfigs } from "../../state/entities";
+import { useProjects, useServerConfigs, useThreadShell } from "../../state/entities";
+import { useThreadRouteTarget } from "../../hooks/useThreadRouteTarget";
+import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../../threadRoutes";
 import { useComposerDraftStore } from "../../composerDraftStore";
-import { resolveThreadRouteTarget } from "../../threadRoutes";
 import {
   NO_PROMACHOS_VIEW_PLACES,
-  PromachosViewPlaces,
-  switchPromachosView,
+  promachosViewPath,
+  recordPromachosPlace,
   type PromachosView,
 } from "./promachosViewSwitch";
 import {
@@ -37,51 +39,100 @@ export function usePromachosMode(): [boolean, (enabled: boolean) => void] {
   return [enabled, setEnabled];
 }
 
-const PROMACHOS_VIEW_PLACES_STORAGE_KEY = "chromeria:promachos-view-places";
+// The thread last open in each view and the one open now, kept per window and only while it
+// lives: a stored value would be shared by every window, and each would write its own thread.
+let viewPlaces = NO_PROMACHOS_VIEW_PLACES;
+let openThread: { readonly view: PromachosView; readonly path: string } | null = null;
+
+// Set while a switch to Code is still navigating: the Code sidebar is shown but keeps the thread
+// it last showed until the route is back on Code's own page.
+let codeSidebarHeld = false;
+const codeSidebarHeldListeners = new Set<() => void>();
+function holdCodeSidebar(held: boolean) {
+  codeSidebarHeld = held;
+  for (const listener of codeSidebarHeldListeners) listener();
+}
+function subscribeCodeSidebarHeld(listener: () => void) {
+  codeSidebarHeldListeners.add(listener);
+  return () => codeSidebarHeldListeners.delete(listener);
+}
+
+/** Whether the Code sidebar must not follow the route yet; see `useSwitchPromachosView`. */
+export function useCodeSidebarHeld(): boolean {
+  return useSyncExternalStore(subscribeCodeSidebarHeld, () => codeSidebarHeld);
+}
 
 /**
- * Whether Promachos mode is on, and a switch between the two views that returns each to the page
- * it was left on. The Code sidebar stays mounted behind Promachos mode, so the order matters: it
- * is hidden before the route leaves its thread, and shown only once the route is back.
+ * Records the open thread or draft as the place of the view it belongs to. Mounted once by the
+ * app shell, outside the two sidebars: a hidden sidebar runs no effects. The path is built from
+ * the route's thread, not read from the location, which the router commits before its matches.
  */
-export function useSwitchPromachosView(): [boolean, (to: PromachosView) => void] {
-  const [enabled, setEnabled] = usePromachosMode();
-  const [places, setPlaces] = useLocalStorage(
-    PROMACHOS_VIEW_PLACES_STORAGE_KEY,
-    NO_PROMACHOS_VIEW_PLACES,
-    PromachosViewPlaces,
+export function useRecordPromachosViewPlace(): void {
+  const target = useThreadRouteTarget();
+  const thread = useThreadShell(target?.kind === "server" ? target.threadRef : null);
+  const draft = useComposerDraftStore((store) =>
+    target?.kind === "draft" ? store.getDraftSession(target.draftId) : null,
   );
   const { refs } = usePromachosHome();
   const router = useRouter();
+  const open = thread ?? draft;
+  const view: PromachosView | null =
+    target === null || !open
+      ? null
+      : isInPromachosHome(scopeProjectRef(open.environmentId, open.projectId), refs)
+        ? "promachos"
+        : "code";
+  const path =
+    target === null
+      ? null
+      : target.kind === "server"
+        ? router.buildLocation({
+            to: "/$environmentId/$threadId",
+            params: buildThreadRouteParams(target.threadRef),
+          }).href
+        : router.buildLocation({
+            to: "/draft/$draftId",
+            params: buildDraftThreadRouteParams(target.draftId),
+          }).href;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records the open thread in module state; links, history and the palette open threads, so no single handler can
+  useEffect(() => {
+    openThread = view === null || path === null ? null : { view, path };
+    if (openThread !== null) {
+      viewPlaces = recordPromachosPlace(viewPlaces, openThread.view, openThread.path);
+    }
+  }, [view, path]);
+}
+
+/**
+ * Promachos mode and the switch that returns each view to the thread last open in it. The mode
+ * changes first, so the page opened already belongs to the new view. The mounted Code sidebar must
+ * never follow the route to a Promachos thread: it is hidden, or held, until the route is Code's.
+ */
+export function useSwitchPromachosView(): [boolean, (to: PromachosView) => void] {
+  const [enabled, setEnabled] = usePromachosMode();
+  const router = useRouter();
   const switchView = (to: PromachosView) => {
     if ((to === "promachos") === enabled) return;
-    const target = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
-    const open =
-      target === null
-        ? null
-        : target.kind === "server"
-          ? readThreadShell(target.threadRef)
-          : useComposerDraftStore.getState().getDraftSession(target.draftId);
     const path = router.state.location.href;
-    const next = switchPromachosView({
+    const next = promachosViewPath({
       to,
-      places,
+      places: viewPlaces,
       path,
-      openThreadView: !open
-        ? null
-        : isInPromachosHome(scopeProjectRef(open.environmentId, open.projectId), refs)
-          ? "promachos"
-          : "code",
+      openThreadView: openThread?.view ?? null,
     });
-    setPlaces(next.places);
     if (to === "promachos") {
       setEnabled(true);
-      if (next.path !== path) void router.navigate({ href: next.path });
-    } else if (next.path === path) {
-      setEnabled(false);
-    } else {
-      void router.navigate({ href: next.path }).then(() => setEnabled(false));
+      if (next !== path) void router.navigate({ href: next });
+      return;
     }
+    if (next === path) {
+      setEnabled(false);
+      return;
+    }
+    holdCodeSidebar(true);
+    setEnabled(false);
+    // Released however the navigation ends, so a failed or superseded one cannot strand it.
+    void router.navigate({ href: next }).finally(() => holdCodeSidebar(false));
   };
   return [enabled, switchView];
 }
@@ -107,15 +158,30 @@ export function usePromachosHome(active = true): {
 }
 
 /**
- * The project the landing page starts a draft in: the home while Promachos mode is on, so a
- * discarded draft or a remembered conversation that is gone leaves the user in his chats.
+ * The project the landing page starts a draft in, from the projects most recent first. In
+ * Promachos mode it is the home, so a discarded draft or a remembered conversation that is gone
+ * leaves the user in his chats. In Code it is the first project outside the home, whose drafts
+ * the Code list shows.
  */
 export function usePromachosLanding<T extends { environmentId: EnvironmentId; id: ProjectId }>(
-  mostRecent: T | null,
+  projects: ReadonlyArray<T>,
 ): { environmentId: EnvironmentId; id: ProjectId } | null {
   const [enabled] = usePromachosMode();
-  const { start } = usePromachosHome(enabled);
-  return start === null ? mostRecent : { environmentId: start.environmentId, id: start.projectId };
+  const { start, refs } = usePromachosHome();
+  if (enabled && start !== null) return { environmentId: start.environmentId, id: start.projectId };
+  return (
+    projects.find(
+      (project) =>
+        !isInPromachosHome({ environmentId: project.environmentId, projectId: project.id }, refs),
+    ) ??
+    projects[0] ??
+    null
+  );
+}
+
+/** The home's projects as `environmentId:projectId` keys, as the sidebar keys its drafts. */
+export function usePromachosHomeKeys(): ReadonlySet<string> {
+  return new Set(usePromachosHome().refs.map((ref) => `${ref.environmentId}:${ref.projectId}`));
 }
 
 /** Whether a thread in `projectRef` renders as a Promachos chat right now. */

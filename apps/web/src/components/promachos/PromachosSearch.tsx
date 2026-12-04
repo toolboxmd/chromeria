@@ -13,7 +13,6 @@ import {
 } from "@t3tools/client-runtime/state/thread-search";
 import type { ContextMenuSource, ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts";
 import { foldSearchQuery, rankMessageMatches } from "@t3tools/shared/paletteSearch";
-import { DndContext } from "@dnd-kit/core";
 import { useGT } from "gt-react";
 import { useState, type KeyboardEvent } from "react";
 
@@ -25,7 +24,9 @@ import { SidebarSearchResultRow } from "../sidebar/SidebarThreadRow";
 
 const NO_PROVIDER_ENTRIES = new Map<string, never>();
 const ignoreFileDrop = () => {};
-const resultId = (index: number) => `sidebar-thread-search-result-${index}`;
+/** Both sidebars stay mounted, so these ids must differ from the Code sidebar's. */
+export const PROMACHOS_SEARCH_RESULT_ID_PREFIX = "promachos-search-result";
+const resultId = (index: number) => `${PROMACHOS_SEARCH_RESULT_ID_PREFIX}-${index}`;
 const matchKeyOf = (thread: EnvironmentThreadShell) =>
   threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id });
 const threadKeyOf = (thread: EnvironmentThreadShell) =>
@@ -172,40 +173,39 @@ export function PromachosSearchResults({
     );
   }
   return (
-    // The shared result row can drag out as chat context, so it needs a drag context around it.
-    <DndContext autoScroll={false}>
-      <ul
-        id="sidebar-thread-search-results"
-        role="listbox"
-        aria-label={gt`Thread search results`}
-        className="flex flex-col gap-px"
-      >
-        {search.results.map((thread, index) => {
-          const threadKey = threadKeyOf(thread);
-          return (
-            <SidebarSearchResultRow
-              key={threadKey}
-              isSettled={isSettled(thread)}
-              thread={thread}
-              project={null}
-              projectDisplayName={null}
-              environmentLabel={null}
-              environmentMachine="server"
-              providerEntryByInstanceId={NO_PROVIDER_ENTRIES}
-              isHighlighted={search.activeIndex === index}
-              isRouteActive={routeThreadKey === threadKey}
-              resultId={resultId(index)}
-              searchMatch={search.messageMatchOf(thread)}
-              searchQuery={search.query}
-              searchMatchQuery={search.matchQuery}
-              onHighlight={() => search.highlight(index)}
-              onSelect={() => search.select(thread)}
-              onContextMenu={onContextMenu}
-              onFileDropThreads={ignoreFileDrop}
-            />
-          );
-        })}
-      </ul>
-    </DndContext>
+    // No drag context: results do not drag here, and a default one would start a drag on press
+    // and swallow the click that opens the result.
+    <ul
+      id={`${PROMACHOS_SEARCH_RESULT_ID_PREFIX}s`}
+      role="listbox"
+      aria-label={gt`Thread search results`}
+      className="flex flex-col gap-px"
+    >
+      {search.results.map((thread, index) => {
+        const threadKey = threadKeyOf(thread);
+        return (
+          <SidebarSearchResultRow
+            key={threadKey}
+            isSettled={isSettled(thread)}
+            thread={thread}
+            project={null}
+            projectDisplayName={null}
+            environmentLabel={null}
+            environmentMachine="server"
+            providerEntryByInstanceId={NO_PROVIDER_ENTRIES}
+            isHighlighted={search.activeIndex === index}
+            isRouteActive={routeThreadKey === threadKey}
+            resultId={resultId(index)}
+            searchMatch={search.messageMatchOf(thread)}
+            searchQuery={search.query}
+            searchMatchQuery={search.matchQuery}
+            onHighlight={() => search.highlight(index)}
+            onSelect={() => search.select(thread)}
+            onContextMenu={onContextMenu}
+            onFileDropThreads={ignoreFileDrop}
+          />
+        );
+      })}
+    </ul>
   );
 }

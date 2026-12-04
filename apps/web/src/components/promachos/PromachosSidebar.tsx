@@ -46,7 +46,11 @@ import {
   promachosOlderSettledScopes,
 } from "@t3tools/client-runtime/promachos/conversations";
 import { PromachosDraftRows } from "./PromachosDrafts";
-import { PromachosSearchResults, usePromachosSearch } from "./PromachosSearch";
+import {
+  PROMACHOS_SEARCH_RESULT_ID_PREFIX,
+  PromachosSearchResults,
+  usePromachosSearch,
+} from "./PromachosSearch";
 import { PromachosSwipeRow, type PromachosSwipeAction } from "./PromachosSwipeRow";
 import { usePromachosHome, useStartPromachosConversation } from "./promachosMode";
 
@@ -303,6 +307,7 @@ function PromachosConversationList({
             searchResultCount={search.results.length}
             activeSearchResultIndex={search.activeIndex}
             onClearSearch={search.clear}
+            searchResultIdPrefix={PROMACHOS_SEARCH_RESULT_ID_PREFIX}
           />
         </SidebarGroup>
       }

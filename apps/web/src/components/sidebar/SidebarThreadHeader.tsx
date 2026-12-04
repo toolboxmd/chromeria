@@ -31,6 +31,8 @@ export interface SidebarThreadHeaderProps {
   onClearSearch: () => void;
   /** Fork: the Promachos list names its button "New conversation" and draws a plus. */
   newThread?: { readonly label: string; readonly icon: ReactNode } | undefined;
+  /** Fork: both sidebars stay mounted, so the Promachos list names its results by its own ids. */
+  searchResultIdPrefix?: string | undefined;
 }
 
 export function SidebarThreadHeader({
@@ -50,6 +52,7 @@ export function SidebarThreadHeader({
   activeSearchResultIndex,
   onClearSearch,
   newThread,
+  searchResultIdPrefix = "sidebar-thread-search-result",
 }: SidebarThreadHeaderProps) {
   const gt = useGT();
   const resultsVisible = isSearching && searchResultCount > 0;
@@ -77,11 +80,9 @@ export function SidebarThreadHeader({
           role="combobox"
           aria-autocomplete="list"
           aria-expanded={resultsVisible}
-          aria-controls={resultsVisible ? "sidebar-thread-search-results" : undefined}
+          aria-controls={resultsVisible ? `${searchResultIdPrefix}s` : undefined}
           aria-activedescendant={
-            activeResultExists
-              ? `sidebar-thread-search-result-${activeSearchResultIndex}`
-              : undefined
+            activeResultExists ? `${searchResultIdPrefix}-${activeSearchResultIndex}` : undefined
           }
           className="min-w-0 flex-1"
         />

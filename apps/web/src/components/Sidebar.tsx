@@ -188,7 +188,7 @@ import {
   isThreadTriageAction,
   threadActionRequiresOperate,
 } from "./threadActionMenu.logic";
-import { usePromachosHome } from "./promachos/promachosMode";
+import { usePromachosHome, usePromachosHomeKeys } from "./promachos/promachosMode";
 import { useRouteTargetWhileShown } from "./promachos/useRouteTargetWhileShown";
 import {
   applySidebarThreadDrop,
@@ -1109,7 +1109,10 @@ export default function Sidebar({
   const rangeSelectTo = useThreadSelectionStore((s) => s.rangeSelectTo);
   const acknowledgeWoke = useAcknowledgeThreadWoke();
   // A Settings or Usage modal keeps the thread behind it current.
-  const routeTarget = useRouteTargetWhileShown(useShownThreadRouteTarget().shownTarget, hidden);
+  const { target: routeTarget, returnedInPlace } = useRouteTargetWhileShown(
+    useShownThreadRouteTarget().shownTarget,
+    hidden,
+  );
   const routeDraftThread = useComposerDraftStore((store) =>
     routeTarget?.kind === "draft" ? store.getDraftSession(routeTarget.draftId) : null,
   );
@@ -1238,7 +1241,7 @@ export default function Sidebar({
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
-  const routeKeyInPlace = routeDraftThread?.promotedTo != null;
+  const routeKeyInPlace = routeDraftThread?.promotedTo != null || returnedInPlace;
   // An unsent draft lists no row but is still a route, so returning to the
   // previous thread counts as a new route; null is left for Settings' gap.
   const routeRevealKey =
@@ -1320,10 +1323,15 @@ export default function Sidebar({
   );
   const routeDraftIdForRows = routeTarget?.kind === "draft" ? routeTarget.draftId : null;
   const draftTerminalLabels = useDraftTerminalLabels();
+  // Fork: the Promachos home's drafts are listed in the Promachos list, not here.
+  const promachosDraftKeys = usePromachosHomeKeys();
   const visibleDraftSessionCount = useComposerDraftStore((store) => {
     let count = 0;
     for (const [draftKey, session] of Object.entries(store.draftThreadsByThreadKey)) {
-      if (session.promotedTo != null) {
+      if (
+        session.promotedTo != null ||
+        promachosDraftKeys.has(`${session.environmentId}:${session.projectId}`)
+      ) {
         continue;
       }
       if (
@@ -1584,7 +1592,7 @@ export default function Sidebar({
     scopedProjectKeys,
     routeDraftIdForRows,
     draftTerminalLabels,
-    promachosKeys,
+    promachosDraftKeys,
   );
   // Draft rows sit above the threads, so jumps and traversal reach them first.
   // Search hides them, so they drop out while it is open.

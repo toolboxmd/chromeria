@@ -20,8 +20,8 @@ not opened yet.
 3. Use the **+** button beside the search field to start a conversation.
 
 Choose **Code** in the same switch to return to the standard view. Each view returns
-to the page you last had open in it, and the standard view's thread list stays where
-you left it. The conversation's actions, such as rename, files and git, are in the
+to the thread you last had open in it, and the standard view's thread list stays where
+you left it. A window remembers this until it is reloaded. The conversation's actions, such as rename, files and git, are in the
 menu on its title. The round ghost button beside the title sets what the conversation
 does while idle.
 

@@ -1,60 +1,50 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { NO_PROMACHOS_VIEW_PLACES, switchPromachosView } from "./promachosViewSwitch";
+import {
+  NO_PROMACHOS_VIEW_PLACES,
+  promachosViewPath,
+  recordPromachosPlace,
+} from "./promachosViewSwitch";
 
-describe("switchPromachosView", () => {
-  it("returns each view to the thread last open in it", () => {
-    const toPromachos = switchPromachosView({
-      to: "promachos",
-      places: { code: null, promachos: "/env/chat-1" },
-      path: "/env/code-1",
-      openThreadView: "code",
-    });
-    expect(toPromachos).toEqual({
-      places: { code: "/env/code-1", promachos: "/env/chat-1" },
-      path: "/env/chat-1",
-    });
+describe("Promachos view places", () => {
+  it("returns each view to the thread last open in it, however that thread was opened", () => {
+    // Promachos view: chat-1, then chat-2, then a link to a Code thread.
+    let places = recordPromachosPlace(NO_PROMACHOS_VIEW_PLACES, "promachos", "/env/chat-1");
+    places = recordPromachosPlace(places, "promachos", "/env/chat-2");
+    places = recordPromachosPlace(places, "code", "/env/code-1");
 
-    const backToCode = switchPromachosView({
-      to: "code",
-      places: toPromachos.places,
-      path: "/env/chat-2",
-      openThreadView: "promachos",
-    });
-    expect(backToCode).toEqual({
-      places: { code: "/env/code-1", promachos: "/env/chat-2" },
-      path: "/env/code-1",
-    });
-  });
-
-  it("keeps a thread that belongs to the view being entered, without remembering it for the other", () => {
-    const places = { code: "/env/code-1", promachos: "/env/chat-1" };
+    // Entering Code keeps the Code thread that is already open.
     expect(
-      switchPromachosView({
-        to: "promachos",
-        places,
-        path: "/env/chat-9",
-        openThreadView: "promachos",
-      }),
-    ).toEqual({ places, path: "/env/chat-9" });
+      promachosViewPath({ to: "code", places, path: "/env/code-1", openThreadView: "code" }),
+    ).toBe("/env/code-1");
+    // Back in Promachos, the chat opened last returns, not the one from an earlier switch.
+    expect(
+      promachosViewPath({ to: "promachos", places, path: "/env/code-1", openThreadView: "code" }),
+    ).toBe("/env/chat-2");
+
+    // A chat opened from the Code sidebar's shelf does not replace Code's own place.
+    places = recordPromachosPlace(places, "promachos", "/env/chat-3");
+    expect(
+      promachosViewPath({ to: "code", places, path: "/env/chat-3", openThreadView: "promachos" }),
+    ).toBe("/env/code-1");
   });
 
   it("opens the landing page in Code, and stays put in Promachos, when nothing is remembered", () => {
     expect(
-      switchPromachosView({
+      promachosViewPath({
         to: "code",
         places: NO_PROMACHOS_VIEW_PLACES,
         path: "/env/chat-1",
         openThreadView: "promachos",
       }),
-    ).toEqual({ places: { code: null, promachos: "/env/chat-1" }, path: "/" });
+    ).toBe("/");
     expect(
-      switchPromachosView({
+      promachosViewPath({
         to: "promachos",
         places: NO_PROMACHOS_VIEW_PLACES,
         path: "/pull-requests",
         openThreadView: null,
       }),
-    ).toEqual({ places: { code: "/pull-requests", promachos: null }, path: "/pull-requests" });
+    ).toBe("/pull-requests");
   });
 });
