@@ -6,6 +6,7 @@ import {
   type ScheduledTaskId,
   type ThreadId,
 } from "@t3tools/contracts";
+import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -69,7 +70,7 @@ const decodeRestart = Schema.decodeUnknownSync(
   Schema.fromJsonString(
     Schema.Struct({
       restartCancelledBackgroundWork: OrchestrationV2Run.fields.restartCancelledBackgroundWork,
-      restartCut: Schema.optional(Schema.Unknown),
+      restartCut: Schema.optional(Schema.Struct({ reason: Schema.optional(Schema.String) })),
     }),
   ),
 );
@@ -158,7 +159,9 @@ export const followRun = Effect.fn("ScheduledTaskChecks.followRun")(function* (r
     if (decision?.outcome === "retried") return { kind: "waiting" } satisfies RunEnd;
     if (
       ((run.status === "completed" || run.status === "cancelled") && outcome === "interrupted") ||
-      (run.status === "cancelled" && (restart !== undefined || restartCut !== undefined))
+      (run.status === "cancelled" &&
+        (restart !== undefined || restartCut !== undefined) &&
+        restartCut?.reason !== RESTART_CUT_REASONS.STOP_REQUESTED)
     )
       return { kind: "ended", runId: current } satisfies RunEnd;
     // Prism recovers only failed runs, so a stopped one may never get a decision.
