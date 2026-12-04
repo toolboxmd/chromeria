@@ -13,8 +13,12 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import type { CodexAccountLimits } from "../provider/CodexProvider.ts";
 import type { ProviderDriverError } from "../provider/Errors.ts";
+import type { UsageLimitFailure } from "./ResetRedemptions.ts";
 
 export const READ_BOUND = Duration.seconds(10);
+
+/** Retry bound when a usage-limit failure may stem from a limit `account/rateLimits/read` omits. */
+const CREDIT_FAILURE_COOLDOWN_MS = 60 * 60_000;
 
 type CodexRateLimits = Extract<CodexAccountLimits, { readonly route: "native" }>["rateLimits"];
 
@@ -100,14 +104,49 @@ function creditBlock(limits: CodexRateLimits, now: number): string | undefined {
   return undefined;
 }
 
+function creditBlockingFailure(
+  failures: ReadonlyArray<UsageLimitFailure>,
+  now: number,
+): { readonly failure: UsageLimitFailure; readonly until: string } | undefined {
+  let blocking:
+    | { readonly failure: UsageLimitFailure; readonly untilMs: number; readonly until: string }
+    | undefined;
+  for (const failure of failures) {
+    const failedAt = Date.parse(failure.failed_at);
+    const resetAt = Date.parse(failure.reset_at);
+    const cooldownEnd = failedAt + CREDIT_FAILURE_COOLDOWN_MS;
+    let untilMs: number;
+    let until: string;
+    if (Number.isFinite(failedAt) && (!Number.isFinite(resetAt) || cooldownEnd < resetAt)) {
+      untilMs = cooldownEnd;
+      until = Option.match(DateTime.make(cooldownEnd), {
+        onNone: () => failure.reset_at,
+        onSome: DateTime.formatIso,
+      });
+    } else if (Number.isFinite(resetAt)) {
+      untilMs = resetAt;
+      until = failure.reset_at;
+    } else {
+      untilMs = Number.POSITIVE_INFINITY;
+      until = failure.reset_at;
+    }
+    if (untilMs > now && (blocking === undefined || untilMs > blocking.untilMs)) {
+      blocking = { failure, untilMs, until };
+    }
+  }
+  return blocking ? { failure: blocking.failure, until: blocking.until } : undefined;
+}
+
 /**
- * Whether a Codex instance skipped only for spent plan windows can run on credits. Anything
- * else stays skipped as before: other drivers, recorded failures, and instances without a read.
+ * Whether a Codex instance skipped for spent plan windows or an aged usage-limit failure can run
+ * on credits. Recent failures block credit checks for an hour to bound retries; other drivers
+ * and instances without a credit read stay skipped as before.
  */
 export const codexCreditAdmission = Effect.fn("Prism.codexCreditAdmission")(function* (
   provider: ServerProvider,
   now: number,
   getSettings: Effect.Effect<ServerSettings, ServerSettingsError>,
+  failures: ReadonlyArray<UsageLimitFailure> = [],
 ) {
   const read =
     provider.driver === "codex" ? (yield* CodexCreditReads).get(provider.instanceId) : undefined;
@@ -128,6 +167,14 @@ export const codexCreditAdmission = Effect.fn("Prism.codexCreditAdmission")(func
     return skipped("Use credits is off for this instance");
   if (provider.usageLimits?.unavailable?.reason === "unsupported")
     return skipped("its route does not spend the Codex account's own quota");
+  const failureBlock = creditBlockingFailure(
+    failures.filter((f) => f.provider_instance_id === provider.instanceId),
+    now,
+  );
+  if (failureBlock !== undefined)
+    return skipped(
+      `run ${failureBlock.failure.run_id} hit a usage limit at ${failureBlock.failure.failed_at}, blocking credit checks until ${failureBlock.until}`,
+    );
 
   // Every decision reads for itself: a stored answer could belong to another login.
   const exit = yield* withinReadBound(read);
