@@ -128,6 +128,9 @@ export function outcomeCheckLabel(
   if (check.run === null) return `${head} · ${resolve(msg("not run yet"))}`;
   if (check.run.imported)
     return `${head} · ${resolve(msg("imported from Chromeria v1, not resumed"))}`;
+  // A stopped run is done without a passed check.
+  if (check.run.stage === "done" && check.lastVerdict?.passed === false)
+    return `${head} · ${resolve(msg("last check failed"))}`;
   const stage = resolve(STAGE_LABELS[check.run.stage]);
   const verdict =
     check.lastVerdict === null || check.run.stage === "done"

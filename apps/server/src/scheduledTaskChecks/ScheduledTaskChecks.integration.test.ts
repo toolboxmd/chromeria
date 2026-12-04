@@ -683,6 +683,43 @@ const sentRun = (id: string, messageId: string): CheckState["runs"][number] => (
 const runOf = (id: string) =>
   readCheckState(ScheduledTaskId.make(id)).pipe(Effect.map((state) => state!.runs[0]!));
 
+it.effect.each(["interrupted", "cancelled"] as const)(
+  "a checked run whose turn was %s reports that it was stopped, and Run now starts a new run",
+  (status) =>
+    Effect.gen(function* () {
+      const database = yield* tempDatabase;
+      yield* TestClock.setTime(Date.parse(CANONICAL));
+      yield* Effect.gen(function* () {
+        const id = ScheduledTaskId.make("scheduled-task:stopped");
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const checks = yield* ScheduledTaskChecks.ScheduledTaskChecks;
+        yield* createThreadIn(NodeOS.tmpdir());
+        yield* insertTask({ id, schedule: { type: "interval", everyMs: 3_600_000 }, next: null });
+        yield* writeCheckState(
+          null,
+          checkState(id, [sentRun(`${id}:${CANONICAL}`, "message:stopped")]),
+        );
+        yield* persist("stopped:run", [
+          runEvent("run.created", threadRun("run:stopped", "message:stopped", status), "stopped"),
+        ]);
+        yield* checks.reconcile;
+        const task = (yield* service.list()).tasks.find((entry) => entry.id === id);
+        assert.equal(task?.lastRunStatus, "failed");
+        assert.equal(task?.lastRunError, "The run was stopped before its outcome check passed.");
+        // The stopped agent is never asked to continue.
+        yield* TestClock.adjust("59 minutes");
+        yield* checks.reconcile;
+        assert.deepEqual(yield* messagesOf, []);
+        yield* service.runNow({ id });
+        assert.equal((yield* messagesOf).length, 1);
+        assert.deepEqual(
+          (yield* readCheckState(id))!.runs.map((run) => run.stage),
+          ["done", "running"],
+        );
+      }).pipe(Effect.provide(runtime(database, { check: Effect.succeed(1) })), Effect.scoped);
+    }).pipe(Effect.scoped),
+);
+
 it.effect.each([true, false])(
   "a Spectrum report turn only settles its scheduler-owned thread when the final check passes (%s)",
   (passes) =>

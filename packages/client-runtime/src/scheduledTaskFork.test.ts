@@ -101,6 +101,9 @@ describe("outcome check labels", () => {
     expect(outcomeCheckLabel(check(checkedRun("done"), true))).toBe(
       "Outcome check v2 · Check passed",
     );
+    expect(outcomeCheckLabel(check(checkedRun("done"), false))).toBe(
+      "Outcome check v2 · last check failed",
+    );
   });
 
   it("describe a command's last run, and nothing for an upstream-only task", () => {

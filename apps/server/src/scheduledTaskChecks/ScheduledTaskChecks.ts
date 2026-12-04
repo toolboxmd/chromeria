@@ -405,6 +405,7 @@ const makeEngine = Effect.gen(function* () {
             BUSY_STATUSES.has(shell.status) ||
             queued.length > 0 ||
             (sendRuns.length > 0 && work?.kind === "waiting"),
+          stopped: work?.kind === "stopped",
           blocked: shell.pendingRuntimeRequest !== null || shell.hasActionableProposedPlan,
           usageLimit: limited
             ? {

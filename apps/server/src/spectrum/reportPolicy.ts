@@ -397,7 +397,7 @@ export const attemptOutcome = Effect.fn("SpectrumReport.attemptOutcome")(functio
   // Explicit Stop on the exact tail, or any other cancellation without a recovery decision.
   if (stopped || (tail.status === "cancelled" && recovery.decision === null))
     return { kind: "needs-you", reason: REPORT_STOPPED, chain };
-  if (end.kind !== "ended" || end.runId !== tail.id) return { kind: "held" };
+  if (end.kind === "waiting" || end.runId !== tail.id) return { kind: "held" };
   const decision = recovery.decision;
   if (decision?.status !== "decided" || decision.outcome === "retried") return { kind: "held" };
   if (decision.outcome === "abandoned")
