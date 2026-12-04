@@ -54,6 +54,8 @@ import { sha256 } from "@noble/hashes/sha2";
 import * as Hex from "effect/encoding/Hex";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import { isThreadRetired } from "../childThreads/retirement.ts";
 import * as PeerAuthority from "./PeerAuthority.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
@@ -1789,9 +1791,63 @@ it.live(
     ),
 );
 
-it.live.each(["started", "listed"] as const)(
-  "lifecycle1125: a Stop reaches subagents that start while it is authorized, past a refused %s one",
-  (refusal) =>
+it.live(
+  "lifecycle1125: a nested thread above the Stop's mode refuses it whole and keeps its pending turn",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* makeNode(
+          descriptorOf("whole-stop-b", "B", { peerAuthority: 1 }),
+          "memory",
+          {
+            productionKernel: true,
+          },
+        );
+        const a = yield* makeNode(descriptorOf("whole-stop-a", "A", { peerAuthority: 1 }));
+        yield* linkTo(a.links, b, "full-access");
+        const parentId = ThreadId.make("whole-stop-parent");
+        yield* seedParent(a, parentId);
+        const { taskId, childId } = yield* delegate(a, b, parentId, "whole-stop-job");
+        yield* activate(b, childId);
+        yield* nativeCall(b, childId, "delegate_task", {
+          task: "Nested work",
+          target: { providerInstanceId: instanceId, model: selection.model },
+          clientRequestId: "whole-stop-nested",
+        });
+        const nestedId = (yield* b.threads.getThreadRecords(childId, ["subagents"])).subagents[0]!
+          .childThreadId!;
+        for (const [node, threadId] of [
+          [a, parentId],
+          [b, childId],
+        ] as const)
+          yield* node.threads.dispatch({
+            type: "thread.runtime-mode.set",
+            threadId,
+            commandId: CommandId.make(`whole-stop-lower:${threadId}`),
+            runtimeMode: "auto",
+          });
+        const stopped = yield* a.remote
+          .requestStop(parentId, taskId, "whole-stop")
+          .pipe(Effect.result);
+        const sql = Context.get(b.database, SqlClient.SqlClient);
+        expect({
+          starts:
+            yield* sql`SELECT status FROM orchestration_v2_effect_outbox WHERE thread_id=${nestedId} AND effect_type='provider-turn.start'`,
+          held: yield* isThreadRetired(nestedId).pipe(
+            Effect.provideService(ProjectionStore.ProjectionStoreV2, b.projections),
+          ),
+        }).toEqual({ starts: [{ status: "pending" }], held: false });
+        expect(stopped).toMatchObject({
+          _tag: "Failure",
+          failure: { code: "runtime_mode_escalation_denied" },
+        });
+      }),
+    ).pipe(Effect.provide(lifecycleServices)),
+);
+
+it.live(
+  "lifecycle1125: a Stop reaches subagents that start while it is authorized, past a refused one",
+  () =>
     Effect.scoped(
       Effect.gen(function* () {
         const b = yield* makeNode(
@@ -1819,19 +1875,17 @@ it.live.each(["started", "listed"] as const)(
         const belowId = ThreadId.make("late-stop-below");
         const unrelatedId = ThreadId.make("late-stop-unrelated");
         for (const threadId of [startedId, belowId, unrelatedId]) yield* seedParent(b, threadId);
-        // The Stop may reach only threads within its source's mode.
-        const refusedId = refusal === "started" ? startedId : listedId;
+        // The Stop may reach only threads within its source's mode, so this one is refused.
         for (const [node, threadId] of [
           [a, parentId],
-          ...[childId, listedId, startedId, belowId].map((id) => [b, id] as const),
+          ...[childId, listedId, belowId].map((id) => [b, id] as const),
         ] as const)
-          if (threadId !== refusedId)
-            yield* node.threads.dispatch({
-              type: "thread.runtime-mode.set",
-              threadId,
-              commandId: CommandId.make(`late-stop-lower:${threadId}`),
-              runtimeMode: "auto",
-            });
+          yield* node.threads.dispatch({
+            type: "thread.runtime-mode.set",
+            threadId,
+            commandId: CommandId.make(`late-stop-lower:${threadId}`),
+            runtimeMode: "auto",
+          });
         const stopState = (state: string) =>
           a.orchestrator
             .streamStoredEventsFrom({
@@ -1874,17 +1928,13 @@ it.live.each(["started", "listed"] as const)(
         }
         for (const threadId of [startedId, belowId, unrelatedId])
           yield* activeProvider(b, threadId);
-        const refusedSequence = yield* b.threads.getThreadEventSequence(refusedId);
+        const refusedSequence = yield* b.threads.getThreadEventSequence(startedId);
         yield* drainStops(b);
         const sql = Context.get(b.database, SqlClient.SqlClient);
         expect(
           yield* sql`SELECT thread_id,status FROM orchestration_v2_effect_outbox WHERE effect_type='provider-turn.interrupt' ORDER BY thread_id`,
-        ).toEqual(
-          [belowId, startedId]
-            .filter((threadId) => threadId !== refusedId)
-            .map((thread_id) => ({ thread_id, status: "succeeded" })),
-        );
-        expect(yield* b.threads.getThreadEventSequence(refusedId)).toBe(refusedSequence);
+        ).toEqual([{ thread_id: belowId, status: "succeeded" }]);
+        expect(yield* b.threads.getThreadEventSequence(startedId)).toBe(refusedSequence);
         yield* stopState("unconfirmed");
 
         const [stop] = yield* sql<{

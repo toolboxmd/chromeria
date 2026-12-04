@@ -3913,8 +3913,8 @@ const make = Effect.gen(function* () {
       const id = `task-stop:${yield* hash(context)}`;
       const record: Authority = { ...original, id, context };
       yield* save(record);
-      // Each descendant is checked when the Stop reaches it.
-      const ceiling = yield* validate(yield* stopRecordFor(record, input.pair.childThreadId));
+      // All of them, since stopping the task also cancels and holds pending turns below it.
+      const ceiling = yield* validate(record);
       if (!ceiling.capabilities.includes("orchestration"))
         return yield* new OrchestratorMcpFailure({
           code: "task_not_cancellable",
