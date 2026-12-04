@@ -1,4 +1,5 @@
 import type {
+  ProviderUsageAccess,
   ProviderUsageLimitsUpdate,
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
@@ -136,14 +137,26 @@ export function resolveUsageLimitsAfterProbe(input: {
 }
 
 /** What a provider reports when its limits need the user's usage access first. */
-export const needsUsageAccessLimits: Effect.Effect<ServerProviderUsageLimits> = Effect.map(
+const needsUsageAccessLimits: Effect.Effect<ServerProviderUsageLimits> = Effect.map(
   DateTime.now,
   (now) => ({ checkedAt: DateTime.formatIso(now), windows: [], needsUsageAccess: true }),
 );
 
+/** What a provider reports when usage access is not allowed: prompt if unset, silent unsupported if denied. */
+export const blockedUsageAccessLimits = (
+  access: Exclude<ProviderUsageAccess | undefined, "allowed">,
+): Effect.Effect<ServerProviderUsageLimits> =>
+  access === "denied"
+    ? Effect.map(DateTime.now, (now) =>
+        makeUnavailableUsageLimits({ checkedAt: DateTime.formatIso(now), reason: "unsupported" }),
+      )
+    : needsUsageAccessLimits;
+
 /** Runs a limits read that opens the provider's own sign-in files only once the user allows usage access. */
 export const withUsageAccess = <E, R>(
-  usageAccess: Effect.Effect<boolean>,
+  usageAccess: Effect.Effect<ProviderUsageAccess | undefined>,
   read: Effect.Effect<ServerProviderUsageLimits, E, R>,
 ): Effect.Effect<ServerProviderUsageLimits, E, R> =>
-  Effect.flatMap(usageAccess, (allowed) => (allowed ? read : needsUsageAccessLimits));
+  Effect.flatMap(usageAccess, (access) =>
+    access === "allowed" ? read : blockedUsageAccessLimits(access),
+  );

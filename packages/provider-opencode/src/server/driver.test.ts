@@ -95,7 +95,7 @@ const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient, 
     displayName: undefined,
     environment: [],
     enabled,
-    usageAccess: Effect.succeed(true),
+    usageAccess: Effect.succeed("allowed"),
     config: { ...OpenCodeDriver.defaultConfig(), ...config },
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
 
@@ -1418,7 +1418,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       };
       const instance = yield* OpenCodeDriver.create({
         instanceId: ProviderInstanceId.make("opencode-usage-recovery"),
-        usageAccess: Effect.succeed(true),
+        usageAccess: Effect.succeed("allowed"),
         displayName: undefined,
         environment: [
           {
@@ -1506,8 +1506,12 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
   );
 
   it.effect.each([
-    { name: "reads Go usage from a stored key", usageAccess: true },
-    { name: "reads no Go key before usage access is allowed", usageAccess: false },
+    { name: "reads Go usage from a stored key", usageAccess: "allowed" as const },
+    { name: "prompts for usage access before it is answered", usageAccess: undefined },
+    {
+      name: "reports silent unsupported without prompting when usage access is denied",
+      usageAccess: "denied" as const,
+    },
   ])("$name when the local server has no Console workspace", ({ usageAccess }) =>
     Effect.gen(function* () {
       let goUsageReads = 0;
@@ -1579,8 +1583,14 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       yield* Deferred.await(usageStarted);
       yield* TestClock.adjust("5 seconds");
       const [snapshot] = Array.from(yield* Fiber.join(initial));
+      if (usageAccess === "denied") {
+        assert.strictEqual(snapshot?.usageLimits?.needsUsageAccess, undefined);
+        assert.deepStrictEqual(snapshot?.usageLimits?.unavailable, { reason: "unsupported" });
+        assert.strictEqual(goUsageReads, 0);
+        return;
+      }
       assert.strictEqual(snapshot?.usageLimits?.unavailable, undefined);
-      if (!usageAccess) {
+      if (usageAccess === undefined) {
         assert.strictEqual(snapshot?.usageLimits?.needsUsageAccess, true);
         assert.strictEqual(goUsageReads, 0);
         return;

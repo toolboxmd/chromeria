@@ -1,6 +1,11 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 
-import { applyUsageLimitsUpdate, resolveUsageLimitsAfterProbe } from "./usageLimits.ts";
+import {
+  applyUsageLimitsUpdate,
+  resolveUsageLimitsAfterProbe,
+  withUsageAccess,
+} from "./usageLimits.ts";
 
 const checkedAt = "2026-09-03T12:00:00.000Z";
 const session = {
@@ -151,5 +156,34 @@ describe("resolveUsageLimitsAfterProbe", () => {
     expect(resolveUsageLimitsAfterProbe({ published, probed: failed })).toBe(published);
     expect(resolveUsageLimitsAfterProbe({ published, probed: unsupported })).toBe(unsupported);
     expect(resolveUsageLimitsAfterProbe({ published: undefined, probed: failed })).toBe(failed);
+    expect(resolveUsageLimitsAfterProbe({ published: unsupported, probed: failed })).toBe(failed);
   });
+});
+
+describe("withUsageAccess", () => {
+  it.effect(
+    "runs read when allowed, prompts when unset, and reports bare unsupported when denied",
+    () =>
+      Effect.gen(function* () {
+        let reads = 0;
+        const read = Effect.sync(() => {
+          reads += 1;
+          return published;
+        });
+
+        const unset = yield* withUsageAccess(Effect.undefined, read);
+        expect(unset.needsUsageAccess).toBe(true);
+        expect(unset.unavailable).toBeUndefined();
+        expect(reads).toBe(0);
+
+        const denied = yield* withUsageAccess(Effect.succeed("denied"), read);
+        expect(denied.needsUsageAccess).toBeUndefined();
+        expect(denied.unavailable).toEqual({ reason: "unsupported" });
+        expect(reads).toBe(0);
+
+        const allowed = yield* withUsageAccess(Effect.succeed("allowed"), read);
+        expect(allowed).toBe(published);
+        expect(reads).toBe(1);
+      }),
+  );
 });

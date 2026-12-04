@@ -310,7 +310,7 @@ export const OpenCodeDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
-    usageAccess = Effect.succeed(false),
+    usageAccess = Effect.undefined,
     config,
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;

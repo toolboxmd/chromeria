@@ -4557,3 +4557,38 @@ sources and reasons.
   "keywords": ["chooseRecordingMicrophone", "createBrowserPcmCapture", "useDictationShortcut"]
 }
 ```
+
+## usage-limits-state
+
+```json
+{
+  "id": "usage-limits-state",
+  "purpose": "Pass tokenSource in ClaudeDriver.checkUsageLimits so setup-token refreshes keep streamed windows, read macOS Keychain Antigravity limits when no profile token file exists, and keep denied usageAccess silent in the Usage tab.",
+  "issues": ["https://github.com/toolboxmd/chromeria/issues/1148"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1149"],
+  "newFiles": [],
+  "upstreamFiles": [
+    "apps/server/src/provider/Drivers/ClaudeDriver.ts",
+    "apps/server/src/provider/ProviderInstanceRegistry.test.ts",
+    "apps/server/src/provider/antigravityUsageLimits.test.ts",
+    "apps/server/src/provider/antigravityUsageLimits.ts",
+    "apps/server/src/provider/testing/ProviderInstanceRegistryLive.fixture.mjs",
+    "packages/provider-core/src/server/driver.ts"
+  ],
+  "sharedFiles": [
+    "apps/server/src/provider/ProviderInstanceRegistry.ts",
+    "apps/server/src/provider/antigravityAuthSupport.ts",
+    "packages/provider-core/src/server/usageLimits.test.ts",
+    "packages/provider-core/src/server/usageLimits.ts",
+    "packages/provider-grok/src/server/driver.ts",
+    "packages/provider-opencode/src/server/driver.test.ts",
+    "packages/provider-opencode/src/server/driver.ts"
+  ],
+  "keywords": [
+    "blockedUsageAccessLimits",
+    "antigravityUsageEnvironment",
+    "recordClaudeUsageResponse",
+    "1148"
+  ]
+}
+```
