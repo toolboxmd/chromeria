@@ -58,6 +58,8 @@ const probeWith = Effect.fn("probeWith")(function* (input: {
   readonly script: string;
   readonly version?: string | null;
   readonly signedIn?: boolean;
+  readonly platform?: NodeJS.Platform;
+  readonly environment?: NodeJS.ProcessEnv;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -73,15 +75,18 @@ const probeWith = Effect.fn("probeWith")(function* (input: {
   const executablePath = path.join(root, "agy");
   yield* fs.writeFileString(executablePath, `#!/bin/sh\n${input.script}\n`);
   yield* fs.chmod(executablePath, 0o755);
-  const usage = yield* makeAntigravityUsageProbe({
+  const probe = makeAntigravityUsageProbe({
     profileDirectory,
     authMethod: "oauth-personal",
-    environment: { PATH: "/usr/bin:/bin" },
+    environment: input.environment ?? { PATH: "/usr/bin:/bin" },
     executable: Effect.succeed({
       executablePath,
       version: input.version === undefined ? "1.5.22" : input.version,
     }),
   });
+  const usage = yield* input.platform
+    ? probe.pipe(Effect.provideService(HostProcess.Platform, input.platform))
+    : probe;
   return yield* usage.probe;
 });
 
@@ -164,15 +169,40 @@ describe("Antigravity usage limits", () => {
       }).pipe(Effect.scoped),
     );
 
-    it.effect("asks for sign-in without running agy when the instance has no token", () =>
+    it.effect("asks for sign-in without running agy when the instance has no token on Linux", () =>
       Effect.gen(function* () {
         if (yield* HostProcess.isWindows) return;
-        const limits = yield* probeWith({ script: "exit 9", signedIn: false });
+        const limits = yield* probeWith({ script: "exit 9", signedIn: false, platform: "linux" });
         expect(limits.unavailable).toEqual({
           reason: "unsupported",
           message: "Sign in with Google to see Antigravity limits.",
         });
       }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "reads macOS keychain sign-in without private HOME or forced file storage when no token file exists",
+      () =>
+        Effect.gen(function* () {
+          if (yield* HostProcess.isWindows) return;
+          const limits = yield* probeWith({
+            signedIn: false,
+            platform: "darwin",
+            environment: { PATH: "/usr/bin:/bin", HOME: "/Users/example" },
+            script: [
+              `[ "$HOME" = "/Users/example" ] || exit 8`,
+              `[ -z "\${SSH_CONNECTION:-}" ] || exit 7`,
+              `[ -z "\${AGY_ACP_FORCE_FILE_STORAGE:-}" ] || exit 6`,
+              `printf '%s' ${shellQuote(JSON.stringify(USAGE_OUTPUT))}`,
+            ].join("\n"),
+          });
+          expect(limits.unavailable).toBeUndefined();
+          expect(limits.windows.map((window) => window.id)).toEqual([
+            "3p-5h",
+            "gemini-5h",
+            "gemini-weekly",
+          ]);
+        }).pipe(Effect.scoped),
     );
   });
 });

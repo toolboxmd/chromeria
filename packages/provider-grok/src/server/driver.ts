@@ -20,7 +20,7 @@ import {
   enrichGrokSnapshot,
 } from "./status.ts";
 import { grokUsageReader } from "./usage.ts";
-import { needsUsageAccessLimits } from "@t3tools/provider-core/server/usageLimits";
+import { blockedUsageAccessLimits } from "@t3tools/provider-core/server/usageLimits";
 import { readGrokAccount } from "./usageLimits.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import {
@@ -155,7 +155,7 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
     accentColor,
     environment,
     enabled,
-    usageAccess = Effect.succeed(false),
+    usageAccess = Effect.undefined,
     config,
   }) {
     const random = yield* SecureRandom.SecureRandom;
@@ -220,8 +220,8 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
           ),
         // readGrokAccount opens Grok's auth.json, so it waits for usage access.
         (snapshot) =>
-          Effect.flatMap(usageAccess, (allowed) =>
-            allowed
+          Effect.flatMap(usageAccess, (access) =>
+            access === "allowed"
               ? readGrokAccount(processEnv).pipe(
                   Effect.map(({ email, usageLimits }) => ({
                     ...snapshot,
@@ -229,7 +229,10 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
                     usageLimits,
                   })),
                 )
-              : Effect.map(needsUsageAccessLimits, (usageLimits) => ({ ...snapshot, usageLimits })),
+              : Effect.map(blockedUsageAccessLimits(access), (usageLimits) => ({
+                  ...snapshot,
+                  usageLimits,
+                })),
           ),
       ),
       Effect.map(stampIdentity),
@@ -241,15 +244,15 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
     );
 
     // The limits-only check opens Grok's auth.json too, so it waits for usage access the same way.
-    const checkUsageLimits = Effect.flatMap(usageAccess, (allowed) =>
-      allowed
+    const checkUsageLimits = Effect.flatMap(usageAccess, (access) =>
+      access === "allowed"
         ? readGrokAccount(processEnv).pipe(
             Effect.map(({ email, usageLimits }) => ({
               usageLimits,
               ...(email ? { auth: { email } } : {}),
             })),
           )
-        : Effect.map(needsUsageAccessLimits, (usageLimits) => ({ usageLimits })),
+        : Effect.map(blockedUsageAccessLimits(access), (usageLimits) => ({ usageLimits })),
     ).pipe(
       Effect.provideService(HttpClient.HttpClient, httpClient),
       Effect.provideService(FileSystem.FileSystem, fileSystem),

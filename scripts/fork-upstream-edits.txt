@@ -1009,3 +1009,9 @@ apps/web/src/speech/useDictationShortcut.browser.test.tsx
 apps/web/src/speech/useDictationShortcut.ts
 apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx
 apps/web/src/speech/voiceInputSession.ts
+apps/server/src/provider/Drivers/ClaudeDriver.ts
+apps/server/src/provider/ProviderInstanceRegistry.test.ts
+apps/server/src/provider/antigravityUsageLimits.test.ts
+apps/server/src/provider/antigravityUsageLimits.ts
+apps/server/src/provider/testing/ProviderInstanceRegistryLive.fixture.mjs
+packages/provider-core/src/server/driver.ts
