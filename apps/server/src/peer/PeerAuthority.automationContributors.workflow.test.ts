@@ -31,7 +31,13 @@ import * as HttpBody from "effect/http/HttpBody";
 import * as Schema from "effect/Schema";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { CommandId, OrchestratorMcpFailure, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  OrchestratorMcpFailure,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -49,6 +55,7 @@ import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import type { McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
 import {
+  activate,
   automationAdapter,
   automationReply,
   automationWorkspace,
@@ -61,6 +68,7 @@ import {
   decodeScheduledTaskList,
   decodeWorktreeBinding,
   finishAutomationRun,
+  finishLifecycleRun,
   instanceId,
   json,
   makeNode,
@@ -2256,4 +2264,399 @@ const decodeMcpScheduledMutationReceipt = Schema.decodeEffect(
 );
 const decodeScheduledRun = Schema.decodeUnknownEffect(
   ThreadToolkit.tools.run_scheduled_task_now.successSchema,
+);
+
+it.live.each(["update_scheduled_task", "schedule_task"] as const)(
+  "issue1137: %s edits, pauses, resumes, and deletes a linked schedule from later active runs",
+  (tool) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const a = yield* makeNode(
+          descriptorOf(`issue1137-lifecycle-${tool}-source`, "Source", { peerAuthority: 1 }),
+          "disk",
+          { productionKernel: true, attachmentRequests: true },
+        );
+        const b = yield* makeNode(
+          descriptorOf(`issue1137-lifecycle-${tool}-destination`, "Destination", {
+            peerAuthority: 1,
+          }),
+          "disk",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+            manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
+          },
+        );
+        yield* linkTo(a.links, b, "full-access");
+        const parent = ThreadId.make(`issue1137-lifecycle-${tool}-parent`);
+        yield* seedParent(a, parent);
+        const run1 = (yield* a.threads.getThreadShell(parent))!.activeRunId!;
+
+        const created = yield* nativeCall(a, parent, "schedule_task", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          purposeIntent: { version: 1, intent: { type: "unscoped" } },
+          title: "Monthly report",
+          prompt: "Original prompt",
+          schedule: { type: "fixed_time", timeOfDay: "09:00", daysOfMonth: [1] },
+          bindToCurrentThread: false,
+          clientRequestId: `issue1137-${tool}-create`,
+        });
+        expect(created.isError, json(created)).not.toBe(true);
+        const { scheduledTaskId } = yield* decodeAutomationScheduleReceipt(
+          created.structuredContent,
+        );
+
+        const nextTurn = (label: string, previousRunId: typeof run1) =>
+          Effect.gen(function* () {
+            yield* finishLifecycleRun(
+              a,
+              parent,
+              `${tool}-${label}`,
+              "completed",
+              label,
+              previousRunId,
+            );
+            expect((yield* a.threads.getThreadShell(parent))?.activeRunId).toBeNull();
+            yield* a.threads.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`issue1137-${tool}-msg-${label}`),
+              threadId: parent,
+              messageId: MessageId.make(`issue1137-${tool}-message-${label}`),
+              text: `Turn ${label}`,
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            return yield* activate(a, parent);
+          });
+
+        const run2 = yield* nextTurn("run1", run1);
+        expect(run2).not.toBe(run1);
+
+        const edited = yield* nativeCall(a, parent, tool, {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          prompt: `Updated via ${tool}`,
+          clientRequestId: `issue1137-${tool}-edit-run2`,
+        });
+        expect(edited.isError, json(edited)).not.toBe(true);
+        expect(
+          (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
+        ).toBe(`Updated via ${tool}`);
+
+        const run3 = yield* nextTurn("run2", run2);
+        expect(run3).not.toBe(run2);
+
+        const editedAgain = yield* nativeCall(a, parent, tool, {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          prompt: `Updated again via ${tool}`,
+          clientRequestId: `issue1137-${tool}-edit-run3`,
+        });
+        expect(editedAgain.isError, json(editedAgain)).not.toBe(true);
+        expect(
+          (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
+        ).toBe(`Updated again via ${tool}`);
+
+        const paused = yield* nativeCall(a, parent, tool, {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          enabled: false,
+          clientRequestId: `issue1137-${tool}-pause`,
+        });
+        expect(paused.isError, json(paused)).not.toBe(true);
+        expect(
+          (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.enabled,
+        ).toBe(false);
+
+        const resumed = yield* nativeCall(a, parent, tool, {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          enabled: true,
+          clientRequestId: `issue1137-${tool}-resume`,
+        });
+        expect(resumed.isError, json(resumed)).not.toBe(true);
+        expect(
+          (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.enabled,
+        ).toBe(true);
+
+        const deleted = yield* nativeCall(a, parent, "delete_scheduled_task", {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          clientRequestId: `issue1137-${tool}-delete`,
+        });
+        expect(deleted.isError, json(deleted)).not.toBe(true);
+        expect(
+          (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId),
+        ).toBeUndefined();
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.merge(NodeServices.layer, layerFixtureHostServices),
+          FetchHttpClient.layer,
+        ),
+      ),
+    ),
+);
+
+it.live.each([
+  "idle-caller",
+  "stopped-creating-run",
+  "stopped-creator-thread",
+  "archived-creator",
+  "removed-link",
+  "narrowed-mode",
+] as const)("issue1137: editing a linked schedule still refuses when %s", (scenario) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* makeNode(
+        descriptorOf(`issue1137-${scenario}-source`, "Source", { peerAuthority: 1 }),
+        "disk",
+        { productionKernel: true, attachmentRequests: true },
+      );
+      const b = yield* makeNode(
+        descriptorOf(`issue1137-${scenario}-destination`, "Destination", { peerAuthority: 1 }),
+        "disk",
+        {
+          productionKernel: true,
+          attachmentRequests: true,
+          manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
+        },
+      );
+      yield* linkTo(a.links, b, "full-access");
+      const parent = ThreadId.make(`issue1137-${scenario}-parent`);
+      yield* seedParent(a, parent);
+      const run1 = (yield* a.threads.getThreadShell(parent))!.activeRunId!;
+
+      const created = yield* nativeCall(a, parent, "schedule_task", {
+        environmentId: b.environmentId,
+        projectId: b.project.id,
+        purposeIntent: { version: 1, intent: { type: "unscoped" } },
+        title: "Protected task",
+        prompt: "Original prompt",
+        schedule: { type: "fixed_time", timeOfDay: "09:00", daysOfMonth: [1] },
+        bindToCurrentThread: false,
+        clientRequestId: `issue1137-${scenario}-create`,
+      });
+      expect(created.isError, json(created)).not.toBe(true);
+      const { scheduledTaskId } = yield* decodeAutomationScheduleReceipt(created.structuredContent);
+
+      const taskBefore = (yield* b.scheduled.list()).tasks.find(
+        (task) => task.id === scheduledTaskId,
+      )!;
+
+      if (scenario === "stopped-creating-run") {
+        yield* a.threads.dispatch({
+          type: "thread.stop",
+          threadId: parent,
+          commandId: CommandId.make(`issue1137-stop-run1`),
+        });
+        // Resume into run 2; the interrupted creating run must still refuse.
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`issue1137-resume-after-stop`),
+          threadId: parent,
+          messageId: MessageId.make(`issue1137-msg-after-stop`),
+          text: "Try editing after stopped run1",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(a, parent);
+        const refused = yield* nativeCall(a, parent, "update_scheduled_task", {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          prompt: "Must not save",
+          clientRequestId: `issue1137-${scenario}-edit`,
+        });
+        expect(refused.isError, json(refused)).toBe(true);
+        expect(json(refused)).toContain("The originating run is no longer active.");
+      } else {
+        yield* finishLifecycleRun(a, parent, `${scenario}-run1`, "completed", "Done", run1);
+        if (scenario === "idle-caller") {
+          const refused = yield* nativeCall(a, parent, "update_scheduled_task", {
+            environmentId: b.environmentId,
+            scheduledTaskId,
+            prompt: "Must not save while idle",
+            clientRequestId: `issue1137-${scenario}-edit`,
+          });
+          expect(refused.isError, json(refused)).toBe(true);
+          expect(json(refused)).toContain("parent_not_active");
+        } else if (scenario === "stopped-creator-thread") {
+          yield* a.threads.dispatch({
+            type: "thread.stop",
+            threadId: parent,
+            commandId: CommandId.make(`issue1137-stop-idle`),
+          });
+          const refused = yield* Effect.result(
+            b.scheduled.upsert({ ...taskBefore, prompt: "Must not save after creator stop" }),
+          );
+          expect(refused._tag).toBe("Failure");
+          if (refused._tag === "Failure")
+            expect(refused.failure.message).toContain("The originating run is no longer active.");
+        } else if (scenario === "archived-creator") {
+          yield* a.threads.dispatch({
+            type: "thread.archive",
+            threadId: parent,
+            commandId: CommandId.make(`issue1137-archive`),
+          });
+          const refused = yield* Effect.result(
+            b.scheduled.upsert({ ...taskBefore, prompt: "Must not save after creator archive" }),
+          );
+          expect(refused._tag).toBe("Failure");
+          if (refused._tag === "Failure")
+            expect(refused.failure.message).toContain("The originating run is no longer active.");
+        } else if (scenario === "removed-link") {
+          yield* a.links.unlink(b.environmentId);
+          const refused = yield* Effect.result(
+            b.scheduled.upsert({ ...taskBefore, prompt: "Must not save after unlink" }),
+          );
+          expect(refused._tag).toBe("Failure");
+          if (refused._tag === "Failure")
+            expect(refused.failure.message).toContain(
+              "The originating link generation is no longer authorized.",
+            );
+        } else if (scenario === "narrowed-mode") {
+          yield* a.threads.dispatch({
+            type: "thread.runtime-mode.set",
+            threadId: parent,
+            commandId: CommandId.make(`issue1137-narrow-mode`),
+            runtimeMode: "approval-required",
+          });
+          const refused = yield* Effect.result(
+            b.scheduled.upsert({ ...taskBefore, prompt: "Must not save after mode narrow" }),
+          );
+          expect(refused._tag).toBe("Failure");
+          if (refused._tag === "Failure")
+            expect(refused.failure.message).toContain(
+              "The automation definition exceeds an original contributor's current mode ceiling.",
+            );
+        }
+      }
+
+      expect(
+        (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
+      ).toBe("Original prompt");
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.merge(NodeServices.layer, layerFixtureHostServices),
+        FetchHttpClient.layer,
+      ),
+    ),
+  ),
+);
+
+it.live(
+  "issue1137: editing from a broader peer after the creator run ends never widens accepted authority",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const a = yield* makeNode(
+          descriptorOf("issue1137-widen-source-a", "Source A", { peerAuthority: 1 }),
+          "disk",
+          { productionKernel: true, attachmentRequests: true },
+        );
+        const c = yield* makeNode(
+          descriptorOf("issue1137-widen-source-c", "Source C", { peerAuthority: 1 }),
+          "disk",
+          { productionKernel: true, attachmentRequests: true },
+        );
+        const b = yield* makeNode(
+          descriptorOf("issue1137-widen-destination", "Destination", { peerAuthority: 1 }),
+          "disk",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+            manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
+          },
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* linkTo(c.links, b, "full-access");
+        const parentA = ThreadId.make("issue1137-widen-parent-a");
+        const parentC = ThreadId.make("issue1137-widen-parent-c");
+        yield* seedParent(a, parentA);
+        yield* seedParent(c, parentC);
+        for (const [source, thread] of [
+          [a, parentA],
+          [c, parentC],
+        ] as const) {
+          const enrolled = yield* nativeCall(source, thread, "t3_project_list", {
+            environmentId: b.environmentId,
+          });
+          expect(enrolled.isError, json(enrolled)).not.toBe(true);
+        }
+        // Narrow creator link A's grant (no preview), while editor link C has preview enabled.
+        for (const grant of yield* b.authority.grants)
+          yield* b.authority.setGrant({
+            ...grant,
+            resourceScope: "environment-resources",
+            preview: grant.environmentId === c.environmentId,
+          });
+
+        const run1A = (yield* a.threads.getThreadShell(parentA))!.activeRunId!;
+        const created = yield* nativeCall(a, parentA, "schedule_task", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          purposeIntent: { version: 1, intent: { type: "unscoped" } },
+          title: "Bounded schedule",
+          prompt: "Original",
+          schedule: { type: "fixed_time", timeOfDay: "09:00", daysOfMonth: [1] },
+          bindToCurrentThread: false,
+          clientRequestId: "issue1137-widen-create",
+        });
+        expect(created.isError, json(created)).not.toBe(true);
+        const { scheduledTaskId } = yield* decodeAutomationScheduleReceipt(
+          created.structuredContent,
+        );
+        yield* finishLifecycleRun(a, parentA, "widen-run1", "completed", "Done", run1A);
+
+        const edited = yield* nativeCall(c, parentC, "update_scheduled_task", {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          prompt: "Edited by broader link C",
+          clientRequestId: "issue1137-widen-edit",
+        });
+        expect(edited.isError, json(edited)).not.toBe(true);
+
+        const sql = Context.get(b.database, SqlClient.SqlClient);
+        const certificate = yield* AutomationAuthority.currentAutomationCertificate(
+          "schedule",
+          scheduledTaskId,
+        ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+        expect(certificate).toBeDefined();
+        expect(certificate!.ceiling.capabilities).not.toContain("preview");
+        expect(new Set(certificate!.graph.records.map((node) => node.environmentId))).toEqual(
+          new Set([a.environmentId, b.environmentId, c.environmentId]),
+        );
+
+        // Revoking creator A's link after C's edit still blocks later edits and execution.
+        const sessionA = (yield* b.authority.grants).find(
+          (g) => g.environmentId === a.environmentId,
+        )!.sessionId;
+        yield* b.auth.revokeSession(sessionA);
+        const afterRevoke = yield* nativeCall(c, parentC, "update_scheduled_task", {
+          environmentId: b.environmentId,
+          scheduledTaskId,
+          prompt: "Must not save after creator link revoked",
+          clientRequestId: "issue1137-widen-after-revoke",
+        });
+        expect(afterRevoke.isError, json(afterRevoke)).toBe(true);
+        expect(
+          (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
+        ).toBe("Edited by broader link C");
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.merge(NodeServices.layer, layerFixtureHostServices),
+          FetchHttpClient.layer,
+        ),
+      ),
+    ),
 );

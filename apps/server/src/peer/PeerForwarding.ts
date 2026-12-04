@@ -1,6 +1,6 @@
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import {
-  OrchestratorMcpScheduleTaskInput,
+  OrchestratorMcpSaveScheduledTaskInput,
   RemoteSecretReceiptQuery,
   peerCapabilities,
 } from "@t3tools/contracts";
@@ -189,7 +189,7 @@ const uploadParameters = Schema.Struct({
 const decodeSecretReceiptQuery = Schema.decodeUnknownEffect(
   Schema.fromJsonString(RemoteSecretReceiptQuery),
 );
-const decodeSecretSchedule = Schema.decodeUnknownEffect(OrchestratorMcpScheduleTaskInput);
+const decodeSecretSchedule = Schema.decodeUnknownEffect(OrchestratorMcpSaveScheduledTaskInput);
 
 /** Destinations refuse arguments a tool does not declare, so only declared keys are added. */
 const declaresRequestKey = ({ ast }: Schema.Top) =>
@@ -1127,7 +1127,7 @@ const make = Effect.gen(function* () {
       if (toolName === "schedule_task") {
         const parsed = yield* decodeSecretSchedule(args).pipe(Effect.mapError(unavailable));
         const handle =
-          parsed.schedule?.type === "webhook"
+          parsed.scheduledTaskId === undefined && parsed.schedule?.type === "webhook"
             ? parsed.schedule.signature?.secretRequest
             : undefined;
         if (handle !== undefined) {
