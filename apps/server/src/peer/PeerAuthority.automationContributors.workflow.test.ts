@@ -3559,6 +3559,8 @@ it.live.each([
   "retried-setup-then-stopped-before-fail",
   "repeat-stop-then-prune-event-store",
   "stopped-during-setup-retried-then-post-run-stop",
+  "failed-setup-stopped-retried-then-stopped-before-fail",
+  "failed-setup-stopped-retried-then-clean-fail",
 ] as const)(
   "issue1137: stop ordering stays exact across workspace retries, repeat Stops, and event pruning (%s)",
   (scenario) =>
@@ -3778,7 +3780,11 @@ it.live.each([
             creationSource: "web",
           });
           run1 = (yield* a.threads.getThreadRecords(parent, ["runs"])).runs[0]!.id;
-          if (scenario === "retried-setup-then-stopped-before-fail") {
+          if (
+            scenario === "retried-setup-then-stopped-before-fail" ||
+            scenario === "failed-setup-stopped-retried-then-stopped-before-fail" ||
+            scenario === "failed-setup-stopped-retried-then-clean-fail"
+          ) {
             yield* a.threads.dispatch({
               type: "prepared-run.fail",
               commandId: CommandId.make(`issue1137-stop-edge-${scenario}-prep-fail`),
@@ -3790,6 +3796,17 @@ it.live.each([
                 retryable: false,
               }),
             });
+            if (
+              scenario === "failed-setup-stopped-retried-then-stopped-before-fail" ||
+              scenario === "failed-setup-stopped-retried-then-clean-fail"
+            ) {
+              // Idle Stop after failed setup must be cleared when setup is retried.
+              yield* a.threads.dispatch({
+                type: "thread.stop",
+                commandId: CommandId.make(`issue1137-stop-edge-${scenario}-stop-after-prep-fail`),
+                threadId: parent,
+              });
+            }
           } else {
             yield* a.threads.dispatch({
               type: "thread.stop",
@@ -3827,12 +3844,18 @@ it.live.each([
           created.structuredContent,
         );
 
-        if (scenario === "retried-setup-then-stopped-before-fail") {
+        if (
+          scenario === "retried-setup-then-stopped-before-fail" ||
+          scenario === "failed-setup-stopped-retried-then-stopped-before-fail"
+        ) {
           yield* a.threads.dispatch({
             type: "thread.stop",
             commandId: CommandId.make(`issue1137-stop-edge-${scenario}-stop-live`),
             threadId: parent,
           });
+          yield* failRun(run1);
+        } else if (scenario === "failed-setup-stopped-retried-then-clean-fail") {
+          // Retried run fails cleanly without any Stop after the retry.
           yield* failRun(run1);
         } else if (scenario === "repeat-stop-then-prune-event-store") {
           // First Stop while running; provider ignores it and ends failed with background work still up.
@@ -3884,7 +3907,10 @@ it.live.each([
               prompt: `Updated ${phase}`,
               clientRequestId: `issue1137-stop-edge-${scenario}-edit-${phase}`,
             });
-            if (scenario === "stopped-during-setup-retried-then-post-run-stop") {
+            if (
+              scenario === "stopped-during-setup-retried-then-post-run-stop" ||
+              scenario === "failed-setup-stopped-retried-then-clean-fail"
+            ) {
               expect(res.isError, `${phase}: ${json(res)}`).not.toBe(true);
               expect(
                 (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)
