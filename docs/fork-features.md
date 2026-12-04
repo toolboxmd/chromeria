@@ -4574,9 +4574,12 @@ sources and reasons.
 ```json
 {
   "id": "usage-limits-state",
-  "purpose": "Pass tokenSource in ClaudeDriver.checkUsageLimits so setup-token refreshes keep streamed windows, read macOS Keychain Antigravity limits when no profile token file exists, and keep denied usageAccess silent in the Usage tab.",
+  "purpose": "Preserve Claude setup-token limits, read macOS Keychain Antigravity limits, and silence usage notices when access is denied or OpenCode has only a rejected non-Go key.",
   "issues": ["https://github.com/toolboxmd/chromeria/issues/1148"],
-  "prs": ["https://github.com/toolboxmd/chromeria/pull/1149"],
+  "prs": [
+    "https://github.com/toolboxmd/chromeria/pull/1149",
+    "https://github.com/toolboxmd/chromeria/compare/main...fix/opencode-no-go-plan-notice"
+  ],
   "newFiles": [],
   "upstreamFiles": [
     "apps/server/src/provider/Drivers/ClaudeDriver.ts",
@@ -4584,7 +4587,9 @@ sources and reasons.
     "apps/server/src/provider/antigravityUsageLimits.test.ts",
     "apps/server/src/provider/antigravityUsageLimits.ts",
     "apps/server/src/provider/testing/ProviderInstanceRegistryLive.fixture.mjs",
-    "packages/provider-core/src/server/driver.ts"
+    "packages/provider-core/src/server/driver.ts",
+    "packages/provider-opencode/src/server/status.test.ts",
+    "packages/provider-opencode/src/server/usageLimits.ts"
   ],
   "sharedFiles": [
     "apps/server/src/provider/ProviderInstanceRegistry.ts",

@@ -233,6 +233,48 @@ it.effect(
           consoleStatus === 500 ? undefined : fingerprints.get(requested.at(-1)!),
         );
       }
+      for (const { integration, auth, envKey, statuses, reason } of [
+        { integration: "opencode", auth: "{}", statuses: [401], reason: "unsupported" },
+        { integration: "opencode-go", auth: "{}", statuses: [401], reason: "probeFailed" },
+        {
+          integration: "opencode",
+          auth: "{}",
+          envKey: "env-key",
+          statuses: [401, 401],
+          reason: "probeFailed",
+        },
+        {
+          integration: "opencode",
+          auth: '{"opencode-go":{"type":"api","key":"go-key"}}',
+          statuses: [403, 401],
+          reason: "probeFailed",
+        },
+      ]) {
+        database.exec("DELETE FROM credential");
+        insert.run("selected", integration, JSON.stringify(consoleKey), 1, 1, 1);
+        yield* fs.writeFileString(`${dataHome}/opencode/auth.json`, auth);
+        let calls = 0;
+        const limits = yield* readOpenCodeGoUsageLimits({
+          enabled: true,
+          serverUrl: "",
+          environment: { XDG_DATA_HOME: dataHome, ...(envKey ? { OPENCODE_API_KEY: envKey } : {}) },
+        }).pipe(
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make((request) =>
+              Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  request,
+                  Response.json({}, { status: statuses[calls++]! }),
+                ),
+              ),
+            ),
+          ),
+        );
+        NodeAssert.equal(calls, statuses.length);
+        NodeAssert.equal(limits.unavailable?.reason, reason);
+        if (reason === "unsupported") NodeAssert.equal(limits.unavailable?.message, undefined);
+      }
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 

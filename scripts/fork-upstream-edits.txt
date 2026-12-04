@@ -1017,3 +1017,5 @@ apps/server/src/provider/antigravityUsageLimits.test.ts
 apps/server/src/provider/antigravityUsageLimits.ts
 apps/server/src/provider/testing/ProviderInstanceRegistryLive.fixture.mjs
 packages/provider-core/src/server/driver.ts
+packages/provider-opencode/src/server/status.test.ts
+packages/provider-opencode/src/server/usageLimits.ts
