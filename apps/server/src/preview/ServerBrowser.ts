@@ -1044,10 +1044,11 @@ const make = Effect.gen(function* () {
     string,
     { readonly threadId: string; readonly values: Set<string> }
   >();
-  const filledValuesOf = (tab: { readonly threadId: string; readonly tabId: string }) => {
+  const filledValuesOf = (tab: ServerTab) => {
     const key = tabKey(tab.threadId, tab.tabId);
     const filled = filledValues.get(key) ?? { threadId: tab.threadId, values: new Set<string>() };
-    filledValues.set(key, filled);
+    // A closed session's entry is already gone, and nothing would delete a new one.
+    if (!tab.closing) filledValues.set(key, filled);
     return filled;
   };
   const siteHolds = new SiteHolds();
@@ -2670,6 +2671,8 @@ const make = Effect.gen(function* () {
       await popup.close().catch(constVoid);
       return;
     }
+    // Read before waiting: a popup can carry its opener's value after the opener closes.
+    const openerFilled = filledValuesOf(opener);
     try {
       await authorize();
     } catch {
@@ -2693,8 +2696,7 @@ const make = Effect.gen(function* () {
         beforePublish: (snapshot) => {
           const key = tabKey(snapshot.threadId, snapshot.tabId);
           adoptedPages.set(key, { page: popup, openerTabId: opener.tabId });
-          // A popup can carry its opener's value after the opener closes.
-          filledValues.set(key, filledValuesOf(opener));
+          filledValues.set(key, openerFilled);
         },
       }),
     ).then(
@@ -5765,6 +5767,7 @@ const make = Effect.gen(function* () {
   return ServerBrowser.of({
     readWatch: Effect.fn("ServerBrowser.readWatch")(function* (input, authorizeReader) {
       const context = yield* Effect.context<Effect.Services<typeof authorizeReader>>();
+      const filled = filledIn(input.threadId);
       return yield* Effect.tryPromise({
         try: (signal) =>
           watches.read(
@@ -5779,7 +5782,7 @@ const make = Effect.gen(function* () {
           isWatchReadFailure(cause)
             ? cause
             : new PreviewWatchError({ reason: "subscription_failed" }),
-      }).pipe(Effect.map((result) => maskFilled(result, filledIn(input.threadId))));
+      }).pipe(Effect.map((result) => maskFilled(result, [...filled, ...filledIn(input.threadId)])));
     }),
     maskFilled: (threadId, result) => maskFilled(result, filledIn(threadId)),
     mirrorResets: Stream.fromPubSub(mirrorResets),

@@ -95,6 +95,7 @@ const HTML_ENTITIES: Readonly<Record<string, string>> = {
 
 /** One character as plain text, or as JSON, HTML, a URL or the accessibility tree's YAML writes it. */
 const characterPattern = (character: string) => {
+  const json = JSON.stringify(character).slice(1, -1);
   const hex = character.codePointAt(0)!.toString(16);
   const percent = Array.from(
     new TextEncoder().encode(character),
@@ -103,7 +104,9 @@ const characterPattern = (character: string) => {
   const forms = [
     percent,
     percent.toUpperCase(),
-    JSON.stringify(character).slice(1, -1),
+    json,
+    // JSON inside JSON.
+    JSON.stringify(json).slice(1, -1),
     `\\u${hex.padStart(4, "0")}`,
     `&#${character.codePointAt(0)};`,
     `&#x${hex};`,
@@ -118,10 +121,28 @@ const characterPattern = (character: string) => {
   return `(?:${ordered.map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`;
 };
 
+/** Reply fields that carry text from the page. The rest, such as ids and fixed codes, is the server's. */
+const PAGE_TEXT_FIELDS = new Set([
+  "accessibilityTree",
+  "defaultValue",
+  "description",
+  "error",
+  "errorText",
+  "finalUrl",
+  "html",
+  "message",
+  "selected",
+  "site",
+  "source",
+  "text",
+  "title",
+  "url",
+  "visibleText",
+]);
+
 /**
- * Replaces every filled value in a browser reply. What a page script returned sits under a
- * `value` key, where object keys are masked too. Outside it, a short value must not break the
- * reply's own keys, tags, tab ids or screenshot bytes.
+ * Replaces every filled value in a browser reply's page text. What a page script returned sits
+ * under a `value` key and is masked whole, object keys included.
  */
 export const maskFilledValues = <A>(result: A, values: Iterable<string>): A => {
   // Longest first, so a value that contains another one is masked whole.
@@ -131,7 +152,8 @@ export const maskFilledValues = <A>(result: A, values: Iterable<string>): A => {
   if (patterns.length === 0) return result;
   const filled = new RegExp(patterns.join("|"), "g");
   const mask = (value: unknown, fromPage: boolean): unknown => {
-    if (typeof value === "string") return value.replace(filled, FILLED_PLACEHOLDER);
+    if (typeof value === "string")
+      return fromPage ? value.replace(filled, FILLED_PLACEHOLDER) : value;
     if (Array.isArray(value)) return value.map((entry) => mask(entry, fromPage));
     if (typeof value !== "object" || value === null) return value;
     const prototype = Object.getPrototypeOf(value);
@@ -139,8 +161,14 @@ export const maskFilledValues = <A>(result: A, values: Iterable<string>): A => {
     return Object.fromEntries(
       Object.entries(value).map(([key, entry]) => {
         if (fromPage) return [mask(key, true), mask(entry, true)];
-        const own = key === "_tag" || key === "tabId" || (key === "data" && "width" in value);
-        return [key, own ? entry : mask(entry, key === "value")];
+        // A failed reply's `error` is an object with fields of its own.
+        const nested = typeof entry === "object" && !Array.isArray(entry);
+        // A `reason` is a one-word code or a sentence that can quote the page.
+        const sentence = key === "reason" && typeof entry === "string" && entry.includes(" ");
+        return [
+          key,
+          mask(entry, key === "value" || sentence || (PAGE_TEXT_FIELDS.has(key) && !nested)),
+        ];
       }),
     );
   };

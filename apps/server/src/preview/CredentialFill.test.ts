@@ -125,21 +125,36 @@ describe("matchingItemHost", () => {
 describe("maskFilledValues", () => {
   const masked = "[filled credential]";
   it.each<[string, unknown, unknown]>([
+    // The server's own fields keep the fixed values the tools' schemas require.
     [
-      "data",
+      "password",
       {
         ok: true,
-        result: { tabId: "data", screenshot: { data: "xdatax", width: 1 }, url: "/data" },
+        result: { filled: true, field: "password", tabId: "password", url: "/password" },
       },
       {
         ok: true,
-        result: { tabId: "data", screenshot: { data: "xdatax", width: 1 }, url: `/${masked}` },
+        result: { filled: true, field: "password", tabId: "password", url: `/${masked}` },
       },
     ],
     [
+      "server",
+      [{ runtime: "server", screenshot: { data: "server" }, navStatus: { title: "server" } }],
+      [{ runtime: "server", screenshot: { data: "server" }, navStatus: { title: masked } }],
+    ],
+    [
       "Error",
-      { ok: false, error: { _tag: "PreviewError", message: "Error: x" } },
-      { ok: false, error: { _tag: "PreviewError", message: `${masked}: x` } },
+      { error: { _tag: "AnError", message: "Error: x", detail: { reason: "Error" } } },
+      { error: { _tag: "AnError", message: `${masked}: x`, detail: { reason: "Error" } } },
+    ],
+    [
+      "pw",
+      { detail: { reason: "pw covers it" }, actionTimeline: [{ error: "pw" }], selected: ["pw"] },
+      {
+        detail: { reason: `${masked} covers it` },
+        actionTimeline: [{ error: masked }],
+        selected: [masked],
+      },
     ],
     // What a page script returned is masked whole, whatever its shape.
     [
@@ -153,8 +168,16 @@ describe("maskFilledValues", () => {
     ],
     [
       `a'"&`,
-      ["a&#x27;&#34;&amp;", "a%27%22%26", String.raw`a'\"\u0026`, "a''\"&"],
-      [masked, masked, masked, masked],
+      {
+        value: [
+          "a&#x27;&#34;&amp;",
+          "a%27%22%26",
+          String.raw`a'\"\u0026`,
+          `a''\\"&`,
+          JSON.stringify(JSON.stringify(`a'"&`)),
+        ],
+      },
+      { value: [masked, masked, masked, masked, String.raw`"\"${masked}\""`] },
     ],
   ])("masks %j only where a page can put it", (value, reply, expected) => {
     expect(maskFilledValues(reply, [value])).toEqual(expected);
