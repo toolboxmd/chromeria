@@ -615,8 +615,6 @@ interface ServerTab {
   readonly desktop: { readonly close: () => Promise<void> } | null;
   readonly profileId: string | undefined;
   readonly openerTabId: string | undefined;
-  /** Passwords and codes filled here, shared with popups; agent results mask them. */
-  readonly filledValues: Set<string>;
 
   readonly downloads: Array<ServerDownload>;
   fileChooser: {
@@ -1040,10 +1038,18 @@ const make = Effect.gen(function* () {
   const tabAuthorizations = new Map<string, () => Promise<void>>();
   /** Sessions closed while their tab was still opening; the open discards its page. */
   const closedPendingTabs = new Set<string>();
-  const adoptedPages = new Map<
+  const adoptedPages = new Map<string, { readonly page: Page; readonly openerTabId: string }>();
+  /** Passwords and codes filled in each open session; agent results mask them. */
+  const filledValues = new Map<
     string,
-    { readonly page: Page; readonly openerTabId: string; readonly filledValues: Set<string> }
+    { readonly threadId: string; readonly values: Set<string> }
   >();
+  const filledValuesOf = (tab: { readonly threadId: string; readonly tabId: string }) => {
+    const key = tabKey(tab.threadId, tab.tabId);
+    const filled = filledValues.get(key) ?? { threadId: tab.threadId, values: new Set<string>() };
+    filledValues.set(key, filled);
+    return filled;
+  };
   const siteHolds = new SiteHolds();
   // A tab holding its site waits for the person, so no automatic cleanup closes it.
   const mayCloseSettledTab = (tab: ServerTab) =>
@@ -1145,12 +1151,7 @@ const make = Effect.gen(function* () {
       if (!snapshot) {
         throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
       }
-      return createTab(
-        snapshot,
-        tabAuthorizations.get(key) ?? (async () => {}),
-        tab.page.url(),
-        tab.filledValues,
-      );
+      return createTab(snapshot, tabAuthorizations.get(key) ?? (async () => {}), tab.page.url());
     })().finally(() => {
       pendingTabs.delete(key);
       closedPendingTabs.delete(key);
@@ -1678,7 +1679,6 @@ const make = Effect.gen(function* () {
     snapshot: PreviewSessionSnapshot,
     authorize: () => Promise<void>,
     crashedUrl?: string,
-    filledValues = new Set<string>(),
   ): Promise<ServerTab> => {
     await authorize();
     const adopted = adoptedPages.get(tabKey(snapshot.threadId, snapshot.tabId));
@@ -1779,7 +1779,6 @@ const make = Effect.gen(function* () {
         desktop: desktop === null ? null : { close: desktop.close },
         profileId: snapshot.profileId,
         openerTabId: adopted?.openerTabId,
-        filledValues: adopted?.filledValues ?? filledValues,
         downloads: [],
         fileChooser: null,
         dialog: null,
@@ -2691,12 +2690,12 @@ const make = Effect.gen(function* () {
         ...(agentId === null ? {} : { automationOwner: agentId, reveal: false }),
         // A person's popup from a server page is still that page's popup, not a desktop one.
         ...(opener.desktop === null ? { serverPage: true } : {}),
-        beforePublish: (snapshot) =>
-          adoptedPages.set(tabKey(snapshot.threadId, snapshot.tabId), {
-            page: popup,
-            openerTabId: opener.tabId,
-            filledValues: opener.filledValues,
-          }),
+        beforePublish: (snapshot) => {
+          const key = tabKey(snapshot.threadId, snapshot.tabId);
+          adoptedPages.set(key, { page: popup, openerTabId: opener.tabId });
+          // A popup can carry its opener's value after the opener closes.
+          filledValues.set(key, filledValuesOf(opener));
+        },
       }),
     ).then(
       async (snapshot) => {
@@ -4411,7 +4410,7 @@ const make = Effect.gen(function* () {
         request: input,
         locate: (locator) => ServerBrowserPage.targetLocator(tab.page, { locator })!,
         beforeTyping: authorize,
-        filledValues: tab.filledValues,
+        filledValues: filledValuesOf(tab).values,
       }),
     );
   };
@@ -4805,7 +4804,9 @@ const make = Effect.gen(function* () {
   };
 
   const filledIn = (threadId: string) =>
-    [...tabs.values()].filter((tab) => tab.threadId === threadId).map((tab) => tab.filledValues);
+    [...filledValues.values()]
+      .filter((filled) => filled.threadId === threadId)
+      .map((filled) => filled.values);
   const maskFilled = <A>(result: A, filled: ReadonlyArray<Set<string>>) =>
     maskFilledValues(
       result,
@@ -4895,7 +4896,10 @@ const make = Effect.gen(function* () {
       const tab = tabs.get(key);
       // A closed session is a closed page; a detached desktop page is not.
       if (event.type === "closed" && !tab && pendingTabs.has(key)) closedPendingTabs.add(key);
-      if (event.type === "closed") tabAuthorizations.delete(key);
+      if (event.type === "closed") {
+        tabAuthorizations.delete(key);
+        filledValues.delete(key);
+      }
       // A detached tab's session closing ends its holds too; nothing else could clear them.
       if (event.type === "closed" && !tab)
         for (const [scope, hold] of siteHolds.heldBy(event.tabId))

@@ -35,7 +35,7 @@ import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
 import { CREDENTIAL_AUDIT_FILE } from "./CredentialAudit.ts";
-import { fillCredential, matchingItemHost } from "./CredentialFill.ts";
+import { fillCredential, maskFilledValues, matchingItemHost } from "./CredentialFill.ts";
 import type { CredentialVault } from "./CredentialVault.ts";
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
 
@@ -119,6 +119,45 @@ describe("matchingItemHost", () => {
         "https://www.scmultirent.pl/konto/logowanie",
       ]),
     ).toBe("www.scmultirent.pl");
+  });
+});
+
+describe("maskFilledValues", () => {
+  const masked = "[filled credential]";
+  it.each<[string, unknown, unknown]>([
+    [
+      "data",
+      {
+        ok: true,
+        result: { tabId: "data", screenshot: { data: "xdatax", width: 1 }, url: "/data" },
+      },
+      {
+        ok: true,
+        result: { tabId: "data", screenshot: { data: "xdatax", width: 1 }, url: `/${masked}` },
+      },
+    ],
+    [
+      "Error",
+      { ok: false, error: { _tag: "PreviewError", message: "Error: x" } },
+      { ok: false, error: { _tag: "PreviewError", message: `${masked}: x` } },
+    ],
+    // What a page script returned is masked whole, whatever its shape.
+    [
+      "pw",
+      { result: { value: { data: "pw", width: 1, _tag: "pw", tabId: "pw", pw: ["a pw"] } } },
+      {
+        result: {
+          value: { data: masked, width: 1, _tag: masked, tabId: masked, [masked]: [`a ${masked}`] },
+        },
+      },
+    ],
+    [
+      `a'"&`,
+      ["a&#x27;&#34;&amp;", "a%27%22%26", String.raw`a'\"\u0026`, "a''\"&"],
+      [masked, masked, masked, masked],
+    ],
+  ])("masks %j only where a page can put it", (value, reply, expected) => {
+    expect(maskFilledValues(reply, [value])).toEqual(expected);
   });
 });
 

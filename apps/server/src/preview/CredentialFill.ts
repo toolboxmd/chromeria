@@ -85,16 +85,17 @@ const originOf = (frame: Frame) => {
 };
 
 const FILLED_PLACEHOLDER = "[filled credential]";
-const HTML_ENTITIES: Readonly<Record<string, ReadonlyArray<string>>> = {
-  "&": ["&amp;"],
-  "<": ["&lt;"],
-  ">": ["&gt;"],
-  '"': ["&quot;"],
-  "'": ["&#39;"],
+const HTML_ENTITIES: Readonly<Record<string, string>> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&apos;",
 };
 
 /** One character as plain text, or as JSON, HTML, a URL or the accessibility tree's YAML writes it. */
 const characterPattern = (character: string) => {
+  const hex = character.codePointAt(0)!.toString(16);
   const percent = Array.from(
     new TextEncoder().encode(character),
     (byte) => `%${byte.toString(16).padStart(2, "0")}`,
@@ -103,15 +104,25 @@ const characterPattern = (character: string) => {
     percent,
     percent.toUpperCase(),
     JSON.stringify(character).slice(1, -1),
-    ...(HTML_ENTITIES[character] ?? []),
+    `\\u${hex.padStart(4, "0")}`,
+    `&#${character.codePointAt(0)};`,
+    `&#x${hex};`,
+    `&#x${hex.toUpperCase()};`,
+    ...(HTML_ENTITIES[character] === undefined ? [] : [HTML_ENTITIES[character]]),
     ...(character === "'" ? ["''"] : []),
     ...(character === " " ? ["+"] : []),
     character,
   ];
-  return `(?:${[...new Set(forms)].map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`;
+  // Longest first: a bare & must not match the start of &amp;.
+  const ordered = [...new Set(forms)].toSorted((left, right) => right.length - left.length);
+  return `(?:${ordered.map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`;
 };
 
-/** Replaces every filled value in the strings and keys of a JSON-like result. */
+/**
+ * Replaces every filled value in a browser reply. What a page script returned sits under a
+ * `value` key, where object keys are masked too. Outside it, a short value must not break the
+ * reply's own keys, tags, tab ids or screenshot bytes.
+ */
 export const maskFilledValues = <A>(result: A, values: Iterable<string>): A => {
   // Longest first, so a value that contains another one is masked whole.
   const patterns = [...new Set(values)]
@@ -119,22 +130,21 @@ export const maskFilledValues = <A>(result: A, values: Iterable<string>): A => {
     .map((value) => Array.from(value, characterPattern).join(""));
   if (patterns.length === 0) return result;
   const filled = new RegExp(patterns.join("|"), "g");
-  const mask = (value: unknown): unknown => {
+  const mask = (value: unknown, fromPage: boolean): unknown => {
     if (typeof value === "string") return value.replace(filled, FILLED_PLACEHOLDER);
-    if (Array.isArray(value)) return value.map(mask);
+    if (Array.isArray(value)) return value.map((entry) => mask(entry, fromPage));
     if (typeof value !== "object" || value === null) return value;
     const prototype = Object.getPrototypeOf(value);
     if (prototype !== Object.prototype && prototype !== null) return value;
-    // A short value can occur in an image's base64 by chance, and masking it would break the image.
-    const image = "data" in value && "width" in value;
     return Object.fromEntries(
-      Object.entries(value).map(([key, entry]) => [
-        mask(key),
-        image && key === "data" ? entry : mask(entry),
-      ]),
+      Object.entries(value).map(([key, entry]) => {
+        if (fromPage) return [mask(key, true), mask(entry, true)];
+        const own = key === "_tag" || key === "tabId" || (key === "data" && "width" in value);
+        return [key, own ? entry : mask(entry, key === "value")];
+      }),
     );
   };
-  return mask(result) as A;
+  return mask(result, false) as A;
 };
 
 /**
