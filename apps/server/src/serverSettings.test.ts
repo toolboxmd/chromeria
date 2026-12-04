@@ -1334,7 +1334,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
 
         const migrated = yield* serverSettings.getSettings;
         assert.equal(migrated.providerInstances[cursorWork]?.displayName, "Grok Build");
-        assert.equal(migrated.providerInstances[grokWork]?.displayName, "Grok Build (legacy ACP)");
+        // Chromeria's Grok provider keeps its "Grok" name.
+        assert.equal(migrated.providerInstances[grokWork]?.displayName, "Grok");
 
         const renamed = yield* serverSettings.updateProviderInstance({
           operation: "upsert",
@@ -1354,7 +1355,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           ),
         );
         assert.equal(restarted.providerInstances[cursorWork]?.displayName, "Cursor");
-        assert.equal(restarted.providerInstances[grokWork]?.displayName, "Grok Build (legacy ACP)");
+        assert.equal(restarted.providerInstances[grokWork]?.displayName, "Grok");
       }).pipe(Effect.provide(layerServerSettings())),
   );
 

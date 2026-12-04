@@ -710,6 +710,7 @@ it.effect("a fixed-time slot fires once when the wall clock steps back during it
       // first and the clock steps back during it: the missed 09:00 task waits for 09:00.
       yield* service.upsert(
         yield* decodeUpsertInput({
+          purposeIntent: { version: 1, intent: { type: "unscoped" } },
           title: "Standup notes",
           prompt: "Summarize yesterday's commits.",
           enabled: true,

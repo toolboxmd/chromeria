@@ -182,6 +182,7 @@ describe("side-chat first prompt purpose", () => {
           modelSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
+          resendUntilAnswered: true,
           createdAt: expect.any(String),
           ...(expectedPurpose === undefined ? {} : { purposeIntent: expectedPurpose }),
         },
