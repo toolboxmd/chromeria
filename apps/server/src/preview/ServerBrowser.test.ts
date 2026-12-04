@@ -3604,6 +3604,17 @@ it.effect("sends nothing for a request whose authorization outlasted the broker'
       expect(contexts).toHaveLength(1);
       expect(page.goto).toHaveBeenCalledTimes(navigations);
       expect(page.close).not.toHaveBeenCalled();
+      // A late stop still reaches the watches, which do not know this one.
+      const stop = yield* broker
+        .invoke<void>({
+          scope,
+          tabId,
+          operation: "watchStop",
+          input: { watchId: "gone", epoch: "gone" },
+          timeoutMs: 15_000,
+        })
+        .pipe(Effect.flip);
+      expect(stop).toMatchObject({ _tag: "PreviewWatchError" });
     }),
   ).pipe(Effect.provide(layer)),
 );
