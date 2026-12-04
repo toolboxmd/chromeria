@@ -375,6 +375,14 @@ const withParent = <A, E>(
       McpSchema.CallToolResult,
       McpSchema.InternalError | McpSchema.InvalidParams | McpSchema.McpErrorBase
     >;
+    readonly invokeAs: (
+      threadId: ThreadId,
+      name: string,
+      args: Record<string, unknown>,
+    ) => Effect.Effect<
+      McpSchema.CallToolResult,
+      McpSchema.InternalError | McpSchema.InvalidParams | McpSchema.McpErrorBase
+    >;
     readonly offers: Ref.Ref<
       ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
     >;
@@ -541,16 +549,20 @@ const withParent = <A, E>(
           capabilities: new Set(["orchestration"]),
           issuedAt: 1,
         };
+        const invokeAs = (threadId: ThreadId, name: string, args: Record<string, unknown>) =>
+          server.callTool({ name, arguments: args }).pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, {
+              ...scope,
+              thread: { ...scope.thread!, threadId },
+            }),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
         const invoke = (name: string, args: Record<string, unknown>) =>
-          server
-            .callTool({ name, arguments: args })
-            .pipe(
-              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-              Effect.provideService(McpSchema.McpServerClient, client),
-            );
+          invokeAs(parentThreadId, name, args);
         return yield* body({
           orchestrator,
           invoke,
+          invokeAs,
           offers,
           firstOffer: Deferred.await(firstOffer),
           parentOffer: Deferred.await(parentOffer),
@@ -1919,6 +1931,83 @@ describe("Run groups", () => {
             });
             expect(declaredFailure(retried)).toMatchObject({ code: "invalid_request" });
             expect(declaredFailure(retried).message).toContain("Omit target.projectId");
+          }),
+      ),
+  );
+
+  it.live(
+    "task_cancel stops a cancelled worker's running Run group members and task_status reflects them",
+    () =>
+      withParent(
+        roastRun([codexColor, claudeColor], 2),
+        () => Effect.succeed<TurnOutcome>("hang"),
+        ({ orchestrator, invoke, invokeAs, drain }) =>
+          Effect.gen(function* () {
+            const workerCall = yield* invoke("delegate_task", {
+              task: "Implement and review.",
+              prismRole: "worker",
+            });
+            expect(workerCall.isError).toBe(false);
+            const workerTask = yield* decodeTask(workerCall.structuredContent).pipe(Effect.orDie);
+            const workerThreadId = workerTask.childThreadId!;
+            yield* waitForProjection(orchestrator, workerThreadId, (projection) =>
+              projection.providerTurns.some((turn) => turn.status === "running"),
+            );
+
+            const groupCall = yield* invokeAs(workerThreadId, "delegate_task", {
+              task: "Review the change.",
+              prismRole: "roast",
+            });
+            expect(groupCall.isError).toBe(false);
+            const group = yield* decodeGroup(groupCall.structuredContent).pipe(Effect.orDie);
+            expect(group.tasks).toHaveLength(2);
+            const memberThreadIds = group.tasks.map((member) => member.childThreadId!);
+            for (const memberThreadId of memberThreadIds) {
+              yield* waitForProjection(orchestrator, memberThreadId, (projection) =>
+                projection.providerTurns.some((turn) => turn.status === "running"),
+              );
+            }
+
+            const runningStatusCall = yield* invoke("task_status", { taskId: workerTask.taskId });
+            const runningStatus = yield* decodeTask(runningStatusCall.structuredContent).pipe(
+              Effect.orDie,
+            );
+            expect(runningStatus.hasPendingChildRuns).toBe(true);
+
+            const cancelCall = yield* invoke("task_cancel", {
+              taskId: workerTask.taskId,
+              reason: "No longer needed.",
+            });
+            expect(cancelCall.isError).toBe(false);
+            for (const memberThreadId of memberThreadIds) {
+              const member = yield* orchestrator.getThreadProjection(memberThreadId);
+              expect(member.turnItems.some((item) => item.type === "run_interrupt_request")).toBe(
+                true,
+              );
+            }
+            yield* drain;
+
+            yield* waitForProjection(
+              orchestrator,
+              workerThreadId,
+              (projection) =>
+                projection.runs.every((run) => run.status === "interrupted") &&
+                projection.subagents.every((subagent) => subagent.status === "interrupted"),
+            );
+            for (const memberThreadId of memberThreadIds) {
+              const member = yield* waitForProjection(orchestrator, memberThreadId, (projection) =>
+                projection.runs.every((run) => run.status === "interrupted"),
+              );
+              expect(member.providerTurns.every((turn) => turn.status === "interrupted")).toBe(
+                true,
+              );
+            }
+
+            const stoppedStatusCall = yield* invoke("task_status", { taskId: workerTask.taskId });
+            const stoppedStatus = yield* decodeTask(stoppedStatusCall.structuredContent).pipe(
+              Effect.orDie,
+            );
+            expect(stoppedStatus.hasPendingChildRuns).toBe(false);
           }),
       ),
   );
