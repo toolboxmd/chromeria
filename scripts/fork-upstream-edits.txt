@@ -740,6 +740,7 @@ apps/web/src/components/settings/AddEnvironmentDialog.tsx
 apps/web/src/components/settings/AuthorizedClientsSettings.tsx
 apps/web/src/components/sidebar/SidebarDraftBlock.tsx
 apps/web/src/components/sidebar/SidebarListMarkers.tsx
+apps/web/src/components/sidebar/SidebarThreadHeader.tsx
 apps/web/src/components/sidebar/SidebarThreadRow.tsx
 docs/user/t3-connect-troubleshooting.md
 packages/contracts/src/device.ts

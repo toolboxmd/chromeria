@@ -1,5 +1,5 @@
 import { IdleModeControl } from "./IdleModeControl";
-import { PromachosRoundButton, PromachosTitlePill } from "../promachos/PromachosChrome";
+import { PromachosTitlePill } from "../promachos/PromachosChrome";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
@@ -14,7 +14,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, Var } from "gt-react";
-import { ChevronDownIcon, EllipsisIcon } from "lucide-react";
+import { ChevronDownIcon } from "lucide-react";
 import {
   memo,
   useEffect,
@@ -66,7 +66,7 @@ interface ChatHeaderProps {
   onNewThreadInProject: () => void;
   onOpenProjectSettings?: (() => void) | undefined;
   onFindInThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
-  /** Fork: a Promachos chat shows his name pill and one "…" menu (toolboxmd/chromeria#898). */
+  /** Fork: a Promachos chat shows his name pill, which opens the thread menu (toolboxmd/chromeria#898). */
   promachos?: boolean | undefined;
 }
 
@@ -279,12 +279,11 @@ export const ChatHeader = memo(function ChatHeader({
           onClick={isServerThread ? openMenuFromTitle : undefined}
         />
         {isServerThread ? (
-          <PromachosRoundButton label={gt`More`} onClick={openMenuFromTitle}>
-            <EllipsisIcon />
-          </PromachosRoundButton>
-        ) : null}
-        {isServerThread ? (
-          <IdleModeControl environmentId={activeThreadEnvironmentId} threadId={activeThreadId} />
+          <IdleModeControl
+            environmentId={activeThreadEnvironmentId}
+            threadId={activeThreadId}
+            round
+          />
         ) : null}
       </div>
     );

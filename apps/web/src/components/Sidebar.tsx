@@ -189,6 +189,7 @@ import {
   threadActionRequiresOperate,
 } from "./threadActionMenu.logic";
 import { usePromachosHome } from "./promachos/promachosMode";
+import { useRouteTargetWhileShown } from "./promachos/useRouteTargetWhileShown";
 import {
   applySidebarThreadDrop,
   filterSidebarV2VisibleThreads,
@@ -1006,7 +1007,14 @@ function readRouteThreadKey(router: AnyRouter): string | null {
   return ref === null ? null : scopedThreadKey(ref);
 }
 
-export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
+export default function Sidebar({
+  routeReveal,
+  hidden = false,
+}: {
+  routeReveal: SidebarRouteReveal;
+  /** Fork: mounted behind Promachos mode, where it keeps the thread it last showed. */
+  hidden?: boolean;
+}) {
   const gt = useGT();
   const messages = useMessages();
   const {
@@ -1101,7 +1109,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const rangeSelectTo = useThreadSelectionStore((s) => s.rangeSelectTo);
   const acknowledgeWoke = useAcknowledgeThreadWoke();
   // A Settings or Usage modal keeps the thread behind it current.
-  const routeTarget = useShownThreadRouteTarget().shownTarget;
+  const routeTarget = useRouteTargetWhileShown(useShownThreadRouteTarget().shownTarget, hidden);
   const routeDraftThread = useComposerDraftStore((store) =>
     routeTarget?.kind === "draft" ? store.getDraftSession(routeTarget.draftId) : null,
   );
@@ -1576,6 +1584,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     scopedProjectKeys,
     routeDraftIdForRows,
     draftTerminalLabels,
+    promachosKeys,
   );
   // Draft rows sit above the threads, so jumps and traversal reach them first.
   // Search hides them, so they drop out while it is open.

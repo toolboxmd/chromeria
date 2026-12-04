@@ -25,6 +25,8 @@ import { useEnvironmentSettings, useUpdateEnvironmentSettings } from "~/hooks/us
 import { useThreadShell } from "~/state/entities";
 import { useEnvironmentScope } from "~/state/session";
 import { serverEnvironment } from "~/state/server";
+import { cn } from "~/lib/utils";
+import { PROMACHOS_ROUND_BUTTON_CLASS_NAME } from "../promachos/PromachosChrome";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -57,9 +59,12 @@ const formatTime = (ms: number) => new Date(ms).toLocaleString();
 export function IdleModeControl({
   environmentId,
   threadId,
+  round,
 }: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  /** A Promachos chat shows it as a round button beside the title, tinted while a mode is on. */
+  readonly round?: boolean | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -115,15 +120,26 @@ export function IdleModeControl({
     <Popover>
       <PopoverTrigger
         render={
-          <Button
-            size="xs"
-            variant={choice === "off" ? "ghost-muted" : "outline"}
-            aria-label={m(TRIGGER_LABEL[state])}
-          />
+          round ? (
+            <button
+              type="button"
+              aria-label={m(TRIGGER_LABEL[state])}
+              className={cn(
+                PROMACHOS_ROUND_BUTTON_CLASS_NAME,
+                choice !== "off" && "border-primary/50 bg-primary/10 text-primary",
+              )}
+            />
+          ) : (
+            <Button
+              size="xs"
+              variant={choice === "off" ? "ghost-muted" : "outline"}
+              aria-label={m(TRIGGER_LABEL[state])}
+            />
+          )
         }
       >
         {choice === "keepWarm" ? <FlameIcon /> : <GhostIcon />}
-        {choice === "off" ? null : <span>{m(TRIGGER_TEXT[state])}</span>}
+        {choice === "off" || round ? null : <span>{m(TRIGGER_TEXT[state])}</span>}
       </PopoverTrigger>
       <PopoverPopup align="end" width="md">
         <div className="grid gap-3 text-sm">

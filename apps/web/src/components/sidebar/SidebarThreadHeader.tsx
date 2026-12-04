@@ -29,6 +29,8 @@ export interface SidebarThreadHeaderProps {
   searchResultCount: number;
   activeSearchResultIndex: number;
   onClearSearch: () => void;
+  /** Fork: the Promachos list names its button "New conversation" and draws a plus. */
+  newThread?: { readonly label: string; readonly icon: ReactNode } | undefined;
 }
 
 export function SidebarThreadHeader({
@@ -47,14 +49,17 @@ export function SidebarThreadHeader({
   searchResultCount,
   activeSearchResultIndex,
   onClearSearch,
+  newThread,
 }: SidebarThreadHeaderProps) {
   const gt = useGT();
   const resultsVisible = isSearching && searchResultCount > 0;
   // Shrinking results can remove the active option; never leave aria-activedescendant pointing at it.
   const activeResultExists = resultsVisible && activeSearchResultIndex < searchResultCount;
-  const newThreadLabel = newThreadShortcutLabel
-    ? gt`New thread (${{ shortcut: newThreadShortcutLabel }})`
-    : gt`New thread`;
+  const newThreadLabel =
+    newThread?.label ??
+    (newThreadShortcutLabel
+      ? gt`New thread (${{ shortcut: newThreadShortcutLabel }})`
+      : gt`New thread`);
 
   return (
     <div className="flex items-center gap-1">
@@ -99,7 +104,7 @@ export function SidebarThreadHeader({
       <div className="flex shrink-0 items-center">
         {hasProjects ? projectScope : null}
         <SidebarHeaderIconButton
-          label={gt`New thread`}
+          label={newThread?.label ?? gt`New thread`}
           tooltip={
             showNewThreadInProjectHint ? (
               <span className="flex flex-col gap-0.5">
@@ -117,7 +122,7 @@ export function SidebarThreadHeader({
           disabled={newThreadDisabled}
           onClick={onNewThread}
         >
-          <SquarePenIcon />
+          {newThread?.icon ?? <SquarePenIcon />}
         </SidebarHeaderIconButton>
       </div>
     </div>
