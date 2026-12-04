@@ -4001,6 +4001,13 @@ const make = Effect.gen(function* () {
     deadlineMs: number,
   ): Promise<unknown> => {
     await authorize();
+    // A late stop still runs, or its recording or watch would go on.
+    if (
+      request.operation !== "recordingStop" &&
+      request.operation !== "watchStop" &&
+      performance.now() >= deadlineMs
+    )
+      throw new DOMException("This browser request expired.", "TimeoutError");
     const input = request.input;
     switch (request.operation) {
       case "watchStop": {
@@ -4846,7 +4853,7 @@ const make = Effect.gen(function* () {
                       ))
                   : authorization.resource,
               ),
-            performance.now() + request.timeoutMs,
+            request.deadlineMs,
           ).finally(() => markUsed(request)),
         catch: ServerBrowserPage.toOperationError,
       });

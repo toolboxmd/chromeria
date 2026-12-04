@@ -789,6 +789,8 @@ export const PreviewAutomationRequest = Schema.Struct({
   operation: PreviewAutomationOperation,
   input: Schema.Unknown,
   timeoutMs: Schema.Int.check(Schema.isGreaterThan(0)),
+  /** On the server's `performance.now()` clock, which the broker and its in-process host share. */
+  deadlineMs: Schema.Number,
 });
 export type PreviewAutomationRequest = typeof PreviewAutomationRequest.Type;
 

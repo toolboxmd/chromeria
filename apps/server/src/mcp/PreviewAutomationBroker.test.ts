@@ -23,6 +23,7 @@ import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import { PreviewBrowserRootError } from "../preview/PreviewBrowserHost.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 
@@ -1052,6 +1053,53 @@ it.effect(
       });
       expect(yield* Fiber.join(otherWait)).toEqual(Result.succeed("ready"));
     }),
+);
+
+it.effect("refuses a command whose authority check outlasts the caller's wait", () =>
+  Effect.gen(function* () {
+    const checking = yield* Deferred.make<void>();
+    const checked = yield* Deferred.make<void>();
+    let held = false;
+    const broker = yield* makeBroker.pipe(
+      Effect.provide(
+        Layer.mock(PeerAuthority.PeerAuthority)({
+          recheckInvocation: (invocation) =>
+            Effect.suspend(() =>
+              held
+                ? Deferred.succeed(checking, undefined).pipe(
+                    Effect.andThen(Deferred.await(checked)),
+                    Effect.as(invocation),
+                  )
+                : Effect.succeed(invocation),
+            ),
+        }),
+      ),
+    );
+    const clientId = SERVER_BROWSER_AUTOMATION_CLIENT_ID;
+    const delivered = yield* Queue.unbounded<RoutedRequest>();
+    const requests = requestsFrom(yield* broker.connect(makeHost({ clientId })));
+    yield* Stream.runForEach(requests, (request) => Queue.offer(delivered, request)).pipe(
+      Effect.forkScoped,
+    );
+    yield* Effect.yieldNow;
+    const caller = yield* broker
+      .invoke<void>({ scope, operation: "click", input: {} })
+      .pipe(Effect.flip, Effect.forkScoped);
+    const { connectionId, requestId } = yield* Queue.take(delivered);
+    const authorization = yield* broker.requestAuthorization!({
+      clientId,
+      connectionId,
+      requestId,
+    });
+    yield* authorization.dispatch;
+    held = true;
+    const dispatch = yield* authorization.dispatch.pipe(Effect.result, Effect.forkScoped);
+    yield* Deferred.await(checking);
+    yield* TestClock.adjust("16 seconds");
+    expect((yield* Fiber.join(caller))._tag).toBe("PreviewAutomationTimeoutError");
+    yield* Deferred.succeed(checked, undefined);
+    expect(yield* Fiber.join(dispatch)).toMatchObject({ failure: { code: "capability_denied" } });
+  }),
 );
 
 it.effect("accepts responses only from the host that received the request", () =>
