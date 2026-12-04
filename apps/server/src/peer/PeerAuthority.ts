@@ -434,6 +434,8 @@ export class PeerAuthority extends Context.Service<
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  // Left to choose, SQLite walks every thread's events by sequence, which can outlive a peer's Stop.
+  const threadEvents = sql`orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence WHERE application_event_version=2 AND aggregate_kind='thread'`;
   const automation = yield* Automation.DestinationAutomationAuthority;
   const linkEvents = yield* Effect.serviceOption(LinkEvents.PeerLinkEvents);
   const policySettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
@@ -858,7 +860,7 @@ const make = Effect.gen(function* () {
       return yield* denied("The stop relationship was retired.");
     const intents = yield* sql<{
       reason: string | null;
-    }>`SELECT DISTINCT json_extract(payload_json,'$.remoteChild.stop.reason') AS reason FROM orchestration_events WHERE stream_id=${pair.parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${pair.taskId} AND json_extract(payload_json,'$.remoteChild.stop.requestId')= ${control.requestId}`.pipe(
+    }>`SELECT DISTINCT json_extract(payload_json,'$.remoteChild.stop.reason') AS reason FROM ${threadEvents} AND stream_id=${pair.parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${pair.taskId} AND json_extract(payload_json,'$.remoteChild.stop.requestId')= ${control.requestId}`.pipe(
       Effect.mapError(unavailable),
     );
     if (intents.length === 0) return yield* denied("No durable stop obligation was accepted.");
@@ -3836,6 +3838,8 @@ const make = Effect.gen(function* () {
         requestId: input.operation.requestId,
         ...(input.operation.reason === undefined ? {} : { reason: input.operation.reason }),
       };
+      const snapshot = yield* threads.getShellSnapshot().pipe(Effect.mapError(unavailable));
+      const shells = [...snapshot.threads, ...snapshot.archivedThreads];
       const targets: Array<{ threadId: ThreadId; recordIds: Array<string> }> = [];
       const queue = [input.pair.childThreadId];
       const seen = new Set<ThreadId>();
@@ -3854,14 +3858,10 @@ const make = Effect.gen(function* () {
             task.origin === "app_owned" && task.childThreadId !== null ? [task.childThreadId] : [],
           ),
         );
-        const shells = yield* threads.getShellSnapshot().pipe(Effect.mapError(unavailable));
-        const descendants = yield* readStopDescendants(
-          id,
-          [...shells.threads, ...shells.archivedThreads],
-          (threadId) =>
-            threads
-              .getThreadShell(threadId)
-              .pipe(Effect.map(Option.fromNullishOr), Effect.mapError(unavailable)),
+        const descendants = yield* readStopDescendants(id, shells, (threadId) =>
+          threads
+            .getThreadShell(threadId)
+            .pipe(Effect.map(Option.fromNullishOr), Effect.mapError(unavailable)),
         );
         queue.push(...descendants);
       }

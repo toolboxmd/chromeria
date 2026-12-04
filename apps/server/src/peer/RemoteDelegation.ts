@@ -228,6 +228,8 @@ const make = Effect.gen(function* () {
 
   const links = yield* PeerLinks.PeerLinks;
   const sql = yield* SqlClient.SqlClient;
+  // Left to choose, SQLite walks every thread's events by sequence, which can outlive a peer's Stop.
+  const threadEvents = sql`orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence WHERE application_event_version=2 AND aggregate_kind='thread'`;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
@@ -1921,7 +1923,7 @@ const make = Effect.gen(function* () {
     const rows = yield* sql<{
       first_stop: string | null;
       outcome: string | null;
-    }>`SELECT (SELECT COALESCE(json_extract(payload_json,'$.remoteChild.stop.requestId'),'') FROM orchestration_events WHERE stream_id=${parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${taskId} AND (json_extract(payload_json,'$.remoteChild.stop.requestId')=${requestId} OR json_extract(payload_json,'$.remoteChild.cancelIntent.requestId')=${requestId}) ORDER BY sequence LIMIT 1) AS first_stop,(SELECT json_extract(payload_json,'$.remoteChild.cancelResolution.outcome') FROM orchestration_events WHERE stream_id=${parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${taskId} AND json_extract(payload_json,'$.remoteChild.cancelResolution.requestId')=${requestId} ORDER BY sequence DESC LIMIT 1) AS outcome`;
+    }>`SELECT (SELECT COALESCE(json_extract(payload_json,'$.remoteChild.stop.requestId'),'') FROM ${threadEvents} AND stream_id=${parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${taskId} AND (json_extract(payload_json,'$.remoteChild.stop.requestId')=${requestId} OR json_extract(payload_json,'$.remoteChild.cancelIntent.requestId')=${requestId}) ORDER BY sequence LIMIT 1) AS first_stop,(SELECT json_extract(payload_json,'$.remoteChild.cancelResolution.outcome') FROM ${threadEvents} AND stream_id=${parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${taskId} AND json_extract(payload_json,'$.remoteChild.cancelResolution.requestId')=${requestId} ORDER BY sequence DESC LIMIT 1) AS outcome`;
     const row = rows[0];
     return {
       admittedByGroup: row?.first_stop != null && row.first_stop !== requestId,

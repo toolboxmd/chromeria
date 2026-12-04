@@ -27,6 +27,7 @@ import { vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Ref from "effect/Ref";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
+import * as Tracer from "effect/Tracer";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpBody from "effect/http/HttpBody";
@@ -1578,7 +1579,18 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const b = yield* makeNode(descriptorOf("lifecycle-stop-b", "B", { peerAuthority: 1 }));
+        const spans: Array<Tracer.Span> = [];
+        const b = yield* makeNode(descriptorOf("lifecycle-stop-b", "B", { peerAuthority: 1 })).pipe(
+          Effect.withTracer(
+            Tracer.make({
+              span: (options) => {
+                const span = new Tracer.NativeSpan(options);
+                spans.push(span);
+                return span;
+              },
+            }),
+          ),
+        );
         const a = yield* makeNode(descriptorOf("lifecycle-stop-a", "A", { peerAuthority: 1 }));
         yield* linkTo(a.links, b, "full-access");
         const parentId = ThreadId.make("lifecycle-stop-parent");
@@ -1659,6 +1671,21 @@ it.live(
             ),
           ),
         );
+        // The snapshot covers every thread there, so reading it per descendant outlives the request.
+        const authorizations = spans.filter(
+          ({ name }) => name === "PeerAuthority.authorizeTaskStop",
+        );
+        const snapshotReads = spans.filter((span) => {
+          let parent =
+            span.name === "ProjectionStore.readShellSnapshotRows" ? span.parent : Option.none();
+          while (Option.isSome(parent) && parent.value._tag === "Span") {
+            if (authorizations.includes(parent.value)) return true;
+            parent = parent.value.parent;
+          }
+          return false;
+        });
+        expect(authorizations).toHaveLength(1);
+        expect(snapshotReads).toHaveLength(1);
         yield* drainStops(b);
         expect(
           (yield* b.threads.getThreadRecords(childId, ["runs"])).runs.find(

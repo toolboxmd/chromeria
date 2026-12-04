@@ -1935,6 +1935,8 @@ const hasRunningDelegatedTasks = (subagents: ReadonlyArray<OrchestrationV2Subage
 
 const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
   const forkSql = yield* SqlClient.SqlClient;
+  // Left to choose, SQLite walks every thread's events by sequence, which can outlive a peer's Stop.
+  const threadEvents = forkSql`orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence WHERE application_event_version=2 AND aggregate_kind='thread'`;
   const requestWakeScope = yield* Effect.scope;
   const checkpointService = yield* CheckpointServiceV2;
   const commandPolicy = yield* CommandPolicyV2;
@@ -13282,7 +13284,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         generation: string;
         namespace: string | null;
         request_id: string | null;
-      }>`SELECT json_extract(payload_json,'$.remoteChild.stop.requestId') AS stop_request_id,json_extract(payload_json,'$.remoteChild.cancelIntent.reason') AS intent_reason,json_extract(payload_json,'$.remoteChild.stop.reason') AS reason,json_extract(payload_json,'$.remoteChild.environmentId') AS environment_id,json_extract(payload_json,'$.remoteChild.threadId') AS thread_id,json_extract(payload_json,'$.remoteChild.launch.linkIdentity') AS generation,json_extract(payload_json,'$.remoteChild.launch.requestNamespace') AS namespace,json_extract(payload_json,'$.remoteChild.launch.clientRequestId') AS request_id FROM orchestration_events WHERE stream_id=${command.parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${task.id} AND (json_extract(payload_json,'$.remoteChild.stop.requestId')=${command.stop.requestId} OR json_extract(payload_json,'$.remoteChild.cancelIntent.requestId')=${command.stop.requestId}) ORDER BY sequence LIMIT 1`.pipe(
+      }>`SELECT json_extract(payload_json,'$.remoteChild.stop.requestId') AS stop_request_id,json_extract(payload_json,'$.remoteChild.cancelIntent.reason') AS intent_reason,json_extract(payload_json,'$.remoteChild.stop.reason') AS reason,json_extract(payload_json,'$.remoteChild.environmentId') AS environment_id,json_extract(payload_json,'$.remoteChild.threadId') AS thread_id,json_extract(payload_json,'$.remoteChild.launch.linkIdentity') AS generation,json_extract(payload_json,'$.remoteChild.launch.requestNamespace') AS namespace,json_extract(payload_json,'$.remoteChild.launch.clientRequestId') AS request_id FROM ${threadEvents} AND stream_id=${command.parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${task.id} AND (json_extract(payload_json,'$.remoteChild.stop.requestId')=${command.stop.requestId} OR json_extract(payload_json,'$.remoteChild.cancelIntent.requestId')=${command.stop.requestId}) ORDER BY sequence LIMIT 1`.pipe(
         mapDispatchError(command),
       );
       if (prior[0] !== undefined && prior[0].stop_request_id !== command.stop.requestId) {
@@ -13299,7 +13301,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         )
           return;
         const recorded =
-          yield* forkSql`SELECT 1 FROM orchestration_events WHERE stream_id=${command.parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${task.id} AND json_extract(payload_json,'$.remoteChild.stop.requestId')=${command.stop.requestId} LIMIT 1`.pipe(
+          yield* forkSql`SELECT 1 FROM ${threadEvents} AND stream_id=${command.parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${task.id} AND json_extract(payload_json,'$.remoteChild.stop.requestId')=${command.stop.requestId} LIMIT 1`.pipe(
             mapDispatchError(command),
           );
         if (recorded.length > 0) return;
@@ -13745,7 +13747,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       reason: string | null;
       outcome: string | null;
       present: number | null;
-    }>`SELECT (SELECT json_extract(payload_json,'$.remoteChild.stop.reason') FROM orchestration_events WHERE stream_id=${command.parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${member.id} AND json_extract(payload_json,'$.remoteChild.stop.requestId')=${requestId} ORDER BY sequence LIMIT 1) AS reason,(SELECT json_extract(payload_json,'$.remoteChild.cancelResolution.outcome') FROM orchestration_events WHERE stream_id=${command.parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${member.id} AND json_extract(payload_json,'$.remoteChild.cancelResolution.requestId')=${requestId} ORDER BY sequence DESC LIMIT 1) AS outcome,(SELECT 1 FROM orchestration_events WHERE stream_id=${command.parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${member.id} AND json_extract(payload_json,'$.remoteChild.stop.requestId')=${requestId} LIMIT 1) AS present`.pipe(
+    }>`SELECT (SELECT json_extract(payload_json,'$.remoteChild.stop.reason') FROM ${threadEvents} AND stream_id=${command.parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${member.id} AND json_extract(payload_json,'$.remoteChild.stop.requestId')=${requestId} ORDER BY sequence LIMIT 1) AS reason,(SELECT json_extract(payload_json,'$.remoteChild.cancelResolution.outcome') FROM ${threadEvents} AND stream_id=${command.parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${member.id} AND json_extract(payload_json,'$.remoteChild.cancelResolution.requestId')=${requestId} ORDER BY sequence DESC LIMIT 1) AS outcome,(SELECT 1 FROM ${threadEvents} AND stream_id=${command.parentThreadId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.id')=${member.id} AND json_extract(payload_json,'$.remoteChild.stop.requestId')=${requestId} LIMIT 1) AS present`.pipe(
       mapDispatchError(command),
     );
     const row = recorded[0];
