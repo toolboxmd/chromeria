@@ -390,7 +390,8 @@ export const attemptOutcome = Effect.fn("SpectrumReport.attemptOutcome")(functio
     // Restart reconciliation comes first: a continuation may still follow, so its successor stays unresolved.
     if (command == null) return { kind: "held" };
     if (command.startsWith(RESTART_CANCEL))
-      return (end.kind === "ended" || (stopped && end.kind === "stopped")) && end.runId === tail.id
+      return (end.kind === "ended" || (tail.restartCut !== undefined && end.kind === "stopped")) &&
+        end.runId === tail.id
         ? { kind: "needs-you", reason: stopped ? REPORT_STOPPED : REPORT_NOT_RETRYABLE, chain }
         : { kind: "held" };
   }

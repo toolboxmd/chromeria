@@ -693,6 +693,7 @@ it.effect.each(["interrupted", "cancelled", "completed"] as const)(
         const id = ScheduledTaskId.make("scheduled-task:stopped");
         const service = yield* ScheduledTaskService.ScheduledTaskService;
         const checks = yield* ScheduledTaskChecks.ScheduledTaskChecks;
+        yield* ensureSpectraFixture;
         yield* createThreadIn(NodeOS.tmpdir());
         yield* insertTask({ id, schedule: { type: "interval", everyMs: 3_600_000 }, next: null });
         yield* writeCheckState(null, checkState(id));
@@ -709,6 +710,13 @@ it.effect.each(["interrupted", "cancelled", "completed"] as const)(
           dispatchMode: { type: "queue_after_active" },
           createdBy: "user",
           creationSource: "web",
+        });
+        // Its Spectrum has a report that is not delivered yet.
+        yield* bindSpectrum({
+          callerThreadId: threadId,
+          schedulerRunId: (yield* runOf(id)).id,
+          status: "settled",
+          report: "held",
         });
         // The app's Stop button, which also retires the thread and holds the follow-up.
         yield* orchestrator.dispatch({
@@ -751,7 +759,10 @@ it.effect.each(["interrupted", "cancelled", "completed"] as const)(
           (yield* readCheckState(id))!.runs.map((run) => run.stage),
           ["done", "running"],
         );
-      }).pipe(Effect.provide(runtime(database, { check: Effect.succeed(1) })), Effect.scoped);
+      }).pipe(
+        Effect.provide(runtime(database, { check: Effect.succeed(1), spectra: fixtureSpectra() })),
+        Effect.scoped,
+      );
     }).pipe(Effect.scoped),
 );
 
