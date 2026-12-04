@@ -84,6 +84,97 @@ const originOf = (frame: Frame) => {
   }
 };
 
+const FILLED_PLACEHOLDER = "[filled credential]";
+const HTML_ENTITIES: Readonly<Record<string, string>> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&apos;",
+};
+
+/** One character as plain text, or as JSON, HTML, a URL or the accessibility tree's YAML writes it. */
+const characterPattern = (character: string) => {
+  const json = JSON.stringify(character).slice(1, -1);
+  const hex = character.codePointAt(0)!.toString(16);
+  const percent = Array.from(
+    new TextEncoder().encode(character),
+    (byte) => `%${byte.toString(16).padStart(2, "0")}`,
+  ).join("");
+  const forms = [
+    percent,
+    percent.toUpperCase(),
+    json,
+    // JSON inside JSON.
+    JSON.stringify(json).slice(1, -1),
+    `\\u${hex.padStart(4, "0")}`,
+    `&#${character.codePointAt(0)};`,
+    `&#x${hex};`,
+    `&#x${hex.toUpperCase()};`,
+    ...(HTML_ENTITIES[character] === undefined ? [] : [HTML_ENTITIES[character]]),
+    ...(character === "'" ? ["''"] : []),
+    ...(character === " " ? ["+"] : []),
+    character,
+  ];
+  // Longest first: a bare & must not match the start of &amp;.
+  const ordered = [...new Set(forms)].toSorted((left, right) => right.length - left.length);
+  return `(?:${ordered.map((form) => form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`;
+};
+
+/** Reply fields that carry text from the page. The rest, such as ids and fixed codes, is the server's. */
+const PAGE_TEXT_FIELDS = new Set([
+  "accessibilityTree",
+  "defaultValue",
+  "description",
+  "error",
+  "errorText",
+  "finalUrl",
+  "html",
+  "message",
+  "selected",
+  "site",
+  "source",
+  "text",
+  "title",
+  "url",
+  "visibleText",
+]);
+
+/**
+ * Replaces every filled value in a browser reply's page text. What a page script returned sits
+ * under a `value` key and is masked whole, object keys included.
+ */
+export const maskFilledValues = <A>(result: A, values: Iterable<string>): A => {
+  // Longest first, so a value that contains another one is masked whole.
+  const patterns = [...new Set(values)]
+    .toSorted((left, right) => right.length - left.length)
+    .map((value) => Array.from(value, characterPattern).join(""));
+  if (patterns.length === 0) return result;
+  const filled = new RegExp(patterns.join("|"), "g");
+  const mask = (value: unknown, fromPage: boolean): unknown => {
+    if (typeof value === "string")
+      return fromPage ? value.replace(filled, FILLED_PLACEHOLDER) : value;
+    if (Array.isArray(value)) return value.map((entry) => mask(entry, fromPage));
+    if (typeof value !== "object" || value === null) return value;
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) return value;
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => {
+        if (fromPage) return [mask(key, true), mask(entry, true)];
+        // A failed reply's `error` is an object with fields of its own.
+        const nested = typeof entry === "object" && !Array.isArray(entry);
+        // A `reason` is a one-word code or a sentence that can quote the page.
+        const sentence = key === "reason" && typeof entry === "string" && entry.includes(" ");
+        return [
+          key,
+          mask(entry, key === "value" || sentence || (PAGE_TEXT_FIELDS.has(key) && !nested)),
+        ];
+      }),
+    );
+  };
+  return mask(result, false) as A;
+};
+
 /**
  * Fills one input from the vault. The value is read only after the input's own
  * frame proved to be an https page of the item's sites, and is written only if
@@ -96,6 +187,8 @@ export const fillCredential = async (input: {
   readonly locate: (locator: string) => Locator;
   /** Runs just before the value enters the page, and may refuse. */
   readonly beforeTyping?: () => Promise<void>;
+  /** Collects each typed password or code, for `maskFilledValues`. */
+  readonly filledValues?: Set<string>;
 }): Promise<PreviewAutomationFillCredentialResult> => {
   const { request, tabId } = input;
   const timeout = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -131,8 +224,8 @@ export const fillCredential = async (input: {
     // The page may have navigated or moved the input while the vault answered.
     if (frame.isDetached() || originOf(frame) !== origin || (await handle.ownerFrame()) !== frame)
       throw refused("originMismatch", tabId);
-    // The value is typed and dropped: nothing keeps it after this call.
     await input.beforeTyping?.();
+    if (request.field !== "username") input.filledValues?.add(value);
     try {
       await handle.fill(value, { timeout });
     } catch {

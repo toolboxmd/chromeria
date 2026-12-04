@@ -35,7 +35,7 @@ import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
 import { CREDENTIAL_AUDIT_FILE } from "./CredentialAudit.ts";
-import { fillCredential, matchingItemHost } from "./CredentialFill.ts";
+import { fillCredential, maskFilledValues, matchingItemHost } from "./CredentialFill.ts";
 import type { CredentialVault } from "./CredentialVault.ts";
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
 
@@ -119,6 +119,68 @@ describe("matchingItemHost", () => {
         "https://www.scmultirent.pl/konto/logowanie",
       ]),
     ).toBe("www.scmultirent.pl");
+  });
+});
+
+describe("maskFilledValues", () => {
+  const masked = "[filled credential]";
+  it.each<[string, unknown, unknown]>([
+    // The server's own fields keep the fixed values the tools' schemas require.
+    [
+      "password",
+      {
+        ok: true,
+        result: { filled: true, field: "password", tabId: "password", url: "/password" },
+      },
+      {
+        ok: true,
+        result: { filled: true, field: "password", tabId: "password", url: `/${masked}` },
+      },
+    ],
+    [
+      "server",
+      [{ runtime: "server", screenshot: { data: "server" }, navStatus: { title: "server" } }],
+      [{ runtime: "server", screenshot: { data: "server" }, navStatus: { title: masked } }],
+    ],
+    [
+      "Error",
+      { error: { _tag: "AnError", message: "Error: x", detail: { reason: "Error" } } },
+      { error: { _tag: "AnError", message: `${masked}: x`, detail: { reason: "Error" } } },
+    ],
+    [
+      "pw",
+      { detail: { reason: "pw covers it" }, actionTimeline: [{ error: "pw" }], selected: ["pw"] },
+      {
+        detail: { reason: `${masked} covers it` },
+        actionTimeline: [{ error: masked }],
+        selected: [masked],
+      },
+    ],
+    // What a page script returned is masked whole, whatever its shape.
+    [
+      "pw",
+      { result: { value: { data: "pw", width: 1, _tag: "pw", tabId: "pw", pw: ["a pw"] } } },
+      {
+        result: {
+          value: { data: masked, width: 1, _tag: masked, tabId: masked, [masked]: [`a ${masked}`] },
+        },
+      },
+    ],
+    [
+      `a'"&`,
+      {
+        value: [
+          "a&#x27;&#34;&amp;",
+          "a%27%22%26",
+          String.raw`a'\"\u0026`,
+          `a''\\"&`,
+          JSON.stringify(JSON.stringify(`a'"&`)),
+        ],
+      },
+      { value: [masked, masked, masked, masked, String.raw`"\"${masked}\""`] },
+    ],
+  ])("masks %j only where a page can put it", (value, reply, expected) => {
+    expect(maskFilledValues(reply, [value])).toEqual(expected);
   });
 });
 

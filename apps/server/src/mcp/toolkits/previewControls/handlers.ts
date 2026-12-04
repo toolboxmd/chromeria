@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Preview from "../../../preview/Manager.ts";
+import { ServerBrowser } from "../../../preview/ServerBrowser.ts";
 import { requireThreadMcpCapability } from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { unavailable } from "../../threadAccess.ts";
@@ -34,9 +35,11 @@ export const layer = McpToolAccess.toLayer(PreviewControlsToolkit, {
       yield* recheck(scope);
       const start = input.cursor ?? 0;
       const end = start + (input.limit ?? 20);
+      const sessions = result.sessions.slice(start, end);
+      const browser = Option.getOrUndefined(yield* Effect.serviceOption(ServerBrowser));
       return {
         ...result,
-        sessions: result.sessions.slice(start, end),
+        sessions: browser?.maskFilled?.(scope.thread.threadId, sessions) ?? sessions,
         nextCursor: end < result.sessions.length ? end : null,
       };
     }),

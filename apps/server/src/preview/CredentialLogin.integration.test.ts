@@ -41,6 +41,8 @@ import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as Broker from "../mcp/PreviewAutomationBroker.ts";
+import * as PreviewControlsHandlers from "../mcp/toolkits/previewControls/handlers.ts";
+import { PreviewControlsToolkit } from "../mcp/toolkits/previewControls/tools.ts";
 import { CREDENTIAL_AUDIT_FILE } from "./CredentialAudit.ts";
 import { testChromium } from "./ChromeForTesting.testkit.ts";
 import * as CredentialVault from "./CredentialVault.ts";
@@ -458,6 +460,68 @@ describe.skipIf(!executable)("credential login in a real browser", () => {
     ),
   );
 
+  it.live("no browser result returns a filled password or code", () =>
+    withMcp(
+      Effect.gen(function* () {
+        const broker = yield* Broker.PreviewAutomationBroker;
+        const act = invoke(broker);
+        const tabId = yield* openTab(broker);
+        yield* fillPassword(broker, tabId);
+        yield* act(tabId, "fillCredential", { item: "Example", field: "totp", locator: "#otp" });
+        const evaluate = (expression: string) =>
+          act<{ value: unknown }>(tabId, "evaluate", { expression });
+        // The script that printed a password: every control's value, to find the submit button.
+        const controls =
+          "[...document.querySelectorAll('input,button')].map(b => ({ id: b.id, value: b.value || b.textContent.trim() }))";
+        const listed = yield* evaluate(controls);
+        expectNoSecret(listed);
+        expect(listed).toMatchObject({
+          value: expect.arrayContaining([
+            { id: "pw", value: "[filled credential]" },
+            { id: "submit", value: "Submit" },
+            { id: "otp", value: "[filled credential]" },
+          ]),
+        });
+        expectNoSecret(yield* evaluate(`JSON.stringify(${controls})`));
+        expectNoSecret(yield* evaluate("({ ['typed ' + pw.value]: otp.value })"));
+        expectNoSecret(
+          yield* act<void>(tabId, "evaluate", {
+            expression: "throw new Error('Rejected ' + pw.value)",
+          }).pipe(Effect.flip),
+        );
+        const manager = yield* Manager.PreviewManager;
+        const events = yield* manager.subscribeEvents;
+        // The page copies what is typed into its title, console, text and URL.
+        yield* evaluate(
+          "document.title = pw.value; console.log(pw.value, otp.value); document.body.append(pw.value); history.replaceState(null, '', '/?pw=' + encodeURIComponent(pw.value)); fetch('/child?code=' + otp.value + '&pw=' + encodeURIComponent(pw.value)).then(() => true)",
+        );
+        const snapshot = yield* act<PreviewAutomationSnapshot>(tabId, "snapshot");
+        expect(snapshot.consoleEntries.map((entry) => entry.text)).toContain(
+          "[filled credential] [filled credential]",
+        );
+        expectNoSecret({ ...snapshot, screenshot: undefined });
+        expectNoSecret(yield* act(tabId, "status"));
+        yield* Stream.fromSubscription(events).pipe(
+          Stream.filter((event) => JSON.stringify(event).includes("LOGIN-Password")),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+        const tabList = yield* callTool("t3_preview_list", {});
+        expect(JSON.stringify(tabList)).toContain("[filled credential]");
+        expectNoSecret(tabList);
+        // A popup holds the value in its URL after its opener closed.
+        const popupOpened = yield* nextOpened(tabId);
+        yield* act(tabId, "click", { locator: "#popup" });
+        const popup = yield* popupOpened;
+        yield* act(tabId, "close");
+        expectNoSecret(yield* act(popup, "evaluate", { expression: "location.search" }));
+        expectNoSecret(
+          yield* act(popup, "evaluate", { expression: "decodeURIComponent(location)" }),
+        );
+      }),
+    ),
+  );
+
   it.live("a desktop-hosted tab refuses a fill and stays readable", () => {
     desktop.enabled = true;
     return withBrowser(
@@ -681,19 +745,28 @@ const withMcp = <A, E, R>(effect: Effect.Effect<A, E, R>, browser = layer) =>
       }),
     ),
     Effect.provide(
-      McpHttpServer.layerPreviewToolkit.pipe(
+      Layer.merge(
+        McpHttpServer.layerPreviewToolkit,
+        McpHttpServer.toolkitRegistration(PreviewControlsToolkit, PreviewControlsHandlers.layer),
+      ).pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provideMerge(browser),
       ),
     ),
   );
-const saveSecret = (args: object, invocation: McpInvocationContext.McpInvocationScope = scope) =>
+const callTool = (
+  name: string,
+  args: object,
+  invocation: McpInvocationContext.McpInvocationScope = scope,
+) =>
   McpServer.McpServer.pipe(
-    Effect.flatMap((server) => server.callTool({ name: "preview_save_secret", arguments: args })),
+    Effect.flatMap((server) => server.callTool({ name, arguments: args })),
     Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
     Effect.provideService(McpSchema.McpServerClient, saveClient),
   );
+const saveSecret = (args: object, invocation?: McpInvocationContext.McpInvocationScope) =>
+  callTool("preview_save_secret", args, invocation);
 const savedFiles = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
