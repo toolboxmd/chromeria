@@ -15,6 +15,7 @@ import {
   EnvironmentId,
   EventId,
   GitCommandError,
+  OrchestratorMcpFailure,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -85,7 +86,7 @@ import {
   reportReceipt,
 } from "./spectra.testkit.ts";
 import { RECOVERY_DELAYS_MS, type CheckState } from "./state.ts";
-import { readCheckState, writeCheckState } from "./store.ts";
+import { ensureCheckSchema, readCheckState, writeCheckState } from "./store.ts";
 
 const toJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const instanceId = ProviderInstanceId.make("codex");
@@ -171,6 +172,7 @@ const runtime = (
       readonly orchestrator: Orchestrator.OrchestratorV2["Service"];
     }) => ThreadLaunchService.ThreadLaunchService["Service"]["launch"];
     readonly dispatchBarrier?: DispatchBarrier;
+    readonly prism?: Partial<Prism.PrismService["Service"]>;
   } = {},
 ) => {
   const orchestration = Harness.layerWithRegistry(
@@ -213,8 +215,8 @@ const runtime = (
     NodeCrypto.layer,
     NodeServices.layer,
     Scheduler.layer,
-    // These tasks have no Prism role, so routing is never consulted.
-    Layer.mock(Prism.PrismService)({}),
+    // Most tasks have no Prism role, so routing is never consulted.
+    Layer.mock(Prism.PrismService)(options.prism ?? {}),
     Layer.mock(ProviderRegistry.ProviderRegistry)({}),
     Registry.layerFromAdapters([adapter]),
   );
@@ -2591,4 +2593,96 @@ it.effect("the live list shows a save and a delete as soon as each returns", () 
       assert.deepEqual(yield* Queue.take(titles), []);
     }).pipe(Effect.provide(runtime(database)), Effect.scoped);
   }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "a role task without a check stays due until Prism places it, then runs in its role",
+  () =>
+    Effect.gen(function* () {
+      const database = yield* tempDatabase;
+      yield* TestClock.setTime(Date.parse(CANONICAL));
+      const id = ScheduledTaskId.make("scheduled-task:role");
+      const picked = { ...selection, model: "picked-model" };
+      const launches: Array<{ readonly model: string; readonly text: string | undefined }> = [];
+      let placed = false;
+      yield* Effect.gen(function* () {
+        yield* ensureCheckSchema;
+        yield* writeCheckState(null, { ...checkState(id), role: "computer-use", checks: [] });
+        yield* insertTask({
+          id,
+          schedule: { type: "interval", everyMs: 3_600_000 },
+          next: CANONICAL,
+          threadId: null,
+        });
+      }).pipe(Effect.provide(database));
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const refused = yield* awaitTask(id, settled).pipe(Effect.forkScoped);
+        yield* TestClock.adjust("6 seconds");
+        const due = Option.getOrThrow(yield* Fiber.join(refused));
+        assert.include(due.lastRunError ?? "", "Prism could not start role computer-use");
+        assert.equal(due.nextRunAt, CANONICAL);
+        assert.deepEqual(launches, []);
+        placed = true;
+        const ran = yield* awaitTask(id, (task) => task.lastRunStatus === "succeeded").pipe(
+          Effect.forkScoped,
+        );
+        yield* TestClock.adjust("6 seconds");
+        yield* Fiber.join(ran);
+        yield* TestClock.adjust("1 second");
+        yield* service
+          .runNow({ id }, {
+            request: {
+              id: "a".repeat(64),
+              generation: "generation",
+              inputDigest: "b".repeat(64),
+              clientRequestId: "keyed",
+            },
+          } as never)
+          .pipe(Effect.exit);
+        assert.deepEqual(
+          launches.map(({ model, text }) => [
+            model,
+            text?.startsWith("KIT\n\nDo the scheduled work"),
+          ]),
+          [
+            ["picked-model", true],
+            ["picked-model", true],
+          ],
+        );
+      }).pipe(
+        Effect.provide(
+          runtime(database, {
+            prism: {
+              resolve: () =>
+                placed
+                  ? Effect.succeed({
+                      modelSelection: picked,
+                      modelSelections: [picked],
+                      kitText: "KIT",
+                    })
+                  : Effect.fail(
+                      new OrchestratorMcpFailure({
+                        code: "invalid_request",
+                        message: "No Color is available.",
+                      }),
+                    ),
+            },
+            launch: () => (input) =>
+              Effect.suspend(() => {
+                launches.push({
+                  model: input.modelSelection.model,
+                  text: input.initialMessage?.text,
+                });
+                return Effect.succeed({
+                  threadId: ThreadId.make("thread:launched"),
+                  projection: {} as never,
+                  resumed: false,
+                });
+              }),
+          }),
+        ),
+        Effect.scoped,
+      );
+    }).pipe(Effect.scoped),
 );

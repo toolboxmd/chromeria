@@ -75,7 +75,12 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
-import { dispatchVia, ScheduledTaskDispatchPolicy } from "../scheduledTaskChecks/DispatchPolicy.ts";
+import {
+  asRole,
+  dispatchVia,
+  ScheduledTaskDispatchPolicy,
+  ScheduledTaskRole,
+} from "../scheduledTaskChecks/DispatchPolicy.ts";
 import { forkFireKey } from "../scheduledTaskChecks/schedules.ts";
 import { migrateLegacyCalendarSchedules } from "../scheduledTaskChecks/fixedTimeMigration.ts";
 import { deleteSpentOnceTask } from "../scheduledTaskChecks/spentOnce.ts";
@@ -1293,6 +1298,7 @@ export const layer = Layer.effect(
               provenance: { type: "schedule", scheduledTaskId: active.id },
             };
       const threadMode = scheduledTaskThreadMode(active);
+      const fire = asRole(decision, { prompt, modelSelection: active.modelSelection });
       const text =
         decision._tag === "upstream" &&
         (yield* ownsRunThread(active)) &&
@@ -1302,8 +1308,8 @@ export const layer = Layer.effect(
             taskError("Could not read scheduled thread tools.", { taskId: active.id, cause }),
           ),
         ))
-          ? appendScheduledRunSettlement(prompt)
-          : prompt;
+          ? appendScheduledRunSettlement(fire.prompt)
+          : fire.prompt;
       const bindingFence =
         active.threadId === null && threadMode !== "new_thread"
           ? yield* MutationReceipts.captureResourceFence(active.id).pipe(
@@ -1366,7 +1372,7 @@ export const layer = Layer.effect(
               projectId: active.projectId,
               title: active.title,
               titleRenamed: true,
-              modelSelection: active.modelSelection,
+              modelSelection: fire.modelSelection,
               runtimeMode: active.runtimeMode,
               interactionMode: active.interactionMode,
               workspaceStrategy,
@@ -2612,6 +2618,7 @@ export const layer = Layer.effect(
 
     const ManualSnapshot = Schema.Struct({
       task: ScheduledTask,
+      role: Schema.optional(ScheduledTaskRole),
       bareReadGrant: Schema.optional(BareReadGrant),
       automationCertificateId: Schema.optionalKey(Schema.String),
     });
@@ -2791,9 +2798,10 @@ export const layer = Layer.effect(
                 : decision._tag === "fork"
                   ? "admitted"
                   : "prepared";
-            const encodedSnapshot = yield* encodeManualSnapshot(snapshot).pipe(
-              Effect.mapError(manualUnavailable),
-            );
+            const encodedSnapshot = yield* encodeManualSnapshot({
+              ...snapshot,
+              role: decision._tag === "upstream" ? decision.role : undefined,
+            }).pipe(Effect.mapError(manualUnavailable));
             const reference =
               decision._tag === "fork"
                 ? yield* encodeManualReference(decision.manualReceipt!).pipe(
@@ -2913,7 +2921,7 @@ export const layer = Layer.effect(
               commandId,
               messageId,
               snapshot.task.prompt,
-              { _tag: "upstream" },
+              { _tag: "upstream", role: snapshot.role },
               threadId,
               snapshot.bareReadGrant,
               { certificateId: snapshot.automationCertificateId ?? null },

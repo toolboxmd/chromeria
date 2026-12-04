@@ -51,6 +51,7 @@ import {
   deleteCheckState,
   isCurrentTask,
   readCheckState,
+  recordRefusedFire,
   writeCheckState,
 } from "./store.ts";
 
@@ -174,7 +175,7 @@ const sendIdentity = (run: CheckedRun, index: number) => ({
 });
 
 const runContext = (task: ScheduledTask, run: CheckedRun) =>
-  `Scheduled task ${task.id}, run ${run.id}.${run.checkVersion === null ? "" : ` Immutable outcome check version ${run.checkVersion}.`}\n`;
+  `Scheduled task ${task.id}, run ${run.id}. Immutable outcome check version ${run.checkVersion}.\n`;
 
 /** First sends carry the task prompt; continuations ask the same thread to finish. */
 function sendText(
@@ -648,6 +649,20 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
             });
             const state = yield* readCheckState(task.id);
             if (state === null) return upstreamDecision;
+            // Nothing judges a role task without a check, so it runs as a plain task in its role.
+            if (state.kind === "agent" && activeCheck(state) === undefined) {
+              const role = yield* deps.role(state, task, task.threadId === null).pipe(
+                // Refused before it is marked running, a scheduled fire stays due and is retried.
+                Effect.tapError((error) =>
+                  trigger === "scheduled"
+                    ? recordRefusedFire(task, error.message).pipe(
+                        Effect.flatMap((recorded) => (recorded ? deps.changed : Effect.void)),
+                      )
+                    : Effect.void,
+                ),
+              );
+              return { _tag: "upstream" as const, role: role ?? undefined };
+            }
             // A retry observes its original admitted job. It never resumes a
             // different needs-you run or starts another command/provider action.
             if (input.manualRequestId !== undefined) {
@@ -884,12 +899,8 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
         } else if (run.stage === "running" || run.stage === "usage-limit") {
           // A passed check waits for bound reports before it is run again.
           if (run.awaitingReports === true && fence.kind !== "released") return;
-          // Without a pinned check, a run passes once its work ends without an error.
-          const { result, cwd } =
-            run.checkVersion === null
-              ? { result: null, cwd: null }
-              : yield* check(task, state, run, now);
-          if (result === null ? observation.runError === null : result.passed) {
+          const { result, cwd } = yield* check(task, state, run, now);
+          if (result.passed) {
             const checked = state;
             const passedRun = run;
             // Settle only in one transaction that re-evaluates the run's own work,
@@ -925,7 +936,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
               yield* retry(
                 failedState,
                 failedRun,
-                observation.runError ?? `Outcome check failed:\n${result?.output}`,
+                observation.runError ?? `Outcome check failed:\n${result.output}`,
                 now,
               );
             }),
@@ -941,7 +952,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
 
   const judgedGuard = (state: CheckState | null, actorThreadId: ThreadId | null) => {
     const run = state === null ? undefined : unfinishedRun(state);
-    return actorThreadId !== null && run?.threadId === actorThreadId && run.checkVersion !== null
+    return actorThreadId !== null && run?.threadId === actorThreadId
       ? Effect.fail(fail("A judged thread cannot change its own scheduled task or outcome check."))
       : Effect.void;
   };
