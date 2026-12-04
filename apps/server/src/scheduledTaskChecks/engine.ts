@@ -77,7 +77,7 @@ export interface RunObservation {
    * continuing or awaiting a conclusive recovery decision.
    */
   readonly busy: boolean;
-  /** Someone stopped the latest send's work, so the agent is not asked to continue it. */
+  /** Someone stopped the latest send's work or its thread, so the agent is not asked to continue. */
   readonly stopped?: boolean;
   /** The thread waits on the user: a pending approval, question or plan. */
   readonly blocked: boolean;
@@ -825,7 +825,6 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
         const now = yield* Clock.currentTimeMillis;
         const observation = yield* deps.observe(task, run);
         const stopped = observation.stopped === true;
-        // Stop retires the thread, but a stopped run ends on its own.
         if (observation.unavailable && !stopped) {
           yield* store(state, {
             ...replaceRun(state, {
@@ -863,7 +862,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
           run = { ...run, hasWork: true };
           state = yield* store(state, replaceRun(state, run));
         }
-        if (observation.blocked) return;
+        if (observation.blocked && !stopped) return;
         if (observation.usageLimit !== null && !stopped) {
           const resetAt =
             observation.usageLimit.resetAt === null ? null : iso(observation.usageLimit.resetAt);
@@ -886,7 +885,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
             return;
         } else if (observation.busy) {
           return;
-        } else if (run.stage === "running" || run.stage === "usage-limit") {
+        } else if (stopped || run.stage === "running" || run.stage === "usage-limit") {
           // A passed check waits for bound reports before it is run again.
           if (run.awaitingReports === true && fence.kind !== "released") return;
           const { result, cwd } = yield* check(task, state, run, now);

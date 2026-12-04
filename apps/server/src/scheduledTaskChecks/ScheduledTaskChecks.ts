@@ -309,8 +309,12 @@ const makeEngine = Effect.gen(function* () {
       ).pipe(Effect.mapError(checkError("Could not start the scheduled thread")));
       return;
     }
-    // A new run resumes a stopped thread, as any scheduled task does; a retry never does.
-    const resumes = send.index === 0 && (yield* retired(threadId));
+    // A run without work yet resumes a stopped thread, as any scheduled task does; a "continue"
+    // never does, and neither reopens a Spectrum.
+    const resumes =
+      send.kind === "start" &&
+      (yield* retired(threadId)) &&
+      (yield* shellOf(threadId))?.forkSpectrumRunning === undefined;
     yield* threads
       .sendToThread({
         purposeSource: payload.purposeSource,
@@ -385,15 +389,14 @@ const makeEngine = Effect.gen(function* () {
         const sendRuns = rows.flatMap((row) => Option.toArray(decodeRun(row.payload_json)));
         const queued = yield* sql`
           SELECT 1 FROM orchestration_v2_projection_runs
-          WHERE thread_id = ${threadId} AND status = 'queued' LIMIT 1
+          WHERE thread_id = ${threadId} AND status = 'queued'
+            -- Stop holds queued messages until a person sends them.
+            AND json_extract(payload_json, '$.queueHeld') IS NOT 1
+          LIMIT 1
         `.pipe(Effect.mapError(checkError("Could not read runs")));
         const last = run.sends.at(-1);
         const landed =
           last !== undefined && sendRuns.some((entry) => entry.userMessageId === last.messageId);
-        // A new run's first send resumes a retired thread once it lands.
-        const unavailable =
-          shell.archivedAt !== null ||
-          ((last?.index !== 0 || landed) && (yield* retired(threadId)));
         const limited = shell.status === "failed" && shell.lastErrorClass === "usage_limit";
         // The latest send's work, followed through exact continuations and recovery facts.
         const work =
@@ -402,8 +405,14 @@ const makeEngine = Effect.gen(function* () {
             : yield* followSend(threadId, last.messageId).pipe(
                 Effect.mapError(checkError("Could not follow the scheduled run")),
               );
+        // Stop retires the thread, so whatever its work came to, this run is over.
+        const isRetired = yield* retired(threadId);
+        const stopped =
+          work?.kind === "stopped" || (isRetired && work !== null && work.kind !== "waiting");
+        // Stop may still be ending the turn, and a "start" send resumes the thread once it lands.
+        const settling = landed ? shell.activeRunId !== null : last?.kind === "start";
         return {
-          unavailable,
+          unavailable: shell.archivedAt !== null || (isRetired && !settling),
           threadMissing: false,
           landed,
           started: sendRuns.some((entry) => entry.startedAt !== null),
@@ -412,7 +421,7 @@ const makeEngine = Effect.gen(function* () {
             BUSY_STATUSES.has(shell.status) ||
             queued.length > 0 ||
             (sendRuns.length > 0 && work?.kind === "waiting"),
-          stopped: work?.kind === "stopped",
+          stopped,
           blocked: shell.pendingRuntimeRequest !== null || shell.hasActionableProposedPlan,
           usageLimit: limited
             ? {
