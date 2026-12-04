@@ -3784,6 +3784,7 @@ sources and reasons.
     "packages/contracts/src/previewCredential.ts"
   ],
   "upstreamFiles": [
+    "apps/server/src/mcp/PreviewAutomationBroker.test.ts",
     "apps/server/src/mcp/PreviewAutomationBroker.ts",
     "apps/server/src/mcp/toolkits/preview/handlers.ts",
     "apps/server/src/preview/ServerBrowserPage.ts"

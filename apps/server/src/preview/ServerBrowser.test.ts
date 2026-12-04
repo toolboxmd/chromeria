@@ -4846,6 +4846,44 @@ it.effect("navigate sends nothing once its budget ran out during the last hold c
   ).pipe(Effect.provide(layer)),
 );
 
+it.effect("sends nothing for a request whose authorization outlasted the broker's deadline", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      const page = contexts[0]!.page;
+      const realNow = performance.now.bind(performance);
+      let heldMs = 0;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => realNow() + heldMs);
+      const authorize = broker.requestAuthorization!;
+      const authorization = vi
+        .spyOn(broker as { requestAuthorization: typeof authorize }, "requestAuthorization")
+        .mockImplementation((input) =>
+          authorize(input).pipe(Effect.tap(() => Effect.sync(() => (heldMs += 15_000)))),
+        );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          clock.mockRestore();
+          authorization.mockRestore();
+        }),
+      );
+      const navigations = page.goto.mock.calls.length;
+      for (const [operation, input] of [
+        ["open", { reuseExistingTab: false, show: false }],
+        ["navigate", { url: "http://localhost:1337/" }],
+        ["close", {}],
+      ] as const) {
+        const expired = yield* broker
+          .invoke<void>({ scope, tabId, operation, input, timeoutMs: 15_000 })
+          .pipe(Effect.flip);
+        expect(expired, operation).toMatchObject({ _tag: "PreviewAutomationTimeoutError" });
+      }
+      expect(contexts).toHaveLength(1);
+      expect(page.goto).toHaveBeenCalledTimes(navigations);
+      expect(page.close).not.toHaveBeenCalled();
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
 it.effect("settlement keeps a tab whose check is still read after the action fence lapsed", () => {
   // The site-hold clock is read from `Date.now` when the browser starts.
   const clock = vi.spyOn(Date, "now");

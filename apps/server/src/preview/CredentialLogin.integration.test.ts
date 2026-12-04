@@ -820,10 +820,16 @@ describe.skipIf(!executable)("saving a page value in a real browser", () => {
           [{ locator: "#blank" }, "emptyValue"],
           // Playwright lists every match with its text below its error's first line.
           [{ locator: "text=/sk_test_dup/" }, "elementNotFound"],
-          [{ locator: "#missing", timeoutMs: 1 }, "elementNotFound"],
           [{ locator: "iframe >> internal:control=enter-frame >> #inner" }, "insecureOrigin"],
         ] as const)
           expectRefused(yield* saveSecret({ tabId, ...args }), reason);
+        // Through the tool, timeoutMs also bounds the whole request, which could expire first.
+        const missing = yield* invoke(broker)<void>(tabId, "saveSecret", {
+          locator: "#missing",
+          timeoutMs: 1,
+        }).pipe(Effect.flip);
+        expect(missing).toEqual(new PreviewSaveSecretError({ reason: "elementNotFound" }));
+        expectNoPageValue(missing);
         expect((yield* savedFiles).toSorted()).toEqual(saved.toSorted());
         const snapshot = yield* invoke(broker)<{ actionTimeline: Array<{ status: string }> }>(
           tabId,
