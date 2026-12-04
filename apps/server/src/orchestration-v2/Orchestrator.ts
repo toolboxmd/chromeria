@@ -20848,11 +20848,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : {}),
           });
     const forkPlans = retirementPlan === undefined ? [] : [retirementPlan];
-    if (command.type === "thread.stop" && "forkRetirementStop" in command)
+    if (
+      command.type === "thread.stop" &&
+      "forkRetirementStop" in command &&
+      command.forkRetirementStop.preCommit !== true
+    )
       forkPlans.push(propagatedStopAdmission(command.threadId, command.forkRetirementStop));
     if (
       command.type === "delegated_task.remote.observe" &&
-      command.forkRetirementStop !== undefined
+      command.forkRetirementStop !== undefined &&
+      command.forkRetirementStop.preCommit !== true
     )
       forkPlans.push(propagatedStopAdmission(command.parentThreadId, command.forkRetirementStop));
     if (command.type === "message.dispatch") {
@@ -22183,6 +22188,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* threadDispatch.withLock(
           command.threadId,
           Effect.gen(function* () {
+            // Hold intake closed until descendants stop and this thread's Stop commits.
+            yield* input.stopDescendants((command) =>
+              commandThreadId(command) === input.command.threadId
+                ? dispatchWithReceiptEffect(command)
+                : dispatchWithReceipt(command),
+            );
             const child = yield* projectionStore
               .getThreadRecords(
                 command.threadId,
@@ -22200,14 +22211,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               task !== undefined && unsettled && cancelledRun !== undefined
                 ? { ...task, cancelledRunId: cancelledRun.id, updatedAt: now }
                 : undefined;
-            // Commit this thread's Stop and forkRetirement before propagating Stop to descendants,
-            // while holding both locks so intake stays closed until descendants stop.
+            // The marker, Stop receipt and interrupt outbox commit together under both locks.
             yield* dispatchWithReceiptEffect(command, [], cancelledTask);
-            yield* input.stopDescendants((command) =>
-              commandThreadId(command) === input.command.threadId
-                ? dispatchWithReceiptEffect(command)
-                : dispatchWithReceipt(command),
-            );
           }),
         );
         yield* finalizeAppOwnedSubagent(command.threadId).pipe(mapDispatchError(command));

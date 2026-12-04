@@ -4675,6 +4675,7 @@ const make = Effect.gen(function* () {
                 commandId,
                 reason,
                 remoteDispatch,
+                beforeAncestorStop: true,
               }),
           })
           .pipe(

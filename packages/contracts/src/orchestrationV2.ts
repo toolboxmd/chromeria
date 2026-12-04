@@ -4346,6 +4346,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     forkRetirementStop: Schema.Struct({
       ancestorThreadId: ThreadId,
       originalToken: CommandId,
+      /** Set only by synchronous pre-commit descendant stops running under the ancestor's lock. */
+      preCommit: Schema.optional(Schema.Literal(true)),
     }),
     /** Retires an already-idle child without marking its ended runs as stopped. */
     retireOnly: Schema.optional(Schema.Literal(true)),
@@ -4621,6 +4623,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
       Schema.Struct({
         ancestorThreadId: ThreadId,
         originalToken: CommandId,
+        preCommit: Schema.optional(Schema.Literal(true)),
       }),
     ),
     observation: Schema.optional(PeerTaskObservation),

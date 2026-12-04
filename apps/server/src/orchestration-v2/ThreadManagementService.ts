@@ -618,8 +618,13 @@ export interface ThreadManagementServiceShape {
     readonly commandId: CommandId;
     readonly reason?: string | undefined;
     readonly forkRetirementStop?:
-      | { readonly ancestorThreadId: ThreadId; readonly originalToken: CommandId }
+      | {
+          readonly ancestorThreadId: ThreadId;
+          readonly originalToken: CommandId;
+          readonly preCommit?: true | undefined;
+        }
       | undefined;
+    readonly beforeAncestorStop?: true | undefined;
   }) => Effect.Effect<
     void,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -2150,6 +2155,7 @@ const make = Effect.gen(function* () {
     const provenance = input.forkRetirementStop ?? {
       ancestorThreadId: input.threadId,
       originalToken: input.commandId,
+      ...(input.beforeAncestorStop === true ? { preCommit: true as const } : {}),
     };
     for (const threadId of stoppedChildThreadIds) {
       // An already-idle child is retired but not marked as stopped: its completed run was not

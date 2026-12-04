@@ -55,6 +55,10 @@ import { ClaudeProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/Claud
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import {
+  DispatchModeLimit,
+  type DispatchModeRefusal,
+} from "../orchestration-v2/DispatchModeLimit.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { runGroupWakeDetail } from "../orchestration-v2/RunGroups.ts";
@@ -368,6 +372,7 @@ const withParent = <A, E>(
   ) => Effect.Effect<TurnOutcome>,
   body: (harness: {
     readonly orchestrator: Orchestrator.OrchestratorV2Shape;
+    readonly threadManagement: ThreadManagementService.ThreadManagementServiceShape;
     readonly invoke: (
       name: string,
       args: Record<string, unknown>,
@@ -504,6 +509,7 @@ const withParent = <A, E>(
       );
       return yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadManagement = yield* ThreadManagementService.ThreadManagementService;
         const server = yield* McpServer.McpServer;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         yield* orchestrator.dispatch({
@@ -561,6 +567,7 @@ const withParent = <A, E>(
           invokeAs(parentThreadId, name, args);
         return yield* body({
           orchestrator,
+          threadManagement,
           invoke,
           invokeAs,
           offers,
@@ -2008,6 +2015,109 @@ describe("Run groups", () => {
               Effect.orDie,
             );
             expect(stoppedStatus.hasPendingChildRuns).toBe(false);
+          }),
+      ),
+  );
+
+  it.live(
+    "a mode-limit refusal during task_cancel leaves the raised Run group member running and sets no cancel marker",
+    () =>
+      withParent(
+        roastRun([codexColor, claudeColor], 2),
+        () => Effect.succeed<TurnOutcome>("hang"),
+        ({ orchestrator, threadManagement, invoke, invokeAs, drain }) =>
+          Effect.gen(function* () {
+            const workerCall = yield* invoke("delegate_task", {
+              task: "Implement and review.",
+              prismRole: "worker",
+            });
+            expect(workerCall.isError).toBe(false);
+            const workerTask = yield* decodeTask(workerCall.structuredContent).pipe(Effect.orDie);
+            const workerThreadId = workerTask.childThreadId!;
+            yield* waitForProjection(orchestrator, workerThreadId, (projection) =>
+              projection.providerTurns.some((turn) => turn.status === "running"),
+            );
+
+            const groupCall = yield* invokeAs(workerThreadId, "delegate_task", {
+              task: "Review the change.",
+              prismRole: "roast",
+            });
+            expect(groupCall.isError).toBe(false);
+            const group = yield* decodeGroup(groupCall.structuredContent).pipe(Effect.orDie);
+            const [raisedMemberId, otherMemberId] = group.tasks.map(
+              (member) => member.childThreadId!,
+            );
+            for (const memberThreadId of [raisedMemberId!, otherMemberId!]) {
+              yield* waitForProjection(orchestrator, memberThreadId, (projection) =>
+                projection.providerTurns.some((turn) => turn.status === "running"),
+              );
+            }
+
+            // Simulate the user raising member 0 to full-access after unlocked preflight while
+            // the parent, worker and member 1 remain in approval-required mode.
+            for (const threadId of [parentThreadId, workerThreadId, otherMemberId!]) {
+              yield* orchestrator.dispatch({
+                type: "thread.runtime-mode.set",
+                commandId: CommandId.make(`command:cancel-refused:mode:${threadId}`),
+                threadId,
+                runtimeMode: "approval-required",
+              });
+            }
+            yield* drain;
+
+            const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
+            const commandId = CommandId.make("command:cancel-refused:stop");
+            const cancelExit = yield* threadManagement
+              .cancelDelegatedTask({
+                parentThreadId,
+                taskId: workerTask.taskId,
+                command: {
+                  type: "thread.stop",
+                  commandId,
+                  threadId: workerThreadId,
+                  stopDelegatedTasks: false,
+                  reason: "Cancelled.",
+                },
+                stopDescendants: (remoteDispatch) =>
+                  threadManagement.stopDelegatedTasks({
+                    threadId: workerThreadId,
+                    commandId,
+                    reason: "Cancelled.",
+                    remoteDispatch,
+                    beforeAncestorStop: true,
+                  }),
+              })
+              .pipe(
+                Effect.provideService(DispatchModeLimit, {
+                  runtimeMode: "approval-required",
+                  interactionMode: "default",
+                  refused,
+                }),
+                Effect.exit,
+              );
+            expect(cancelExit._tag).toBe("Failure");
+            expect(yield* Ref.get(refused)).toMatchObject({
+              threadId: raisedMemberId,
+              mode: "runtime",
+              runtimeMode: "full-access",
+            });
+
+            yield* drain;
+            const raised = yield* orchestrator.getThreadProjection(raisedMemberId!);
+            expect(raised.runs.some((run) => run.status === "running")).toBe(true);
+            expect(raised.turnItems.some((item) => item.type === "run_interrupt_request")).toBe(
+              false,
+            );
+            expect(raised.thread.forkRetirement).toBeUndefined();
+
+            const worker = yield* orchestrator.getThreadProjection(workerThreadId);
+            expect(worker.runs.some((run) => run.status === "running")).toBe(true);
+            expect(worker.thread.forkRetirement).toBeUndefined();
+
+            const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+            const subagent = parent.subagents.find((entry) => entry.id === workerTask.taskId);
+            expect(subagent?.status).toBe("running");
+            expect(subagent?.cancelledRunId).toBeUndefined();
           }),
       ),
   );
