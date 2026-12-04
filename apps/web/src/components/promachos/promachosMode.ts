@@ -22,7 +22,6 @@ import { resolveThreadRouteTarget } from "../../threadRoutes";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import {
   NO_PROMACHOS_VIEW_PLACES,
-  promachosThreadView,
   promachosViewPath,
   recordPromachosPlace,
   threadRouteTargetHref,
@@ -54,6 +53,8 @@ interface PendingCodeSwitch {
   readonly fromKey: string | null;
   /** Where the switch is going; only a thread that arrives there counts as put back by it. */
   readonly toHref: string;
+  /** Whether the Code sidebar already showed that thread, so the list need not scroll to it. */
+  readonly restoresInPlace: boolean;
 }
 let pendingCodeSwitch: PendingCodeSwitch | null = null;
 const pendingCodeSwitchListeners = new Set<() => void>();
@@ -88,33 +89,23 @@ export function useRecordPromachosViewPlace(): void {
   const { refs } = usePromachosHome();
   const router = useRouter();
   const open = thread ?? draft;
+  // Unknown until the thread's own environment has sent its settings: a home thread would read
+  // as Code's. Other machines do not matter; a later correction moves the place to its view.
   const configs = useServerConfigs();
-  const projects = useProjects();
-  const homeProjectId = open ? configs.get(open.environmentId)?.settings.promachosHome : undefined;
-  const view =
-    target === null || !open
+  const [promachosMode] = usePromachosMode();
+  const view: PromachosView | null =
+    target === null || !open || !configs.has(open.environmentId)
       ? null
-      : promachosThreadView({
-          inHome: isInPromachosHome(scopeProjectRef(open.environmentId, open.projectId), refs),
-          environmentHome:
-            homeProjectId === undefined
-              ? undefined
-              : {
-                  named: homeProjectId !== null,
-                  projectKnown: projects.some(
-                    (project) =>
-                      project.environmentId === open.environmentId && project.id === homeProjectId,
-                  ),
-                },
-        });
+      : isInPromachosHome(scopeProjectRef(open.environmentId, open.projectId), refs)
+        ? "promachos"
+        : "code";
   const path = target === null ? null : threadRouteTargetHref(router, target);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records the open thread in module state; links, history and the palette open threads, so no single handler can
   useEffect(() => {
     openThread = view === null || path === null ? null : { view, path };
-    if (openThread !== null) {
-      viewPlaces = recordPromachosPlace(viewPlaces, openThread.view, openThread.path);
-    }
-  }, [view, path]);
+    if (openThread !== null)
+      viewPlaces = recordPromachosPlace(viewPlaces, openThread, promachosMode);
+  }, [view, path, promachosMode]);
 }
 
 /**
@@ -142,7 +133,11 @@ export function useSwitchPromachosView(): [boolean, (to: PromachosView) => void]
     }
     if (next !== path) {
       const target = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
-      setPendingCodeSwitch({ fromKey: threadRouteTargetKey(target), toHref: next });
+      setPendingCodeSwitch({
+        fromKey: threadRouteTargetKey(target),
+        toHref: next,
+        restoresInPlace: viewPlaces.codeShownInCode,
+      });
     }
     setEnabled(false);
     if (next !== path) void router.navigate({ href: next });

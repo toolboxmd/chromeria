@@ -40,21 +40,33 @@ export function threadRouteTargetHref(router: AnyRouter, target: ThreadRouteTarg
 export interface PromachosViewPlaces {
   readonly code: string | null;
   readonly promachos: string | null;
+  /** Whether Code's place was open while Code was the view, so its sidebar has shown it. */
+  readonly codeShownInCode: boolean;
 }
 
-export const NO_PROMACHOS_VIEW_PLACES: PromachosViewPlaces = { code: null, promachos: null };
+export const NO_PROMACHOS_VIEW_PLACES: PromachosViewPlaces = {
+  code: null,
+  promachos: null,
+  codeShownInCode: false,
+};
 
 /**
  * Remembers an open thread or draft as the place of the view it belongs to. It is recorded as
- * threads open, not at the switch, so a thread opened from the other view (a link, the Code
- * sidebar's Promachos shelf) still counts as the last one open in its own view.
+ * threads open, not at the switch, so a thread opened from the other view still counts. A thread
+ * first taken for the other view (its home was not known yet) stops being that view's place.
  */
 export function recordPromachosPlace(
   places: PromachosViewPlaces,
-  view: PromachosView,
-  path: string,
+  open: { readonly view: PromachosView; readonly path: string },
+  promachosMode: boolean,
 ): PromachosViewPlaces {
-  return places[view] === path ? places : { ...places, [view]: path };
+  const other = open.view === "code" ? "promachos" : "code";
+  return {
+    ...places,
+    [open.view]: open.path,
+    [other]: places[other] === open.path ? null : places[other],
+    codeShownInCode: open.view === "code" ? !promachosMode : places.codeShownInCode,
+  };
 }
 
 /**
@@ -74,35 +86,18 @@ export function promachosViewPath(input: {
   return places[to] ?? (to === "code" ? "/" : path);
 }
 
-/**
- * The view an open thread or draft belongs to, or null while that cannot be known: its own
- * environment has not sent its settings, or names a home whose project has not arrived. Only that
- * environment decides. Another machine being offline must not stop places being recorded.
- */
-export function promachosThreadView(input: {
-  readonly inHome: boolean;
-  /** Undefined until the thread's environment has sent its settings. */
-  readonly environmentHome: { readonly named: boolean; readonly projectKnown: boolean } | undefined;
-}): PromachosView | null {
-  const home = input.environmentHome;
-  if (home === undefined || (home.named && !home.projectKnown)) return null;
-  return input.inHome ? "promachos" : "code";
-}
-
 /** What the Code sidebar treats as the open thread, kept by the app shell across view switches. */
 export interface CodeSidebarRouteState<T> {
   /** The thread the Code sidebar last followed. */
   readonly shown: T | null;
-  /** Every thread it has followed in this window. */
-  readonly seenKeys: ReadonlySet<string>;
   /** The thread a switch put back; the list stays where it was instead of scrolling to it. */
   readonly restoredKey: string | null;
 }
 
 /**
  * The Code sidebar follows the route only while Code is the view and no switch to it is still
- * navigating (`frozen`), so a Promachos conversation is never its open thread. A thread the switch
- * put back (`restoring`) keeps the list where it was only if the sidebar has shown it before.
+ * navigating (`frozen`), so a Promachos conversation is never its open thread. `restoring` says the
+ * route arrived at a thread a switch put back that this sidebar already showed: it is not scrolled to.
  */
 export function followCodeSidebarRoute<T>(
   state: CodeSidebarRouteState<T>,
@@ -122,14 +117,7 @@ export function followCodeSidebarRoute<T>(
   const next =
     input.keyOf(state.shown) === key
       ? state
-      : {
-          shown: input.target,
-          seenKeys:
-            key === null || state.seenKeys.has(key)
-              ? state.seenKeys
-              : new Set([...state.seenKeys, key]),
-          restoredKey: input.restoring && key !== null && state.seenKeys.has(key) ? key : null,
-        };
+      : { shown: input.target, restoredKey: input.restoring ? key : null };
   return {
     state: next,
     target: input.target,
