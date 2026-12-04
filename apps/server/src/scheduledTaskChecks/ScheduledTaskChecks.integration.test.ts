@@ -15,6 +15,7 @@ import {
   EnvironmentId,
   EventId,
   GitCommandError,
+  OrchestratorMcpFailure,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -85,7 +86,7 @@ import {
   reportReceipt,
 } from "./spectra.testkit.ts";
 import { RECOVERY_DELAYS_MS, type CheckState } from "./state.ts";
-import { readCheckState, writeCheckState } from "./store.ts";
+import { ensureCheckSchema, readCheckState, writeCheckState } from "./store.ts";
 
 const toJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const instanceId = ProviderInstanceId.make("codex");
@@ -171,6 +172,7 @@ const runtime = (
       readonly orchestrator: Orchestrator.OrchestratorV2["Service"];
     }) => ThreadLaunchService.ThreadLaunchService["Service"]["launch"];
     readonly dispatchBarrier?: DispatchBarrier;
+    readonly prism?: Partial<Prism.PrismService["Service"]>;
   } = {},
 ) => {
   const orchestration = Harness.layerWithRegistry(
@@ -213,8 +215,8 @@ const runtime = (
     NodeCrypto.layer,
     NodeServices.layer,
     Scheduler.layer,
-    // These tasks have no Prism role, so routing is never consulted.
-    Layer.mock(Prism.PrismService)({}),
+    // Most tasks have no Prism role, so routing is never consulted.
+    Layer.mock(Prism.PrismService)(options.prism ?? {}),
     Layer.mock(ProviderRegistry.ProviderRegistry)({}),
     Registry.layerFromAdapters([adapter]),
   );
@@ -1348,6 +1350,19 @@ it.effect(
           timeZone: "Europe/Warsaw",
         });
         assert.equal("nextRunAt" in daily ? daily.nextRunAt : null, "2026-10-08T16:00:00.000Z");
+        // A role alone is no outcome check.
+        yield* service.scheduleTask(scope, {
+          purposeIntent: { version: 1, intent: { type: "unscoped" } },
+          projectId,
+          prompt: "Download the statement",
+          role: "computer-use",
+          schedule: { type: "fixed_time", timeOfDay: "09:00", monthDays: [1] },
+        });
+        const roleTask = (yield* service.listScheduledTasks(scope, { projectId })).tasks.find(
+          (entry) => entry.prompt === "Download the statement",
+        );
+        assert.equal(roleTask?.lastRunStatus, "never");
+        assert.isUndefined(roleTask?.outcomeCheck);
       }).pipe(Effect.provide(mcp), Effect.scoped);
     }).pipe(Effect.scoped),
 );
@@ -1518,7 +1533,12 @@ it.effect("a direct upsert cannot bind a ui lane task to a thread", () =>
     const id = ScheduledTaskId.make("scheduled-task:ui");
     yield* Effect.gen(function* () {
       yield* createThread;
-      yield* insertTask({ id, schedule: { type: "interval", everyMs: 3_600_000 }, next: null });
+      yield* insertTask({
+        id,
+        schedule: { type: "interval", everyMs: 3_600_000 },
+        next: null,
+        threadId: null,
+      });
       yield* writeCheckState(null, { ...checkState(id), role: "worker", lane: "ui" });
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       const input = {
@@ -1539,6 +1559,11 @@ it.effect("a direct upsert cannot bind a ui lane task to a thread", () =>
       assert.include(String(bound), "cannot be bound to a thread");
       const unbound = yield* service.upsert({ ...input, threadId: null });
       assert.isNull(unbound.task.threadId);
+      // Its own first run may have bound it; that task can still be edited.
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE scheduled_tasks SET thread_id = ${threadId} WHERE task_id = ${id}`;
+      const edited = yield* service.upsert({ ...input, threadId, title: "Edited" });
+      assert.equal(edited.task.title, "Edited");
     }).pipe(Effect.provide(runtime(database)), Effect.scoped);
   }).pipe(Effect.scoped),
 );
@@ -2578,4 +2603,113 @@ it.effect("the live list shows a save and a delete as soon as each returns", () 
       assert.deepEqual(yield* Queue.take(titles), []);
     }).pipe(Effect.provide(runtime(database)), Effect.scoped);
   }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "a role task without a check keeps a refused run until Prism places it, then runs in its role",
+  () =>
+    Effect.gen(function* () {
+      const database = yield* tempDatabase;
+      yield* TestClock.setTime(Date.parse(CANONICAL));
+      const id = ScheduledTaskId.make("scheduled-task:role");
+      const picked = { ...selection, model: "picked-model" };
+      const launches: Array<{ readonly model: string; readonly text: string | undefined }> = [];
+      let placed = false;
+      let refusals = 0;
+      yield* Effect.gen(function* () {
+        yield* ensureCheckSchema;
+        yield* writeCheckState(null, { ...checkState(id), role: "computer-use", checks: [] });
+        yield* insertTask({
+          id,
+          schedule: { type: "fixed_time", timeOfDay: "12:00" },
+          next: CANONICAL,
+          threadId: null,
+        });
+      }).pipe(Effect.provide(database));
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        // Upstream skips a plain fixed_time slot ten minutes late; a refused one outlasts that.
+        let next: string | null = CANONICAL;
+        for (let attempt = 1; attempt <= 4; attempt += 1) {
+          const before: string | null = next;
+          const refused = yield* awaitTask(id, (task) => task.nextRunAt !== before).pipe(
+            Effect.forkScoped,
+          );
+          yield* TestClock.adjust(attempt === 1 ? "6 seconds" : "306 seconds");
+          const kept: ScheduledTask = Option.getOrThrow(yield* Fiber.join(refused));
+          assert.include(kept.lastRunError ?? "", "Prism could not start role computer-use");
+          assert.isBelow(Date.parse(kept.nextRunAt!) - Date.parse(before!), 320_000);
+          assert.equal(refusals, attempt, "Prism is not asked again before the retry");
+          next = kept.nextRunAt;
+        }
+        assert.deepEqual(launches, []);
+        placed = true;
+        const ran = yield* awaitTask(id, (task) => task.lastRunStatus === "succeeded").pipe(
+          Effect.forkScoped,
+        );
+        yield* TestClock.adjust("306 seconds");
+        yield* Fiber.join(ran);
+        yield* TestClock.adjust("1 second");
+        // A keyed run stores the role with its request. This launch leaves no receipt to confirm.
+        yield* service
+          .runNow(
+            { id },
+            {
+              request: {
+                id: "a".repeat(64),
+                generation: "generation",
+                inputDigest: "b".repeat(64),
+                clientRequestId: "keyed",
+              },
+            },
+          )
+          .pipe(Effect.exit);
+        assert.deepEqual(
+          launches.map(({ model, text }) => [
+            model,
+            text?.startsWith("KIT\n\nDo the scheduled work"),
+          ]),
+          [
+            ["picked-model", true],
+            ["picked-model", true],
+          ],
+        );
+      }).pipe(
+        Effect.provide(
+          runtime(database, {
+            prism: {
+              resolve: () =>
+                placed
+                  ? Effect.succeed({
+                      modelSelection: picked,
+                      modelSelections: [picked],
+                      kitText: "KIT",
+                    })
+                  : Effect.suspend(() => {
+                      refusals += 1;
+                      return Effect.fail(
+                        new OrchestratorMcpFailure({
+                          code: "invalid_request",
+                          message: "No Color is available.",
+                        }),
+                      );
+                    }),
+            },
+            launch: () => (input) =>
+              Effect.suspend(() => {
+                launches.push({
+                  model: input.modelSelection.model,
+                  text: input.initialMessage?.text,
+                });
+                return Effect.succeed({
+                  threadId: ThreadId.make("thread:launched"),
+                  projection: {} as never,
+                  resumed: false,
+                });
+              }),
+          }),
+        ),
+        Effect.scoped,
+      );
+    }).pipe(Effect.scoped),
 );
