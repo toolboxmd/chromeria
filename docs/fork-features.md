@@ -4565,7 +4565,7 @@ sources and reasons.
   "id": "usage-limits-state",
   "purpose": "Pass tokenSource in ClaudeDriver.checkUsageLimits so setup-token refreshes keep streamed windows, read macOS Keychain Antigravity limits when no profile token file exists, and keep denied usageAccess silent in the Usage tab.",
   "issues": ["https://github.com/toolboxmd/chromeria/issues/1148"],
-  "prs": [],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1149"],
   "newFiles": [],
   "upstreamFiles": [
     "apps/server/src/provider/Drivers/ClaudeDriver.ts",
