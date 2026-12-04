@@ -181,7 +181,7 @@ export const activeCheck = (state: CheckState) => state.checks.at(-1)!;
 
 /**
  * Whether a run still holds its task. An agent run holds it until its check
- * passed; a command run only while its process runs, since one that failed
+ * passed or someone stopped it; a command run only while its process runs, since one that failed
  * never resumes. Imported history never holds a task.
  */
 export const holdsTask = (state: Pick<CheckState, "kind">, run: CheckedRun) =>
@@ -192,7 +192,7 @@ export const unfinishedRun = (state: CheckState): CheckedRun | undefined =>
   state.runs.find((run) => holdsTask(state, run));
 
 export const checkedRunPassed = (run: CheckedRun) =>
-  run.stage === "done" && run.retiredAuthority !== true;
+  run.stage === "done" && run.retiredAuthority !== true && run.check?.passed !== false;
 
 /** Bounded history: unfinished runs and the versions they pin always survive. */
 export const compact = (state: CheckState): CheckState => {
