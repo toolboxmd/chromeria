@@ -16276,8 +16276,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     for (const item of projection.turnItems) {
       if (
         item !== failureItem &&
-        (state.run.status !== "interrupted" ||
-          (item.type !== "run_interrupt_request" && item.type !== "run_interrupt_result"))
+        item.type !== "run_interrupt_request" &&
+        item.type !== "run_interrupt_result"
       )
         continue;
       yield* emitEvent({
@@ -17497,16 +17497,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       existingInterruptRequest.status !== "cancelled"
         ? existingInterruptRequest
         : undefined;
-    const stopPhase: "live" | "after_end" =
-      priorInterruptRequest !== undefined
-        ? (priorInterruptRequest.stopPhase ??
+    const currentStopPhase = yield* interruptStopPhase({ command, run });
+    const priorStopPhase =
+      priorInterruptRequest === undefined
+        ? undefined
+        : (priorInterruptRequest.stopPhase ??
           (priorInterruptRequest.startedAt !== null &&
           run.completedAt !== null &&
           DateTime.toEpochMillis(priorInterruptRequest.startedAt) >
             DateTime.toEpochMillis(run.completedAt)
             ? "after_end"
-            : "live"))
-        : yield* interruptStopPhase({ command, run });
+            : "live"));
+    const stopPhase: "live" | "after_end" =
+      currentStopPhase === "live" || priorStopPhase === "live" ? "live" : "after_end";
     const interruptRequestItem: OrchestrationV2TurnItem = {
       id: interruptRequestId,
       threadId: command.threadId,
@@ -17519,7 +17522,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ordinal: yield* nextTurnItemOrdinal(projection),
       status: "completed",
       title: "Interrupt requested",
-      startedAt: priorInterruptRequest?.startedAt ?? now,
+      startedAt: now,
       completedAt: now,
       updatedAt: now,
       type: "run_interrupt_request",
