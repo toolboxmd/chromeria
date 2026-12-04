@@ -1270,6 +1270,10 @@ describe("providerMaintenanceRunner", () => {
       const updater = yield* makeTestRunner(registry).pipe(Scope.provide(serverScope));
       yield* updater.updateProvider(NATIVE_CLI_DRIVER).pipe(Effect.forkScoped);
       yield* Deferred.await(started);
+      yield* TestClock.adjust("30 minutes");
+      const overdue = (yield* Ref.get(updateStatesRef)).at(-1);
+      assert.strictEqual(overdue?.status, "running");
+      assert.include(overdue?.message ?? "", "overdue");
       yield* Scope.close(serverScope, Exit.void);
       const last = (yield* Ref.get(updateStatesRef)).at(-1);
       assert.deepStrictEqual(

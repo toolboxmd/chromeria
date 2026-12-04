@@ -11,6 +11,8 @@ import {
   nextSnoozeWakeAfter,
 } from "../features/threads/threadListV2";
 import { appAtomRegistry } from "./atom-registry";
+import { mobileThreadSortOrderAtom } from "./preferences";
+import { promachosHomeRefsAtom } from "./promachos-home";
 import { environmentServerConfigsAtom } from "./server";
 import { steadyNavigationThreadShellsAtom } from "./threads";
 import { queuedThreadKeysAtom } from "./use-thread-outbox";
@@ -66,7 +68,10 @@ export function beginPendingThreadOrder(pending: PendingThreadOrder) {
     const configs = appAtomRegistry.get(environmentServerConfigsAtom);
     const threads = appAtomRegistry.get(steadyNavigationThreadShellsAtom);
     const nowMs = Date.now();
+    const threadSortOrder = appAtomRegistry.get(mobileThreadSortOrderAtom);
     const ordered = getThreadListV2OrderedSection({
+      threadSortOrder,
+      promachosHomeRefs: appAtomRegistry.get(promachosHomeRefsAtom),
       threads,
       section: current.section,
       now: new Date(nowMs).toISOString(),
@@ -74,7 +79,7 @@ export function beginPendingThreadOrder(pending: PendingThreadOrder) {
       settlementEnvironmentIds: new Set(configs.keys()),
       snoozeEnvironmentIds: new Set(configs.keys()),
     });
-    const next = reconcilePendingThreadOrder(current, ordered);
+    const next = reconcilePendingThreadOrder(current, ordered, threadSortOrder);
     if (next === null) {
       cancel();
       return;
@@ -89,7 +94,9 @@ export function beginPendingThreadOrder(pending: PendingThreadOrder) {
   unsubscribers.push(
     appAtomRegistry.subscribe(steadyNavigationThreadShellsAtom, refresh),
     appAtomRegistry.subscribe(environmentServerConfigsAtom, refresh),
+    appAtomRegistry.subscribe(promachosHomeRefsAtom, refresh),
     appAtomRegistry.subscribe(queuedThreadKeysAtom, refresh),
+    appAtomRegistry.subscribe(mobileThreadSortOrderAtom, refresh),
     minuteTick.subscribe(refresh),
   );
   armWake(nextSnoozeWakeAfter(appAtomRegistry.get(steadyNavigationThreadShellsAtom), Date.now()));

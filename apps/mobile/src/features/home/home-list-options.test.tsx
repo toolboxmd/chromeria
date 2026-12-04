@@ -5,7 +5,10 @@ import { expect, it, vi } from "vite-plus/test";
 
 const harness = vi.hoisted(() => ({ saved: [] as unknown[] }));
 
-vi.mock("../../state/preferences", () => ({ saveMobilePreferences: {} }));
+vi.mock("../../state/preferences", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { mobileThreadSortOrderAtom: Atom.make("updated_at"), saveMobilePreferences: {} };
+});
 vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: () => async (value: unknown) => {
     harness.saved.push(value);

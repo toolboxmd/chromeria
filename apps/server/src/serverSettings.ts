@@ -62,6 +62,9 @@ import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
 import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
+import { migratePrismRoleOverrides } from "./prism/PrismRoleOverrides.ts";
+import { foldLegacyWightModes } from "./wight/legacyWightModes.ts";
+import { savesSpectrumWhiteLabel } from "./spectrum/settings.ts";
 import {
   readSecretFieldValues,
   sourceControlHostSecretName,
@@ -89,7 +92,7 @@ export {
 } from "@t3tools/shared/serverSettings";
 
 const encodeServerSettings = Schema.encodeEffect(ServerSettings);
-const encodeServerSettingsJson = Schema.encodeUnknownEffect(fromJsonStringPretty(ServerSettings));
+const encodeSettingsFileJson = Schema.encodeUnknownEffect(fromJsonStringPretty(Schema.Unknown));
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 
 const textEncoder = new TextEncoder();
@@ -134,15 +137,14 @@ const normalizeProviderInstances = (settings: ServerSettings): ServerSettings =>
   };
 };
 
-// Older builds named these providers "Cursor" and "Grok". The flag is saved with the next write,
-// so the rename happens once and users can pick those names again.
+// Older builds named the Cursor provider "Cursor". The flag is saved with the next write, so the
+// rename happens once and users can pick that name again. Chromeria's Grok keeps its "Grok" name.
 function migrateProviderDisplayNames(settings: ServerSettings): ServerSettings {
   if (settings.providerDisplayNamesMigrated) return settings;
   const providerInstances = Object.fromEntries(
     Object.entries(settings.providerInstances).map(([instanceId, instance]) => [
       instanceId,
-      (instance.driver === "cursor" && instance.displayName === "Cursor") ||
-      (instance.driver === "grok" && instance.displayName === "Grok")
+      instance.driver === "cursor" && instance.displayName === "Cursor"
         ? {
             ...instance,
             displayName: PROVIDER_DISPLAY_NAMES[instance.driver] ?? instance.displayName,
@@ -659,7 +661,7 @@ function migrateLegacySourceControlSettings(
 }
 
 const HISTORY_RESTORED_DRIVERS: ReadonlySet<ProviderDriverKind> = new Set(
-  ["cursor", "opencode"].map((driver) => ProviderDriverKind.make(driver)),
+  ["cursor", "grok", "opencode"].map((driver) => ProviderDriverKind.make(driver)),
 );
 
 function migrateLegacyProviderSettings(
@@ -954,8 +956,11 @@ const make = Effect.gen(function* () {
 
   const writeSettingsAtomically = Effect.fnUntraced(
     function* (settings: ServerSettings) {
-      const stripped = stripDefaultServerSettings(settings, managed.defaults) ?? {};
-      const sparseSettingsJson = yield* encodeServerSettingsJson(
+      const encoded = yield* encodeServerSettings(settings);
+      const defaults = yield* encodeServerSettings(managed.defaults);
+      // Whole-value checks require complete settings before default subfields are omitted.
+      const stripped = stripDefaultServerSettings(encoded, defaults) ?? {};
+      const sparseSettingsJson = yield* encodeSettingsFileJson(
         managed.keepStored === undefined
           ? stripped
           : managed.keepStored(stripped, settings, yield* readStoredSettings, (key) =>
@@ -1033,9 +1038,12 @@ const make = Effect.gen(function* () {
     let legacyProviders: Readonly<Record<string, unknown>> | undefined;
     let legacySourceControl: Parameters<typeof migrateLegacySourceControlSettings>[1] = {};
     let parseFailure = Option.none<unknown>();
+    let spectrumWhiteLabel = false;
 
     if (yield* readConfigExists) {
-      const file = decodeSettingsFile(yield* readRawConfig, managed);
+      const raw = yield* readRawConfig;
+      spectrumWhiteLabel = savesSpectrumWhiteLabel(raw);
+      const file = decodeSettingsFile(raw, managed);
       if (file.legacy !== undefined) {
         legacyProviders = file.legacy.providers;
         legacySourceControl = { bitbucket: file.legacy.bitbucket, github: file.legacy.github };
@@ -1065,13 +1073,13 @@ const make = Effect.gen(function* () {
         provider_name AS "providerName",
         provider_instance_id AS "providerInstanceId"
       FROM projection_thread_sessions
-      WHERE provider_name IN ('cursor', 'opencode')
+      WHERE provider_name IN ('cursor', 'grok', 'opencode')
       UNION
       SELECT DISTINCT
         provider_name AS "providerName",
         provider_instance_id AS "providerInstanceId"
       FROM provider_session_runtime
-      WHERE provider_name IN ('cursor', 'opencode')
+      WHERE provider_name IN ('cursor', 'grok', 'opencode')
     `.pipe(
       NodeSqliteClient.readOnly,
       Effect.mapError(
@@ -1116,7 +1124,9 @@ const make = Effect.gen(function* () {
       ),
     );
     const folded = settingsFileTrusted
-      ? foldLegacyProjectSettings(loaded, legacyProjectRows)
+      ? foldLegacyWightModes(
+          migratePrismRoleOverrides(foldLegacyProjectSettings(loaded, legacyProjectRows)),
+        )
       : loaded;
     // Remove retired keys only after copying secrets and writing the new file; failures retry on next load.
     const legacySecretsCopied = yield* Effect.forEach(
@@ -1148,7 +1158,7 @@ const make = Effect.gen(function* () {
       : folded;
     if (
       migrated !== loaded ||
-      (settingsFileTrusted && legacyProviders !== undefined) ||
+      (settingsFileTrusted && (legacyProviders !== undefined || spectrumWhiteLabel)) ||
       hasLegacySourceControl
     ) {
       yield* writeSettingsAtomically(migrated);

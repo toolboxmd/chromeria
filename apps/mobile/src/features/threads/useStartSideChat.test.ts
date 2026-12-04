@@ -31,6 +31,9 @@ vi.mock("./threadForkNavigation", () => ({
 vi.mock("../../state/atom-registry", () => ({
   appAtomRegistry: { get: (threadId: string) => device.shells.get(threadId) ?? null },
 }));
+vi.mock("../../state/server", () => ({
+  serverEnvironment: { configValueAtom: () => "server-config" },
+}));
 vi.mock("../../state/threads", () => ({
   environmentThreadShells: { threadShellAtom: (ref: { threadId: string }) => ref.threadId },
   threadEnvironment: {
