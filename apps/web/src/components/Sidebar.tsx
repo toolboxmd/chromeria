@@ -175,6 +175,7 @@ import {
   buildThreadRouteParams,
   resolveActiveThreadRouteRef,
   resolveThreadRouteTarget,
+  type ThreadRouteTarget,
 } from "../threadRoutes";
 import type { SidebarThreadSummary } from "../types";
 import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
@@ -188,7 +189,7 @@ import {
   isThreadTriageAction,
   threadActionRequiresOperate,
 } from "./threadActionMenu.logic";
-import { usePromachosHome } from "./promachos/promachosMode";
+import { usePromachosHome, usePromachosHomeKeys } from "./promachos/promachosMode";
 import {
   applySidebarThreadDrop,
   filterSidebarV2VisibleThreads,
@@ -1006,7 +1007,14 @@ function readRouteThreadKey(router: AnyRouter): string | null {
   return ref === null ? null : scopedThreadKey(ref);
 }
 
-export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
+export default function Sidebar({
+  routeReveal,
+  route,
+}: {
+  routeReveal: SidebarRouteReveal;
+  /** Fork: the open thread as the app shell lets this sidebar see it across view switches. */
+  route?: { readonly target: ThreadRouteTarget | null; readonly restoredInPlace: boolean };
+}) {
   const gt = useGT();
   const messages = useMessages();
   const {
@@ -1101,7 +1109,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const rangeSelectTo = useThreadSelectionStore((s) => s.rangeSelectTo);
   const acknowledgeWoke = useAcknowledgeThreadWoke();
   // A Settings or Usage modal keeps the thread behind it current.
-  const routeTarget = useShownThreadRouteTarget().shownTarget;
+  const shownRouteTarget = useShownThreadRouteTarget().shownTarget;
+  const routeTarget = route === undefined ? shownRouteTarget : route.target;
   const routeDraftThread = useComposerDraftStore((store) =>
     routeTarget?.kind === "draft" ? store.getDraftSession(routeTarget.draftId) : null,
   );
@@ -1230,7 +1239,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
-  const routeKeyInPlace = routeDraftThread?.promotedTo != null;
+  const routeKeyInPlace = routeDraftThread?.promotedTo != null || route?.restoredInPlace === true;
   // An unsent draft lists no row but is still a route, so returning to the
   // previous thread counts as a new route; null is left for Settings' gap.
   const routeRevealKey =
@@ -1312,10 +1321,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   );
   const routeDraftIdForRows = routeTarget?.kind === "draft" ? routeTarget.draftId : null;
   const draftTerminalLabels = useDraftTerminalLabels();
+  // Fork: the Promachos home's drafts are listed in the Promachos list, not here.
+  const promachosDraftKeys = usePromachosHomeKeys();
   const visibleDraftSessionCount = useComposerDraftStore((store) => {
     let count = 0;
     for (const [draftKey, session] of Object.entries(store.draftThreadsByThreadKey)) {
-      if (session.promotedTo != null) {
+      if (
+        session.promotedTo != null ||
+        promachosDraftKeys.has(`${session.environmentId}:${session.projectId}`)
+      ) {
         continue;
       }
       if (
@@ -1576,6 +1590,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     scopedProjectKeys,
     routeDraftIdForRows,
     draftTerminalLabels,
+    promachosDraftKeys,
   );
   // Draft rows sit above the threads, so jumps and traversal reach them first.
   // Search hides them, so they drop out while it is open.

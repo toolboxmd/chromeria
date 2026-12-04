@@ -7,7 +7,9 @@ one status line under your message names what he is doing, then turns into
 happened without a message, such as a Drafter he started, show as one gray line.
 Questions and approvals appear as cards in the chat. The conversation list shows
 the start of each conversation's newest message, or what he is doing while he works
-or needs you.
+or needs you. A dot on the row shows its state: blue while he works, orange when he
+waits for you or a usage limit, red when a run failed, and green for a reply you have
+not opened yet.
 
 ## Start
 
@@ -15,11 +17,18 @@ or needs you.
    or choose **New home** to create one. Each machine saves its own home, so every
    app connected to it uses the same home without setup.
 2. On web or desktop, choose **Promachos** in the switch at the top of the sidebar.
-3. Use the round **+** button to start a conversation.
+3. Use the **+** button beside the search field to start a conversation.
 
-Choose **Code** in the same switch to return to the standard view. The conversation's
-actions, such as rename, files and git, are in the menu on its title and the round
-**…** button next to it.
+Choose **Code** in the same switch to return to the standard view. Each view returns
+to the thread you last had open in it, and the standard view's thread list stays where
+you left it. A window remembers this until it is reloaded. The conversation's actions, such as rename, files and git, are in the
+menu on its title. The round ghost button beside the title sets what the conversation
+does while idle.
+
+The search field above the list finds conversations of the home by title and by
+message text, including snoozed and settled ones. A message you have typed but not
+sent shows as a **Draft** row at the top of the list; open it to continue, or use its
+**×** to discard it.
 
 When you are connected to several machines, each one lists its own home. The
 Promachos view shows the conversations of all of them. While the sidebar groups
@@ -28,11 +37,12 @@ home counts as part of the home, even on a machine that names another home or no
 
 ## Settle and snooze
 
-Right-click a conversation in the list for the thread actions of the standard view,
-such as **Settle thread** and **Snooze**. A settled or snoozed conversation leaves the
-list for a collapsed **Snoozed** or **Settled** group at the bottom. Open the group and
-right-click the conversation to wake or un-settle it; a snoozed one also returns when
-its time comes.
+Swipe a conversation sideways with two fingers on the trackpad, as in Messages or
+Mail: one way shows **Settle**, the other **Snooze**. Right-click a conversation for
+the same actions and the rest of the standard view's thread menu. A settled or snoozed
+conversation leaves the list for a collapsed **Snoozed** or **Settled** group at the
+bottom. Open the group and swipe or right-click the conversation to wake or un-settle
+it; a snoozed one also returns when its time comes.
 
 In the standard view, the home's conversations sit in a collapsed **Promachos**
 section of the thread list, so they do not mix with your other threads. Pinned,

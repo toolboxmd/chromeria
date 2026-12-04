@@ -3,7 +3,7 @@ import { T, useGT } from "gt-react";
 import { useLocation } from "@tanstack/react-router";
 
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
-import { usePromachosMode } from "./promachosMode";
+import { useSwitchPromachosView } from "./promachosMode";
 
 /**
  * Switches the sidebar and home threads between the standard view and
@@ -16,7 +16,7 @@ function PromachosModeSwitch() {
       location.pathname === "/settings" || location.pathname.startsWith("/settings/"),
   });
   const gt = useGT();
-  const [enabled, setEnabled] = usePromachosMode();
+  const [enabled, switchView] = useSwitchPromachosView();
   if (onSettings) return null;
 
   return (
@@ -26,7 +26,7 @@ function PromachosModeSwitch() {
         className="w-full"
         value={[enabled ? "promachos" : "standard"]}
         onValueChange={(next) => {
-          if (next[0] !== undefined) setEnabled(next[0] === "promachos");
+          if (next[0] !== undefined) switchView(next[0] === "promachos" ? "promachos" : "code");
         }}
       >
         <Toggle className="flex-1" value="standard" title={gt`Standard view`}>

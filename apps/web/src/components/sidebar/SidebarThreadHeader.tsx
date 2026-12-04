@@ -29,6 +29,10 @@ export interface SidebarThreadHeaderProps {
   searchResultCount: number;
   activeSearchResultIndex: number;
   onClearSearch: () => void;
+  /** Fork: the Promachos list names its button "New conversation" and draws a plus. */
+  newThread?: { readonly label: string; readonly icon: ReactNode } | undefined;
+  /** Fork: both sidebars stay mounted, so the Promachos list names its results by its own ids. */
+  searchResultIdPrefix?: string | undefined;
 }
 
 export function SidebarThreadHeader({
@@ -47,14 +51,18 @@ export function SidebarThreadHeader({
   searchResultCount,
   activeSearchResultIndex,
   onClearSearch,
+  newThread,
+  searchResultIdPrefix = "sidebar-thread-search-result",
 }: SidebarThreadHeaderProps) {
   const gt = useGT();
   const resultsVisible = isSearching && searchResultCount > 0;
   // Shrinking results can remove the active option; never leave aria-activedescendant pointing at it.
   const activeResultExists = resultsVisible && activeSearchResultIndex < searchResultCount;
-  const newThreadLabel = newThreadShortcutLabel
-    ? gt`New thread (${{ shortcut: newThreadShortcutLabel }})`
-    : gt`New thread`;
+  const newThreadLabel =
+    newThread?.label ??
+    (newThreadShortcutLabel
+      ? gt`New thread (${{ shortcut: newThreadShortcutLabel }})`
+      : gt`New thread`);
 
   return (
     <div className="flex items-center gap-1">
@@ -72,11 +80,9 @@ export function SidebarThreadHeader({
           role="combobox"
           aria-autocomplete="list"
           aria-expanded={resultsVisible}
-          aria-controls={resultsVisible ? "sidebar-thread-search-results" : undefined}
+          aria-controls={resultsVisible ? `${searchResultIdPrefix}s` : undefined}
           aria-activedescendant={
-            activeResultExists
-              ? `sidebar-thread-search-result-${activeSearchResultIndex}`
-              : undefined
+            activeResultExists ? `${searchResultIdPrefix}-${activeSearchResultIndex}` : undefined
           }
           className="min-w-0 flex-1"
         />
@@ -99,7 +105,7 @@ export function SidebarThreadHeader({
       <div className="flex shrink-0 items-center">
         {hasProjects ? projectScope : null}
         <SidebarHeaderIconButton
-          label={gt`New thread`}
+          label={newThread?.label ?? gt`New thread`}
           tooltip={
             showNewThreadInProjectHint ? (
               <span className="flex flex-col gap-0.5">
@@ -117,7 +123,7 @@ export function SidebarThreadHeader({
           disabled={newThreadDisabled}
           onClick={onNewThread}
         >
-          <SquarePenIcon />
+          {newThread?.icon ?? <SquarePenIcon />}
         </SidebarHeaderIconButton>
       </div>
     </div>

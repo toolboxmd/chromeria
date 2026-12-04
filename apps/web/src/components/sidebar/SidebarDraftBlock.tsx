@@ -98,25 +98,12 @@ export function draftTerminalLabel(
   return terminalLabels.get(`${session.environmentId}:${session.threadId}`) ?? null;
 }
 
-const SidebarDraftRow = memo(function SidebarDraftRow(props: {
-  draftId: DraftId;
-  composer: ComposerThreadDraftState | null;
-  terminalLabel: string | null;
-  project: ProjectFaviconProject | null;
-  projectDisplayName: string | null;
-  isActive: boolean;
-  jumpLabel: string | null;
-  cardHeight: string;
-  onNavigate: (draftId: DraftId) => void;
-  onDiscard: (draftId: DraftId) => void;
-  onContextMenu: (
-    draftId: DraftId,
-    position: { x: number; y: number },
-    source: ContextMenuSource,
-  ) => void;
-}) {
-  const { draftId, onContextMenu, onDiscard, onNavigate } = props;
-  const composer = props.composer ?? EMPTY_COMPOSER_PARTS;
+/** One line for an unsent draft: its prompt, else its terminal, else its attachment count. */
+export function useDraftRowPreview(
+  draft: ComposerThreadDraftState | null,
+  terminalLabel: string | null,
+): string {
+  const composer = draft ?? EMPTY_COMPOSER_PARTS;
   const gt = useGT();
   const resolve = useMessages();
   const terminalLabels = terminalContextDisplayLabels(composer.terminalContexts, resolve);
@@ -142,18 +129,39 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
     composer.terminalContexts.length +
     composer.previewAnnotations.length +
     composer.reviewComments.length;
-  const preview =
-    promptPreview.length > 0
-      ? promptPreview
-      : attachmentCount === 0 && props.terminalLabel !== null
-        ? props.terminalLabel
-        : gt`${plural(
-            { count: attachmentCount },
-            {
-              one: part`${{ count: attachmentCount }} attachment`,
-              other: part`${{ count: attachmentCount }} attachments`,
-            },
-          )}`;
+  return promptPreview.length > 0
+    ? promptPreview
+    : attachmentCount === 0 && terminalLabel !== null
+      ? terminalLabel
+      : gt`${plural(
+          { count: attachmentCount },
+          {
+            one: part`${{ count: attachmentCount }} attachment`,
+            other: part`${{ count: attachmentCount }} attachments`,
+          },
+        )}`;
+}
+
+const SidebarDraftRow = memo(function SidebarDraftRow(props: {
+  draftId: DraftId;
+  composer: ComposerThreadDraftState | null;
+  terminalLabel: string | null;
+  project: ProjectFaviconProject | null;
+  projectDisplayName: string | null;
+  isActive: boolean;
+  jumpLabel: string | null;
+  cardHeight: string;
+  onNavigate: (draftId: DraftId) => void;
+  onDiscard: (draftId: DraftId) => void;
+  onContextMenu: (
+    draftId: DraftId,
+    position: { x: number; y: number },
+    source: ContextMenuSource,
+  ) => void;
+}) {
+  const { draftId, onContextMenu, onDiscard, onNavigate } = props;
+  const gt = useGT();
+  const preview = useDraftRowPreview(props.composer, props.terminalLabel);
   const accessibility = resolveSidebarRowAccessibility({
     title: preview,
     statusLabel: gt`Unsent draft`,
@@ -269,6 +277,8 @@ export function useSidebarDrafts(
   scopedProjectKeys: ReadonlySet<string> | null,
   routeDraftId: string | null,
   terminalLabels: ReadonlyMap<string, string>,
+  // Fork: the Promachos home's drafts belong to the Promachos list (toolboxmd/chromeria#1140).
+  hiddenProjectKeys?: ReadonlySet<string>,
 ): { draftIds: readonly DraftId[]; routeDraftComposer: ComposerThreadDraftState | null } {
   const [frozenRoute, setFrozenRoute] = useState<{
     routeDraftId: string | null;
@@ -291,6 +301,7 @@ export function useSidebarDrafts(
         ) {
           continue;
         }
+        if (hiddenProjectKeys?.has(`${session.environmentId}:${session.projectId}`)) continue;
         if (!draftInPersonView(session.environmentId)) continue;
         // Composer edits stay frozen while open; terminals come and go live.
         const isListed =

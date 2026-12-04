@@ -1,7 +1,7 @@
 import { promachosStatusText } from "@t3tools/client-runtime/promachos/status";
 import { useGT, useLocale } from "gt-react";
 import { ClockIcon } from "lucide-react";
-import type { MouseEvent, ReactNode } from "react";
+import type { MouseEvent } from "react";
 
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { ActivityShimmerOverlay } from "../chat/TimelineRowParts";
@@ -30,27 +30,9 @@ export function PromachosTitlePill({
   );
 }
 
-/** A round floating control, as the list's and the chat's header buttons. */
-export function PromachosRoundButton({
-  label,
-  onClick,
-  children,
-}: {
-  label: string;
-  onClick: (event: MouseEvent<HTMLButtonElement>) => void;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      onClick={onClick}
-      className="inline-flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-full border bg-card shadow-xs/5 hover:bg-accent focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&_svg]:size-4"
-    >
-      {children}
-    </button>
-  );
-}
+/** The look of a round floating control, for a trigger that renders its own button. */
+export const PROMACHOS_ROUND_BUTTON_CLASS_NAME =
+  "inline-flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-full border bg-card shadow-xs/5 hover:bg-accent focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&_svg]:size-4.5";
 
 /** One line under the user's message while he works, naming his current step. */
 export function PromachosStatusLine({
