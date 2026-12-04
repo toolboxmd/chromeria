@@ -2411,6 +2411,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     message: Schema.String,
     /** Set when the provider did not confirm the stop in time; clients then offer Force stop. */
     unresponsiveAt: Schema.optionalKey(Schema.DateTimeUtc),
+    /** Whether the first active Stop for this run arrived while it was live or after it ended. */
+    stopPhase: Schema.optionalKey(Schema.Literals(["live", "after_end"])),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -3346,6 +3348,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     type: Schema.Literal("run_interrupt_request"),
     message: Schema.String,
     unresponsiveAt: Schema.optionalKey(Schema.DateTimeUtcFromString),
+    stopPhase: Schema.optionalKey(Schema.Literals(["live", "after_end"])),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
