@@ -16,17 +16,13 @@ import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useClientSettings } from "../../hooks/useSettings";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import { usePrimaryEnvironmentId } from "../../state/environments";
-import {
-  useAllEnvironmentProjectSnapshotsReady,
-  useProjects,
-  useServerConfigs,
-  useThreadShell,
-} from "../../state/entities";
+import { useProjects, useServerConfigs, useThreadShell } from "../../state/entities";
 import { useThreadRouteTarget } from "../../hooks/useThreadRouteTarget";
 import { resolveThreadRouteTarget } from "../../threadRoutes";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import {
   NO_PROMACHOS_VIEW_PLACES,
+  promachosThreadView,
   promachosViewPath,
   recordPromachosPlace,
   threadRouteTargetHref,
@@ -92,15 +88,25 @@ export function useRecordPromachosViewPlace(): void {
   const { refs } = usePromachosHome();
   const router = useRouter();
   const open = thread ?? draft;
-  // Before its environment has answered with its settings, a home thread would read as Code's.
   const configs = useServerConfigs();
-  const projectsReady = useAllEnvironmentProjectSnapshotsReady();
-  const view: PromachosView | null =
-    target === null || !open || !projectsReady || !configs.has(open.environmentId)
+  const projects = useProjects();
+  const homeProjectId = open ? configs.get(open.environmentId)?.settings.promachosHome : undefined;
+  const view =
+    target === null || !open
       ? null
-      : isInPromachosHome(scopeProjectRef(open.environmentId, open.projectId), refs)
-        ? "promachos"
-        : "code";
+      : promachosThreadView({
+          inHome: isInPromachosHome(scopeProjectRef(open.environmentId, open.projectId), refs),
+          environmentHome:
+            homeProjectId === undefined
+              ? undefined
+              : {
+                  named: homeProjectId !== null,
+                  projectKnown: projects.some(
+                    (project) =>
+                      project.environmentId === open.environmentId && project.id === homeProjectId,
+                  ),
+                },
+        });
   const path = target === null ? null : threadRouteTargetHref(router, target);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records the open thread in module state; links, history and the palette open threads, so no single handler can
   useEffect(() => {

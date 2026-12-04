@@ -28,7 +28,7 @@ export function useCodeSidebarRoute(promachosMode: boolean): {
   const frozen = promachosMode || switching;
   const [state, setState] = useState<CodeSidebarRouteState<ThreadRouteTarget>>(() => ({
     shown: frozen ? null : target,
-    followedBefore: !frozen,
+    seenKeys: new Set(frozen || key === null ? [] : [key]),
     restoredKey: null,
   }));
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the pending switch in module state once the route has moved, so the same thread opened later is followed

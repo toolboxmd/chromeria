@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   followCodeSidebarRoute,
   NO_PROMACHOS_VIEW_PLACES,
+  promachosThreadView,
   promachosViewPath,
   recordPromachosPlace,
 } from "./promachosViewSwitch";
@@ -50,8 +51,30 @@ describe("Promachos view places", () => {
   });
 });
 
+describe("promachosThreadView", () => {
+  it("is unknown until the thread's own environment can say, whatever other machines do", () => {
+    // A persisted draft is known before its environment's settings: not yet Code's.
+    expect(promachosThreadView({ inHome: false, environmentHome: undefined })).toBeNull();
+    // The settings name a home whose project has not arrived.
+    expect(
+      promachosThreadView({ inHome: false, environmentHome: { named: true, projectKnown: false } }),
+    ).toBeNull();
+    // Known for this environment; nothing here asks whether another machine is online.
+    expect(
+      promachosThreadView({ inHome: true, environmentHome: { named: true, projectKnown: true } }),
+    ).toBe("promachos");
+    expect(
+      promachosThreadView({
+        inHome: false,
+        environmentHome: { named: false, projectKnown: false },
+      }),
+    ).toBe("code");
+  });
+});
+
 describe("followCodeSidebarRoute", () => {
   const keyOf = (target: string | null) => target;
+  const NEW = { shown: null, seenKeys: new Set<string>(), restoredKey: null };
   const follow = (
     state: Parameters<typeof followCodeSidebarRoute<string>>[0],
     target: string | null,
@@ -65,34 +88,32 @@ describe("followCodeSidebarRoute", () => {
     });
 
   it("never takes a Promachos conversation as the open thread, even on its first mount", () => {
-    // The window loaded in Promachos mode: the Code sidebar has followed nothing yet.
-    const loaded = { shown: null, followedBefore: false, restoredKey: null };
-    // Mounted while a switch to Code is still on the conversation.
-    const held = follow(loaded, "chat-1", { frozen: true });
+    // The window loaded in Promachos mode, and the sidebar mounts while a switch is still on a chat.
+    const held = follow(NEW, "chat-1", { frozen: true });
     expect(held.target).toBeNull();
     // Its first thread is revealed: there is no earlier scroll position to keep.
-    const first = follow(held.state, "code-1", { restoring: true });
-    expect(first).toMatchObject({ target: "code-1", restoredInPlace: false });
+    expect(follow(held.state, "code-1", { restoring: true })).toMatchObject({
+      target: "code-1",
+      restoredInPlace: false,
+    });
   });
 
-  it("keeps the list still for a thread the switch put back, and reveals one the user opened", () => {
-    const inCode = follow(
-      { shown: null, followedBefore: false, restoredKey: null },
-      "code-1",
-    ).state;
+  it("keeps the list still for a thread it showed before, and reveals one it never showed", () => {
+    const inCode = follow(NEW, "code-1").state;
     // Promachos mode: conversations pass by unseen.
     const hidden = follow(inCode, "chat-1", { frozen: true });
     expect(hidden.target).toBe("code-1");
 
-    // From the Code shelf the user had opened chat-2; the switch back restores code-1's successor.
-    const shelf = follow(hidden.state, "chat-2").state;
-    const restored = follow(shelf, "code-1", { restoring: true });
+    // The user had opened chat-2 from the Code shelf; the switch back restores code-1.
+    const restored = follow(follow(hidden.state, "chat-2").state, "code-1", { restoring: true });
     expect(restored.restoredInPlace).toBe(true);
     // It stays in place on later renders, until another thread opens.
     expect(follow(restored.state, "code-1").restoredInPlace).toBe(true);
     expect(follow(restored.state, "code-2").restoredInPlace).toBe(false);
 
-    // A Code thread opened by link in Promachos mode, then a switch that keeps it: revealed.
+    // code-9 was opened by link in Promachos mode, so Code remembers it without having shown it.
+    // Whether the switch keeps it or restores it after a chat, it is revealed.
     expect(follow(hidden.state, "code-9").restoredInPlace).toBe(false);
+    expect(follow(hidden.state, "code-9", { restoring: true }).restoredInPlace).toBe(false);
   });
 });

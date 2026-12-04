@@ -74,21 +74,35 @@ export function promachosViewPath(input: {
   return places[to] ?? (to === "code" ? "/" : path);
 }
 
+/**
+ * The view an open thread or draft belongs to, or null while that cannot be known: its own
+ * environment has not sent its settings, or names a home whose project has not arrived. Only that
+ * environment decides. Another machine being offline must not stop places being recorded.
+ */
+export function promachosThreadView(input: {
+  readonly inHome: boolean;
+  /** Undefined until the thread's environment has sent its settings. */
+  readonly environmentHome: { readonly named: boolean; readonly projectKnown: boolean } | undefined;
+}): PromachosView | null {
+  const home = input.environmentHome;
+  if (home === undefined || (home.named && !home.projectKnown)) return null;
+  return input.inHome ? "promachos" : "code";
+}
+
 /** What the Code sidebar treats as the open thread, kept by the app shell across view switches. */
 export interface CodeSidebarRouteState<T> {
   /** The thread the Code sidebar last followed. */
   readonly shown: T | null;
-  /** Whether the Code sidebar has followed the route in this window before. */
-  readonly followedBefore: boolean;
+  /** Every thread it has followed in this window. */
+  readonly seenKeys: ReadonlySet<string>;
   /** The thread a switch put back; the list stays where it was instead of scrolling to it. */
   readonly restoredKey: string | null;
 }
 
 /**
  * The Code sidebar follows the route only while Code is the view and no switch to it is still
- * navigating (`frozen`), so a Promachos conversation is never its open thread. `restoring` says
- * the route just moved because a switch put Code's remembered thread back: that thread is not
- * scrolled to, unlike one the user opened, and unlike the first thread a new sidebar shows.
+ * navigating (`frozen`), so a Promachos conversation is never its open thread. A thread the switch
+ * put back (`restoring`) keeps the list where it was only if the sidebar has shown it before.
  */
 export function followCodeSidebarRoute<T>(
   state: CodeSidebarRouteState<T>,
@@ -105,15 +119,17 @@ export function followCodeSidebarRoute<T>(
 } {
   if (input.frozen) return { state, target: state.shown, restoredInPlace: false };
   const key = input.keyOf(input.target);
-  const moved = input.keyOf(state.shown) !== key;
   const next =
-    moved || !state.followedBefore
-      ? {
+    input.keyOf(state.shown) === key
+      ? state
+      : {
           shown: input.target,
-          followedBefore: true,
-          restoredKey: moved && input.restoring && state.followedBefore ? key : null,
-        }
-      : state;
+          seenKeys:
+            key === null || state.seenKeys.has(key)
+              ? state.seenKeys
+              : new Set([...state.seenKeys, key]),
+          restoredKey: input.restoring && key !== null && state.seenKeys.has(key) ? key : null,
+        };
   return {
     state: next,
     target: input.target,
