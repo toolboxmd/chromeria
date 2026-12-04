@@ -26,7 +26,11 @@ import {
 } from "./PeerAuthorityRecord.ts";
 export { ExecutionRecord as Authority, PeerSession } from "./PeerAuthorityRecord.ts";
 import { readStopDescendants } from "../childThreads/stopDescendants.ts";
-import { initializePeerEffectAuthority, NativeAuthorityValidation } from "./peerEffectAuthority.ts";
+import {
+  initializePeerEffectAuthority,
+  isStopTarget,
+  NativeAuthorityValidation,
+} from "./peerEffectAuthority.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import { exceededDispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import {
@@ -827,6 +831,26 @@ const make = Effect.gen(function* () {
       );
     },
   );
+  const stopTarget = Effect.fn("PeerAuthority.stopTarget")(function* (threadId: ThreadId) {
+    const owner = yield* forThread(threadId);
+    return { threadId, recordIds: owner === undefined ? [] : [owner.id] };
+  });
+  /** Narrows a Stop to one of its threads, so a thread it may not stop holds back no other. */
+  const stopRecordFor = Effect.fn("PeerAuthority.stopRecordFor")(function* (
+    record: ExecutionRecord,
+    threadId: ThreadId,
+  ) {
+    if ("certificateId" in record || record.context?.type !== "task-stop") return record;
+    const context = record.context;
+    const reached = yield* isStopTarget(context, threadId).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.mapError(unavailable),
+    );
+    if (!reached) return yield* denied("The effect is outside the stop's task.");
+    const target =
+      context.targets.find((item) => item.threadId === threadId) ?? (yield* stopTarget(threadId));
+    return { ...record, context: { ...context, targets: [target] } };
+  });
   const validateStopIntent = Effect.fn("PeerAuthority.validateStopIntent")(function* (
     control: StopControl,
     peer: EnvironmentId,
@@ -3163,7 +3187,12 @@ const make = Effect.gen(function* () {
             Effect.mapError(unavailable),
           );
           const inheritedRecord =
-            inherited[0] === undefined ? undefined : yield* read(inherited[0].record_id);
+            inherited[0] === undefined
+              ? undefined
+              : yield* stopRecordFor(
+                  yield* read(inherited[0].record_id),
+                  control.pair.parentThreadId,
+                );
           const upstream =
             inheritedRecord?.context?.type === "task-stop" ? inheritedRecord.context : undefined;
           const requesterCeiling =
@@ -3464,7 +3493,10 @@ const make = Effect.gen(function* () {
         );
       return undefined;
     }
-    const record = rows[0] === undefined ? created : yield* read(rows[0].record_id);
+    const record =
+      rows[0] === undefined
+        ? created
+        : yield* stopRecordFor(yield* read(rows[0].record_id), threadId);
     const coverage = record === undefined ? undefined : yield* coverageFor(record);
     if (record?.context?.type === "task-stop") {
       const effects = yield* sql<{
@@ -3702,8 +3734,16 @@ const make = Effect.gen(function* () {
         Effect.mapError(unavailable),
       );
       // New fork-plan owners are persisted in the atomic commit and checked there.
-      if (rows[0] !== undefined)
-        roots.push(yield* decodeAuthority(rows[0].record_json).pipe(Effect.mapError(unavailable)));
+      if (rows[0] === undefined) continue;
+      const root = yield* decodeAuthority(rows[0].record_json).pipe(Effect.mapError(unavailable));
+      if (root.context?.type !== "task-stop") {
+        roots.push(root);
+        continue;
+      }
+      // Refused before the commit, so a thread that keeps running is never recorded as stopped.
+      const stop = yield* stopRecordFor(root, threadIds[0]!);
+      yield* validate(stop);
+      roots.push(stop);
     }
     const pending = [...roots];
     const seen = new Set<string>();
@@ -3851,8 +3891,7 @@ const make = Effect.gen(function* () {
         const records = yield* threads
           .getThreadRecords(id, ["subagents"])
           .pipe(Effect.mapError(unavailable));
-        const owner = yield* forThread(id);
-        targets.push({ threadId: id, recordIds: owner === undefined ? [] : [owner.id] });
+        targets.push(yield* stopTarget(id));
         queue.push(
           ...records.subagents.flatMap((task) =>
             task.origin === "app_owned" && task.childThreadId !== null ? [task.childThreadId] : [],
@@ -3874,7 +3913,8 @@ const make = Effect.gen(function* () {
       const id = `task-stop:${yield* hash(context)}`;
       const record: Authority = { ...original, id, context };
       yield* save(record);
-      const ceiling = yield* validate(record);
+      // Each descendant is checked when the Stop reaches it.
+      const ceiling = yield* validate(yield* stopRecordFor(record, input.pair.childThreadId));
       if (!ceiling.capabilities.includes("orchestration"))
         return yield* new OrchestratorMcpFailure({
           code: "task_not_cancellable",
