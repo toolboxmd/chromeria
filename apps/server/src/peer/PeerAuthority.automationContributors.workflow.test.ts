@@ -23,6 +23,7 @@ import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Ref from "effect/Ref";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as HttpClient from "effect/http/HttpClient";
@@ -33,6 +34,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as ProviderRuntimeRecovery from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
+import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
@@ -3372,30 +3374,42 @@ it.live.each([
           Effect.gen(function* () {
             const active = turns.get(runId);
             if (active === undefined) return yield* Effect.die(`Missing turn for ${runId}`);
+            const sink = Context.get(a.runtime, EventSink.EventSinkV2);
             const now = yield* DateTime.now;
-            const bgEvent: Adapter.ProviderAdapterV2Event = {
-              type: "turn_item.updated",
-              driver,
-              turnItem: {
-                id: TurnItemId.make(`issue1137-bg-${scenario}-${runId}`),
-                threadId: active.turn.threadId,
-                runId: active.turn.runId,
-                nodeId: active.turn.rootNodeId,
-                providerThreadId: active.turn.providerThread.id,
-                providerTurnId: ProviderTurnId.make(`external-384:${active.turn.runId}`),
-                nativeItemRef: null,
-                parentItemId: null,
-                ordinal: active.turn.runOrdinal * 100 + 5,
-                status: "running",
-                title: null,
-                startedAt: now,
-                completedAt: null,
-                updatedAt: now,
-                type: "command_execution",
-                input: "vp run dev",
-              },
-            };
-            yield* Queue.offer(active.events, bgEvent);
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make(`issue1137-bg-ev-${scenario}-${runId}`),
+                  type: "turn-item.updated",
+                  threadId: active.turn.threadId,
+                  runId: active.turn.runId,
+                  nodeId: active.turn.rootNodeId,
+                  providerInstanceId: instanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: TurnItemId.make(`issue1137-bg-${scenario}-${runId}`),
+                    threadId: active.turn.threadId,
+                    runId: active.turn.runId,
+                    nodeId: active.turn.rootNodeId,
+                    providerThreadId: active.turn.providerThread.id,
+                    providerTurnId: ProviderTurnId.make(`external-384:${active.turn.runId}`),
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: active.turn.runOrdinal * 100 + 5,
+                    status: "running",
+                    title: null,
+                    startedAt: now,
+                    completedAt: null,
+                    updatedAt: now,
+                    type: "command_execution",
+                    input: "vp run dev",
+                  },
+                },
+              ],
+            });
+            expect(
+              (yield* a.threads.getThreadShell(parent))!.pendingBackgroundTasks?.length ?? 0,
+            ).toBeGreaterThan(0);
           });
 
         const endRun = (runId: string, outcome: "completed" | "failed") =>
@@ -3473,11 +3487,11 @@ it.live.each([
         if (scenario === "completed-idle-stop") {
           yield* endRun(run1, "completed");
         } else if (scenario === "completed-background-stop") {
-          yield* leaveRunningBackgroundCommand(run1);
           yield* endRun(run1, "completed");
-        } else if (scenario === "failed-background-stop") {
           yield* leaveRunningBackgroundCommand(run1);
+        } else if (scenario === "failed-background-stop") {
           yield* endRun(run1, "failed");
+          yield* leaveRunningBackgroundCommand(run1);
         } else {
           yield* endRun(run1, "completed");
           const run2 = yield* dispatchMessage("run2-edit", "First edit before stop");
@@ -3488,8 +3502,8 @@ it.live.each([
             clientRequestId: `issue1137-post-stop-${scenario}-edit1`,
           });
           expect(firstEdit.isError, json(firstEdit)).not.toBe(true);
-          yield* leaveRunningBackgroundCommand(run2);
           yield* endRun(run2, "completed");
+          yield* leaveRunningBackgroundCommand(run2);
           stoppedRunId = run2;
         }
 
@@ -3530,6 +3544,365 @@ it.live.each([
         expect(
           (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)?.prompt,
         ).toBe("Updated after post-run stop and resume");
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.merge(NodeServices.layer, layerFixtureHostServices),
+          FetchHttpClient.layer,
+        ),
+      ),
+    ),
+);
+
+it.live.each([
+  "retried-setup-then-stopped-before-fail",
+  "repeat-stop-then-prune-event-store",
+  "stopped-during-setup-retried-then-post-run-stop",
+] as const)(
+  "issue1137: stop ordering stays exact across workspace retries, repeat Stops, and event pruning (%s)",
+  (scenario) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const started: Adapter.ProviderAdapterV2TurnInput[] = [];
+        const opened: Adapter.ProviderAdapterV2OpenSessionInput[] = [];
+        const turns = new Map<
+          string,
+          {
+            readonly turn: Adapter.ProviderAdapterV2TurnInput;
+            readonly events: Queue.Queue<Adapter.ProviderAdapterV2Event>;
+          }
+        >();
+        const a = yield* makeNode(
+          descriptorOf(`issue1137-stop-edge-${scenario}-source`, "Source", { peerAuthority: 1 }),
+          "disk",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+            ownerWorkspace: yield* automationWorkspace,
+            providerAdapter: automationAdapter(started, opened, (turn, events) =>
+              Effect.sync(() => {
+                turns.set(turn.runId, { turn, events });
+              }),
+            ),
+          },
+        );
+        const b = yield* makeNode(
+          descriptorOf(`issue1137-stop-edge-${scenario}-destination`, "Destination", {
+            peerAuthority: 1,
+          }),
+          "disk",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+            manualScheduler: Scheduler.Scheduler.of({ register: () => Effect.void }),
+          },
+        );
+        yield* linkTo(a.links, b, "full-access");
+        const parent = ThreadId.make(`issue1137-stop-edge-${scenario}-parent`);
+        yield* a.threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`issue1137-stop-edge-${scenario}-create-thread`),
+          threadId: parent,
+          projectId: a.project.id,
+          title: parent,
+          modelSelection: selection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const failRun = (runId: string) =>
+          Effect.gen(function* () {
+            const active = turns.get(runId);
+            if (active === undefined) return yield* Effect.die(`Missing turn for ${runId}`);
+            const sql = Context.get(a.database, SqlClient.SqlClient);
+            const afterSequence =
+              (yield* sql<{ readonly seq: number }>`
+                  SELECT COALESCE(MAX(sequence), 0) AS seq FROM orchestration_events`)[0]?.seq ?? 0;
+            const now = yield* DateTime.now;
+            const providerTurnId = ProviderTurnId.make(`external-384:${active.turn.runId}`);
+            const failedEvents: ReadonlyArray<Adapter.ProviderAdapterV2Event> = [
+              {
+                type: "provider_turn.updated",
+                driver,
+                threadId: active.turn.threadId,
+                providerTurn: {
+                  id: providerTurnId,
+                  providerThreadId: active.turn.providerThread.id,
+                  nodeId: active.turn.rootNodeId,
+                  runAttemptId: active.turn.attemptId,
+                  nativeTurnRef: {
+                    driver,
+                    nativeId: `external-384:${active.turn.runId}`,
+                    strength: "strong",
+                  },
+                  ordinal: active.turn.providerTurnOrdinal,
+                  status: "failed",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+              {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: active.turn.providerThread.id,
+                providerTurnId,
+                runOrdinal: active.turn.runOrdinal,
+                failureItemOrdinal: active.turn.runOrdinal * 100 + 2,
+                status: "failed",
+                failure: makeProviderFailure({
+                  class: "provider_error",
+                  message: "Provider failed.",
+                  code: "provider_failed",
+                }),
+                threadDisposition: "reusable",
+              },
+            ];
+            yield* Queue.offerAll(active.events, failedEvents);
+            yield* a.threads
+              .streamStoredEventsFrom({
+                threadId: parent,
+                afterSequence,
+                eventType: "run.updated",
+              })
+              .pipe(
+                Stream.filter(
+                  (stored) =>
+                    stored.event.type === "run.updated" &&
+                    stored.event.payload.id === active.turn.runId &&
+                    stored.event.payload.status === "failed",
+                ),
+                Stream.runHead,
+                Effect.flatMap(Effect.fromOption),
+              );
+            yield* Context.get(a.runtime, EffectWorker.OrchestrationEffectWorkerV2).drain();
+            const settled = (yield* a.threads.getThreadRecords(parent, ["runs"])).runs.find(
+              (run) => run.id === active.turn.runId,
+            )!;
+            expect(settled.status).toBe("failed");
+          });
+
+        const leaveRunningBackgroundCommand = (runId: string) =>
+          Effect.gen(function* () {
+            const active = turns.get(runId);
+            if (active === undefined) return yield* Effect.die(`Missing turn for ${runId}`);
+            const sink = Context.get(a.runtime, EventSink.EventSinkV2);
+            const now = yield* DateTime.now;
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make(`issue1137-edge-bg-ev-${scenario}-${runId}`),
+                  type: "turn-item.updated",
+                  threadId: active.turn.threadId,
+                  runId: active.turn.runId,
+                  nodeId: active.turn.rootNodeId,
+                  providerInstanceId: instanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: TurnItemId.make(`issue1137-edge-bg-${scenario}-${runId}`),
+                    threadId: active.turn.threadId,
+                    runId: active.turn.runId,
+                    nodeId: active.turn.rootNodeId,
+                    providerThreadId: active.turn.providerThread.id,
+                    providerTurnId: ProviderTurnId.make(`external-384:${active.turn.runId}`),
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: active.turn.runOrdinal * 100 + 5,
+                    status: "running",
+                    title: null,
+                    startedAt: now,
+                    completedAt: null,
+                    updatedAt: now,
+                    type: "command_execution",
+                    input: "vp run dev",
+                  },
+                },
+              ],
+            });
+          });
+
+        const pruneSourceEvents = Effect.gen(function* () {
+          const sql = Context.get(a.database, SqlClient.SqlClient);
+          const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+          yield* maintenance.pruneEventStore();
+          const aged = DateTime.formatIso(DateTime.subtract(yield* DateTime.now, { hours: 25 }));
+          yield* sql`
+            UPDATE orchestration_v2_projection_metadata
+            SET updated_at = ${aged}
+            WHERE projection_name = 'event-log-prune-mark'`;
+          const pruned = yield* maintenance.pruneEventStore();
+          expect(pruned.deletedEventCount).toBeGreaterThan(0);
+        }).pipe(
+          Effect.provide(
+            ProjectionMaintenance.layer.pipe(
+              Layer.provide(
+                Layer.succeed(SqlClient.SqlClient, Context.get(a.database, SqlClient.SqlClient)),
+              ),
+            ),
+          ),
+        );
+
+        let run1: (typeof started)[number]["runId"];
+        if (scenario === "repeat-stop-then-prune-event-store") {
+          yield* a.threads.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`issue1137-stop-edge-${scenario}-msg1`),
+            threadId: parent,
+            messageId: MessageId.make(`issue1137-stop-edge-${scenario}-message1`),
+            text: "Create the schedule",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* awaitAutomationRunning(a, parent);
+          run1 = (yield* a.threads.getThreadShell(parent))!.activeRunId!;
+        } else {
+          // Start a run with deferred worktree setup so we can fail or stop setup, then retry.
+          yield* a.threads.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`issue1137-stop-edge-${scenario}-msg1`),
+            threadId: parent,
+            messageId: MessageId.make(`issue1137-stop-edge-${scenario}-message1`),
+            text: "Prepare workspace and create the schedule",
+            attachments: [],
+            dispatchMode: {
+              type: "defer_start",
+              workspaceStrategy: { type: "worktree", baseRef: "main" },
+            },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          run1 = (yield* a.threads.getThreadRecords(parent, ["runs"])).runs[0]!.id;
+          if (scenario === "retried-setup-then-stopped-before-fail") {
+            yield* a.threads.dispatch({
+              type: "prepared-run.fail",
+              commandId: CommandId.make(`issue1137-stop-edge-${scenario}-prep-fail`),
+              threadId: parent,
+              runId: run1,
+              failure: makeProviderFailure({
+                class: "validation_error",
+                message: "Initial worktree setup failed.",
+                retryable: false,
+              }),
+            });
+          } else {
+            yield* a.threads.dispatch({
+              type: "thread.stop",
+              commandId: CommandId.make(`issue1137-stop-edge-${scenario}-stop-during-prep`),
+              threadId: parent,
+            });
+          }
+          yield* a.threads.dispatch({
+            type: "prepared-run.retry",
+            commandId: CommandId.make(`issue1137-stop-edge-${scenario}-prep-retry`),
+            threadId: parent,
+            runId: run1,
+          });
+          yield* a.threads.dispatch({
+            type: "prepared-run.release",
+            commandId: CommandId.make(`issue1137-stop-edge-${scenario}-prep-release`),
+            threadId: parent,
+            runId: run1,
+          });
+          yield* awaitAutomationRunning(a, parent);
+        }
+
+        const created = yield* nativeCall(a, parent, "schedule_task", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          purposeIntent: { version: 1, intent: { type: "unscoped" } },
+          title: "Stop edge task",
+          prompt: "Original prompt",
+          schedule: { type: "fixed_time", timeOfDay: "09:00", daysOfMonth: [1] },
+          bindToCurrentThread: false,
+          clientRequestId: `issue1137-stop-edge-${scenario}-create`,
+        });
+        expect(created.isError, json(created)).not.toBe(true);
+        const { scheduledTaskId } = yield* decodeAutomationScheduleReceipt(
+          created.structuredContent,
+        );
+
+        if (scenario === "retried-setup-then-stopped-before-fail") {
+          yield* a.threads.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make(`issue1137-stop-edge-${scenario}-stop-live`),
+            threadId: parent,
+          });
+          yield* failRun(run1);
+        } else if (scenario === "repeat-stop-then-prune-event-store") {
+          // First Stop while running; provider ignores it and ends failed with background work still up.
+          yield* a.threads.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make(`issue1137-stop-edge-${scenario}-stop1`),
+            threadId: parent,
+          });
+          yield* failRun(run1);
+          yield* leaveRunningBackgroundCommand(run1);
+          expect(
+            (yield* a.threads.getThreadShell(parent))!.pendingBackgroundTasks?.length ?? 0,
+          ).toBeGreaterThan(0);
+          // Second Stop after run ended to stop the leftover background command.
+          yield* a.threads.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make(`issue1137-stop-edge-${scenario}-stop2`),
+            threadId: parent,
+          });
+        } else {
+          // Retried run finishes failed cleanly, then user presses Stop after it ended.
+          yield* failRun(run1);
+          yield* a.threads.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make(`issue1137-stop-edge-${scenario}-stop-after-fail`),
+            threadId: parent,
+          });
+        }
+
+        // Resume into run 2 and verify result both before and after pruning event history.
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`issue1137-stop-edge-${scenario}-msg2`),
+          threadId: parent,
+          messageId: MessageId.make(`issue1137-stop-edge-${scenario}-message2`),
+          text: "Attempt edit after resume",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* awaitAutomationRunning(a, parent);
+
+        const checkEdit = (phase: "before-prune" | "after-prune") =>
+          Effect.gen(function* () {
+            const res = yield* nativeCall(a, parent, "update_scheduled_task", {
+              environmentId: b.environmentId,
+              scheduledTaskId,
+              prompt: `Updated ${phase}`,
+              clientRequestId: `issue1137-stop-edge-${scenario}-edit-${phase}`,
+            });
+            if (scenario === "stopped-during-setup-retried-then-post-run-stop") {
+              expect(res.isError, `${phase}: ${json(res)}`).not.toBe(true);
+              expect(
+                (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)
+                  ?.prompt,
+              ).toBe(`Updated ${phase}`);
+            } else {
+              expect(res.isError, `${phase}: ${json(res)}`).toBe(true);
+              expect(json(res)).toContain("The originating run is no longer active.");
+              expect(
+                (yield* b.scheduled.list()).tasks.find((task) => task.id === scheduledTaskId)
+                  ?.prompt,
+              ).toBe("Original prompt");
+            }
+          });
+
+        yield* checkEdit("before-prune");
+        yield* pruneSourceEvents;
+        yield* checkEdit("after-prune");
       }),
     ).pipe(
       Effect.provide(

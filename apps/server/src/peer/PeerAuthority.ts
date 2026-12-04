@@ -1055,44 +1055,26 @@ const make = Effect.gen(function* () {
       if (!endedNormally) return false;
       // Stop on an idle thread or leftover background work marks the latest finished run
       // after it has already ended; only a Stop requested before the run settled revokes it.
-      const order = yield* sql<{
-        readonly stop_sequence: number | null;
-        readonly ended_sequence: number | null;
+      const stopRows = yield* sql<{
+        readonly stop_phase: string | null;
+        readonly started_at: string | null;
       }>`SELECT
-          MIN(CASE
-            WHEN event_type = 'turn-item.updated'
-              AND json_extract(payload_json, '$.runId') = ${record.originRunId}
-              AND json_extract(payload_json, '$.type') = 'run_interrupt_request'
-              AND json_extract(payload_json, '$.status') <> 'cancelled'
-            THEN sequence
-          END) AS stop_sequence,
-          MIN(CASE
-            WHEN event_type = 'run.updated'
-              AND json_extract(payload_json, '$.id') = ${record.originRunId}
-              AND json_extract(payload_json, '$.status') IN ('completed', 'failed')
-            THEN sequence
-          END) AS ended_sequence
-        FROM ${threadEvents}
-        AND stream_id = ${thread.id}`.pipe(Effect.mapError(unavailable));
-      const timing = order[0];
-      if (timing !== undefined && timing.stop_sequence !== null && timing.ended_sequence !== null) {
-        if (timing.stop_sequence <= timing.ended_sequence) return false;
-      } else {
-        // Projection maintenance may have pruned old event rows; fall back to timestamps,
-        // failing closed on missing timestamps or ties.
-        if (originRun.completedAt === null) return false;
-        const stopRows = yield* sql<{ readonly started_at: string | null }>`
-          SELECT MIN(json_extract(payload_json, '$.startedAt')) AS started_at
-          FROM orchestration_v2_projection_turn_items
-            INDEXED BY orchestration_v2_projection_turn_items_stop_request_idx
-          WHERE thread_id = ${thread.id}
-            AND run_id = ${record.originRunId}
-            AND type = 'run_interrupt_request'
-            AND status <> 'cancelled'`.pipe(Effect.mapError(unavailable));
-        const startedAt = stopRows[0]?.started_at;
-        const parsedStop =
-          startedAt === null || startedAt === undefined ? Option.none() : DateTime.make(startedAt);
+          json_extract(payload_json, '$.stopPhase') AS stop_phase,
+          json_extract(payload_json, '$.startedAt') AS started_at
+        FROM orchestration_v2_projection_turn_items
+          INDEXED BY orchestration_v2_projection_turn_items_stop_request_idx
+        WHERE thread_id = ${thread.id}
+          AND run_id = ${record.originRunId}
+          AND type = 'run_interrupt_request'
+          AND status <> 'cancelled'`.pipe(Effect.mapError(unavailable));
+      if (stopRows.length === 0) return false;
+      for (const row of stopRows) {
+        if (row.stop_phase === "after_end") continue;
+        if (row.stop_phase !== null) return false;
+        // Pre-upgrade rows lack stopPhase; fall back to timestamps, failing closed on ties.
+        const parsedStop = row.started_at === null ? Option.none() : DateTime.make(row.started_at);
         if (
+          originRun.completedAt === null ||
           Option.isNone(parsedStop) ||
           DateTime.toEpochMillis(parsedStop.value) <= DateTime.toEpochMillis(originRun.completedAt)
         )
