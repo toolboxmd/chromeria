@@ -332,4 +332,26 @@ describe("SiteHolds challenge settle", () => {
       vi.useRealTimers();
     }
   });
+
+  it("keeps classifyingOn fenced past FENCE_MS while settling and notifies waiters on settle", async () => {
+    vi.useFakeTimers();
+    try {
+      let now = 0;
+      const holds = new SiteHolds(10_000, () => now, 6_000);
+      const received = holds.receive("profile:default", "thread-a", "shop.test", "tab-a");
+      now = 5_000;
+      const pending = holds.waitForChallengeSettle("tab-a", "shop.test");
+      // The receive fence lapses at 10s, but the confirmed challenge is still settling until 11s.
+      now = 10_001;
+      expect(holds.classifyingOn("tab-a")).toBe(true);
+      const woke = holds.changed();
+      holds.noteCleanDocument("tab-a", "shop.test");
+      await expect(pending).resolves.toBe("clean");
+      await woke;
+      received.done();
+      expect(holds.classifyingOn("tab-a")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

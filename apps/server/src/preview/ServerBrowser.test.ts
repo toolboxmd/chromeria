@@ -3461,6 +3461,44 @@ it.live(
         });
         expect(opened.title).toBe("Opened | Clean");
         expect(opened.siteHold).toBeUndefined();
+
+        // An agent cannot close a tab during the settle window to evade an interactive challenge.
+        const sawChallenge = Promise.withResolvers<void>();
+        yield* Effect.promise(() =>
+          context.route("https://interactive.test/**", (route) => {
+            sawChallenge.resolve();
+            return route.fulfill({
+              status: 403,
+              contentType: "text/html",
+              headers: { "cf-mitigated": "challenge", server: "cloudflare" },
+              body: "<title>Just a moment...</title>",
+            });
+          }),
+        );
+        const interactiveTab = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "open",
+          input: { reuseExistingTab: false, show: false },
+        });
+        const interactivePage = context.pages().at(-1)!;
+        yield* Effect.promise(() => interactivePage.goto("https://interactive.test/"));
+        yield* Effect.promise(() => sawChallenge.promise);
+        const interactiveTabId = PreviewTabId.make(interactiveTab.tabId!);
+        // Hold is not raised yet (still settling); close must wait and reject with antiBotChallenge.
+        const closedRefused = yield* Effect.flip(
+          broker.invoke<Record<string, never>>({
+            scope,
+            operation: "close",
+            input: {},
+            tabId: interactiveTabId,
+          }),
+        );
+        expect(closedRefused).toMatchObject({ reason: "antiBotChallenge" });
+        expect(
+          (yield* manager.list({ threadId: scope.thread.threadId })).sessions.find(
+            (each) => each.tabId === interactiveTabId,
+          )?.siteHold?.site,
+        ).toBe("interactive.test");
       }),
     ).pipe(Effect.provide(layer)),
 );

@@ -137,6 +137,7 @@ export class SiteHolds {
         if (!this.settling.delete(entry)) return;
         clearTimeout(timer);
         resolve(outcome);
+        this.notify();
       };
       const entry = { tabId, site, finish };
       this.settling.add(entry);
@@ -217,11 +218,14 @@ export class SiteHolds {
     );
   }
 
-  /** Whether a response a tab received is still being classified, not dismissed or lapsed. */
+  /** Whether a response a tab received is still being classified or settling, not dismissed or lapsed. */
   classifyingOn(tabId: string) {
-    return this.fencing().some(
-      (each) =>
-        each.tabId === tabId && !this.dismissed(each.scope, each.threadId, each.site, each.at),
+    return (
+      this.settlingOn(tabId) ||
+      this.fencing().some(
+        (each) =>
+          each.tabId === tabId && !this.dismissed(each.scope, each.threadId, each.site, each.at),
+      )
     );
   }
 
