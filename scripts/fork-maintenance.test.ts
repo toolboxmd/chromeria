@@ -18,7 +18,7 @@ function git(cwd: string, ...args: Array<string>): string {
 
 function writeMap(root: string, upstreamFiles = ["scripts/fork-upstream-edits.txt"], extra = {}) {
   const feature = {
-    id: "fixture",
+    id: "direction",
     purpose: "Protect the fixture capability.",
     issues: ["https://github.com/toolboxmd/t3code/issues/20"],
     prs: ["https://github.com/toolboxmd/t3code/pull/9"],
@@ -262,7 +262,7 @@ describe("fork feature ownership", () => {
     const root = makeFixture();
     const path = NodePath.join(root, "docs/fork-features.md");
     const original = NodeFS.readFileSync(path, "utf8");
-    NodeFS.appendFileSync(path, original.replace('"fixture"', '"second"'));
+    NodeFS.appendFileSync(path, original.replace('"direction"', '"second"'));
     expect(runCheck(root, "--base", baseOf(root)).output).toContain("found 2");
     NodeFS.writeFileSync(path, original + original);
     expect(runCheck(root, "--base", baseOf(root)).output).toContain("duplicate feature id");
@@ -355,7 +355,7 @@ describe("upstream overlap report", () => {
     const merged = baseOf(root);
     const report = overlap(root, base);
     expect(report).toContain("## second");
-    expect(report).toContain("## fixture");
+    expect(report).toContain("## direction");
     for (const sha of [renamed, side, merged]) expect(report).toContain(sha);
     expect(report).toContain("file: watched.txt");
   });
@@ -432,6 +432,19 @@ describe("fork consolidation", () => {
     const unowned = consolidate(root, "check", base, "HEAD");
     expect(unowned.status).toBe(1);
     expect(unowned.stderr).toContain("watched.txt: expected exactly one feature owner, found 0");
+    const registry = NodePath.join(root, "docs/fork-features.md");
+    let text = NodeFS.readFileSync(registry, "utf8");
+    for (const id of ["unordered-a", "unordered-b"]) {
+      writeMap(root, [], { id, newFiles: [`${id}.txt`], sharedFiles: [] });
+      text += NodeFS.readFileSync(registry, "utf8");
+    }
+    NodeFS.writeFileSync(registry, text);
+    git(root, "commit", "-qam", "unordered owners");
+    const unordered = consolidate(root, "check", base, "HEAD");
+    git(root, "reset", "-q", "--hard", "HEAD~1");
+    expect(unordered.status).toBe(1);
+    expect(unordered.stderr).toContain("unordered-a: missing dependency order");
+    expect(unordered.stderr).toContain("unordered-b: missing dependency order");
     const originalSource = baseOf(root);
     writeMap(root, undefined, { id: "direction", newFiles: ["docs/*", "watched.txt"] });
     git(root, "add", "-A");

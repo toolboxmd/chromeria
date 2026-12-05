@@ -124,7 +124,9 @@ function inventory(baseRef, sourceRef, registryRef = sourceRef) {
     .split("\0")
     .filter(Boolean);
   const groups = new Map(features.map((feature) => [feature.id, []]));
-  const failures = [];
+  const failures = features
+    .filter((feature) => !order.includes(feature.id))
+    .map((feature) => `${feature.id}: missing dependency order`);
   for (const path of paths) {
     const owners = features.filter((feature) =>
       [...feature.newFiles, ...feature.upstreamFiles].some((pattern) => matches(path, pattern)),
@@ -142,9 +144,6 @@ function inventory(baseRef, sourceRef, registryRef = sourceRef) {
 }
 
 function generate({ base, source, registry, paths, groups }) {
-  for (const owner of groups.keys()) {
-    if (!order.includes(owner)) throw new Error(`${owner}: missing dependency order`);
-  }
   const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "fork-consolidate-"));
   const env = { ...process.env, GIT_INDEX_FILE: NodePath.join(directory, "index") };
   const indexGit = (args, input) => git(args, { env, input });
