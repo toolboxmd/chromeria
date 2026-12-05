@@ -16950,6 +16950,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : yield* projectionStore
             .getThreadRecords(thread.id, ["messages", "nodes", "attempts"], {
               messageIds: queuedRuns.map((run) => run.userMessageId),
+              nodeIds: queuedRuns.flatMap((run) =>
+                run.rootNodeId === null ? [] : [run.rootNodeId],
+              ),
+              attemptIds: queuedRuns.flatMap((run) =>
+                run.activeAttemptId === null ? [] : [run.activeAttemptId],
+              ),
             })
             .pipe(
               Effect.mapError(
@@ -18169,6 +18175,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return interrupted.value;
     },
   );
+
+  // Reads the recent runs plus the continuation chain behind the latest one, not every run.
+  const recoveryStopRuns = Effect.fnUntraced(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "run.interrupt" }>,
+  ) {
+    const { thread, runs } = yield* loadProjectionForCommand(command, ["runs"], {
+      stopRunIds: [command.runId],
+    });
+    const chain = [...runs];
+    const seen = new Set<RunId>();
+    let run = latestExecutedRun(runs);
+    while (
+      run?.forkPrismContinuationSourceRunId !== undefined &&
+      run.forkPrismContinuationSourceRunId !== command.runId &&
+      !seen.has(run.id)
+    ) {
+      seen.add(run.id);
+      const sourceId = run.forkPrismContinuationSourceRunId;
+      const source =
+        chain.find((candidate) => candidate.id === sourceId) ??
+        (yield* projectionStore.getRun(command.threadId, sourceId).pipe(mapDispatchError(command)));
+      if (source === undefined) break;
+      if (!chain.includes(source)) chain.push(source);
+      run = source;
+    }
+    return { thread, runs: chain };
+  });
 
   const dispatchThreadStop = Effect.fn("Orchestrator.dispatchThreadStop")(function* (
     command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.stop" }>,
@@ -20395,8 +20428,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
           break;
         }
-        const projection = yield* loadProjectionForCommand(command, ["runs"]);
-        if (command.holdQueue === true && PrismRecovery.isRecoveryStop(projection, command.runId)) {
+        if (
+          command.holdQueue === true &&
+          PrismRecovery.isRecoveryStop(yield* recoveryStopRuns(command), command.runId)
+        ) {
           cancelUnsettledEffects = yield* dispatchThreadStop(
             { ...command, type: "thread.stop" },
             events,
