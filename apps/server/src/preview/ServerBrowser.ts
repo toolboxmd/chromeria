@@ -615,6 +615,7 @@ interface ServerTab {
     readonly site: string;
     readonly status: number;
     readonly generation: number;
+    navigated: boolean;
     committed: boolean;
   } | null;
   /** Where agent input last left the pointer, so the next move starts there. */
@@ -1931,6 +1932,7 @@ const make = Effect.gen(function* () {
       const commitCleanDocument = () => {
         if (
           tab.cleanDocument !== null &&
+          tab.cleanDocument.navigated &&
           tab.cleanDocument.generation === tab.navigationGeneration &&
           siteOf(page.url()) === tab.cleanDocument.site
         ) {
@@ -1955,7 +1957,16 @@ const make = Effect.gen(function* () {
           void isFileChooserCurrent(open.chooser).then((current) => {
             if (!current && tab.fileChooser?.chooser === open.chooser) closeFileChooser(tab);
           });
-        if (frame === page.mainFrame()) stopTabWatches(tab, "navigation");
+        if (frame === page.mainFrame()) {
+          stopTabWatches(tab, "navigation");
+          if (
+            tab.cleanDocument !== null &&
+            tab.cleanDocument.generation === tab.navigationGeneration &&
+            siteOf(frame.url()) === tab.cleanDocument.site
+          ) {
+            tab.cleanDocument.navigated = true;
+          }
+        }
         // Same-document navigations (SPA routes) fire no load event.
         if (frame === page.mainFrame() && !tab.loading) void reportLoaded(tab);
         if (!desktop) void recordFrameCopies(tab, frame);
@@ -2083,6 +2094,7 @@ const make = Effect.gen(function* () {
                 site,
                 status: document.status,
                 generation: challengeGeneration,
+                navigated: false,
                 committed: false,
               };
             }
@@ -2118,9 +2130,9 @@ const make = Effect.gen(function* () {
       page.on("popup", (popup) => void adoptPopup(tab, popup));
       const key = tabKey(tab.threadId, tab.tabId);
       if (closedPendingTabs.delete(key)) {
+        tab.closing = true;
+        siteHolds.cancelPending(tab.tabId);
         if (desktop) {
-          tab.closing = true;
-          siteHolds.cancelPending(tab.tabId);
           await unloadDesktopPage(page).catch(constVoid);
         }
         await control.close().catch(constVoid);
@@ -2132,6 +2144,8 @@ const make = Effect.gen(function* () {
       page.on("close", () => dropTab(tab, true));
       page.on("crash", () => void reopenCrashedTab(tab));
       if (page.isClosed()) {
+        tab.closing = true;
+        siteHolds.cancelPending(tab.tabId);
         await control.close().catch(constVoid);
         await page.close().catch(constVoid);
         if (isolatedContext) await context.close().catch(constVoid);
@@ -3358,9 +3372,10 @@ const make = Effect.gen(function* () {
         throw ServerBrowserPage.toOperationError(cause, timeout);
       });
     assertNavigationSucceeded(tab);
-    if (siteHolds.settlingOn(tab.tabId)) {
+    if (siteHolds.classifyingOn(tab.tabId)) {
+      const beforeSettleGen = tab.navigationGeneration;
       await classifiedBy(tab, Math.min(startedAt + timeout, deadlineMs), tab.page.url(), false);
-      if (tab.dialog?.type !== "auth") {
+      if (tab.navigationGeneration !== beforeSettleGen && tab.dialog?.type !== "auth") {
         await settleOnAuth(tab, ready).catch(constVoid);
       }
     }
@@ -4406,7 +4421,22 @@ const make = Effect.gen(function* () {
           message: "A human controls this tab.",
           reason: "humanControl",
         });
-      // Closing ends the tab's hold, so only the user may close a tab that holds its site.
+      // Closing ends the tab's hold, so only the user may close a tab that holds its site
+      // or is still classifying or settling a check that may raise a hold.
+      if (siteHolds.classifyingOn(tab.tabId)) {
+        await classifiedBy(tab, deadlineMs, tab.page.url());
+        await authorize();
+        if (tab.control.controller !== null)
+          throw new BrowserControlInterrupted({
+            message: "A human controls this tab.",
+            reason: "humanControl",
+          });
+      }
+      if (siteHolds.verdictPendingOn(tab.tabId))
+        throw new BrowserControlInterrupted({
+          message:
+            "The site's answer is still being checked for an anti-bot check. Try again shortly.",
+        });
       const [held] = siteHolds.heldBy(tab.tabId);
       if (held) throw siteHoldError(held[1]);
       stopTabWatches(tab, "closed");
@@ -4528,7 +4558,7 @@ const make = Effect.gen(function* () {
             Math.max(1, Math.floor(deadlineMs - performance.now())),
           ),
         });
-        if (siteHolds.settlingOn(tab.tabId)) {
+        if (siteHolds.classifyingOn(tab.tabId)) {
           await classifiedBy(tab, deadlineMs, tab.page.url(), false);
         }
         // A human may reserve control while navigation is in flight.
