@@ -2,19 +2,32 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
-const leases = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>();
+const ALL_PERMITS = Number.MAX_SAFE_INTEGER;
+const makeLease = () => ({
+  turnstile: Semaphore.makeUnsafe(1),
+  room: Semaphore.makeUnsafe(ALL_PERMITS),
+  prepare: Semaphore.makeUnsafe(1),
+  users: 0,
+});
+const leases = new Map<string, ReturnType<typeof makeLease>>();
 
-export const withWorkspaceLease = <A, E, R>(
+const withWorkspacePermits = <A, E, R>(
   cwd: string,
-  effect: Effect.Effect<A, E, R>,
+  permits: number,
+  use: (prepare: Semaphore.Semaphore) => Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> =>
   Effect.suspend(() => {
-    const lease = leases.get(cwd) ?? { semaphore: Semaphore.makeUnsafe(1), users: 0 };
+    const lease = leases.get(cwd) ?? makeLease();
     leases.set(cwd, lease);
     lease.users++;
-    return lease.semaphore.withPermit(effect).pipe(
+    return Effect.scopedWith((scope) =>
+      lease.turnstile
+        .withPermit(Scope.provide(scope)(lease.room.takeScoped(permits)))
+        .pipe(Effect.andThen(() => use(lease.prepare))),
+    ).pipe(
       Effect.ensuring(
         Effect.sync(() => {
           lease.users--;
@@ -23,6 +36,15 @@ export const withWorkspaceLease = <A, E, R>(
       ),
     );
   });
+
+export const withWorkspaceLease = <A, E, R>(cwd: string, effect: Effect.Effect<A, E, R>) =>
+  withWorkspacePermits(cwd, ALL_PERMITS, () => effect);
+
+// Starts can share a checkout, but only one may recreate it. Cleanup excludes both stages.
+export const withWorkspaceStartLease = <A, E, R>(
+  cwd: string,
+  use: (prepare: Semaphore.Semaphore) => Effect.Effect<A, E, R>,
+) => withWorkspacePermits(cwd, 1, use);
 
 // A restore rewrites files under its directory, so it must exclude provider
 // startup in any overlapping workspace: symlink aliases, parents, and children.
