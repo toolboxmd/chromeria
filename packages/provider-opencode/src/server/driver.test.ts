@@ -95,7 +95,7 @@ const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient, 
     displayName: undefined,
     environment: [],
     enabled,
-    usageAccess: Effect.succeed(true),
+    usageAccess: Effect.succeed("allowed"),
     config: { ...OpenCodeDriver.defaultConfig(), ...config },
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
 
@@ -461,6 +461,78 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       assert.deepStrictEqual(serverStarts, ["start"], "the OpenCode 2 adapter starts its server");
       const capabilities = yield* instance.orchestrationAdapter.getCapabilities();
       assert.isTrue(capabilities.sessions.supportsRuntimeModeSwitchInSession);
+    }),
+  );
+
+  it.effect("opens a bare OpenCode 2 session on a private server with stripped config", () =>
+    Effect.gen(function* () {
+      const started: Array<NodeJS.ProcessEnv> = [];
+      const runtime = {
+        ...openCode2Runtime,
+        startOpenCodeServerProcess: (input: { readonly environment?: NodeJS.ProcessEnv }) =>
+          Effect.sync(() => started.push(input.environment ?? {})).pipe(
+            Effect.andThen(reachedServer("start")),
+          ),
+      } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
+      const instance = yield* create({}, noHttp).pipe(
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+      );
+      const open = (runtimePolicy: { readonly bare?: { readonly additions: [] } }) =>
+        instance.orchestrationAdapter
+          .openSession({
+            threadId: ThreadId.make("thread-bare"),
+            providerSessionId: ProviderSessionId.make("session-bare"),
+            modelSelection: { instanceId: instance.instanceId, model: "opencode/big-pickle" },
+            runtimePolicy: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: null,
+              ...runtimePolicy,
+            },
+          })
+          .pipe(Effect.scoped, Effect.flip);
+
+      yield* open({ bare: { additions: [] } });
+      // Background catalog reads may start the shared server too.
+      const bare = started.splice(0).filter((environment) => environment.OPENCODE_CONFIG_CONTENT);
+      yield* open({});
+      assert.isNotEmpty(bare, "bare reaches a server instead of being refused");
+      assert.match(bare[0]!.XDG_CONFIG_HOME ?? "", /\/bare\/opencode-test\/opencode2\/xdg-config$/);
+      const config = JSON.parse(bare[0]!.OPENCODE_CONFIG_CONTENT ?? "{}");
+      assert.deepStrictEqual(config.agents, {
+        build: { system: "." },
+        plan: { system: "." },
+        title: { disabled: true },
+      });
+      assert.deepStrictEqual([config.instructions, config.plugins], [[], []]);
+      assert.isNotEmpty(started);
+      assert.isTrue(
+        started.every((environment) => environment.OPENCODE_CONFIG_CONTENT === undefined),
+        "normal sessions keep the shared server",
+      );
+    }),
+  );
+
+  it.effect("refuses a bare OpenCode 2 session on an external server", () =>
+    Effect.gen(function* () {
+      const instance = yield* create(
+        { serverUrl: "http://127.0.0.1:4096" },
+        replayOpenCodeServer(OPENCODE_2_RESPONSES, ""),
+      );
+      const error = yield* instance.orchestrationAdapter
+        .openSession({
+          threadId: ThreadId.make("thread-bare-external"),
+          providerSessionId: ProviderSessionId.make("session-bare-external"),
+          modelSelection: { instanceId: instance.instanceId, model: "opencode/big-pickle" },
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: null,
+            bare: { additions: [] },
+          },
+        })
+        .pipe(Effect.scoped, Effect.flip);
+      assert.include(String(error.cause), "cannot isolate an external serverUrl");
     }),
   );
 
@@ -1346,7 +1418,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       };
       const instance = yield* OpenCodeDriver.create({
         instanceId: ProviderInstanceId.make("opencode-usage-recovery"),
-        usageAccess: Effect.succeed(true),
+        usageAccess: Effect.succeed("allowed"),
         displayName: undefined,
         environment: [
           {
@@ -1434,8 +1506,12 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
   );
 
   it.effect.each([
-    { name: "reads Go usage from a stored key", usageAccess: true },
-    { name: "reads no Go key before usage access is allowed", usageAccess: false },
+    { name: "reads Go usage from a stored key", usageAccess: "allowed" as const },
+    { name: "prompts for usage access before it is answered", usageAccess: undefined },
+    {
+      name: "reports silent unsupported without prompting when usage access is denied",
+      usageAccess: "denied" as const,
+    },
   ])("$name when the local server has no Console workspace", ({ usageAccess }) =>
     Effect.gen(function* () {
       let goUsageReads = 0;
@@ -1507,8 +1583,14 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       yield* Deferred.await(usageStarted);
       yield* TestClock.adjust("5 seconds");
       const [snapshot] = Array.from(yield* Fiber.join(initial));
+      if (usageAccess === "denied") {
+        assert.strictEqual(snapshot?.usageLimits?.needsUsageAccess, undefined);
+        assert.deepStrictEqual(snapshot?.usageLimits?.unavailable, { reason: "unsupported" });
+        assert.strictEqual(goUsageReads, 0);
+        return;
+      }
       assert.strictEqual(snapshot?.usageLimits?.unavailable, undefined);
-      if (!usageAccess) {
+      if (usageAccess === undefined) {
         assert.strictEqual(snapshot?.usageLimits?.needsUsageAccess, true);
         assert.strictEqual(goUsageReads, 0);
         return;
