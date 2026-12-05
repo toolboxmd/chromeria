@@ -4637,6 +4637,110 @@ it.live("clearing a hold on a page still showing its check clears it", () =>
   ).pipe(Effect.provide(layer)),
 );
 
+it.live(
+  "a self-resolving Cloudflare JS challenge returns the clean page with no hold, while blocks still hold",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const chromiumBrowser = yield* Effect.acquireRelease(
+          Effect.promise(() => chromium.launch({ headless: true })),
+          (launched) => Effect.promise(() => launched.close()),
+        );
+        const context = yield* Effect.promise(() => chromiumBrowser.newContext());
+        let attempts = 0;
+        yield* Effect.promise(() =>
+          context.route("https://auto.test/**", (route) => {
+            attempts += 1;
+            if (attempts === 1) {
+              return route.fulfill({
+                status: 403,
+                contentType: "text/html",
+                headers: { "cf-mitigated": "challenge", server: "cloudflare" },
+                body: "<title>Just a moment...</title><script>location.reload()</script>",
+              });
+            }
+            return route.fulfill({
+              status: 200,
+              contentType: "text/html",
+              headers: { server: "cloudflare" },
+              body: "<title>Home | Clean</title><main>Latest Posts</main>",
+            });
+          }),
+        );
+        yield* Effect.promise(() =>
+          context.route("https://blocked.test/**", (route) =>
+            route.fulfill({
+              status: 403,
+              contentType: "text/html",
+              headers: { server: "cloudflare" },
+              body: `<div id="cf-error-details">Sorry, you have been blocked</div>`,
+            }),
+          ),
+        );
+        realContextOverride = context;
+        const { broker, tabId } = yield* ready;
+        const manager = yield* Manager.PreviewManager;
+
+        const clean = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "navigate",
+          input: { url: "https://auto.test/" },
+          tabId,
+        });
+        expect(clean.title).toBe("Home | Clean");
+        expect(clean.siteHold).toBeUndefined();
+        const status = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "status",
+          input: {},
+          tabId,
+        });
+        expect(status.siteHold).toBeUndefined();
+        const [session] = (yield* manager.list({ threadId: scope.thread.threadId })).sessions;
+        expect(session?.siteHold).toBeUndefined();
+
+        const blocked = yield* Effect.flip(
+          broker.invoke<PreviewAutomationStatus>({
+            scope,
+            operation: "navigate",
+            input: { url: "https://blocked.test/" },
+            tabId,
+          }),
+        );
+        expect(blocked).toMatchObject({ reason: "antiBotBlocked" });
+
+        // Also prove the fresh preview_open path with a self-resolving Cloudflare JS challenge.
+        let openAttempts = 0;
+        yield* Effect.promise(() =>
+          context.route("https://auto-open.test/**", (route) => {
+            openAttempts += 1;
+            if (openAttempts === 1) {
+              return route.fulfill({
+                status: 403,
+                contentType: "text/html",
+                headers: { "cf-mitigated": "challenge", server: "cloudflare" },
+                body: "<title>Just a moment...</title><script>location.reload()</script>",
+              });
+            }
+            return route.fulfill({
+              status: 200,
+              contentType: "text/html",
+              headers: { server: "cloudflare" },
+              body: "<title>Opened | Clean</title><main>Ready</main>",
+            });
+          }),
+        );
+        const opened = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "open",
+          input: { url: "https://auto-open.test/", reuseExistingTab: false, show: false },
+        });
+        expect(opened.title).toBe("Opened | Clean");
+        expect(opened.siteHold).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
 /** A main-document answer whose body the test finishes, so the server is still reading it. */
 const pendingDocument = (page: { mainFrame(): unknown }, url: string) => {
   const body = Promise.withResolvers<string>();

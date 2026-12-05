@@ -75,6 +75,11 @@ export interface HeldSite extends PreviewSiteHold {
   metAt: number;
 }
 
+export const maySelfResolveChallenge = (verdict: AntiBotVerdict): boolean =>
+  verdict.vendor === "cloudflare" && verdict.kind === "challenge";
+
+export type ChallengeSettleOutcome = "clean" | "hold" | "cancelled";
+
 /**
  * Site holds per browser scope (one cookie jar): one per site, kept in memory. A
  * restart forgets them, and the next challenge page creates the hold again.
@@ -82,15 +87,24 @@ export interface HeldSite extends PreviewSiteHold {
 // A response still being read holds actions and releases back for at most this long; it is
 // still classified afterwards, and a late verdict still raises the hold.
 const FENCE_MS = 10_000;
+// Cloudflare's non-interactive JS challenge reloads to a clean page within seconds; give
+// it a bounded window before raising a hold so interactive checks still stop and hand off.
+const CHALLENGE_SETTLE_MS = 6_000;
 
 export class SiteHolds {
   private readonly holds = new Map<string, Map<string, HeldSite>>();
   private readonly fenceMs: number;
   private readonly now: () => number;
+  private readonly challengeSettleMs: number;
 
-  constructor(fenceMs = FENCE_MS, now: () => number = Date.now) {
+  constructor(
+    fenceMs = FENCE_MS,
+    now: () => number = Date.now,
+    challengeSettleMs = CHALLENGE_SETTLE_MS,
+  ) {
     this.fenceMs = fenceMs;
     this.now = now;
+    this.challengeSettleMs = challengeSettleMs;
   }
   // Events are ordered by one counter, not the clock, so two in one millisecond keep their order.
   private sequence = 0;
@@ -107,6 +121,68 @@ export class SiteHolds {
     readonly since: number;
   }>();
   private readonly settled = new Set<() => void>();
+  private readonly settling = new Set<{
+    readonly tabId: string;
+    readonly site: string;
+    readonly finish: (outcome: ChallengeSettleOutcome) => void;
+  }>();
+
+  /**
+   * Waits up to `challengeSettleMs` for a self-resolving challenge on `(tabId, site)` to
+   * commit a clean main-frame document before raising a Site hold.
+   */
+  waitForChallengeSettle(tabId: string, site: string): Promise<ChallengeSettleOutcome> {
+    return new Promise((resolve) => {
+      const finish = (outcome: ChallengeSettleOutcome) => {
+        if (!this.settling.delete(entry)) return;
+        clearTimeout(timer);
+        resolve(outcome);
+      };
+      const entry = { tabId, site, finish };
+      this.settling.add(entry);
+      // @effect-diagnostics-next-line globalTimers:off -- Browser callbacks run outside the Effect runtime.
+      const timer = setTimeout(() => finish("hold"), this.challengeSettleMs);
+      timer.unref?.();
+    });
+  }
+
+  /** Whether a tab has a confirmed challenge waiting to see if it self-resolves. */
+  settlingOn(tabId: string): boolean {
+    for (const entry of this.settling) if (entry.tabId === tabId) return true;
+    return false;
+  }
+
+  /** Marks a verified clean main-frame document on `(tabId, site)`, resolving any pending settle. */
+  noteCleanDocument(tabId: string, site: string): boolean {
+    let resolved = false;
+    for (const entry of this.settling) {
+      if (entry.tabId === tabId && entry.site === site) {
+        entry.finish("clean");
+        resolved = true;
+      }
+    }
+    return resolved;
+  }
+
+  /** Escalates any pending challenge on `tabId` to a hold now (e.g. caller deadline expired). */
+  escalatePending(tabId: string): boolean {
+    let escalated = false;
+    for (const entry of this.settling) {
+      if (entry.tabId === tabId) {
+        entry.finish("hold");
+        escalated = true;
+      }
+    }
+    return escalated;
+  }
+
+  /** Cancels pending challenge settles on `tabId` (optionally scoped to `site`). */
+  cancelPending(tabId: string, site?: string): void {
+    for (const entry of this.settling) {
+      if (entry.tabId === tabId && (site === undefined || entry.site === site))
+        entry.finish("cancelled");
+    }
+  }
 
   /** A response that may be a check holds back every release on its site until it is classified. */
   receive(scope: string, threadId: string, site: string, tabId: string) {
@@ -221,6 +297,7 @@ export class SiteHolds {
     }
     if (sites.has(hold.site)) return false;
     sites.set(hold.site, hold);
+    this.cancelPending(hold.tabId, hold.site);
     return true;
   }
 
