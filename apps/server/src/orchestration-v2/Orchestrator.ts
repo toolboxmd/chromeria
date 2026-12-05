@@ -17391,15 +17391,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         captured.sessionTransition?.type === "replace"
           ? captured.sessionTransition.replacementProviderSessionId
           : undefined;
+      // A later turn of another run can share the provider thread, so read its running turns.
+      const { providerTurns: runningTurns } = yield* loadProjectionForCommand(
+        input.command,
+        ["providerTurns"],
+        { providerTurnThreadIds: [providerThread.id], providerTurnStatuses: ["running"] },
+      );
       if (
         (providerThread.providerSessionId !== captured.providerSessionId &&
           providerThread.providerSessionId !== replacementProviderSessionId) ||
-        input.projection.providerTurns.some(
-          (other) =>
-            other.providerThreadId === providerThread.id &&
-            other.status === "running" &&
-            other.ordinal > turn.ordinal &&
-            other.runAttemptId !== attempt.id,
+        runningTurns.some(
+          (other) => other.ordinal > turn.ordinal && other.runAttemptId !== attempt.id,
         )
       ) {
         return yield* new OrchestratorDispatchError({

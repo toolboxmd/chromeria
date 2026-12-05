@@ -41,6 +41,7 @@ import { RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -64,6 +65,7 @@ import {
   type ProviderAdapterV2Event,
   type ProviderAdapterV2SessionRuntime,
 } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -2068,6 +2070,80 @@ it.effect("restarts the turn for an image when native steering takes text only",
           feedbackStatus: "sent",
           nodeId: card.nodeId,
         });
+      }).pipe(Effect.provide(layer));
+    }),
+  ),
+);
+
+it.effect("refuses Stop when another run's later turn is running before a restart lands", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+        "stop-restart-target-moved",
+        true,
+        undefined,
+        { supportsActiveSteering: false },
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = yield* startFirstTurn;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("restart"),
+          threadId,
+          messageId: MessageId.make("message:restart"),
+          text: "restart",
+          attachments: [],
+          modelSelection: runSelection,
+          dispatchMode: { type: "steer_active", targetRunId: started[0]!.runId },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        // The restart is still pending, so the first attempt's turn is the captured target.
+        const before = yield* orchestrator.getThreadProjection(threadId);
+        const captured = before.providerTurns[0]!;
+        assert.equal(captured.status, "running");
+        assert.notEqual(before.runs[0]?.activeAttemptId, captured.runAttemptId);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("other"),
+          threadId,
+          messageId: MessageId.make("message:other"),
+          text: "other",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const other = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        const now = yield* DateTime.now;
+        yield* projections.apply({
+          id: EventId.make("event:stop-restart-target-moved:other-turn"),
+          type: "provider-turn.updated",
+          threadId,
+          runId: other.id,
+          occurredAt: now,
+          payload: {
+            ...captured,
+            id: ProviderTurnId.make("provider-turn:other"),
+            runAttemptId: RunAttemptId.make("attempt:other"),
+            nativeTurnRef: { ...captured.nativeTurnRef!, nativeId: "native:other" },
+            ordinal: captured.ordinal + 1,
+            startedAt: now,
+          },
+        });
+        const stop = yield* Effect.exit(
+          orchestrator.dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make("stop"),
+            threadId,
+            runId: started[0]!.runId,
+            holdQueue: true,
+          }),
+        );
+        assert.isTrue(Exit.isFailure(stop));
+        assert.include(String(stop), "The captured restart target changed before Stop.");
       }).pipe(Effect.provide(layer));
     }),
   ),

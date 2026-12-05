@@ -449,6 +449,7 @@ export interface ProjectionRecordFilter {
   /** Keeps the run `latestExecutedRun` picks even when `runStatuses` excludes it. Ignores `includeLatestRun`. */
   readonly includeLatestExecutedRun?: true;
   readonly providerTurnThreadIds?: ReadonlyArray<ProviderThreadId>;
+  readonly providerTurnStatuses?: ReadonlyArray<OrchestrationV2ProviderTurn["status"]>;
   /** Keeps the highest-ordinal turn of the selected provider thread. */
   readonly latestProviderTurnOnly?: true;
   /** Only the provider turn whose token usage was updated last. */
@@ -5007,6 +5008,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               }
               ${filter?.providerTurnAttemptIds === undefined ? sql`` : sql`AND run_attempt_id IN (SELECT value FROM json_each(${encodeIdList(filter.providerTurnAttemptIds)}))`}
               ${filter?.providerTurnThreadIds === undefined ? sql`` : sql`AND provider_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.providerTurnThreadIds)}))`}
+              ${filter?.providerTurnStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.providerTurnStatuses)}))`}
               ${
                 filter?.latestProviderTurnUsageOnly === true
                   ? sql`AND json_extract(payload_json, '$.tokenUsage') IS NOT NULL
@@ -12074,7 +12076,9 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
                 (row.runAttemptId !== null &&
                   filter.providerTurnAttemptIds.includes(row.runAttemptId))) &&
               (filter?.providerTurnThreadIds === undefined ||
-                filter.providerTurnThreadIds.includes(row.providerThreadId)),
+                filter.providerTurnThreadIds.includes(row.providerThreadId)) &&
+              (filter?.providerTurnStatuses === undefined ||
+                filter.providerTurnStatuses.includes(row.status)),
           );
           const selected = {
             ...projection,
