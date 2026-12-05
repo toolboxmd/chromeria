@@ -134,7 +134,13 @@ import {
 import { PageWatchStore } from "./PageWatchStore.ts";
 import { installPageWatch } from "./ServerBrowserWatch.ts";
 import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
-import { classifyAntiBotPage, siteOf, SiteHolds, type HeldSite } from "./SiteHold.ts";
+import {
+  classifyAntiBotPage,
+  maySelfResolveChallenge,
+  siteOf,
+  SiteHolds,
+  type HeldSite,
+} from "./SiteHold.ts";
 import { livePacing, pageClass, SiteActionGate, type Point } from "./HumanInput.ts";
 import { installPdfDocumentNavigation, isPdfAssetUrl } from "./PdfDocumentNavigation.ts";
 
@@ -604,6 +610,14 @@ interface ServerTab {
   agentOperating: boolean;
   /** Classification of the latest error document, so an action can report the hold it caused. */
   siteHoldCheck: Promise<void>;
+  /** Latest clean 2xx main-frame document on this tab, used to settle self-resolving challenges. */
+  cleanDocument: {
+    readonly site: string;
+    readonly status: number;
+    readonly generation: number;
+    navigated: boolean;
+    committed: boolean;
+  } | null;
   /** Where agent input last left the pointer, so the next move starts there. */
   pointerAt: Point;
   fileChooserIntercepted: boolean;
@@ -1587,6 +1601,7 @@ const make = Effect.gen(function* () {
           const pending = unloadingTabs.get(tab);
           if (pending) return pending;
           tab.closing = true;
+          siteHolds.cancelPending(tab.tabId);
           const unloading = unloadDesktopPage(tab.page);
           unloadingTabs.set(tab, unloading);
           return unloading;
@@ -1601,6 +1616,7 @@ const make = Effect.gen(function* () {
     if (tabs.get(key) !== tab) return;
     tabs.delete(key);
     tab.closing = true;
+    siteHolds.cancelPending(tab.tabId);
     tab.viewerAttached?.resolve();
     clearAbortedNavigation(tab);
     // A desktop page outlives the connection unless its session closed with it.
@@ -1768,6 +1784,7 @@ const make = Effect.gen(function* () {
         control,
         agentOperating: false,
         siteHoldCheck: Promise.resolve(),
+        cleanDocument: null,
         pointerAt: { x: 0, y: 0 },
         fileChooserIntercepted: false,
         onFileChooser: (chooser) => {
@@ -1912,9 +1929,22 @@ const make = Effect.gen(function* () {
           title: "",
         });
       });
+      const commitCleanDocument = () => {
+        if (
+          tab.cleanDocument !== null &&
+          tab.cleanDocument.navigated &&
+          tab.cleanDocument.generation === tab.navigationGeneration &&
+          siteOf(page.url()) === tab.cleanDocument.site
+        ) {
+          tab.cleanDocument.committed = true;
+          siteHolds.noteCleanDocument(tab.tabId, tab.cleanDocument.site);
+        }
+      };
+      page.on("domcontentloaded", commitCleanDocument);
       page.on("load", () => {
         tab.pendingInitialRequestUrl = null;
         tab.loading = false;
+        commitCleanDocument();
         void reportLoaded(tab);
       });
       // frameNavigated is cross-document only; a select's handle dies with its document.
@@ -1927,7 +1957,16 @@ const make = Effect.gen(function* () {
           void isFileChooserCurrent(open.chooser).then((current) => {
             if (!current && tab.fileChooser?.chooser === open.chooser) closeFileChooser(tab);
           });
-        if (frame === page.mainFrame()) stopTabWatches(tab, "navigation");
+        if (frame === page.mainFrame()) {
+          stopTabWatches(tab, "navigation");
+          if (
+            tab.cleanDocument !== null &&
+            tab.cleanDocument.generation === tab.navigationGeneration &&
+            siteOf(frame.url()) === tab.cleanDocument.site
+          ) {
+            tab.cleanDocument.navigated = true;
+          }
+        }
         // Same-document navigations (SPA routes) fire no load event.
         if (frame === page.mainFrame() && !tab.loading) void reportLoaded(tab);
         if (!desktop) void recordFrameCopies(tab, frame);
@@ -2013,20 +2052,52 @@ const make = Effect.gen(function* () {
             status: response.status(),
             headers: response.headers(),
           };
+          const challengeGeneration =
+            navigationGenerations.get(response.request()) ?? tab.navigationGeneration;
           if (document.status >= 400 || document.headers["cf-mitigated"] !== undefined) {
+            tab.cleanDocument = null;
             const classified = suspectCheck(tab, response.url());
             // Cloudflare's header alone decides a challenge, so its body is not waited for.
             const decided = document.headers["cf-mitigated"] === "challenge";
             tab.siteHoldCheck = Promise.all([
               tab.siteHoldCheck,
               (decided ? Promise.resolve("") : response.text().catch(() => ""))
-                .then((html) => {
+                .then(async (html) => {
                   const verdict = classifyAntiBotPage({ ...document, html });
-                  if (verdict) return raiseSiteHold(tab, verdict, response.url(), classified.at);
+                  if (!verdict) return;
+                  const site = siteOf(response.url());
+                  if (
+                    site !== undefined &&
+                    maySelfResolveChallenge(verdict) &&
+                    !tab.closing &&
+                    siteHolds.covering(siteHoldScope(tab), tab.threadId, site).length === 0
+                  ) {
+                    if (
+                      tab.cleanDocument?.committed &&
+                      tab.cleanDocument.site === site &&
+                      tab.cleanDocument.generation > challengeGeneration
+                    ) {
+                      return;
+                    }
+                    const outcome = await siteHolds.waitForChallengeSettle(tab.tabId, site);
+                    if (outcome !== "hold") return;
+                  }
+                  return raiseSiteHold(tab, verdict, response.url(), classified.at);
                 })
                 .catch(constVoid)
                 .finally(classified.done),
             ]).then(constVoid);
+          } else if (document.status >= 200 && document.status < 300 && document.status !== 204) {
+            const site = siteOf(response.url());
+            if (site !== undefined) {
+              tab.cleanDocument = {
+                site,
+                status: document.status,
+                generation: challengeGeneration,
+                navigated: false,
+                committed: false,
+              };
+            }
           }
         }
       });
@@ -2059,8 +2130,9 @@ const make = Effect.gen(function* () {
       page.on("popup", (popup) => void adoptPopup(tab, popup));
       const key = tabKey(tab.threadId, tab.tabId);
       if (closedPendingTabs.delete(key)) {
+        tab.closing = true;
+        siteHolds.cancelPending(tab.tabId);
         if (desktop) {
-          tab.closing = true;
           await unloadDesktopPage(page).catch(constVoid);
         }
         await control.close().catch(constVoid);
@@ -2072,6 +2144,8 @@ const make = Effect.gen(function* () {
       page.on("close", () => dropTab(tab, true));
       page.on("crash", () => void reopenCrashedTab(tab));
       if (page.isClosed()) {
+        tab.closing = true;
+        siteHolds.cancelPending(tab.tabId);
         await control.close().catch(constVoid);
         await page.close().catch(constVoid);
         if (isolatedContext) await context.close().catch(constVoid);
@@ -3298,6 +3372,13 @@ const make = Effect.gen(function* () {
         throw ServerBrowserPage.toOperationError(cause, timeout);
       });
     assertNavigationSucceeded(tab);
+    if (siteHolds.classifyingOn(tab.tabId)) {
+      const beforeSettleGen = tab.navigationGeneration;
+      await classifiedBy(tab, Math.min(startedAt + timeout, deadlineMs), tab.page.url(), false);
+      if (tab.navigationGeneration !== beforeSettleGen && tab.dialog?.type !== "auth") {
+        await settleOnAuth(tab, ready).catch(constVoid);
+      }
+    }
   };
 
   const withCaptureLock = <A>(tab: ServerTab, operation: () => Promise<A>): Promise<A> => {
@@ -3746,7 +3827,20 @@ const make = Effect.gen(function* () {
           throw new DOMException("This browser request expired.", "TimeoutError");
         return;
       }
-      if (left <= 0 && !beforeSend) return;
+      if (left <= 0 && !beforeSend) {
+        if (siteHolds.escalatePending(tab.tabId)) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            tab.siteHoldCheck,
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, 1_000);
+            }),
+          ]).finally(() => clearTimeout(timer));
+          const escalated = siteHoldOf(tab, url);
+          if (escalated) throw siteHoldError(escalated);
+        }
+        return;
+      }
       if (left <= 0)
         throw new BrowserControlInterrupted({
           message:
@@ -4327,7 +4421,22 @@ const make = Effect.gen(function* () {
           message: "A human controls this tab.",
           reason: "humanControl",
         });
-      // Closing ends the tab's hold, so only the user may close a tab that holds its site.
+      // Closing ends the tab's hold, so only the user may close a tab that holds its site
+      // or is still classifying or settling a check that may raise a hold.
+      if (siteHolds.classifyingOn(tab.tabId)) {
+        await classifiedBy(tab, deadlineMs, tab.page.url());
+        await authorize();
+        if (tab.control.controller !== null)
+          throw new BrowserControlInterrupted({
+            message: "A human controls this tab.",
+            reason: "humanControl",
+          });
+      }
+      if (siteHolds.verdictPendingOn(tab.tabId))
+        throw new BrowserControlInterrupted({
+          message:
+            "The site's answer is still being checked for an anti-bot check. Try again shortly.",
+        });
       const [held] = siteHolds.heldBy(tab.tabId);
       if (held) throw siteHoldError(held[1]);
       stopTabWatches(tab, "closed");
@@ -4449,6 +4558,9 @@ const make = Effect.gen(function* () {
             Math.max(1, Math.floor(deadlineMs - performance.now())),
           ),
         });
+        if (siteHolds.classifyingOn(tab.tabId)) {
+          await classifiedBy(tab, deadlineMs, tab.page.url(), false);
+        }
         // A human may reserve control while navigation is in flight.
         if (!tab.control.agentCanActNow(request.agentSessionId!))
           throw new BrowserControlInterrupted({
@@ -4472,7 +4584,11 @@ const make = Effect.gen(function* () {
           profileId: read.profileId,
           generation: tab.control.generation,
           finalUrl: tab.page.url(),
-          httpStatus: response?.status() ?? null,
+          httpStatus:
+            tab.cleanDocument?.committed &&
+            tab.cleanDocument.generation === tab.navigationGeneration
+              ? tab.cleanDocument.status
+              : (response?.status() ?? null),
           html,
         };
       }
