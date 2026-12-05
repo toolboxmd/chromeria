@@ -3165,6 +3165,74 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 
+  it.effect(
+    "Stop cancels descendant starts through a deleted parent, not a non-subagent child",
+    () =>
+      Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const now = yield* DateTime.now;
+        const rootId = ThreadId.make("thread:stop-tree:root");
+        const child = (id: string, parentThreadId: ThreadId, subagent = true) => ({
+          ...makeThread(ThreadId.make(id), now),
+          lineage: {
+            parentThreadId,
+            rootThreadId: rootId,
+            relationshipToParent: subagent ? ("subagent" as const) : null,
+          },
+        });
+        const deletedChild = { ...child("thread:stop-tree:deleted", rootId), deletedAt: now };
+        const grandchild = child("thread:stop-tree:grandchild", deletedChild.id);
+        const forked = child("thread:stop-tree:forked", rootId, false);
+        yield* sink.write({
+          events: [makeThread(rootId, now), deletedChild, grandchild, forked].map((thread) =>
+            threadCreatedEvent({ id: `event:${thread.id}`, thread, now }),
+          ),
+        });
+        const commandId = CommandId.make("command:stop-tree:start");
+        yield* outbox.enqueue(
+          [grandchild, forked].map((thread) => ({
+            id: `effect:${thread.id}:start`,
+            commandId,
+            threadId: thread.id,
+            request: {
+              type: "provider-turn.start" as const,
+              runId: RunId.make(`run:${thread.id}`),
+            },
+          })),
+        );
+        const stopId = CommandId.make("command:stop-tree:stop");
+        yield* sink.commitCommand({
+          commandId: stopId,
+          threadId: rootId,
+          commandType: "thread.stop",
+          acceptedAt: now,
+          events: [
+            {
+              ...threadCreatedEvent({
+                id: "event:stop-tree:stop",
+                thread: { ...makeThread(rootId, now), forkRetirement: { token: stopId } },
+                now,
+              }),
+              type: "thread.metadata-updated",
+            },
+          ],
+          effects: [],
+          cancelUnsettledEffects: {
+            effectTypes: ["provider-turn.start", "provider-turn.restart"],
+            reason: "Stop",
+            includeSubagentDescendants: true,
+          },
+        });
+        const status = (thread: OrchestrationV2AppThread) =>
+          outbox
+            .get(`effect:${thread.id}:start`)
+            .pipe(Effect.map((s) => Option.getOrThrow(s).status));
+        assert.equal(yield* status(grandchild), "cancelled");
+        assert.equal(yield* status(forked), "pending");
+      }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
   it.effect("checks the ancestor retirement token in the child admission transaction", () =>
     Effect.gen(function* () {
       const sink = yield* EventSink.EventSinkV2;

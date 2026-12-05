@@ -44,7 +44,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
-import { readStopDescendants } from "../childThreads/stopDescendants.ts";
+import { readStopDescendantIds } from "../childThreads/stopDescendants.ts";
 import type { RestartCutReason } from "@t3tools/shared/restartCut";
 import { ForkCommitGuardRejected, type ForkCommitPlan } from "../childThreads/ForkCommitPlan.ts";
 
@@ -1219,24 +1219,10 @@ const layerBase: Layer.Layer<
             const threadIds = [
               input.threadId,
               ...(input.cancelUnsettledEffects.includeSubagentDescendants
-                ? yield* readStopDescendants(
-                    input.threadId,
-                    yield* projectionStore
-                      .getShellSnapshot()
-                      .pipe(
-                        Effect.map((snapshot) => [
-                          ...snapshot.threads,
-                          ...snapshot.archivedThreads,
-                        ]),
-                      ),
-                    (id) =>
-                      projectionStore.getThread(id).pipe(
-                        Effect.asSome,
-                        Effect.catchTags({
-                          ProjectionStoreThreadNotFoundError: () => Effect.succeedNone,
-                        }),
-                      ),
-                  ).pipe(Effect.map((ids) => ids.filter((id) => stoppable?.has(id) ?? true)))
+                ? yield* readStopDescendantIds(input.threadId).pipe(
+                    Effect.provideService(SqlClient.SqlClient, sql),
+                    Effect.map((ids) => ids.filter((id) => stoppable?.has(id) ?? true)),
+                  )
                 : []),
             ];
             for (const threadId of threadIds) {
