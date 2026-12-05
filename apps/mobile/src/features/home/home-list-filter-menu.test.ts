@@ -44,6 +44,8 @@ it("filters to an environment whose ID is all instead of resetting on Android", 
     selectedProjectKey: null,
     onEnvironmentChange: (environmentId) => changes.push(environmentId),
     onProjectChange: () => {},
+    threadSortOrder: "updated_at",
+    onThreadSortOrderChange: () => {},
   });
   findAppBarMenuItem(items, "environment:all")?.onPress();
   expect(changes).toEqual(["all"]);
