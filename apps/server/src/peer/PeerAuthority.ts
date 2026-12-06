@@ -1032,7 +1032,7 @@ const make = Effect.gen(function* () {
     thread: OrchestrationV2ThreadShell,
     retained: RetainedSchedule,
   ) {
-    if (record.originRunId === null || thread.archivedAt !== null) return false;
+    if (record.originRunId === null) return false;
     if (!(yield* hasLiveRetainedScheduleObligation(record, retained))) return false;
     const retired = yield* isThreadRetired(thread.id).pipe(
       Effect.provideService(ProjectionStore.ProjectionStoreV2, threads),
