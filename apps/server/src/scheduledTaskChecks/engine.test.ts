@@ -380,7 +380,7 @@ it.effect("reports a dispatched but unchecked run as running, never as succeeded
     yield* h.fire("scheduled");
     const state = yield* h.state();
     assert.deepEqual(checkedRunStatus(state), { status: "running", error: null });
-    assert.equal(outcomeCheckSummary(state).run?.stage, "running");
+    assert.equal(outcomeCheckSummary(state)?.run?.stage, "running");
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
@@ -401,7 +401,7 @@ it.effect(
       yield* exhaust(h);
       const stuck = yield* h.state();
       assert.equal(stuck.runs[0]?.stage, "needs-you");
-      assert.isTrue(outcomeCheckSummary(stuck).run?.resumable === true);
+      assert.isTrue(outcomeCheckSummary(stuck)?.run?.resumable === true);
       assert.equal(checkedRunStatus(stuck)?.status, "failed");
       // Scheduled fires still skip; only Run now resumes, in the same run and thread.
       assert.equal((yield* h.decide("scheduled", NOW + 99_000_000))._tag, "skip");
@@ -574,6 +574,32 @@ it.effect("a Prism pick selects the model of a new thread only and prefixes its 
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect("a role needs no outcome check, until the task gets one", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(NOW);
+    const h = yield* harness({ role: "picked-model" });
+    for (const half of [{ checkCommand: "check" }, { checkReason: "outcome" }]) {
+      const refused = yield* Effect.flip(h.save({ ...half, role: "computer-use" }));
+      assert.include(refused.message, "both checkCommand and checkReason");
+    }
+    yield* h.save({ role: "computer-use" });
+    const launched = task({ threadId: null });
+    assert.deepEqual(yield* h.decide("scheduled", NOW, launched), {
+      _tag: "upstream",
+      role: { modelSelection: { ...selection, model: "picked-model" }, kitText: "KIT" },
+    });
+    assert.deepEqual((yield* h.state()).runs, []);
+    // Its first check is tested like any new one, and judges the runs after it.
+    h.pass(true);
+    const check = { checkCommand: "check", checkReason: "outcome" };
+    assert.include((yield* Effect.flip(h.save(check))).message, "already passes");
+    h.pass(false);
+    yield* h.save(check);
+    assert.equal((yield* h.decide("manual", NOW + 1, launched))._tag, "fork");
+    assert.equal((yield* h.state()).runs[0]?.checkVersion, 1);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("a ui-lane task cannot post into a bound thread, whose model is not the ui kit's", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
@@ -586,11 +612,14 @@ it.effect("a ui-lane task cannot post into a bound thread, whose model is not th
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("a ui-lane task without a role runs as a worker, so Prism places it", () =>
+it.effect("a ui-lane or unchecked task without a role runs as a worker, so Prism places it", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
     const created = yield* harness();
     yield* created.save({ checkCommand: "check", checkReason: "outcome", lane: "ui" }, null, null);
+    assert.equal((yield* created.state()).role, "worker");
+    yield* created.runs.removeTask(taskId, null, Effect.void);
+    yield* created.save({ lane: "hard" }, null, null);
     assert.equal((yield* created.state()).role, "worker");
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -1056,7 +1085,7 @@ it.effect("imported runs stay inert history and Run now starts a new run", () =>
       lastSuccessfulRunId: null,
     };
     yield* writeCheckState(null, imported);
-    const summary = outcomeCheckSummary(yield* h.state());
+    const summary = outcomeCheckSummary(yield* h.state())!;
     assert.isTrue(summary.run?.imported === true);
     assert.isFalse(summary.run?.resumable === true);
     assert.equal(checkedRunStatus(yield* h.state())?.status, "failed");

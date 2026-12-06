@@ -805,7 +805,12 @@ const decoratedLayer = Layer.effect(
               "Webhook tasks cannot have an outcome check, a Prism role or a shell command.",
               input.id,
             );
-          if (state?.lane === "ui" && (input.threadId ?? null) !== null)
+          // Its first run can bind it to the thread that run launched on a ui Color.
+          if (
+            state?.lane === "ui" &&
+            (input.threadId ?? null) !== null &&
+            input.threadId !== existing?.threadId
+          )
             return yield* refused(
               "A ui lane task must launch its own thread on the ui lane's Colors, so it cannot be bound to a thread.",
               input.id,

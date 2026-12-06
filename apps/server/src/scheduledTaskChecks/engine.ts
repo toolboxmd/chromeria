@@ -50,6 +50,7 @@ import {
   consumeSlot,
   deleteCheckState,
   isCurrentTask,
+  postponeRefusedFire,
   readCheckState,
   writeCheckState,
 } from "./store.ts";
@@ -161,6 +162,9 @@ export interface CheckedRunDeps {
   ) => Effect.Effect<ReportFence, ScheduledTaskCheckError, SqlClient.SqlClient>;
   readonly changed: Effect.Effect<void>;
 }
+
+/** How long a scheduled fire waits after Prism could not place its role. */
+const REFUSED_FIRE_RETRY_MS = 300_000;
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const upstreamDecision: ScheduledTaskDispatchDecision = { _tag: "upstream" };
@@ -591,7 +595,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
       manualRequestId === undefined ? `${task.id}:${slot}` : `${task.id}:manual:${manualRequestId}`,
     ...(manualRequestId === undefined ? {} : { manualRequestId }),
     slot,
-    checkVersion: state.kind === "agent" ? activeCheck(state).version : null,
+    checkVersion: activeCheck(state)?.version ?? null,
     threadId:
       state.kind === "agent"
         ? (task.threadId ??
@@ -648,6 +652,23 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
             });
             const state = yield* readCheckState(task.id);
             if (state === null) return upstreamDecision;
+            // Nothing judges a role task without a check, so it runs as a plain task in its role.
+            if (state.kind === "agent" && activeCheck(state) === undefined) {
+              const role = yield* deps
+                .role(state, task, task.threadId === null)
+                .pipe(
+                  Effect.tapError((error) =>
+                    trigger === "scheduled"
+                      ? postponeRefusedFire(
+                          task,
+                          error.message,
+                          iso(DateTime.toEpochMillis(input.startedAt) + REFUSED_FIRE_RETRY_MS),
+                        ).pipe(Effect.andThen(deps.changed))
+                      : Effect.void,
+                  ),
+                );
+              return { _tag: "upstream" as const, role: role ?? undefined };
+            }
             // A retry observes its original admitted job. It never resumes a
             // different needs-you run or starts another command/provider action.
             if (input.manualRequestId !== undefined) {
@@ -978,7 +999,8 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     if (checkFields && commandField)
       return yield* fail("A command task runs a shell command and has no outcome check or role.");
     // A post keeps its thread's model, so only a task that launches can honor the ui lane.
-    if ((fields.lane ?? state?.lane) === "ui" && input.threadId !== null)
+    // Binding a task already on the lane is refused by `upsert`, which knows its current thread.
+    if (fields.lane === "ui" && state?.lane !== "ui" && input.threadId !== null)
       return yield* fail(
         "A ui lane task must launch its own thread on the ui lane's Colors. Set bindToCurrentThread to false.",
       );
@@ -1005,9 +1027,11 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
       }
       if (fields.revertCheckVersion !== undefined)
         return yield* fail("This task has no outcome check to revert.");
-      if (fields.checkCommand === undefined || fields.checkReason === undefined)
+      const { checkCommand, checkReason } = fields;
+      if ((checkCommand === undefined) !== (checkReason === undefined))
         return yield* fail("An outcome check needs both checkCommand and checkReason.");
-      if (!creationChecked)
+      const unchecked = checkCommand === undefined || checkReason === undefined;
+      if (!unchecked && !creationChecked)
         return yield* fail("The creation-time check has no matching live admission.");
       const stored = yield* writeCheckState(null, {
         version: 1,
@@ -1015,18 +1039,20 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
         revision: 0,
         kind: "agent",
         command: null,
-        role: fields.role ?? (fields.lane === "ui" ? "worker" : null),
+        role: fields.role ?? (unchecked || fields.lane === "ui" ? "worker" : null),
         lane: fields.lane ?? null,
-        checks: [
-          {
-            version: 1,
-            command: fields.checkCommand,
-            actor: input.actor,
-            reason: fields.checkReason,
-            createdAt: iso(now),
-            revertedFrom: null,
-          },
-        ],
+        checks: unchecked
+          ? []
+          : [
+              {
+                version: 1,
+                command: checkCommand,
+                actor: input.actor,
+                reason: checkReason,
+                createdAt: iso(now),
+                revertedFrom: null,
+              },
+            ],
         runs: [],
         failureStreak: 0,
         lastError: null,
@@ -1060,7 +1086,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
       checks = [
         ...checks,
         {
-          version: activeCheck(state).version + 1,
+          version: (activeCheck(state)?.version ?? 0) + 1,
           command,
           actor: input.actor,
           reason: fields.checkReason,
@@ -1085,7 +1111,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     let creationChecked = false;
     const fields = input.fields;
     if (
-      state === null &&
+      (state === null || (state.kind === "agent" && activeCheck(state) === undefined)) &&
       fields.command === undefined &&
       input.schedule.type !== "webhook" &&
       fields.revertCheckVersion === undefined &&
