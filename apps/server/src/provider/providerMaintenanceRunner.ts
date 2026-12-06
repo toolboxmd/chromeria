@@ -10,6 +10,7 @@ import {
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -43,6 +44,7 @@ const isServerProviderUpdateError = Schema.is(ServerProviderUpdateError);
 const UPDATE_OUTPUT_MAX_BYTES = 10_000;
 // Sample installer output because every progress update resends the provider list to all clients.
 const UPDATE_PROGRESS_INTERVAL = Duration.seconds(1);
+const UPDATE_OVERDUE_NS = Duration.toNanosUnsafe("30 minutes");
 const UPDATE_PROGRESS_MAX_LENGTH = 200;
 // An installer may write for minutes without a line ending; only its tail matters.
 const UPDATE_PARTIAL_LINE_MAX_LENGTH = 4_096;
@@ -136,11 +138,20 @@ const runProviderMaintenanceCommandWithSpawner = Effect.fn("ProviderMaintenanceR
         const pendingProgress = yield* Ref.make<string | null>(null);
         const onProgress = input.onProgress;
         if (onProgress) {
-          yield* Ref.getAndSet(pendingProgress, null).pipe(
-            Effect.flatMap((line) => (line === null ? Effect.void : onProgress(line))),
-            Effect.repeat(Schedule.spaced(UPDATE_PROGRESS_INTERVAL)),
-            Effect.forkScoped,
-          );
+          const started = yield* Clock.monotonicTimeNanos;
+          let reportedOverdue = false;
+          yield* Effect.gen(function* () {
+            const line = yield* Ref.getAndSet(pendingProgress, null);
+            const overdue = (yield* Clock.monotonicTimeNanos) - started >= UPDATE_OVERDUE_NS;
+            if (overdue && (!reportedOverdue || line !== null)) {
+              reportedOverdue = true;
+              yield* onProgress(
+                `Provider update is overdue. The installer is still running.${line ? ` ${line}` : ""}`,
+              );
+            } else if (line !== null) {
+              yield* onProgress(line);
+            }
+          }).pipe(Effect.repeat(Schedule.spaced(UPDATE_PROGRESS_INTERVAL)), Effect.forkScoped);
         }
         const trackProgress = <E>(stream: Stream.Stream<Uint8Array, E>) => {
           if (!onProgress) {
