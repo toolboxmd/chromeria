@@ -35,6 +35,14 @@ export type KeepWarmThread = WightThread &
 const PING_RETRY_MS = 60_000;
 /** A bound scheduled run warms its thread once it is within this window. */
 export const SCHEDULED_RUN_KEEP_WARM_WINDOW_MS = 12 * 60 * 60_000;
+/** Claude's 1-hour prompt cache expires after this; pinging a cold thread costs more than skipping. */
+const CLAUDE_CACHE_TTL_MS = 60 * 60_000;
+
+const scheduledCacheCold = (thread: KeepWarmThread | undefined, now: number): boolean => {
+  if (thread?.latestRunAt == null) return true;
+  const latestMs = Date.parse(thread.latestRunAt);
+  return !Number.isFinite(latestMs) || now > latestMs + CLAUDE_CACHE_TTL_MS;
+};
 
 const usageLimitReached = (provider: ServerProvider | undefined): boolean =>
   (provider?.usageLimits?.windows ?? []).some((window) => window.usedPercent >= 100);
@@ -228,6 +236,9 @@ export const makeKeepWarm = Effect.fnUntraced(function* <E, R>(deps: {
         yield* deps.record(id, activation, mode);
       }
       const now = yield* Clock.currentTimeMillis;
+      // A scheduled run only saves tokens by keeping a live cache warm; pinging an already-cold
+      // thread pays a full cache write plus pings. A later run on the thread reconciles again.
+      if (trigger === "scheduledTask" && scheduledCacheCold(thread, now)) continue;
       const decision = decideKeepWarm({
         mode,
         // Derived warming counts its 24 hours from the delegation alone: a user message to the

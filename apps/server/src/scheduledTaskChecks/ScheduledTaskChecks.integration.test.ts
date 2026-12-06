@@ -2717,6 +2717,11 @@ it.effect(
       }).pipe(Effect.provide(database));
       yield* Effect.gen(function* () {
         const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const changeSignals = yield* Queue.unbounded<void>();
+        yield* (service.streamChanges ?? Stream.empty).pipe(
+          Stream.runForEach(() => Queue.offer(changeSignals, undefined)),
+          Effect.forkScoped,
+        );
         // Upstream skips a plain fixed_time slot ten minutes late; a refused one outlasts that.
         let next: string | null = CANONICAL;
         for (let attempt = 1; attempt <= 4; attempt += 1) {
@@ -2729,6 +2734,7 @@ it.effect(
           assert.include(kept.lastRunError ?? "", "Prism could not start role computer-use");
           assert.isBelow(Date.parse(kept.nextRunAt!) - Date.parse(before!), 320_000);
           assert.equal(refusals, attempt, "Prism is not asked again before the retry");
+          if (attempt === 1) yield* Queue.take(changeSignals);
           next = kept.nextRunAt;
         }
         assert.deepEqual(launches, []);

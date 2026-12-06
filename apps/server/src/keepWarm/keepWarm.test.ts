@@ -352,7 +352,7 @@ describe("Keep cache warm", () => {
   );
 
   it.effect(
-    "a bound scheduled run >12 hours away wakes on window entry and warms past 24 hours idle",
+    "a bound scheduled run >12 hours away wakes on window entry and warms past 24 hours idle when still warm",
     () =>
       Effect.gen(function* () {
         const runAt = 30 * HOUR;
@@ -361,10 +361,14 @@ describe("Keep cache warm", () => {
         h.scheduled(runAt);
         yield* h.reconcile();
         // Before the 12-hour window opens, nothing is pinged.
-        yield* TestClock.adjust(windowStart - 1);
+        yield* TestClock.adjust(windowStart - 30 * MINUTE);
         expect(h.pings).toHaveLength(0);
-        // Deadline wake opens the window without another reconcile call.
-        yield* TestClock.adjust(1);
+        // A run 30 minutes before the window opens leaves the 1-hour cache live at window entry.
+        h.thread({ latestRunAt: iso(windowStart - 30 * MINUTE) });
+        // Deadline wake opens the window without another reconcile call, then waits until 55m after that run.
+        yield* TestClock.adjust(30 * MINUTE);
+        expect(h.pings).toHaveLength(0);
+        yield* TestClock.adjust(25 * MINUTE);
         expect(h.pings).toHaveLength(1);
         expect(h.pings[0]?.trigger).toBe("scheduledTask");
         // Continues warming past 24 hours idle all the way until the scheduled run, then stops.
@@ -375,11 +379,35 @@ describe("Keep cache warm", () => {
       }).pipe(Effect.scoped),
   );
 
+  it.effect("a bound scheduled run does not ping a thread whose 1-hour cache is already cold", () =>
+    Effect.gen(function* () {
+      const runAt = 30 * HOUR;
+      const windowStart = runAt - SCHEDULED_RUN_KEEP_WARM_WINDOW_MS;
+      const h = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+      h.scheduled(runAt);
+      yield* h.reconcile();
+      // Idle since time 0: when the 12-hour window opens at hour 18, the cache is cold.
+      yield* TestClock.adjust(windowStart + 2 * HOUR);
+      expect(h.pings).toHaveLength(0);
+      // A fresh run inside the window warms the cache again, so warming starts from that run.
+      const freshRunAt = windowStart + 2 * HOUR;
+      h.thread({ latestRunAt: iso(freshRunAt) });
+      yield* h.reconcile();
+      yield* TestClock.adjust(KEEP_WARM_INTERVAL_MS);
+      expect(h.pings).toHaveLength(1);
+      expect(h.pings[0]?.trigger).toBe("scheduledTask");
+    }).pipe(Effect.scoped),
+  );
+
   it.effect(
     "bound scheduled runs respect provider, retirement, past runs, and the thread's own idle choice",
     () =>
       Effect.gen(function* () {
-        const codex = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+        const recent = { latestRunAt: iso(2 * HOUR + 5 * MINUTE) };
+        const codex = yield* harness(
+          { ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} },
+          thread(recent),
+        );
         codex.providers([provider(0, "codex")]);
         codex.scheduled(4 * HOUR);
         yield* TestClock.adjust(3 * HOUR);
@@ -387,24 +415,31 @@ describe("Keep cache warm", () => {
         expect(codex.pings).toHaveLength(0);
         expect(codex.mode()).toBeUndefined();
 
-        const retired = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+        const retired = yield* harness(
+          { ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} },
+          thread(recent),
+        );
         retired.retired(true);
         retired.scheduled(4 * HOUR);
         yield* retired.reconcile();
         expect(retired.pings).toHaveLength(0);
 
-        const past = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+        const past = yield* harness(
+          { ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} },
+          thread(recent),
+        );
         past.scheduled(2 * HOUR);
         yield* past.reconcile();
         expect(past.pings).toHaveLength(0);
 
-        const switched = yield* harness(withMode(warm()));
+        const switched = yield* harness(withMode(warm()), thread(recent));
         switched.scheduled(4 * HOUR);
         yield* switched.reconcile();
         expect(switched.pings.map((ping) => ping.trigger ?? "switch")).toEqual(["switch"]);
 
         const wight = yield* harness(
           withMode({ type: "wight", enabledAt: iso(0), expiresAt: null }),
+          thread(recent),
         );
         wight.scheduled(4 * HOUR);
         yield* wight.reconcile();
@@ -412,6 +447,7 @@ describe("Keep cache warm", () => {
 
         const stopped = yield* harness(
           withMode(warm({ stopped: { at: iso(0), reason: "userAway" } })),
+          thread(recent),
         );
         stopped.scheduled(4 * HOUR);
         yield* stopped.reconcile();
