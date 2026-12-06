@@ -17,6 +17,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -26,9 +27,15 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { readWightThread } from "../wight/admission.ts";
-import { makeKeepWarm, type DelegatingThread, type KeepWarmThread } from "./keepWarm.ts";
+import {
+  makeKeepWarm,
+  type DelegatingThread,
+  type KeepWarmThread,
+  type ScheduledWarmThread,
+} from "./keepWarm.ts";
 
 export class KeepWarmUnsupportedError extends Schema.TaggedError<KeepWarmUnsupportedError>()(
   "KeepWarmUnsupportedError",
@@ -208,12 +215,38 @@ export const readDelegatingThreads = Effect.fn("KeepWarm.readDelegatingThreads")
   }));
 });
 
+/**
+ * Threads with an enabled bound non-fresh-session timer scheduled task, and the earliest future
+ * run time per thread. Webhook schedules and `fresh_session` / `new_thread` modes are excluded.
+ */
+export const readScheduledThreads = Effect.fn("KeepWarm.readScheduledThreads")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const now = iso(yield* Clock.currentTimeMillis);
+  const rows = yield* sql<{ readonly id: string; readonly nextRunAt: string }>`
+    SELECT thread_id AS "id", MIN(next_run_at) AS "nextRunAt"
+    FROM scheduled_tasks
+    WHERE enabled = 1
+      AND thread_id IS NOT NULL
+      AND thread_mode = 'continue'
+      AND next_run_at IS NOT NULL
+      AND next_run_at > ${now}
+      AND json_extract(schedule_json, '$.type') <> 'webhook'
+      AND coalesce(json_extract(schedule_json, '$.schedule.type'), '') <> 'webhook'
+    GROUP BY thread_id
+  `;
+  return rows.map((row): ScheduledWarmThread => ({
+    id: ThreadId.make(row.id),
+    nextRunAt: row.nextRunAt,
+  }));
+});
+
 const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const registry = yield* ProviderRegistry.ProviderRegistry;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const sql = yield* SqlClient.SqlClient;
+  const scheduledTasks = yield* Effect.serviceOption(ScheduledTaskService.ScheduledTaskService);
 
   const readThread = Effect.fn("KeepWarm.readThread")(function* (id: ThreadId) {
     const thread = yield* readWightThread(id).pipe(
@@ -257,6 +290,7 @@ const make = Effect.gen(function* () {
     settings: settings.getSettings,
     providers: registry.getProviders,
     delegating: readDelegatingThreads().pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+    scheduled: readScheduledThreads().pipe(Effect.provideService(SqlClient.SqlClient, sql)),
     retired: (id) =>
       isThreadRetired(id).pipe(
         Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
@@ -290,7 +324,7 @@ const make = Effect.gen(function* () {
             updatedAt: DateTime.toEpochMillis(thread.updatedAt),
             providerInstanceId: thread.providerInstanceId,
             enabledAt: mode.enabledAt,
-            ...(trigger === "delegatedTasks" ? { trigger } : {}),
+            ...(trigger === "switch" ? {} : { trigger }),
           },
         })
         .pipe(
@@ -347,6 +381,9 @@ const make = Effect.gen(function* () {
       [
         changes.pipe(Stream.map(() => undefined)),
         registry.streamChanges.pipe(Stream.map(() => undefined)),
+        ...(Option.isSome(scheduledTasks) && scheduledTasks.value.streamChanges !== undefined
+          ? [scheduledTasks.value.streamChanges]
+          : []),
         threads.streamDomainEvents.pipe(
           Stream.filter(
             (event) =>

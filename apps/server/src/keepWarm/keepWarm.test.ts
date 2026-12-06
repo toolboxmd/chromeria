@@ -19,8 +19,10 @@ import * as TestClock from "effect/testing/TestClock";
 import {
   decideKeepWarm,
   makeKeepWarm,
+  SCHEDULED_RUN_KEEP_WARM_WINDOW_MS,
   type DelegatingThread,
   type KeepWarmThread,
+  type ScheduledWarmThread,
 } from "./keepWarm.ts";
 
 const INSTANCE = ProviderInstanceId.make("claudeAgent");
@@ -89,6 +91,8 @@ const harness = (initial: ServerSettings, initialThread = thread()) =>
     let providers = [provider(20)];
     let current: KeepWarmThread | undefined = initialThread;
     let delegating: ReadonlyArray<DelegatingThread> = [];
+    let scheduled: ReadonlyArray<ScheduledWarmThread> = [];
+    let isRetired = false;
     const pings: Array<{ dueMs: number; messageId: string; trigger?: string }> = [];
     const write = (mode: KeepWarmMode | null) => {
       const { [ID]: _removed, ...rest } = settings.threadIdleModes;
@@ -98,7 +102,8 @@ const harness = (initial: ServerSettings, initialThread = thread()) =>
       settings: Effect.sync(() => settings),
       providers: Effect.sync(() => providers),
       delegating: Effect.sync(() => delegating),
-      retired: () => Effect.succeed(false),
+      scheduled: Effect.sync(() => scheduled),
+      retired: () => Effect.sync(() => isRetired),
       thread: () => Effect.sync(() => current),
       end: (_id, mode, reason) =>
         Clock.currentTimeMillis.pipe(
@@ -131,6 +136,12 @@ const harness = (initial: ServerSettings, initialThread = thread()) =>
       },
       delegating: (delegatedAt: number | null) => {
         delegating = delegatedAt === null ? [] : [{ id: ID, delegatedAt: iso(delegatedAt) }];
+      },
+      scheduled: (nextRunAt: number | null) => {
+        scheduled = nextRunAt === null ? [] : [{ id: ID, nextRunAt: iso(nextRunAt) }];
+      },
+      retired: (value: boolean) => {
+        isRetired = value;
       },
     };
   });
@@ -313,6 +324,100 @@ describe("Keep cache warm", () => {
       expect(stopped.pings.map((ping) => ping.trigger)).toEqual(["delegatedTasks"]);
       expect(stopped.mode()).toMatchObject({ stopped: { reason: "userAway" } });
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "a bound scheduled run within 12 hours warms an idle thread until it starts or goes away",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+        h.scheduled(4 * HOUR);
+        yield* h.reconcile();
+        yield* TestClock.adjust(KEEP_WARM_INTERVAL_MS);
+        expect(h.pings).toEqual([
+          {
+            dueMs: KEEP_WARM_INTERVAL_MS,
+            messageId: `keep-warm:${ID}:0:${KEEP_WARM_INTERVAL_MS}`,
+            trigger: "scheduledTask",
+          },
+        ]);
+        // Derived, never written: the user's idle control still reads Off.
+        expect(h.mode()).toBeUndefined();
+        h.scheduled(null);
+        yield* h.reconcile();
+        yield* TestClock.adjust(3 * HOUR);
+        expect(h.pings).toHaveLength(1);
+        expect(h.mode()).toBeUndefined();
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "a bound scheduled run >12 hours away wakes on window entry and warms past 24 hours idle",
+    () =>
+      Effect.gen(function* () {
+        const runAt = 30 * HOUR;
+        const windowStart = runAt - SCHEDULED_RUN_KEEP_WARM_WINDOW_MS;
+        const h = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+        h.scheduled(runAt);
+        yield* h.reconcile();
+        // Before the 12-hour window opens, nothing is pinged.
+        yield* TestClock.adjust(windowStart - 1);
+        expect(h.pings).toHaveLength(0);
+        // Deadline wake opens the window without another reconcile call.
+        yield* TestClock.adjust(1);
+        expect(h.pings).toHaveLength(1);
+        expect(h.pings[0]?.trigger).toBe("scheduledTask");
+        // Continues warming past 24 hours idle all the way until the scheduled run, then stops.
+        yield* TestClock.adjust(SCHEDULED_RUN_KEEP_WARM_WINDOW_MS + 2 * HOUR);
+        expect(h.pings.some((ping) => ping.dueMs > KEEP_WARM_MAX_AWAY_MS)).toBe(true);
+        expect(h.pings.every((ping) => ping.dueMs < runAt)).toBe(true);
+        expect(h.mode()).toBeUndefined();
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "bound scheduled runs respect provider, retirement, past runs, and the thread's own idle choice",
+    () =>
+      Effect.gen(function* () {
+        const codex = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+        codex.providers([provider(0, "codex")]);
+        codex.scheduled(4 * HOUR);
+        yield* TestClock.adjust(3 * HOUR);
+        yield* codex.reconcile();
+        expect(codex.pings).toHaveLength(0);
+        expect(codex.mode()).toBeUndefined();
+
+        const retired = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+        retired.retired(true);
+        retired.scheduled(4 * HOUR);
+        yield* retired.reconcile();
+        expect(retired.pings).toHaveLength(0);
+
+        const past = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+        past.scheduled(2 * HOUR);
+        yield* past.reconcile();
+        expect(past.pings).toHaveLength(0);
+
+        const switched = yield* harness(withMode(warm()));
+        switched.scheduled(4 * HOUR);
+        yield* switched.reconcile();
+        expect(switched.pings.map((ping) => ping.trigger ?? "switch")).toEqual(["switch"]);
+
+        const wight = yield* harness(
+          withMode({ type: "wight", enabledAt: iso(0), expiresAt: null }),
+        );
+        wight.scheduled(4 * HOUR);
+        yield* wight.reconcile();
+        expect(wight.pings).toHaveLength(0);
+
+        const stopped = yield* harness(
+          withMode(warm({ stopped: { at: iso(0), reason: "userAway" } })),
+        );
+        stopped.scheduled(4 * HOUR);
+        yield* stopped.reconcile();
+        expect(stopped.pings.map((ping) => ping.trigger)).toEqual(["scheduledTask"]);
+        expect(stopped.mode()).toMatchObject({ stopped: { reason: "userAway" } });
+      }).pipe(Effect.scoped),
   );
 
   it.effect("after a restart, a ping due while the server was down goes out once", () =>

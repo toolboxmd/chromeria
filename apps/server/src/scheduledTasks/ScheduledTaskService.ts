@@ -367,6 +367,8 @@ export class ScheduledTaskService extends Context.Service<
     ) => Effect.Effect<Option.Option<McpScheduledMutationReceipt>, OrchestratorMcpFailure>;
     readonly list: () => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
     readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
+    /** Emits after every committed scheduled_tasks change without re-listing all rows. */
+    readonly streamChanges?: Stream.Stream<void>;
     readonly upsert: (
       input: ScheduledTaskUpsertInput,
       options?: { readonly bareReadGrant: BareReadGrant },
@@ -4131,6 +4133,7 @@ export const layer = Layer.effect(
       ),
       list,
       subscribeList,
+      streamChanges: Stream.fromPubSub(changesPubSub),
       upsert,
       setEnabled,
       delete: deleteTask,
