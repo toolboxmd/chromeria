@@ -1,6 +1,12 @@
-import { RunId } from "@t3tools/contracts";
+import { RunId, type KeepWarmMode } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
-import { threadIdleChoice, wightThreadWait, wightUsageStatus } from "./threadIdleMode.ts";
+import {
+  keepWarmStatusText,
+  threadIdleChoice,
+  wightThreadWait,
+  wightUsageStatus,
+} from "./threadIdleMode.ts";
 
 const thread = {
   archivedAt: null,
@@ -54,5 +60,49 @@ describe("threadIdleChoice", () => {
     expect(threadIdleChoice({ ...warm, stopped: { at: enabledAt, reason: "userAway" } }, 0)).toBe(
       "off",
     );
+  });
+
+  it("uses per-activation maxAwayMs in keep-warm status and stop copy", () => {
+    const hour = 3_600_000;
+    const enabledAt = "2026-11-23T10:00:00.000Z";
+    const enabledMs = Date.parse(enabledAt);
+    const shortWarm: KeepWarmMode = {
+      type: "keepWarm",
+      enabledAt,
+      hiddenRequestAt: null,
+      maxAwayMs: 9 * hour,
+      stopped: null,
+    };
+    const manualWarm: KeepWarmMode = {
+      type: "keepWarm",
+      enabledAt,
+      hiddenRequestAt: null,
+      stopped: null,
+    };
+    const shell = {
+      latestRunRequestedAt: DateTime.makeUnsafe(enabledMs),
+      latestRunStartedAt: DateTime.makeUnsafe(enabledMs),
+      latestUserAuthoredMessageAt: DateTime.makeUnsafe(enabledMs + 2 * hour),
+    };
+    expect(keepWarmStatusText(shortWarm, shell, (ms) => String(ms))).toContain(
+      `Stops by itself at ${enabledMs + 11 * hour}.`,
+    );
+    expect(keepWarmStatusText(manualWarm, shell, (ms) => String(ms))).toContain(
+      `Stops by itself at ${enabledMs + 26 * hour}.`,
+    );
+    expect(
+      keepWarmStatusText(
+        { ...shortWarm, stopped: { at: enabledAt, reason: "userAway" } },
+        shell,
+        String,
+      ),
+    ).toBe("Stopped after 9 hours without your message.");
+    expect(
+      keepWarmStatusText(
+        { ...manualWarm, stopped: { at: enabledAt, reason: "userAway" } },
+        shell,
+        String,
+      ),
+    ).toBe("Stopped after 24 hours without your message.");
   });
 });

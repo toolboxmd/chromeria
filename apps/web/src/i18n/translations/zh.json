@@ -21287,7 +21287,18 @@
     ]
   ],
   "9936d8d7e11f3eec": "只有 Claude 会将提示缓存保留一小时，因此 ping 没有帮助。",
-  "b64f844346ce8c88": "24 小时内没有你的消息，已停止。",
+  "af9bf90769034971": [
+    "Stopped after ",
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " hour"],
+        "other": [["count"], " hours"]
+      }
+    ],
+    " without your message."
+  ],
   "8d21fc07b83a037f": "已达到提供方的用量上限，已停止。",
   "bb31bd1def5f89c2": "线程已归档，已停止。",
   "37f9396686fc356c": "线程已标记为完成，已停止。",

@@ -1,8 +1,10 @@
 import { expect, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   type ModelSelection,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -90,8 +92,11 @@ export function registerPromachosLaunchTests<E>({
           prismRole: "promachos" as const,
         };
         const first = yield* launches.launch(yield* promachos.prepare(input));
+        const settings = yield* ServerSettings.ServerSettingsService;
         // The thread records its role, so the Promachos can answer requests (toolboxmd/chromeria#532).
         expect(first.projection.thread.prismRole).toBe("promachos");
+        // Non-Claude Promachos launches skip default keep-warm without failing.
+        expect((yield* settings.getSettings).threadIdleModes[first.threadId]).toBeUndefined();
         expect(first.projection.thread.modelSelection).toEqual({
           ...modelSelection,
           options: [{ id: "reasoningEffort", value: "high" }],
@@ -290,4 +295,60 @@ export function registerPromachosLaunchTests<E>({
       ).toBe("initial-only");
     }).pipe(Effect.provide(layerPromachos.pipe(Layer.provideMerge(harness.layer))));
   });
+  it.effect(
+    "Promachos launch on Claude turns keep-warm on for 9 hours once, skipping retries, children and ordinary threads",
+    () => {
+      const claudeProvider: ServerProvider = {
+        ...promachosProvider,
+        driver: ProviderDriverKind.make("claudeAgent"),
+      };
+      const harness = makeHarness({
+        providers: [claudeProvider],
+        serverSettings: {
+          prismRoles: { promachos: { models: [modelSelection] } },
+        },
+      });
+      return Effect.gen(function* () {
+        const promachos = yield* PromachosLaunch.PromachosLaunch;
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const input = {
+          ...launchInput({
+            command: "promachos:claude-warm",
+            thread: "promachos:claude-warm",
+            message: "Hello",
+          }),
+          prismRole: "promachos" as const,
+        };
+        const first = yield* launches.launch(yield* promachos.prepare(input));
+        expect((yield* settings.getSettings).threadIdleModes[first.threadId]).toMatchObject({
+          type: "keepWarm",
+          maxAwayMs: 9 * 60 * 60_000,
+          stopped: null,
+        });
+        // Turning it off clears the entry; a retried launch must not re-enable it.
+        yield* settings.updateSettings({ threadIdleModes: { [first.threadId]: null } });
+        const retry = yield* launches.launch(yield* promachos.prepare(input));
+        expect(retry.resumed).toBe(true);
+        expect((yield* settings.getSettings).threadIdleModes[first.threadId]).toBeUndefined();
+
+        const ordinary = yield* launches.launch(
+          launchInput({ command: "ordinary:claude", thread: "ordinary:claude", message: "Hi" }),
+        );
+        expect((yield* settings.getSettings).threadIdleModes[ordinary.threadId]).toBeUndefined();
+
+        const child = yield* launches.launch({
+          ...launchInput({ command: "child:claude", thread: "child:claude", message: "Sub" }),
+          prismRole: "promachos",
+          linkOrigin: { sessionId: "mcp-session:linked", label: "Linked" },
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("environment:linked"),
+            threadId: ThreadId.make("thread:remote-parent"),
+            title: "Remote parent",
+          },
+        });
+        expect((yield* settings.getSettings).threadIdleModes[child.threadId]).toBeUndefined();
+      }).pipe(Effect.provide(layerPromachos.pipe(Layer.provideMerge(harness.layer))));
+    },
+  );
 }

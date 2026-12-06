@@ -5,6 +5,7 @@
 import {
   awaitsLimitRecovery,
   isKeepWarmPingMessage,
+  KEEP_WARM_MAX_AWAY_MS,
   keepWarmSchedule,
   supportsKeepWarm,
   type KeepWarmMode,
@@ -66,15 +67,24 @@ export function keepWarmUnavailableReason(
     : resolve(msg("Only Claude keeps its prompt cache for an hour, so a ping would not help."));
 }
 
-const STOP_REASONS: Record<KeepWarmStopReason, string> = {
-  userAway: msg("Stopped after 24 hours without your message."),
+const STOP_REASONS: Record<Exclude<KeepWarmStopReason, "userAway">, string> = {
   usageLimit: msg("Stopped at the provider's usage limit."),
   archived: msg("Stopped because the thread was archived."),
   settled: msg("Stopped because the thread was settled."),
   unsupportedProvider: msg("Stopped because this thread's provider does not keep an hour cache."),
 };
 
-function keepWarmStopText(reason: KeepWarmStopReason, resolve: M = mFallback): string {
+function keepWarmStopText(
+  reason: KeepWarmStopReason,
+  maxAwayMs: number | undefined,
+  resolve: M = mFallback,
+): string {
+  if (reason === "userAway") {
+    const hours = Math.max(1, Math.round((maxAwayMs ?? KEEP_WARM_MAX_AWAY_MS) / 3_600_000));
+    return resolve(
+      msg`Stopped after ${plural({ count: hours }, { one: part`${{ count: hours }} hour`, other: part`${{ count: hours }} hours` })} without your message.`,
+    );
+  }
   return resolve(STOP_REASONS[reason]);
 }
 
@@ -101,7 +111,7 @@ export function keepWarmStatusText(
   formatTime: (ms: number) => string,
   resolve: M = mFallback,
 ): string {
-  if (mode.stopped !== null) return keepWarmStopText(mode.stopped.reason, resolve);
+  if (mode.stopped !== null) return keepWarmStopText(mode.stopped.reason, mode.maxAwayMs, resolve);
   const { nextPingAt, stopsAt } = keepWarmTimes(mode, thread);
   const stops = formatTime(stopsAt);
   return nextPingAt === null || nextPingAt >= stopsAt

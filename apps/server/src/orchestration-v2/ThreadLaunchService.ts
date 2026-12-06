@@ -82,6 +82,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as KeepWarm from "../keepWarm/KeepWarmService.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
@@ -2058,6 +2059,23 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(mapError(input, "resolve-project", threadId)));
         if (committedThread?.projectId !== input.projectId) {
           return yield* mapError(input, "resolve-project", threadId)("Project identity changed.");
+        }
+        // Fork: fresh top-level Promachos threads on Claude warm for 9 h by default.
+        if (
+          input.reuseExistingThread !== true &&
+          Option.isNone(launchReceipt) &&
+          claimed.replayed !== true
+        ) {
+          yield* KeepWarm.enableDefaultKeepWarm(committedThread).pipe(
+            Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
+            Effect.provideService(ProviderRegistry.ProviderRegistry, providerRegistry),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not enable default keep-warm for Promachos thread", {
+                threadId,
+                cause,
+              }),
+            ),
+          );
         }
         let runId: RunId | null = null;
         let messageSequence: number | undefined;

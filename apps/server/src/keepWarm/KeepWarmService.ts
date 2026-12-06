@@ -1,11 +1,15 @@
 import {
   CommandId,
+  isDelegatedAppThread,
+  isPromachosThread,
   KEEP_WARM_PING_TEXT,
   keepWarmPingMessageId,
   MessageId,
+  PROMACHOS_KEEP_WARM_MAX_AWAY_MS,
   supportsKeepWarm,
   type KeepWarmMode,
   type KeepWarmStopReason,
+  type OrchestrationV2ThreadShell,
   type ServerSettingsError,
   ThreadId,
 } from "@t3tools/contracts";
@@ -64,6 +68,39 @@ export class KeepWarm extends Context.Reference<{
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const isoOrNull = (value: DateTime.Utc | null | undefined) =>
   value == null ? null : DateTime.formatIso(value);
+
+/**
+ * Turns keep-warm on with the Promachos default away cap for a newly created top-level Promachos
+ * thread on a supported provider. Skips unsupported providers or existing entries instead of failing.
+ */
+export const enableDefaultKeepWarm = Effect.fn("KeepWarm.enableDefault")(function* (
+  thread: Pick<
+    OrchestrationV2ThreadShell,
+    "id" | "providerInstanceId" | "prismRole" | "lineage" | "delegatedFrom"
+  >,
+  maxAwayMs: number = PROMACHOS_KEEP_WARM_MAX_AWAY_MS,
+) {
+  if (!isPromachosThread(thread) || isDelegatedAppThread(thread)) return;
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const registry = yield* ProviderRegistry.ProviderRegistry;
+  if ((yield* settings.getSettings).threadIdleModes[thread.id] !== undefined) return;
+  const provider = (yield* registry.getProviders).find(
+    (entry) => entry.instanceId === thread.providerInstanceId,
+  );
+  if (!supportsKeepWarm(provider?.driver)) return;
+  const enabledAt = iso(yield* Clock.currentTimeMillis);
+  yield* settings.updateSettings({
+    threadIdleModes: {
+      [thread.id]: {
+        type: "keepWarm",
+        enabledAt,
+        hiddenRequestAt: null,
+        maxAwayMs,
+        stopped: null,
+      },
+    },
+  });
+});
 
 /** The thread's latest-started request, pings and runs the shell hides included. */
 export const readLatestRequest = Effect.fn("KeepWarm.readLatestRequest")(function* (id: ThreadId) {
