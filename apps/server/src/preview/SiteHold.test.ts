@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
-import { classifyAntiBotPage, SiteHolds, siteOf } from "./SiteHold.ts";
+import { classifyAntiBotPage, maySelfResolveChallenge, SiteHolds, siteOf } from "./SiteHold.ts";
 
 const page = (status: number, html: string, headers: Record<string, string> = {}) =>
   classifyAntiBotPage({ status, headers, html });
@@ -247,5 +247,111 @@ describe("SiteHolds fence", () => {
     expect(holds.classifyingUnder("profile:default", held), "a release still waits for it").toBe(
       true,
     );
+  });
+});
+
+describe("maySelfResolveChallenge", () => {
+  it("waits only for Cloudflare challenges, never blocks or other vendors", () => {
+    expect(maySelfResolveChallenge({ vendor: "cloudflare", kind: "challenge" })).toBe(true);
+    expect(maySelfResolveChallenge({ vendor: "cloudflare", kind: "blocked" })).toBe(false);
+    expect(maySelfResolveChallenge({ vendor: "datadome", kind: "challenge" })).toBe(false);
+    expect(maySelfResolveChallenge({ vendor: "datadome", kind: "blocked" })).toBe(false);
+    expect(maySelfResolveChallenge({ vendor: "human", kind: "challenge" })).toBe(false);
+    expect(maySelfResolveChallenge({ vendor: "akamai", kind: "challenge" })).toBe(false);
+    expect(maySelfResolveChallenge({ vendor: "imperva", kind: "challenge" })).toBe(false);
+  });
+});
+
+describe("SiteHolds challenge settle", () => {
+  it("resolves cleanly when the same tab reaches a clean document on the same site", async () => {
+    vi.useFakeTimers();
+    try {
+      const holds = new SiteHolds(10_000, Date.now, 6_000);
+      const pending = holds.waitForChallengeSettle("tab-a", "trackersignup.org");
+      expect(holds.settlingOn("tab-a")).toBe(true);
+      // A clean document on another site or tab does not settle this challenge.
+      expect(holds.noteCleanDocument("tab-a", "other.test")).toBe(false);
+      expect(holds.noteCleanDocument("tab-b", "trackersignup.org")).toBe(false);
+      expect(holds.settlingOn("tab-a")).toBe(true);
+      expect(holds.noteCleanDocument("tab-a", "trackersignup.org")).toBe(true);
+      await expect(pending).resolves.toBe("clean");
+      expect(holds.settlingOn("tab-a")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("raises a hold when an interactive challenge does not resolve within the settle window", async () => {
+    vi.useFakeTimers();
+    try {
+      const holds = new SiteHolds(10_000, Date.now, 6_000);
+      const pending = holds.waitForChallengeSettle("tab-a", "shop.test");
+      expect(holds.settlingOn("tab-a")).toBe(true);
+      await vi.advanceTimersByTimeAsync(6_000);
+      await expect(pending).resolves.toBe("hold");
+      expect(holds.settlingOn("tab-a")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("escalates immediately when a waiting operation hits its deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const holds = new SiteHolds(10_000, Date.now, 6_000);
+      const pending = holds.waitForChallengeSettle("tab-a", "shop.test");
+      expect(holds.escalatePending("tab-a")).toBe(true);
+      await expect(pending).resolves.toBe("hold");
+      expect(holds.settlingOn("tab-a")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels pending settles when a hold is created (e.g. a block) or the tab closes", async () => {
+    vi.useFakeTimers();
+    try {
+      const holds = new SiteHolds(10_000, Date.now, 6_000);
+      const blocked = holds.waitForChallengeSettle("tab-a", "shop.test");
+      holds.create("profile:default", {
+        site: "shop.test",
+        vendor: "cloudflare",
+        kind: "blocked",
+        url: "https://shop.test/",
+        since: "2026-12-05T08:00:00.000Z",
+        threadId: "thread-a",
+        tabId: "tab-a",
+        metAt: 1,
+      });
+      await expect(blocked).resolves.toBe("cancelled");
+
+      const closed = holds.waitForChallengeSettle("tab-b", "shop.test");
+      holds.cancelPending("tab-b");
+      await expect(closed).resolves.toBe("cancelled");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps classifyingOn fenced past FENCE_MS while settling and notifies waiters on settle", async () => {
+    vi.useFakeTimers();
+    try {
+      let now = 0;
+      const holds = new SiteHolds(10_000, () => now, 6_000);
+      const received = holds.receive("profile:default", "thread-a", "shop.test", "tab-a");
+      now = 5_000;
+      const pending = holds.waitForChallengeSettle("tab-a", "shop.test");
+      // The receive fence lapses at 10s, but the confirmed challenge is still settling until 11s.
+      now = 10_001;
+      expect(holds.classifyingOn("tab-a")).toBe(true);
+      const woke = holds.changed();
+      holds.noteCleanDocument("tab-a", "shop.test");
+      await expect(pending).resolves.toBe("clean");
+      await woke;
+      received.done();
+      expect(holds.classifyingOn("tab-a")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
