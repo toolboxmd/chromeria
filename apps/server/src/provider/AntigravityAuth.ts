@@ -11,7 +11,9 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -29,6 +31,7 @@ import {
   forwardAntigravityCallback,
   validateAntigravityCallbackUrl,
 } from "./antigravityCallback.ts";
+import { clearAntigravityHelperAuth } from "./antigravityHelperProfile.ts";
 import type { ProviderAuthController } from "./ProviderAuthService.ts";
 
 const AUTH_TIMEOUT_MS = 300_000;
@@ -103,6 +106,7 @@ export interface AntigravityAuthOptions<
   Runtime extends AntigravityAuthRuntime = AcpSessionRuntime.AcpSessionRuntime["Service"],
 > {
   readonly instanceId: ProviderInstanceId;
+  readonly profileDirectory: string;
   readonly makeRuntime: (input: {
     readonly onAuthorizationUrl?: (url: string) => Effect.Effect<void, AcpErrors.AcpError>;
   }) => Effect.Effect<Runtime, AcpErrors.AcpError | ProviderSetupError, Scope.Scope>;
@@ -182,9 +186,15 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
   Runtime extends AntigravityAuthRuntime,
 >(
   options: AntigravityAuthOptions<Runtime>,
-): Effect.fn.Return<AntigravityAuth, never, SecureRandom.SecureRandom | Scope.Scope> {
+): Effect.fn.Return<
+  AntigravityAuth,
+  never,
+  SecureRandom.SecureRandom | Scope.Scope | FileSystem.FileSystem | Path.Path
+> {
   const random = yield* SecureRandom.SecureRandom;
   const instanceScope = yield* Scope.Scope;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const usesBrowser = options.usesBrowser ?? true;
   const lock = yield* Semaphore.make(1);
   const closed = yield* Deferred.make<void>();
@@ -625,7 +635,20 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
                 );
               }
               yield* runtime.request("logout", {});
-              yield* options.onSignedOut;
+              yield* clearAntigravityHelperAuth(options.profileDirectory).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderSetupError({
+                      instanceId: options.instanceId,
+                      operation: "logout",
+                      detail: "Antigravity could not remove the background helper's saved sign-in.",
+                      cause,
+                    }),
+                ),
+                Effect.ensuring(options.onSignedOut),
+              );
             }).pipe(
               Effect.scoped,
               Effect.timeoutOrElse({
