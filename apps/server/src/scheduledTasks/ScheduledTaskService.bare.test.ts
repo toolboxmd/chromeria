@@ -34,7 +34,7 @@ it.effect.each(["new_thread", "fresh_session", "continue"] as const)(
       const seen: ThreadLaunch.ThreadLaunchInput[] = [];
       const sent: boolean[] = [];
       const fs = yield* FileSystem.FileSystem;
-      const root = yield* fs.makeTempDirectoryScoped();
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
       const readGrant = { type: "roots", roots: [root] } as const;
       const path = `${root}/input.txt`;
       yield* fs.writeFileString(path, "Named scheduled content");
