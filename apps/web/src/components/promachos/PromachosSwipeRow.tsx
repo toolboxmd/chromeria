@@ -1,4 +1,5 @@
-import type { MouseEvent, ReactNode } from "react";
+import { createElement } from "react";
+import type { MouseEvent, ReactNode, TouchEvent, UIEvent, WheelEvent } from "react";
 
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
@@ -56,28 +57,42 @@ function trackOpenRow(row: HTMLElement) {
   }
 }
 
-// Scrolls a new row past its leading action. A row mounted hidden (the closed narrow sheet)
-// cannot scroll yet, so it waits for a box.
-function restRow(row: HTMLElement | null) {
-  if (row === null) return undefined;
-  const rest = () => {
-    row.scrollLeft = restLeft(row);
-  };
-  let stopWaiting: (() => void) | undefined;
-  if (row.getClientRects().length > 0) {
-    rest();
-  } else {
-    stopWaiting = observeResize(row, () => {
-      if (row.getClientRects().length === 0) return;
-      stopWaiting?.();
-      rest();
-    });
-  }
-  // A row that leaves while open (settled, snoozed, hidden behind the other view) is forgotten.
-  return () => {
-    stopWaiting?.();
-    if (openRow === row) forgetOpenRow();
-  };
+const ROW_TAG = "promachos-swipe-row";
+
+// React reorders a list by re-inserting its rows, and a re-inserted scroller is back at offset 0,
+// its leading action. Only the element itself hears each insertion, so the row rests itself.
+if (typeof customElements !== "undefined" && customElements.get(ROW_TAG) === undefined) {
+  customElements.define(
+    ROW_TAG,
+    class extends HTMLElement {
+      #stopWaiting: (() => void) | undefined;
+
+      connectedCallback() {
+        // After the commit that inserted it, so a reorder lays out once and not once per row.
+        queueMicrotask(() => {
+          if (!this.isConnected) return;
+          this.#stopWaiting?.();
+          if (this.getClientRects().length > 0) {
+            this.scrollLeft = restLeft(this);
+            return;
+          }
+          // A row inserted hidden (the closed narrow sheet) cannot scroll yet, so it waits for a box.
+          this.#stopWaiting = observeResize(this, () => {
+            if (this.getClientRects().length === 0) return;
+            this.#stopWaiting?.();
+            this.scrollLeft = restLeft(this);
+          });
+        });
+      }
+
+      // A row that leaves while open (settled, snoozed, hidden behind the other view) is forgotten.
+      disconnectedCallback() {
+        this.#stopWaiting?.();
+        closingRows.delete(this);
+        if (openRow === this) forgetOpenRow();
+      }
+    },
+  );
 }
 
 function SwipeAction({ action, snap }: { action: PromachosSwipeAction; snap: string }) {
@@ -125,23 +140,23 @@ export function PromachosSwipeRow({
   children: ReactNode;
 }) {
   if (leading === null && trailing === null) return children;
-  return (
-    <div
+  return createElement(
+    ROW_TAG,
+    {
       // The rest position depends on the leading action, so a row that gains or loses it starts over.
-      key={leading === null ? "trailing" : "leading"}
-      ref={restRow}
-      data-promachos-swipe-row=""
-      data-rest-left={leading === null ? 0 : ACTION_WIDTH_PX}
-      onScroll={(event) => trackOpenRow(event.currentTarget)}
-      onWheel={(event) => {
+      key: leading === null ? "trailing" : "leading",
+      "data-promachos-swipe-row": "",
+      "data-rest-left": leading === null ? 0 : ACTION_WIDTH_PX,
+      onScroll: (event: UIEvent<HTMLElement>) => trackOpenRow(event.currentTarget),
+      onWheel: (event: WheelEvent<HTMLElement>) => {
         if (event.deltaX !== 0) closingRows.delete(event.currentTarget);
-      }}
-      onTouchStart={(event) => closingRows.delete(event.currentTarget)}
-      className="flex snap-x snap-mandatory overflow-x-auto overflow-y-hidden overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-    >
-      {leading ? <SwipeAction action={leading} snap="snap-start" /> : null}
-      <div className="w-full min-w-0 shrink-0 snap-start">{children}</div>
-      {trailing ? <SwipeAction action={trailing} snap="snap-end" /> : null}
-    </div>
+      },
+      onTouchStart: (event: TouchEvent<HTMLElement>) => closingRows.delete(event.currentTarget),
+      className:
+        "flex snap-x snap-mandatory overflow-x-auto overflow-y-hidden overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+    },
+    leading ? <SwipeAction action={leading} snap="snap-start" /> : null,
+    <div className="w-full min-w-0 shrink-0 snap-start">{children}</div>,
+    trailing ? <SwipeAction action={trailing} snap="snap-end" /> : null,
   );
 }

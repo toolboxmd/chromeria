@@ -58,3 +58,42 @@ it("opens one row at a time on a sideways wheel and lets a vertical wheel scroll
   await vi.waitFor(() => expect(list.scrollTop).toBeGreaterThan(0));
   expect(row("one").scrollLeft).toBe(64);
 });
+
+it("keeps rows at rest when the list reorders", async () => {
+  const list = (names: ReadonlyArray<string>, hidden = false) => (
+    <ul style={{ width: 300, display: hidden ? "none" : undefined }}>
+      {names.map((name) => (
+        <li key={name} data-testid={name}>
+          <PromachosSwipeRow leading={action(`Snooze ${name}`)} trailing={action(`Settle ${name}`)}>
+            <div style={{ height: 72 }}>{name}</div>
+          </PromachosSwipeRow>
+        </li>
+      ))}
+    </ul>
+  );
+  // The row is plain markup; it needs no route.
+  await using screen = await render(list(NAMES), { router: false });
+  const row = (name: string) =>
+    screen.getByTestId(name).element().querySelector<HTMLElement>("[data-promachos-swipe-row]")!;
+
+  // "five" moves to the top, as a conversation does when it starts working. React re-inserts
+  // the rows that were above it, and a re-inserted scroller starts at its leading action.
+  await screen.rerender(list(["five", "one", "two", "three", "four", "six"]));
+  expect(NAMES.map((name) => row(name).scrollLeft)).toEqual(NAMES.map(() => 64));
+
+  // A row re-inserted while hidden (the closed narrow sheet) rests once it shows.
+  await screen.rerender(list(["six", "five", "one", "two", "three", "four"], true));
+  await screen.rerender(list(["six", "five", "one", "two", "three", "four"]));
+  await vi.waitFor(() =>
+    expect(NAMES.map((name) => row(name).scrollLeft)).toEqual(NAMES.map(() => 64)),
+  );
+
+  // A re-inserted row still swipes, and still closes the row opened before it.
+  await commands.wheelOver('[data-testid="one"]', 100, 0);
+  await vi.waitFor(() => expect(row("one").scrollLeft).toBe(128));
+  await commands.wheelOver('[data-testid="two"]', -100, 0);
+  await vi.waitFor(() => {
+    expect(row("two").scrollLeft).toBe(0);
+    expect(row("one").scrollLeft).toBe(64);
+  });
+});
