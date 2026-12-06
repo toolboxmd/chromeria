@@ -113,11 +113,13 @@ export const readLatestRequest = Effect.fn("KeepWarm.readLatestRequest")(functio
   const sql = yield* SqlClient.SqlClient;
   const [latest] = yield* sql<{
     readonly requestAt: string | null;
+    readonly completedAt: string | null;
     readonly promptId: string | null;
     readonly failureClass: string | null;
   }>`
       SELECT
         coalesce(json_extract(r.payload_json, '$.startedAt'), r.requested_at) AS "requestAt",
+        r.completed_at AS "completedAt",
         json_extract(r.payload_json, '$.userMessageId') AS "promptId",
         CASE WHEN r.status = 'failed' THEN (
           SELECT json_extract(i.payload_json, '$.failure.class')
@@ -260,6 +262,7 @@ const make = Effect.gen(function* () {
     return {
       ...thread,
       latestRunAt: latest?.requestAt ?? null,
+      latestRunCompletedAt: latest?.completedAt ?? null,
       shownRunAt: isoOrNull(thread.latestRunStartedAt ?? thread.latestRunRequestedAt),
       latestUserMessageAt: isoOrNull(thread.latestUserAuthoredMessageAt),
       latestRunPromptId: latest?.promptId ?? null,

@@ -49,6 +49,7 @@ const thread = (patch: Partial<KeepWarmThread> = {}): KeepWarmThread => ({
   limitRecovery: null,
   hasPendingRuns: false,
   latestRunAt: iso(0),
+  latestRunCompletedAt: iso(0),
   shownRunAt: iso(0),
   latestUserMessageAt: iso(0),
   latestRunPromptId: null,
@@ -120,7 +121,12 @@ const harness = (initial: ServerSettings, initialThread = thread()) =>
             current =
               current === undefined
                 ? undefined
-                : { ...current, latestRunAt: iso(now), latestRunPromptId: messageId };
+                : {
+                    ...current,
+                    latestRunAt: iso(now),
+                    latestRunCompletedAt: iso(now),
+                    latestRunPromptId: messageId,
+                  };
           }),
         ),
     });
@@ -403,7 +409,10 @@ describe("Keep cache warm", () => {
     "bound scheduled runs respect provider, retirement, past runs, and the thread's own idle choice",
     () =>
       Effect.gen(function* () {
-        const recent = { latestRunAt: iso(2 * HOUR + 5 * MINUTE) };
+        const recent = {
+          latestRunAt: iso(2 * HOUR + 5 * MINUTE),
+          latestRunCompletedAt: iso(2 * HOUR + 5 * MINUTE),
+        };
         const codex = yield* harness(
           { ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} },
           thread(recent),
@@ -453,6 +462,49 @@ describe("Keep cache warm", () => {
         yield* stopped.reconcile();
         expect(stopped.pings.map((ping) => ping.trigger)).toEqual(["scheduledTask"]);
         expect(stopped.mode()).toMatchObject({ stopped: { reason: "userAway" } });
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("a >60-minute turn that just completed is still warm for a bound scheduled run", () =>
+    Effect.gen(function* () {
+      const h = yield* harness(
+        { ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} },
+        thread({ latestRunAt: iso(0), latestRunCompletedAt: iso(90 * MINUTE) }),
+      );
+      h.scheduled(4 * HOUR);
+      yield* TestClock.adjust(90 * MINUTE);
+      yield* h.reconcile();
+      expect(h.pings).toHaveLength(1);
+      expect(h.pings[0]?.trigger).toBe("scheduledTask");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "a cold scheduled task falls through to open delegated tasks, and an expired delegation yields to a warm scheduled task",
+    () =>
+      Effect.gen(function* () {
+        // Thread is idle >1h (cold for scheduledTask) with an open delegated task.
+        const cold = yield* harness({ ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} });
+        cold.scheduled(4 * HOUR);
+        cold.delegating(0);
+        yield* TestClock.adjust(2 * HOUR);
+        yield* cold.reconcile();
+        expect(cold.pings.map((ping) => ping.trigger)).toEqual(["delegatedTasks"]);
+
+        // Delegated task is >24h old (expired), while a recent run makes scheduledTask warm.
+        const warmAfterExpiry = yield* harness(
+          { ...DEFAULT_SERVER_SETTINGS, threadIdleModes: {} },
+          thread({
+            latestRunAt: iso(25 * HOUR),
+            latestRunCompletedAt: iso(25 * HOUR),
+          }),
+        );
+        warmAfterExpiry.delegating(0);
+        warmAfterExpiry.scheduled(30 * HOUR);
+        // Clock is already at 2h from the check above, so +23h55m reaches 25h55m (55m after the run).
+        yield* TestClock.adjust(23 * HOUR + KEEP_WARM_INTERVAL_MS);
+        yield* warmAfterExpiry.reconcile();
+        expect(warmAfterExpiry.pings.map((ping) => ping.trigger)).toEqual(["scheduledTask"]);
       }).pipe(Effect.scoped),
   );
 

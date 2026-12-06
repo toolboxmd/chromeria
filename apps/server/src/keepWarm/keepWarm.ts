@@ -23,6 +23,8 @@ export type KeepWarmThread = WightThread &
   Pick<OrchestrationV2ThreadShell, "settledOverride"> & {
     /** When the latest-started request started, pings and other runs the shell hides included. */
     readonly latestRunAt: string | null;
+    /** When that request completed, if it has finished; cache liveness runs from its end. */
+    readonly latestRunCompletedAt: string | null;
     /** When the shell's presented run started; clients schedule from it. */
     readonly shownRunAt: string | null;
     readonly latestUserMessageAt: string | null;
@@ -40,8 +42,16 @@ const CLAUDE_CACHE_TTL_MS = 60 * 60_000;
 
 const scheduledCacheCold = (thread: KeepWarmThread | undefined, now: number): boolean => {
   if (thread?.latestRunAt == null) return true;
-  const latestMs = Date.parse(thread.latestRunAt);
-  return !Number.isFinite(latestMs) || now > latestMs + CLAUDE_CACHE_TTL_MS;
+  if (!wightIdle(thread)) return false;
+  const startedMs = Date.parse(thread.latestRunAt);
+  const completedMs =
+    thread.latestRunCompletedAt == null ? Number.NaN : Date.parse(thread.latestRunCompletedAt);
+  const lastActivityMs = Number.isFinite(completedMs)
+    ? Number.isFinite(startedMs)
+      ? Math.max(startedMs, completedMs)
+      : completedMs
+    : startedMs;
+  return !Number.isFinite(lastActivityMs) || now > lastActivityMs + CLAUDE_CACHE_TTL_MS;
 };
 
 const usageLimitReached = (provider: ServerProvider | undefined): boolean =>
@@ -116,19 +126,16 @@ const keepWarmActivations = (
   readonly nextWindowAt: number | null;
 } => {
   const activations: Array<KeepWarmActivation> = [];
-  const activeIds = new Set<ThreadId>();
   let nextWindowAt: number | null = null;
 
   for (const [id, mode] of Object.entries(settings.threadIdleModes)) {
     if (mode.type === "keepWarm" && mode.stopped === null) {
-      const threadId = ThreadId.make(id);
-      activations.push({ id: threadId, mode, trigger: "switch" });
-      activeIds.add(threadId);
+      activations.push({ id: ThreadId.make(id), mode, trigger: "switch" });
     }
   }
 
   for (const { id, nextRunAt } of scheduled) {
-    if (!warmsForDelegatedTasks(settings.threadIdleModes[id]) || activeIds.has(id)) continue;
+    if (!warmsForDelegatedTasks(settings.threadIdleModes[id])) continue;
     const nextRunMs = Date.parse(nextRunAt);
     if (!Number.isFinite(nextRunMs) || nextRunMs <= now) continue;
     const windowStart = nextRunMs - SCHEDULED_RUN_KEEP_WARM_WINDOW_MS;
@@ -150,11 +157,10 @@ const keepWarmActivations = (
       },
       trigger: "scheduledTask",
     });
-    activeIds.add(id);
   }
 
   for (const { id, delegatedAt } of delegating) {
-    if (!warmsForDelegatedTasks(settings.threadIdleModes[id]) || activeIds.has(id)) continue;
+    if (!warmsForDelegatedTasks(settings.threadIdleModes[id])) continue;
     activations.push({
       id,
       // The 24 hours run from the latest delegation, as from turning the switch on.
@@ -166,7 +172,6 @@ const keepWarmActivations = (
       },
       trigger: "delegatedTasks",
     });
-    activeIds.add(id);
   }
 
   return { activations, nextWindowAt };
@@ -219,7 +224,9 @@ export const makeKeepWarm = Effect.fnUntraced(function* <E, R>(deps: {
     );
     const providers = activations.length === 0 ? [] : yield* deps.providers;
     let nextDeadline: number | null = nextWindowAt;
+    const handled = new Set<ThreadId>();
     for (const { id, mode: activation, trigger } of activations) {
+      if (handled.has(id)) continue;
       const thread = yield* deps.thread(id);
       const fromSwitch = trigger === "switch";
       let mode = activation;
@@ -237,8 +244,10 @@ export const makeKeepWarm = Effect.fnUntraced(function* <E, R>(deps: {
       }
       const now = yield* Clock.currentTimeMillis;
       // A scheduled run only saves tokens by keeping a live cache warm; pinging an already-cold
-      // thread pays a full cache write plus pings. A later run on the thread reconciles again.
+      // thread pays a full cache write plus pings. Skipping without marking handled lets an open
+      // delegatedTasks activation on the same thread still warm it.
       if (trigger === "scheduledTask" && scheduledCacheCold(thread, now)) continue;
+      handled.add(id);
       const decision = decideKeepWarm({
         mode,
         // Derived warming counts its 24 hours from the delegation alone: a user message to the
