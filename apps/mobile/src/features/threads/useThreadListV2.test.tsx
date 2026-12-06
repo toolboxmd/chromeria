@@ -15,6 +15,12 @@ import { useThreadRowProviderInstanceResolver } from "./thread-provider-instance
 import { threadListV2ListItemsAreEqual } from "./threadListV2";
 import { useThreadListV2, useThreadListV2SnoozePresets } from "./useThreadListV2";
 
+const NO_PROMACHOS_HOMES: Parameters<typeof useThreadListV2>[0]["promachosHomeRefs"] = [];
+
+vi.mock("../../state/preferences", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { mobileThreadSortOrderAtom: Atom.make("updated_at") };
+});
 vi.mock("../../state/threads", () => ({
   olderSettledThreads: { shelfAtom: vi.fn() },
   threadFamilies: { mountRows: () => () => {} },
@@ -44,6 +50,9 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   const environmentIds = new Set([environmentId, otherEnvironmentId]);
   const input: Parameters<typeof useThreadListV2>[0] = {
     threads,
+    navigationThreads: threads,
+    promachosHomeRefs: [],
+    promachosShelfExpanded: false,
     pendingTasks: [],
     environmentId: null,
     projectRefs: null,
@@ -128,7 +137,12 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
     thread.id === "thread-0" ? { ...thread, title: "Updated title" } : thread,
   );
   await act(async () =>
-    root.render(<Probe input={{ ...input, threads: updatedThreads }} tab="chats" />),
+    root.render(
+      <Probe
+        input={{ ...input, threads: updatedThreads, navigationThreads: updatedThreads }}
+        tab="chats"
+      />,
+    ),
   );
   expect(
     seen.at(-1)!.layout.items.find((item) => item.thread.id === "thread-0")?.thread.title,
@@ -137,7 +151,12 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   await act(async () =>
     root.render(
       <Probe
-        input={{ ...input, threads: updatedThreads, searchQuery: "Updated title" }}
+        input={{
+          ...input,
+          threads: updatedThreads,
+          navigationThreads: updatedThreads,
+          searchQuery: "Updated title",
+        }}
         tab="chats"
       />,
     ),
@@ -147,7 +166,12 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   await act(async () =>
     root.render(
       <Probe
-        input={{ ...nextMinute, threads: updatedThreads, searchQuery: "Updated title" }}
+        input={{
+          ...nextMinute,
+          threads: updatedThreads,
+          navigationThreads: updatedThreads,
+          searchQuery: "Updated title",
+        }}
         tab="chats"
       />,
     ),
@@ -158,7 +182,12 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   const clockThreads = threads.map((thread) =>
     thread.id === "thread-0" ? { ...thread, snoozedUntil: "2026-01-02T00:00:30.000Z" } : thread,
   );
-  const clockInput = { ...input, threads: clockThreads, snoozedShelfExpanded: true };
+  const clockInput = {
+    ...input,
+    threads: clockThreads,
+    navigationThreads: clockThreads,
+    snoozedShelfExpanded: true,
+  };
   await act(async () => root.render(<Probe input={clockInput} tab="chats" />));
   const beforeClock = seen.at(-1)!;
   expect(beforeClock.layout.snoozedCount).toBe(1);
@@ -244,6 +273,15 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   expect(loaded.layout.items).toHaveLength(160);
   expect(loaded.olderSettledShelf.isListed(threads[150]!)).toBe(true);
   expect(loaded.items).not.toBe(loading.items);
+
+  const homeInput = {
+    ...input,
+    promachosHomeRefs: [{ projectId: threads[0]!.projectId, environmentId }],
+  };
+  await act(async () => root.render(<Probe input={homeInput} tab="chats" />));
+  expect(seen.at(-1)!.layout.promachosCount).toBe(75);
+  await act(async () => root.render(<Probe input={input} tab="chats" />));
+  expect(seen.at(-1)!.layout.promachosCount).toBe(0);
 });
 
 it("keeps list layout, resolvers, and unaffected rows stable across 12 hosts becoming ready while updating real changes", async () => {
@@ -324,6 +362,9 @@ it("keeps list layout, resolvers, and unaffected rows stable across 12 hosts bec
     const firstProvider = providerResolver(threads[0]!);
     const list = useThreadListV2({
       threads,
+      navigationThreads: threads,
+      promachosHomeRefs: NO_PROMACHOS_HOMES,
+      promachosShelfExpanded: false,
       pendingTasks,
       environmentId: null,
       projectRefs: null,
@@ -529,6 +570,9 @@ it("computes per-row reorderSupported accurately across single pinned, active, s
   }) {
     const result = useThreadListV2({
       threads,
+      navigationThreads: threads,
+      promachosHomeRefs: NO_PROMACHOS_HOMES,
+      promachosShelfExpanded: false,
       pendingTasks,
       environmentId: props.environmentId,
       projectRefs: null,
