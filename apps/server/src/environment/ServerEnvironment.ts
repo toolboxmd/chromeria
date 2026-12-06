@@ -273,6 +273,11 @@ export const make = Effect.gen(function* () {
       threadVisitedTracking: true,
       threadPullRequests: true,
       threadPullRequestWatch: true,
+      // Fork: GitHub Issues (toolboxmd/t3code#27) and their thread links (toolboxmd/t3code#28).
+      githubIssues: true,
+      issueLinks: true,
+      // Fork: feature map (toolboxmd/chromeria#235).
+      featureMap: true,
       pullRequestStackActions: true,
       threadPullRequestLinking: true,
       serverResolvedCommandContext: true,
@@ -280,6 +285,7 @@ export const make = Effect.gen(function* () {
       threadWorkspaceMoves: true,
       ...(hostPlatform === "win32" ? {} : { localServerStop: true }),
       previewTunnelSetting: true,
+      executionPurposeVersions: [1],
       environmentIcon: true,
       projectCloneTracking: true,
       projectOrganization: true,
@@ -314,6 +320,7 @@ export const make = Effect.gen(function* () {
       shellOlderSettled: true,
       htmlPreviewTheme: true,
       agentFeedback: true,
+      peerAuthority: 1,
     },
   };
 
