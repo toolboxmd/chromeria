@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  EnvironmentId,
   ProviderDriverKind,
   ThreadId,
   TurnItemId,
@@ -12,6 +13,7 @@ import {
   isJsonToolText,
   toolArgumentLanguage,
   toolCallLines,
+  turnItemHasDetail,
   turnItemOutputImages,
   turnItemOutputText,
 } from "./itemDetail.ts";
@@ -233,6 +235,55 @@ describe("fileReadExcerpt", () => {
   ])("keeps unrecognized output available as text: %j", (output) => {
     const item = toolItem(output);
     expect(fileReadExcerpt(item)).toBeNull();
+  });
+});
+
+describe("turn item detail", () => {
+  const subagentItem = (overrides: Record<string, unknown>) =>
+    ({
+      id: TurnItemId.make("subagent-remote"),
+      type: "subagent",
+      threadId: ThreadId.make("thread-1"),
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "running",
+      title: "Remote roast",
+      subagentId: "node-remote",
+      childThreadId: null,
+      startedAt: DateTime.makeUnsafe("2026-10-05T00:00:00.000Z"),
+      completedAt: null,
+      updatedAt: DateTime.makeUnsafe("2026-10-05T00:00:01.000Z"),
+      ...overrides,
+    }) as never;
+
+  it("offers detail for an attached remote subagent but not an unattached one", () => {
+    expect(
+      turnItemHasDetail(
+        subagentItem({
+          remoteChild: {
+            environmentId: EnvironmentId.make("environment-cavallo"),
+            threadId: ThreadId.make("thread-remote"),
+            label: "cavallo",
+          },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      turnItemHasDetail(
+        subagentItem({
+          remoteChild: {
+            environmentId: EnvironmentId.make("environment-cavallo"),
+            label: "cavallo",
+          },
+        }),
+      ),
+    ).toBe(false);
+    expect(turnItemHasDetail(subagentItem({}))).toBe(false);
   });
 });
 

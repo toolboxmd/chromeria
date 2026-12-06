@@ -19,6 +19,7 @@ import {
 } from "@t3tools/shared/paletteSearch";
 import { threadSearchPullRequests } from "@t3tools/shared/threadPullRequests";
 
+import { threadKey } from "./entities.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
 import { getThreadSortTimestamp } from "./threadSort.ts";
 
@@ -83,20 +84,38 @@ export interface ThreadSearchResultsState {
 /**
  * Filters a thread list to top-level searchable conversations: excludes archived
  * threads, subagents, remote delegates (`delegatedFrom`), side chats, workflow
- * steps, and departed handoff copies.
+ * steps, and departed handoff copies. Chromeria fork: `keepDelegated` keeps delegated tasks.
  */
 export function filterSearchableThreads<
   T extends Pick<EnvironmentThreadShell, "archivedAt" | "lineage"> & {
     readonly delegatedFrom?: EnvironmentThreadShell["delegatedFrom"] | undefined;
     readonly handoff?: EnvironmentThreadShell["handoff"] | undefined;
   },
->(threads: ReadonlyArray<T>): T[] {
+>(threads: ReadonlyArray<T>, options?: { readonly keepDelegated?: boolean }): T[] {
   return threads.filter(
     (thread) =>
       thread.archivedAt === null &&
       thread.handoff?.state !== "departed" &&
-      thread.delegatedFrom == null &&
+      (options?.keepDelegated === true || thread.delegatedFrom == null) &&
       isListedThreadLineage(thread.lineage),
+  );
+}
+
+/**
+ * Fork: command palettes hide provider-native children and delegated tasks the client lists under
+ * their parent (`delegatedUnderParent`), but keep a remote child whose parent it cannot list.
+ */
+export function filterPaletteThreads<
+  T extends Pick<EnvironmentThreadShell, "archivedAt" | "lineage" | "environmentId" | "id"> & {
+    readonly delegatedFrom?: EnvironmentThreadShell["delegatedFrom"] | undefined;
+    readonly handoff?: EnvironmentThreadShell["handoff"] | undefined;
+  },
+>(threads: ReadonlyArray<T>, delegatedUnderParent: ReadonlySet<string>): T[] {
+  return filterSearchableThreads(threads, { keepDelegated: true }).filter(
+    (thread) =>
+      !delegatedUnderParent.has(
+        threadKey({ environmentId: thread.environmentId, threadId: thread.id }),
+      ),
   );
 }
 

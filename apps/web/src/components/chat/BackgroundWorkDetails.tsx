@@ -1,11 +1,13 @@
 import {
   type EnvironmentId,
   type OrchestrationV2PendingBackgroundTask,
-  type OrchestrationV2RemoteTaskChild,
+  NodeId,
+  type OrchestrationV2TurnItem,
   type ScopedThreadRef,
   type ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
+import { findBackgroundSubagentItem } from "@t3tools/client-runtime/state/remote-tasks";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -14,7 +16,9 @@ import { useState } from "react";
 import type { CommandOutputView } from "@t3tools/client-runtime/state/command-output";
 
 import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
-import { useLinkedThreadOpener } from "../../state/linkedThreadView";
+import { useAtomValue } from "@effect/atom-react";
+import { environmentThreadDetails } from "../../state/threads";
+import { useSubagentOpen } from "./useSubagentOpen";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 import { Button, InlineButton } from "../ui/button";
@@ -31,27 +35,60 @@ import { ShellCommandBlock } from "./ShellCommandBlock";
 
 function RemoteSubagentOpenButton(props: {
   readonly parentRef: ScopedThreadRef;
-  readonly remoteChild: OrchestrationV2RemoteTaskChild;
-  readonly title: string;
+  readonly item: Extract<OrchestrationV2TurnItem, { type: "subagent" }> | undefined;
+  readonly task: Extract<OrchestrationV2PendingBackgroundTask, { kind: "subagent" }>;
+  readonly onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
   readonly onOpened: () => void;
 }) {
-  const opener = useLinkedThreadOpener(props.parentRef, props.remoteChild, props.title);
+  const { item, parentRef, task } = props;
+  const taskId = item?.subagentId ?? NodeId.make(task.taskId);
+  const agent = useAtomValue(
+    environmentThreadDetails.threadAtom(parentRef),
+    (thread) => thread?.projection.subagents.find((candidate) => candidate.id === taskId) ?? null,
+  );
+  const childThreadId = task.childThreadId;
+  const environmentId = task.childEnvironmentId;
+  const child =
+    item === undefined
+      ? null
+      : {
+          ...item,
+          id: item.subagentId,
+          remoteChild:
+            item.remoteChild !== undefined &&
+            item.remoteChild.threadId === undefined &&
+            childThreadId !== undefined &&
+            item.remoteChild.environmentId === environmentId
+              ? { ...item.remoteChild, threadId: childThreadId }
+              : item.remoteChild,
+        };
+  const navigation = useSubagentOpen(
+    parentRef,
+    agent ?? child,
+    props.onOpenThread,
+    childThreadId === undefined
+      ? null
+      : { threadId: childThreadId, environmentId: environmentId ?? null },
+  );
   const trigger = useSideThreadTrigger();
-  if (!opener) return null;
+  if (!navigation.canOpen) return null;
   return (
-    <Button
-      size="sm"
-      variant="outline"
-      {...trigger(
-        (intent) => {
-          props.onOpened();
-          opener.open(intent);
-        },
-        { panel: opener.mode === "linked" },
-      )}
-    >
-      <T>Open subagent</T>
-    </Button>
+    <>
+      <Button
+        size="sm"
+        variant="outline"
+        {...trigger(
+          (intent) => {
+            if (!navigation.source) props.onOpened();
+            navigation.openWithIntent(intent);
+          },
+          { panel: navigation.readOnly },
+        )}
+      >
+        <T>Open subagent</T>
+      </Button>
+      {navigation.viewer}
+    </>
   );
 }
 
@@ -60,7 +97,7 @@ export function BackgroundWorkDetails(props: {
   readonly threadId: ThreadId;
   readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
   readonly turnItems: ThreadStructure["turnItems"];
-  readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
   /** The single task's text as the line shows it; without it, Details is always offered. */
   readonly lineLabel: string | undefined;
 }) {
@@ -83,11 +120,15 @@ export function BackgroundWorkDetails(props: {
   const streamsOutput = useCommandOutputStreaming(props.environmentId);
   const parentRef = scopeThreadRef(props.environmentId, props.threadId);
   const sections = props.tasks.map((task) => {
-    const item = props.turnItems.findLast((candidate) =>
-      task.itemId === undefined
-        ? (candidate.nativeItemRef?.nativeId || candidate.id) === (task.nativeItemId ?? task.taskId)
-        : candidate.id === task.itemId,
-    );
+    const item =
+      task.kind === "subagent"
+        ? findBackgroundSubagentItem(props.turnItems, task.taskId, task.itemId)
+        : props.turnItems.findLast((candidate) =>
+            task.itemId === undefined
+              ? (candidate.nativeItemRef?.nativeId || candidate.id) ===
+                (task.nativeItemId ?? task.taskId)
+              : candidate.id === task.itemId,
+          );
     const command = task.command ?? (item?.type === "command_execution" ? item.input : undefined);
     const description = task.description?.trim();
     const describedApart = !!description && description !== command?.trim();
@@ -98,14 +139,20 @@ export function BackgroundWorkDetails(props: {
         : kindLabel(task.kind);
     const itemId = task.itemId ?? (item?.type === "command_execution" ? item.id : undefined);
     const outputItemId = itemId && streamsOutput && item?.status === "running" ? itemId : undefined;
-    const childThreadId = task.kind === "subagent" ? task.childThreadId : undefined;
+    // Fork: a remote child's thread id names a thread in its own environment.
+    const childThreadId =
+      task.kind === "subagent" &&
+      (task.childEnvironmentId === undefined || task.childEnvironmentId === props.environmentId)
+        ? task.childThreadId
+        : undefined;
     const remoteChild =
       task.kind === "subagent" && item?.type === "subagent" ? item.remoteChild : undefined;
     const addsToLine =
       (describedApart && description !== props.lineLabel) ||
       (!!command && command.trim() !== props.lineLabel) ||
       !!childThreadId ||
-      !!remoteChild;
+      !!remoteChild ||
+      (task.kind === "subagent" && task.childEnvironmentId !== undefined);
     return {
       task,
       item,
@@ -159,53 +206,52 @@ export function BackgroundWorkDetails(props: {
         </DialogHeader>
         <DialogPanel>
           <div className="space-y-5">
-            {sections.map(
-              ({ task, item, command, title, outputItemId, childThreadId, remoteChild }) => (
-                <section key={task.taskId} className="space-y-2 text-sm">
-                  <div className="flex items-baseline justify-between gap-3">
-                    <h3 className="font-medium">{title}</h3>
-                    <span className="shrink-0 text-xs text-muted-foreground">
-                      {backgroundWorkHoldsCompletion([task])
-                        ? gt({ context: "status of background work" })`Waiting`
-                        : gt({ context: "status of background work" })`Running`}
-                    </span>
+            {sections.map(({ task, item, command, title, outputItemId, childThreadId }) => (
+              <section key={task.taskId} className="space-y-2 text-sm">
+                <div className="flex items-baseline justify-between gap-3">
+                  <h3 className="font-medium">{title}</h3>
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    {backgroundWorkHoldsCompletion([task])
+                      ? gt({ context: "status of background work" })`Waiting`
+                      : gt({ context: "status of background work" })`Running`}
+                  </span>
+                </div>
+                {command ? (
+                  <div className="rounded-md border border-border bg-muted/20 p-3 font-mono text-xs whitespace-pre-wrap break-words">
+                    <ShellCommandBlock command={command} />
                   </div>
-                  {command ? (
-                    <div className="rounded-md border border-border bg-muted/20 p-3 font-mono text-xs whitespace-pre-wrap break-words">
-                      <ShellCommandBlock command={command} />
-                    </div>
-                  ) : null}
-                  {outputItemId ? (
-                    <div className="font-mono text-xs whitespace-pre-wrap break-words">
-                      <CommandOutputPanel
-                        environmentId={props.environmentId}
-                        threadId={task.sourceThreadId ?? item?.threadId ?? props.threadId}
-                        itemId={outputItemId}
-                      />
-                    </div>
-                  ) : null}
-                  {childThreadId ? (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => {
-                        setOpen(false);
-                        props.onOpenThread(childThreadId);
-                      }}
-                    >
-                      <T>Open subagent</T>
-                    </Button>
-                  ) : remoteChild ? (
-                    <RemoteSubagentOpenButton
-                      parentRef={parentRef}
-                      remoteChild={remoteChild}
-                      title={title}
-                      onOpened={() => setOpen(false)}
+                ) : null}
+                {outputItemId ? (
+                  <div className="font-mono text-xs whitespace-pre-wrap break-words">
+                    <CommandOutputPanel
+                      environmentId={props.environmentId}
+                      threadId={task.sourceThreadId ?? item?.threadId ?? props.threadId}
+                      itemId={outputItemId}
                     />
-                  ) : null}
-                </section>
-              ),
-            )}
+                  </div>
+                ) : null}
+                {childThreadId ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setOpen(false);
+                      props.onOpenThread(childThreadId);
+                    }}
+                  >
+                    <T>Open subagent</T>
+                  </Button>
+                ) : task.kind === "subagent" ? (
+                  <RemoteSubagentOpenButton
+                    parentRef={parentRef}
+                    item={item?.type === "subagent" ? item : undefined}
+                    task={task}
+                    onOpenThread={props.onOpenThread}
+                    onOpened={() => setOpen(false)}
+                  />
+                ) : null}
+              </section>
+            ))}
           </div>
         </DialogPanel>
       </DialogPopup>
