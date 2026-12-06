@@ -19,7 +19,11 @@ import {
 import * as ExecutionPurposeAdmission from "./ExecutionPurpose.ts";
 import type { BareReadGrant } from "./bareReadGrant.ts";
 import * as BareLaunch from "./BareLaunch.ts";
-import { type BareLaunchRequest, type OrchestrationV2ThreadPrismRole } from "@t3tools/contracts";
+import {
+  type BareLaunchRequest,
+  type OrchestrationV2ThreadPrismRole,
+  PROMACHOS_KEEP_WARM_MAX_AWAY_MS,
+} from "@t3tools/contracts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -166,6 +170,8 @@ export interface ThreadLaunchInput {
   readonly owner?: string;
   /** Fork: launched as the Promachos (toolboxmd/chromeria#532). */
   readonly prismRole?: OrchestrationV2ThreadPrismRole;
+  /** Fork: turns keep-warm on at fresh top-level creation with this away cap (Claude only). */
+  readonly defaultKeepWarmMaxAwayMs?: number;
 }
 
 type PreparationInput = Pick<
@@ -2061,12 +2067,16 @@ const make = Effect.gen(function* () {
           return yield* mapError(input, "resolve-project", threadId)("Project identity changed.");
         }
         // Fork: fresh top-level Promachos threads on Claude warm for 9 h by default.
+        const defaultKeepWarmMaxAwayMs =
+          input.defaultKeepWarmMaxAwayMs ??
+          (input.prismRole === "promachos" ? PROMACHOS_KEEP_WARM_MAX_AWAY_MS : undefined);
         if (
+          defaultKeepWarmMaxAwayMs !== undefined &&
           input.reuseExistingThread !== true &&
           Option.isNone(launchReceipt) &&
           claimed.replayed !== true
         ) {
-          yield* KeepWarm.enableDefaultKeepWarm(committedThread).pipe(
+          yield* KeepWarm.enableDefaultKeepWarm(committedThread, defaultKeepWarmMaxAwayMs).pipe(
             Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
             Effect.provideService(ProviderRegistry.ProviderRegistry, providerRegistry),
             Effect.catchCause((cause) =>

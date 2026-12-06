@@ -332,6 +332,28 @@ export function registerPromachosLaunchTests<E>({
         expect(retry.resumed).toBe(true);
         expect((yield* settings.getSettings).threadIdleModes[first.threadId]).toBeUndefined();
 
+        // MCP t3_thread_launch with prismRole: "promachos" passes defaultKeepWarmMaxAwayMs
+        // without recording prismRole on the thread.
+        const mcpInput = {
+          ...launchInput({
+            command: "mcp-promachos:claude-warm",
+            thread: "mcp-promachos:claude-warm",
+            message: "Hello",
+          }),
+          defaultKeepWarmMaxAwayMs: 9 * 60 * 60_000,
+        };
+        const mcpFirst = yield* launches.launch(mcpInput);
+        expect(mcpFirst.projection.thread.prismRole).toBeUndefined();
+        expect((yield* settings.getSettings).threadIdleModes[mcpFirst.threadId]).toMatchObject({
+          type: "keepWarm",
+          maxAwayMs: 9 * 60 * 60_000,
+          stopped: null,
+        });
+        yield* settings.updateSettings({ threadIdleModes: { [mcpFirst.threadId]: null } });
+        const mcpRetry = yield* launches.launch(mcpInput);
+        expect(mcpRetry.resumed).toBe(true);
+        expect((yield* settings.getSettings).threadIdleModes[mcpFirst.threadId]).toBeUndefined();
+
         const ordinary = yield* launches.launch(
           launchInput({ command: "ordinary:claude", thread: "ordinary:claude", message: "Hi" }),
         );

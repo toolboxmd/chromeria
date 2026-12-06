@@ -1,7 +1,6 @@
 import {
   CommandId,
   isDelegatedAppThread,
-  isPromachosThread,
   KEEP_WARM_PING_TEXT,
   keepWarmPingMessageId,
   MessageId,
@@ -70,17 +69,17 @@ const isoOrNull = (value: DateTime.Utc | null | undefined) =>
   value == null ? null : DateTime.formatIso(value);
 
 /**
- * Turns keep-warm on with the Promachos default away cap for a newly created top-level Promachos
- * thread on a supported provider. Skips unsupported providers or existing entries instead of failing.
+ * Turns keep-warm on with a default away cap for a newly created top-level thread on a supported
+ * provider. Skips children, delegated threads, unsupported providers, and existing entries.
  */
 export const enableDefaultKeepWarm = Effect.fn("KeepWarm.enableDefault")(function* (
   thread: Pick<
     OrchestrationV2ThreadShell,
-    "id" | "providerInstanceId" | "prismRole" | "lineage" | "delegatedFrom"
+    "id" | "providerInstanceId" | "lineage" | "delegatedFrom"
   >,
   maxAwayMs: number = PROMACHOS_KEEP_WARM_MAX_AWAY_MS,
 ) {
-  if (!isPromachosThread(thread) || isDelegatedAppThread(thread)) return;
+  if (thread.lineage.parentThreadId !== null || isDelegatedAppThread(thread)) return;
   const settings = yield* ServerSettings.ServerSettingsService;
   const registry = yield* ProviderRegistry.ProviderRegistry;
   if ((yield* settings.getSettings).threadIdleModes[thread.id] !== undefined) return;

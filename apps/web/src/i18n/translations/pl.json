@@ -24461,16 +24461,18 @@
   ],
   "9936d8d7e11f3eec": "Only Claude keeps its prompt cache for an hour, so a ping would not help.",
   "af9bf90769034971": [
-    "Stopped after ",
+    "Zatrzymano po ",
     [
       "count",
       "plural",
       {
-        "one": [["count"], " hour"],
-        "other": [["count"], " hours"]
+        "one": [["count"], " godzinie"],
+        "few": [["count"], " godzinach"],
+        "many": [["count"], " godzinach"],
+        "other": [["count"], " godzinach"]
       }
     ],
-    " without your message."
+    " bez Twojej wiadomości."
   ],
   "8d21fc07b83a037f": "Stopped at the provider's usage limit.",
   "bb31bd1def5f89c2": "Stopped because the thread was archived.",

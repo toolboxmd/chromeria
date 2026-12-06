@@ -13531,16 +13531,16 @@
   ],
   "9936d8d7e11f3eec": "Bara Claude behåller sin promptcache i en timme, så en ping skulle inte hjälpa.",
   "af9bf90769034971": [
-    "Stopped after ",
+    "Stoppades efter ",
     [
       "count",
       "plural",
       {
-        "one": [["count"], " hour"],
-        "other": [["count"], " hours"]
+        "one": [["count"], " timme"],
+        "other": [["count"], " timmar"]
       }
     ],
-    " without your message."
+    " utan meddelande från dig."
   ],
   "8d21fc07b83a037f": "Stoppades vid leverantörens användningsgräns.",
   "bb31bd1def5f89c2": "Stoppades eftersom tråden arkiverades.",

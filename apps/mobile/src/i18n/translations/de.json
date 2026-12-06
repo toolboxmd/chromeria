@@ -13715,16 +13715,16 @@
   ],
   "9936d8d7e11f3eec": "Nur Claude hält seinen Prompt-Cache eine Stunde lang, daher würde ein Ping nicht helfen.",
   "af9bf90769034971": [
-    "Stopped after ",
+    "Nach ",
     [
       "count",
       "plural",
       {
-        "one": [["count"], " hour"],
-        "other": [["count"], " hours"]
+        "one": [["count"], " Stunde"],
+        "other": [["count"], " Stunden"]
       }
     ],
-    " without your message."
+    " ohne deine Nachricht beendet."
   ],
   "8d21fc07b83a037f": "Am Nutzungslimit des Anbieters beendet.",
   "bb31bd1def5f89c2": "Beendet, weil der Thread archiviert wurde.",

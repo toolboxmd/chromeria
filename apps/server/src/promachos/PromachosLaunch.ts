@@ -1,4 +1,4 @@
-import { CommandId } from "@t3tools/contracts";
+import { CommandId, PROMACHOS_KEEP_WARM_MAX_AWAY_MS } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -122,6 +122,7 @@ const make = Effect.gen(function* () {
       .pipe(Effect.mapError((cause) => new PromachosLaunchError({ reason: "routing", cause })));
     return {
       ...input,
+      defaultKeepWarmMaxAwayMs: PROMACHOS_KEEP_WARM_MAX_AWAY_MS,
       modelSelection: selected.modelSelection,
       initialMessage: {
         ...input.initialMessage,

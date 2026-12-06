@@ -21663,16 +21663,14 @@
   ],
   "9936d8d7e11f3eec": "프롬프트 캐시를 1시간 유지하는 것은 Claude뿐이라 핑이 도움이 되지 않습니다.",
   "af9bf90769034971": [
-    "Stopped after ",
     [
       "count",
       "plural",
       {
-        "one": [["count"], " hour"],
-        "other": [["count"], " hours"]
+        "other": [["count"], "시간"]
       }
     ],
-    " without your message."
+    " 동안 메시지가 없어 중지되었습니다."
   ],
   "8d21fc07b83a037f": "제공자의 사용량 한도에 도달해 중지되었습니다.",
   "bb31bd1def5f89c2": "스레드가 보관되어 중지되었습니다.",
