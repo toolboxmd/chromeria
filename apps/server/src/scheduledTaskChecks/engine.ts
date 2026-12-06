@@ -78,6 +78,8 @@ export interface RunObservation {
    * continuing or awaiting a conclusive recovery decision.
    */
   readonly busy: boolean;
+  /** Someone stopped the latest send's work or its thread, so the agent is not asked to continue. */
+  readonly stopped?: boolean;
   /** The thread waits on the user: a pending approval, question or plan. */
   readonly blocked: boolean;
   /** The thread stopped on a usage limit. */
@@ -199,6 +201,7 @@ const replaceRun = (state: CheckState, run: CheckedRun): CheckState => ({
   runs: state.runs.map((entry) => (entry.id === run.id ? run : entry)),
 });
 
+const RUN_STOPPED = "The run was stopped before its outcome check passed.";
 const ORPHANED_COMMAND =
   "This command run was interrupted before its result was recorded, for example by a Chromeria restart. It may or may not have finished, and it was not run again.";
 
@@ -842,7 +845,8 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
         if (run.stage === "needs-you") return;
         const now = yield* Clock.currentTimeMillis;
         const observation = yield* deps.observe(task, run);
-        if (observation.unavailable) {
+        const stopped = observation.stopped === true;
+        if (observation.unavailable && !stopped) {
           yield* store(state, {
             ...replaceRun(state, {
               ...run,
@@ -879,8 +883,8 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
           run = { ...run, hasWork: true };
           state = yield* store(state, replaceRun(state, run));
         }
-        if (observation.blocked) return;
-        if (observation.usageLimit !== null) {
+        if (observation.blocked && !stopped) return;
+        if (observation.usageLimit !== null && !stopped) {
           const resetAt =
             observation.usageLimit.resetAt === null ? null : iso(observation.usageLimit.resetAt);
           if (run.stage !== "usage-limit" || run.retryAt !== resetAt) {
@@ -902,30 +906,32 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
             return;
         } else if (observation.busy) {
           return;
-        } else if (run.stage === "running" || run.stage === "usage-limit") {
+        } else if (stopped || run.stage === "running" || run.stage === "usage-limit") {
           // A passed check waits for bound reports before it is run again.
-          if (run.awaitingReports === true && fence.kind !== "released") return;
+          if (run.awaitingReports === true && fence.kind !== "released" && !stopped) return;
           const { result, cwd } = yield* check(task, state, run, now);
-          if (result.passed) {
+          if (result.passed || stopped) {
             const checked = state;
-            const passedRun = run;
+            const settledRun = run;
             // Settle only in one transaction that re-evaluates the run's own work,
             // which may have resumed during the check, and every bound report.
             yield* sql.withTransaction(
               Effect.gen(function* () {
-                if (yield* deps.workOpen(passedRun)) return;
-                const fence = yield* deps.reportsFence(passedRun.id);
-                const checkedRun = { ...passedRun, checkCwd: cwd, check: result, retryAt: null };
+                if (yield* deps.workOpen(settledRun)) return;
+                const fence = yield* deps.reportsFence(settledRun.id);
+                const checkedRun = { ...settledRun, checkCwd: cwd, check: result, retryAt: null };
                 if (fence.kind === "needs-you")
                   return yield* reportNeedsYou(checked, checkedRun, fence.reason);
-                const released = fence.kind === "released";
+                // Stop holds a report that still waits, so a stopped run does not wait for it.
+                const released = stopped || fence.kind === "released";
                 yield* store(checked, {
                   ...replaceRun(checked, {
                     ...checkedRun,
-                    stage: released ? "done" : passedRun.stage,
+                    stage: released ? "done" : settledRun.stage,
                     awaitingReports: !released,
+                    error: released && !result.passed ? RUN_STOPPED : settledRun.error,
                   }),
-                  ...(released ? { failureStreak: 0, lastError: null } : {}),
+                  ...(released && result.passed ? { failureStreak: 0, lastError: null } : {}),
                 });
               }),
             );

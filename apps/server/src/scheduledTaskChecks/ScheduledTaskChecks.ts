@@ -34,7 +34,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { isSqlError, type SqlError } from "effect/sql/SqlError";
 
-import { isThreadRetired } from "../childThreads/retirement.ts";
+import { readRetirementState } from "../childThreads/retirement.ts";
 import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as Prism from "../prism/PrismService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -242,6 +242,12 @@ const makeEngine = Effect.gen(function* () {
   const shellOf = (threadId: ThreadId) =>
     projections.getThreadShell(threadId).pipe(Effect.mapError(checkError("Could not read thread")));
 
+  const retirementOf = (threadId: ThreadId) =>
+    readRetirementState(threadId).pipe(
+      Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
+      Effect.mapError(checkError("Could not read thread retirement")),
+    );
+
   const dispatchCheckedSend = Effect.fn("ScheduledTaskChecks.dispatchCheckedSend")(function* (
     taskId: ScheduledTaskId,
     run: CheckedRun,
@@ -303,6 +309,12 @@ const makeEngine = Effect.gen(function* () {
       ).pipe(Effect.mapError(checkError("Could not start the scheduled thread")));
       return;
     }
+    // A run without work yet resumes a stopped thread, as any scheduled task does; a "continue"
+    // never does, and neither reopens a Spectrum.
+    const resumes =
+      send.kind === "start" &&
+      (yield* retirementOf(threadId)).retired &&
+      (yield* shellOf(threadId))?.forkSpectrumRunning === undefined;
     yield* threads
       .sendToThread({
         purposeSource: payload.purposeSource,
@@ -315,7 +327,7 @@ const makeEngine = Effect.gen(function* () {
         attachments: [],
         // Never interrupt the thread; its stored model and effort are kept.
         mode: "queue",
-        ...provenance,
+        ...(resumes ? ({ createdBy: "agent", creationSource: "mcp" } as const) : provenance),
       })
       .pipe(Effect.mapError(checkError("Could not send the scheduled message")));
   });
@@ -365,12 +377,6 @@ const makeEngine = Effect.gen(function* () {
             runError: null,
           };
         }
-        const retired =
-          shell.archivedAt !== null ||
-          (yield* isThreadRetired(threadId).pipe(
-            Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
-            Effect.mapError(checkError("Could not read thread retirement")),
-          ));
         const messageIds = run.sends.map((send) => send.messageId);
         const rows =
           messageIds.length === 0
@@ -383,9 +389,14 @@ const makeEngine = Effect.gen(function* () {
         const sendRuns = rows.flatMap((row) => Option.toArray(decodeRun(row.payload_json)));
         const queued = yield* sql`
           SELECT 1 FROM orchestration_v2_projection_runs
-          WHERE thread_id = ${threadId} AND status = 'queued' LIMIT 1
+          WHERE thread_id = ${threadId} AND status = 'queued'
+            -- Stop holds queued messages until a person sends them.
+            AND json_extract(payload_json, '$.queueHeld') IS NOT 1
+          LIMIT 1
         `.pipe(Effect.mapError(checkError("Could not read runs")));
         const last = run.sends.at(-1);
+        const landed =
+          last !== undefined && sendRuns.some((entry) => entry.userMessageId === last.messageId);
         const limited = shell.status === "failed" && shell.lastErrorClass === "usage_limit";
         // The latest send's work, followed through exact continuations and recovery facts.
         const work =
@@ -394,17 +405,26 @@ const makeEngine = Effect.gen(function* () {
             : yield* followSend(threadId, last.messageId).pipe(
                 Effect.mapError(checkError("Could not follow the scheduled run")),
               );
+        // Stop retires the thread, so whatever its work came to, this run is over.
+        const { retired, complete } = yield* retirementOf(threadId);
+        const stopped =
+          work?.kind === "stopped" ||
+          (retired && complete && work !== null && work.kind !== "waiting");
+        // Stop may still be ending the turn, and a "start" send resumes the thread once it lands.
+        const settling = landed
+          ? shell.activeRunId !== null
+          : last?.kind === "start" && shell.forkSpectrumRunning === undefined;
         return {
-          unavailable: retired,
+          unavailable: shell.archivedAt !== null || !complete || (retired && !settling),
           threadMissing: false,
-          landed:
-            last !== undefined && sendRuns.some((entry) => entry.userMessageId === last.messageId),
+          landed,
           started: sendRuns.some((entry) => entry.startedAt !== null),
           busy:
             shell.activeRunId !== null ||
             BUSY_STATUSES.has(shell.status) ||
             queued.length > 0 ||
             (sendRuns.length > 0 && work?.kind === "waiting"),
+          stopped,
           blocked: shell.pendingRuntimeRequest !== null || shell.hasActionableProposedPlan,
           usageLimit: limited
             ? {
