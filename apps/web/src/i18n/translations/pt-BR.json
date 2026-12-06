@@ -22847,7 +22847,18 @@
     ]
   ],
   "9936d8d7e11f3eec": "Só o Claude mantém o cache de prompt por uma hora, então um ping não ajudaria.",
-  "b64f844346ce8c88": "Parou após 24 horas sem mensagem sua.",
+  "af9bf90769034971": [
+    "Parou após ",
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " hora"],
+        "other": [["count"], " horas"]
+      }
+    ],
+    " sem mensagem sua."
+  ],
   "8d21fc07b83a037f": "Parou no limite de uso do provedor.",
   "bb31bd1def5f89c2": "Parou porque a conversa foi arquivada.",
   "37f9396686fc356c": "Parou porque a conversa foi concluída.",

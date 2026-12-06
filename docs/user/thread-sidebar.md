@@ -67,7 +67,10 @@ chat shows them as one gray line, such as "Kept warm, 4 pings".
 
 It stops by itself 24 hours after your last message or after you turned it on,
 whichever is later; at the provider's usage limit; and when you archive or settle
-the thread. The control says which. Only Claude threads offer it, because other
+the thread. The control says which. New Promachos threads on Claude start with
+**Keep cache warm** on and stop by themselves 9 hours after launch or your last
+message, whichever is later; turning the switch off keeps it off, and turning it
+back on gives the normal 24 hours. Only Claude threads offer it, because other
 providers' caches do not last an hour. On a Claude API key the cache lasts 5
 minutes, so the ping does not help there.
 

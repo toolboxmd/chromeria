@@ -10,6 +10,7 @@ import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   ProjectId,
+  PROMACHOS_KEEP_WARM_MAX_AWAY_MS,
   ProviderInstanceId,
   ProviderDriverKind,
   type ServerProvider,
@@ -239,6 +240,7 @@ it.effect("attributes a launched thread's first message to the calling thread", 
     let launchedSender: ThreadId | undefined;
     let launchedOwner: string | undefined;
     let launchedRole: string | undefined;
+    let launchedDefaultKeepWarmMaxAwayMs: number | undefined;
     const layerDependencies = Layer.mergeAll(
       ServerSettings.layerTest(),
       NodeCrypto.layer,
@@ -263,6 +265,7 @@ it.effect("attributes a launched thread's first message to the calling thread", 
           launchedSender = input.initialMessage?.senderThreadId;
           launchedOwner = input.owner;
           launchedRole = input.prismRole;
+          launchedDefaultKeepWarmMaxAwayMs = input.defaultKeepWarmMaxAwayMs;
           return Effect.succeed({
             threadId: input.threadId,
             projection: {
@@ -310,6 +313,7 @@ it.effect("attributes a launched thread's first message to the calling thread", 
     expect(launchedOwner).toBe("Pauli");
     // Fork: an agent cannot make itself the Promachos (toolboxmd/chromeria#532).
     expect(launchedRole).toBeUndefined();
+    expect(launchedDefaultKeepWarmMaxAwayMs).toBe(PROMACHOS_KEEP_WARM_MAX_AWAY_MS);
   }),
 );
 

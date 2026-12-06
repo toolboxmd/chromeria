@@ -22684,7 +22684,18 @@
     ]
   ],
   "9936d8d7e11f3eec": "Bara Claude behåller sin promptcache i en timme, så en ping skulle inte hjälpa.",
-  "b64f844346ce8c88": "Stoppades efter 24 timmar utan meddelande från dig.",
+  "af9bf90769034971": [
+    "Stoppades efter ",
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " timme"],
+        "other": [["count"], " timmar"]
+      }
+    ],
+    " utan meddelande från dig."
+  ],
   "8d21fc07b83a037f": "Stoppades vid leverantörens användningsgräns.",
   "bb31bd1def5f89c2": "Stoppades eftersom tråden arkiverades.",
   "37f9396686fc356c": "Stoppades eftersom tråden avslutades.",

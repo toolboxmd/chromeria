@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { IsoDateTime } from "./baseSchemas.ts";
+import { IsoDateTime, PositiveInt } from "./baseSchemas.ts";
 import type { OrchestrationV2ThreadShell } from "./orchestrationV2.ts";
 import { WightMode } from "./wight.ts";
 
@@ -8,6 +8,8 @@ import { WightMode } from "./wight.ts";
 export const KEEP_WARM_INTERVAL_MS = 55 * 60_000;
 /** The user's figure: after this long without their message, warming costs more than it saves. */
 export const KEEP_WARM_MAX_AWAY_MS = 24 * 60 * 60_000;
+/** Default away cap when a new top-level Promachos thread on Claude warms automatically. */
+export const PROMACHOS_KEEP_WARM_MAX_AWAY_MS = 9 * 60 * 60_000;
 export const KEEP_WARM_PING_TEXT =
   "Keep-warm ping from T3 Code while the user is away. Reply with one word and use no tools.";
 const KEEP_WARM_MESSAGE_ID_PREFIX = "keep-warm:";
@@ -28,6 +30,8 @@ export const KeepWarmMode = Schema.Struct({
   hiddenRequestAt: Schema.NullOr(IsoDateTime).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  /** Per-activation away limit; absent means the manual 24-hour cap. */
+  maxAwayMs: Schema.optionalKey(PositiveInt),
   stopped: Schema.NullOr(Schema.Struct({ at: IsoDateTime, reason: KeepWarmStopReason })),
 });
 export type KeepWarmMode = typeof KeepWarmMode.Type;
@@ -64,8 +68,8 @@ const epoch = (value: string | null | undefined): number | null => {
 
 /**
  * When a keep-warm thread pings next and when it stops by itself: 55 minutes after the latest
- * request (shown or hidden), and 24 hours after the later of the user's latest message and
- * turning keep-warm on (the user's choice, toolboxmd/chromeria#928).
+ * request (shown or hidden), and `maxAwayMs` (default 24 hours, 9 hours for default Promachos
+ * activation) after the later of the user's latest message and turning keep-warm on.
  */
 export function keepWarmSchedule(
   mode: KeepWarmMode,
@@ -82,8 +86,9 @@ export function keepWarmSchedule(
   );
   const enabledAt = epoch(mode.enabledAt) ?? 0;
   const userAt = epoch(thread.latestUserMessageAt);
+  const maxAwayMs = mode.maxAwayMs ?? KEEP_WARM_MAX_AWAY_MS;
   return {
     nextPingAt: lastRequest === null ? null : lastRequest + KEEP_WARM_INTERVAL_MS,
-    stopsAt: Math.max(enabledAt, userAt ?? 0) + KEEP_WARM_MAX_AWAY_MS,
+    stopsAt: Math.max(enabledAt, userAt ?? 0) + maxAwayMs,
   };
 }

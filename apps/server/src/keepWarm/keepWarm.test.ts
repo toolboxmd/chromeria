@@ -186,6 +186,29 @@ describe("Keep cache warm", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect(
+    "honors a shorter per-activation away cap after the later of enabledAt and user message",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness(
+          withMode(warm({ enabledAt: iso(2 * HOUR), maxAwayMs: 9 * HOUR })),
+          thread({ latestRunAt: iso(0), latestUserMessageAt: iso(0) }),
+        );
+        yield* TestClock.adjust(2 * HOUR);
+        yield* h.reconcile();
+        // 9 hours from enabledAt (hour 2) is hour 11; a user message at hour 5 moves it to hour 14.
+        yield* TestClock.adjust(3 * HOUR);
+        h.thread({ latestUserMessageAt: iso(5 * HOUR), latestRunAt: iso(5 * HOUR) });
+        yield* h.reconcile();
+        yield* TestClock.adjust(6 * HOUR);
+        expect(h.mode()).toMatchObject({ stopped: null });
+        yield* TestClock.adjust(3 * HOUR);
+        expect(h.mode()).toMatchObject({
+          stopped: { at: iso(14 * HOUR), reason: "userAway" },
+        });
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("stops when the provider reports a usage limit", () =>
     Effect.gen(function* () {
       const h = yield* harness(withMode(warm()));

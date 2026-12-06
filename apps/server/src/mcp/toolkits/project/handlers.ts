@@ -19,6 +19,7 @@ import {
   OrchestratorMcpFailure,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   ProjectId,
+  PROMACHOS_KEEP_WARM_MAX_AWAY_MS,
   type TaskFolderError,
   type Project as ProjectRecord,
   type ServerProvider,
@@ -690,6 +691,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ...(caller === undefined ? {} : { owner: threadOwner(caller) }),
                 // An agent's launch never records the Promachos role: only the user's own
                 // Promachos conversations may answer for them (toolboxmd/chromeria#532).
+                ...(input.prismRole === "promachos"
+                  ? { defaultKeepWarmMaxAwayMs: PROMACHOS_KEEP_WARM_MAX_AWAY_MS }
+                  : {}),
                 ...(linkOrigin === undefined ? {} : { linkOrigin }),
                 // Kept only alongside linkOrigin: thread.create drops it otherwise.
                 ...(input.delegatedFrom === undefined
