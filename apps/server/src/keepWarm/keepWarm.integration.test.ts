@@ -20,8 +20,11 @@ import {
 import type { ProviderAdapterV2 } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ClaudeProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
@@ -34,6 +37,7 @@ import * as Harness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as Persistence from "../persistence/Sqlite.ts";
 import * as Providers from "../provider/ProviderRegistry.ts";
 import { ServerActivation } from "../serverActivation.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as Settings from "../serverSettings.ts";
 import * as Hooks from "../wight/AdmissionHooks.ts";
 import * as KeepWarm from "./KeepWarmService.ts";
@@ -65,7 +69,7 @@ const foundation = Layer.mergeAll(
   Projection.layer.pipe(Layer.provide(NodeCrypto.layerDigest), Layer.provide(database)),
   Layer.mock(Providers.ProviderRegistry)({
     getProviders: Effect.succeed([provider]),
-    streamChanges: Effect.never as never,
+    streamChanges: Stream.never,
   }),
 );
 const hooks = Hooks.layer.pipe(Layer.provide(foundation));
@@ -311,32 +315,35 @@ it.effect(
     Effect.gen(function* () {
       const settings = yield* Settings.ServerSettingsService;
       const hooks = yield* Hooks.AdmissionHooks;
-      const command = {
-        type: "message.dispatch" as const,
-        threadId,
-        commandId: CommandId.make("keep-warm:admission"),
-        messageId: MessageId.make("keep-warm:admission"),
-        text: KEEP_WARM_PING_TEXT,
-        attachments: [],
-        dispatchMode: { type: "start_immediately" as const },
-        createdBy: "agent" as const,
-        creationSource: "server" as const,
-        idleAdmission: {
-          mode: "keepWarm" as const,
-          latestRunId: null,
-          updatedAt: 0,
-          providerInstanceId: instanceId,
-          enabledAt: "1970-01-01T00:00:00.000Z",
-          trigger: "delegatedTasks" as const,
-        },
-      };
-      assert.isTrue(yield* hooks.permits(command));
-      yield* settings.updateSettings({
-        threadIdleModes: {
-          [threadId]: { type: "wight", enabledAt: "1970-01-01T00:00:00.000Z", expiresAt: null },
-        },
-      });
-      assert.isFalse(yield* hooks.permits(command));
+      for (const trigger of ["delegatedTasks", "scheduledTask"] as const) {
+        const command = {
+          type: "message.dispatch" as const,
+          threadId,
+          commandId: CommandId.make(`keep-warm:admission:${trigger}`),
+          messageId: MessageId.make(`keep-warm:admission:${trigger}`),
+          text: KEEP_WARM_PING_TEXT,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" as const },
+          createdBy: "agent" as const,
+          creationSource: "server" as const,
+          idleAdmission: {
+            mode: "keepWarm" as const,
+            latestRunId: null,
+            updatedAt: 0,
+            providerInstanceId: instanceId,
+            enabledAt: "1970-01-01T00:00:00.000Z",
+            trigger,
+          },
+        };
+        yield* settings.updateSettings({ threadIdleModes: { [threadId]: null } });
+        assert.isTrue(yield* hooks.permits(command));
+        yield* settings.updateSettings({
+          threadIdleModes: {
+            [threadId]: { type: "wight", enabledAt: "1970-01-01T00:00:00.000Z", expiresAt: null },
+          },
+        });
+        assert.isFalse(yield* hooks.permits(command));
+      }
     }).pipe(Effect.provide(layer)),
 );
 
@@ -471,4 +478,150 @@ it.effect(
         rows.map(([parent, , , , expected]) => [parent, expected]),
       );
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "only enabled bound non-fresh-session timer tasks in the future count, picking the earliest run",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const now = "1970-01-01T02:00:00.000Z";
+      const past = "1970-01-01T01:00:00.000Z";
+      const soon = "1970-01-01T04:00:00.000Z";
+      const later = "1970-01-01T10:00:00.000Z";
+      yield* TestClock.adjust(2 * 60 * 60_000);
+      const insert = (
+        id: string,
+        opts: {
+          enabled?: number;
+          threadId?: string | null;
+          threadMode?: string;
+          schedule?: object;
+          nextRunAt?: string | null;
+        },
+      ) => sql`
+        INSERT INTO scheduled_tasks (
+          task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode,
+          workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+          created_by, creation_source, created_at, updated_at, next_run_at, last_run_status, run_count
+        ) VALUES (
+          ${id}, ${id}, 'p', ${opts.enabled ?? 1},
+          ${JSON.stringify(opts.schedule ?? { type: "once", runAt: soon })},
+          'p', ${opts.threadId === undefined ? `thread:${id}` : opts.threadId},
+          ${opts.threadMode ?? "continue"},
+          '{"type":"root"}', '{"instanceId":"claudeAgent","model":"claude-haiku-4-5"}',
+          'full-access', 'default', 'agent', 'mcp', ${now}, ${now},
+          ${opts.nextRunAt === undefined ? soon : opts.nextRunAt}, 'never', 0
+        )`;
+      // Eligible thread with past, soon, and later runs: must pick soon.
+      yield* insert("multi-past", { threadId: "thread:multi", nextRunAt: past });
+      yield* insert("multi-later", { threadId: "thread:multi", nextRunAt: later });
+      yield* insert("multi-soon", { threadId: "thread:multi", nextRunAt: soon });
+      // Excluded rows.
+      yield* insert("unbound", { threadId: null });
+      yield* insert("fresh", { threadMode: "fresh_session" });
+      yield* insert("new-thread", { threadMode: "new_thread" });
+      yield* insert("disabled", { enabled: 0 });
+      yield* insert("webhook", { schedule: { type: "webhook" } });
+      yield* insert("wrapped-webhook", {
+        schedule: { type: "destination-automation-v1", schedule: { type: "webhook" } },
+      });
+      yield* insert("past-only", { nextRunAt: past });
+      yield* insert("null-next", { nextRunAt: null });
+
+      assert.deepEqual(yield* KeepWarm.readScheduledThreads(), [
+        { id: ThreadId.make("thread:multi"), nextRunAt: soon },
+      ]);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a scheduled task change event triggers reconciliation and warms the bound thread", () =>
+  Effect.gen(function* () {
+    const scheduleChanges = yield* Queue.unbounded<void>();
+    const scheduledLayer = Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+      streamChanges: Stream.fromQueue(scheduleChanges),
+    });
+    const depsWithSchedules = Layer.mergeAll(
+      foundation,
+      replay,
+      hooks,
+      Threads.layer.pipe(Layer.provide(Layer.merge(replay, foundation))),
+      scheduledLayer,
+      Layer.succeed(ServerActivation, Effect.void),
+    );
+    const liveLayer = Layer.mergeAll(
+      depsWithSchedules,
+      KeepWarm.layer.pipe(Layer.provide(depsWithSchedules)),
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* Threads.ThreadManagementService;
+      const settings = yield* Settings.ServerSettingsService;
+      const sql = yield* SqlClient.SqlClient;
+      const boundId = ThreadId.make("keep-warm:scheduled");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:scheduled"),
+        threadId: boundId,
+        projectId: ProjectId.make("project:keep-warm"),
+        title: "Scheduled",
+        modelSelection: { instanceId, model: "claude-haiku-4-5" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const t0 = "1970-01-01T00:00:00.000Z";
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+        VALUES ('run:scheduled', ${boundId}, 1, 'claudeAgent', 'completed', ${t0}, ${t0},
+          ${encodeRun({
+            id: RunId.make("run:scheduled"),
+            threadId: boundId,
+            ordinal: 1,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "claude-haiku-4-5" },
+            providerThreadId: null,
+            userMessageId: MessageId.make("message:scheduled"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: DateTime.makeUnsafe(0),
+            startedAt: DateTime.makeUnsafe(0),
+            completedAt: DateTime.makeUnsafe(0),
+            checkpointId: null,
+            contextHandoffId: null,
+          })})`;
+      yield* TestClock.adjust(KEEP_WARM_INTERVAL_MS);
+      const pingCreated = yield* threads.streamDomainEvents.pipe(
+        Stream.filter((event) => event.type === "run.created" && event.threadId === boundId),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      // Task is added after the thread went idle; the change stream wakes the reconciler.
+      const runAt = "1970-01-01T04:00:00.000Z";
+      yield* sql`
+        INSERT INTO scheduled_tasks (
+          task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode,
+          workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+          created_by, creation_source, created_at, updated_at, next_run_at, last_run_status, run_count
+        ) VALUES (
+          'task:bound', 'Bound', 'p', 1, ${JSON.stringify({ type: "once", runAt })},
+          'project:keep-warm', ${boundId}, 'continue',
+          '{"type":"root"}', '{"instanceId":"claudeAgent","model":"claude-haiku-4-5"}',
+          'full-access', 'default', 'agent', 'mcp', ${t0}, ${t0}, ${runAt}, 'never', 0
+        )`;
+      yield* Queue.offer(scheduleChanges, undefined);
+      yield* Fiber.join(pingCreated);
+      const pinged = yield* orchestrator.getThreadProjection(boundId);
+      assert.deepEqual(
+        pinged.messages.map((message) => message.text),
+        [KEEP_WARM_PING_TEXT],
+      );
+      assert.deepEqual((yield* settings.getSettings).threadIdleModes, {});
+    }).pipe(Effect.provide(liveLayer));
+  }),
 );

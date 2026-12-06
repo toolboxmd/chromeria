@@ -35,7 +35,7 @@ export const layer = Layer.effect(
             (entry) => entry.instanceId === admission.providerInstanceId,
           );
           // The thread's own idle choice wins; the tasks themselves were read when the ping was due.
-          if (admission.trigger === "delegatedTasks")
+          if (admission.trigger === "delegatedTasks" || admission.trigger === "scheduledTask")
             return warmsForDelegatedTasks(active) && !keepWarmPaused(provider);
           if (
             active === undefined ||

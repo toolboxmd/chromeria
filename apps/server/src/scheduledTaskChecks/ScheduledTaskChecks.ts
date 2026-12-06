@@ -798,6 +798,7 @@ const decoratedLayer = Layer.effect(
           Stream.mapEffect(attachList),
           Stream.map((result) => ({ ...result, tasks: result.tasks.map(withoutCommandOutput) })),
         ),
+      streamChanges: Stream.merge(inner.streamChanges ?? Stream.empty, Stream.fromPubSub(changes)),
       upsert: Effect.fn("ScheduledTaskChecks.upsert")(
         function* (input, options) {
           const mutation = yield* MutationReceipts.CurrentMutation;
