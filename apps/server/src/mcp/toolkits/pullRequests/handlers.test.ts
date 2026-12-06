@@ -1,11 +1,14 @@
 import {
   EnvironmentId,
+  CommandId,
+  OrchestratorMcpFailure,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
   type OrchestrationV2ServerCommand as OrchestrationCommand,
   PullRequestOperationError,
   type OrchestrationProjectShell,
+  type OrchestrationV2ThreadShell,
   type PullRequestActionInput,
   type PullRequestDiffResult,
   type PullRequestSubmitReviewInput,
@@ -32,6 +35,8 @@ import { McpSchema, type Tool } from "effect/ai";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 
 import * as GitManager from "../../../git/GitManager.ts";
+import * as ProviderReplayHarness from "../../../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import {
   type PullRequestTestThread,
@@ -45,7 +50,15 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import * as WorkspaceFolders from "../../../workspace/WorkspaceFolders.ts";
 import * as McpClientInput from "../../McpClientInput.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import { threadPullRequestKeysEqual } from "../../../sourceControl/threadPullRequests.ts";
+import * as Sqlite from "../../../persistence/Sqlite.ts";
+import {
+  CurrentRequest,
+  layer as receiptLayer,
+  McpRequestReceipts,
+} from "../../McpRequestReceipts.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { ThreadManagementService } from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import * as PullRequestsHandlers from "./handlers.ts";
 import { PullRequestsToolkit } from "./tools.ts";
@@ -149,7 +162,12 @@ function makeLink(
 }
 
 interface HarnessOptions {
+  readonly receipts?: McpRequestReceipts["Service"];
   readonly thread?: PullRequestTestThread | null;
+  readonly engine?: Orchestrator.OrchestratorV2Shape;
+  readonly removedUrl?: string;
+  readonly purposeSelection?: OrchestrationV2ThreadShell["purposeSelection"];
+  readonly purposeDeliveries?: OrchestrationV2ThreadShell["purposeDeliveries"];
   readonly project?: OrchestrationProjectShell | null;
   readonly reject?: (command: OrchestrationCommand) => string | null;
   readonly projects?: ReadonlyArray<OrchestrationProjectShell>;
@@ -171,7 +189,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
 ) {
   const commands = yield* Ref.make<ReadonlyArray<OrchestrationCommand>>([]);
   const guideRequests = yield* Ref.make<ReadonlyArray<PullRequestRef>>([]);
-  const thread = options.thread === undefined ? makeThread([]) : options.thread;
+  let thread = options.thread === undefined ? makeThread([]) : options.thread;
   const project = options.project === undefined ? makeProject() : options.project;
   const dispatch: Orchestrator.OrchestratorV2Shape["dispatch"] = (command) =>
     Effect.gen(function* () {
@@ -182,6 +200,29 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
           commandType: command.type,
           cause: rejection,
         });
+      if (options.engine) {
+        const result = yield* options.engine.dispatch(command);
+        yield* Ref.update(commands, (recorded) => [...recorded, command]);
+        return result;
+      }
+      if (thread && command.type === "thread.pull-request.link") {
+        const links = thread.pullRequests;
+        const same = (link: ThreadPullRequestLink) => threadPullRequestKeysEqual(link, command);
+        if (!links.some((link) => same(link) && link.source !== "stack-dismissed")) {
+          thread = {
+            ...thread,
+            pullRequests: [
+              ...links.filter((link) => !same(link)),
+              makeLink(command.number, {
+                host: command.host,
+                repository: command.repository,
+                url: command.url,
+                source: command.source,
+              }),
+            ],
+          };
+        }
+      }
       yield* Ref.update(commands, (recorded) => [...recorded, command]);
       return { sequence: 1, storedEvents: [] };
     });
@@ -210,8 +251,22 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
         ),
     }),
     Layer.mock(Orchestrator.OrchestratorV2)({
-      getThreadShell: (id) =>
-        Effect.succeed(id === thread?.id ? v2PullRequestThread(thread) : null),
+      getThreadShell:
+        options.engine?.getThreadShell ??
+        ((id) =>
+          Effect.succeed(
+            id === thread?.id
+              ? {
+                  ...v2PullRequestThread(thread),
+                  ...(options.purposeSelection
+                    ? { purposeSelection: options.purposeSelection }
+                    : {}),
+                  ...(options.purposeDeliveries === undefined
+                    ? {}
+                    : { purposeDeliveries: options.purposeDeliveries }),
+                }
+              : null,
+          )),
       dispatch,
     }),
     Layer.mock(PullRequestService.PullRequestService)({
@@ -235,10 +290,32 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
           extraRoots: [],
         }),
     }),
-    Layer.succeed(SecureRandom.SecureRandom, testCrypto),
+    options.engine
+      ? SecureRandom.layerWebCrypto
+      : Layer.succeed(SecureRandom.SecureRandom, testCrypto),
     NodeServices.layer,
     ServerSettings.layerTest({}, options.managedPolicy),
-    McpToolAccessTestkit.liveThreadsLayer,
+    options.receipts
+      ? Layer.succeed(McpRequestReceipts, options.receipts)
+      : Layer.mock(McpRequestReceipts)({
+          latestPrRemoval: () =>
+            Effect.succeed(
+              options.removedUrl === undefined
+                ? undefined
+                : { url: options.removedUrl, batchState: null },
+            ),
+        }),
+    Layer.mock(ThreadManagementService)({
+      getThreadShell: (id) =>
+        Effect.gen(function* () {
+          const shell = McpToolAccessTestkit.liveThreadShell(id);
+          const selection = options.engine
+            ? (yield* options.engine.getThreadShell(id))?.purposeSelection
+            : options.purposeSelection;
+          return { ...shell, ...(selection ? { purposeSelection: selection } : {}) };
+        }),
+      withAgentLinkLock: (_id, effect) => effect,
+    }),
   );
   const toolkit = yield* PullRequestsToolkit.pipe(
     Effect.provide(
@@ -417,6 +494,85 @@ describe("pull request toolkit handlers", () => {
     }),
   );
 
+  it.effect("uses the stored URL when a competing link wins before dispatch", () =>
+    Effect.gen(function* () {
+      const visible: ThreadPullRequestLink[] = [];
+      const url = "https://github.com/t3tools/t3code/pull/5";
+      const harness = yield* makeHarness({
+        thread: makeThread(visible),
+        reject: (command) => {
+          if (command.type === "thread.pull-request.link")
+            visible.push(makeLink(5, { url: url + "/files" }));
+          return null;
+        },
+      });
+      yield* harness.call("link_pull_request", { url });
+      expect(yield* Ref.get(harness.commands)).toMatchObject([
+        { type: "thread.pull-request.link" },
+      ]);
+    }),
+  );
+
+  it.effect("a mismatched stored PR URL cannot select or clear its unrelated reference", () =>
+    Effect.gen(function* () {
+      const key = { host: "github.com", repository: "t3tools/t3code", number: 5 };
+      for (const [kind, path] of [
+        ["issue", "issues"],
+        ["pr", "pull"],
+      ] as const) {
+        const url = `https://github.com/t3tools/t3code/${path}/9`;
+        const thread = makeThread([makeLink(5, { url, headBranch: "feature" })]);
+        const link = yield* makeHarness({ thread });
+        yield* link.call("link_pull_request", key);
+        expect(yield* Ref.get(link.commands)).toEqual([]);
+        const purposeSelection = {
+          revision: 1,
+          scope: { type: "single" as const, reference: { ...key, kind, number: 9 } },
+        };
+        const remove = yield* makeHarness({ thread, purposeSelection });
+        yield* remove.call("unlink_pull_request", key);
+        expect(yield* Ref.get(remove.commands)).toMatchObject([
+          { type: "thread.pull-request.unlink", number: 5 },
+        ]);
+        const batch = yield* makeHarness({ thread, purposeSelection });
+        yield* batch.call("unlink_pull_requests", { states: ["open"] });
+        expect(yield* Ref.get(batch.commands)).toMatchObject([
+          { type: "thread.pull-request.unlink", number: 5 },
+        ]);
+      }
+    }),
+  );
+
+  it.effect("an already linked PR can declare a purpose without using the thread selection", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ thread: makeThread([makeLink(123)]) });
+      const purpose = {
+        host: "GitHub.com",
+        repository: "Other/Outcome",
+        kind: "issue" as const,
+        number: 11,
+      };
+      const result = yield* harness.call("link_pull_request", {
+        url: "https://github.com/t3tools/t3code/pull/123",
+        purposeDelivery: { version: 1, purpose },
+      });
+      expect(result).toMatchObject({
+        alreadyLinked: true,
+        purposeDelivery: {
+          version: 1,
+          purpose: { ...purpose, host: "github.com", repository: "other/outcome" },
+        },
+      });
+      expect(yield* Ref.get(harness.commands)).toMatchObject([
+        { type: "thread.pull-request.link", purposeDelivery: { version: 1, purpose } },
+        {
+          type: "thread.metadata.update",
+          purposeSelection: { scope: { reference: { kind: "pr", number: 123 } } },
+        },
+      ]);
+    }),
+  );
+
   it.effect("builds the URL in the project host's own shape", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
@@ -435,6 +591,7 @@ describe("pull request toolkit handlers", () => {
         repository: "group/sub/project",
         number: 42,
       });
+      if ("type" in result) throw new Error("Unkeyed calls keep their legacy result.");
       expect(result.url).toBe("https://gitlab.com/group/sub/project/-/merge_requests/42");
       expect(result.host).toBe("gitlab.com");
       const other = yield* harness.call("link_pull_request", {
@@ -442,12 +599,14 @@ describe("pull request toolkit handlers", () => {
         repository: "team/repo",
         number: 7,
       });
+      if ("type" in other) throw new Error("Unkeyed calls keep their legacy result.");
       expect(other.url).toBe("https://gitlab.example.test/team/repo/-/merge_requests/7");
       const onGitHub = yield* harness.call("link_pull_request", {
         host: "github.com",
         repository: "acme/web",
         number: 9,
       });
+      if ("type" in onGitHub) throw new Error("Unkeyed calls keep their legacy result.");
       expect(onGitHub.url).toBe("https://github.com/acme/web/pull/9");
     }),
   );
@@ -462,22 +621,39 @@ describe("pull request toolkit handlers", () => {
       const result = yield* harness.call("link_pull_request", {
         url: "https://github.com/t3tools/t3code/pull/123",
       });
+      if ("type" in result) throw new Error("Unkeyed calls keep their legacy result.");
       expect(result.alreadyLinked).toBe(true);
+      expect(yield* Ref.get(harness.commands)).toMatchObject([
+        {
+          type: "thread.metadata.update",
+          purposeSelection: {
+            expectedRevision: 0,
+            scope: { type: "single", reference: { kind: "pr", number: 123 } },
+          },
+        },
+      ]);
     }),
   );
 
   it.effect("unlinks a linked pull request and reports a missing one as wasLinked=false", () =>
     Effect.gen(function* () {
+      const purposeSelection = {
+        revision: 1,
+        scope: {
+          type: "single",
+          reference: { kind: "pr", host: "github.com", repository: "t3tools/t3code", number: 5 },
+        },
+      } as const;
       const harness = yield* makeHarness({
         thread: makeThread([makeLink(5)]),
+        purposeSelection,
         reject: (command) =>
           command.type === "thread.pull-request.unlink" && command.number !== 5
             ? "not linked"
             : null,
       });
       const linked = yield* harness.call("unlink_pull_request", {
-        repository: "t3tools/t3code",
-        number: 5,
+        url: "https://github.com/t3tools/t3code/pull/5/files",
       });
       expect(linked).toEqual({
         host: "github.com",
@@ -485,12 +661,127 @@ describe("pull request toolkit handlers", () => {
         number: 5,
         wasLinked: true,
       });
+      const alias = "https://github.com/t3tools/t3code/pull/5/files";
+      const interrupted = yield* makeHarness({
+        purposeSelection,
+        removedUrl: "https://github.com/t3tools/t3code/pull/5",
+      });
+      yield* interrupted.call("unlink_pull_request", { url: alias });
+      expect(yield* Ref.get(interrupted.commands)).toMatchObject([
+        {
+          type: "thread.metadata.update",
+          purposeSelection: { scope: { type: "unscoped", reason: "deliberate" } },
+        },
+      ]);
+      const unsupported = yield* makeHarness({
+        purposeSelection,
+        thread: makeThread([makeLink(5, { url: alias })]),
+      });
+      yield* unsupported.call("unlink_pull_request", { url: alias });
+      const removed = yield* Ref.get(unsupported.commands);
+      expect(removed).toMatchObject([{ type: "thread.pull-request.unlink" }]);
+      const replay = yield* makeHarness({ purposeSelection, removedUrl: alias });
+      yield* replay.call("unlink_pull_request", { url: alias });
+      expect(yield* Ref.get(replay.commands)).toEqual([]);
       const missing = yield* harness.call("unlink_pull_request", {
         url: "https://github.com/t3tools/t3code/pull/9",
       });
+      if ("type" in missing) throw new Error("Unkeyed calls keep their legacy result.");
       expect(missing.wasLinked).toBe(false);
       expect(yield* Ref.get(harness.commands)).toMatchObject([
         { type: "thread.pull-request.unlink", number: 5 },
+        {
+          type: "thread.metadata.update",
+          purposeSelection: {
+            expectedRevision: 1,
+            scope: { type: "unscoped", reason: "deliberate" },
+          },
+        },
+      ]);
+    }),
+  );
+
+  it.effect("a keyed unlink uses the URL present when removal is accepted", () =>
+    Effect.gen(function* () {
+      const receipts = yield* McpRequestReceipts;
+      const url = "https://github.com/t3tools/t3code/pull/5";
+      const scope = invocation(["pull-requests"]);
+      const key = yield* receipts.identify(scope, "unlink_pull_request", { url }, "remove-five");
+      const purposeSelection = {
+        revision: 1,
+        scope: {
+          type: "single",
+          reference: { kind: "pr", host: "github.com", repository: "t3tools/t3code", number: 5 },
+        },
+      } as const;
+      const interrupted = yield* makeHarness({
+        receipts,
+        purposeSelection,
+        reject: (command) =>
+          command.type === "thread.pull-request.unlink" ? "stopped before dispatch" : null,
+      });
+      yield* interrupted
+        .call("unlink_pull_request", { url })
+        .pipe(Effect.provideService(CurrentRequest, key), Effect.flip);
+      const retry = yield* makeHarness({
+        receipts,
+        purposeSelection,
+        thread: makeThread([makeLink(5, { url: url + "/files" })]),
+      });
+      yield* retry
+        .call("unlink_pull_request", { url })
+        .pipe(Effect.provideService(CurrentRequest, key));
+      expect(yield* Ref.get(retry.commands)).toMatchObject([
+        { type: "thread.pull-request.unlink", number: 5 },
+      ]);
+    }).pipe(
+      Effect.provide(
+        receiptLayer.pipe(
+          Layer.provide(Layer.merge(Sqlite.layerMemory, SecureRandom.layerWebCrypto)),
+        ),
+      ),
+    ),
+  );
+
+  it.effect(
+    "reports a dismissed stack member as not linked but still withdraws a stale delivery",
+    () =>
+      Effect.gen(function* () {
+        const delivered = (number: number) =>
+          ({
+            version: 1 as const,
+            purpose: { host: "github.com", repository: "t3tools/t3code", kind: "issue", number: 1 },
+            pullRequest: { host: "github.com", repository: "t3tools/t3code", kind: "pr", number },
+            declaredAt: "2026-08-20T00:00:00.000Z",
+          }) as const;
+        const harness = yield* makeHarness({
+          thread: makeThread([makeLink(9, { source: "stack-dismissed" })]),
+          purposeDeliveries: [delivered(7)],
+        });
+        for (const number of [9, 7]) {
+          const result = yield* harness.call("unlink_pull_request", {
+            repository: "t3tools/t3code",
+            number,
+          });
+          if ("type" in result) throw new Error("Unkeyed calls keep their legacy result.");
+          expect(result.wasLinked).toBe(false);
+        }
+        expect(yield* Ref.get(harness.commands)).toMatchObject([
+          { type: "thread.pull-request.unlink", number: 7 },
+        ]);
+      }),
+  );
+
+  it.effect("linking a PR on another thread leaves its purpose alone", () =>
+    Effect.gen(function* () {
+      const id = ThreadId.make("other");
+      const harness = yield* makeHarness({ thread: { ...makeThread([]), id } });
+      yield* harness.call("link_pull_request", {
+        threadId: id,
+        url: "https://github.com/t3tools/t3code/pull/123",
+      });
+      expect(yield* Ref.get(harness.commands)).toMatchObject([
+        { type: "thread.pull-request.link", threadId: id },
       ]);
     }),
   );
@@ -514,7 +805,156 @@ describe("pull request toolkit handlers", () => {
         { type: "thread.pull-request.link", number: 2, source: "agent" },
         { type: "thread.pull-request.link", number: 3, source: "agent" },
       ]);
+      yield* harness.call("link_pull_requests", { urls: [url(1)] });
+      expect((yield* Ref.get(harness.commands)).at(-1)).toMatchObject({
+        type: "thread.metadata.update",
+        purposeSelection: { scope: { type: "single", reference: { kind: "pr", number: 1 } } },
+      });
     }),
+  );
+
+  it.effect(
+    "a repeated state filter clears a selected PR removed before the metadata write failed",
+    () =>
+      Effect.gen(function* () {
+        const engine = yield* Orchestrator.OrchestratorV2;
+        const receipts = yield* McpRequestReceipts;
+        const modelSelection = makeThread([]).modelSelection;
+        yield* engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-pr-thread"),
+          threadId: THREAD_ID,
+          projectId: PROJECT_ID,
+          title: "PR removal",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const pr = { host: "github.com", repository: "t3tools/t3code", number: 3 };
+        const url = "https://github.com/t3tools/t3code/pull/3";
+        const reference = { ...pr, kind: "pr" as const };
+        yield* engine.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("select-three"),
+          threadId: THREAD_ID,
+          purposeSelection: { expectedRevision: 0, scope: { type: "single", reference } },
+        });
+        const link = (url: string, id: string) =>
+          Effect.gen(function* () {
+            yield* engine.dispatch({
+              type: "thread.pull-request.link",
+              ...pr,
+              url,
+              source: "manual",
+              threadId: THREAD_ID,
+              commandId: CommandId.make("link-" + id),
+            });
+            yield* engine.dispatch({
+              type: "thread.pull-request-link.sync",
+              ...pr,
+              threadId: THREAD_ID,
+              commandId: CommandId.make("sync-" + id),
+              snapshot: makeLink(3, { headBranch: "selected" }).snapshot!,
+              stack: null,
+            });
+          });
+        const harness = yield* makeHarness({ engine, receipts });
+        const interrupted = yield* makeHarness({
+          engine,
+          receipts,
+          reject: (command) =>
+            command.type === "thread.metadata.update" ? "interrupted write" : null,
+        });
+        for (const next of ["batch", "keyed", "manual", "retry"] as const) {
+          yield* link(url, next);
+          yield* interrupted.call("unlink_pull_requests", { states: ["open"] }).pipe(Effect.flip);
+          if (next === "retry") {
+            yield* harness.call("unlink_pull_requests", { states: ["closed"] });
+            expect((yield* engine.getThreadShell(THREAD_ID))?.purposeSelection?.scope).toEqual({
+              type: "single",
+              reference,
+            });
+          } else {
+            yield* link(url + "/files", next + "-alias");
+            if (next === "batch") {
+              yield* harness.call("unlink_pull_requests", { states: ["open"] });
+            } else if (next === "keyed") {
+              const input = { url };
+              const key = yield* receipts.identify(
+                invocation(["pull-requests"]),
+                "unlink_pull_request",
+                input,
+                "remove-alias",
+              );
+              yield* harness
+                .call("unlink_pull_request", input)
+                .pipe(Effect.provideService(CurrentRequest, key));
+            } else {
+              yield* engine.dispatch({
+                type: "thread.pull-request.unlink",
+                ...pr,
+                threadId: THREAD_ID,
+                commandId: CommandId.make("manual-unlink"),
+              });
+            }
+          }
+          expect((yield* engine.getThreadShell(THREAD_ID))?.pullRequests).toEqual([]);
+          yield* harness.call("unlink_pull_requests", { states: ["open"] });
+          expect((yield* engine.getThreadShell(THREAD_ID))?.purposeSelection?.scope).toEqual(
+            next === "retry"
+              ? { type: "unscoped", reason: "deliberate" }
+              : { type: "single", reference },
+          );
+        }
+        yield* link(url, "historical");
+        yield* harness.call("link_pull_request", { url });
+        const key = yield* receipts.identify(
+          invocation(["pull-requests"]),
+          "unlink_pull_request",
+          { url },
+          "historical",
+        );
+        const unlink = (client: typeof harness) =>
+          client
+            .call("unlink_pull_request", { url })
+            .pipe(Effect.provideService(CurrentRequest, key));
+        yield* unlink(harness);
+        yield* harness.call("link_pull_request", { url });
+        const failure = new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: "Receipt read failed",
+        });
+        const unavailable = yield* makeHarness({
+          engine,
+          receipts: { ...receipts, hasCommandReceipt: () => Effect.fail(failure) },
+        });
+        expect(yield* unlink(unavailable).pipe(Effect.result)).toMatchObject({ _tag: "Failure" });
+        expect((yield* engine.getThreadShell(THREAD_ID))?.purposeSelection?.scope).toEqual({
+          type: "single",
+          reference,
+        });
+        yield* unlink(harness);
+        const final = yield* engine.getThreadShell(THREAD_ID);
+        expect(final?.pullRequests?.map((link) => link.url)).toEqual([url]);
+        expect(final?.purposeSelection?.scope).toEqual({ type: "single", reference });
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            ProviderReplayHarness.layerWithRegistry(
+              { name: "pr-unlink-recovery" },
+              ProviderAdapterRegistry.layerFromAdapters([]),
+              { databaseLayer: Sqlite.layerMemory, runEffectWorker: false },
+            ),
+            receiptLayer.pipe(
+              Layer.provide(Layer.merge(Sqlite.layerMemory, SecureRandom.layerWebCrypto)),
+            ),
+          ),
+        ),
+      ),
   );
 
   it.effect("unlinks every visible pull request in the given states in one call", () =>
@@ -524,6 +964,13 @@ describe("pull request toolkit handlers", () => {
         return { ...link, snapshot: { ...link.snapshot!, state } };
       };
       const harness = yield* makeHarness({
+        purposeSelection: {
+          revision: 2,
+          scope: {
+            type: "single",
+            reference: { kind: "pr", host: "github.com", repository: "t3tools/t3code", number: 3 },
+          },
+        },
         thread: makeThread([
           withState(1, "merged"),
           withState(2, "open"),
@@ -546,6 +993,13 @@ describe("pull request toolkit handlers", () => {
       expect(yield* Ref.get(harness.commands)).toMatchObject([
         { type: "thread.pull-request.unlink", number: 1 },
         { type: "thread.pull-request.unlink", number: 3 },
+        {
+          type: "thread.metadata.update",
+          purposeSelection: {
+            expectedRevision: 2,
+            scope: { type: "unscoped", reason: "deliberate" },
+          },
+        },
       ]);
     }),
   );
@@ -877,7 +1331,7 @@ describe("source control tools", () => {
       const invalid = yield* harness
         .call("pull_request_read", { cursor: "not-a-cursor" })
         .pipe(Effect.flip);
-      expect(invalid._tag).toBe("PullRequestCursorInvalidError");
+      expect(invalid).toMatchObject({ _tag: "PullRequestCursorInvalidError" });
     }),
   );
 
@@ -900,7 +1354,7 @@ describe("source control tools", () => {
       // Before sync, the host says which branch it came from; another branch's is not this one.
       const moved = yield* opened("old");
       const unsynced = yield* moved.call("pull_request_read", {}).pipe(Effect.flip);
-      expect(unsynced._tag).toBe("PullRequestBranchHasNoneError");
+      expect(unsynced).toMatchObject({ _tag: "PullRequestBranchHasNoneError" });
 
       // After a switch to another branch, the PR opened from the old one is not the branch's.
       const switched = yield* makeHarness({
@@ -912,7 +1366,7 @@ describe("source control tools", () => {
       const error = yield* switched
         .call("pull_request_update", { title: "New title" })
         .pipe(Effect.flip);
-      expect(error._tag).toBe("PullRequestBranchHasNoneError");
+      expect(error).toMatchObject({ _tag: "PullRequestBranchHasNoneError" });
     }),
   );
 
@@ -999,7 +1453,7 @@ describe("source control tools", () => {
       const unpinned = yield* harness
         .call("pull_request_merge", { expectedHeadSha: "ccc", stack: true })
         .pipe(Effect.flip);
-      expect(unpinned._tag).toBe("PullRequestForgeError");
+      expect(unpinned).toMatchObject({ _tag: "PullRequestForgeError" });
       expect(actions).toHaveLength(2);
     }),
   );
@@ -1082,6 +1536,10 @@ describe("source control tools", () => {
       expect(opened).toEqual([{ cwd: "/workspace/worktree", draft: true, private: true }]);
       expect(yield* Ref.get(harness.commands)).toMatchObject([
         { type: "thread.pull-request.link", number: 43, source: "created" },
+        {
+          type: "thread.metadata.update",
+          purposeSelection: { scope: { type: "single", reference: { kind: "pr", number: 43 } } },
+        },
       ]);
     }),
   );
@@ -1159,7 +1617,7 @@ describe("source control tools", () => {
       const error = yield* Effect.flip(
         harness.call("pull_request_create", { title: "Add tools", body: "Adds tools." }),
       );
-      expect(error.message).toContain("(site, api)");
+      expect("message" in error ? error.message : "").toContain("(site, api)");
     }),
   );
 
@@ -1573,11 +2031,11 @@ describe("source control tools", () => {
           resolved: true,
         })
         .pipe(Effect.flip);
-      expect(partial.message).toContain("The reply was posted");
+      expect(partial).toMatchObject({ message: expect.stringContaining("The reply was posted") });
       const error = yield* harness
         .call("pull_request_respond", { body: "Done", resolved: true })
         .pipe(Effect.flip);
-      expect(error._tag).toBe("PullRequestNothingToDoError");
+      expect(error).toMatchObject({ _tag: "PullRequestNothingToDoError" });
     }),
   );
 
@@ -1646,7 +2104,9 @@ describe("source control tools", () => {
           comments: [{ path: "a.ts", line: 40, body: "Here?" }],
         })
         .pipe(Effect.flip);
-      expect(error.message).toContain("a.ts line 40 (new side) is not in this PR's diff");
+      expect(error).toMatchObject({
+        message: expect.stringContaining("a.ts line 40 (new side) is not in this PR's diff"),
+      });
       expect(reviews).toHaveLength(1);
 
       // A range whose start the diff shows names its end, the line that is missing.
@@ -1656,7 +2116,9 @@ describe("source control tools", () => {
           comments: [{ path: "b.ts", line: 40, startLine: 9, body: "Here?" }],
         })
         .pipe(Effect.flip);
-      expect(rangeError.message).toContain("b.ts line 40 (new side) is not in this PR's diff");
+      expect(rangeError).toMatchObject({
+        message: expect.stringContaining("b.ts line 40 (new side) is not in this PR's diff"),
+      });
 
       // A range whose end the diff shows still names its start.
       const startError = yield* harness
@@ -1665,7 +2127,9 @@ describe("source control tools", () => {
           comments: [{ path: "b.ts", line: 10, startLine: 2, body: "Here?" }],
         })
         .pipe(Effect.flip);
-      expect(startError.message).toContain("b.ts line 2 (new side) is not in this PR's diff");
+      expect(startError).toMatchObject({
+        message: expect.stringContaining("b.ts line 2 (new side) is not in this PR's diff"),
+      });
       expect(reviews).toHaveLength(1);
     }),
   );
@@ -1688,7 +2152,7 @@ describe("source control tools", () => {
       const error = yield* harness
         .call("pull_request_review", { verdict: "approve" })
         .pipe(Effect.flip);
-      expect(error.message).toContain("expectedHeadSha");
+      expect(error).toMatchObject({ message: expect.stringContaining("expectedHeadSha") });
       expect(reviews).toHaveLength(1);
 
       yield* harness.call("pull_request_review", { verdict: "comment", body: "A question." });
@@ -1752,7 +2216,9 @@ describe("source control tools", () => {
       const unknown = yield* harness
         .call("pull_request_update", { requestReviewers: ["nobody"] })
         .pipe(Effect.flip);
-      expect(unknown.message).toContain("No reviewer named nobody");
+      expect(unknown).toMatchObject({
+        message: expect.stringContaining("No reviewer named nobody"),
+      });
     }),
   );
 });

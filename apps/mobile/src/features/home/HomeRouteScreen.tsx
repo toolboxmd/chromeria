@@ -13,6 +13,7 @@ import { useThreadSearchHistory } from "./useThreadSearchHistory";
 
 import { useProjects } from "../../state/entities";
 import {
+  environmentThreadShells,
   steadyLiveNavigationThreadShellsAtom,
   steadyNavigationThreadShellsAtom,
 } from "../../state/threads";
@@ -66,6 +67,15 @@ export function HomeRouteScreen() {
     useAtomValueWhileVisible(
       searchQuery.trim().length > 0
         ? steadyLiveNavigationThreadShellsAtom
+        : steadyNavigationThreadShellsAtom,
+      visible,
+    ),
+  );
+  // Chromeria (toolboxmd fork): search also lists delegated and remote tasks.
+  const listThreads = useLaunchingThreads(
+    useAtomValueWhileVisible(
+      searchQuery.trim().length > 0
+        ? environmentThreadShells.visibleThreadShellsAtom
         : steadyNavigationThreadShellsAtom,
       visible,
     ),
@@ -130,6 +140,8 @@ export function HomeRouteScreen() {
     options: listOptions,
     setSelectedEnvironmentId,
     setSelectedProjectKey,
+    threadSortOrder,
+    setThreadSortOrder,
   } = useHomeListOptions(availableEnvironmentIds);
   const selectedEnvironmentId = listOptions.selectedEnvironmentId;
   const projectScopes = useMemo(
@@ -194,6 +206,8 @@ export function HomeRouteScreen() {
                 selectedProjectKey,
                 onEnvironmentChange: setSelectedEnvironmentId,
                 onProjectChange: setSelectedProjectKey,
+                threadSortOrder,
+                onThreadSortOrderChange: setThreadSortOrder,
               },
               m,
             ),
@@ -242,7 +256,8 @@ export function HomeRouteScreen() {
           searchQuery={searchQuery}
           selectedEnvironmentId={selectedEnvironmentId}
           selectedProjectKey={selectedProjectKey}
-          threads={threads}
+          threads={listThreads}
+          navigationThreads={threads}
           visible={visible}
           noticeClearance={noticeClearance}
         />
