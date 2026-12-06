@@ -740,6 +740,12 @@ it.effect.each(["interrupted", "cancelled", "completed"] as const)(
             "stopped",
           ),
         ]);
+        // No effect worker runs here; settle the capture Stop queued for the starting run.
+        yield* (yield* SqlClient.SqlClient)`
+          UPDATE orchestration_v2_effect_outbox
+          SET status = 'succeeded'
+          WHERE effect_id = ${`effect:checkpoint.capture:${started.id}`}
+        `;
         yield* checks.reconcile;
         const task = (yield* service.list()).tasks.find((entry) => entry.id === id);
         assert.equal(task?.lastRunStatus, "failed");
