@@ -10,10 +10,22 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 
-import { runSteps, type Step } from "./check-changed.ts";
+import { evalCaseTests, runSteps, type Step } from "./check-changed.ts";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 
 describe("check:changed", () => {
+  it("runs an eval's grader tests when only its cases change", () => {
+    assert.deepStrictEqual(
+      evalCaseTests([
+        "evals/mcp-tool-use/cases/secrets.ndjson",
+        "evals/mcp-tool-use/cases/file-links.ndjson",
+        "evals/mcp-tool-use/README.md",
+        "docs/evals/cases/x.ndjson",
+      ]),
+      ["evals/mcp-tool-use/run.test.ts"],
+    );
+  });
+
   it.effect(
     "keeps weighted steps within the budget, in order, and serial steps one at a time",
     () =>
