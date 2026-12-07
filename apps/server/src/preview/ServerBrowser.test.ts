@@ -469,6 +469,14 @@ const asSession = (providerSessionId: string) => ({
   ...scope,
   thread: { ...testThread, providerSessionId },
 });
+const asAgent = (name: string, providerSessionId = name) => ({
+  ...scope,
+  thread: {
+    ...testThread,
+    threadId: ThreadId.make(`browser-test-thread-${name}`),
+    providerSessionId,
+  },
+});
 const dependencies = Layer.mergeAll(
   settlementLayer,
   Broker.layer,
@@ -1231,44 +1239,119 @@ it.effect.each([{ refreshFails: false, expected: "final frame" }])(
     ).pipe(Effect.provide(layer)),
 );
 
+it.effect(
+  "a resumed run of the same thread keeps control of its tabs and popups after MCP credential renewal",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { browser, broker, tabId } = yield* ready;
+        const popup = yield* openPopup(contexts[0]!.page, tabId);
+        // Finished delegates release their provider session and get a new MCP credential on resume.
+        const nextRun = asSession("agent-a-run-2");
+
+        for (const target of [tabId, popup.tabId]) {
+          const status = yield* broker.invoke<PreviewAutomationStatus>({
+            scope: nextRun,
+            tabId: target,
+            operation: "status",
+            input: {},
+          });
+          expect(status.control).toMatchObject({
+            owner: "agent",
+            ownedByCaller: true,
+            generation: 0,
+          });
+          expect(
+            yield* broker.invoke({
+              scope: nextRun,
+              tabId: target,
+              operation: "evaluate",
+              input: { expression: "location.href" },
+            }),
+          ).toMatchObject({ value: "evaluated" });
+          yield* broker.invoke({
+            scope: nextRun,
+            tabId: target,
+            operation: "navigate",
+            input: { url: `http://localhost:5173/resumed/${target}` },
+          });
+        }
+        expect(contexts[0]!.page.goto).toHaveBeenCalledWith(
+          `http://localhost:5173/resumed/${tabId}`,
+          expect.anything(),
+        );
+        expect(popup.popup.page.goto).toHaveBeenCalledWith(
+          `http://localhost:5173/resumed/${popup.tabId}`,
+          expect.anything(),
+        );
+
+        // Parent, sibling, and other threads stay isolated even when sharing a provider session.
+        const siblingSameSession = yield* broker
+          .invoke<void>({
+            scope: asAgent("sibling", nextRun.thread.providerSessionId),
+            tabId,
+            operation: "navigate",
+            input: { url: "http://localhost:5173/sibling" },
+          })
+          .pipe(Effect.flip);
+        expect(siblingSameSession).toMatchObject({ _tag: "PreviewAutomationTabNotFoundError" });
+
+        // Closing the popup leaves one owned tab that default preview_open reuses on the resumed run.
+        yield* broker.invoke({ scope: nextRun, tabId: popup.tabId, operation: "close", input: {} });
+        const reused = yield* broker.invoke<PreviewAutomationStatus>({
+          scope: nextRun,
+          operation: "open",
+          input: { url: "http://localhost:5173/reused", show: false },
+        });
+        expect(reused.tabId).toBe(tabId);
+
+        // Explicit human takeover still blocks actions from the resumed thread until released.
+        const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
+        yield* viewer.input({ type: "takeControl" });
+        const blockedByHuman = yield* broker
+          .invoke<void>({
+            scope: nextRun,
+            tabId,
+            operation: "evaluate",
+            input: { expression: "blocked()" },
+          })
+          .pipe(Effect.flip);
+        expect(blockedByHuman).toMatchObject({
+          _tag: "PreviewAutomationControlInterruptedError",
+          reason: "humanControl",
+        });
+
+        yield* viewer.input({ type: "releaseControl" });
+        yield* broker.invoke({ scope: nextRun, tabId, operation: "close", input: {} });
+        const afterClose = yield* broker.invoke<PreviewAutomationStatus>({
+          scope: nextRun,
+          operation: "status",
+          input: {},
+        });
+        expect(afterClose.tabs).not.toEqual(
+          expect.arrayContaining([expect.objectContaining({ tabId })]),
+        );
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
 it.effect("enforces provider ownership and explicit targets when a session has multiple tabs", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { broker, tabId } = yield* ready;
-      const foreign = yield* broker
+      const foreignThread = yield* broker
         .invoke<void>({
-          scope: asSession("agent-b"),
+          scope: asAgent("agent-b"),
           tabId,
           operation: "navigate",
           input: { url: "http://localhost:5173/foreign" },
         })
         .pipe(Effect.flip);
-      expect(foreign).toMatchObject({
-        _tag: "PreviewAutomationControlInterruptedError",
-        reason: "agentMismatch",
-      });
+      expect(foreignThread).toMatchObject({ _tag: "PreviewAutomationTabNotFoundError" });
       expect(contexts[0]!.page.goto).not.toHaveBeenCalledWith(
         "http://localhost:5173/foreign",
         expect.anything(),
       );
-      yield* broker.invoke<PreviewAutomationSnapshot>({
-        scope: asSession("agent-b"),
-        tabId,
-        operation: "snapshot",
-        input: {},
-      });
-      const foreignEvaluate = yield* broker
-        .invoke<void>({
-          scope: asSession("agent-b"),
-          tabId,
-          operation: "evaluate",
-          input: { expression: "read()" },
-        })
-        .pipe(Effect.flip);
-      expect(foreignEvaluate).toMatchObject({
-        _tag: "PreviewAutomationControlInterruptedError",
-        reason: "agentMismatch",
-      });
       yield* broker.invoke({
         scope,
         operation: "open",
@@ -1305,6 +1388,60 @@ it.effect("enforces provider ownership and explicit targets when a session has m
       expect(contexts).toHaveLength(2);
 
       const manager = yield* Manager.PreviewManager;
+      // A tab on the same thread owned under another key (such as another peer or legacy owner)
+      // stays readable but rejects mutations with agentMismatch and does not blame a human.
+      const foreignOwned = yield* manager.open({
+        threadId: scope.thread.threadId,
+        runtime: "server",
+        automationOwner: "other-agent-owner",
+      });
+      const foreignTabId = PreviewTabId.make(foreignOwned.tabId);
+      const foreignStatus = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        tabId: foreignTabId,
+        operation: "status",
+        input: {},
+      });
+      expect(foreignStatus.control).toMatchObject({
+        owner: "agent",
+        ownedByCaller: false,
+        generation: 0,
+      });
+      yield* broker.invoke<PreviewAutomationSnapshot>({
+        scope,
+        tabId: foreignTabId,
+        operation: "snapshot",
+        input: {},
+      });
+      const foreignNavigate = yield* broker
+        .invoke<void>({
+          scope,
+          tabId: foreignTabId,
+          operation: "navigate",
+          input: { url: "http://localhost:5173/foreign-owner" },
+        })
+        .pipe(Effect.flip);
+      expect(foreignNavigate).toMatchObject({
+        _tag: "PreviewAutomationControlInterruptedError",
+        reason: "agentMismatch",
+      });
+      expect(foreignNavigate.message).toBe(
+        "This browser tab belongs to another agent session. Open your own tab.",
+      );
+      expect(foreignNavigate.message).not.toContain("human");
+      const foreignEvaluate = yield* broker
+        .invoke<void>({
+          scope,
+          tabId: foreignTabId,
+          operation: "evaluate",
+          input: { expression: "read()" },
+        })
+        .pipe(Effect.flip);
+      expect(foreignEvaluate).toMatchObject({
+        _tag: "PreviewAutomationControlInterruptedError",
+        reason: "agentMismatch",
+      });
+
       const unclaimed = yield* manager.open({
         threadId: scope.thread.threadId,
         runtime: "server",
@@ -3805,7 +3942,7 @@ it.effect("a full server keeps an idle tab whose check is still being read", () 
       yield* Effect.yieldNow;
       const open = (providerSessionId: string) =>
         broker.invoke<PreviewAutomationStatus>({
-          scope: asSession(providerSessionId),
+          scope: asAgent(providerSessionId),
           operation: "open",
           input: { reuseExistingTab: false, show: false },
         });
@@ -4793,14 +4930,20 @@ it.effect("browser automation stays available without an open tab", () =>
   ).pipe(Effect.provide(layer)),
 );
 
-it.effect("a session's own tab stays its default while other sessions' tabs are listed", () =>
+it.effect("a session's own tab stays its default while the thread's other tabs are listed", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { broker, tabId } = yield* ready;
+      const manager = yield* Manager.PreviewManager;
       const other = yield* broker.invoke<PreviewAutomationStatus>({
         scope: asSession("agent-b"),
         operation: "open",
         input: { reuseExistingTab: false, show: false },
+      });
+      const foreign = yield* manager.open({
+        threadId: scope.thread.threadId,
+        runtime: "server",
+        automationOwner: "other-agent-owner",
       });
       const status = yield* broker.invoke<PreviewAutomationStatus>({
         scope,
@@ -4811,7 +4954,8 @@ it.effect("a session's own tab stays its default while other sessions' tabs are 
       expect(status.tabs).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ tabId, owner: "agent", ownedByCaller: true }),
-          expect.objectContaining({ tabId: other.tabId, owner: "agent", ownedByCaller: false }),
+          expect.objectContaining({ tabId: other.tabId, owner: "agent", ownedByCaller: true }),
+          expect.objectContaining({ tabId: foreign.tabId, owner: "agent", ownedByCaller: false }),
         ]),
       );
     }),
@@ -5182,18 +5326,27 @@ it.effect("a full server takes back the slot of the longest idle agent tab nobod
       yield* Effect.yieldNow;
       const now = vi.spyOn(Date, "now").mockReturnValue(0);
       yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
-      const open = (providerSessionId: string) =>
-        broker.invoke<PreviewAutomationStatus>({
-          scope: asSession(providerSessionId),
+      const threadIds = new Set<ThreadId>();
+      const listAll = Effect.forEach(threadIds, (threadId) => manager.list({ threadId })).pipe(
+        Effect.map((lists) => lists.flatMap((list) => list.sessions)),
+      );
+      const open = (providerSessionId: string) => {
+        const agentScope = asAgent(providerSessionId);
+        threadIds.add(agentScope.thread.threadId);
+        return broker.invoke<PreviewAutomationStatus>({
+          scope: agentScope,
           operation: "open",
           input: { reuseExistingTab: false, show: false },
         });
+      };
       const opened: Array<string> = [];
       const closedTabs: Array<string> = [];
       const releases = yield* Queue.unbounded<string>();
       for (let index = 0; index < 32; index++) {
         now.mockReturnValue(index);
-        const { tabId } = yield* open(`agent-${Math.floor(index / 8)}`);
+        // The first tab is alone in its thread so a read marks just that tab as used.
+        const agent = index === 0 ? "agent-first" : `agent-${Math.floor(index / 8)}`;
+        const { tabId } = yield* open(agent);
         opened.push(tabId!);
         contexts.at(-1)!.page.on("close", () => {
           closedTabs.push(tabId!);
@@ -5203,7 +5356,7 @@ it.effect("a full server takes back the slot of the longest idle agent tab nobod
 
       now.mockReturnValue(100);
       yield* broker.invoke<PreviewAutomationStatus>({
-        scope: asSession("agent-observer"),
+        scope: asAgent("agent-first"),
         operation: "status",
         tabId: PreviewTabId.make(opened[0]!),
         input: {},
@@ -5239,7 +5392,7 @@ it.effect("a full server takes back the slot of the longest idle agent tab nobod
         Stream.runHead,
       );
       expect(closedTabs).toEqual([opened[2]]);
-      const { sessions } = yield* manager.list({ threadId: scope.thread.threadId });
+      const sessions = yield* listAll;
       expect(sessions.map((session) => session.tabId).toSorted()).toEqual(
         [...opened.filter((tabId) => tabId !== opened[2]), fresh.tabId!].toSorted(),
       );
@@ -5263,7 +5416,7 @@ it.effect("a full server takes back the slot of the longest idle agent tab nobod
       closingPage.unloadGate.resolve();
       const concurrent = yield* Effect.all([Fiber.join(firstOpen), Fiber.join(secondOpen)]);
       expect(concurrent.every((status) => status.available)).toBe(true);
-      const remaining = (yield* manager.list({ threadId: scope.thread.threadId })).sessions;
+      const remaining = yield* listAll;
       expect(remaining).toHaveLength(32);
       const closedBeforeReturn = yield* Deferred.make<void>();
       const finishClose = yield* Deferred.make<void>();
@@ -5287,7 +5440,7 @@ it.effect("a full server takes back the slot of the longest idle agent tab nobod
       expect(takingFreedSlot.available).toBe(true);
       yield* Deferred.succeed(finishClose, undefined);
       expect((yield* Fiber.join(reclaimingOpen)).available).toBe(true);
-      expect((yield* manager.list({ threadId: scope.thread.threadId })).sessions).toHaveLength(32);
+      expect(yield* listAll).toHaveLength(32);
       expect(remaining.some((session) => session.tabId === opened[3])).toBe(false);
       expect(remaining.some((session) => session.tabId === opened[4])).toBe(false);
     }),

@@ -4155,7 +4155,9 @@ const make = Effect.gen(function* () {
                   }),
                 ),
               )
-            : undefined;
+            : reuse
+              ? latestThreadTab(request.threadId, request.agentSessionId)
+              : undefined;
         if (reuse && request.tabIdExplicit && !found) {
           const { sessions } = await runPromise(
             manager.list({ threadId: ThreadId.make(request.threadId) }),

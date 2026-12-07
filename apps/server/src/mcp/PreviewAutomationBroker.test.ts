@@ -698,18 +698,26 @@ it.effect("keeps each thread's current tab when threads share a provider session
       thread: { ...scope.thread, threadId: ThreadId.make("thread-2") },
     };
 
+    const resumedThread = {
+      ...scope,
+      thread: { ...scope.thread, providerSessionId: "provider-session-renewed" },
+    };
+
     yield* broker.invoke({ scope, operation: "open", input: {} });
     yield* broker.invoke({ scope: otherThread, operation: "snapshot", input: {} });
     yield* broker.invoke({ scope, operation: "snapshot", input: {} });
     yield* broker.invoke({ scope: otherThread, operation: "snapshot", input: {} });
+    yield* broker.invoke({ scope: resumedThread, operation: "snapshot", input: {} });
 
     expect(routed.map(({ threadId, tabId }) => [threadId, tabId])).toEqual([
       ["thread-1", undefined],
       ["thread-2", undefined],
       ["thread-1", "tab-thread-1"],
       ["thread-2", "tab-thread-2"],
+      ["thread-1", undefined],
     ]);
     expect(routed[0]!.agentSessionId).not.toBe(routed[1]!.agentSessionId);
+    expect(routed[4]!.agentSessionId).toBe(routed[0]!.agentSessionId);
   }),
 );
 

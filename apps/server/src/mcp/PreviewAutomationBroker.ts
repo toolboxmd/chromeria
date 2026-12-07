@@ -192,12 +192,20 @@ const selectorDiagnosticsFromInput = (
   return {};
 };
 
-/** Codex/OpenCode share sessions across threads; include thread id to isolate tabs and ownership. */
-const hostAssignmentKey = (scope: McpInvocationContext.McpThreadInvocationScope): string =>
+const peerOwnerKey = (scope: McpInvocationContext.McpThreadInvocationScope): string | undefined =>
   scope.client?.linked === true &&
   interactiveAuthority(scope.authority)?.envelope.requestOwner !== undefined
     ? `peer:${requestDigest([scope.environmentId, requestNamespace(scope), requestGeneration(scope)])}`
-    : `${scope.environmentId}\u0000${scope.thread.providerSessionId}\u0000${scope.thread.threadId}`;
+    : undefined;
+
+/** Codex/OpenCode share sessions across threads; include thread id to isolate host leases. */
+const hostAssignmentKey = (scope: McpInvocationContext.McpThreadInvocationScope): string =>
+  peerOwnerKey(scope) ??
+  `${scope.environmentId}\u0000${scope.thread.providerSessionId}\u0000${scope.thread.threadId}`;
+
+/** A thread holds one MCP credential at a time and gets a new one per session, so tabs belong to the thread. */
+const tabOwnerKey = (scope: McpInvocationContext.McpThreadInvocationScope): string =>
+  peerOwnerKey(scope) ?? `${scope.environmentId}\u0000${scope.thread.threadId}`;
 
 const isPreviewTabId = Schema.is(PreviewTabId);
 const decodeControlReason = Schema.decodeUnknownOption(PreviewAutomationControlReason);
@@ -751,7 +759,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
                 threadId: input.scope.thread.threadId,
                 tabId: requestContext.tabId,
                 tabIdExplicit: input.tabId !== undefined,
-                agentSessionId: hostAssignmentKey(input.scope),
+                agentSessionId: tabOwnerKey(input.scope),
                 operation: input.operation,
                 input: input.input,
                 timeoutMs,
