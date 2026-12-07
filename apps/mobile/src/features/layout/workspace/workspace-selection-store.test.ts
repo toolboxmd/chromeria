@@ -1,4 +1,5 @@
 import * as NodeModule from "node:module";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 
 const requireFromNative = NodeModule.createRequire(
@@ -11,10 +12,11 @@ const { getStateFromPath } = requireFromNative("@react-navigation/core") as {
 const ENVIRONMENT_ID = "environment-1";
 const MCP_THREAD_ID = "mcp:7b5c0f3e-2a41-4c8e-9d6b-1f2e3a4b5c6d";
 
+const platform = vi.hoisted(() => ({ OS: "ios" }));
 vi.mock("react-native", () => ({
   AppState: { addEventListener: vi.fn() },
   Dimensions: { get: () => ({ width: 1180, height: 820 }) },
-  Platform: { OS: "ios" },
+  Platform: platform,
 }));
 // The real createURL, configured as a development build with the dev scheme.
 const expoLinking = await vi.hoisted(async () => {
@@ -36,6 +38,7 @@ vi.mock("expo/internal/bundle-origin", () => ({ getBundleOrigin: () => null }));
 vi.mock("expo-linking", () => import(expoLinking.createURL));
 const saved = vi.hoisted(() => ({
   launch: { lastWorkspaceTab: "threads" } as Record<string, unknown>,
+  updated: undefined as unknown,
 }));
 vi.mock("../../../persistence/imperative", () => ({
   loadPreferences: async () => ({
@@ -43,6 +46,9 @@ vi.mock("../../../persistence/imperative", () => ({
     ...saved.launch,
   }),
   savePreferencesPatch: async () => undefined,
+  updatePreferences: async (transform: (current: Record<string, unknown>) => unknown) => {
+    saved.updated = transform(saved.launch);
+  },
 }));
 vi.mock("../../../native/native-layout-metrics", () => ({
   currentNativeLayoutMetrics: () => null,
@@ -79,7 +85,12 @@ vi.mock("../../promachos/promachosLaunch", () => ({
   promachosConversationMembershipAtom: () => home.membership,
 }));
 
-import { launchWorkspaceTab, launchWorkspaceURL } from "./workspace-selection-store";
+import {
+  forgetWorkspaceThread,
+  launchWorkspaceTab,
+  launchWorkspaceURL,
+  workspaceThreadReopening,
+} from "./workspace-selection-store";
 
 it("reopens a remembered chat whose id has reserved characters at that same chat", async () => {
   const url = await launchWorkspaceURL();
@@ -113,4 +124,32 @@ it("reopens the tab used last, and the Promachos tab its last conversation", asy
   saved.launch = { lastWorkspaceTab: "issues" };
   expect(await launchWorkspaceURL()).toBeNull();
   expect(launchWorkspaceTab()).toBe("issues");
+});
+
+it("forgets the saved Promachos conversation with the reopened chat its screen closed", async () => {
+  const conversation = { environmentId: ENVIRONMENT_ID, threadId: "promachos-chat" };
+  saved.launch = { lastWorkspaceTab: "promachos", promachosConversation: conversation };
+  await launchWorkspaceURL();
+  expect(
+    workspaceThreadReopening(ENVIRONMENT_ID as EnvironmentId, "promachos-chat" as ThreadId),
+  ).not.toBeNull();
+
+  forgetWorkspaceThread(ENVIRONMENT_ID as EnvironmentId, "another-chat" as ThreadId);
+  expect(saved.updated).toEqual({});
+  forgetWorkspaceThread(ENVIRONMENT_ID as EnvironmentId, "promachos-chat" as ThreadId);
+  expect(saved.updated).toEqual({ promachosConversation: undefined });
+});
+
+it("marks no reopened chat on Android, where no navigation would clear the mark", async () => {
+  platform.OS = "android";
+  vi.resetModules();
+  const store = await import("./workspace-selection-store");
+  saved.launch = {
+    lastWorkspaceTab: "promachos",
+    promachosConversation: { environmentId: ENVIRONMENT_ID, threadId: "promachos-chat" },
+  };
+  expect(await store.launchWorkspaceURL()).toMatch(/threads\/environment-1\/promachos-chat$/);
+  expect(
+    store.workspaceThreadReopening(ENVIRONMENT_ID as EnvironmentId, "promachos-chat" as ThreadId),
+  ).toBeNull();
 });
