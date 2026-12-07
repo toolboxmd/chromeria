@@ -13,7 +13,11 @@ import {
   currentNativeLayoutMetrics,
   firstNativeLayoutMetrics,
 } from "../../../native/native-layout-metrics";
-import { loadPreferences, savePreferencesPatch } from "../../../persistence/imperative";
+import {
+  loadPreferences,
+  savePreferencesPatch,
+  updatePreferences,
+} from "../../../persistence/imperative";
 import { rootStackState, type RootStackNavigation } from "../../../lib/root-stack-reset";
 import { workspaceRoutesOf } from "../workspace-overlay-routes";
 import type { WorkspaceSelections } from "../../../persistence/mobile-preferences";
@@ -127,6 +131,8 @@ function sameThread(
 
 /** Marks the chat a tab switch reopened by itself; see `threadReopenedByTab`. */
 export function markWorkspaceThreadReopened(thread: WorkspaceSelections["threads"]) {
+  // Only recorded navigation clears the mark, and Android records none.
+  if (!REMEMBERS) return;
   reopened = thread;
   if (thread) reopenings += 1;
 }
@@ -177,6 +183,12 @@ export function forgetWorkspaceThread(environmentId: EnvironmentId, threadId: Th
   const { threads, ...rest } = selections;
   if (threads && sameThread(threads, { environmentId, threadId })) selections = rest;
   if (reopened && sameThread(reopened, { environmentId, threadId })) reopened = undefined;
+  void updatePreferences((preferences) =>
+    preferences.promachosConversation &&
+    sameThread(preferences.promachosConversation, { environmentId, threadId })
+      ? { promachosConversation: undefined }
+      : {},
+  ).catch(() => undefined);
 }
 
 /** Whether the window lays the workspace out in columns, by the rule the layout itself uses. */

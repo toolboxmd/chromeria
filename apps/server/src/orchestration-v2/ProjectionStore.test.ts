@@ -7760,6 +7760,18 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           ('subagent:turn-start-commands:running', ${threadId}, NULL, 'node', 'codex',
            'provider_native', 'running', ${nowIso}, '{}')
       `;
+        for (const status of ["interrupted", "failed", "cancelled"]) {
+          yield* sql`
+          INSERT INTO orchestration_v2_projection_subagents (
+            subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, updated_at,
+            child_thread_id, provider_thread_id, payload_json
+          ) VALUES (
+            ${`subagent:turn-start-commands:${status}`}, ${threadId}, NULL, 'node', 'codex',
+            'provider_native', ${status}, ${nowIso}, ${`thread:turn-start-commands:${status}`},
+            ${`provider-thread:turn-start-commands:${status}`}, '{}'
+          )
+        `;
+        }
         yield* sql`
         INSERT INTO orchestration_v2_projection_context_transfers (
           context_transfer_id, source_thread_id, target_thread_id, type, status, updated_at,
