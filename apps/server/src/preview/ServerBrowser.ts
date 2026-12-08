@@ -1827,10 +1827,7 @@ const make = Effect.gen(function* () {
         // Fork: agents' server pages never go to the desktop, so only a tab it could take misses it.
         desktopMissed:
           adopted?.desktopMissed ??
-          (desktopChannel.available &&
-            desktop === null &&
-            !snapshot.headless &&
-            snapshot.serverPage !== true),
+          (desktopChannel.available && desktop === null && snapshot.serverPage !== true),
         profileId: snapshot.profileId,
         openerTabId: adopted?.openerTabId,
         downloads: [],
