@@ -410,6 +410,7 @@ import {
   PROMACHOS_TYPING_ROW_ID,
   promachosFeedRows,
   promachosRunIds,
+  promachosWorkGroupIds,
 } from "../promachos/promachosFeed";
 import { PromachosLine, PromachosStatusLine } from "../promachos/PromachosStatusLine";
 
@@ -3358,11 +3359,13 @@ function useThreadFeedPresentation(
         props.feed,
         props.latestRun,
         promachos ? promachosRunIds(props.feed) : expandedTurnIds,
-        new Set(
-          Object.entries(expandedWorkGroups)
-            .filter(([, expanded]) => expanded)
-            .map(([groupId]) => groupId),
-        ),
+        promachos
+          ? promachosWorkGroupIds(props.feed)
+          : new Set(
+              Object.entries(expandedWorkGroups)
+                .filter(([, expanded]) => expanded)
+                .map(([groupId]) => groupId),
+            ),
         props.activeWorkStartedAt,
         props.runlessWorkActive ?? false,
         feedCache,

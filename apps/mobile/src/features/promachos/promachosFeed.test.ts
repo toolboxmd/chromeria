@@ -1,10 +1,24 @@
+import {
+  MessageId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import type { ThreadFeedEntry } from "@t3tools/client-runtime/work-log/thread-feed";
+import {
+  buildThreadFeed,
+  deriveThreadFeedPresentation,
+  type ThreadFeedEntry,
+} from "@t3tools/client-runtime/work-log/thread-feed";
 import {
   PROMACHOS_STATUS_ROW_ID,
   PROMACHOS_TYPING_ROW_ID,
   promachosFeedRows,
+  promachosRunIds,
+  promachosWorkGroupIds,
 } from "./promachosFeed";
 
 // Only the fields the presentation reads; the rest of each row is irrelevant here.
@@ -228,5 +242,105 @@ describe("promachosFeedRows", () => {
         label: "Asking for a secret",
       }),
     ]);
+  });
+
+  it("keeps run_interrupt_result visible through the real pipeline when grouped with tool work", () => {
+    const runId = RunId.make("run-stop");
+    const threadId = ThreadId.make("thread-stop");
+    const t1 = DateTime.makeUnsafe("2026-11-23T14:00:01.000Z");
+    const t2 = DateTime.makeUnsafe("2026-11-23T14:00:02.000Z");
+    const t3 = DateTime.makeUnsafe("2026-11-23T14:00:03.000Z");
+    const userItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("u-stop"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: null,
+      startedAt: t1,
+      completedAt: t1,
+      updatedAt: t1,
+      type: "user_message",
+      createdBy: "user",
+      creationSource: "mobile",
+      messageId: MessageId.make("msg-u-stop"),
+      inputIntent: "turn_start",
+      text: "Run a long check",
+      attachments: [],
+    };
+    const toolItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("tool-stop"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      status: "completed",
+      title: null,
+      startedAt: t2,
+      completedAt: t2,
+      updatedAt: t2,
+      type: "dynamic_tool",
+      toolName: "mcp__t3-code__t3_thread_list",
+      input: {},
+    };
+    const interruptItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("interrupt-stop"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 3,
+      status: "completed",
+      title: null,
+      startedAt: t3,
+      completedAt: t3,
+      updatedAt: t3,
+      type: "run_interrupt_result",
+      message: "Stopped by user",
+    };
+
+    const feed = buildThreadFeed(
+      [userItem, toolItem, interruptItem].map((item, position) => ({
+        item,
+        position,
+        visibility: "local" as const,
+        sourceThreadId: item.threadId,
+        sourceItemId: item.id,
+      })),
+    );
+    const presented = deriveThreadFeedPresentation(
+      feed,
+      {
+        runId,
+        status: "interrupted",
+        startedAt: "2026-11-23T14:00:01.000Z",
+        completedAt: "2026-11-23T14:00:03.000Z",
+      },
+      promachosRunIds(feed),
+      promachosWorkGroupIds(feed),
+    );
+    const rows = promachosFeedRows(presented).filter(
+      (entry) => !entry.id.startsWith("promachos-time:"),
+    );
+
+    expect(
+      rows.some(
+        (entry) =>
+          entry.type === "activity-group" &&
+          entry.activities.some((item) => item.projectedItem.item.id === interruptItem.id),
+      ),
+    ).toBe(true);
   });
 });

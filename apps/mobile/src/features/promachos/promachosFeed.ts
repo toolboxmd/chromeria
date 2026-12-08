@@ -154,6 +154,24 @@ export function promachosRunIds(feed: ReadonlyArray<ThreadFeedEntry>): ReadonlyS
   );
 }
 
+/** Work groups containing a non-hidden Promachos item, expanded so cards and notices are not collapsed. */
+export function promachosWorkGroupIds(feed: ReadonlyArray<ThreadFeedEntry>): ReadonlySet<string> {
+  const workGroups = new Set<string>();
+  for (const entry of feed) {
+    if (
+      entry.type === "activity-group" &&
+      entry.activities.some(
+        (activity) => promachosTurnItemDisposition(activity.projectedItem.item) !== "hide",
+      )
+    ) {
+      for (const activity of entry.activities) {
+        workGroups.add(`work-group:${activity.id}`);
+      }
+    }
+  }
+  return workGroups;
+}
+
 /** A centered line, carried as a labelled status row; the label is the notice's text. */
 function lineRow(row: ThreadFeedEntry, prefix: string, label?: string, key?: string): StatusRow {
   return {

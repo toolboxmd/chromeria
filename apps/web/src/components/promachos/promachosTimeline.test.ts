@@ -56,6 +56,7 @@ function chat(input: Parameters<typeof deriveMessagesTimelineRows>[0]) {
       ...input,
       expandedRunIds: disclosures.runs,
       expandedAttemptIds: disclosures.attempts,
+      expandedWorkGroupIds: disclosures.workGroups,
     }),
   );
 }
@@ -683,5 +684,193 @@ describe("Promachos V2 timeline", () => {
         label: "Asking for a secret",
       }),
     ]);
+  });
+
+  it("keeps thread_created visible through the real pipeline even when grouped with tool work and no final reply", () => {
+    const runId = RunId.make("run-tc");
+    const threadId = ThreadId.make("chat");
+    const t1 = DateTime.makeUnsafe(at(1));
+    const t2 = DateTime.makeUnsafe(at(2));
+    const t3 = DateTime.makeUnsafe(at(3));
+    const userItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("u-tc"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: null,
+      startedAt: t1,
+      completedAt: t1,
+      updatedAt: t1,
+      type: "user_message",
+      createdBy: "user",
+      creationSource: "web",
+      messageId: MessageId.make("msg-u-tc"),
+      inputIntent: "turn_start",
+      text: "Launch a thread",
+      attachments: [],
+    };
+    const toolItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("tool-tc"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      status: "completed",
+      title: null,
+      startedAt: t2,
+      completedAt: t2,
+      updatedAt: t2,
+      type: "dynamic_tool",
+      toolName: "mcp__t3-code__t3_thread_launch",
+      input: { title: "Child" },
+    };
+    const threadCreatedItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("created-tc"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 3,
+      status: "completed",
+      title: "Launched thread",
+      startedAt: t3,
+      completedAt: t3,
+      updatedAt: t3,
+      type: "thread_created",
+      targetThreadId: ThreadId.make("child-tc"),
+      targetRunId: null,
+      targetProviderInstanceId: ProviderInstanceId.make("provider-1"),
+      targetModel: "gpt-5",
+    };
+    const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [userItem, toolItem, threadCreatedItem].map((item, position) => ({
+        item,
+        position,
+        visibility: "local" as const,
+        sourceThreadId: item.threadId,
+        sourceItemId: item.id,
+      })),
+      optimisticMessages: [],
+    });
+    const rows = chat({
+      ...base,
+      timelineEntries,
+      latestRun: { runId, status: "interrupted", startedAt: at(1), completedAt: at(3) },
+    }).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
+
+    const keptCreated = rows.filter(
+      (row) =>
+        (row.kind === "event" && row.projectedItem.item.id === threadCreatedItem.id) ||
+        (row.kind === "work" &&
+          row.groupedEntries.some(
+            (entry) => entry.projectedItem?.item.id === threadCreatedItem.id,
+          )),
+    );
+    expect(keptCreated).toHaveLength(1);
+  });
+
+  it("keeps real projected mcpSignIn system_notice visible when grouped with tool work", () => {
+    const runId = RunId.make("run-mcp");
+    const threadId = ThreadId.make("chat");
+    const t1 = DateTime.makeUnsafe(at(1));
+    const t2 = DateTime.makeUnsafe(at(2));
+    const t3 = DateTime.makeUnsafe(at(3));
+    const userItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("u-mcp"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: null,
+      startedAt: t1,
+      completedAt: t1,
+      updatedAt: t1,
+      type: "user_message",
+      createdBy: "user",
+      creationSource: "web",
+      messageId: MessageId.make("msg-u-mcp"),
+      inputIntent: "turn_start",
+      text: "Connect Linear",
+      attachments: [],
+    };
+    const toolItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("tool-mcp"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      status: "completed",
+      title: null,
+      startedAt: t2,
+      completedAt: t2,
+      updatedAt: t2,
+      type: "dynamic_tool",
+      toolName: "mcp__linear__list_issues",
+      input: {},
+    };
+    const mcpSignInItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("signin-mcp"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: ProviderThreadId.make("pt-mcp"),
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 3,
+      status: "completed",
+      title: null,
+      startedAt: t3,
+      completedAt: t3,
+      updatedAt: t3,
+      type: "system_notice",
+      message: "Sign in to Linear",
+      mcpSignIn: { server: "linear" },
+    };
+    const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [userItem, toolItem, mcpSignInItem].map((item, position) => ({
+        item,
+        position,
+        visibility: "local" as const,
+        sourceThreadId: item.threadId,
+        sourceItemId: item.id,
+      })),
+      optimisticMessages: [],
+    });
+    const rows = chat({
+      ...base,
+      timelineEntries,
+      latestRun: { runId, status: "completed", startedAt: at(1), completedAt: at(3) },
+    }).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
+
+    expect(
+      rows.some(
+        (row) =>
+          row.kind === "work" &&
+          row.groupedEntries.some((entry) => entry.projectedItem?.item.id === mcpSignInItem.id),
+      ),
+    ).toBe(true);
   });
 });

@@ -41,6 +41,30 @@ const LEGACY_NOTICE_ITEM_TYPES = new Set([
 // A pause this long starts a new group under its own time line.
 const TIME_GAP_MS = 60 * 60 * 1000;
 
+function workEntryPromachosDisposition(
+  entry: WorkLogEntry,
+  summaryThreadCreatedIds?: ReadonlySet<TurnItemId>,
+): PromachosTurnItemDisposition {
+  if (entry.projectedItem !== undefined) {
+    const { item } = entry.projectedItem;
+    if (
+      item.type === "thread_created" &&
+      summaryThreadCreatedIds !== undefined &&
+      summaryThreadCreatedIds.has(item.id)
+    ) {
+      return "hide";
+    }
+    return promachosTurnItemDisposition(item);
+  }
+  if (entry.itemType === "error" || entry.sourceActivityKind === "runtime.error") {
+    return "keep";
+  }
+  if (entry.itemType !== undefined && LEGACY_NOTICE_ITEM_TYPES.has(entry.itemType)) {
+    return "notice";
+  }
+  return "hide";
+}
+
 /** The conversation and outputs, with technical activity collapsed into one status row. */
 export function promachosTimelineRows(
   rows: MessagesTimelineRow[],
@@ -74,29 +98,13 @@ export function promachosTimelineRows(
     conversation.push(row);
   };
 
-  const workEntryDisposition = (entry: WorkLogEntry): PromachosTurnItemDisposition => {
-    if (entry.projectedItem !== undefined) {
-      const { item } = entry.projectedItem;
-      if (item.type === "thread_created" && summaryThreadCreatedIds.has(item.id)) {
-        return "hide";
-      }
-      return promachosTurnItemDisposition(item);
-    }
-    if (entry.itemType === "error" || entry.sourceActivityKind === "runtime.error") {
-      return "keep";
-    }
-    if (entry.itemType !== undefined && LEGACY_NOTICE_ITEM_TYPES.has(entry.itemType)) {
-      return "notice";
-    }
-    return "hide";
-  };
-
   const pushWorkEntries = (
     base: {
       readonly id: string;
       readonly createdAt: string;
       readonly isExpandedToolGroup: boolean;
       readonly displayLabel?: string;
+      readonly continuesWorkLog?: boolean;
     },
     entries: ReadonlyArray<WorkLogEntry>,
   ) => {
@@ -106,15 +114,18 @@ export function promachosTimelineRows(
       if (keptBatch.length === 0) return;
       push({
         kind: "work",
-        ...base,
         id: emittedWorkGroups === 0 ? base.id : `${base.id}:${keptBatch[0]!.id}`,
+        createdAt: base.createdAt,
+        isExpandedToolGroup: base.isExpandedToolGroup,
+        ...(base.displayLabel === undefined ? {} : { displayLabel: base.displayLabel }),
+        ...(base.continuesWorkLog === undefined ? {} : { continuesWorkLog: base.continuesWorkLog }),
         groupedEntries: keptBatch,
       });
       emittedWorkGroups += 1;
       keptBatch = [];
     };
     for (const entry of entries) {
-      const disposition = workEntryDisposition(entry);
+      const disposition = workEntryPromachosDisposition(entry, summaryThreadCreatedIds);
       if (disposition === "keep") {
         keptBatch.push(entry);
       } else if (disposition === "notice") {
@@ -183,6 +194,13 @@ export function promachosTimelineRows(
       }
       case "event": {
         const { item } = row.projectedItem;
+        if (
+          item.type === "thread_created" &&
+          row.resourceSummary !== true &&
+          summaryThreadCreatedIds.has(item.id)
+        ) {
+          break;
+        }
         const disposition = promachosTurnItemDisposition(item);
         if (disposition === "keep") {
           push(row);
@@ -214,6 +232,9 @@ export function promachosTimelineRows(
             createdAt: row.createdAt,
             isExpandedToolGroup: row.isExpandedToolGroup,
             ...(row.displayLabel === undefined ? {} : { displayLabel: row.displayLabel }),
+            ...(row.continuesWorkLog === undefined
+              ? {}
+              : { continuesWorkLog: row.continuesWorkLog }),
           },
           row.groupedEntries,
         );
@@ -221,7 +242,14 @@ export function promachosTimelineRows(
       case "work-live":
         if (!row.expanded) {
           pushWorkEntries(
-            { id: row.id, createdAt: row.createdAt, isExpandedToolGroup: false },
+            {
+              id: row.id,
+              createdAt: row.createdAt,
+              isExpandedToolGroup: false,
+              ...(row.continuesWorkLog === undefined
+                ? {}
+                : { continuesWorkLog: row.continuesWorkLog }),
+            },
             row.groupedEntries,
           );
         }
@@ -263,13 +291,38 @@ export function promachosTimelineRows(
   ];
 }
 
-/** Imported V1 turns use synthetic fold keys; attempt folds can also hide interim replies. */
+/** Imported V1 turns use synthetic fold keys; attempt folds and collapsed tool groups can also hide items. */
 export function promachosTimelineDisclosures(input: FoldInput) {
+  const workGroups = new Set<string>();
+  let workRun: Array<Extract<FoldInput["timelineEntries"][number], { kind: "work" }>> = [];
+  let runHasVisibleEntry = false;
+  const flushWorkRun = () => {
+    if (runHasVisibleEntry) {
+      for (const member of workRun) {
+        workGroups.add(`work-group:${member.id}`);
+      }
+    }
+    workRun = [];
+    runHasVisibleEntry = false;
+  };
+  for (const entry of input.timelineEntries) {
+    if (entry.kind === "work") {
+      workRun.push(entry);
+      if (!runHasVisibleEntry && workEntryPromachosDisposition(entry.entry) !== "hide") {
+        runHasVisibleEntry = true;
+      }
+    } else {
+      flushWorkRun();
+    }
+  }
+  flushWorkRun();
+
   return {
     runs: new Set(timelineTurnFoldRunIdsByEntryId(input).values()),
     attempts: new Set(
       input.timelineEntries.flatMap((entry) => (entry.attempt ? [entry.attempt.id] : [])),
     ),
+    workGroups,
   };
 }
 
@@ -278,7 +331,8 @@ export function resolvePromachosTimelineDisclosures(input: FoldInput, enabled: b
   const disclosures = enabled ? promachosTimelineDisclosures(input) : null;
   const runsKey = disclosures ? [...disclosures.runs].join("\n") : null;
   const attemptsKey = disclosures ? [...disclosures.attempts].join("\n") : null;
-  return runsKey === null || attemptsKey === null
+  const workGroupsKey = disclosures ? [...disclosures.workGroups].join("\n") : null;
+  return runsKey === null || attemptsKey === null || workGroupsKey === null
     ? null
     : {
         runs: new Set(
@@ -293,5 +347,6 @@ export function resolvePromachosTimelineDisclosures(input: FoldInput, enabled: b
             .filter(Boolean)
             .map((id) => RunAttemptId.make(id)),
         ),
+        workGroups: new Set(workGroupsKey.split("\n").filter(Boolean)),
       };
 }

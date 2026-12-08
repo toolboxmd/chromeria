@@ -766,7 +766,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     runningRunId,
     expandedRunIds: promachosDisclosures?.runs ?? visibleExpandedRunIds,
     expandedAttemptIds: promachosDisclosures?.attempts ?? visibleExpandedAttemptIds,
-    expandedWorkGroupIds: paintedExpandedWorkGroupIds,
+    expandedWorkGroupIds: promachosDisclosures?.workGroups ?? paintedExpandedWorkGroupIds,
     isWorking,
     runlessWorkActive,
     activeTurnStartedAt,
