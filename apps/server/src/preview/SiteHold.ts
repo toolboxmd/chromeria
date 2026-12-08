@@ -78,6 +78,24 @@ export interface HeldSite extends PreviewSiteHold {
 export const maySelfResolveChallenge = (verdict: AntiBotVerdict): boolean =>
   verdict.vendor === "cloudflare" && verdict.kind === "challenge";
 
+const API_RESOURCE_TYPES = new Set(["fetch", "xhr"]);
+
+/**
+ * Only same-site API answers (`fetch` / `xhr`) carrying DataDome's headers can trigger an
+ * in-page challenge without a main-frame navigation. Passive subresources (manifests,
+ * images, scripts, etc.) and Cloudflare `cf-mitigated` subresource responses must never
+ * raise a Site hold when the main document is clean.
+ */
+export const isSameSiteApiCheckResponse = (response: {
+  readonly resourceType: string;
+  readonly status: number;
+  readonly headers: Readonly<Record<string, string>>;
+}): boolean =>
+  response.status >= 400 &&
+  API_RESOURCE_TYPES.has(response.resourceType) &&
+  response.headers["cf-mitigated"] === undefined &&
+  (response.headers["x-dd-b"] !== undefined || response.headers["x-datadome"] !== undefined);
+
 export type ChallengeSettleOutcome = "clean" | "hold" | "cancelled";
 
 /**

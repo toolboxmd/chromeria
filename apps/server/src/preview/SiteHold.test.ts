@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { classifyAntiBotPage, maySelfResolveChallenge, SiteHolds, siteOf } from "./SiteHold.ts";
+import {
+  classifyAntiBotPage,
+  isSameSiteApiCheckResponse,
+  maySelfResolveChallenge,
+  SiteHolds,
+  siteOf,
+} from "./SiteHold.ts";
 
 const page = (status: number, html: string, headers: Record<string, string> = {}) =>
   classifyAntiBotPage({ status, headers, html });
@@ -259,6 +265,33 @@ describe("maySelfResolveChallenge", () => {
     expect(maySelfResolveChallenge({ vendor: "human", kind: "challenge" })).toBe(false);
     expect(maySelfResolveChallenge({ vendor: "akamai", kind: "challenge" })).toBe(false);
     expect(maySelfResolveChallenge({ vendor: "imperva", kind: "challenge" })).toBe(false);
+  });
+});
+
+describe("isSameSiteApiCheckResponse", () => {
+  it.each([
+    ["Cloudflare manifest challenge", "manifest", 403, { "cf-mitigated": "challenge" }],
+    ["Cloudflare image challenge", "image", 403, { "cf-mitigated": "challenge" }],
+    ["Cloudflare fetch challenge", "fetch", 403, { "cf-mitigated": "challenge" }],
+    ["Cloudflare xhr challenge", "xhr", 403, { "cf-mitigated": "challenge" }],
+    ["DataDome manifest subresource", "manifest", 403, { "x-datadome": "protected" }],
+    ["DataDome image subresource", "image", 403, { "x-dd-b": "1" }],
+    ["DataDome 200 fetch", "fetch", 200, { "x-datadome": "protected" }],
+    [
+      "fetch with both cf-mitigated and DataDome header",
+      "fetch",
+      403,
+      { "cf-mitigated": "challenge", "x-datadome": "protected" },
+    ],
+  ])("ignores %s", (_name, resourceType, status, headers) => {
+    expect(isSameSiteApiCheckResponse({ resourceType, status, headers })).toBe(false);
+  });
+
+  it.each([
+    ["DataDome fetch with x-datadome", "fetch", 403, { "x-datadome": "protected" }],
+    ["DataDome xhr with x-dd-b", "xhr", 403, { "x-dd-b": "1" }],
+  ])("accepts %s", (_name, resourceType, status, headers) => {
+    expect(isSameSiteApiCheckResponse({ resourceType, status, headers })).toBe(true);
   });
 });
 

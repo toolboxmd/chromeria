@@ -4819,6 +4819,78 @@ it.live(
     ).pipe(Effect.provide(layer)),
 );
 
+it.live(
+  "a Cloudflare challenge on a subresource does not raise a Site hold on a clean main page",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const chromiumBrowser = yield* Effect.acquireRelease(
+          Effect.promise(() => chromium.launch({ headless: true })),
+          (launched) => Effect.promise(() => launched.close()),
+        );
+        const context = yield* Effect.promise(() => chromiumBrowser.newContext());
+        const challengedPaths = new Set<string>();
+        yield* Effect.promise(() =>
+          context.route("https://clean.test/**", (route) => {
+            const pathname = new URL(route.request().url()).pathname;
+            if (pathname === "/") {
+              return route.fulfill({
+                status: 200,
+                contentType: "text/html",
+                headers: { server: "cloudflare" },
+                body: `<title>Home | Clean</title><link rel="manifest" href="/assets/site.webmanifest"><img src="/logo.png">`,
+              });
+            }
+            challengedPaths.add(pathname);
+            return route.fulfill({
+              status: 403,
+              contentType: "text/html",
+              headers: { "cf-mitigated": "challenge", server: "cloudflare" },
+              body: "<title>Just a moment...</title>",
+            });
+          }),
+        );
+        realContextOverride = context;
+        const { broker, tabId } = yield* ready;
+        const manager = yield* Manager.PreviewManager;
+
+        const opened = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "navigate",
+          input: { url: "https://clean.test/" },
+          tabId,
+        });
+        expect(opened.title).toBe("Home | Clean");
+        expect(opened.siteHold).toBeUndefined();
+        expect(challengedPaths.has("/logo.png")).toBe(true);
+
+        // A challenged same-site manifest or XHR/fetch on a clean page does not hold the site either.
+        const subresourceStatuses = yield* broker.invoke<{ value: readonly number[] }>({
+          scope,
+          operation: "evaluate",
+          input: {
+            expression:
+              "Promise.all([fetch('/assets/site.webmanifest'), fetch('/api/ping')]).then((rs) => rs.map((r) => r.status))",
+          },
+          tabId,
+        });
+        expect(subresourceStatuses.value).toEqual([403, 403]);
+        expect(challengedPaths.has("/assets/site.webmanifest")).toBe(true);
+        expect(challengedPaths.has("/api/ping")).toBe(true);
+
+        const status = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "status",
+          input: {},
+          tabId,
+        });
+        expect(status.siteHold).toBeUndefined();
+        const [session] = (yield* manager.list({ threadId: scope.thread.threadId })).sessions;
+        expect(session?.siteHold).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
 /** A main-document answer whose body the test finishes, so the server is still reading it. */
 const pendingDocument = (page: { mainFrame(): unknown }, url: string) => {
   const body = Promise.withResolvers<string>();
