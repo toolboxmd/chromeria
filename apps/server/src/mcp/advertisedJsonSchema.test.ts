@@ -105,8 +105,9 @@ it("advertises target.options and modelSelection.options as an object map, not a
   }
 });
 
-it("advertises null for t3_queue beforeRunId, which moves a queued message to the end", () => {
-  const schema = advertisedJsonSchema(ThreadToolkit.tools.t3_queue) as {
+// Fork: queue writes are separate tools; reorder carries beforeRunId.
+it("advertises null for t3_queue_reorder beforeRunId, which moves a queued message to the end", () => {
+  const schema = advertisedJsonSchema(ThreadToolkit.tools.t3_queue_reorder) as {
     properties: Record<string, unknown>;
   };
   expect(schema.properties.beforeRunId).toEqual({
