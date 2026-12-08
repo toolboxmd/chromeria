@@ -6,7 +6,7 @@ import { ComposerBanner } from "../chat/ComposerBanner";
 import { cn } from "~/lib/utils";
 
 export const PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME =
-  "[--primary-foreground:var(--background)] [--primary:var(--foreground)]";
+  "[--primary-foreground:var(--background)] [--primary:var(--foreground)] [--ring:var(--foreground)] [--contrast-ring:var(--foreground)]";
 
 /**
  * Re-points the message tokens so the user's bubble is a dark neutral, darker than his replies in

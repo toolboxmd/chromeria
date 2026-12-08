@@ -383,6 +383,7 @@ export interface ThreadDetailScreenProps {
 
 // iOS questions overlay the controls; Android questions stack with child approvals.
 const ComposerPanels = Platform.OS === "android" ? Animated.ScrollView : Animated.View;
+const EMPTY_SCOPED_VARIABLES = {};
 
 // A child, so focus and app state changes do not re-render the thread body.
 // The native stack keeps covered screens mounted, so gate on focus too.
@@ -580,6 +581,17 @@ function ThreadDetailBody(
       environmentId: props.environmentId,
       projectId: props.selectedThread.projectId,
     }) !== null;
+  const promachosCardVariables = useMemo(
+    () =>
+      promachosChat
+        ? {
+            "--color-primary": theme["--color-foreground"],
+            "--color-primary-foreground": theme["--color-screen"],
+            "--color-primary-text": theme["--color-foreground"],
+          }
+        : EMPTY_SCOPED_VARIABLES,
+    [promachosChat, theme],
+  );
   const toolResources = useMemo(() => {
     const resources = new Map<string, ToolResource>();
     for (const entry of props.selectedThreadFeed) {
@@ -2134,10 +2146,14 @@ function ThreadDetailBody(
                         />
                       </View>
                     ) : null}
-                    <ChildThreadApprovals
-                      threadRef={props.selectedThreadDetailRef}
-                      maxHeight={pendingUserInputMaxHeight}
-                    />
+                    <PromachosChatContext value={promachosChat}>
+                      <ScopedVariables variables={promachosCardVariables}>
+                        <ChildThreadApprovals
+                          threadRef={props.selectedThreadDetailRef}
+                          maxHeight={pendingUserInputMaxHeight}
+                        />
+                      </ScopedVariables>
+                    </PromachosChatContext>
                     <SiteHoldChatCards
                       environmentId={props.environmentId}
                       threadId={props.selectedThread.id}
@@ -2224,78 +2240,69 @@ function ThreadDetailBody(
                       threadId={props.selectedThread.id}
                     />
                     {props.activePendingApproval || props.activePendingUserInput ? (
-                      <Animated.View
-                        className="shrink-0 gap-3 px-4 pb-3"
-                        style={
-                          activeUserInputRequestId !== null
-                            ? { paddingBottom: composerBottomInset }
-                            : undefined
-                        }
-                        onLayout={
-                          Platform.OS === "ios"
-                            ? (event) => userInputPanelsTop.set(event.nativeEvent.layout.y)
-                            : undefined
-                        }
-                        entering={FadeInDown.duration(220)}
-                        exiting={FadeOut.duration(140)}
-                      >
-                        {props.activePendingApproval ? (
-                          <Animated.ScrollView
-                            key={props.activePendingApproval.requestId}
-                            style={approvalHeightStyle}
-                            keyboardShouldPersistTaps="handled"
-                            nestedScrollEnabled
+                      <PromachosChatContext value={promachosChat}>
+                        <ScopedVariables variables={promachosCardVariables}>
+                          <Animated.View
+                            className="shrink-0 gap-3 px-4 pb-3"
+                            style={
+                              activeUserInputRequestId !== null
+                                ? { paddingBottom: composerBottomInset }
+                                : undefined
+                            }
+                            onLayout={
+                              Platform.OS === "ios"
+                                ? (event) => userInputPanelsTop.set(event.nativeEvent.layout.y)
+                                : undefined
+                            }
+                            entering={FadeInDown.duration(220)}
+                            exiting={FadeOut.duration(140)}
                           >
-                            <ScopedVariables
-                              variables={
-                                promachosChat
-                                  ? {
-                                      "--color-primary": theme["--color-foreground"],
-                                      "--color-primary-foreground": theme["--color-screen"],
-                                    }
-                                  : {}
-                              }
-                            >
-                              <PendingApprovalCard
+                            {props.activePendingApproval ? (
+                              <Animated.ScrollView
+                                key={props.activePendingApproval.requestId}
+                                style={approvalHeightStyle}
+                                keyboardShouldPersistTaps="handled"
+                                nestedScrollEnabled
+                              >
+                                <PendingApprovalCard
+                                  canOperateThread={props.canOperateThread}
+                                  approval={props.activePendingApproval}
+                                  respondingApprovalId={props.respondingApprovalId}
+                                  onRespond={props.onRespondToApproval}
+                                />
+                              </Animated.ScrollView>
+                            ) : null}
+                            {props.activePendingUserInput ? (
+                              <PendingUserInputCard
+                                environmentId={props.environmentId}
+                                threadId={props.selectedThread.id}
+                                workspaceRoot={props.threadCwd}
                                 canOperateThread={props.canOperateThread}
-                                approval={props.activePendingApproval}
-                                respondingApprovalId={props.respondingApprovalId}
-                                onRespond={props.onRespondToApproval}
+                                pendingUserInput={props.activePendingUserInput}
+                                maxHeight={pendingUserInputMaxHeight}
+                                collapsed={userInputCollapsed}
+                                onToggleCollapsed={handleToggleUserInputCollapsed}
+                                onStopThread={props.onStopThread}
+                                cardProgress={userInputCardProgress}
+                                cardCoverage={userInputCardCoverage}
+                                onLayout={
+                                  Platform.OS === "ios"
+                                    ? (event) => userInputCardTop.set(event.nativeEvent.layout.y)
+                                    : undefined
+                                }
+                                onInputFocusChange={handleOwnedInputFocusChange}
+                                drafts={props.activePendingUserInputDrafts}
+                                answers={props.activePendingUserInputAnswers}
+                                respondingUserInputId={props.respondingUserInputId}
+                                onSelectOption={props.onSelectUserInputOption}
+                                onChangeCustomAnswer={props.onChangeUserInputCustomAnswer}
+                                onSubmit={props.onSubmitUserInput}
+                                onDismiss={props.onDismissUserInput}
                               />
-                            </ScopedVariables>
-                          </Animated.ScrollView>
-                        ) : null}
-                        {props.activePendingUserInput ? (
-                          <PromachosChatContext value={promachosChat}>
-                            <PendingUserInputCard
-                              environmentId={props.environmentId}
-                              threadId={props.selectedThread.id}
-                              workspaceRoot={props.threadCwd}
-                              canOperateThread={props.canOperateThread}
-                              pendingUserInput={props.activePendingUserInput}
-                              maxHeight={pendingUserInputMaxHeight}
-                              collapsed={userInputCollapsed}
-                              onToggleCollapsed={handleToggleUserInputCollapsed}
-                              onStopThread={props.onStopThread}
-                              cardProgress={userInputCardProgress}
-                              cardCoverage={userInputCardCoverage}
-                              onLayout={
-                                Platform.OS === "ios"
-                                  ? (event) => userInputCardTop.set(event.nativeEvent.layout.y)
-                                  : undefined
-                              }
-                              onInputFocusChange={handleOwnedInputFocusChange}
-                              drafts={props.activePendingUserInputDrafts}
-                              answers={props.activePendingUserInputAnswers}
-                              respondingUserInputId={props.respondingUserInputId}
-                              onSelectOption={props.onSelectUserInputOption}
-                              onChangeCustomAnswer={props.onChangeUserInputCustomAnswer}
-                              onSubmit={props.onSubmitUserInput}
-                              onDismiss={props.onDismissUserInput}
-                            />
-                          </PromachosChatContext>
-                        ) : null}
-                      </Animated.View>
+                            ) : null}
+                          </Animated.View>
+                        </ScopedVariables>
+                      </PromachosChatContext>
                     ) : null}
                   </ComposerPanels>
                 </View>

@@ -1753,7 +1753,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
               "relative h-full min-h-0",
               // oxlint-disable-next-line shadcn/require-static-classes -- Shares the Promachos token scope with the inline card host.
               promachos && PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
-              promachos && "[--ring:var(--foreground)]",
             )}
             data-assistant-citation-viewport="true"
           >

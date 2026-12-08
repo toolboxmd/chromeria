@@ -3698,6 +3698,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     ? {
         "--color-primary": theme["--color-foreground"],
         "--color-primary-foreground": theme["--color-screen"],
+        "--color-primary-text": theme["--color-foreground"],
         "--color-user-bubble": theme["--color-promachos-outbound"],
         "--color-user-bubble-foreground": promachosInk,
         "--color-user-bubble-foreground-muted": themeColorWithAlpha(promachosInk, 0.78),

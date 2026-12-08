@@ -12,7 +12,9 @@ import {
 } from "@expo/ui/jetpack-compose";
 import { defaultMinSize, fillMaxWidth, size } from "@expo/ui/jetpack-compose/modifiers";
 import { View } from "react-native";
+import { use } from "react";
 
+import { PromachosChatContext } from "../../features/promachos/PromachosBubbles";
 import { useControlTheme } from "./useControlTheme";
 import { useScaledTextRole } from "../../features/settings/appearance/useScaledTextRole";
 import type { ButtonProps } from "./Button";
@@ -20,13 +22,14 @@ import { useAndroidControlSizing } from "./useAndroidControlSizing";
 
 export function Button(props: ButtonProps) {
   const { colors } = useControlTheme();
+  const promachos = use(PromachosChatContext);
   const typography = useScaledTextRole("footnote");
   const { scale, mediumIconSize } = useAndroidControlSizing();
   const tone = props.tone ?? "secondary";
   const Component =
     tone === "text" ? TextButton : tone === "secondary" ? FilledTonalButton : ComposeButton;
   const containerColor =
-    tone === "contrast"
+    tone === "contrast" || (promachos && tone === "primary")
       ? colors["--color-foreground"]
       : tone === "primary"
         ? colors["--color-primary"]
@@ -36,14 +39,14 @@ export function Button(props: ButtonProps) {
             ? "#00000000"
             : colors["--color-secondary"];
   const contentColor =
-    tone === "contrast"
+    tone === "contrast" || (promachos && tone === "primary")
       ? colors["--color-screen"]
       : tone === "primary"
         ? colors["--color-primary-foreground"]
         : tone === "danger"
           ? colors["--color-danger-foreground"]
           : tone === "text"
-            ? colors["--color-primary-text"]
+            ? colors[promachos ? "--color-foreground" : "--color-primary-text"]
             : colors["--color-secondary-foreground"];
   return (
     <View
