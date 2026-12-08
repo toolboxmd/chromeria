@@ -188,6 +188,10 @@
       "types": "./src/promachos/bubbles.ts",
       "default": "./src/promachos/bubbles.ts"
     },
+    "./promachos/items": {
+      "types": "./src/promachos/items.ts",
+      "default": "./src/promachos/items.ts"
+    },
     "./promachos/conversations": {
       "types": "./src/promachos/conversations.ts",
       "default": "./src/promachos/conversations.ts"

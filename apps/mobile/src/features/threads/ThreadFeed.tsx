@@ -2414,6 +2414,7 @@ function renderFeedEntry(
             onUseArtifactTemplate={props.onUseArtifactTemplate}
             renderImage={props.renderMarkdownImage}
             skills={props.skills}
+            promachosReply
           />
         </MarkdownImageAvailableWidthContext>
       </View>

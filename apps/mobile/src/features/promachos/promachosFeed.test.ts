@@ -111,4 +111,122 @@ describe("promachosFeedRows", () => {
       promachosFeedRows([request, row({ type: "work-toggle", id: "done", live: false })]),
     ).toEqual([expect.objectContaining({ id: "promachos-time:secret" }), request]);
   });
+
+  it("keeps handoff_request, proposed_plan, run_interrupt_result, thread_created, mcpSignIn, and failed compaction", () => {
+    const handoffRequest = row({
+      type: "activity-group",
+      id: "handoff-req",
+      activities: [activity("handoff_request")],
+    });
+    const plan = row({
+      type: "activity-group",
+      id: "plan",
+      activities: [activity("proposed_plan")],
+    });
+    const interrupt = row({
+      type: "activity-group",
+      id: "interrupt",
+      activities: [activity("run_interrupt_result")],
+    });
+    const created = row({
+      type: "activity-group",
+      id: "created",
+      activities: [activity("thread_created")],
+    });
+    const mcpSignIn = row({
+      type: "activity-group",
+      id: "mcp-signin",
+      activities: [
+        {
+          id: "signin-activity",
+          summary: "Sign in to Linear",
+          projectedItem: {
+            item: {
+              type: "system_notice",
+              providerThreadId: "pt-1",
+              mcpSignIn: { server: "linear" },
+            },
+          },
+        },
+      ],
+    });
+    const failedCompaction = row({
+      type: "activity-group",
+      id: "compact-fail",
+      activities: [
+        {
+          id: "compact-fail-activity",
+          summary: "Compaction failed",
+          projectedItem: { item: { type: "compaction", status: "failed" } },
+        },
+      ],
+    });
+    const completedCompaction = row({
+      type: "activity-group",
+      id: "compact-ok",
+      activities: [
+        {
+          id: "compact-ok-activity",
+          summary: "Context compacted",
+          projectedItem: { item: { type: "compaction", status: "completed" } },
+        },
+      ],
+    });
+
+    const rows = promachosFeedRows([
+      handoffRequest,
+      plan,
+      interrupt,
+      created,
+      mcpSignIn,
+      failedCompaction,
+      completedCompaction,
+    ]).filter((entry) => !entry.id.startsWith("promachos-time:"));
+
+    expect(rows).toEqual([
+      handoffRequest,
+      plan,
+      interrupt,
+      created,
+      mcpSignIn,
+      failedCompaction,
+      expect.objectContaining({
+        type: "thinking",
+        id: "promachos-notice:compact-ok-activity",
+        label: "Context compacted",
+      }),
+    ]);
+  });
+
+  it("preserves errors, notices, and live status from the same activity-group", () => {
+    const rows = promachosFeedRows([
+      row({
+        type: "activity-group",
+        id: "mixed-all",
+        activities: [
+          activity("error", "Provider failed"),
+          activity("subagent", "Started Drafter: fix tests"),
+          { ...activity("dynamic_tool", "Asking for a secret"), live: true },
+        ],
+      }),
+    ]).filter((entry) => !entry.id.startsWith("promachos-time:"));
+
+    expect(rows).toEqual([
+      expect.objectContaining({
+        type: "activity-group",
+        id: "mixed-all",
+        activities: [activity("error", "Provider failed")],
+      }),
+      expect.objectContaining({
+        type: "thinking",
+        id: "promachos-notice:subagent-activity",
+        label: "Started Drafter: fix tests",
+      }),
+      expect.objectContaining({
+        type: "thinking",
+        id: PROMACHOS_STATUS_ROW_ID,
+        label: "Asking for a secret",
+      }),
+    ]);
+  });
 });
