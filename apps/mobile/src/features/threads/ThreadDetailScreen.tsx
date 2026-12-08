@@ -2126,32 +2126,31 @@ function ThreadDetailBody(
                         >
                           <ThreadHandoffCard thread={props.selectedThread} />
                         </View>
-                      </ScopedVariables>
-                    </PromachosChatContext>
-                    <UsageLimitRecoveryCard
-                      key={props.selectedThread.latestRun?.runId}
-                      thread={props.selectedThread}
-                      environmentId={props.environmentId}
-                    />
-                    {props.selectedThread.transportRecovery &&
-                    waitsForTransportRetry(props.selectedThread) ? (
-                      <View className="mx-3 mb-2 rounded-xl border border-warning-foreground/25 bg-screen p-3">
-                        <Text accessibilityRole="alert" className="text-sm text-warning-foreground">
-                          {gt`Waiting to retry the connection. Next retry ${{
-                            time: new Date(
-                              props.selectedThread.transportRecovery.retryAt,
-                            ).toLocaleString(),
-                          }}. Send a message or press Stop to cancel.`}
-                        </Text>
-                        <RetryStopButton
-                          label={gt`Stop retrying`}
-                          disabled={!props.canOperateThread}
-                          onPress={props.onStopThread}
+                        <UsageLimitRecoveryCard
+                          key={props.selectedThread.latestRun?.runId}
+                          thread={props.selectedThread}
+                          environmentId={props.environmentId}
                         />
-                      </View>
-                    ) : null}
-                    <PromachosChatContext value={promachosChat}>
-                      <ScopedVariables variables={promachosCardVariables}>
+                        {props.selectedThread.transportRecovery &&
+                        waitsForTransportRetry(props.selectedThread) ? (
+                          <View className="mx-3 mb-2 rounded-xl border border-warning-foreground/25 bg-screen p-3">
+                            <Text
+                              accessibilityRole="alert"
+                              className="text-sm text-warning-foreground"
+                            >
+                              {gt`Waiting to retry the connection. Next retry ${{
+                                time: new Date(
+                                  props.selectedThread.transportRecovery.retryAt,
+                                ).toLocaleString(),
+                              }}. Send a message or press Stop to cancel.`}
+                            </Text>
+                            <RetryStopButton
+                              label={gt`Stop retrying`}
+                              disabled={!props.canOperateThread}
+                              onPress={props.onStopThread}
+                            />
+                          </View>
+                        ) : null}
                         <ChildThreadApprovals
                           threadRef={props.selectedThreadDetailRef}
                           maxHeight={pendingUserInputMaxHeight}
