@@ -9,8 +9,13 @@ import { getTerminalFocusOwner } from "../lib/terminalFocus";
 
 const HOLD_THRESHOLD_MS = 300;
 
-function shouldFinishDictationOnRelease(mode: "auto" | "hold" | "toggle", elapsedMs: number) {
-  return mode === "hold" || (mode === "auto" && elapsedMs >= HOLD_THRESHOLD_MS);
+function shouldFinishDictationOnRelease(
+  mode: "auto" | "hold" | "toggle",
+  started: boolean,
+  elapsedMs: number,
+) {
+  // Slow startup can outlast a tap, so an auto press counts as a hold only once recording started.
+  return mode === "hold" || (mode === "auto" && started && elapsedMs >= HOLD_THRESHOLD_MS);
 }
 
 type SpeechActions = {
@@ -106,6 +111,7 @@ export function useDictationShortcut(input: ShortcutInput) {
     startedAt: number;
     mode: typeof mode;
     starting: Promise<void>;
+    started: boolean;
   } | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- owns the window keyboard listeners and dictation target registry entry
@@ -120,7 +126,13 @@ export function useDictationShortcut(input: ShortcutInput) {
       if (event && (event.code || event.key) !== press.code && !press.modifiers.includes(event.key))
         return;
       pressed.current = null;
-      if (shouldFinishDictationOnRelease(press.mode, performance.now() - press.startedAt)) {
+      if (
+        shouldFinishDictationOnRelease(
+          press.mode,
+          press.started,
+          performance.now() - press.startedAt,
+        )
+      ) {
         void press.starting.then(() => {
           if (!disposed && generation.current === press.generation)
             return current.current.speech.stop();
@@ -177,14 +189,19 @@ export function useDictationShortcut(input: ShortcutInput) {
         void speech.stop();
         return;
       }
-      pressed.current = {
+      const press = {
         generation: generation.current,
         code: event.code || event.key,
         modifiers: ["Alt", "Control", "Meta", "Shift"].filter((key) => event.getModifierState(key)),
         startedAt: performance.now(),
         mode,
         starting: speech.start(),
+        started: false,
       };
+      pressed.current = press;
+      void press.starting.then(() => {
+        press.started = true;
+      });
     };
     const onBlur = () => finish(null);
     const relay = (event: KeyboardEvent) => {
