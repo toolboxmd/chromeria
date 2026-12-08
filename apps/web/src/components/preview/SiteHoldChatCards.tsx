@@ -18,12 +18,17 @@ import { SiteHoldBanner } from "./SiteHoldBanner";
 
 /** The thread's Site holds in its chat, so a waiting check is seen without opening the browser. */
 export function SiteHoldChatCards({ threadRef }: { readonly threadRef: ScopedThreadRef | null }) {
+  // The cards read the thread ref in their handlers, so they mount only with one.
+  return threadRef ? <ThreadSiteHoldCards threadRef={threadRef} /> : null;
+}
+
+function ThreadSiteHoldCards({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const gt = useGT();
   const m = useMessages();
   const sessions = useThreadPreviewState(threadRef).sessions;
   const adjust = useAtomCommand(previewEnvironment.adjust, "browser tab change");
   const held = Object.values(sessions).filter((tab) => tab.siteHold !== undefined);
-  if (!threadRef || held.length === 0) return null;
+  if (held.length === 0) return null;
 
   const open = (tab: PreviewSessionSnapshot) => {
     useRightPanelStore.getState().openBrowser(threadRef, tab.tabId);

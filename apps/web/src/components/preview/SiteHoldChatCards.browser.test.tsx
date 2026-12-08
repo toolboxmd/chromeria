@@ -56,6 +56,19 @@ it("shows a thread's Site hold in the chat until the person clears it", async ()
       <SiteHoldChatCards threadRef={threadRef} />
     </AppAtomRegistryProvider>,
   );
+  await expect.element(screen.getByText(/asks for a human check/)).toBeVisible();
+  // A chat that loses its thread, or becomes a side pane, passes no ref and shows nothing.
+  await screen.rerender(
+    <AppAtomRegistryProvider>
+      <SiteHoldChatCards threadRef={null} />
+    </AppAtomRegistryProvider>,
+  );
+  await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
+  await screen.rerender(
+    <AppAtomRegistryProvider>
+      <SiteHoldChatCards threadRef={threadRef} />
+    </AppAtomRegistryProvider>,
+  );
   // The same hold reported again is still one card.
   updatePreviewServerSnapshot(threadRef, tab(true, "2026-12-08T10:00:01.000Z"));
   await expect.element(screen.getByText(/asks for a human check/)).toBeVisible();
