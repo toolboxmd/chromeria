@@ -87,14 +87,12 @@ function RoleItem({
   open,
   onOpenChange,
   summary,
-  saving,
   children,
 }: {
   role: PageRole;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   summary: string | null;
-  saving: boolean;
   children: ReactNode;
 }) {
   return (
@@ -112,11 +110,7 @@ function RoleItem({
               {PRISM_ROLE_DESCRIPTIONS[role]}
             </span>
           </span>
-          {saving ? (
-            <span role="status" className="mt-0.5 shrink-0 text-xs text-muted-foreground">
-              <T>Saving…</T>
-            </span>
-          ) : summary ? (
+          {summary ? (
             <span className="mt-0.5 max-w-[40%] shrink-0 truncate text-xs text-muted-foreground">
               {summary}
             </span>
@@ -212,24 +206,31 @@ export function PrismSettings() {
         titleAction={<ChromeriaFeatureMark />}
         variant="plain"
         headerAction={
-          <Button
-            size="xs"
-            variant="ghost-muted"
-            disabled={!target || pendingWrite !== null}
-            onClick={() => {
-              void savePlan(planPrismRolesReset(scope, environments), {
-                kind: "inherit",
-              }).catch((cause: unknown) =>
-                setSaveError(
-                  cause instanceof Error ? cause.message : gt`Could not reset role settings.`,
-                ),
-              );
-            }}
-          >
-            {scope.kind === "project" || scope.kind === "checkout"
-              ? gt`Use environment role settings`
-              : gt`Reset role settings`}
-          </Button>
+          <span className="flex items-center gap-2">
+            {pendingWrite && (
+              <span role="status" className="text-xs text-muted-foreground">
+                <T>Saving…</T>
+              </span>
+            )}
+            <Button
+              size="xs"
+              variant="ghost-muted"
+              disabled={!target || pendingWrite !== null}
+              onClick={() => {
+                void savePlan(planPrismRolesReset(scope, environments), {
+                  kind: "inherit",
+                }).catch((cause: unknown) =>
+                  setSaveError(
+                    cause instanceof Error ? cause.message : gt`Could not reset role settings.`,
+                  ),
+                );
+              }}
+            >
+              {scope.kind === "project" || scope.kind === "checkout"
+                ? gt`Use environment role settings`
+                : gt`Reset role settings`}
+            </Button>
+          </span>
         }
       >
         <p className="px-3 text-sm text-muted-foreground sm:px-4">
@@ -255,7 +256,6 @@ export function PrismSettings() {
               role={role}
               open={openRole === role}
               onOpenChange={(open) => setOpenRole(open ? role : null)}
-              saving={openRole === role && pendingWrite !== null}
               summary={colorSummary(
                 role === "worker"
                   ? settings.prismRoles.worker.lanes[workerLane]

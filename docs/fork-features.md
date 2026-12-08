@@ -1500,6 +1500,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/settings/ColorPicker.browser.test.tsx",
     "apps/web/src/components/settings/ColorPicker.logic.ts",
     "apps/web/src/components/settings/ColorPicker.tsx",
+    "apps/web/src/components/settings/PrismSettings.browser.test.tsx",
     "apps/web/src/components/settings/PrismSettings.list.browser.test.tsx",
     "apps/web/src/components/settings/PrismSettings.logic.test.ts",
     "apps/web/src/components/settings/PrismSettings.logic.ts",
