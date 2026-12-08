@@ -9,6 +9,8 @@ export function useThreadListV2ShelfPreferences() {
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
   const savePreferences = useAtomCommand(saveMobilePreferences);
   const loaded = AsyncResult.isSuccess(preferencesResult);
+  const promachosShelfExpanded =
+    loaded && preferencesResult.value.threadListPromachosShelfExpanded === true;
   const snoozedShelfExpanded =
     loaded && preferencesResult.value.threadListSnoozedShelfExpanded === true;
   const settledShelfExpanded =
@@ -26,6 +28,14 @@ export function useThreadListV2ShelfPreferences() {
   );
 
   // Transforms read optimistic state so same-frame presses toggle twice.
+  const togglePromachosShelf = () => {
+    if (!loaded) return;
+    savePreferences({
+      transform: (current) => ({
+        threadListPromachosShelfExpanded: current.threadListPromachosShelfExpanded !== true,
+      }),
+    });
+  };
   const toggleSnoozedShelf = () => {
     if (!loaded) return;
     void savePreferences({
@@ -63,12 +73,14 @@ export function useThreadListV2ShelfPreferences() {
 
   return {
     loaded,
+    promachosShelfExpanded,
     settledShelfExpanded,
     snoozedShelfExpanded,
     workingShelfEnabled,
     workingShelfExpanded,
     boringSidebarEnabled,
     collapsedProjectFolderKeys,
+    togglePromachosShelf,
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,
