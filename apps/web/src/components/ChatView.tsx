@@ -4217,7 +4217,10 @@ export default function ChatView(props: ChatViewProps) {
                     }
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
-                    <SiteHoldChatCards threadRef={activeThreadRef} />
+                    {/* A side pane keeps no live tab state and has no browser panel of its own. */}
+                    <SiteHoldChatCards
+                      threadRef={canOperatePreview && !embedded ? activeThreadRef : null}
+                    />
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host

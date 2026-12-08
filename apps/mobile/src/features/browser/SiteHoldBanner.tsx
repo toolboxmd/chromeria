@@ -48,7 +48,7 @@ export function SiteHoldBanner({
             : gt`${{ site: hold.site }} blocked this browser. Agents stopped acting on this site.`
         }
       />
-      <View className="flex-row gap-2">
+      <View className="flex-row flex-wrap gap-2">
         {onOpen ? <Button size="compact" label={gt`Open tab`} onPress={onOpen} /> : null}
         <Button
           size="compact"
