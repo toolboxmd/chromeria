@@ -9,13 +9,18 @@ import { Button } from "~/components/ui/button";
 export function SiteHoldBanner({
   hold,
   onDone,
+  onOpen,
+  className = "m-2",
 }: {
   readonly hold: PreviewSiteHold;
   readonly onDone: () => void;
+  /** Set where the tab is not already in view, such as the chat. */
+  readonly onOpen?: () => void;
+  readonly className?: string;
 }) {
   const site = hold.site;
   return (
-    <Alert variant="warning" className="m-2">
+    <Alert variant="warning" className={className}>
       <ShieldAlertIcon />
       <AlertTitle>
         {hold.kind === "challenge" ? (
@@ -42,6 +47,11 @@ export function SiteHoldBanner({
         )}
       </AlertDescription>
       <AlertAction>
+        {onOpen ? (
+          <Button variant="outline" size="sm" onClick={onOpen}>
+            <T>Open tab</T>
+          </Button>
+        ) : null}
         <Button variant="default" size="sm" onClick={onDone}>
           {hold.kind === "challenge" ? <T>Done</T> : <T>Clear hold</T>}
         </Button>

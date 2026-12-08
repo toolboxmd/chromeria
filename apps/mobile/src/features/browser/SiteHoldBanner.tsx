@@ -1,4 +1,9 @@
-import type { EnvironmentId, PreviewAdjustInput, PreviewSessionSnapshot } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  PreviewAdjustInput,
+  PreviewSessionSnapshot,
+  ThreadId,
+} from "@t3tools/contracts";
 import { msg, useGT } from "gt-react-native";
 import { View } from "react-native";
 
@@ -6,16 +11,19 @@ import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { Notice } from "../../components/ui/Notice";
 import { m } from "../../i18n/messages";
-import { previewEnvironment } from "../../state/preview";
+import { previewEnvironment, useThreadServerBrowserTabs } from "../../state/preview";
 import { useAtomCommand } from "../../state/use-atom-command";
 
 /** Agents stopped on this site; the person passes its check in this tab, then says so. */
 export function SiteHoldBanner({
   environmentId,
   tab,
+  onOpen,
 }: {
   readonly environmentId: EnvironmentId;
   readonly tab: PreviewSessionSnapshot;
+  /** Set where the tab is not already in view, such as the chat. */
+  readonly onOpen?: () => void;
 }) {
   const gt = useGT();
   const adjust = useAtomCommand(previewEnvironment.adjust, "browser tab change");
@@ -40,15 +48,40 @@ export function SiteHoldBanner({
             : gt`${{ site: hold.site }} blocked this browser. Agents stopped acting on this site.`
         }
       />
-      <Button
-        size="compact"
-        label={
-          hold.kind === "challenge"
-            ? gt({ context: "finished a site check" })`Done`
-            : gt`Clear hold`
-        }
-        onPress={() => void done()}
-      />
+      <View className="flex-row gap-2">
+        {onOpen ? <Button size="compact" label={gt`Open tab`} onPress={onOpen} /> : null}
+        <Button
+          size="compact"
+          tone={onOpen ? "primary" : "secondary"}
+          label={
+            hold.kind === "challenge"
+              ? gt({ context: "finished a site check" })`Done`
+              : gt`Clear hold`
+          }
+          onPress={() => void done()}
+        />
+      </View>
     </View>
+  );
+}
+
+/** The thread's Site holds in its chat, so a waiting check is seen without opening the browser. */
+export function SiteHoldChatCards(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  /** Whether the environment serves browser tabs. */
+  readonly enabled: boolean;
+  readonly onOpen: (tabId: string) => void;
+}) {
+  const { tabs } = useThreadServerBrowserTabs(props);
+  return tabs.map((tab) =>
+    tab.siteHold ? (
+      <SiteHoldBanner
+        key={tab.tabId}
+        environmentId={props.environmentId}
+        tab={tab}
+        onOpen={() => props.onOpen(tab.tabId)}
+      />
+    ) : null,
   );
 }

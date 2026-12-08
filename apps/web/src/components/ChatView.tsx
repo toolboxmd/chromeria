@@ -224,6 +224,7 @@ import {
   resolveChatCanvasModel,
   selectCanvasMeasurements,
 } from "./chat/canvasStore";
+import { SiteHoldChatCards } from "./preview/SiteHoldChatCards";
 import { usePreviewSession } from "./preview/usePreviewSession";
 
 import {
@@ -4216,6 +4217,7 @@ export default function ChatView(props: ChatViewProps) {
                     }
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
+                    <SiteHoldChatCards threadRef={activeThreadRef} />
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host

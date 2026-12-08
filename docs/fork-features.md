@@ -4405,25 +4405,30 @@ sources and reasons.
   "purpose": "Stop agent actions on a site in one browser profile after an anti-bot check or block, show the tab to the user, and resume after a human passes it.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/993",
-    "https://github.com/toolboxmd/chromeria/issues/995"
+    "https://github.com/toolboxmd/chromeria/issues/995",
+    "https://github.com/toolboxmd/chromeria/issues/1183"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/1003"],
   "newFiles": [
     "apps/mobile/src/features/browser/SiteHoldBanner.tsx",
     "apps/server/src/preview/SiteHold.test.ts",
     "apps/server/src/preview/SiteHold.ts",
-    "apps/web/src/components/preview/SiteHoldBanner.tsx"
+    "apps/web/src/components/preview/SiteHoldBanner.tsx",
+    "apps/web/src/components/preview/SiteHoldChatCards.browser.test.tsx",
+    "apps/web/src/components/preview/SiteHoldChatCards.tsx"
   ],
   "upstreamFiles": ["apps/web/src/components/preview/PreviewView.tsx"],
   "sharedFiles": [
     "apps/mobile/src/features/browser/BrowserPreviewRouteScreen.test.tsx",
     "apps/mobile/src/features/browser/BrowserPreviewRouteScreen.tsx",
+    "apps/mobile/src/features/threads/ThreadDetailScreen.tsx",
     "apps/server/src/mcp/WebResearchSession.integration.test.ts",
     "apps/server/src/preview/CredentialLogin.integration.test.ts",
     "apps/server/src/preview/Manager.ts",
     "apps/server/src/preview/ServerBrowser.test.ts",
     "apps/server/src/preview/ServerBrowser.ts",
     "apps/server/src/webResearch/SessionRead.ts",
+    "apps/web/src/components/ChatView.tsx",
     "packages/contracts/src/preview.ts",
     "packages/contracts/src/previewAutomation.ts"
   ],
