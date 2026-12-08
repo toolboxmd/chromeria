@@ -3393,18 +3393,18 @@ sources and reasons.
 ```json
 {
   "id": "menu-escape-focus",
-  "purpose": "Preserve Escape focus return when the pointer rests over a closing menu. Drop the BaseUI patch and exact version pin after upgrading to a release with equivalent late-hover-close protection, such as mui/base-ui#4893, and proving pointer-over Escape plus hover, submenu and outside-focus controls pass without the patch. Retain regression coverage until upstream provides equivalent tests.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/576"],
+  "purpose": "Preserve Escape focus return when the pointer rests over a closing menu. Base UI 1.9.0 hover-closes only hover-opened popups, which replaced the fork's 1.5.0 patch; keep the regression coverage and restore a patch if an upgrade fails it.",
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/576",
+    "https://github.com/toolboxmd/chromeria/issues/1180"
+  ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/pull/578",
     "https://github.com/toolboxmd/chromeria/pull/632"
   ],
-  "newFiles": [
-    "apps/web/src/components/ui/menu.focus.browser.test.tsx",
-    "patches/@base-ui__react@1.5.0.patch"
-  ],
+  "newFiles": ["apps/web/src/components/ui/menu.focus.browser.test.tsx"],
   "upstreamFiles": [],
-  "sharedFiles": ["pnpm-lock.yaml", "pnpm-workspace.yaml"],
+  "sharedFiles": [],
   "keywords": ["onFloatingMouseLeave", "@base-ui/react", "menu-escape-focus"]
 }
 ```
