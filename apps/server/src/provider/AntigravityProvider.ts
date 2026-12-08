@@ -46,6 +46,7 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import {
+  blockedUsageAccessLimits,
   resolveUsageLimitsAfterProbe,
   withUsageAccess,
 } from "@t3tools/provider-core/server/usageLimits";
@@ -348,7 +349,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const refreshUsage = Effect.fn("AntigravityProvider.refreshUsage")(function* (throttled = false) {
     if (!options.probeUsage || (yield* PublishingUsage)) return;
     // Fork: usage access is tri-state; only an explicit grant reads the sign-in.
-    if ((yield* usageAccess) !== "allowed") return yield* denyUsage;
+    const access = yield* usageAccess;
+    if (access !== "allowed") return yield* denyUsage(access);
     const now = yield* Clock.currentTimeMillis;
     if (
       throttled &&
@@ -394,16 +396,23 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   });
   // Publishes directly: the health check that publishes a read can hang for 90 seconds or fail.
   // Also resets the throttle, so a new grant reads at once.
-  const denyUsage = Effect.gen(function* () {
+  // Fork: unset access asks for a grant; an explicit denial reports limits as unsupported.
+  const denyUsage = Effect.fn("AntigravityProvider.denyUsage")(function* (
+    access: Exclude<ProviderUsageAccess | undefined, "allowed">,
+  ) {
     yield* resetUsage;
-    const checkedAt = DateTime.formatIso(yield* DateTime.now);
-    const denied = { checkedAt, windows: [], needsUsageAccess: true } as const;
-    const changed = yield* SubscriptionRef.modify(metadata, (state) =>
-      state.draft.usageLimits?.needsUsageAccess
+    const blocked = yield* blockedUsageAccessLimits(access);
+    const changed = yield* SubscriptionRef.modify(metadata, (state) => {
+      const current = state.draft.usageLimits;
+      const unchanged =
+        access === "denied"
+          ? current?.unavailable?.reason === "unsupported"
+          : current?.needsUsageAccess === true;
+      return unchanged
         ? ([false, state] as const)
-        : ([true, { ...state, draft: { ...state.draft, usageLimits: denied } }] as const),
-    );
-    if (changed) yield* (yield* Deferred.await(applyUsageLimits))(denied);
+        : ([true, { ...state, draft: { ...state.draft, usageLimits: blocked } }] as const);
+    });
+    if (changed) yield* (yield* Deferred.await(applyUsageLimits))(blocked);
   });
 
   const checkProvider = Effect.fn("checkAntigravityProvider")(function* () {
@@ -724,7 +733,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       refreshUsage: ({ fresh = false } = {}) =>
         usageAccess.pipe(
           Effect.flatMap((access) => {
-            if (access !== "allowed" && options.probeUsage && settings.enabled) return denyUsage;
+            if (access !== "allowed" && options.probeUsage && settings.enabled) {
+              return denyUsage(access);
+            }
             if (fresh) lastUsageReadAt = undefined;
             return managed.refreshUsage?.() ?? Effect.void;
           }),
