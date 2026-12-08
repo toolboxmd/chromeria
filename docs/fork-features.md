@@ -4408,7 +4408,10 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/issues/995",
     "https://github.com/toolboxmd/chromeria/issues/1183"
   ],
-  "prs": ["https://github.com/toolboxmd/chromeria/pull/1003"],
+  "prs": [
+    "https://github.com/toolboxmd/chromeria/pull/1003",
+    "https://github.com/toolboxmd/chromeria/pull/1186"
+  ],
   "newFiles": [
     "apps/mobile/src/features/browser/SiteHoldBanner.tsx",
     "apps/server/src/preview/SiteHold.test.ts",
