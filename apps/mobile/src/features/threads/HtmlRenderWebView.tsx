@@ -12,7 +12,7 @@ import {
   type HtmlRenderTheme,
 } from "@t3tools/shared/htmlRender";
 import { T, useGT } from "gt-react-native";
-import { useEffect, useRef, useState } from "react";
+import { use, useEffect, useRef, useState } from "react";
 import { Platform, Pressable, View, type ColorValue } from "react-native";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 
@@ -24,13 +24,14 @@ import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { useAssetUrlState, useRefreshAssetUrl } from "../../state/assets";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { webViewDecelerationRate } from "../../lib/webViewDecelerationRate";
+import { PromachosChatContext } from "../promachos/PromachosBubbles";
 
 const ROW_BOTTOM_MARGIN = 8;
 const ACTION_ROW_HEIGHT = 32;
 const FULL_SCREEN_GUTTER = 16;
 
-export function htmlRenderRowHeight(frameHeight: number) {
-  return ACTION_ROW_HEIGHT + frameHeight + ROW_BOTTOM_MARGIN;
+export function htmlRenderRowHeight(frameHeight: number, bottomGap = ROW_BOTTOM_MARGIN) {
+  return ACTION_ROW_HEIGHT + frameHeight + bottomGap;
 }
 
 export function useHtmlRenderTheme() {
@@ -242,7 +243,7 @@ export function ThreadHtmlRender(props: {
   };
 
   return (
-    <View style={{ marginBottom: ROW_BOTTOM_MARGIN }}>
+    <View style={{ marginBottom: use(PromachosChatContext) ? 0 : ROW_BOTTOM_MARGIN }}>
       <View style={{ height: ACTION_ROW_HEIGHT }} className="flex-row items-start justify-end">
         {uri !== null && !failed ? (
           <Pressable

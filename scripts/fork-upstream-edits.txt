@@ -1024,3 +1024,15 @@ apps/server/src/provider/AntigravityProvider.ts
 packages/provider-core/src/server/managedProvider.ts
 packages/provider-core/src/server/snapshot.ts
 apps/web/src/components/chat/rightPanelSurfacePreload.ts
+apps/mobile/src/features/threads/FeedbackRequestCard.tsx
+apps/mobile/src/features/threads/HandoffRequestCard.tsx
+apps/mobile/src/features/threads/HtmlRenderWebView.tsx
+apps/mobile/src/features/threads/LinkRequestCard.tsx
+apps/mobile/src/features/threads/ProposedPlanCard.tsx
+apps/mobile/src/features/threads/ThreadGuestShareBar.tsx
+apps/mobile/src/features/threads/thread-context-divider.tsx
+apps/mobile/src/features/threads/thread-handoff-row.tsx
+apps/mobile/src/features/threads/thread-workflow-opening.tsx
+apps/mobile/src/features/threads/work-log-layout.tsx
+apps/mobile/src/features/threads/ThreadWorkspaceSheet.tsx
+apps/mobile/src/features/threads/worktree-setup-card.tsx

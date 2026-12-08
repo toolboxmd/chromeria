@@ -1,9 +1,12 @@
 import { promachosStatusText } from "@t3tools/client-runtime/promachos/status";
 import { useGT, useLocale } from "gt-react-native";
+import { use } from "react";
 import { View, type ColorValue } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
+import { cn } from "../../lib/cn";
 import { ShimmeringWorkContent } from "../threads/thread-work-log";
+import { PromachosChatContext } from "./PromachosBubbles";
 
 /** One line under the user's message while he works, naming his current step. */
 export function PromachosStatusLine(props: {
@@ -14,7 +17,7 @@ export function PromachosStatusLine(props: {
 }) {
   const gt = useGT();
   return (
-    <View className="min-h-9 flex-row items-center gap-2.5 py-1">
+    <View className="flex-row items-center gap-2.5">
       {props.typing ? (
         <View className="flex-row items-center gap-1 px-1">
           <View className="size-1.5 rounded-full bg-foreground-tertiary opacity-40" />
@@ -54,8 +57,12 @@ export function PromachosLine(
 ) {
   const gt = useGT();
   const locale = useLocale();
+  const promachos = use(PromachosChatContext);
   return (
-    <View className="flex-row items-center justify-center py-2">
+    <View
+      // A Promachos chat spaces its rows itself; in an ordinary chat the line keeps its own room.
+      className={cn("flex-row items-center justify-center", !promachos && "py-2")}
+    >
       <Text numberOfLines={1} className="shrink text-sm text-foreground-tertiary">
         {props.kind === "time"
           ? lineTime(
