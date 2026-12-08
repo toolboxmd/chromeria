@@ -35,6 +35,7 @@ import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { assetFileResponse, layerAssetRoute } from "../http.ts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { ASSET_ROUTE_PREFIX, issueAssetUrl, readMcpAppHtml, resolveAsset } from "./AssetAccess.ts";
 import * as NativeAppIconResolver from "./NativeAppIconResolver.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -1909,7 +1910,11 @@ describe("AssetAccess", () => {
         }).pipe(Effect.provide(shared));
 
         const { handler, dispose } = HttpRouter.toWebHandler(
-          layerAssetRoute.pipe(Layer.provideMerge(Layer.succeedContext(shared))),
+          layerAssetRoute.pipe(
+            Layer.provideMerge(Layer.succeedContext(shared)),
+            // Fork: qualified peer assets authenticate; these signed URLs never reach it.
+            Layer.provideMerge(Layer.mock(EnvironmentAuth.EnvironmentAuth)({})),
+          ),
           { disableLogger: true },
         );
         yield* Effect.addFinalizer(() => Effect.promise(dispose));
@@ -1979,7 +1984,11 @@ describe("AssetAccess", () => {
           }).pipe(Effect.provide(shared));
 
           const { handler, dispose } = HttpRouter.toWebHandler(
-            layerAssetRoute.pipe(Layer.provideMerge(Layer.succeedContext(shared))),
+            layerAssetRoute.pipe(
+              Layer.provideMerge(Layer.succeedContext(shared)),
+              // Fork: qualified peer assets authenticate; these signed URLs never reach it.
+              Layer.provideMerge(Layer.mock(EnvironmentAuth.EnvironmentAuth)({})),
+            ),
             { disableLogger: true },
           );
           yield* Effect.addFinalizer(() => Effect.promise(dispose));

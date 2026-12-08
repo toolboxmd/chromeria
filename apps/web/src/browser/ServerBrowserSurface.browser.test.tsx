@@ -16,7 +16,13 @@ const mocks = vi.hoisted(() => ({
   setPaused: vi.fn<(paused: boolean) => void>(),
   stopClient: vi.fn<() => void>(),
   sent: [] as PreviewStreamInput[],
-  access: { url: "ws://preview.test", token: "test" },
+  access: {
+    httpBase: "http://preview.test",
+    wsBase: "ws://preview.test",
+    query: {},
+    credentials: true,
+  },
+  refreshAccess: () => {},
   painted: null as (() => void) | null,
 }));
 
@@ -31,7 +37,11 @@ vi.mock(import("@t3tools/client-runtime/preview/server-browser-stream"), async (
 
 vi.mock(import("~/state/previewStream"), async (original) => ({
   ...(await original()),
-  usePreviewStreamAccess: () => mocks.access as never,
+  usePreviewStreamAccessState: () => ({
+    access: mocks.access,
+    error: null,
+    refresh: mocks.refreshAccess,
+  }),
 }));
 
 import { ServerBrowserSurface } from "./ServerBrowserSurface";
