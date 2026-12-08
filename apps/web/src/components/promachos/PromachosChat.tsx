@@ -3,6 +3,10 @@ import { useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { ComposerBanner } from "../chat/ComposerBanner";
+import { cn } from "~/lib/utils";
+
+export const PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME =
+  "[--primary-foreground:var(--background)] [--primary:var(--foreground)]";
 
 /**
  * Re-points the message tokens so the user's bubble is a dark neutral, darker than his replies in
@@ -29,7 +33,10 @@ export function PromachosInlineCardHost({
   return (
     <div
       ref={hostRef}
-      className="mx-auto flex w-full max-w-(--chat-max-width) flex-col items-start empty:hidden [--primary-foreground:var(--background)] [--primary:var(--foreground)]"
+      className={cn(
+        "mx-auto flex w-full max-w-(--chat-max-width) flex-col items-start empty:hidden",
+        PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
+      )}
       data-promachos-inline-card-host=""
     />
   );

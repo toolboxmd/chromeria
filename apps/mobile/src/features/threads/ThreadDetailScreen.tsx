@@ -1,4 +1,7 @@
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
+import { ScopedVariables } from "uniwind";
+// oxlint-disable-next-line t3code/no-mobile-uniwind-theme-escape-hatches -- ScopedVariables needs resolved colors for the approval card.
+import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { ChildThreadApprovals } from "./ChildThreadApprovals";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
@@ -556,6 +559,7 @@ function ThreadDetailBody(
   },
 ) {
   const gt = useGT();
+  const theme = useUniwindTheme();
   const messages = useMessages();
   const usesNativeWorkspaceColumns = useNativeWorkspaceColumnsSupported();
   const deviceType = useDeviceType();
@@ -2242,12 +2246,23 @@ function ThreadDetailBody(
                             keyboardShouldPersistTaps="handled"
                             nestedScrollEnabled
                           >
-                            <PendingApprovalCard
-                              canOperateThread={props.canOperateThread}
-                              approval={props.activePendingApproval}
-                              respondingApprovalId={props.respondingApprovalId}
-                              onRespond={props.onRespondToApproval}
-                            />
+                            <ScopedVariables
+                              variables={
+                                promachosChat
+                                  ? {
+                                      "--color-primary": theme["--color-foreground"],
+                                      "--color-primary-foreground": theme["--color-screen"],
+                                    }
+                                  : {}
+                              }
+                            >
+                              <PendingApprovalCard
+                                canOperateThread={props.canOperateThread}
+                                approval={props.activePendingApproval}
+                                respondingApprovalId={props.respondingApprovalId}
+                                onRespond={props.onRespondToApproval}
+                              />
+                            </ScopedVariables>
                           </Animated.ScrollView>
                         ) : null}
                         {props.activePendingUserInput ? (
