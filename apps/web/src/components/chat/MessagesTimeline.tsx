@@ -112,6 +112,7 @@ import {
   timelineTurnFoldRunIdsByEntryId,
   timelineRowHistoryEndOrdinal,
   liveAnswerPreview,
+  liveWorkEntryLabel,
   type MessagesTimelineRow,
   type TimelineLatestRun,
 } from "./MessagesTimeline.logic";
@@ -489,6 +490,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     useAtomValue(serverEnvironment.configValueAtom(activeThreadEnvironmentId))?.environment.platform
       .os === "windows";
   const gt = useGT();
+  const m = useMessages();
   const canvas = use(ChatCanvasTimelineContext);
   const previewEndInset = canvas?.previewEndInset;
   const contentInsetEndAdjustment =
@@ -764,7 +766,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     runningRunId,
     expandedRunIds: promachosDisclosures?.runs ?? visibleExpandedRunIds,
     expandedAttemptIds: promachosDisclosures?.attempts ?? visibleExpandedAttemptIds,
-    expandedWorkGroupIds: paintedExpandedWorkGroupIds,
+    expandedWorkGroupIds: promachosDisclosures?.workGroups ?? paintedExpandedWorkGroupIds,
     isWorking,
     runlessWorkActive,
     activeTurnStartedAt,
@@ -777,7 +779,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
     toolCallVisibility,
     revealedMessageId,
   });
-  const rawRows = promachos ? promachosTimelineRows(projectedRows) : projectedRows;
+  const rawRows = promachos
+    ? promachosTimelineRows(projectedRows, {
+        labelForLiveWork: (entry, active) =>
+          liveWorkEntryLabel(entry, workspaceRoot, active, m, windowsHost),
+      })
+    : projectedRows;
   const rows = useStableRows(rawRows, listIdentityKey);
   const readAloudSettings = useClientSettings((settings) => settings.readAloud);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Lends the read-aloud player a way back to a reply that virtualization unmounted.

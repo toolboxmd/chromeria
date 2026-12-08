@@ -1,10 +1,8 @@
 import type { RunId } from "@t3tools/contracts";
-
-import {
-  isFeedbackRequestActivityGroup,
-  isLinkRequestActivityGroup,
-  isSecretRequestActivityGroup,
-  type ThreadFeedEntry,
+import { promachosTurnItemDisposition } from "@t3tools/client-runtime/promachos/items";
+import type {
+  ThreadFeedActivity,
+  ThreadFeedEntry,
 } from "@t3tools/client-runtime/work-log/thread-feed";
 
 /** The one status row a Promachos chat shows while he works. */
@@ -15,26 +13,21 @@ export const PROMACHOS_TYPING_ROW_ID = "promachos-typing";
 export const PROMACHOS_TIME_ROW_PREFIX = "promachos-time:";
 export const PROMACHOS_NOTICE_ROW_PREFIX = "promachos-notice:";
 
-// Events recorded in the conversation that read as one line rather than a message.
-const NOTICE_ITEM_TYPES = new Set([
-  "subagent",
-  "handoff",
-  "compaction",
-  "notification",
-  "system_notice",
-  "fork",
-]);
 // A pause this long starts a new group under its own time line.
 const TIME_GAP_MS = 60 * 60 * 1000;
 
 type StatusRow = Extract<ThreadFeedEntry, { readonly type: "thinking" }>;
-type ActivityGroup = Extract<ThreadFeedEntry, { readonly type: "activity-group" }>;
 
-function isRequest(group: ActivityGroup) {
+/** Cards whose ThreadFeed renderers require a single-activity group. */
+function isStandaloneCardActivity(activity: ThreadFeedActivity): boolean {
+  const { item } = activity.projectedItem;
   return (
-    isSecretRequestActivityGroup(group) ||
-    isFeedbackRequestActivityGroup(group) ||
-    isLinkRequestActivityGroup(group)
+    item.type === "secret_request" ||
+    item.type === "feedback_request" ||
+    item.type === "handoff_request" ||
+    item.type === "link_request" ||
+    item.type === "proposed_plan" ||
+    (item.type === "compaction" && item.status === "failed")
   );
 }
 
@@ -74,24 +67,50 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
         push(lineRow(row, PROMACHOS_NOTICE_ROW_PREFIX, row.label));
         break;
       case "activity-group": {
-        if (isRequest(row)) {
-          push(row);
-          break;
-        }
-        const errors = row.activities.filter(
-          (activity) => activity.projectedItem.item.type === "error",
-        );
-        if (errors.length > 0) {
-          push({ ...row, activities: errors });
-          break;
-        }
         const live = row.activities.findLast((activity) => activity.live === true);
         if (live !== undefined) status = statusRow(row, live.summary, status);
+        if (row.activities.length === 1) {
+          const only = row.activities[0]!;
+          const disposition = promachosTurnItemDisposition(only.projectedItem.item);
+          if (disposition === "keep") {
+            push(row);
+          } else if (disposition === "notice" && only.summary) {
+            push(lineRow(row, PROMACHOS_NOTICE_ROW_PREFIX, only.summary, only.id));
+          }
+          break;
+        }
+        let keptBatch: ThreadFeedActivity[] = [];
+        let emittedGroups = 0;
+        const flushKept = () => {
+          if (keptBatch.length === 0) return;
+          push({
+            ...row,
+            id: emittedGroups === 0 ? row.id : `${row.id}:${keptBatch[0]!.id}`,
+            activities: keptBatch,
+          });
+          emittedGroups += 1;
+          keptBatch = [];
+        };
         for (const activity of row.activities) {
-          if (NOTICE_ITEM_TYPES.has(activity.projectedItem.item.type) && activity.summary) {
+          const disposition = promachosTurnItemDisposition(activity.projectedItem.item);
+          if (disposition === "keep") {
+            if (isStandaloneCardActivity(activity)) {
+              flushKept();
+              push({
+                ...row,
+                id: emittedGroups === 0 ? row.id : `${row.id}:${activity.id}`,
+                activities: [activity],
+              });
+              emittedGroups += 1;
+            } else {
+              keptBatch.push(activity);
+            }
+          } else if (disposition === "notice" && activity.summary) {
+            flushKept();
             push(lineRow(row, PROMACHOS_NOTICE_ROW_PREFIX, activity.summary, activity.id));
           }
         }
+        flushKept();
         break;
       }
       case "work-toggle":
@@ -103,8 +122,12 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
       case "thinking":
         status = statusRow(row, row.label, status);
         break;
-      default:
+      case "viewed-images":
         break;
+      default: {
+        const exhaustive: never = row;
+        return exhaustive;
+      }
     }
   }
   return status === null ? conversation : [...conversation, status];
@@ -129,6 +152,24 @@ export function promachosRunIds(feed: ReadonlyArray<ThreadFeedEntry>): ReadonlyS
       return runId === null ? [] : [runId];
     }),
   );
+}
+
+/** Work groups containing a non-hidden Promachos item, expanded so cards and notices are not collapsed. */
+export function promachosWorkGroupIds(feed: ReadonlyArray<ThreadFeedEntry>): ReadonlySet<string> {
+  const workGroups = new Set<string>();
+  for (const entry of feed) {
+    if (
+      entry.type === "activity-group" &&
+      entry.activities.some(
+        (activity) => promachosTurnItemDisposition(activity.projectedItem.item) !== "hide",
+      )
+    ) {
+      for (const activity of entry.activities) {
+        workGroups.add(`work-group:${activity.id}`);
+      }
+    }
+  }
+  return workGroups;
 }
 
 /** A centered line, carried as a labelled status row; the label is the notice's text. */

@@ -133,6 +133,7 @@ export function SentMessageTimelineRow({
         listRef={ctx.listRef}
       >
         <ChatMarkdown
+          {...(ctx.promachos ? PROMACHOS_BUBBLE_MARKDOWN : {})}
           text={row.text}
           previewMarkdownFences
           cwd={ctx.markdownCwd}
