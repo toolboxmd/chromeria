@@ -1,3 +1,4 @@
+import { mirrorDesktopCookies } from "../rpc/cookieMirrorConnection.ts";
 import { Connection, type ConnectionTarget } from "@t3tools/client-runtime/connection";
 import type { ServerConfigSubscriptionOptions } from "@t3tools/client-runtime/state/server";
 import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
@@ -56,6 +57,7 @@ const layerProvidedClientConnection = layerSnapshotLoader.pipe(
   Layer.provideMerge(
     Connection.layerWithOptions({
       ...WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
+      onReady: mirrorDesktopCookies,
       pingInterval: "10 seconds",
     }),
   ),
