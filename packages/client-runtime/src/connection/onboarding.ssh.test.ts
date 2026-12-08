@@ -8,6 +8,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as Persistence from "../platform/persistence.ts";
+import * as RelayEnvironmentDiscovery from "../relay/discovery.ts";
 import { BearerConnectionProfile } from "./catalog.ts";
 import * as Connectivity from "./connectivity.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
@@ -84,6 +85,16 @@ describe("SSH route onboarding", () => {
                   settlements.push(retain);
                 }),
             }),
+        }),
+        Layer.succeed(ClientCapabilities.CloudSession, {
+          identity: Effect.succeedNone,
+          clerkToken: Effect.die("SSH onboarding never reads a token"),
+        }),
+        Layer.succeed(RelayEnvironmentDiscovery.RelayEnvironmentDiscovery, {
+          state: yield* SubscriptionRef.make(
+            RelayEnvironmentDiscovery.EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE,
+          ),
+          refresh: Effect.void,
         }),
         Layer.mock(Connectivity.Connectivity)({ status: Effect.succeed("online") }),
         Layer.mock(ConnectionDriver.ConnectionDriver)({ connect: () => Effect.never }),
