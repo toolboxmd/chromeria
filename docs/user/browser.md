@@ -136,14 +136,15 @@ such as dev servers, keep instant input.
 
 When a site answers an agent with an anti-bot check or block (DataDome,
 Cloudflare, Akamai, HUMAN or Imperva), agents stop acting on that site in that
-browser profile, and the tab opens for you with a banner. Agents never solve
-checks. To pass one, choose **Take control**, complete the check, choose
+browser profile, and the tab opens for you with a banner. The thread's chat
+shows the same notice above the composer, with **Open tab** to reach the tab.
+Agents never solve checks. To pass one, choose **Take control**, complete the check, choose
 **Release control**, and tell the agent to continue. Releasing on a page that
 still shows the check keeps the hold, and so does releasing while another tab
 of that profile meets the check again: reload the page you passed the check
 on, then release again.
 
-Choose **Done** on the banner when you passed the check without taking
+Choose **Done** on the banner or in the chat when you passed the check without taking
 control, or **Clear hold** after a block when the site works again; either one
 ends every hold of that tab.
 Until the hold ends, agents cannot open or act on any page of the site in that

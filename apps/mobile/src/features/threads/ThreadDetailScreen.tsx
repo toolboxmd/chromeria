@@ -182,6 +182,7 @@ import {
 import { editPendingThreadMessage } from "../../state/edit-pending-thread-message";
 import { environmentCatalog } from "../../connection/catalog";
 import { useThreadDevicePreviewCount } from "../../state/device";
+import { SiteHoldChatCards } from "../browser/SiteHoldBanner";
 import { ThreadBrowserFloat } from "../browser/ThreadBrowserFloat";
 import { previewEnvironment, useThreadServerBrowserTabCount } from "../../state/preview";
 import { useHtmlRenderTheme } from "./HtmlRenderWebView";
@@ -2132,6 +2133,12 @@ function ThreadDetailBody(
                     <ChildThreadApprovals
                       threadRef={props.selectedThreadDetailRef}
                       maxHeight={pendingUserInputMaxHeight}
+                    />
+                    <SiteHoldChatCards
+                      environmentId={props.environmentId}
+                      threadId={props.selectedThread.id}
+                      enabled={serverBrowserEnabled}
+                      onOpen={openBrowserPreview}
                     />
                     <ThreadGuestShareBar
                       threadRef={props.selectedThreadDetailRef}
