@@ -60,7 +60,11 @@ export function scheduleDraftForTask(task: Pick<ScheduledTask, "schedule">): Sch
           : [0, 1, 2, 3, 4, 5, 6],
       };
     case "once":
-      return { ...DEFAULT_SCHEDULE, mode: "once", runAt: task.schedule.runAt };
+      return {
+        ...DEFAULT_SCHEDULE,
+        mode: "once",
+        runAt: "runAt" in task.schedule ? task.schedule.runAt : task.schedule.at,
+      };
     case "interval":
       return {
         ...DEFAULT_SCHEDULE,
@@ -231,7 +235,7 @@ export function describeSchedule(
 ): string {
   if (task.schedule.type === "webhook") return resolve(msg("On webhook"));
   if (task.schedule.type === "once") {
-    const runAt = new Date(task.schedule.runAt);
+    const runAt = new Date("runAt" in task.schedule ? task.schedule.runAt : task.schedule.at);
     return resolve(
       msg`Once, ${{ date: formatRunAtDate(runAt) }} at ${{ time: formatRunAtTime(runAt) }}`,
     );
