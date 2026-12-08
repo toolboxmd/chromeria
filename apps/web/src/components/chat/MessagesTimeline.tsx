@@ -20,7 +20,11 @@ import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
 import { AudioPreviewUnmountContext } from "../files/AudioPreview";
-import { PromachosInlineCardHost, promachosScrollFollow } from "../promachos/PromachosChat";
+import {
+  PromachosInlineCardHost,
+  promachosScrollFollow,
+  PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
+} from "../promachos/PromachosChat";
 import {
   promachosTimelineRows,
   resolvePromachosTimelineDisclosures,
@@ -1745,7 +1749,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
         <TimelineRowActivityCtx value={activityState}>
           <TooltipScrollDismissArea
             ref={attachTimelineViewportElement}
-            className="relative h-full min-h-0"
+            className={cn(
+              "relative h-full min-h-0",
+              // oxlint-disable-next-line shadcn/require-static-classes -- Shares the Promachos token scope with the inline card host.
+              promachos && PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
+            )}
             data-assistant-citation-viewport="true"
           >
             {(onCiteAssistantText || onAskAssistantTextInSideChat || readFromHere) &&
