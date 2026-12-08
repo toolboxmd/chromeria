@@ -158,7 +158,10 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
       stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
       ...(options.auth ? { auth: options.auth } : {}),
       ...(options.probeUsage ? { probeUsage: options.probeUsage } : {}),
-      usageAccess: options.usageAccess ?? Effect.succeed(true),
+      // Fork: access is tri-state; a withheld grant here is one not yet given.
+      usageAccess: (options.usageAccess ?? Effect.succeed(true)).pipe(
+        Effect.map((allowed) => (allowed ? ("allowed" as const) : undefined)),
+      ),
       ...(options.rememberedRuntimeModes
         ? { rememberedRuntimeModes: options.rememberedRuntimeModes }
         : {}),

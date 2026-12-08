@@ -4,6 +4,7 @@ import {
   ProviderDriverKind,
   type AntigravitySettings,
   type ProviderSetupError,
+  type ProviderUsageAccess,
   type RuntimeMode,
   type ServerProvider,
   type ServerProviderModel,
@@ -221,8 +222,8 @@ interface AntigravityProviderOptions {
   >;
   readonly supportsTextGeneration: Effect.Effect<boolean>;
   readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
-  /** Whether the user lets `probeUsage` read the sign-in. Absent means not allowed. */
-  readonly usageAccess?: Effect.Effect<boolean>;
+  /** Whether the user lets `probeUsage` read the sign-in. Absent means not yet chosen. */
+  readonly usageAccess?: Effect.Effect<ProviderUsageAccess | undefined>;
   readonly clearUsage?: Effect.Effect<void>;
   readonly resolveMaintenance?: Effect.Effect<ProviderMaintenanceCapabilities>;
   /** Republishes the snapshot when something `stampIdentity` reads besides the draft changes. */
@@ -340,13 +341,14 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const scope = yield* Effect.scope;
   // API-key and Agent Platform sign-ins have no quota: the probe reports them unsupported
   // without reading a sign-in, so they never ask for access.
-  const usageAccess = usesCredentials
-    ? Effect.succeed(true)
-    : (options.usageAccess ?? Effect.succeed(false));
+  const usageAccess: Effect.Effect<ProviderUsageAccess | undefined> = usesCredentials
+    ? Effect.succeed("allowed")
+    : (options.usageAccess ?? Effect.undefined);
   let lastUsageReadAt: number | undefined;
   const refreshUsage = Effect.fn("AntigravityProvider.refreshUsage")(function* (throttled = false) {
     if (!options.probeUsage || (yield* PublishingUsage)) return;
-    if (!(yield* usageAccess)) return yield* denyUsage;
+    // Fork: usage access is tri-state; only an explicit grant reads the sign-in.
+    if ((yield* usageAccess) !== "allowed") return yield* denyUsage;
     const now = yield* Clock.currentTimeMillis;
     if (
       throttled &&
@@ -721,8 +723,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       // agy, so only a user's refresh skips the interval, and it joins a read already running.
       refreshUsage: ({ fresh = false } = {}) =>
         usageAccess.pipe(
-          Effect.flatMap((allowed) => {
-            if (!allowed && options.probeUsage && settings.enabled) return denyUsage;
+          Effect.flatMap((access) => {
+            if (access !== "allowed" && options.probeUsage && settings.enabled) return denyUsage;
             if (fresh) lastUsageReadAt = undefined;
             return managed.refreshUsage?.() ?? Effect.void;
           }),
