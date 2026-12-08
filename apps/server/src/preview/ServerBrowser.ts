@@ -136,6 +136,7 @@ import { installPageWatch } from "./ServerBrowserWatch.ts";
 import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
 import {
   classifyAntiBotPage,
+  isSameSiteApiCheckResponse,
   maySelfResolveChallenge,
   siteOf,
   SiteHolds,
@@ -2060,21 +2061,23 @@ const make = Effect.gen(function* () {
           timestamp: new Date().toISOString(),
         });
         const isDocument = isMainNavigation(response.request());
-        // A same-site API answer can itself be the check a page then shows without navigating.
+        // A same-site DataDome API answer can itself be the check a page shows without navigating.
         if (
           !isDocument &&
-          response.status() >= 400 &&
-          (response.headers()["cf-mitigated"] !== undefined ||
-            response.headers()["x-dd-b"] !== undefined ||
-            response.headers()["x-datadome"] !== undefined) &&
+          isSameSiteApiCheckResponse({
+            resourceType: response.request().resourceType(),
+            status: response.status(),
+            headers: response.headers(),
+          }) &&
           siteOf(response.url()) === siteOf(page.url())
         ) {
           const answer = { status: response.status(), headers: response.headers() };
           const classified = suspectCheck(tab, response.url());
-          const decided = answer.headers["cf-mitigated"] === "challenge";
           tab.siteHoldCheck = Promise.all([
             tab.siteHoldCheck,
-            (decided ? Promise.resolve("") : response.text().catch(() => ""))
+            response
+              .text()
+              .catch(() => "")
               .then((body) => {
                 const verdict = classifyAntiBotPage({ ...answer, html: body.slice(0, 65_536) });
                 if (verdict) return raiseSiteHold(tab, verdict, response.url(), classified.at);
