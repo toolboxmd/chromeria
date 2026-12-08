@@ -24,6 +24,10 @@ import {
   parseAntigravityAuthorizationUrl,
   prepareAntigravityProfile,
 } from "./antigravityAuthSupport.ts";
+import {
+  isAntigravityHelperProfileAvailable,
+  prepareAntigravityHelperProfile,
+} from "./antigravityHelperProfile.ts";
 
 const authorizationUrl =
   "https://accounts.google.com/o/oauth2/v2/auth?response_type=code" +
@@ -461,8 +465,8 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       }),
   );
 
-  it.effect.skipIf(!symlinksSupported)(
-    "links the user's global rule files and never replaces the profile's own",
+  it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "win32")(
+    "links the user's global rules and hooks and keeps profile-owned files",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -471,7 +475,12 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         const userHome = path.join(temporaryDirectory, "home");
         const profileDirectory = path.join(temporaryDirectory, "profile");
         const userGemini = path.join(userHome, ".gemini");
+        const userHooks = path.join(userGemini, "config", "hooks.json");
+        const profileHooks = path.join(profileDirectory, "config", "hooks.json");
         yield* fs.makeDirectory(path.join(userGemini, "config"), { recursive: true });
+        yield* fs.writeFileString(userHooks, '{"global":{}}');
+        yield* fs.writeFileString(path.join(userGemini, "config", "mcp_config.json"), "{}");
+        yield* fs.makeDirectory(path.join(userGemini, "config", "plugins"));
         yield* fs.writeFileString(path.join(userGemini, "AGENTS.md"), "global agents rule");
         yield* fs.writeFileString(path.join(userGemini, "GEMINI.md"), "global gemini rule");
         yield* fs.writeFileString(
@@ -480,6 +489,11 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         );
 
         yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.readLink(profileHooks)).toBe(userHooks);
+        expect(yield* fs.readLink(path.join(profileDirectory, "config", "mcp_config.json"))).toBe(
+          path.join(userGemini, "config", "mcp_config.json"),
+        );
+        expect(yield* fs.exists(path.join(profileDirectory, "config", "plugins"))).toBe(false);
         expect(yield* fs.readLink(path.join(profileDirectory, "AGENTS.md"))).toBe(
           path.join(userGemini, "AGENTS.md"),
         );
@@ -491,19 +505,37 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         );
 
         yield* fs.remove(path.join(userGemini, "AGENTS.md"));
+        yield* fs.remove(userHooks);
         yield* fs.remove(path.join(userGemini, "config", "skills.json"));
         yield* fs.remove(path.join(profileDirectory, "GEMINI.md"));
         yield* fs.writeFileString(path.join(profileDirectory, "GEMINI.md"), "profile's own rule");
         yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.lstat(profileHooks).pipe(Effect.result)).toMatchObject({
+          _tag: "Failure",
+          failure: { reason: { _tag: "NotFound" } },
+        });
         expect(yield* fs.exists(path.join(profileDirectory, "AGENTS.md"))).toBe(false);
         expect(yield* fs.exists(path.join(profileDirectory, "config", "skills.json"))).toBe(false);
         expect(yield* fs.readFileString(path.join(profileDirectory, "GEMINI.md"))).toBe(
           "profile's own rule",
         );
+        yield* fs.writeFileString(userHooks, '{"global":{}}');
+        yield* fs.writeFileString(profileHooks, '{"profile":{}}');
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.readFileString(profileHooks)).toBe('{"profile":{}}');
+
+        const profileHookTarget = path.join(profileDirectory, "own-hooks.json");
+        yield* fs.rename(profileHooks, profileHookTarget);
+        yield* fs.symlink(profileHookTarget, profileHooks);
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.readLink(profileHooks)).toBe(profileHookTarget);
+        yield* fs.remove(userHooks);
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.readLink(profileHooks)).toBe(profileHookTarget);
       }),
   );
 
-  it.effect("copies the user's global rule files on Windows and keeps the profile's own", () =>
+  it.effect("copies global rules and hooks on Windows and keeps profile-owned edits", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -516,6 +548,8 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       const profileGemini = path.join(profileDirectory, "GEMINI.md");
       const profileSkillsJson = path.join(profileDirectory, "config", "skills.json");
       const userSkillsJson = path.join(userGemini, "config", "skills.json");
+      const userHooks = path.join(userGemini, "config", "hooks.json");
+      const profileHooks = path.join(profileDirectory, "config", "hooks.json");
       yield* fs.makeDirectory(path.join(userGemini, "config"), { recursive: true });
       yield* fs.writeFileString(path.join(userGemini, "AGENTS.md"), "global agents rule");
       yield* fs.writeFileString(path.join(userGemini, "GEMINI.md"), "global gemini rule");
@@ -524,27 +558,156 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       yield* fs.makeDirectory(path.dirname(profileMcpConfig), { recursive: true });
       yield* fs.writeFileString(profileMcpConfig, "");
       yield* fs.writeFileString(path.join(userGemini, "config", "mcp_config.json"), "{}");
+      yield* fs.writeFileString(userHooks, '{"global":{}}');
 
-      yield* prepare;
+      yield* Effect.all([prepare, prepare], { concurrency: "unbounded" });
       expect(yield* fs.readFileString(profileMcpConfig)).toBe("{}");
       expect(yield* fs.readFileString(profileAgents)).toBe("global agents rule");
       expect(yield* fs.readFileString(profileGemini)).toBe("global gemini rule");
       expect(yield* fs.readFileString(profileSkillsJson)).toBe('{"entries":[]}');
+      expect(yield* fs.readFileString(profileHooks)).toBe('{"global":{}}');
 
       yield* fs.writeFileString(path.join(userGemini, "AGENTS.md"), "edited agents rule");
       yield* fs.remove(path.join(userGemini, "GEMINI.md"));
       yield* fs.writeFileString(userSkillsJson, '{"entries":[{"path":"/skills"}]}');
+      yield* fs.writeFileString(userHooks, '{"updated":{}}');
       yield* prepare;
       expect(yield* fs.readFileString(profileAgents)).toBe("edited agents rule");
       expect(yield* fs.exists(profileGemini)).toBe(false);
       expect(yield* fs.readFileString(profileSkillsJson)).toBe('{"entries":[{"path":"/skills"}]}');
+      expect(yield* fs.readFileString(profileHooks)).toBe('{"updated":{}}');
 
       yield* fs.writeFileString(profileGemini, "profile's own rule");
       yield* fs.writeFileString(path.join(userGemini, "GEMINI.md"), "global gemini rule");
       yield* fs.remove(userSkillsJson);
+      yield* fs.remove(userHooks);
       yield* prepare;
       expect(yield* fs.readFileString(profileGemini)).toBe("profile's own rule");
       expect(yield* fs.exists(profileSkillsJson)).toBe(false);
+      expect(yield* fs.exists(profileHooks)).toBe(false);
+
+      yield* fs.writeFileString(userHooks, '{"global":{}}');
+      yield* prepare;
+      yield* fs.writeFileString(profileHooks, '{"profile":{}}');
+      yield* fs.remove(userHooks);
+      yield* prepare;
+      expect(yield* fs.readFileString(profileHooks)).toBe('{"profile":{}}');
+    }),
+  );
+
+  it.effect("removes a Windows hook copy after interruption during a recorded update", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const profileDirectory = path.join(root, "profile");
+      const config = path.join(profileDirectory, "config");
+      const profileHooks = path.join(config, "hooks.json");
+      yield* fs.makeDirectory(config, { recursive: true });
+      yield* fs.writeFileString(profileHooks, '{"updated":{}}');
+      yield* fs.writeFileString(
+        path.join(profileDirectory, ".t3-rule-copies.json"),
+        JSON.stringify({ "config/hooks.json": ['{"global":{}}', '{"updated":{}}'] }),
+      );
+      yield* prepareAntigravityProfile({
+        profileDirectory,
+        userHome: path.join(root, "home"),
+        platform: "win32",
+      });
+      expect(yield* fs.exists(profileHooks)).toBe(false);
+    }),
+  );
+
+  it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "win32")(
+    "migrates a legacy helper directory link and shares only the instance auth files",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const profileDirectory = path.join(root, "profile");
+        const instanceAcp = path.join(profileDirectory, "antigravity-acp");
+        const pluginData = path.join(instanceAcp, "plugin_data", "fixture", "keep.txt");
+        yield* fs.makeDirectory(path.dirname(pluginData), { recursive: true });
+        yield* fs.writeFileString(pluginData, "keep");
+        const authFiles = ["antigravity-oauth-token", "acp_token.json", "installation_id"];
+        for (const name of authFiles) {
+          yield* fs.writeFileString(path.join(instanceAcp, name), "fixture");
+        }
+        const helperDirectory = `${profileDirectory}-helper`;
+        const helperAcp = path.join(helperDirectory, "antigravity-acp");
+        yield* fs.makeDirectory(helperDirectory);
+        yield* fs.symlink(instanceAcp, helperAcp);
+
+        const prepare = prepareAntigravityHelperProfile({ profileDirectory });
+        const [profile] = yield* Effect.all([prepare, prepare], { concurrency: "unbounded" });
+        expect(profile.geminiHome).toBe(helperDirectory);
+        expect((yield* fs.lstat(helperAcp)).type).toBe("Directory");
+        expect(yield* fs.readDirectory(path.join(helperDirectory, "config"))).toEqual([]);
+        expect((yield* fs.readDirectory(helperAcp)).toSorted()).toEqual(
+          [...authFiles, "settings.json"].toSorted(),
+        );
+        expect(yield* fs.readFileString(pluginData)).toBe("keep");
+        for (const name of authFiles) {
+          expect(yield* fs.readLink(path.join(helperAcp, name))).toBe(path.join(instanceAcp, name));
+        }
+
+        yield* fs.remove(path.join(instanceAcp, "antigravity-oauth-token"));
+        yield* prepare;
+        expect(
+          yield* fs.lstat(path.join(helperAcp, "antigravity-oauth-token")).pipe(Effect.result),
+        ).toMatchObject({ _tag: "Failure", failure: { reason: { _tag: "NotFound" } } });
+      }),
+  );
+
+  it.effect("refreshes and removes Windows helper auth copies with the instance's files", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const profileDirectory = path.join(root, "instance");
+      const instanceAcp = path.join(profileDirectory, "antigravity-acp");
+      const source = path.join(instanceAcp, "acp_token.json");
+      yield* fs.makeDirectory(instanceAcp, { recursive: true });
+      yield* fs.writeFileString(source, "original fixture");
+      const prepare = prepareAntigravityHelperProfile({ profileDirectory, platform: "win32" });
+      const helper = yield* prepare;
+      const copied = path.join(helper.acpDirectory, "acp_token.json");
+      expect((yield* fs.lstat(copied)).type).toBe("File");
+      expect(yield* fs.readFileString(copied)).toBe("original fixture");
+      yield* fs.writeFileString(source, "new fixture");
+      yield* prepare;
+      expect(yield* fs.readFileString(copied)).toBe("new fixture");
+      yield* fs.remove(source);
+      yield* prepare;
+      expect(yield* fs.exists(copied)).toBe(false);
+    }),
+  );
+
+  it.effect("refuses a helper profile containing hooks, MCP configuration, or plugins", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const profileDirectory = path.join(root, "profile");
+      const helperDirectory = `${profileDirectory}-helper`;
+      const config = path.join(helperDirectory, "config");
+      const fixtures = [
+        ["hooks.json", '{"hook":{}}'],
+        ["mcp_config.json", '{"mcpServers":{"fixture":{}}}'],
+        [path.join("plugins", "fixture", "plugin.json"), '{"name":"fixture"}'],
+      ] as const;
+      for (const [name, content] of fixtures) {
+        const file = path.join(config, name);
+        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+        yield* fs.writeFileString(file, content);
+        expect(yield* isAntigravityHelperProfileAvailable(helperDirectory)).toBe(false);
+        const rejected = yield* prepareAntigravityHelperProfile({ profileDirectory }).pipe(
+          Effect.flip,
+        );
+        expect(rejected.detail).toContain("free of hooks, plugins and MCP servers");
+        yield* fs.remove(file);
+      }
     }),
   );
 
