@@ -3,11 +3,13 @@ import {
   PRISM_ROLE_DESCRIPTIONS,
   PRISM_ROLE_LABELS,
   PrismLane,
+  type Color,
 } from "@t3tools/contracts";
 import { msg, T, useGT, useMessages, type Msg } from "gt-react";
 import { type ReactNode, useState } from "react";
 import { useEnvironmentProviders } from "../../state/environments";
 import {
+  ChevronRightIcon,
   FlameIcon,
   MonitorIcon,
   HammerIcon,
@@ -25,6 +27,7 @@ import {
 import { cn } from "../../lib/utils";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { Button } from "../ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { ChromeriaFeatureMark } from "../ChromeriaFeatureMark";
 import { SettingsGroup } from "./SettingsGroup";
@@ -35,7 +38,11 @@ import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
 import { planPrismRolesReset } from "./PrismSettings.logic";
 import { usePrismSettingsSave } from "./usePrismSettingsSave";
 import { ColorList } from "./ColorList";
-import { colorProviderChoices } from "./ColorPicker.logic";
+import {
+  colorProviderChoices,
+  findColorChoice,
+  type ColorProviderChoice,
+} from "./ColorPicker.logic";
 
 const PAGE_ROLES = [
   "planner",
@@ -67,44 +74,66 @@ const LANE_LABELS: Record<PrismLane, string | Msg> = {
   ui: msg({ context: "worker lane for user interface work" })`UI`,
 };
 
-function RoleRow({
+/** The role's primary Color by model name, then how many fallbacks follow it. */
+function colorSummary(colors: readonly Color[], providers: readonly ColorProviderChoice[]) {
+  const [primary, ...fallbacks] = colors;
+  if (!primary) return null;
+  const name = findColorChoice(providers, primary).model?.name ?? primary.model;
+  return fallbacks.length > 0 ? `${name} +${fallbacks.length}` : name;
+}
+
+function RoleItem({
   role,
-  selected,
-  onSelect,
+  open,
+  onOpenChange,
+  summary,
+  saving,
+  children,
 }: {
   role: PageRole;
-  selected: boolean;
-  onSelect: () => void;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  summary: string | null;
+  saving: boolean;
+  children: ReactNode;
 }) {
-  const gt = useGT();
-  const name = PRISM_ROLE_LABELS[role];
   return (
-    <div
-      data-slot="settings-row"
-      className={cn(
-        "group flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4",
-        selected ? "bg-muted/45" : "hover:bg-muted/25",
-      )}
-    >
-      <div className="pointer-events-none relative flex min-w-0 flex-1 items-start gap-3 rounded-md text-left">
-        <button
-          type="button"
-          className="pointer-events-auto absolute inset-0 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-          onClick={onSelect}
-          aria-label={gt`Select ${{ name }}`}
-          aria-pressed={selected}
-        />
-        <span className="mt-0.5 flex size-4 shrink-0 text-muted-foreground [&_svg]:size-4">
-          {ROLE_ICONS[role]}
-        </span>
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-medium text-foreground">{name}</span>
-          <span className="mt-0.5 line-clamp-2 text-xs leading-normal text-muted-foreground/80">
-            {PRISM_ROLE_DESCRIPTIONS[role]}
+    <Collapsible open={open} onOpenChange={onOpenChange} render={<div id={`prism-${role}`} />}>
+      <div className={cn("transition-colors", open ? "bg-muted/45" : "hover:bg-muted/25")}>
+        <CollapsibleTrigger className="flex min-h-18 w-full items-start gap-3 px-3 py-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-4">
+          <span className="mt-0.5 flex size-4 shrink-0 text-muted-foreground [&_svg]:size-4">
+            {ROLE_ICONS[role]}
           </span>
-        </span>
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-sm font-medium text-foreground">
+              {PRISM_ROLE_LABELS[role]}
+            </span>
+            <span className="mt-0.5 line-clamp-2 text-xs leading-normal text-muted-foreground/80">
+              {PRISM_ROLE_DESCRIPTIONS[role]}
+            </span>
+          </span>
+          {saving ? (
+            <span role="status" className="mt-0.5 shrink-0 text-xs text-muted-foreground">
+              <T>Saving…</T>
+            </span>
+          ) : summary ? (
+            <span className="mt-0.5 max-w-[40%] shrink-0 truncate text-xs text-muted-foreground">
+              {summary}
+            </span>
+          ) : null}
+          <ChevronRightIcon
+            aria-hidden
+            className={cn(
+              "mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none",
+              open && "rotate-90",
+            )}
+          />
+        </CollapsibleTrigger>
       </div>
-    </div>
+      <CollapsiblePanel>
+        <div className="space-y-4 border-t border-border/50 p-3 sm:p-4">{children}</div>
+      </CollapsiblePanel>
+    </Collapsible>
   );
 }
 
@@ -161,7 +190,7 @@ export function PrismSettings() {
   const { scope, target, targets, environments } = useSettingsScope();
   const settings = useScopedSettings();
   const { pendingWrite, saveError, setSaveError, savePlan, saveRole } = usePrismSettingsSave();
-  const [selectedRole, setSelectedRole] = useState<PageRole>("planner");
+  const [openRole, setOpenRole] = useState<PageRole | null>(null);
   const [workerLane, setWorkerLane] = useState<PrismLane>("medium");
 
   const providersByEnvironment = useEnvironmentProviders();
@@ -176,7 +205,7 @@ export function PrismSettings() {
   const disabledReason = useScopedModelDisabledReason(settings, entries);
   const providerChoices = colorProviderChoices(entries, options, disabledReason, resolve);
   return (
-    <SettingsPageContainer width="wide" className="@container/prism gap-8">
+    <SettingsPageContainer width="wide" className="gap-8">
       <SettingsSection
         id="prism-roles"
         title={gt`Prism (Model Router)`}
@@ -219,97 +248,80 @@ export function PrismSettings() {
             {saveError}
           </p>
         )}
-        <SettingsGroup
-          divided={false}
-          className="overflow-hidden @min-[48rem]/prism:grid @min-[48rem]/prism:min-h-[28rem] @min-[48rem]/prism:grid-cols-[17rem_minmax(0,1fr)]"
-        >
-          <div className="divide-y divide-border/50 border-b border-border/60 bg-muted/10 @min-[48rem]/prism:border-r @min-[48rem]/prism:border-b-0">
-            {PAGE_ROLES.map((role) => (
-              <RoleRow
-                key={role}
-                role={role}
-                selected={selectedRole === role}
-                onSelect={() => setSelectedRole(role)}
-              />
-            ))}
-          </div>
-          <div id={`prism-${selectedRole}`} className="min-w-0 space-y-4 p-4">
-            <div className="flex items-start gap-3">
-              <span className="mt-0.5 flex size-4 shrink-0 text-muted-foreground [&_svg]:size-4">
-                {ROLE_ICONS[selectedRole]}
-              </span>
-              <div className="min-w-0 flex-1">
-                <h3 className="text-sm font-medium">{PRISM_ROLE_LABELS[selectedRole]}</h3>
-                <p className="text-xs text-muted-foreground">
-                  {PRISM_ROLE_DESCRIPTIONS[selectedRole]}
-                </p>
-              </div>
-              {pendingWrite && (
-                <span role="status" className="shrink-0 text-xs text-muted-foreground">
-                  <T>Saving…</T>
-                </span>
+        <SettingsGroup className="overflow-hidden">
+          {PAGE_ROLES.map((role) => (
+            <RoleItem
+              key={role}
+              role={role}
+              open={openRole === role}
+              onOpenChange={(open) => setOpenRole(open ? role : null)}
+              saving={openRole === role && pendingWrite !== null}
+              summary={colorSummary(
+                role === "worker"
+                  ? settings.prismRoles.worker.lanes[workerLane]
+                  : settings.prismRoles[role].models,
+                providerChoices,
               )}
-            </div>
-            {selectedRole === "worker" ? (
-              <>
-                <ToggleGroup
-                  aria-label={gt`Worker lanes`}
-                  variant="segmented"
-                  value={[workerLane]}
-                  onValueChange={(next) => {
-                    const lane = PrismLane.literals.find((candidate) => candidate === next[0]);
-                    if (lane) setWorkerLane(lane);
-                  }}
-                >
-                  {PrismLane.literals.map((lane) => (
-                    <Toggle key={lane} value={lane}>
-                      {resolve(LANE_LABELS[lane])}
-                    </Toggle>
-                  ))}
-                </ToggleGroup>
+            >
+              {role === "worker" ? (
+                <>
+                  <ToggleGroup
+                    aria-label={gt`Worker lanes`}
+                    variant="segmented"
+                    value={[workerLane]}
+                    onValueChange={(next) => {
+                      const lane = PrismLane.literals.find((candidate) => candidate === next[0]);
+                      if (lane) setWorkerLane(lane);
+                    }}
+                  >
+                    {PrismLane.literals.map((lane) => (
+                      <Toggle key={lane} value={lane}>
+                        {resolve(LANE_LABELS[lane])}
+                      </Toggle>
+                    ))}
+                  </ToggleGroup>
+                  <ColorList
+                    key={workerLane}
+                    title={gt`Worker ${{ lane: workerLane }}`}
+                    saved={settings.prismRoles.worker.lanes[workerLane]}
+                    providers={providerChoices}
+                    disabled={!target}
+                    saving={pendingWrite !== null}
+                    mixed={targets.some(
+                      (candidate) =>
+                        JSON.stringify(candidate.settings.prismRoles.worker.lanes[workerLane]) !==
+                        JSON.stringify(settings.prismRoles.worker.lanes[workerLane]),
+                    )}
+                    save={(models) =>
+                      saveRole({ kind: "lane", role: "worker", lane: workerLane, models })
+                    }
+                  />
+                </>
+              ) : (
                 <ColorList
-                  key={`worker:${workerLane}`}
-                  title={gt`Worker ${{ lane: workerLane }}`}
-                  saved={settings.prismRoles.worker.lanes[workerLane]}
+                  title={PRISM_ROLE_LABELS[role]}
+                  saved={settings.prismRoles[role].models}
                   providers={providerChoices}
                   disabled={!target}
                   saving={pendingWrite !== null}
                   mixed={targets.some(
                     (candidate) =>
-                      JSON.stringify(candidate.settings.prismRoles.worker.lanes[workerLane]) !==
-                      JSON.stringify(settings.prismRoles.worker.lanes[workerLane]),
+                      JSON.stringify(candidate.settings.prismRoles[role].models) !==
+                      JSON.stringify(settings.prismRoles[role].models),
                   )}
-                  save={(models) =>
-                    saveRole({ kind: "lane", role: "worker", lane: workerLane, models })
-                  }
+                  save={(models) => saveRole({ kind: "models", role, models })}
                 />
-              </>
-            ) : (
-              <ColorList
-                key={selectedRole}
-                title={PRISM_ROLE_LABELS[selectedRole]}
-                saved={settings.prismRoles[selectedRole].models}
-                providers={providerChoices}
-                disabled={!target}
-                saving={pendingWrite !== null}
-                mixed={targets.some(
-                  (candidate) =>
-                    JSON.stringify(candidate.settings.prismRoles[selectedRole].models) !==
-                    JSON.stringify(settings.prismRoles[selectedRole].models),
-                )}
-                save={(models) => saveRole({ kind: "models", role: selectedRole, models })}
-              />
-            )}
-            {isPrismRunGroupRole(selectedRole) && (
-              <RunControl
-                key={`run:${selectedRole}`}
-                run={settings.prismRoles[selectedRole].run}
-                colors={settings.prismRoles[selectedRole].models.length}
-                disabled={!target || pendingWrite !== null}
-                save={(run) => saveRole({ kind: "run", role: selectedRole, run })}
-              />
-            )}
-          </div>
+              )}
+              {isPrismRunGroupRole(role) && (
+                <RunControl
+                  run={settings.prismRoles[role].run}
+                  colors={settings.prismRoles[role].models.length}
+                  disabled={!target || pendingWrite !== null}
+                  save={(run) => saveRole({ kind: "run", role, run })}
+                />
+              )}
+            </RoleItem>
+          ))}
         </SettingsGroup>
       </SettingsSection>
     </SettingsPageContainer>
