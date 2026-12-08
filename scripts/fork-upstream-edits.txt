@@ -105,7 +105,6 @@ apps/web/src/components/RightPanelTabs.tsx
 apps/web/src/components/T3Wordmark.tsx
 apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
 apps/web/src/components/chat/MessagesTimeline.tsx
-apps/web/src/components/onboarding/WelcomePage.tsx
 apps/web/src/components/pullRequest/PullRequestDetailPanel.tsx
 apps/web/src/components/pullRequest/PullRequestListFilters.tsx
 apps/web/src/components/pullRequest/ThreadPullRequestsPanel.tsx
@@ -232,7 +231,6 @@ apps/mobile/src/Stack.tsx
 apps/mobile/src/features/layout/workspace/useWorkspaceCompose.ts
 apps/mobile/src/features/settings/SettingsRouteScreen.tsx
 apps/mobile/src/components/ComposerToolbar.tsx
-apps/mobile/src/features/layout/workspace/WorkspaceSectionToolbar.tsx
 apps/mobile/src/features/threads/PendingUserInputCard.tsx
 apps/mobile/generated-uniwind-default-theme-variables.json
 apps/mobile/generated-uniwind-themes.css
@@ -315,7 +313,6 @@ apps/server/src/mcp/WorktreeMcpService.ts
 apps/server/src/mcp/toolkits/attachment/handlers.ts
 apps/server/src/mcp/toolkits/orchestrator/handlers.ts
 apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
-apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.regression.test.ts
 apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts
 apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
 apps/server/src/orchestration-v2/ProviderTurnControlService.test.ts
@@ -778,7 +775,6 @@ apps/server/integration/WireTransferBenchmarkReport.integration.ts
 apps/server/integration/wireTransferBenchmark.integration.test.ts
 
 apps/web/src/components/files/BrowserDocumentFrame.browser.test.tsx
-evals/mcp-tool-use/devices.test.ts
 apps/server/src/storageCleanup.ts
 apps/server/src/storageCleanup.test.ts
 apps/desktop/src/app/DesktopApp.test.ts
@@ -819,7 +815,6 @@ apps/server/src/cli/project.ts
 apps/server/src/orchestration-v2/ProjectCommands.ts
 apps/server/src/orchestration-v2/ProjectStore.ts
 apps/server/src/persistence/OrchestrationEventStore.ts
-apps/server/src/project/ProjectMutation.test.ts
 apps/server/src/project/ProjectMutation.ts
 apps/server/src/project/ProjectService.deletion.test.ts
 packages/contracts/src/applicationEvent.ts
@@ -885,7 +880,6 @@ apps/server/src/orchestration-v2/ProviderEventIngestor.ts
 # ACP mock agent request log writes complete lines (#886)
 apps/server/scripts/acp-mock-agent.ts
 apps/server/src/feedback/FeedbackReport.ts
-apps/server/src/cli/feedback.test.ts
 apps/server/src/cli/doctor.test.ts
 apps/web/src/components/ThreadContextChip.tsx
 apps/web/src/components/chat/AssistantCitationChip.tsx
@@ -1025,4 +1019,6 @@ apps/server/src/mcp/advertisedJsonSchema.test.ts
 packages/contracts/src/orchestrationV2ShellWire.ts
 apps/server/src/provider/AntigravityProvider.test.ts
 apps/server/src/provider/AntigravityProvider.ts
+packages/provider-core/src/server/managedProvider.ts
+packages/provider-core/src/server/snapshot.ts
 apps/web/src/components/chat/rightPanelSurfacePreload.ts

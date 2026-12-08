@@ -1039,6 +1039,14 @@ it.effect(
 
         const missed = yield* manager.open({ threadId: scope.thread.threadId, runtime: "server" });
         expect((yield* status(missed.tabId)).profileWarning).toContain("no T3 Code window");
+
+        const events = yield* manager.subscribeEvents;
+        contexts.at(-1)!.page.emit("popup", makeContext().page);
+        let event = yield* PubSub.take(events);
+        while (event.type !== "opened") event = yield* PubSub.take(events);
+        expect(event.snapshot.openerTabId).toBe(missed.tabId);
+        expect((yield* status(event.snapshot.tabId)).profileWarning).toContain("no T3 Code window");
+
         desktopRendersNext = true;
         const taken = yield* manager.open({ threadId: scope.thread.threadId, runtime: "server" });
         expect((yield* status(taken.tabId)).profileWarning).toBeUndefined();

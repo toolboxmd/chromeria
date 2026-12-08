@@ -879,7 +879,6 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "delegated_task.remote.launch":
     case "delegated_task.remote.attach":
     case "delegated_task.remote.observe":
-    case "delegated_task.remote.complete":
     case "delegated_task.wake-policy":
     case "delegated_task.group-cancel":
     case "delegated_task.group-cancel.release":

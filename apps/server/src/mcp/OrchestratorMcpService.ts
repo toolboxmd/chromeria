@@ -2330,17 +2330,14 @@ const make = Effect.gen(function* () {
     const summaryRun =
       task.result === null && isTerminalTaskStatus(status) ? taskResultRun : undefined;
     // Fork: a restart note sets the terminal run's summary apart even when it is the task's run.
-    const terminalCut = canExposeTaskRunResult(terminalRun)
-      ? yield* threadManagement
-          .readRestartCutView(terminalRun, childControls.runs)
-          .pipe(Effect.mapError(threadManagementFailure))
-      : undefined;
     const latestSummaryRun =
       canExposeTaskRunResult(terminalRun) &&
+      terminalRun.id !== summaryRun?.id &&
       (terminalRun.id !== childRun?.id ||
-        terminalCut !== undefined ||
-        terminalRun.restartContinuationOfRunId !== undefined) &&
-      terminalRun.id !== summaryRun?.id
+        terminalRun.restartContinuationOfRunId !== undefined ||
+        (yield* threadManagement
+          .readRestartCutView(terminalRun, childControls.runs)
+          .pipe(Effect.mapError(threadManagementFailure))) !== undefined)
         ? terminalRun
         : undefined;
     const runsNeedingText = [summaryRun, latestSummaryRun].filter(

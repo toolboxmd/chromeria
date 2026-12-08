@@ -264,7 +264,6 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/web/src/components/T3Wordmark.tsx",
     "apps/web/src/components/chat/MessagesTimeline.browser.test.tsx",
     "apps/web/src/components/chat/MessagesTimeline.tsx",
-    "apps/web/src/components/onboarding/WelcomePage.tsx",
     "apps/web/src/components/settings/IntegrationsSettings.tsx",
     "apps/web/src/components/settings/ThemePreviewCircles.tsx",
     "apps/web/src/components/sidebar/SidebarChrome.tsx",
@@ -409,7 +408,6 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/device/DeviceService.ts",
     "apps/web/src/components/device/DevicePanel.tsx",
     "packages/contracts/src/device.ts",
-    "evals/mcp-tool-use/devices.test.ts",
     "apps/server/src/storageCleanup.ts",
     "apps/server/src/storageCleanup.test.ts",
     "apps/server/src/orchestration-v2/ProjectionMaintenance.test.ts",
@@ -651,7 +649,6 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/serverRuntimeStartup.test.ts",
     "apps/server/src/ws.test.ts",
     "scripts/smoke-desktop-app.ts",
-    "apps/server/src/cli/feedback.test.ts",
     "apps/server/src/cli/doctor.test.ts"
   ],
   "sharedFiles": [],
@@ -1121,7 +1118,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestratorMcp.ts",
     "packages/provider-core/src/server/subagentProjection.ts",
-    "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.regression.test.ts",
     "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts",
     "apps/server/src/orchestration-v2/RestartContinuation.test.ts",
     "apps/server/src/orchestration-v2/RestartContinuation.ts",
@@ -1865,7 +1861,6 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/features/layout/workspace/useWorkspaceCompose.ts",
     "apps/mobile/src/features/settings/SettingsRouteScreen.tsx",
     "apps/mobile/src/components/ComposerToolbar.tsx",
-    "apps/mobile/src/features/layout/workspace/WorkspaceSectionToolbar.tsx",
     "apps/mobile/src/features/threads/PendingUserInputCard.tsx",
     "apps/mobile/generated-uniwind-default-theme-variables.json",
     "apps/mobile/generated-uniwind-themes.css",
@@ -3398,18 +3393,18 @@ sources and reasons.
 ```json
 {
   "id": "menu-escape-focus",
-  "purpose": "Preserve Escape focus return when the pointer rests over a closing menu. Drop the BaseUI patch and exact version pin after upgrading to a release with equivalent late-hover-close protection, such as mui/base-ui#4893, and proving pointer-over Escape plus hover, submenu and outside-focus controls pass without the patch. Retain regression coverage until upstream provides equivalent tests.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/576"],
+  "purpose": "Preserve Escape focus return when the pointer rests over a closing menu. Base UI 1.9.0 hover-closes only hover-opened popups, which replaced the fork's 1.5.0 patch; keep the regression coverage and restore a patch if an upgrade fails it.",
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/576",
+    "https://github.com/toolboxmd/chromeria/issues/1180"
+  ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/pull/578",
     "https://github.com/toolboxmd/chromeria/pull/632"
   ],
-  "newFiles": [
-    "apps/web/src/components/ui/menu.focus.browser.test.tsx",
-    "patches/@base-ui__react@1.5.0.patch"
-  ],
+  "newFiles": ["apps/web/src/components/ui/menu.focus.browser.test.tsx"],
   "upstreamFiles": [],
-  "sharedFiles": ["pnpm-lock.yaml", "pnpm-workspace.yaml"],
+  "sharedFiles": [],
   "keywords": ["onFloatingMouseLeave", "@base-ui/react", "menu-escape-focus"]
 }
 ```
@@ -4077,7 +4072,6 @@ sources and reasons.
     "apps/server/src/orchestration-v2/ProjectCommands.ts",
     "apps/server/src/orchestration-v2/ProjectStore.ts",
     "apps/server/src/persistence/OrchestrationEventStore.ts",
-    "apps/server/src/project/ProjectMutation.test.ts",
     "apps/server/src/project/ProjectMutation.ts",
     "apps/server/src/project/ProjectService.deletion.test.ts",
     "packages/client-runtime/src/state/threads-sync.test.ts",
@@ -4588,7 +4582,10 @@ sources and reasons.
 {
   "id": "usage-limits-state",
   "purpose": "Pass tokenSource in ClaudeDriver.checkUsageLimits so setup-token refreshes keep streamed windows, read macOS Keychain Antigravity limits when no profile token file exists, and keep denied usageAccess silent in the Usage tab.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/1148"],
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/1148",
+    "https://github.com/toolboxmd/chromeria/issues/1180"
+  ],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/1149"],
   "newFiles": [],
   "upstreamFiles": [
@@ -4599,7 +4596,9 @@ sources and reasons.
     "apps/server/src/provider/testing/ProviderInstanceRegistryLive.fixture.mjs",
     "packages/provider-core/src/server/driver.ts",
     "apps/server/src/provider/AntigravityProvider.test.ts",
-    "apps/server/src/provider/AntigravityProvider.ts"
+    "apps/server/src/provider/AntigravityProvider.ts",
+    "packages/provider-core/src/server/managedProvider.ts",
+    "packages/provider-core/src/server/snapshot.ts"
   ],
   "sharedFiles": [
     "apps/server/src/provider/ProviderInstanceRegistry.ts",
