@@ -43,7 +43,10 @@ import { type TerminalLaunchContext, useChatTerminalActions } from "./chat/useCh
 import { useComposerSend } from "./chat/useComposerSend";
 import { useComposerResume } from "./chat/useComposerResume";
 import { useStartTurnWithPurpose } from "./chat/useStartTurnWithPurpose";
-import { usePromachosInlineCardHost } from "./promachos/PromachosChat";
+import {
+  PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
+  usePromachosInlineCardHost,
+} from "./promachos/PromachosChat";
 import { usePromachosPresentation } from "./promachos/promachosMode";
 import { promachosPicksModel } from "@t3tools/client-runtime/promachos/start";
 import { ThreadFind, ThreadFindCanvas } from "./chat/ThreadFindProvider";
@@ -4216,11 +4219,18 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
-                    <ChildThreadApprovals threadRef={activeThreadRef} />
-                    {/* A side pane keeps no live tab state and has no browser panel of its own. */}
-                    <SiteHoldChatCards
-                      threadRef={canOperatePreview && !embedded ? activeThreadRef : null}
-                    />
+                    <div
+                      className={cn(
+                        "contents",
+                        promachosChat && PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
+                      )}
+                    >
+                      <ChildThreadApprovals threadRef={activeThreadRef} />
+                      {/* A side pane keeps no live tab state and has no browser panel of its own. */}
+                      <SiteHoldChatCards
+                        threadRef={canOperatePreview && !embedded ? activeThreadRef : null}
+                      />
+                    </div>
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host
