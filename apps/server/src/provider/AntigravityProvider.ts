@@ -346,6 +346,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     ? Effect.succeed("allowed")
     : (options.usageAccess ?? Effect.undefined);
   let lastUsageReadAt: number | undefined;
+  // Fork: the managed refresh skips limits published as unsupported, so a grant after a denial reads here.
+  let deniedUsagePublished = false;
   const refreshUsage = Effect.fn("AntigravityProvider.refreshUsage")(function* (throttled = false) {
     if (!options.probeUsage || (yield* PublishingUsage)) return;
     // Fork: usage access is tri-state; only an explicit grant reads the sign-in.
@@ -412,7 +414,15 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
         ? ([false, state] as const)
         : ([true, { ...state, draft: { ...state.draft, usageLimits: blocked } }] as const);
     });
-    if (changed) yield* (yield* Deferred.await(applyUsageLimits))(blocked);
+    deniedUsagePublished = access === "denied";
+    if (changed) {
+      const { checkedAt } = blocked;
+      yield* (yield* Deferred.await(applyUsageLimits))(
+        access === "denied"
+          ? { checkedAt, windows: [], usageAccessDenied: true }
+          : { checkedAt, windows: [], needsUsageAccess: true },
+      );
+    }
   });
 
   const checkProvider = Effect.fn("checkAntigravityProvider")(function* () {
@@ -737,6 +747,10 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
               return denyUsage(access);
             }
             if (fresh) lastUsageReadAt = undefined;
+            if (deniedUsagePublished) {
+              deniedUsagePublished = false;
+              return refreshUsage();
+            }
             return managed.refreshUsage?.() ?? Effect.void;
           }),
         ),

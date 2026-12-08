@@ -1019,4 +1019,6 @@ apps/server/src/mcp/advertisedJsonSchema.test.ts
 packages/contracts/src/orchestrationV2ShellWire.ts
 apps/server/src/provider/AntigravityProvider.test.ts
 apps/server/src/provider/AntigravityProvider.ts
+packages/provider-core/src/server/managedProvider.ts
+packages/provider-core/src/server/snapshot.ts
 apps/web/src/components/chat/rightPanelSurfacePreload.ts

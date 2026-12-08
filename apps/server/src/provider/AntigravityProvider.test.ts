@@ -982,14 +982,13 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
 
         // An explicit denial reports limits as unsupported instead of asking again.
         access = "denied";
-        yield* refreshUsage({ fresh: true });
-        expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toMatchObject({
-          windows: [],
-          unavailable: { reason: "unsupported" },
-        });
-        expect((yield* harness.provider.snapshot.getSnapshot).usageLimits?.needsUsageAccess).toBe(
-          undefined,
+        const unsupported = yield* harness.nextPublish(
+          (snapshot) => snapshot.usageLimits?.unavailable?.reason === "unsupported",
         );
+        yield* refreshUsage({ fresh: true }).pipe(Effect.forkChild);
+        const deniedLimits = (yield* unsupported)?.usageLimits;
+        expect(deniedLimits?.windows).toEqual([]);
+        expect(deniedLimits?.needsUsageAccess).toBeUndefined();
         expect(yield* Ref.get(reads)).toBe(2);
 
         // Still inside the throttle of the last read, a new grant reads again.

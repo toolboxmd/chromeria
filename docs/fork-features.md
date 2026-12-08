@@ -4582,7 +4582,10 @@ sources and reasons.
 {
   "id": "usage-limits-state",
   "purpose": "Pass tokenSource in ClaudeDriver.checkUsageLimits so setup-token refreshes keep streamed windows, read macOS Keychain Antigravity limits when no profile token file exists, and keep denied usageAccess silent in the Usage tab.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/1148"],
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/1148",
+    "https://github.com/toolboxmd/chromeria/issues/1180"
+  ],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/1149"],
   "newFiles": [],
   "upstreamFiles": [
@@ -4593,7 +4596,9 @@ sources and reasons.
     "apps/server/src/provider/testing/ProviderInstanceRegistryLive.fixture.mjs",
     "packages/provider-core/src/server/driver.ts",
     "apps/server/src/provider/AntigravityProvider.test.ts",
-    "apps/server/src/provider/AntigravityProvider.ts"
+    "apps/server/src/provider/AntigravityProvider.ts",
+    "packages/provider-core/src/server/managedProvider.ts",
+    "packages/provider-core/src/server/snapshot.ts"
   ],
   "sharedFiles": [
     "apps/server/src/provider/ProviderInstanceRegistry.ts",
