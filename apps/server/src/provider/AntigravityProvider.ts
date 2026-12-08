@@ -362,6 +362,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       return;
     }
     lastUsageReadAt = now;
+    deniedUsagePublished = false;
     yield* FiberHandle.run(
       usageRead,
       withUsageAccess(usageAccess, options.probeUsage).pipe(

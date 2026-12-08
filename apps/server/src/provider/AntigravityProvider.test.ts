@@ -980,6 +980,16 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         yield* Effect.yieldNow;
         expect(yield* Ref.get(reads)).toBe(2);
 
+        // A grant after the unset state reads through the managed refresh.
+        access = "allowed";
+        yield* Ref.set(usage, Effect.succeed(limits(25)));
+        const granted = yield* harness.nextPublish(
+          (snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === 25,
+        );
+        yield* refreshUsage({ fresh: true });
+        expect((yield* granted)?.usageLimits).toEqual(limits(25));
+        expect(yield* Ref.get(reads)).toBe(3);
+
         // An explicit denial reports limits as unsupported instead of asking again.
         access = "denied";
         const unsupported = yield* harness.nextPublish(
@@ -989,7 +999,7 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         const deniedLimits = (yield* unsupported)?.usageLimits;
         expect(deniedLimits?.windows).toEqual([]);
         expect(deniedLimits?.needsUsageAccess).toBeUndefined();
-        expect(yield* Ref.get(reads)).toBe(2);
+        expect(yield* Ref.get(reads)).toBe(3);
 
         // Still inside the throttle of the last read, a new grant reads again.
         access = "allowed";
@@ -999,11 +1009,11 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         );
         yield* refreshUsage({ fresh: true });
         expect((yield* fresh)?.usageLimits).toEqual(limits(30));
-        expect(yield* Ref.get(reads)).toBe(3);
+        expect(yield* Ref.get(reads)).toBe(4);
         // Automatic refreshes keep the interval again.
         yield* refreshUsage();
         yield* Effect.yieldNow;
-        expect(yield* Ref.get(reads)).toBe(3);
+        expect(yield* Ref.get(reads)).toBe(4);
       }),
   );
 });
