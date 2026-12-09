@@ -204,6 +204,61 @@ export function resolvePromachosDictationSelection(
     : { start: clampedStart, end: clampedEnd };
 }
 
+export type PromachosDictationLiveState = {
+  readonly mounted: boolean;
+  readonly promachos: boolean;
+  readonly screenFocused: boolean;
+  readonly hidden: boolean;
+  readonly ownerKey: string;
+  readonly draftKey: string;
+  readonly resetGeneration: number;
+  readonly connectionState: RemoteClientConnectionState;
+  readonly canOperateThread: boolean;
+  readonly hasPendingNativeImages: boolean;
+  readonly currentDraftText: string;
+};
+
+export function isPromachosDictationStillSendable(
+  target: PromachosDictationTarget,
+  expectedText: string,
+  live: PromachosDictationLiveState,
+): boolean {
+  return (
+    live.mounted &&
+    live.promachos &&
+    live.screenFocused &&
+    !live.hidden &&
+    live.ownerKey === target.ownerKey &&
+    live.draftKey === target.draftKey &&
+    live.resetGeneration === target.resetGeneration &&
+    live.connectionState === "connected" &&
+    live.canOperateThread &&
+    !live.hasPendingNativeImages &&
+    expectedText.trim().length > 0 &&
+    live.currentDraftText === expectedText
+  );
+}
+
+export async function runPromachosDictationAutoSend(input: {
+  readonly target: PromachosDictationTarget;
+  readonly expectedText: string;
+  readonly readLiveState: () => PromachosDictationLiveState;
+  readonly flushPendingInput: () => Promise<void> | undefined;
+  readonly tryUsageLimitsCommand: (flushedText: string) => boolean;
+  readonly dispatchSend: (stillSendable: () => boolean) => Promise<void>;
+}): Promise<"aborted" | "usage-limits" | "dispatched"> {
+  const stillSendable = () =>
+    isPromachosDictationStillSendable(input.target, input.expectedText, input.readLiveState());
+  if (!stillSendable()) return "aborted";
+  await input.flushPendingInput();
+  if (!stillSendable()) return "aborted";
+  if (input.tryUsageLimitsCommand(input.readLiveState().currentDraftText)) {
+    return "usage-limits";
+  }
+  await input.dispatchSend(stillSendable);
+  return "dispatched";
+}
+
 export function reconcilePromachosDictationAutoSend(
   state: PromachosDictationAutoSendState,
   snapshot: {
@@ -223,12 +278,14 @@ export function reconcilePromachosDictationAutoSend(
 ): {
   readonly nextState: PromachosDictationAutoSendState;
   readonly shouldSubmit: boolean;
+  readonly target: PromachosDictationTarget | null;
   readonly expectedText: string | null;
 } {
   if (state.status === "idle") {
     return {
       nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
       shouldSubmit: false,
+      target: null,
       expectedText: null,
     };
   }
@@ -248,6 +305,7 @@ export function reconcilePromachosDictationAutoSend(
     return {
       nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
       shouldSubmit: false,
+      target: null,
       expectedText: null,
     };
   }
@@ -258,17 +316,18 @@ export function reconcilePromachosDictationAutoSend(
       snapshot.phase === "transcribing" ||
       snapshot.phase === "post-processing"
     ) {
-      return { nextState: state, shouldSubmit: false, expectedText: null };
+      return { nextState: state, shouldSubmit: false, target: null, expectedText: null };
     }
     return {
       nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
       shouldSubmit: false,
+      target: null,
       expectedText: null,
     };
   }
 
   if (snapshot.phase === "transcribing" || snapshot.phase === "post-processing") {
-    return { nextState: state, shouldSubmit: false, expectedText: null };
+    return { nextState: state, shouldSubmit: false, target: null, expectedText: null };
   }
 
   if (
@@ -280,11 +339,17 @@ export function reconcilePromachosDictationAutoSend(
     return {
       nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
       shouldSubmit: true,
+      target: state.target,
       expectedText: state.committedText,
     };
   }
 
-  return { nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false, expectedText: null };
+  return {
+    nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
+    shouldSubmit: false,
+    target: null,
+    expectedText: null,
+  };
 }
 
 export type PromachosDictationNoticeEntry = {

@@ -24,7 +24,9 @@ import {
   recordPromachosDictationCommit,
   resolvePromachosDictationPresentation,
   resolvePromachosDictationSelection,
+  runPromachosDictationAutoSend,
   showPromachosDictationNotice,
+  type PromachosDictationLiveState,
   type PromachosDictationTarget,
 } from "./promachosDictation";
 import {
@@ -236,6 +238,7 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
     ).toEqual({
       nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
       shouldSubmit: false,
+      target: null,
       expectedText: null,
     });
   });
@@ -272,6 +275,7 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
       expect(whileTranscribing).toEqual({
         nextState: armed,
         shouldSubmit: false,
+        target: null,
         expectedText: null,
       });
 
@@ -297,6 +301,7 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
       expect(decision).toEqual({
         nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
         shouldSubmit: true,
+        target: TARGET,
         expectedText: mergedText,
       });
       expect(pendingPromachosReply(TARGET.ownerKey)).toEqual(citation);
@@ -310,6 +315,7 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
       expect(afterFailedSend).toEqual({
         nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
         shouldSubmit: false,
+        target: null,
         expectedText: null,
       });
     } finally {
@@ -334,6 +340,7 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
     const cleared = {
       nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
       shouldSubmit: false,
+      target: null,
       expectedText: null,
     };
 
@@ -475,6 +482,122 @@ describe("resolvePromachosDictationSelection", () => {
     // Plain selection away from the chip keeps the user's range intact.
     const plain = resolvePromachosDictationSelection(draftText, { start: 0, end: 6 });
     expect(plain).toEqual({ start: 0, end: 6 });
+  });
+});
+
+describe("runPromachosDictationAutoSend async handoff", () => {
+  function makeLiveState(
+    overrides: Partial<PromachosDictationLiveState> = {},
+  ): PromachosDictationLiveState {
+    return {
+      mounted: true,
+      promachos: true,
+      screenFocused: true,
+      hidden: false,
+      ownerKey: TARGET.ownerKey,
+      draftKey: TARGET.draftKey,
+      resetGeneration: TARGET.resetGeneration,
+      connectionState: "connected",
+      canOperateThread: true,
+      hasPendingNativeImages: false,
+      currentDraftText: "Dictated message",
+      ...overrides,
+    };
+  }
+
+  it.each([
+    ["focus lost mid-flush", { screenFocused: false }],
+    ["resetGeneration changed mid-flush with identical text", { resetGeneration: 4 }],
+    ["native image paste started mid-flush", { hasPendingNativeImages: true }],
+    ["permission lost mid-flush", { canOperateThread: false }],
+    ["disconnected mid-flush", { connectionState: "reconnecting" as const }],
+  ])("aborts during a held flushPendingInput when %s", async (_label, mutation) => {
+    let live = makeLiveState();
+    const flush = Promise.withResolvers<void>();
+    const tryUsageLimitsCommand = vi.fn(() => false);
+    const dispatchSend = vi.fn(async () => {});
+
+    const run = runPromachosDictationAutoSend({
+      target: TARGET,
+      expectedText: "Dictated message",
+      readLiveState: () => live,
+      flushPendingInput: () => flush.promise,
+      tryUsageLimitsCommand,
+      dispatchSend,
+    });
+
+    live = makeLiveState(mutation);
+    flush.resolve();
+
+    expect(await run).toBe("aborted");
+    expect(tryUsageLimitsCommand).not.toHaveBeenCalled();
+    expect(dispatchSend).not.toHaveBeenCalled();
+  });
+
+  it("checks committed body after flush before running the /usage-limits local command", async () => {
+    // Intervening edit during flush prevents /usage-limits from erasing the user's draft.
+    let live = makeLiveState({ currentDraftText: "/usage-limits" });
+    const flush = Promise.withResolvers<void>();
+    const tryUsageLimitsCommand = vi.fn(() => true);
+    const dispatchSend = vi.fn(async () => {});
+
+    const abortedRun = runPromachosDictationAutoSend({
+      target: TARGET,
+      expectedText: "/usage-limits",
+      readLiveState: () => live,
+      flushPendingInput: () => flush.promise,
+      tryUsageLimitsCommand,
+      dispatchSend,
+    });
+
+    live = makeLiveState({ currentDraftText: "/usage-limits plus my note" });
+    flush.resolve();
+
+    expect(await abortedRun).toBe("aborted");
+    expect(tryUsageLimitsCommand).not.toHaveBeenCalled();
+    expect(dispatchSend).not.toHaveBeenCalled();
+
+    // Unchanged /usage-limits after flush runs the local command and does not dispatch a turn.
+    const unchangedLive = makeLiveState({ currentDraftText: "/usage-limits" });
+    const usageLimitsRun = await runPromachosDictationAutoSend({
+      target: TARGET,
+      expectedText: "/usage-limits",
+      readLiveState: () => unchangedLive,
+      flushPendingInput: async () => {},
+      tryUsageLimitsCommand,
+      dispatchSend,
+    });
+    expect(usageLimitsRun).toBe("usage-limits");
+    expect(tryUsageLimitsCommand).toHaveBeenCalledWith("/usage-limits");
+    expect(dispatchSend).not.toHaveBeenCalled();
+  });
+
+  it("invalidates stillSendable across a held approval decline when focus or draft changes", async () => {
+    let live = makeLiveState({ currentDraftText: "Redirect with voice" });
+    const decline = Promise.withResolvers<void>();
+    let sendableBeforeDecline = false;
+    let sendableAfterDecline = true;
+
+    const run = runPromachosDictationAutoSend({
+      target: TARGET,
+      expectedText: "Redirect with voice",
+      readLiveState: () => live,
+      flushPendingInput: async () => {},
+      tryUsageLimitsCommand: () => false,
+      dispatchSend: async (stillSendable) => {
+        sendableBeforeDecline = stillSendable();
+        await decline.promise;
+        sendableAfterDecline = stillSendable();
+      },
+    });
+
+    await Promise.resolve();
+    live = makeLiveState({ currentDraftText: "Redirect with voice", screenFocused: false });
+    decline.resolve();
+
+    await run;
+    expect(sendableBeforeDecline).toBe(true);
+    expect(sendableAfterDecline).toBe(false);
   });
 });
 

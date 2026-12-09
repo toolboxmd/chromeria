@@ -1655,6 +1655,9 @@ function ThreadDetailBody(
             );
           }
         : undefined;
+    if (scope.aborted || stillSendable?.() === false) {
+      return null;
+    }
     let dismissingKeyboard = false;
     const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
       if (
