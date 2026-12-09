@@ -2,6 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 
 import type { AntigravityAuthMethod, ProviderInstanceId } from "@t3tools/contracts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
 import * as Digest from "effect/crypto/Digest";
@@ -12,6 +13,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -265,10 +267,14 @@ export const resolveAntigravityCaBundle = Effect.fn("resolveAntigravityCaBundle"
   return undefined;
 });
 
-/** `agy usage` ignores GEMINI_HOME and reads its sign-in under `$HOME/.gemini`, so it runs with a private home. */
+/**
+ * `agy usage` ignores GEMINI_HOME and reads its sign-in under `$HOME/.gemini`.
+ * When `home` is provided, isolate the read with a private home and forced file storage
+ * so one profile does not read another's account; omit `home` to read a macOS Keychain sign-in.
+ */
 export function antigravityUsageEnvironment(
   baseEnv: NodeJS.ProcessEnv,
-  home: string,
+  home: string | undefined,
   caBundlePath: string | undefined,
 ) {
   const environment: NodeJS.ProcessEnv = {};
@@ -282,11 +288,15 @@ export function antigravityUsageEnvironment(
     baseEnv.SSL_CERT_DIR === undefined
       ? { SSL_CERT_FILE: caBundlePath }
       : {}),
-    HOME: home,
-    USERPROFILE: home,
-    // Keeps the CLI on the copied token file instead of the keyring entry every profile shares.
-    SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
-    AGY_ACP_FORCE_FILE_STORAGE: "1",
+    ...(home !== undefined
+      ? {
+          HOME: home,
+          USERPROFILE: home,
+          // Keeps the CLI on the copied token file instead of the keyring entry every profile shares.
+          SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
+          AGY_ACP_FORCE_FILE_STORAGE: "1",
+        }
+      : {}),
     AGY_CLI_DISABLE_AUTO_UPDATE: "true",
   };
 }
@@ -305,6 +315,7 @@ const antigravityUserConfigFiles = [
   ["GEMINI.md"],
   ["config", "skills.json"],
   ["config", "mcp_config.json"],
+  ["config", "hooks.json"],
 ] as const;
 
 /** Private GEMINI_HOME isolates credentials and hooks; link global skills, rules and MCP servers from the real ~/.gemini. */
@@ -335,17 +346,18 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
         )),
   ] as const) {
     yield* Effect.gen(function* () {
+      const readTargetLink = fs
+        .readLink(link)
+        .pipe(Effect.map((value) => path.resolve(path.dirname(link), value)));
       // The harness creates these folders itself, and mkdir fails on a dangling link.
       if (!(yield* fs.exists(target))) {
-        const linked = yield* fs.readLink(link).pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
-        );
-        if (linked) yield* fs.remove(link);
+        const existing = yield* readTargetLink.pipe(Effect.orElseSucceed(() => undefined));
+        if (existing !== undefined && (type !== "file" || existing === target)) {
+          yield* fs.remove(link);
+        }
         return;
       }
-      const existing = yield* fs.readLink(link).pipe(
-        Effect.map((value): string | undefined => path.resolve(path.dirname(link), value)),
+      const existing = yield* readTargetLink.pipe(
         Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
         // An empty folder or file is the harness's placeholder from a launch without the link
         // (the CLI writes a 0-byte mcp_config.json). rmdir refuses a non-empty folder.
@@ -365,6 +377,7 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
       );
       if (existing === target) return;
       if (existing !== undefined) {
+        if (type === "file") return;
         yield* fs.remove(link);
       }
       yield* fs.makeDirectory(path.dirname(link), { recursive: true });
@@ -384,44 +397,81 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
   }
 });
 
-const RuleCopiesJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
+const RuleCopiesJson = Schema.fromJsonString(
+  Schema.Record(
+    Schema.String,
+    Schema.Union([Schema.String, Schema.Tuple([Schema.String, Schema.String])]),
+  ),
+);
 const decodeRuleCopies = Schema.decodeUnknownOption(RuleCopiesJson);
 const encodeRuleCopies = Schema.encodeSync(RuleCopiesJson);
+const configCopyLock = Semaphore.makeUnsafe(1);
 
 /** Copies refresh each launch; the recorded copy keeps a file the profile owns or edited untouched. */
 const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles")(
   function* (input: {
     readonly profileDirectory: string;
     readonly userHome: string;
-  }): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+  }): Effect.fn.Return<void, PlatformError.PlatformError, FileSystem.FileSystem | Path.Path> {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const manifestPath = path.join(input.profileDirectory, ".t3-rule-copies.json");
     const readOptional = (file: string) =>
-      fs.readFileString(file).pipe(Effect.orElseSucceed((): string | undefined => undefined));
+      fs
+        .readFileString(file)
+        .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+    const manifestEntry = yield* fs
+      .lstat(manifestPath)
+      .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+    if (manifestEntry !== undefined && manifestEntry.type !== "File") return;
     const manifestText = yield* readOptional(manifestPath);
-    const copies: Record<string, string> = {
+    const copies = {
       ...Option.getOrElse(decodeRuleCopies(manifestText), () => ({})),
     };
+    const writeManifest = Effect.suspend(() =>
+      writeFileStringAtomically({ filePath: manifestPath, contents: encodeRuleCopies(copies) }),
+    );
     for (const segments of antigravityUserConfigFiles) {
       const key = segments.join("/");
       const link = path.join(input.profileDirectory, ...segments);
       const target = path.join(input.userHome, ".gemini", ...segments);
       yield* Effect.gen(function* () {
+        const entry = yield* fs
+          .lstat(link)
+          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+        if (entry !== undefined && entry.type !== "File") return;
         const current = yield* readOptional(link);
-        if (current !== undefined && current !== "" && current !== copies[key]) {
-          delete copies[key];
+        const recorded = copies[key];
+        if (
+          current !== undefined &&
+          current !== "" &&
+          (typeof recorded === "string" ? current !== recorded : !recorded?.includes(current))
+        ) {
+          if (recorded !== undefined) {
+            delete copies[key];
+            yield* writeManifest;
+          }
           return;
         }
         const source = yield* readOptional(target);
         if (source === undefined) {
           if (current !== undefined) yield* fs.remove(link);
-          delete copies[key];
+          if (recorded !== undefined) {
+            delete copies[key];
+            yield* writeManifest;
+          }
           return;
         }
-        yield* fs.makeDirectory(path.dirname(link), { recursive: true });
-        yield* fs.writeFileString(link, source);
-        copies[key] = source;
+        if (current !== source) {
+          // Record both values before replacement so an interrupted update remains owned.
+          copies[key] = current === undefined ? source : [current, source];
+          yield* writeManifest;
+          yield* writeFileStringAtomically({ filePath: link, contents: source });
+        }
+        if (copies[key] !== source) {
+          copies[key] = source;
+          yield* writeManifest;
+        }
       }).pipe(
         Effect.catch((error) =>
           Effect.logWarning("Antigravity user configuration is not copied into the profile.", {
@@ -432,36 +482,25 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
         ),
       );
     }
-    yield* fs
-      .writeFileString(manifestPath, encodeRuleCopies(copies))
-      .pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("Antigravity rule copy record could not be written.", { error }),
-        ),
-      );
   },
+  configCopyLock.withPermits(1),
+  Effect.catch((error) =>
+    Effect.logWarning("Antigravity user configuration copy record could not be read.", { error }),
+  ),
 );
 
-export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(function* (input: {
+export const prepareAntigravityRuntimeProfile = Effect.fn("Antigravity.profile")(function* (input: {
   readonly profileDirectory: string;
   readonly baseEnv?: NodeJS.ProcessEnv;
   readonly runtimeExecutablePath?: string;
   readonly platform?: NodeJS.Platform;
   readonly auth?: AntigravityAuthConfig;
-  readonly userHome?: string;
 }) {
   const auth = input.auth ?? ANTIGRAVITY_PERSONAL_AUTH;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = input.platform ?? (yield* HostProcess.Platform);
-  const userHome =
-    input.userHome ??
-    resolveAntigravityUserHome(
-      platform,
-      input.baseEnv ?? process.env,
-      yield* HostProcess.HomeDirectory,
-    );
   const runtimeExecutablePath =
     input.runtimeExecutablePath ??
     (yield* resolveNodeExecutable("Antigravity sign-in", input.baseEnv).pipe(
@@ -558,16 +597,35 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         );
     }
   }
-  yield* fs
-    .writeFileString(path.join(acpDirectory, "settings.json"), antigravityProfileSettings(auth))
-    .pipe(
-      Effect.mapError(() =>
-        authSupportError("The Antigravity profile settings could not be written."),
-      ),
+  yield* writeFileStringAtomically({
+    filePath: path.join(acpDirectory, "settings.json"),
+    contents: antigravityProfileSettings(auth),
+  }).pipe(
+    Effect.mapError(() =>
+      authSupportError("The Antigravity profile settings could not be written."),
+    ),
+  );
+  return profile;
+});
+
+export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(function* (
+  input: Parameters<typeof prepareAntigravityRuntimeProfile>[0] & { readonly userHome?: string },
+) {
+  const profile = yield* prepareAntigravityRuntimeProfile(input);
+  const userHome =
+    input.userHome ??
+    resolveAntigravityUserHome(
+      profile.platform,
+      input.baseEnv ?? process.env,
+      yield* HostProcess.HomeDirectory,
     );
-  yield* linkAntigravityUserConfig({ profileDirectory: geminiHome, userHome, platform });
-  if (platform === "win32") {
-    yield* copyAntigravityUserConfigFiles({ profileDirectory: geminiHome, userHome });
+  yield* linkAntigravityUserConfig({
+    profileDirectory: profile.geminiHome,
+    userHome,
+    platform: profile.platform,
+  });
+  if (profile.platform === "win32") {
+    yield* copyAntigravityUserConfigFiles({ profileDirectory: profile.geminiHome, userHome });
   }
   return profile;
 });
