@@ -4,6 +4,8 @@ import type {
   OrchestrationV2ProviderGoal,
   OrchestrationV2ProviderSession,
   ProviderDriverKind,
+  OrchestrationV2Subagent,
+  ScopedThreadRef,
   ThreadId,
 } from "@t3tools/contracts";
 import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
@@ -29,7 +31,7 @@ import {
   TerminalIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { Fragment } from "react";
+import { Fragment, type ReactNode } from "react";
 import { m, type MessageResolver } from "~/i18n/messages";
 import { tickTextContent } from "~/lib/tickTextContent";
 import { BackgroundWorkDetails } from "./BackgroundWorkDetails";
@@ -91,6 +93,52 @@ export function childInputNowItem(
       <InlineButton onClick={() => onOpenThread(first.id, first.environmentId)}>
         {first.hasPendingApprovals ? <T>Open approval</T> : <T>Open question</T>}
       </InlineButton>
+    ),
+  };
+}
+
+/** A task in a linked environment whose live request needs this user, found from the source task view. */
+export function remoteInputTask(
+  subagents: ReadonlyArray<OrchestrationV2Subagent> | undefined,
+): OrchestrationV2Subagent | null {
+  return (
+    subagents?.find(
+      (task) =>
+        task.remoteChild?.availability === "current" &&
+        task.remoteChild.stop === undefined &&
+        task.completionDelivery?.state !== "disposed" &&
+        task.remoteChild.snapshot?.requests.some(
+          (request) =>
+            request.responseType === "live" &&
+            request.kind !== "auth_refresh" &&
+            request.kind !== "dynamic_tool_call",
+        ),
+    ) ?? null
+  );
+}
+
+export function remoteInputBannerItem(input: {
+  readonly task: OrchestrationV2Subagent | null;
+  readonly parentAwaitingUser: boolean;
+  readonly viewer: ReactNode;
+  readonly onOpen: () => void;
+}): ComposerBannerStackItem | null {
+  if (input.task === null || input.parentAwaitingUser) return null;
+  return {
+    id: `remote-input:${input.task.id}`,
+    variant: "info",
+    icon: <MessageCircleIcon />,
+    title: <T>Remote task needs input</T>,
+    description: (
+      <>
+        {input.task.title ?? <T>Delegated task</T>}
+        {input.viewer}
+      </>
+    ),
+    actions: (
+      <Button size="xs" variant="ghost" onClick={input.onOpen}>
+        <T>Open request</T>
+      </Button>
     ),
   };
 }
@@ -213,7 +261,11 @@ export function backgroundWorkNowItem(
     readonly stopDisabled: boolean;
     readonly stopping: boolean;
     readonly onStop: () => Promise<void>;
-    readonly onOpenThread: (threadId: ThreadId) => void;
+    readonly onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
+    /** Environments this client is connected to; a remote child elsewhere cannot open. */
+    readonly reachableEnvironments: { readonly has: (environmentId: EnvironmentId) => boolean };
+    /** With the parent, items resolve their live task before opening. */
+    readonly parentRef?: ScopedThreadRef | null;
   },
   resolve: MessageResolver = m,
 ): ThreadNowItem | null {

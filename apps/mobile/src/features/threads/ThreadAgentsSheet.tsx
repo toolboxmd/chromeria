@@ -1,13 +1,12 @@
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
+import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { useAtomValue } from "@effect/atom-react";
 import {
   deriveWorkflowGroups,
   projectedSubagentsToRuntime,
 } from "@t3tools/client-runtime/state/subagentRuntime";
-import {
-  subagentThreadTarget,
-  type SubagentThreadTarget,
-  type ThreadTurnSubagents,
-} from "@t3tools/client-runtime/state/thread-subagents";
+import type { ThreadTurnSubagents } from "@t3tools/client-runtime/state/thread-subagents";
 import {
   isOrchestrationV2WorkActive,
   type EnvironmentId,
@@ -21,20 +20,24 @@ import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
 import { T, useGT, useMessages } from "gt-react-native";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SheetHeader } from "../../components/ui/SheetHeader";
 import { AppText as Text } from "../../components/ui/AppText";
-import { environmentThreadDetails } from "../../state/threads";
+import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
 import { SubagentRow } from "./SubagentRow";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
 import { SubagentStopButton } from "./SubagentStopButton";
 import { ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
 import { ScreenContent } from "../../components/ui/ScreenContent";
-import { orderAgentsSheetRows } from "./threadAgentsPresentation";
-import { useLinkedThreadReach } from "../../state/linkedThread";
+import {
+  orderAgentsSheetRows,
+  subagentRowState,
+  type SubagentThreadTarget,
+} from "./threadAgentsPresentation";
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
 import { useOpenLinkedThreadRead } from "./useOpenLinkedThread";
@@ -53,6 +56,45 @@ export function useThreadTurnSubagents(target: AgentsTarget | null): ThreadTurnS
   );
 }
 
+const EMPTY_PENDING_REMOTE_TASKS = Atom.make<ReadonlyArray<OrchestrationV2Subagent>>([]);
+export function usePendingRemoteTasks(target: AgentsTarget | null) {
+  return useAtomValue(
+    target === null
+      ? EMPTY_PENDING_REMOTE_TASKS
+      : environmentThreadDetails.pendingRemoteTasksAtom(target),
+  );
+}
+
+function useLiveSubagentIds(
+  turn: ThreadTurnSubagents | null,
+  environmentId: EnvironmentId,
+): ReadonlySet<string> {
+  // A joined string keeps shell updates that change no row's state from rendering the sheet.
+  const liveIdsAtom = useMemo(
+    () =>
+      Atom.make((get) =>
+        (turn?.subagents ?? [])
+          .filter((subagent) => {
+            const child = subagentChildTarget(subagent);
+            const shell =
+              child === null
+                ? null
+                : get(
+                    environmentThreadShells.threadShellAtom({
+                      environmentId: child.environmentId ?? environmentId,
+                      threadId: child.threadId,
+                    }),
+                  );
+            return subagentRowState(subagent, shell?.source).live;
+          })
+          .map((subagent) => subagent.id)
+          .join("\n"),
+      ),
+    [turn, environmentId],
+  );
+  return new Set(useAtomValue(liveIdsAtom).split("\n"));
+}
+
 export function ThreadAgentsSheet({ route }: StaticScreenProps<AgentsTarget>) {
   const target = route.params;
   const navigation = useNavigation();
@@ -63,6 +105,7 @@ export function ThreadAgentsSheet({ route }: StaticScreenProps<AgentsTarget>) {
   const messages = useMessages();
   const turn = useThreadTurnSubagents(target);
   const subagents = turn?.subagents ?? [];
+  const liveSubagentIds = useLiveSubagentIds(turn, target.environmentId);
   const hasLiveAgent = (turn?.liveCount ?? 0) > 0;
   const workflowGroups = useMemo(
     () =>
@@ -112,7 +155,7 @@ export function ThreadAgentsSheet({ route }: StaticScreenProps<AgentsTarget>) {
           <T>No agents in this turn.</T>
         </Text>
       ) : (
-        orderAgentsSheetRows(subagents).map((subagent) => {
+        orderAgentsSheetRows(subagents, ({ id }) => liveSubagentIds.has(id)).map((subagent) => {
           const group = workflowGroups.get(subagent.id);
           return group === undefined ? (
             <View key={subagent.id} className="border-b border-border">
@@ -155,25 +198,54 @@ function AgentRow(props: {
 }) {
   const { subagent } = props;
   const gt = useGT();
-  const reach = useLinkedThreadReach(props.environmentId, [subagent]);
-  const target = subagentThreadTarget(
-    subagent,
+  const [viewRemote, setViewRemote] = useState(false);
+  const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
+  const route = resolveSubagentOpen(
+    subagentChildTarget(subagent),
+    subagent.remoteChild,
     props.environmentId,
-    reach.ownConnection,
-    reach.isLinked,
+    (id) => connectedEnvironmentIds.includes(id),
   );
+  const target: SubagentThreadTarget | null =
+    route?.kind === "direct"
+      ? {
+          threadId: route.target.threadId,
+          environmentId: route.target.environmentId ?? props.environmentId,
+        }
+      : route?.kind === "linked"
+        ? { ...route.target, linked: route.target }
+        : null;
 
   const row = (
     <View className="py-3.5">
       <SubagentRow
         environmentId={props.environmentId}
         subagent={subagent}
-        canOpenRemote={target !== null}
+        canOpenRemote={route !== null}
         elapsed={<AgentElapsed subagent={subagent} tickSeconds={props.tickSeconds} />}
       />
     </View>
   );
 
+  if (route?.kind === "source")
+    return (
+      <>
+        <Pressable
+          accessibilityRole="link"
+          accessibilityHint={gt`Opens remote work through this conversation`}
+          onPress={() => setViewRemote(true)}
+        >
+          {row}
+        </Pressable>
+        {viewRemote ? (
+          <RemoteTaskViewer
+            environmentId={props.environmentId}
+            task={subagent}
+            onClose={() => setViewRemote(false)}
+          />
+        ) : null}
+      </>
+    );
   const content =
     target === null ? (
       <View

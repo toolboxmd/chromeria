@@ -1,7 +1,7 @@
-import { NodeHttpServer } from "@effect/platform-node";
 import { type ExecutionEnvironmentDescriptor, OrchestratorMcpFailure } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -34,6 +34,7 @@ import {
   servePeer,
   type ServedPeer,
 } from "./PeerLinks.testkit.ts";
+import { layerLoopbackServerTest } from "../testUtils/loopbackHttpServer.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as PeerNameLookup from "./PeerNameLookup.ts";
 
@@ -112,7 +113,7 @@ const linkedSessions = (b: ServedPeer) => b.linkedSessions;
 
 /** Another environment on a socket of its own, answering as `descriptor`. */
 const serveApart = (descriptor: ExecutionEnvironmentDescriptor) =>
-  Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(
+  Layer.build(Layer.fresh(layerLoopbackServerTest)).pipe(
     Effect.flatMap((server) => serveB(descriptor).pipe(Effect.provideContext(server))),
   );
 
@@ -175,7 +176,7 @@ it.effect("links with a pairing code, and the peer holds its agents to the limit
         endedThere: false,
       });
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("the peer names a linked environment by its current name after it is renamed", () =>
@@ -197,7 +198,7 @@ it.effect("the peer names a linked environment by its current name after it is r
       renamable.label = "Desk";
       expect((yield* probe(a)).caller).toBe("T3 Code · Desk");
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect(
@@ -234,7 +235,7 @@ it.effect(
         yield* b.settings.updateSettings({ linkedEnvironmentsEnabled: true });
         expect(yield* probe(a)).toEqual({ caller: "T3 Code · Laptop", modes: "auto/default" });
       }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 /** A bare HTTP server on a socket of its own, answering with `handle`. */
@@ -243,7 +244,7 @@ const serveRaw = <E, R>(
     request: HttpServerRequest.HttpServerRequest,
   ) => Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>,
 ) =>
-  Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(
+  Layer.build(Layer.fresh(layerLoopbackServerTest)).pipe(
     Effect.flatMap((server) =>
       Effect.gen(function* () {
         yield* HttpServer.serve(Effect.flatMap(HttpServerRequest.HttpServerRequest, handle)).pipe(
@@ -292,7 +293,7 @@ it.effect("never follows a peer's redirect with the pairing code", () =>
       expect(yield* Ref.get(received)).toEqual([]);
       expect(yield* a.links.list).toEqual([]);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("never sends a link's token to an address that stops answering as that peer", () =>
@@ -313,7 +314,7 @@ it.effect("never sends a link's token to an address that stops answering as that
       expect(yield* Ref.get(b.bearers)).toEqual([]);
       expect((yield* a.links.list).map((link) => link.status)).toEqual(["unreachable"]);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("lists a peer asleep at every address as unreachable within one probe budget", () =>
@@ -342,7 +343,7 @@ it.effect("lists a peer asleep at every address as unreachable within one probe 
       const listed = yield* Fiber.join(listing);
       expect(listed.map((link) => link.status)).toEqual(["unreachable"]);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 /** The served peer's address under a host name that is not this machine's own `localhost`. */
@@ -405,7 +406,7 @@ it.effect("reaches a peer saved under a host name while other peers' names do no
         "reachable",
       ]);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("reaches a peer by host name while unseen slow names are held and more names queue", () =>
@@ -454,7 +455,7 @@ it.effect("reaches a peer by host name while unseen slow names are held and more
         "reachable",
       ]);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("lists a peer as reachable at another address while its first one sleeps", () =>
@@ -481,7 +482,7 @@ it.effect("lists a peer as reachable at another address while its first one slee
       yield* Ref.set(b.asleep, true);
       expect((yield* a.links.list).map((link) => link.status)).toEqual(["reachable"]);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("resolves a link at its answering address without waiting out a sleeping first", () =>
@@ -513,7 +514,35 @@ it.effect("resolves a link at its answering address without waiting out a sleepi
       // The clock no longer moves: a resolve that probes the sleeping address first never returns.
       expect((yield* a.links.resolve(box.environmentId)).url).toBe(elsewhere);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
+);
+
+it.effect("reads one stored link without asking the peer", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const a = yield* makeA(laptop);
+      const pairing = yield* b.auth.issuePairingCredential();
+      yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
+      yield* Ref.set(b.probes, 0);
+
+      const stored = yield* a.links.get(box.environmentId);
+      expect(Option.map(stored, (link) => link.label)).toEqual(Option.some("Box"));
+      expect(Option.isNone(yield* a.links.get(laptop.environmentId))).toBe(true);
+      expect(yield* a.links.names).toEqual([{ environmentId: box.environmentId, label: "Box" }]);
+      expect(yield* Ref.get(b.probes)).toBe(0);
+
+      // An older answer that lands after a newer one never moves the expiry back.
+      // Fork links already expire at the latest four-digit year, so only earlier answers apply.
+      const expiresAt = Option.getOrThrow(stored).expiresAt;
+      yield* a.links.recordExpiry(box.environmentId, DateTime.subtract(expiresAt, { days: 10 }));
+      expect(
+        Option.map(yield* a.links.get(box.environmentId), (link) =>
+          DateTime.formatIso(link.expiresAt),
+        ),
+      ).toEqual(Option.some(DateTime.formatIso(expiresAt)));
+    }),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect("tells the agent to link again once the peer revokes the link or it expires", () =>
@@ -525,6 +554,10 @@ it.effect("tells the agent to link again once the peer revokes the link or it ex
       yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
       yield* probe(a);
 
+      yield* TestClock.adjust(Duration.days(31));
+      expect(yield* probe(a)).toMatchObject({ caller: "T3 Code · Laptop" });
+      yield* TestClock.adjust(Duration.days(3653));
+      expect(yield* probe(a)).toMatchObject({ caller: "T3 Code · Laptop" });
       const [session] = yield* linkedSessions(b);
       yield* b.auth.revokeSession(session!.sessionId);
       const revoked = yield* probe(a).pipe(Effect.flip);
@@ -562,6 +595,11 @@ it.effect("tells the agent to link again once the peer revokes the link or it ex
       });
       yield* probe(a);
 
+      // Finite links issued by older peers still expire locally without sending a bearer.
+      yield* a.sql`UPDATE peer_environment_links SET expires_at = ${(yield* DateTime.now).pipe(
+        DateTime.add({ days: 30 }),
+        DateTime.formatIso,
+      )}`;
       yield* TestClock.adjust(Duration.days(31));
       expect((yield* a.links.list).map((link) => link.status)).toEqual(["expired"]);
       expect(yield* a.links.names).toEqual([]);
@@ -571,7 +609,7 @@ it.effect("tells the agent to link again once the peer revokes the link or it ex
       expect(expired.message).toContain("expired");
       expect(yield* Ref.get(b.bearers)).toEqual([]);
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect(
@@ -622,7 +660,7 @@ it.effect(
         // Neither attempt spent the pairing code on a session.
         expect(yield* linkedSessions(b)).toEqual([]);
       }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect(
@@ -672,5 +710,5 @@ it.effect(
           yield* a.links.link({ url: b.url, pairingCode: renewal.credential, access: "auto" }),
         ).toMatchObject({ urls: [b.url] });
       }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
