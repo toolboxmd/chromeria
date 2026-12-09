@@ -148,7 +148,6 @@ export class McpRequestReceipts extends Context.Service<
       resolve: () => Effect.Effect<TrackingReference | undefined, OrchestratorMcpFailure>,
     ) => Effect.Effect<
       | { readonly type: "reference"; readonly reference: TrackingReference }
-      | { readonly type: "pre_upgrade_replay" }
       | { readonly type: "none" },
       OrchestratorMcpFailure
     >;
@@ -527,42 +526,71 @@ const make = Effect.gen(function* () {
     forwardedWorkerReference: Effect.fn("McpRequestReceipts.forwardedWorkerReference")(
       function* (identity, resolve) {
         const phaseId = requestDigest(["worker-launch-reference", identity.id]);
-        const readStored = () =>
-          sql<{
-            result_json: string | null;
-          }>`SELECT result_json FROM mcp_request_receipts WHERE id=${phaseId}
-            AND generation=${identity.generation} AND input_digest=${identity.inputDigest}`.pipe(
-            Effect.mapError(unavailable),
+        const readPhaseOrPreUpgrade = () =>
+          sql.withTransaction(
+            Effect.gen(function* () {
+              const existing = (yield* sql<{
+                result_json: string | null;
+              }>`SELECT result_json FROM mcp_request_receipts WHERE id=${phaseId}
+                AND generation=${identity.generation} AND input_digest=${identity.inputDigest}`)[0];
+              if (existing?.result_json !== undefined && existing.result_json !== null) {
+                const decoded = yield* decodeForwardedWorkerReference(existing.result_json);
+                return { type: "reference" as const, reference: decoded.reference };
+              }
+              const bound =
+                yield* sql`SELECT 1 FROM mcp_request_destinations WHERE request_id=${identity.id} LIMIT 1`;
+              if (bound.length > 0) {
+                return { type: "unknown_pre_upgrade" as const };
+              }
+              return { type: "missing" as const };
+            }),
           );
-        const existing = (yield* readStored())[0];
-        if (existing?.result_json !== undefined && existing.result_json !== null) {
-          const decoded = yield* decodeForwardedWorkerReference(existing.result_json).pipe(
-            Effect.mapError(unavailable),
-          );
-          return { type: "reference" as const, reference: decoded.reference };
+        const initial = yield* readPhaseOrPreUpgrade().pipe(Effect.mapError(unavailable));
+        if (initial.type === "reference") {
+          return initial;
         }
-        const bound =
-          yield* sql`SELECT 1 FROM mcp_request_destinations WHERE request_id=${identity.id} LIMIT 1`.pipe(
-            Effect.mapError(unavailable),
-          );
-        if (bound.length > 0) {
-          return { type: "pre_upgrade_replay" as const };
+        if (initial.type === "unknown_pre_upgrade") {
+          return yield* unknownOutcome(identity);
         }
         const reference = yield* resolve();
         if (reference === undefined) {
           return { type: "none" as const };
         }
-        yield* sql`INSERT INTO mcp_request_receipts (id,generation,input_digest,state,result_json)
-          VALUES (${phaseId},${identity.generation},${identity.inputDigest},'completed',${json({ reference })})
-          ON CONFLICT DO NOTHING`.pipe(Effect.mapError(unavailable));
-        const persisted = (yield* readStored())[0];
-        if (persisted?.result_json === undefined || persisted.result_json === null) {
-          return yield* unavailable(undefined);
+        const committed = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const existing = (yield* sql<{
+                result_json: string | null;
+              }>`SELECT result_json FROM mcp_request_receipts WHERE id=${phaseId}
+                AND generation=${identity.generation} AND input_digest=${identity.inputDigest}`)[0];
+              if (existing?.result_json !== undefined && existing.result_json !== null) {
+                const decoded = yield* decodeForwardedWorkerReference(existing.result_json);
+                return { type: "reference" as const, reference: decoded.reference };
+              }
+              const bound =
+                yield* sql`SELECT 1 FROM mcp_request_destinations WHERE request_id=${identity.id} LIMIT 1`;
+              if (bound.length > 0) {
+                return { type: "unknown_pre_upgrade" as const };
+              }
+              yield* sql`INSERT INTO mcp_request_receipts (id,generation,input_digest,state,result_json)
+                VALUES (${phaseId},${identity.generation},${identity.inputDigest},'completed',${json({ reference })})
+                ON CONFLICT DO NOTHING`;
+              const persisted = (yield* sql<{
+                result_json: string | null;
+              }>`SELECT result_json FROM mcp_request_receipts WHERE id=${phaseId}
+                AND generation=${identity.generation} AND input_digest=${identity.inputDigest}`)[0];
+              if (persisted?.result_json === undefined || persisted.result_json === null) {
+                return yield* Effect.fail("missing_persisted_reference");
+              }
+              const decoded = yield* decodeForwardedWorkerReference(persisted.result_json);
+              return { type: "reference" as const, reference: decoded.reference };
+            }),
+          )
+          .pipe(Effect.mapError(unavailable));
+        if (committed.type === "unknown_pre_upgrade") {
+          return yield* unknownOutcome(identity);
         }
-        const decoded = yield* decodeForwardedWorkerReference(persisted.result_json).pipe(
-          Effect.mapError(unavailable),
-        );
-        return { type: "reference" as const, reference: decoded.reference };
+        return committed;
       },
     ),
     bindDestination,
