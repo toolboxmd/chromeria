@@ -143,6 +143,7 @@ it("keeps historical plan detail accessible from its paged turn item", () => {
   expect(presented.some((entry) => threadFeedEntryMatchesSource(entry, "missing-plan"))).toBe(
     false,
   );
+  expect(threadFeedEntryMatchesSource({ type: "sent-message", id: "sent-1" }, "sent-1")).toBe(true);
   expect(messageFoldRunId(entries, item.id, presented)).toBe(runId);
 });
 

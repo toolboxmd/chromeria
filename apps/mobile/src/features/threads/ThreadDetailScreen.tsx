@@ -192,7 +192,11 @@ import { useHtmlRenderTheme } from "./HtmlRenderWebView";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import {
+  dismissMissedThreadMessageJumpQuote,
   finishThreadMessageJump,
+  missedThreadMessageJumpQuote,
+  requestThreadMessageJump,
+  threadMessageJumpStep,
   pendingThreadMessageJump,
   subscribeThreadMessageJump,
 } from "./threadMessageJump";
@@ -267,7 +271,16 @@ import type { OrchestrationV2ProviderSession } from "@t3tools/contracts";
 import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input";
 import { McpServerIconsProvider } from "./McpServerIconsContext";
 import { PromachosChatScope } from "../promachos/PromachosChatScope";
-import { PromachosChatContext } from "../promachos/PromachosBubbles";
+import { PromachosChatContext } from "../promachos/PromachosChatContext";
+import { PromachosReplyPill } from "../promachos/PromachosReplyPill";
+import { AssistantCitationSheet } from "../../components/AssistantCitationSheet";
+import {
+  activePromachosReply,
+  leavePromachosReplyThread,
+  promachosReplySendable,
+  setPromachosReply,
+  usePromachosReply,
+} from "../promachos/promachosReply";
 import { usePromachosChatModels } from "../promachos/promachosHome";
 
 export interface ThreadDetailScreenProps {
@@ -1229,13 +1242,16 @@ function ThreadDetailBody(
       historyForJump.hasDeferredTurnWork);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- requests earlier history from the server until the jump target message loads, or ends the jump
   useEffect(() => {
-    if (jumpMessageId === null || jumpMessageLoaded || contentPresentationKind !== "ready") return;
-    if (historyForJump?.loading) return;
-    if (!jumpHistoryUnloaded || historyForJump?.error !== null) {
-      finishThreadMessageJump(selectedThreadKey);
-      return;
-    }
-    loadEarlierForJump();
+    if (jumpMessageId === null) return;
+    const step = threadMessageJumpStep({
+      messageLoaded: jumpMessageLoaded,
+      contentReady: contentPresentationKind === "ready",
+      historyLoading: historyForJump?.loading === true,
+      historyUnloaded: jumpHistoryUnloaded,
+      historyFailed: historyForJump?.error !== null,
+    });
+    if (step === "miss") finishThreadMessageJump(selectedThreadKey, "missed");
+    else if (step === "load") loadEarlierForJump();
   }, [
     contentPresentationKind,
     historyForJump?.error,
@@ -1506,6 +1522,9 @@ function ThreadDetailBody(
       scope.abort();
       if (composerHeightSettle.current !== null) clearTimeout(composerHeightSettle.current);
       finishThreadMessageJump(selectedThreadKey);
+      // Fork: a reply and a missed quote belong to the visit that made them.
+      dismissMissedThreadMessageJumpQuote();
+      leavePromachosReplyThread(selectedThreadKey);
     };
   }, [selectedThreadKey]);
   const handleToggleUserInputCollapsed = () => {
@@ -1731,6 +1750,33 @@ function ThreadDetailBody(
     composerEditorRef.current?.focus();
   };
 
+  // Fork: a right swipe on a Promachos bubble replies to it; the quote waits in a pill above
+  // the composer rather than in the text box (toolboxmd/chromeria#1206).
+  // A queued-run edit saves only its own text, so no reply shows or starts during one.
+  const replyCitation = activePromachosReply(usePromachosReply(selectedThreadKey), {
+    editingQueuedRun: props.queuedRunEdit !== null,
+  });
+  const missedQuote = useSyncExternalStore(subscribeThreadMessageJump, () =>
+    missedThreadMessageJumpQuote(selectedThreadKey),
+  );
+  const canReplyToBubble = canCiteAssistantText && props.queuedRunEdit === null;
+  const handleReplyToBubble = (citation: AssistantCitation) => {
+    if (!canReplyToBubble || props.composerDraftKey === null) return;
+    const draft = getComposerDraftSnapshot(props.composerDraftKey).text;
+    // The same measure the send takes, so a swipe is not refused for text the send would accept.
+    const approvalRedirect =
+      props.activePendingApprovals.length > 0 && props.activePendingUserInput === null;
+    if (!promachosReplySendable(citation, draft, { approvalRedirect })) {
+      Dialog.alert(
+        gt`Could not add quote`,
+        gt`This quote would make the message too long to send. Shorten the draft or select less text.`,
+      );
+      return;
+    }
+    setPromachosReply(selectedThreadKey, citation);
+    composerEditorRef.current?.focus();
+  };
+
   const handleUseArtifactTemplate = (template: CodexArtifactTemplate) => {
     const draftMessage =
       props.composerDraftKey === null ? "" : getComposerDraftSnapshot(props.composerDraftKey).text;
@@ -1821,6 +1867,12 @@ function ThreadDetailBody(
   return (
     <View className="flex-1" onLayout={handleScreenLayout}>
       <ThreadViewEffects threadRef={props.selectedThreadDetailRef} />
+      {missedQuote ? (
+        <AssistantCitationSheet
+          citation={missedQuote}
+          onClose={dismissMissedThreadMessageJumpQuote}
+        />
+      ) : null}
       {viewingRemoteInput && pendingRemoteTask ? (
         <RemoteTaskViewer
           environmentId={props.environmentId}
@@ -1899,6 +1951,7 @@ function ThreadDetailBody(
                     environmentId={props.environmentId}
                     projectId={props.selectedThread.projectId}
                     threadId={props.selectedThread.id}
+                    onReplyToBubble={canReplyToBubble ? handleReplyToBubble : null}
                   >
                     <ThreadFeed
                       toolCallVisibility={toolCallVisibility}
@@ -1945,6 +1998,7 @@ function ThreadDetailBody(
                       resumePosition={resumePosition}
                       jumpToMessageId={jumpMessageLoaded ? jumpMessageId : null}
                       onJumpedToMessage={() => finishThreadMessageJump(selectedThreadKey)}
+                      onMissedJump={() => finishThreadMessageJump(selectedThreadKey, "missed")}
                       contentInsetEndAdjustment={combinedContentInsetEndAdjustment}
                       keyboardOffset={composerKeyboardOffset}
                       sendingWithKeyboard={sendingWithKeyboard}
@@ -2102,6 +2156,21 @@ function ThreadDetailBody(
                     keyboardShouldPersistTaps="handled"
                     nestedScrollEnabled
                   >
+                    {replyCitation !== null ? (
+                      <Animated.View
+                        className="shrink-0"
+                        entering={FadeInDown.duration(180)}
+                        exiting={FadeOut.duration(120)}
+                      >
+                        <PromachosReplyPill
+                          reply={replyCitation}
+                          onPress={() =>
+                            requestThreadMessageJump(selectedThreadKey, replyCitation.messageId)
+                          }
+                          onDismiss={() => setPromachosReply(selectedThreadKey, null)}
+                        />
+                      </Animated.View>
+                    ) : null}
                     {props.queuedRunEdit !== null ? (
                       <Animated.View
                         className="shrink-0"

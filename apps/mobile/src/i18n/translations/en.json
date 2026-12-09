@@ -14241,5 +14241,7 @@
   "93ff7b4cde035335": "Wight mode waiting on this thread",
   "1d659db6a6efa72d": "Wight mode on",
   "ffa91e60b329298a": "While idle: off",
-  "dc47ce120d6d222b": "Promachos"
+  "dc47ce120d6d222b": "Promachos",
+  "e40f8ce5655dca01": ["Replying to: ", ["quote"]],
+  "10f20fe7ed18a8e2": "Cancel reply"
 }

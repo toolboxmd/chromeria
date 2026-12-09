@@ -13253,5 +13253,7 @@
   "93ff7b4cde035335": "Wight 模式正在等待此会话",
   "1d659db6a6efa72d": "Wight 模式已开启",
   "ffa91e60b329298a": "空闲时：关闭",
-  "dc47ce120d6d222b": "Promachos"
+  "dc47ce120d6d222b": "Promachos",
+  "e40f8ce5655dca01": ["回复：", ["quote"]],
+  "10f20fe7ed18a8e2": "取消回复"
 }

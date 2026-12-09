@@ -135,6 +135,7 @@ import {
 } from "./use-thread-settings-sheet-presentation";
 import { promachosPicksModel } from "@t3tools/client-runtime/promachos/start";
 import { usePromachosChatModels, usePromachosDraftModels } from "../promachos/promachosHome";
+import { activePromachosReply, usePromachosReply } from "../promachos/promachosReply";
 
 export const COMPOSER_COLLAPSED_CHROME = 60;
 export const THREAD_COMPOSER_BOTTOM_GUTTER = COMPOSER_BOTTOM_GUTTER;
@@ -403,9 +404,15 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       props.serverConfig?.providers ?? [],
       props.serverConfig?.usageLimitSources ?? [],
     );
+  // Fork: a pending reply to a Promachos bubble is sent with the text, so the commands that
+  // need a draft of only text do not run with one, as on web (toolboxmd/chromeria#1206).
+  const pendingReply = activePromachosReply(usePromachosReply(composerOwnerKey), {
+    editingQueuedRun: queuedEdit !== null,
+  });
+  const holdsOnlyText = draftAttachments.length === 0 && pendingReply === null;
   const draftRunsLocally = composerRunsDraftLocally({
     text: draftMessage,
-    holdsOnlyText: draftAttachments.length === 0,
+    holdsOnlyText,
     // A redirect's text answers its approval, so `/side` there is that text.
     sideChat: !props.redirectsApproval,
     usageLimits: usageLimitsOffered,
@@ -589,7 +596,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     // Sending now would leave a still-converting pasted image out of the turn, so wait for it.
     if (nativeImageSubmit.deferSend(followUp)) return;
     if (pendingPastedTextAttachmentCountRef.current > 0) return;
-    if (usageLimitsOffered && isUsageLimitsCommand(draftMessage) && draftAttachments.length === 0) {
+    if (usageLimitsOffered && isUsageLimitsCommand(draftMessage) && holdsOnlyText) {
       if (openUsageLimits()) onChangeDraftMessage("");
       return;
     }

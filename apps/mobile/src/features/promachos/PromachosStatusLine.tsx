@@ -17,7 +17,7 @@ import { cn } from "../../lib/cn";
 import { environmentThreadDetails } from "../../state/threads";
 import { ShimmeringWorkContent } from "../threads/thread-work-log";
 import { useOpenThreadLink } from "../threads/useOpenThreadLink";
-import { PromachosChatContext } from "./PromachosBubbles";
+import { PromachosChatContext } from "./PromachosChatContext";
 
 /** One line under the user's message while he works, naming his current step. */
 export function PromachosStatusLine(props: {

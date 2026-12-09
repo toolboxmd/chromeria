@@ -13578,5 +13578,7 @@
   "93ff7b4cde035335": "이 스레드에서 Wight 모드 대기 중",
   "1d659db6a6efa72d": "Wight 모드 켜짐",
   "ffa91e60b329298a": "유휴 시: 끔",
-  "dc47ce120d6d222b": "Promachos"
+  "dc47ce120d6d222b": "Promachos",
+  "e40f8ce5655dca01": ["답장 대상: ", ["quote"]],
+  "10f20fe7ed18a8e2": "답장 취소"
 }
