@@ -19,6 +19,8 @@ export const ServerProviderUsageWindow = Schema.Struct({
   providerIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   usedPercent: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
   resetsAt: Schema.optional(IsoDateTime),
+  /** True when the provider explicitly reported this bucket has not started yet (e.g. Unix epoch). */
+  unstarted: Schema.optional(Schema.Boolean),
   windowDurationMins: Schema.optional(NonNegativeInt),
 });
 export type ServerProviderUsageWindow = typeof ServerProviderUsageWindow.Type;
