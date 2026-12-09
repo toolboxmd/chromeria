@@ -13316,7 +13316,7 @@
   ],
   "355c1fda8a1cc178": "Impossible de mettre la tâche en file d’attente",
   "5ed58f4bd714f5b2": "La tâche n’a pas pu être enregistrée dans la boîte d’envoi.",
-  "c227022764b3467a": "Starting the conversation…",
+  "c227022764b3467a": "Démarrage de la conversation…",
   "e5a6480346fec1d3": "Choisissez une branche de base avant de créer un worktree.",
   "b36dbdd5a03a16ad": "Attendez la fin de l’import du contenu partagé.",
   "e6c73e602ae27cbf": "Ouvre le sélecteur de projet",
@@ -13330,16 +13330,16 @@
   "64338d507e708bef": "Le contenu partagé n’est plus dans la boîte de réception. Vous pouvez continuer à modifier ce brouillon de tâche.",
   "c5b11890aa7f406f": "Sur quoi travaille-t-on ?",
   "94b99087ba8d4d56": "Chaque dépôt part de sa propre branche par défaut",
-  "28f2abd3f0a994a1": "Start a conversation",
+  "28f2abd3f0a994a1": "Démarrer une conversation",
   "303c5ee43ac5ea76": [
-    "No model is available on ",
+    "Aucun modèle n’est encore disponible sur ",
     {
       "i": 1,
       "v": "v"
     },
-    " yet."
+    "."
   ],
-  "dc83586700311bc9": "Connect to an environment to start a conversation.",
+  "dc83586700311bc9": "Connectez-vous à un environnement pour démarrer une conversation.",
   "f684dce99bd1181e": [
     "Votre brouillon est enregistré sur cet appareil. ",
     {

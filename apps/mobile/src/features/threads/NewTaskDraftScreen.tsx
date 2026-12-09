@@ -4,6 +4,7 @@ import { DraftEnvironmentControl } from "./DraftEnvironmentControl";
 import { promachosPicksModel } from "@t3tools/client-runtime/promachos/start";
 import { PromachosDraftContext } from "../promachos/promachosDraft";
 import { usePromachosDraftModels } from "../promachos/promachosHome";
+import { resolvePromachosDraftPresentation } from "../promachos/promachosStartHome";
 import { NativeScrollEdgeEffectsContext } from "../../native/NativeScrollViewMarker";
 import { DraftThreadHeader } from "./DraftThreadHeader";
 import { useComposerAttachmentActions } from "../../state/use-composer-attachment-actions";
@@ -191,7 +192,25 @@ export function NewTaskDraftScreen(props: {
       ? { environmentId: selectedProject.environmentId, projectId: selectedProject.id }
       : null,
   );
-  const promachos = promachosModels !== null || promachosDraftRoute;
+  const { promachos, awaitingInitialProject: awaitingInitialPromachosProject } =
+    resolvePromachosDraftPresentation({
+      promachosModels,
+      promachosDraftRoute,
+      draftId: props.draftId,
+      requestedInitialProjectAvailable: Boolean(
+        props.initialProjectRef?.environmentId &&
+        props.initialProjectRef.projectId &&
+        projects.some(
+          (project) =>
+            project.environmentId === props.initialProjectRef?.environmentId &&
+            project.id === props.initialProjectRef?.projectId,
+        ),
+      ),
+      selectedProject: selectedProject
+        ? { environmentId: selectedProject.environmentId, projectId: selectedProject.id }
+        : null,
+      initialProjectRef: props.initialProjectRef,
+    });
   // selectedProject falls back to the environment's first project; remember only a chosen one.
   useRememberThreadProject(
     selectedProject &&
@@ -409,22 +428,26 @@ export function NewTaskDraftScreen(props: {
   const isImportingContext = flow.draftKey ? contextImports[flow.draftKey] === true : false;
   const isComposerInteractionLocked =
     isIncomingShareTransferPending || flow.submitting || isImportingContext;
+  const hasSelectedModel = flow.selectedModel !== null;
+  const autoFocusKey =
+    promachos &&
+    !awaitingInitialPromachosProject &&
+    isFocused &&
+    !isComposerInteractionLocked &&
+    flow.draftKey !== null
+      ? `${flow.draftKey}:${hasSelectedModel ? "ready" : "fallback"}`
+      : null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the composer once when opening a fresh Promachos conversation draft
   useEffect(() => {
-    if (
-      !promachos ||
-      !isFocused ||
-      !flow.selectedModel ||
-      isComposerInteractionLocked ||
-      !flow.draftKey ||
-      autoFocusedDraftKeyRef.current === flow.draftKey
-    ) {
-      return;
-    }
-    autoFocusedDraftKeyRef.current = flow.draftKey;
-    const frame = requestAnimationFrame(() => promptInputRef.current?.focus());
+    if (autoFocusKey === null || autoFocusedDraftKeyRef.current === autoFocusKey) return;
+    const frame = requestAnimationFrame(() => {
+      const editor = promptInputRef.current;
+      if (!editor) return;
+      autoFocusedDraftKeyRef.current = autoFocusKey;
+      editor.focus();
+    });
     return () => cancelAnimationFrame(frame);
-  }, [flow.draftKey, flow.selectedModel, isComposerInteractionLocked, isFocused, promachos]);
+  }, [autoFocusKey]);
   const { environments, selectedEnvironmentId, switchEnvironment, switchingToEnvironmentId } = flow;
   const cycleEnvironment = () => {
     if (isComposerInteractionLocked) return true;
@@ -783,16 +806,7 @@ export function NewTaskDraftScreen(props: {
 
   // Keep the current surface until the local draft selection is ready. Publishing
   // an empty loading surface here flashes between two already-cached threads.
-  if (!selectedProject) return null;
-  if (
-    promachosDraftRoute &&
-    !props.draftId &&
-    requestedInitialProjectAvailable &&
-    (selectedProject.environmentId !== props.initialProjectRef?.environmentId ||
-      selectedProject.id !== props.initialProjectRef?.projectId)
-  ) {
-    return null;
-  }
+  if (!selectedProject || awaitingInitialPromachosProject) return null;
 
   const setupBlockReason =
     isIncomingShareReady && !isImportingShare
@@ -1145,6 +1159,7 @@ export function NewTaskDraftScreen(props: {
               )}
             </Text>
             <ComposerEditor
+              ref={promptInputRef}
               draftKey={flow.draftKey}
               value={flow.prompt}
               onChangeText={flow.setPrompt}

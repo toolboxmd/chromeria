@@ -7,13 +7,15 @@ import { useUniwindTheme } from "../../lib/useUniwindTheme";
 
 const TOP_STOPS = [
   { offset: "0%", opacity: 1 },
-  { offset: "55%", opacity: 0.82 },
+  { offset: "68%", opacity: 0.92 },
+  { offset: "86%", opacity: 0.45 },
   { offset: "100%", opacity: 0 },
 ] as const;
 
 const BOTTOM_STOPS = [
   { offset: "0%", opacity: 0 },
-  { offset: "45%", opacity: 0.82 },
+  { offset: "22%", opacity: 0.45 },
+  { offset: "45%", opacity: 0.88 },
   { offset: "100%", opacity: 1 },
 ] as const;
 
@@ -28,7 +30,7 @@ export function PromachosScrollEdgeFade(props: {
   readonly offset?: number;
 }) {
   const theme = useUniwindTheme();
-  const gradientId = useId();
+  const gradientId = `promachos-scroll-edge-fade-${useId().replaceAll(":", "")}`;
   if (props.height <= 0) return null;
   const color = String(theme[props.surface === "drawer" ? "--color-drawer" : "--color-screen"]);
   const offset = props.offset ?? 0;

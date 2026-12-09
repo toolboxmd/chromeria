@@ -14288,7 +14288,7 @@
   ],
   "355c1fda8a1cc178": "Nie udało się dodać zadania do kolejki",
   "5ed58f4bd714f5b2": "Nie udało się zapisać zadania do skrzynki nadawczej.",
-  "c227022764b3467a": "Starting the conversation…",
+  "c227022764b3467a": "Rozpoczynanie rozmowy…",
   "e5a6480346fec1d3": "Wybierz gałąź bazową przed utworzeniem worktree.",
   "b36dbdd5a03a16ad": "Poczekaj, aż zakończy się importowanie udostępnionej treści.",
   "e6c73e602ae27cbf": "Otwiera selektor projektów",
@@ -14302,16 +14302,16 @@
   "64338d507e708bef": "Udostępniona treść nie znajduje się już w skrzynce odbiorczej. Możesz kontynuować edytowanie tego szkicu zadania.",
   "c5b11890aa7f406f": "Nad czym mamy pracować?",
   "94b99087ba8d4d56": "Każde repozytorium zaczyna od własnej domyślnej gałęzi",
-  "28f2abd3f0a994a1": "Start a conversation",
+  "28f2abd3f0a994a1": "Rozpocznij rozmowę",
   "303c5ee43ac5ea76": [
-    "No model is available on ",
+    "Na ",
     {
       "i": 1,
       "v": "v"
     },
-    " yet."
+    " nie ma jeszcze dostępnego modelu."
   ],
-  "dc83586700311bc9": "Connect to an environment to start a conversation.",
+  "dc83586700311bc9": "Połącz się ze środowiskiem, aby rozpocząć rozmowę.",
   "f684dce99bd1181e": [
     "Twój szkic jest zapisany na tym urządzeniu. ",
     {

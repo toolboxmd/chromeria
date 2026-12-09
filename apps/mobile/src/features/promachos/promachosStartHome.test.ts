@@ -1,7 +1,7 @@
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { selectPromachosStartHome } from "./promachosStartHome";
+import { resolvePromachosDraftPresentation, selectPromachosStartHome } from "./promachosStartHome";
 
 describe("selectPromachosStartHome", () => {
   const offlineHome = {
@@ -25,5 +25,61 @@ describe("selectPromachosStartHome", () => {
 
   it("returns null when no homes exist", () => {
     expect(selectPromachosStartHome([], [connectedHome.environmentId])).toBeNull();
+  });
+});
+
+describe("resolvePromachosDraftPresentation", () => {
+  const homeProject = {
+    environmentId: EnvironmentId.make("env-1"),
+    projectId: ProjectId.make("proj-home"),
+  };
+  const otherProject = {
+    environmentId: EnvironmentId.make("env-1"),
+    projectId: ProjectId.make("proj-other"),
+  };
+
+  it("treats a reopened saved Promachos draft as an ordinary thread once home is cleared or changed", () => {
+    expect(
+      resolvePromachosDraftPresentation({
+        promachosModels: null,
+        promachosDraftRoute: true,
+        draftId: "new-task:saved-1",
+        requestedInitialProjectAvailable: false,
+        selectedProject: otherProject,
+        initialProjectRef: undefined,
+      }),
+    ).toEqual({ promachos: false, awaitingInitialProject: false });
+  });
+
+  it("waits when a fresh Promachos draft route has not yet switched from a fallback project", () => {
+    expect(
+      resolvePromachosDraftPresentation({
+        promachosModels: null,
+        promachosDraftRoute: true,
+        draftId: undefined,
+        requestedInitialProjectAvailable: true,
+        selectedProject: otherProject,
+        initialProjectRef: {
+          environmentId: String(homeProject.environmentId),
+          projectId: String(homeProject.projectId),
+        },
+      }),
+    ).toEqual({ promachos: false, awaitingInitialProject: true });
+  });
+
+  it("renders as Promachos once the resolved project is in Promachos home", () => {
+    expect(
+      resolvePromachosDraftPresentation({
+        promachosModels: [],
+        promachosDraftRoute: true,
+        draftId: undefined,
+        requestedInitialProjectAvailable: true,
+        selectedProject: homeProject,
+        initialProjectRef: {
+          environmentId: String(homeProject.environmentId),
+          projectId: String(homeProject.projectId),
+        },
+      }),
+    ).toEqual({ promachos: true, awaitingInitialProject: false });
   });
 });

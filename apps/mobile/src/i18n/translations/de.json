@@ -13291,7 +13291,7 @@
   ],
   "355c1fda8a1cc178": "Aufgabe konnte nicht eingereiht werden",
   "5ed58f4bd714f5b2": "Die Aufgabe konnte nicht im Postausgang gespeichert werden.",
-  "c227022764b3467a": "Starting the conversation…",
+  "c227022764b3467a": "Unterhaltung wird gestartet…",
   "e5a6480346fec1d3": "Wähle einen Basis-Branch, bevor du einen Worktree erstellst.",
   "b36dbdd5a03a16ad": "Warte, bis der Import der geteilten Inhalte abgeschlossen ist.",
   "e6c73e602ae27cbf": "Öffnet die Projektauswahl",
@@ -13305,16 +13305,16 @@
   "64338d507e708bef": "Die geteilten Inhalte sind nicht mehr im Posteingang. Du kannst diesen Aufgabenentwurf weiter bearbeiten.",
   "c5b11890aa7f406f": "Woran sollen wir arbeiten?",
   "94b99087ba8d4d56": "Jedes Repository startet von seinem eigenen Standard-Branch",
-  "28f2abd3f0a994a1": "Start a conversation",
+  "28f2abd3f0a994a1": "Unterhaltung starten",
   "303c5ee43ac5ea76": [
-    "No model is available on ",
+    "Auf ",
     {
       "i": 1,
       "v": "v"
     },
-    " yet."
+    " ist noch kein Modell verfügbar."
   ],
-  "dc83586700311bc9": "Connect to an environment to start a conversation.",
+  "dc83586700311bc9": "Verbinde dich mit einer Umgebung, um eine Unterhaltung zu starten.",
   "f684dce99bd1181e": [
     "Dein Entwurf ist auf diesem Gerät gespeichert. ",
     {

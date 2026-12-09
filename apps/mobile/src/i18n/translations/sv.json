@@ -13153,7 +13153,7 @@
   ],
   "355c1fda8a1cc178": "Kunde inte köa uppgiften",
   "5ed58f4bd714f5b2": "Uppgiften kunde inte sparas i utkorgen.",
-  "c227022764b3467a": "Starting the conversation…",
+  "c227022764b3467a": "Startar konversationen…",
   "e5a6480346fec1d3": "Välj en basgren innan du skapar en worktree.",
   "b36dbdd5a03a16ad": "Vänta tills det delade innehållet har importerats.",
   "e6c73e602ae27cbf": "Öppnar projektväljaren",
@@ -13167,16 +13167,16 @@
   "64338d507e708bef": "Det delade innehållet finns inte längre i inkorgen. Du kan fortsätta redigera utkastet till uppgiften.",
   "c5b11890aa7f406f": "Vad ska vi jobba med?",
   "94b99087ba8d4d56": "Varje repo utgår från sin egen standardgren",
-  "28f2abd3f0a994a1": "Start a conversation",
+  "28f2abd3f0a994a1": "Starta en konversation",
   "303c5ee43ac5ea76": [
-    "No model is available on ",
+    "Ingen modell är tillgänglig på ",
     {
       "i": 1,
       "v": "v"
     },
-    " yet."
+    " ännu."
   ],
-  "dc83586700311bc9": "Connect to an environment to start a conversation.",
+  "dc83586700311bc9": "Anslut till en miljö för att starta en konversation.",
   "f684dce99bd1181e": [
     "Ditt utkast är sparat på den här enheten. ",
     {

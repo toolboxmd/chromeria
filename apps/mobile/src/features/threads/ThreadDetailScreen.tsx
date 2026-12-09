@@ -282,7 +282,7 @@ import {
   setPromachosReply,
   usePromachosReply,
 } from "../promachos/promachosReply";
-import { usePromachosChatModels } from "../promachos/promachosHome";
+import { usePromachosChatModels, usePromachosDraftModels } from "../promachos/promachosHome";
 
 export interface ThreadDetailScreenProps {
   readonly draftMode?: {
@@ -592,11 +592,13 @@ function ThreadDetailBody(
   const openLinkedThread = useOpenLinkedThread();
   const openLinkedRead = useOpenLinkedThreadRead();
   const openInspector = useOpenThreadInspector();
-  const promachosChat =
-    usePromachosChatModels({
-      environmentId: props.environmentId,
-      projectId: props.selectedThread.projectId,
-    }) !== null;
+  const promachosProject = {
+    environmentId: props.environmentId,
+    projectId: props.selectedThread.projectId,
+  };
+  const promachosChatModels = usePromachosChatModels(promachosProject);
+  const promachosDraftModels = usePromachosDraftModels(promachosProject);
+  const promachosChat = (props.draftMode ? promachosDraftModels : promachosChatModels) !== null;
   const promachosCardVariables = useMemo(
     () =>
       promachosChat
@@ -2040,7 +2042,7 @@ function ThreadDetailBody(
           {promachosChat && Platform.OS === "ios" ? (
             <PromachosScrollEdgeFade
               edge="top"
-              height={navigationHeaderHeight > 0 ? navigationHeaderHeight + 24 : 0}
+              height={navigationHeaderHeight > 0 ? navigationHeaderHeight + 36 : 0}
             />
           ) : null}
         </View>
@@ -2120,7 +2122,7 @@ function ThreadDetailBody(
               {promachosChat && Platform.OS === "ios" && !questionInFlow && !composerSlotHidden ? (
                 <PromachosScrollEdgeFade
                   edge="bottom"
-                  height={estimatedOverlayHeight + controlInsets.bottom + 24}
+                  height={estimatedOverlayHeight + controlInsets.bottom + 36}
                   offset={-controlInsets.bottom}
                 />
               ) : null}

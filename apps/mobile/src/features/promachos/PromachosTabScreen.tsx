@@ -64,7 +64,9 @@ import {
 import { THREAD_LIST_V2_SETTLED_PAGE_COUNT } from "../threads/threadListV2";
 import { useThreadListNow } from "../threads/use-thread-list-now";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
+import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";
 import { useWorkspaceTabControls } from "../layout/workspace/WorkspaceTabsContext";
+import { useDeviceType } from "../../native/native-layout-metrics";
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 import { PromachosConversationRow } from "./PromachosConversationRow";
 import { PromachosConversationSwipe } from "./PromachosConversationSwipe";
@@ -85,7 +87,11 @@ export function PromachosTabScreen() {
   const bottomClearance = useWorkspaceTabControls()?.bottomClearance ?? 0;
   const headerOverlap = useBarOverlap();
   const { layout } = useAdaptiveWorkspaceLayout();
-  const edgeFadeSurface = layout.usesSplitView ? "drawer" : "screen";
+  const deviceType = useDeviceType();
+  const sidebarTabs = useSidebarWorkspaceTabs();
+  // Match WorkspaceRootScreen's surface selection so split sidebars with a toolbar use bg-screen.
+  const sidebarPicker = sidebarTabs === "picker" || (deviceType === "pad" && layout.usesSplitView);
+  const edgeFadeSurface = sidebarPicker ? "drawer" : "screen";
   return (
     <View className="flex-1">
       <ScrollView
@@ -110,18 +116,18 @@ export function PromachosTabScreen() {
         )}
       </ScrollView>
       {Platform.OS === "ios" ? (
-        <>
-          <PromachosScrollEdgeFade
-            edge="top"
-            height={headerOverlap > 0 ? headerOverlap + 20 : 0}
-            surface={edgeFadeSurface}
-          />
-          <PromachosScrollEdgeFade
-            edge="bottom"
-            height={bottomClearance > 0 ? bottomClearance + 24 : 0}
-            surface={edgeFadeSurface}
-          />
-        </>
+        <PromachosScrollEdgeFade
+          edge="top"
+          height={headerOverlap > 0 ? headerOverlap + 28 : 0}
+          surface={edgeFadeSurface}
+        />
+      ) : null}
+      {bottomClearance > 0 ? (
+        <PromachosScrollEdgeFade
+          edge="bottom"
+          height={bottomClearance + 24}
+          surface={edgeFadeSurface}
+        />
       ) : null}
     </View>
   );
