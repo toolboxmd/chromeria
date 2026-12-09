@@ -290,7 +290,9 @@ export function partitionThreadList<T extends PartitionableThread>(
         : sortActiveThreadsByOrderKey(active, input.threadSortOrder),
   );
   const workingThreads = adjacentGroupMembers(sortWorkingThreadsBySend(working));
-  const promachosThreads = sortActiveThreadsByOrderKey(promachos, input.threadSortOrder);
+  const promachosThreads = adjacentGroupMembers(
+    sortActiveThreadsByOrderKey(promachos, input.threadSortOrder),
+  );
   const snoozedThreads = adjacentGroupMembers(sortSnoozedThreads(snoozed));
   // Settled stays in settled order: the shelf pages by thread, then gathers each page's groups.
   const settledThreads = (input.sortSettled ?? sortSettledThreads)(settled);

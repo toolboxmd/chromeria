@@ -1527,27 +1527,24 @@ const make = Effect.gen(function* () {
       run.outputSchema !== undefined &&
       run.output === undefined;
     // Send now cancels a queued run and moves its message into the running turn, which then
-    // answers for it, so the wait follows that run.
-    const requested =
-      input.runId === undefined
-        ? undefined
-        : (yield* getProjectThreadRecords(input, ["runs"], {
-            runIds: [input.runId],
-          })).runs.find((run) => run.id === input.runId);
-    const movedTo =
-      requested?.status === "cancelled"
-        ? (yield* getProjectThreadRecords(input, ["messages"], {
-            messageIds: [requested.userMessageId],
-          })).messages?.find((message) => message.id === requested.userMessageId)?.runId
-        : undefined;
+    // answers for it, so the wait follows that run, also when the move lands mid-wait.
+    let steeredIntoRunId: RunId | undefined;
+    const readRuns = Effect.gen(function* () {
+      const { runs } = yield* getProjectThreadRecords(input, ["runs"]);
+      if (steeredIntoRunId !== undefined || input.runId === undefined) return runs;
+      const requested = runs.find((run) => run.id === input.runId);
+      if (requested?.status !== "cancelled") return runs;
+      const movedTo = (yield* getProjectThreadRecords(input, ["messages"], {
+        messageIds: [requested.userMessageId],
+      })).messages?.find((message) => message.id === requested.userMessageId)?.runId;
+      if (movedTo != null && movedTo !== requested.id) steeredIntoRunId = movedTo;
+      return runs;
+    });
     return yield* waitForRecovery<ThreadManagementError>(
       {
         ...input,
-        ...(movedTo == null || movedTo === requested?.id ? {} : { runId: movedTo }),
         ...(input.untilDelegatedWorkSettled === true ? { result: delegatedWorkResult } : {}),
-        readRuns: getProjectThreadRecords(input, ["runs"]).pipe(
-          Effect.map((records) => records.runs),
-        ),
+        readRuns,
         // Matches thread lists: a held queued run is not the thread's latest (pingdotgg/t3code#46107).
         latest: (runs) => latestUnheldRun(runs) ?? undefined,
         events: Stream.mergeAll(
@@ -1586,10 +1583,12 @@ const make = Effect.gen(function* () {
         latest: (runs, run) =>
           latestRestartContinuation(
             runs,
-            input.runId === undefined && run.status === "cancelled"
-              ? (latestUnheldRun(runs.filter((candidate) => candidate.ordinal <= run.ordinal)) ??
+            run.id === input.runId && steeredIntoRunId !== undefined
+              ? (runs.find((candidate) => candidate.id === steeredIntoRunId) ?? run)
+              : input.runId === undefined && run.status === "cancelled"
+                ? (latestUnheldRun(runs.filter((candidate) => candidate.ordinal <= run.ordinal)) ??
                   run)
-              : run,
+                : run,
           ),
         // A completed run that still owes its requested output waits like a pending continuation;
         // its run.output-submitted event re-evaluates the wait.

@@ -116,6 +116,8 @@ const decodeCommand = Schema.decodeUnknownEffect(OrchestrationV2Command);
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box", { runScopedThreadWait: true });
+/** The box on a version whose thread waits name the thread's latest answer, whoever sent it. */
+const olderBox = descriptorOf("environment-box", "Box");
 const boxProject = ProjectId.make("project:box");
 const instanceId = ProviderInstanceId.make("codex");
 const driver = ProviderDriverKind.make("codex");
@@ -4551,69 +4553,104 @@ it.effect.each([false, true])(
     ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
-it.effect("a task whose thread there waits on its own task ends with the answer after it", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
-      const legacyThread = ThreadId.make("legacy-nested-thread");
-      yield* Ref.set(thread.launched, legacyThread);
-      const recorded = yield* a.orchestrator.dispatch({
-        type: "delegated_task.remote.request",
-        commandId: CommandId.make("legacy-nested-import"),
-        parentThreadId,
-        parentRunId,
-        parentNodeId: parentRootNode,
-        task: "Imported nested remote work",
-        driver: ProviderDriverKind.make("remote"),
-        remoteChild: {
-          environmentId: box.environmentId,
-          threadId: legacyThread,
-          runId: boxRunId,
-          label: "Box",
-        },
-      });
-      const created = recorded.storedEvents.find(
-        (stored) => stored.event.type === "subagent.updated",
-      );
-      if (created?.event.type !== "subagent.updated")
-        return yield* Effect.die("Expected legacy task");
-      const delegated = { taskId: created.event.payload.id };
-      yield* a.remote.start();
+// A box without `runScopedThreadWait` names the thread's latest answer, here a follow-up's run,
+// so a task sharing the thread with that follow-up keeps its own run's answer.
+it.effect.each([
+  {
+    box: "a current",
+    peer: box,
+    result: "The review found two issues; both are fixed.",
+    executedModel: null,
+  },
+  {
+    box: "an older",
+    peer: olderBox,
+    result:
+      "Requested model gpt-5.4; the provider reported running gpt-5.4-mini.\n\nStarted a review; I will answer when it reports.",
+    executedModel: "gpt-5.4-mini",
+  },
+])(
+  "a task whose thread there waits on its own task ends with $box box's answer",
+  ({ peer, result, executedModel }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        const legacyThread = ThreadId.make("legacy-nested-thread");
+        yield* Ref.set(thread.launched, legacyThread);
+        const recorded = yield* a.orchestrator.dispatch({
+          type: "delegated_task.remote.request",
+          commandId: CommandId.make("legacy-nested-import"),
+          parentThreadId,
+          parentRunId,
+          parentNodeId: parentRootNode,
+          task: "Imported nested remote work",
+          driver: ProviderDriverKind.make("remote"),
+          remoteChild: {
+            environmentId: box.environmentId,
+            threadId: legacyThread,
+            runId: boxRunId,
+            label: "Box",
+          },
+        });
+        const created = recorded.storedEvents.find(
+          (stored) => stored.event.type === "subagent.updated",
+        );
+        if (created?.event.type !== "subagent.updated")
+          return yield* Effect.die("Expected legacy task");
+        const delegated = { taskId: created.event.payload.id };
+        // A follow-up shares the thread there.
+        yield* a.orchestrator.dispatch({
+          type: "delegated_task.remote.request",
+          commandId: CommandId.make("legacy-nested-follow-up"),
+          parentThreadId,
+          parentRunId,
+          parentNodeId: parentRootNode,
+          task: "Imported follow-up",
+          driver: ProviderDriverKind.make("remote"),
+          remoteChild: {
+            environmentId: box.environmentId,
+            threadId: legacyThread,
+            runId: boxLaterRunId,
+            label: "Box",
+          },
+        });
+        yield* Ref.set(b.descriptor, peer);
+        yield* a.remote.start();
 
-      // The task's run there ends after delegating a review of its own.
-      yield* Ref.set(thread.executedModel, "gpt-5.4-mini");
-      yield* Ref.set(thread.nested, true);
-      yield* Ref.set(thread.reply, "Started a review; I will answer when it reports.");
-      yield* Ref.set(thread.status, "completed");
-      yield* Deferred.succeed(thread.finished, undefined);
-      const first = yield* Effect.raceFirst(
-        Deferred.await(thread.nestedWaiting).pipe(Effect.as("waiting there" as const)),
-        taskResult(a, delegated.taskId).pipe(Effect.as("completed here" as const)),
-      );
-      expect(first).toBe("waiting there");
+        // The task's run there ends after delegating a review of its own.
+        yield* Ref.set(thread.executedModel, "gpt-5.4-mini");
+        yield* Ref.set(thread.nested, true);
+        yield* Ref.set(thread.reply, "Started a review; I will answer when it reports.");
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+        const first = yield* Effect.raceFirst(
+          Deferred.await(thread.nestedWaiting).pipe(Effect.as("waiting there" as const)),
+          taskResult(a, delegated.taskId).pipe(Effect.as("completed here" as const)),
+        );
+        expect(first).toBe("waiting there");
 
-      // The review reports and wakes the thread there, whose next run answers.
-      yield* Ref.set(thread.laterReply, "The review found two issues; both are fixed.");
-      yield* Deferred.succeed(thread.nestedSettled, undefined);
-      expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
-        status: "completed",
-        result: "The review found two issues; both are fixed.",
-      });
-      const status = yield* a.call("task_status", { taskId: delegated.taskId });
-      expect(status.structuredContent).toMatchObject({
-        status: "completed",
-        executedModel: null,
-      });
-    }),
-  ).pipe(Effect.provide(layerLoopbackServerTest)),
+        // The review reports and wakes the thread there, whose next run answers.
+        yield* Ref.set(thread.laterReply, "The review found two issues; both are fixed.");
+        yield* Deferred.succeed(thread.nestedSettled, undefined);
+        expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
+          status: "completed",
+          result,
+        });
+        const status = yield* a.call("task_status", { taskId: delegated.taskId });
+        expect(status.structuredContent).toMatchObject({
+          status: "completed",
+          executedModel,
+        });
+      }),
+    ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
 it.effect.each([
