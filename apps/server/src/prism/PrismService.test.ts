@@ -2422,6 +2422,48 @@ describe("PrismService instance fallbacks", () => {
             instanceId: claude2,
             model: "fable",
           });
+
+          // Case 5: available backup with status "error" refreshes during validate into a ready
+          // snapshot with a 100% exhausted usage window -> skip B, select C.
+          const availableErrorBackup: ServerProvider = {
+            ...healthyExactBackup,
+            availability: "available",
+            status: "error",
+          };
+          dynamicProviders = [customPrimary, availableErrorBackup, exactCustomBackup];
+          const refreshedFromError = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, exhaustedExactBackup, exactCustomBackup];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(refreshedFromError.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
+
+          // Case 6: unavailable backup is removed from registry before post-validation read -> skip B, select C.
+          dynamicProviders = [customPrimary, staleUnavailableBackup, exactCustomBackup];
+          const removedDuringValidate = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, exactCustomBackup];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(removedDuringValidate.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
         }).pipe(
           Effect.provide(
             Prism.layer.pipe(

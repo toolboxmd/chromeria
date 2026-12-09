@@ -500,26 +500,31 @@ const make = Effect.gen(function* () {
             continue;
           }
           let refreshedProvider: ServerProvider | undefined;
-          if (rechecking) {
+          if (input.validate !== undefined) {
             providers = yield* registry.getProviders;
             refreshedProvider = providers.find((p) => p.instanceId === validated.instanceId);
+            if (refreshedProvider === undefined) {
+              skip(attempt, "provider is not configured");
+              continue;
+            }
           }
-          const advertisedModel = rechecking
-            ? findProviderModel(
-                refreshedProvider,
-                exactSlugOnly ? attempt.model : validated.model,
-                { exactSlugOnly },
-              )
-            : model;
+          const advertisedModel =
+            refreshedProvider !== undefined
+              ? findProviderModel(
+                  refreshedProvider,
+                  exactSlugOnly ? attempt.model : validated.model,
+                  { exactSlugOnly },
+                )
+              : model;
           if (
             exactSlugOnly &&
             (validated.model !== attempt.model ||
-              (rechecking && refreshedProvider !== undefined && advertisedModel === undefined))
+              (refreshedProvider !== undefined && advertisedModel === undefined))
           ) {
             skip(attempt, "model is not advertised by the provider");
             continue;
           }
-          if (rechecking && refreshedProvider !== undefined) {
+          if (refreshedProvider !== undefined && refreshedProvider !== provider) {
             const refreshedBlock = usageBlock(
               refreshedProvider,
               failures,
