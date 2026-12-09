@@ -57,7 +57,10 @@ export function limitRestarted(
   const started = (resetsAt: string | undefined, minutes: number | undefined) =>
     Date.parse(resetsAt ?? "") - (minutes ?? Number.NaN) * 60_000;
   const suspects = (provider?.usageLimits?.windows ?? []).filter(
-    (window) => !(started(failure.reset_at, window.windowDurationMins) > failedAt),
+    (window) =>
+      // A bucket the provider explicitly reported as unstarted cannot hold a prior limit.
+      !(window.unstarted === true && window.resetsAt === undefined && window.usedPercent === 0) &&
+      !(started(failure.reset_at, window.windowDurationMins) > failedAt),
   );
   return (
     suspects.length > 0 &&

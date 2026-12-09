@@ -90,6 +90,7 @@ function antigravityUsageOutputToLimits(
       const window = WINDOWS[bucket.window ?? ""];
       const reset = DateTime.make(bucket.reset_time ?? "");
       // An untouched bucket reports the Unix epoch: its window has not started.
+      const unstarted = Option.isSome(reset) && DateTime.toEpochMillis(reset.value) === 0;
       const resetsAt =
         Option.isSome(reset) && DateTime.toEpochMillis(reset.value) > 0
           ? DateTime.formatIso(reset.value)
@@ -100,6 +101,7 @@ function antigravityUsageOutputToLimits(
         label: `${group.name?.trim() || "Antigravity"} · ${window?.label ?? (bucket.name?.trim() || "Quota")}`,
         usedPercent: clampPercent((1 - fraction) * 100),
         ...(resetsAt ? { resetsAt } : {}),
+        ...(unstarted ? { unstarted: true } : {}),
         ...(window ? { windowDurationMins: window.mins } : {}),
       });
     }

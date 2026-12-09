@@ -126,6 +126,7 @@ describe("Antigravity usage limits", () => {
             kind: "session",
             label: "Claude and GPT models · 5-hour",
             usedPercent: 0,
+            unstarted: true,
             windowDurationMins: 300,
           },
         ]);

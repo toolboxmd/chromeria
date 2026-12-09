@@ -547,6 +547,43 @@ describe("Prism capacity from durable run failures", () => {
       released: true,
     },
     {
+      case: "releases a limit when a restarted weekly window has an unstarted sibling bucket",
+      windows: [
+        { ...weekly, resetsAt: "2026-10-15T10:30:00Z" },
+        { ...weekly, id: "untouched", usedPercent: 0, resetsAt: undefined, unstarted: true },
+      ],
+      released: true,
+    },
+    {
+      case: "holds a limit when a sparse session restart leaves a resetless zero weekly bucket",
+      windows: [
+        { ...weekly, usedPercent: 0, resetsAt: undefined },
+        { ...session, resetsAt: "2026-10-08T15:30:00Z" },
+      ],
+      released: false,
+    },
+    {
+      case: "holds a limit when a sibling weekly bucket has usage but no reset time",
+      windows: [
+        { ...weekly, resetsAt: "2026-10-15T10:30:00Z" },
+        {
+          ...weekly,
+          id: "active-without-reset",
+          usedPercent: 5,
+          resetsAt: undefined,
+          unstarted: true,
+        },
+      ],
+      released: false,
+    },
+    {
+      case: "holds a limit when only unstarted buckets have no reset time",
+      windows: [
+        { ...weekly, id: "untouched", usedPercent: 0, resetsAt: undefined, unstarted: true },
+      ],
+      released: false,
+    },
+    {
       case: "holds a limit whose weekly window still runs",
       windows: [weekly],
       released: false,

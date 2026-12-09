@@ -112,6 +112,7 @@ function usageWindowEquals(a: ServerProviderUsageWindow, b: ServerProviderUsageW
         a.providerIds.length === b.providerIds.length &&
         a.providerIds.every((id, index) => id === b.providerIds?.[index]))) &&
     a.resetsAt === b.resetsAt &&
+    a.unstarted === b.unstarted &&
     a.windowDurationMins === b.windowDurationMins
   );
 }
