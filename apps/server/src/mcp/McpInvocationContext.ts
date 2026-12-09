@@ -504,11 +504,12 @@ export const needsTurnItemsForSubagentConflict = (
           task.runId === undefined &&
           !(records.subagents ?? []).some(
             (entry) =>
-              String(entry.id) === task.taskId ||
-              entry.nativeTaskRef?.nativeId === task.taskId ||
-              (task.nativeItemId !== undefined &&
-                (String(entry.id) === task.nativeItemId ||
-                  entry.nativeTaskRef?.nativeId === task.nativeItemId)),
+              entry.runId !== null &&
+              (String(entry.id) === task.taskId ||
+                entry.nativeTaskRef?.nativeId === task.taskId ||
+                (task.nativeItemId !== undefined &&
+                  (String(entry.id) === task.nativeItemId ||
+                    entry.nativeTaskRef?.nativeId === task.nativeItemId))),
           ),
       ),
   );

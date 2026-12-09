@@ -12980,13 +12980,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Parent run ${command.parentRunId} is stopping.`,
       });
     }
-    const baseRemoteBackgroundRecords = yield* projectionStore
-      .getThreadRecords(command.parentThreadId, ["providerThreads", "subagents"])
-      .pipe(
-        Effect.mapError(
-          (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-        ),
-      );
+    const baseRemoteBackgroundRecords = {
+      providerThreads: (yield* projectionStore
+        .getThreadRecords(command.parentThreadId, ["providerThreads"])
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+          ),
+        )).providerThreads,
+      subagents: parentProjection.subagents,
+    };
     const remoteParentBackgroundRecords = needsTurnItemsForSubagentConflict(
       parentRun.providerInstanceId,
       baseRemoteBackgroundRecords,

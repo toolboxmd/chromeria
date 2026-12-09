@@ -127,11 +127,11 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Layer from "effect/Layer";
-import type * as SqlClient from "effect/sql/SqlClient";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -1849,22 +1849,45 @@ const make = Effect.gen(function* () {
   // Returns the parentRun to use for worker purpose admission: if another run's live background
   // subagent shares this provider session alongside an active run, ownership is ambiguous and
   // implicit inheritance from the active run is refused.
+  const sqlOption = yield* Effect.serviceOption(SqlClient.SqlClient);
   const purposeParentRunForWorker = Effect.fn("OrchestratorMcpService.purposeParentRunForWorker")(
     function* (
       scope: McpInvocationScope,
       threadId: ThreadId,
       parentRun: OrchestrationV2Run,
     ): Effect.fn.Return<Pick<OrchestrationV2Run, "id" | "purpose">, OrchestratorMcpFailure> {
-      const base = yield* loadThreadRecords(threadId, ["providerThreads", "subagents"]);
-      const records = needsTurnItemsForSubagentConflict(scope.thread?.providerInstanceId, base)
-        ? {
-            ...base,
-            turnItems: (yield* loadThreadRecords(threadId, ["turnItems"])).turnItems,
-          }
-        : base;
-      if (
-        !hasConflictingBackgroundSubagent(scope.thread?.providerInstanceId, parentRun.id, records)
-      ) {
+      const providerInstanceId = scope.thread?.providerInstanceId;
+      const { providerThreads } = yield* loadThreadRecords(threadId, ["providerThreads"]);
+      const hasProviderPendingSubagent = (providerThreads ?? []).some(
+        (pt) =>
+          pt.providerInstanceId === providerInstanceId &&
+          (pt.pendingBackgroundTasks ?? []).some((task) => task.kind === "subagent"),
+      );
+      let conflicting = false;
+      if (!hasProviderPendingSubagent && Option.isSome(sqlOption)) {
+        const rows = yield* sqlOption.value`
+          SELECT 1
+          FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ${threadId}
+            AND status IN ('pending', 'running', 'waiting')
+            AND origin = 'provider_native'
+            AND provider_instance_id = ${providerInstanceId ?? ""}
+            AND (run_id IS NULL OR run_id != ${parentRun.id})
+          LIMIT 1
+        `.pipe(Effect.mapError((cause) => failure("orchestration_error", errorMessage(cause))));
+        conflicting = rows.length > 0;
+      } else {
+        const { subagents } = yield* loadThreadRecords(threadId, ["subagents"]);
+        const base = { providerThreads, subagents };
+        const records = needsTurnItemsForSubagentConflict(providerInstanceId, base)
+          ? {
+              ...base,
+              turnItems: (yield* loadThreadRecords(threadId, ["turnItems"])).turnItems,
+            }
+          : base;
+        conflicting = hasConflictingBackgroundSubagent(providerInstanceId, parentRun.id, records);
+      }
+      if (!conflicting) {
         return parentRun;
       }
       return {
@@ -3182,7 +3205,7 @@ const make = Effect.gen(function* () {
             : readRunGroup(scope, groupId, members);
         }
         const { parent } = yield* loadThreadCaller(callerScope, "delegate_task");
-        const parentRun = ThreadManagementService.latestActiveRun(parent);
+        const parentRun = yield* resolveParentRun(scope, parent);
         if (
           parentRun === undefined ||
           parentRun.rootNodeId === null ||
@@ -4349,11 +4372,10 @@ const make = Effect.gen(function* () {
           const { parent } = yield* loadThreadCaller(callerScope, "delegate_task");
           const parentRun = yield* resolveParentRun(scope, parent);
           if (parentRun !== undefined) {
-            const purposeParentRun = yield* purposeParentRunForWorker(
-              scope,
-              parent.thread.id,
-              parentRun,
-            );
+            const purposeParentRun =
+              input.purposeIntent?.intent.type === "reference"
+                ? parentRun
+                : yield* purposeParentRunForWorker(scope, parent.thread.id, parentRun);
             yield* resolveDelegatedPurposeIntent({
               intent: input.purposeIntent,
               selection: parent.thread.purposeSelection,
@@ -4428,11 +4450,10 @@ const make = Effect.gen(function* () {
       if (prismRole === undefined)
         return yield* failure("invalid_request", PRISM_DELEGATE_ROLE_ERROR);
       if (prismRole === "worker" && !isRetryOfAcceptedDelegation) {
-        const purposeParentRun = yield* purposeParentRunForWorker(
-          scope,
-          parent.thread.id,
-          parentRun,
-        );
+        const purposeParentRun =
+          input.purposeIntent?.intent.type === "reference"
+            ? parentRun
+            : yield* purposeParentRunForWorker(scope, parent.thread.id, parentRun);
         yield* resolveDelegatedPurposeIntent({
           intent: input.purposeIntent,
           selection: parent.thread.purposeSelection,

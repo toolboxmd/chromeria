@@ -380,7 +380,11 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-    const parent = McpInvocationContext.needsTurnItemsForSubagentConflict(
+    let parent: typeof parentBase & {
+      readonly turnItems?: ReadonlyArray<
+        Pick<import("@t3tools/contracts").OrchestrationV2TurnItem, "id" | "runId" | "nativeItemRef">
+      >;
+    } = McpInvocationContext.needsTurnItemsForSubagentConflict(
       scope.thread.providerInstanceId,
       parentBase,
     )
@@ -434,10 +438,11 @@ const make = Effect.gen(function* () {
                 }),
             ),
           );
+        parent = { ...parent, turnItems };
         bgRunId = McpInvocationContext.callingRunIdForShell(
           shell,
           scope.thread.providerInstanceId,
-          { ...parent, turnItems },
+          parent,
         );
       }
       parentRun =
@@ -646,7 +651,14 @@ const make = Effect.gen(function* () {
               }),
           ),
         );
-      const parent = McpInvocationContext.needsTurnItemsForSubagentConflict(
+      let parent: typeof parentBase & {
+        readonly turnItems?: ReadonlyArray<
+          Pick<
+            import("@t3tools/contracts").OrchestrationV2TurnItem,
+            "id" | "runId" | "nativeItemRef"
+          >
+        >;
+      } = McpInvocationContext.needsTurnItemsForSubagentConflict(
         scope.thread.providerInstanceId,
         parentBase,
       )
@@ -700,10 +712,11 @@ const make = Effect.gen(function* () {
                   }),
               ),
             );
+          parent = { ...parent, turnItems };
           bgRunId = McpInvocationContext.callingRunIdForShell(
             shell,
             scope.thread.providerInstanceId,
-            { ...parent, turnItems },
+            parent,
           );
         }
         parentRun =
