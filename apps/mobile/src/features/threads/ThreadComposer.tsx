@@ -147,7 +147,11 @@ import {
 } from "./use-thread-settings-sheet-presentation";
 import { promachosPicksModel } from "@t3tools/client-runtime/promachos/start";
 import { usePromachosChatModels, usePromachosDraftModels } from "../promachos/promachosHome";
-import { activePromachosReply, usePromachosReply } from "../promachos/promachosReply";
+import {
+  activePromachosReply,
+  pendingPromachosReply,
+  usePromachosReply,
+} from "../promachos/promachosReply";
 import { PromachosDictationBar } from "../promachos/PromachosDictationBar";
 import {
   PROMACHOS_DICTATION_AUTO_SEND_IDLE,
@@ -324,6 +328,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const [isFocused, setIsFocused] = useState(false);
   const pendingPastedTextAttachmentCountRef = useRef(0);
   const pendingNativeImagePasteCountRef = useRef(0);
+  const pendingNativeImagesRef = useRef(0);
   const [pendingNativeImageCount, setPendingNativeImageCount] = useState(0);
   const [pendingPastedTextAttachmentCount, setPendingPastedTextAttachmentCount] = useState(0);
   const settingsRoutePresentedRef = useRef(false);
@@ -615,6 +620,12 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     : PROMACHOS_DICTATION_BAR_HEIGHT_REGULAR;
 
   const promachosMountedRef = useRef(true);
+  const dictationSendEpochRef = useRef(0);
+  const previousDictationOwnerRef = useRef({
+    ownerKey: composerOwnerKey,
+    draftKey: composerDraftKey,
+    resetGeneration: readResetGeneration(),
+  });
   const promachosLiveStateRef = useRef({
     promachos,
     screenFocused: isScreenFocused,
@@ -623,13 +634,32 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     draftKey: composerDraftKey,
     connectionState: props.connectionState,
     canOperateThread: props.canOperateThread,
+    editingQueuedRun: queuedEdit !== null,
     pendingNativeImageCount,
     pendingPastedTextAttachmentCount,
     readResetGeneration,
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps live route, focus, and permission state readable across async dictation send awaits
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps live route, focus, epoch, and permission state readable across async dictation send awaits
   useLayoutEffect(() => {
+    const currentResetGeneration = readResetGeneration();
+    const prev = previousDictationOwnerRef.current;
+    if (
+      !isScreenFocused ||
+      props.hidden ||
+      props.connectionState !== "connected" ||
+      !props.canOperateThread ||
+      prev.ownerKey !== composerOwnerKey ||
+      prev.draftKey !== composerDraftKey ||
+      prev.resetGeneration !== currentResetGeneration
+    ) {
+      dictationSendEpochRef.current += 1;
+    }
+    previousDictationOwnerRef.current = {
+      ownerKey: composerOwnerKey,
+      draftKey: composerDraftKey,
+      resetGeneration: currentResetGeneration,
+    };
     promachosLiveStateRef.current = {
       promachos,
       screenFocused: isScreenFocused,
@@ -638,6 +668,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       draftKey: composerDraftKey,
       connectionState: props.connectionState,
       canOperateThread: props.canOperateThread,
+      editingQueuedRun: queuedEdit !== null,
       pendingNativeImageCount,
       pendingPastedTextAttachmentCount,
       readResetGeneration,
@@ -650,6 +681,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     composerDraftKey,
     props.connectionState,
     props.canOperateThread,
+    queuedEdit,
     pendingNativeImageCount,
     pendingPastedTextAttachmentCount,
     readResetGeneration,
@@ -660,6 +692,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   useEffect(
     () => () => {
       promachosMountedRef.current = false;
+      dictationSendEpochRef.current += 1;
       disposeSettingsSheetPresentation();
     },
     [],
@@ -713,11 +746,16 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   };
   const readPromachosDictationLiveState = () => {
     const live = promachosLiveStateRef.current;
+    const liveDraft = getComposerDraftSnapshot(live.draftKey);
+    const liveReply = activePromachosReply(pendingPromachosReply(live.ownerKey), {
+      editingQueuedRun: live.editingQueuedRun,
+    });
     return {
       mounted: promachosMountedRef.current,
       promachos: live.promachos,
       screenFocused: live.screenFocused,
       hidden: live.hidden,
+      sendEpoch: dictationSendEpochRef.current,
       ownerKey: live.ownerKey,
       draftKey: live.draftKey,
       resetGeneration: live.readResetGeneration(),
@@ -726,9 +764,11 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       hasPendingNativeImages:
         live.pendingNativeImageCount > 0 ||
         live.pendingPastedTextAttachmentCount > 0 ||
+        pendingNativeImagesRef.current > 0 ||
         pendingNativeImagePasteCountRef.current > 0 ||
         pendingPastedTextAttachmentCountRef.current > 0,
-      currentDraftText: getComposerDraftSnapshot(live.draftKey).text,
+      holdsOnlyText: liveDraft.attachments.length === 0 && liveReply === null,
+      currentDraftText: liveDraft.text,
     };
   };
 
@@ -752,8 +792,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         expectedText: dictationAutoSend.expectedText,
         readLiveState: readPromachosDictationLiveState,
         flushPendingInput: () => inputRef.current?.flushPendingInput(),
-        tryUsageLimitsCommand: (flushedText) => {
-          if (!usageLimitsOffered || !isUsageLimitsCommand(flushedText) || !holdsOnlyText) {
+        tryUsageLimitsCommand: (flushedText, liveHoldsOnlyText) => {
+          if (!usageLimitsOffered || !isUsageLimitsCommand(flushedText) || !liveHoldsOnlyText) {
             return false;
           }
           if (openUsageLimits()) onChangeDraftMessage("");
@@ -1265,15 +1305,27 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   onPasteImages={(uris) => {
                     if (isSubmissionLocked) return;
                     pendingNativeImagePasteCountRef.current += 1;
+                    pendingNativeImagesRef.current = Math.max(
+                      0,
+                      pendingNativeImagesRef.current + uris.length,
+                    );
                     setPendingNativeImageCount((count) => count + uris.length);
                     void nativeImageSubmit.pasteImages(uris).finally(() => {
                       pendingNativeImagePasteCountRef.current -= 1;
+                      pendingNativeImagesRef.current = Math.max(
+                        0,
+                        pendingNativeImagesRef.current - uris.length,
+                      );
                       setPendingNativeImageCount((count) => count - uris.length);
                     });
                   }}
-                  onPasteImagesPending={(delta) =>
-                    setPendingNativeImageCount((count) => count + delta)
-                  }
+                  onPasteImagesPending={(delta) => {
+                    pendingNativeImagesRef.current = Math.max(
+                      0,
+                      pendingNativeImagesRef.current + delta,
+                    );
+                    setPendingNativeImageCount((count) => count + delta);
+                  }}
                   onPasteText={(paste) => {
                     if (isSubmissionLocked) return;
                     const insertPaste = () => {

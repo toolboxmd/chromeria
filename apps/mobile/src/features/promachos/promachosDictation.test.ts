@@ -494,12 +494,14 @@ describe("runPromachosDictationAutoSend async handoff", () => {
       promachos: true,
       screenFocused: true,
       hidden: false,
+      sendEpoch: 1,
       ownerKey: TARGET.ownerKey,
       draftKey: TARGET.draftKey,
       resetGeneration: TARGET.resetGeneration,
       connectionState: "connected",
       canOperateThread: true,
       hasPendingNativeImages: false,
+      holdsOnlyText: true,
       currentDraftText: "Dictated message",
       ...overrides,
     };
@@ -568,8 +570,80 @@ describe("runPromachosDictationAutoSend async handoff", () => {
       dispatchSend,
     });
     expect(usageLimitsRun).toBe("usage-limits");
-    expect(tryUsageLimitsCommand).toHaveBeenCalledWith("/usage-limits");
+    expect(tryUsageLimitsCommand).toHaveBeenCalledWith("/usage-limits", true);
     expect(dispatchSend).not.toHaveBeenCalled();
+  });
+
+  it("cancels permanently across a blur-then-refocus round-trip via the monotonic sendEpoch", async () => {
+    let live = makeLiveState({ sendEpoch: 5 });
+    const flush = Promise.withResolvers<void>();
+    const dispatchSend = vi.fn(async () => {});
+
+    const run = runPromachosDictationAutoSend({
+      target: TARGET,
+      expectedText: "Dictated message",
+      readLiveState: () => live,
+      flushPendingInput: () => flush.promise,
+      tryUsageLimitsCommand: () => false,
+      dispatchSend,
+    });
+
+    // Blur increments sendEpoch; returning to focus keeps the incremented epoch.
+    live = makeLiveState({ screenFocused: false, sendEpoch: 6 });
+    live = makeLiveState({ screenFocused: true, sendEpoch: 6 });
+    flush.resolve();
+
+    expect(await run).toBe("aborted");
+    expect(dispatchSend).not.toHaveBeenCalled();
+  });
+
+  it("blocks dictation auto-send when a synchronous pending-image delta arrives before React commits", async () => {
+    let pendingNativeImagesSync = 0;
+    const flush = Promise.withResolvers<void>();
+    const dispatchSend = vi.fn(async () => {});
+
+    const run = runPromachosDictationAutoSend({
+      target: TARGET,
+      expectedText: "Dictated message",
+      readLiveState: () => makeLiveState({ hasPendingNativeImages: pendingNativeImagesSync > 0 }),
+      flushPendingInput: () => flush.promise,
+      tryUsageLimitsCommand: () => false,
+      dispatchSend,
+    });
+
+    // Simulate native onPasteImagesPending(+1) mutating the ref synchronously before re-render.
+    pendingNativeImagesSync = Math.max(0, pendingNativeImagesSync + 1);
+    flush.resolve();
+
+    expect(await run).toBe("aborted");
+    expect(dispatchSend).not.toHaveBeenCalled();
+  });
+
+  it("dispatches as an ordinary reply instead of /usage-limits when a reply or attachment arrives during flush", async () => {
+    let live = makeLiveState({ currentDraftText: "/usage-limits", holdsOnlyText: true });
+    const flush = Promise.withResolvers<void>();
+    const tryUsageLimitsCommand = vi.fn(
+      (flushedText: string, holdsOnlyText: boolean) =>
+        flushedText === "/usage-limits" && holdsOnlyText,
+    );
+    const dispatchSend = vi.fn(async () => {});
+
+    const run = runPromachosDictationAutoSend({
+      target: TARGET,
+      expectedText: "/usage-limits",
+      readLiveState: () => live,
+      flushPendingInput: () => flush.promise,
+      tryUsageLimitsCommand,
+      dispatchSend,
+    });
+
+    // User swipes to select a reply while flush is pending.
+    live = makeLiveState({ currentDraftText: "/usage-limits", holdsOnlyText: false });
+    flush.resolve();
+
+    expect(await run).toBe("dispatched");
+    expect(tryUsageLimitsCommand).toHaveBeenCalledWith("/usage-limits", false);
+    expect(dispatchSend).toHaveBeenCalledTimes(1);
   });
 
   it("invalidates stillSendable across a held approval decline when focus or draft changes", async () => {

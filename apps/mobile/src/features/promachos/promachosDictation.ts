@@ -209,18 +209,21 @@ export type PromachosDictationLiveState = {
   readonly promachos: boolean;
   readonly screenFocused: boolean;
   readonly hidden: boolean;
+  readonly sendEpoch: number;
   readonly ownerKey: string;
   readonly draftKey: string;
   readonly resetGeneration: number;
   readonly connectionState: RemoteClientConnectionState;
   readonly canOperateThread: boolean;
   readonly hasPendingNativeImages: boolean;
+  readonly holdsOnlyText: boolean;
   readonly currentDraftText: string;
 };
 
 export function isPromachosDictationStillSendable(
   target: PromachosDictationTarget,
   expectedText: string,
+  expectedEpoch: number,
   live: PromachosDictationLiveState,
 ): boolean {
   return (
@@ -228,6 +231,7 @@ export function isPromachosDictationStillSendable(
     live.promachos &&
     live.screenFocused &&
     !live.hidden &&
+    live.sendEpoch === expectedEpoch &&
     live.ownerKey === target.ownerKey &&
     live.draftKey === target.draftKey &&
     live.resetGeneration === target.resetGeneration &&
@@ -244,15 +248,22 @@ export async function runPromachosDictationAutoSend(input: {
   readonly expectedText: string;
   readonly readLiveState: () => PromachosDictationLiveState;
   readonly flushPendingInput: () => Promise<void> | undefined;
-  readonly tryUsageLimitsCommand: (flushedText: string) => boolean;
+  readonly tryUsageLimitsCommand: (flushedText: string, holdsOnlyText: boolean) => boolean;
   readonly dispatchSend: (stillSendable: () => boolean) => Promise<void>;
 }): Promise<"aborted" | "usage-limits" | "dispatched"> {
+  const expectedEpoch = input.readLiveState().sendEpoch;
   const stillSendable = () =>
-    isPromachosDictationStillSendable(input.target, input.expectedText, input.readLiveState());
+    isPromachosDictationStillSendable(
+      input.target,
+      input.expectedText,
+      expectedEpoch,
+      input.readLiveState(),
+    );
   if (!stillSendable()) return "aborted";
   await input.flushPendingInput();
   if (!stillSendable()) return "aborted";
-  if (input.tryUsageLimitsCommand(input.readLiveState().currentDraftText)) {
+  const postFlushLive = input.readLiveState();
+  if (input.tryUsageLimitsCommand(postFlushLive.currentDraftText, postFlushLive.holdsOnlyText)) {
     return "usage-limits";
   }
   await input.dispatchSend(stillSendable);
