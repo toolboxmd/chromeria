@@ -426,16 +426,13 @@ export const callingRunIdForShell = (
   ) {
     return null;
   }
-  if (shell.activeRunId !== null) {
-    return shell.activeRunId;
-  }
   const liveSubagents = (shell.pendingBackgroundTasks ?? []).filter(
     (task) => task.kind === "subagent" && task.providerInstanceId === providerInstanceId,
   );
+  let sharedRunId: RunId | null = shell.activeRunId;
   if (liveSubagents.length === 0) {
-    return null;
+    return sharedRunId;
   }
-  let sharedRunId: RunId | null = null;
   for (const task of liveSubagents) {
     const resolvedRunId =
       task.runId ??

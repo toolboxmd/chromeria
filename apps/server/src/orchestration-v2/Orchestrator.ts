@@ -2,6 +2,7 @@ import { TOOL_POLICY_MODE_ERROR } from "@t3tools/provider-core/server/toolPolicy
 import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
 import { pendingResponseAdmission } from "../childThreads/pendingResponseAdmission.ts";
 import { ForkCommandInterceptor } from "../fork/ForkCommandInterceptor.ts";
+import { callingRunIdForShell } from "../mcp/McpInvocationContext.ts";
 import * as ExecutionPurpose from "./ExecutionPurpose.ts";
 import {
   executionPurposeOf,
@@ -12176,21 +12177,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* Ref.update(effects, (existing) => [...existing, pendingEffect]);
   });
 
-  // A native background subagent keeps working, and delegating, after the latest run settles.
-  const backgroundSubagentOutlivesRun = (run: OrchestrationV2Run) =>
-    projectionStore.getThreadShell(run.threadId).pipe(
-      Effect.map(
-        (shell) =>
-          shell !== null &&
-          shell.archivedAt === null &&
-          shell.activeRunId === null &&
-          shell.latestRunId === run.id &&
-          hasPendingBackgroundSubagent(shell.pendingBackgroundTasks, run.providerInstanceId),
-      ),
-      Effect.mapError(
-        (cause) => new OrchestratorProjectionError({ threadId: run.threadId, cause }),
-      ),
-    );
+  // A native background subagent keeps working, and delegating, after its originating run settles.
+  const backgroundSubagentOutlivesRun = Effect.fn("orchestrationV2.backgroundSubagentOutlivesRun")(
+    function* (run: OrchestrationV2Run) {
+      const shell = yield* projectionStore
+        .getThreadShell(run.threadId)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: run.threadId, cause }),
+          ),
+        );
+      if (
+        shell === null ||
+        shell.archivedAt !== null ||
+        shell.activeRunId !== null ||
+        !hasPendingBackgroundSubagent(shell.pendingBackgroundTasks, run.providerInstanceId)
+      ) {
+        return false;
+      }
+      let ownerRunId = callingRunIdForShell(shell, run.providerInstanceId);
+      if (ownerRunId === null) {
+        const { turnItems, subagents } = yield* projectionStore
+          .getThreadRecords(run.threadId, ["turnItems", "subagents"])
+          .pipe(
+            Effect.mapError(
+              (cause) => new OrchestratorProjectionError({ threadId: run.threadId, cause }),
+            ),
+          );
+        ownerRunId = callingRunIdForShell(shell, run.providerInstanceId, { turnItems, subagents });
+      }
+      return ownerRunId === run.id;
+    },
+  );
 
   const dispatchDelegatedTaskRequest = Effect.fn("orchestrationV2.dispatch.delegatedTaskRequest")(
     function* (

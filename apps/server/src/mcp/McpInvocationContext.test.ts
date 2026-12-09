@@ -2,9 +2,12 @@ import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   McpCapabilityUnavailableError,
+  NodeId,
   PreviewAutomationUnavailableError,
   ProviderInstanceId,
+  RunId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
@@ -104,4 +107,120 @@ it("acts at an administrator's ceiling for a client approved above it", () => {
       "auto",
     ).runtimeModeCeiling,
   ).toBe("auto");
+});
+
+it("resolves callingRunIdForShell only when the owning run is unambiguous", () => {
+  const provider = ProviderInstanceId.make("codex");
+  const runA = RunId.make("run:a");
+  const runB = RunId.make("run:b");
+  const base = {
+    archivedAt: null,
+    providerInstanceId: provider,
+  };
+
+  expect(
+    McpInvocationContext.callingRunIdForShell(
+      { ...base, activeRunId: runB, pendingBackgroundTasks: [] },
+      provider,
+    ),
+  ).toBe(runB);
+
+  // Active run B alongside a live background subagent from run A is ambiguous.
+  expect(
+    McpInvocationContext.callingRunIdForShell(
+      {
+        ...base,
+        activeRunId: runB,
+        pendingBackgroundTasks: [
+          { taskId: "sub:a", kind: "subagent", providerInstanceId: provider, runId: runA },
+        ],
+      },
+      provider,
+    ),
+  ).toBeNull();
+
+  // Active run B alongside a live background subagent from run B stays unambiguous.
+  expect(
+    McpInvocationContext.callingRunIdForShell(
+      {
+        ...base,
+        activeRunId: runB,
+        pendingBackgroundTasks: [
+          { taskId: "sub:b", kind: "subagent", providerInstanceId: provider, runId: runB },
+        ],
+      },
+      provider,
+    ),
+  ).toBe(runB);
+
+  // Idle thread with one subagent resolves via task.runId, turnItems, or subagents.
+  expect(
+    McpInvocationContext.callingRunIdForShell(
+      {
+        ...base,
+        activeRunId: null,
+        pendingBackgroundTasks: [
+          { taskId: "sub:a", kind: "subagent", providerInstanceId: provider, runId: runA },
+        ],
+      },
+      provider,
+    ),
+  ).toBe(runA);
+  expect(
+    McpInvocationContext.callingRunIdForShell(
+      {
+        ...base,
+        activeRunId: null,
+        pendingBackgroundTasks: [
+          { taskId: "turn-item:a", kind: "subagent", providerInstanceId: provider },
+        ],
+      },
+      provider,
+      {
+        turnItems: [{ id: TurnItemId.make("turn-item:a"), runId: runA, nativeItemRef: null }],
+      },
+    ),
+  ).toBe(runA);
+  expect(
+    McpInvocationContext.callingRunIdForShell(
+      {
+        ...base,
+        activeRunId: null,
+        pendingBackgroundTasks: [
+          { taskId: "node:a", kind: "subagent", providerInstanceId: provider },
+        ],
+      },
+      provider,
+      {
+        subagents: [{ id: NodeId.make("node:a"), runId: runA, nativeTaskRef: null }],
+      },
+    ),
+  ).toBe(runA);
+
+  // Multiple runs or unknown run return null.
+  expect(
+    McpInvocationContext.callingRunIdForShell(
+      {
+        ...base,
+        activeRunId: null,
+        pendingBackgroundTasks: [
+          { taskId: "sub:a", kind: "subagent", providerInstanceId: provider, runId: runA },
+          { taskId: "sub:b", kind: "subagent", providerInstanceId: provider, runId: runB },
+        ],
+      },
+      provider,
+    ),
+  ).toBeNull();
+  expect(
+    McpInvocationContext.callingRunIdForShell(
+      {
+        ...base,
+        activeRunId: null,
+        pendingBackgroundTasks: [
+          { taskId: "sub:unknown", kind: "subagent", providerInstanceId: provider },
+        ],
+      },
+      provider,
+    ),
+  ).toBeNull();
 });

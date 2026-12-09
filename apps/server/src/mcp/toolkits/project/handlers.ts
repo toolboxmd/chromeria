@@ -462,7 +462,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         if (
           caller !== undefined &&
           callerRunId === null &&
-          caller.activeRunId === null &&
           McpInvocationContext.isLiveCallerShell(caller, scope.thread?.providerInstanceId)
         ) {
           const { turnItems, subagents } = yield* context.threads

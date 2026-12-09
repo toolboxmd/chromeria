@@ -516,7 +516,6 @@ const make = Effect.gen(function* () {
                   );
                   if (activeRunId === null) {
                     if (
-                      caller.caller.activeRunId !== null ||
                       !McpInvocationContext.isLiveCallerShell(
                         caller.caller,
                         scope.thread.providerInstanceId,
