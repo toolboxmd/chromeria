@@ -59,12 +59,9 @@ const MAX_SESSION_STATE_TIMEOUT_MS = 60_000;
 const SESSION_STATE_RETRY_BASE_MS = 2_000;
 const SESSION_STATE_RETRY_MAX_MS = 60_000;
 
-const isSessionRejectionError = Schema.is(
-  Schema.Union([
-    EnvironmentAuthInvalidError,
-    EnvironmentScopeRequiredError,
-    EnvironmentOperationForbiddenError,
-  ]),
+const isEnvironmentAuthInvalidError = Schema.is(EnvironmentAuthInvalidError);
+const isSessionPermissionError = Schema.is(
+  Schema.Union([EnvironmentScopeRequiredError, EnvironmentOperationForbiddenError]),
 );
 const isSessionResponse = Schema.is(AuthSessionState);
 const isConnectionBlockedError = Schema.is(ConnectionBlockedError);
@@ -82,6 +79,9 @@ export function isEnvironmentHostRejection(error: unknown): boolean {
   if (isConnectionBlockedError(error)) {
     return isHostCredentialRefusal(error);
   }
+  if (isEnvironmentAuthInvalidError(error)) {
+    return error.dpopFailureReason !== "time_window";
+  }
   // A twice-rejected relay credential arrives wrapping `authenticated: false`; a DPoP renewal
   // refusal arrives wrapping a server-hop `ConnectionBlockedError`.
   if (isAuthFetchError(error)) {
@@ -90,7 +90,7 @@ export function isEnvironmentHostRejection(error: unknown): boolean {
       (isConnectionBlockedError(error.cause) && isHostCredentialRefusal(error.cause))
     );
   }
-  return isSessionRejectionError(error);
+  return isSessionPermissionError(error);
 }
 
 /**

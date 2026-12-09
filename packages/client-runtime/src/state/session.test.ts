@@ -1,5 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, type AuthSessionState } from "@t3tools/contracts";
+import {
+  EnvironmentAuthInvalidError,
+  EnvironmentId,
+  type AuthSessionState,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -193,6 +197,43 @@ describe("environment session state", () => {
         ),
       );
       expect(sessionDeniesScope(clockSkew, "orchestration:operate")).toBe(false);
+
+      // Direct EnvironmentAuthInvalidError (e.g. after DPoP HTTP retry) also distinguishes clock skew.
+      const dpopClockSkew: AsyncResult.AsyncResult<AuthSessionState, unknown> = AsyncResult.failure(
+        Cause.fail(
+          new EnvironmentAuthInvalidError({
+            code: "auth_invalid",
+            reason: "invalid_credential",
+            dpopFailureReason: "time_window",
+            traceId: "trace-skew",
+          }),
+        ),
+      );
+      expect(sessionDeniesScope(dpopClockSkew, "orchestration:operate")).toBe(false);
+
+      const dpopInvalidCredential: AsyncResult.AsyncResult<AuthSessionState, unknown> =
+        AsyncResult.failure(
+          Cause.fail(
+            new EnvironmentAuthInvalidError({
+              code: "auth_invalid",
+              reason: "invalid_credential",
+              traceId: "trace-invalid",
+            }),
+          ),
+        );
+      expect(sessionDeniesScope(dpopInvalidCredential, "orchestration:operate")).toBe(true);
+
+      const bareHostRefusal: AsyncResult.AsyncResult<AuthSessionState, unknown> =
+        AsyncResult.failure(
+          Cause.fail(
+            new ConnectionBlockedError({
+              reason: "authentication",
+              hop: "server",
+              detail: "Credential revoked",
+            }),
+          ),
+        );
+      expect(sessionDeniesScope(bareHostRefusal, "orchestration:operate")).toBe(true);
     }),
   );
 });

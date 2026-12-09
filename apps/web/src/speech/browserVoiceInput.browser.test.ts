@@ -14,13 +14,49 @@ import { createBrowserPcmCapture } from "./browserPcmCapture";
 import { createBrowserVoiceInputPlatform } from "./browserVoiceInput";
 
 vi.mock("../connection/runtime", async () => {
-  const [{ Atom }, { layerRemoteHttpClient }] = await Promise.all([
-    import("effect/reactivity"),
+  const [{ ManagedRelay }, rpc, { Atom }, Context, Effect, Layer] = await Promise.all([
+    import("@t3tools/client-runtime/relay"),
     import("@t3tools/client-runtime/rpc"),
+    import("effect/reactivity"),
+    import("effect/Context"),
+    import("effect/Effect"),
+    import("effect/Layer"),
   ]);
+  type AuthorizedHttp =
+    import("@t3tools/client-runtime/authorization").AuthorizedRemoteHttpEnvironment;
+  // Services resolve by key, and client-runtime does not export this one.
+  class RemoteEnvironmentAuthorization extends Context.Service<
+    RemoteEnvironmentAuthorization,
+    {
+      readonly authorizeDpopHttp: (input: {
+        readonly expectedEnvironmentId: AuthorizedHttp["environmentId"];
+        readonly rejectedAccessToken?: string;
+      }) => import("effect/Effect").Effect<AuthorizedHttp>;
+    }
+    // @effect-diagnostics-next-line deterministicKeys:off
+  >()("@t3tools/client-runtime/authorization/service/RemoteEnvironmentAuthorization") {}
   return {
     connectionAtomRuntime: Atom.runtime(
-      layerRemoteHttpClient((input, init) => globalThis.fetch(input, init)),
+      Layer.mergeAll(
+        rpc.layerRemoteHttpClient((input, init) => globalThis.fetch(input, init)),
+        Layer.succeed(ManagedRelay.ManagedRelayDpopSigner, {
+          thumbprint: Effect.succeed("thumbprint"),
+          createProof: () => Effect.succeed("dpop-proof"),
+        }),
+        Layer.succeed(RemoteEnvironmentAuthorization, {
+          authorizeDpopHttp: ({ expectedEnvironmentId, rejectedAccessToken }) =>
+            Effect.succeed({
+              environmentId: expectedEnvironmentId,
+              label: "Remote transcription",
+              httpBaseUrl: "https://transcription.example.test",
+              httpAuthorization: {
+                _tag: "Dpop",
+                accessToken: rejectedAccessToken ? "renewed-token" : "initial-token",
+                expiresAtEpochMs: 4_102_444_800_000,
+              },
+            }),
+        }),
+      ),
     ),
   };
 });
@@ -564,6 +600,85 @@ it("ends capture on a DPoP host credential refusal wrapped in RemoteEnvironmentA
     detail: "Credential revoked",
   });
   await controller.start();
+  await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+  controller.cancel();
+});
+
+it("treats DPoP time_window 401 after HTTP retry as transient but ends capture on invalid_credential", async () => {
+  using microphone = capture();
+  const dpopPrepared = {
+    ...prepared,
+    httpAuthorization: {
+      _tag: "Dpop" as const,
+      accessToken: "initial-token",
+      expiresAtEpochMs: 4_102_444_800_000,
+    },
+  };
+  let statusMode: "time_window" | "invalid_credential" = "time_window";
+  let statusRequests = 0;
+  const authHeaders: Array<string | null> = [];
+  const fetch = globalThis.fetch;
+  using _network = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url.endsWith("/api/voice/status")) {
+      statusRequests += 1;
+      authHeaders.push(request.headers.get("authorization"));
+      return Response.json(
+        {
+          _tag: "EnvironmentAuthInvalidError",
+          code: "auth_invalid",
+          reason: "invalid_credential",
+          ...(statusMode === "time_window" ? { dpopFailureReason: "time_window" } : {}),
+          traceId: `trace-${statusMode}-${statusRequests}`,
+        },
+        { status: 401 },
+      );
+    }
+    if (request.url.endsWith("/api/voice/transcribe")) {
+      return Response.json({ text: "http skew kept" });
+    }
+    return fetch(input, init);
+  });
+  const onError = vi.fn();
+  const platform = createBrowserVoiceInputPlatform({
+    getPrepared: () => dpopPrepared,
+    hasAudioConsent: () => true,
+    getStreamingEnabled: () => false,
+    getTranscriptionOptions: () => DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+    getMicrophoneId: () => "",
+    onLevel() {},
+    onDurationLimit() {},
+    onText() {},
+    onError,
+  });
+  const commitDraft = vi.fn();
+  const controller = new VoiceInputController({
+    recorder: platform.recorder,
+    retryFailedRecording: true,
+    getTranscriber: () => platform.transcriber,
+    requestPermission: async () => ({ granted: true, canAskAgain: true }),
+    configureRecording: async () => {},
+    releaseRecording: async () => platform.cancelRecording(),
+    deleteRecording: platform.deleteRecording,
+    readDraft: () => ({ ownerKey: "draft", text: "", selection: { start: 0, end: 0 } }),
+    commitDraft,
+    onStateChange() {},
+  });
+  using _controller = { [Symbol.dispose]: () => controller.dispose() };
+
+  // Two 401 time_window responses exercise the DPoP renewal retry and still fall back to batch.
+  await controller.start();
+  await vi.waitFor(() => expect(statusRequests).toBe(2));
+  expect(authHeaders).toEqual(["DPoP initial-token", "DPoP renewed-token"]);
+  microphone.feed(new Float32Array([0.25]));
+  await controller.stop();
+  expect(onError).not.toHaveBeenCalled();
+  expect(commitDraft).toHaveBeenCalledWith("http skew kept", { start: 14, end: 14 });
+
+  // Two 401 invalid_credential responses without time_window represent a host refusal and stop capture.
+  statusMode = "invalid_credential";
+  await controller.start();
+  await vi.waitFor(() => expect(statusRequests).toBe(4));
   await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
   controller.cancel();
 });
