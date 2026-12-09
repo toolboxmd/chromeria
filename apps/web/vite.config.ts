@@ -159,7 +159,16 @@ const browserTestProject = {
     browser: {
       enabled: true,
       headless: true,
-      provider: playwright(),
+      provider: playwright(
+        process.env.CHROMERIA_TEST_CHROMIUM
+          ? {
+              launchOptions: {
+                executablePath: process.env.CHROMERIA_TEST_CHROMIUM,
+                args: ["--no-sandbox"],
+              },
+            }
+          : {},
+      ),
       instances: [{ browser: "chromium" }],
       screenshotFailures: false,
       commands: {
@@ -174,6 +183,14 @@ const browserTestProject = {
         },
         pointerUp: async ({ page }) => {
           await page.mouse.up();
+        },
+        // Fork: real wheel input over an element, as a trackpad sends it; a dispatched
+        // WheelEvent scrolls nothing.
+        wheelOver: async ({ page, iframe }, selector: string, deltaX: number, deltaY: number) => {
+          const box = await iframe.locator(selector).boundingBox();
+          if (box === null) throw new Error(`wheelOver: no box for ${selector}`);
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          await page.mouse.wheel(deltaX, deltaY);
         },
       },
     },
@@ -381,7 +398,8 @@ function bootstrapTitlePlugin(): Plugin {
         hostedAppChannel: configuredHostedAppChannel,
         development,
       });
-      const title = formatAppDisplayName({ baseName: "T3 Code", stageLabel });
+      // Chromeria (toolboxmd fork): matches branding.ts's browser base name.
+      const title = formatAppDisplayName({ baseName: "Chromeria", stageLabel });
       return html.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`);
     },
   };
