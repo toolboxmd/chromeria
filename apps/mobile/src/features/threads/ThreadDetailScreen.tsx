@@ -1763,7 +1763,10 @@ function ThreadDetailBody(
   const handleReplyToBubble = (citation: AssistantCitation) => {
     if (!canReplyToBubble || props.composerDraftKey === null) return;
     const draft = getComposerDraftSnapshot(props.composerDraftKey).text;
-    if (!promachosReplySendable(citation, draft)) {
+    // The same measure the send takes, so a swipe is not refused for text the send would accept.
+    const approvalRedirect =
+      props.activePendingApprovals.length > 0 && props.activePendingUserInput === null;
+    if (!promachosReplySendable(citation, draft, { approvalRedirect })) {
       Dialog.alert(
         gt`Could not add quote`,
         gt`This quote would make the message too long to send. Shorten the draft or select less text.`,
@@ -1995,6 +1998,7 @@ function ThreadDetailBody(
                       resumePosition={resumePosition}
                       jumpToMessageId={jumpMessageLoaded ? jumpMessageId : null}
                       onJumpedToMessage={() => finishThreadMessageJump(selectedThreadKey)}
+                      onMissedJump={() => finishThreadMessageJump(selectedThreadKey, "missed")}
                       contentInsetEndAdjustment={combinedContentInsetEndAdjustment}
                       keyboardOffset={composerKeyboardOffset}
                       sendingWithKeyboard={sendingWithKeyboard}

@@ -90,13 +90,12 @@ import { appAtomRegistry } from "./atom-registry";
 import { pendingThreadCreationMessage } from "./pending-thread-creation";
 import type { SideChatMessage } from "../features/threads/useStartSideChat";
 import {
+  clearPromachosReplyIfStill,
   pendingPromachosReply,
-  promachosReplyDestinationText,
   promachosReplyMessageText,
   promachosReplySendable,
   promachosReplyVisit,
   restorePromachosReply,
-  setPromachosReply,
 } from "../features/promachos/promachosReply";
 import {
   composerAttachmentUploadBlockReason,
@@ -678,12 +677,7 @@ export function useThreadComposerState(input: {
     const replyVisit = promachosReplyVisit(threadKey);
     const text = promachosReplyMessageText(reply, body);
     // Checked while the draft and the reply are still there to shorten.
-    if (
-      !promachosReplySendable(
-        reply,
-        promachosReplyDestinationText(body, beforeDispatch === undefined),
-      )
-    ) {
+    if (!promachosReplySendable(reply, body, { approvalRedirect: beforeDispatch !== undefined })) {
       Dialog.alert(
         m(msg("Quote is too long")),
         m(
@@ -764,7 +758,7 @@ export function useThreadComposerState(input: {
           .filter(isFileBackedComposerAttachment)
           .map(retainComposerAttachmentFileForPreview);
         clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
-        setPromachosReply(threadKey, null);
+        clearPromachosReplyIfStill(threadKey, reply);
         const sideChatPrompt = promachosReplyMessageText(reply, sideChatCommand.prompt);
         const started = await settlePromise(async () => {
           const prepared = await Effect.runPromise(
@@ -899,6 +893,8 @@ export function useThreadComposerState(input: {
       if (appAtomRegistry.get(composerContextImportsAtom)[threadKey]) return null;
       const current = getComposerDraftSnapshot(threadKey);
       if (
+        // Fork: a reply chosen or dismissed meanwhile is not the one this send read.
+        pendingPromachosReply(threadKey) !== reply ||
         current.text !== draft.text ||
         JSON.stringify(current.context) !== JSON.stringify(draft.context) ||
         JSON.stringify(current.modelSelection) !== JSON.stringify(draft.modelSelection) ||
@@ -910,7 +906,7 @@ export function useThreadComposerState(input: {
         return null;
       if (response === "responded") {
         clearComposerDraftContent(threadKey);
-        setPromachosReply(threadKey, null);
+        clearPromachosReplyIfStill(threadKey, reply);
         return null;
       }
     }
@@ -983,7 +979,7 @@ export function useThreadComposerState(input: {
       createdAt: metadata.createdAt,
     });
     clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
-    setPromachosReply(threadKey, null);
+    clearPromachosReplyIfStill(threadKey, reply);
     if (freshContext) setFreshSessionPending(threadKey, false);
     enqueuePromise.then(
       () => {

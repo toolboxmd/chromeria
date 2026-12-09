@@ -1,3 +1,7 @@
+import {
+  threadFeedEntryMatchesSource,
+  type ThreadFeedEntry,
+} from "@t3tools/client-runtime/work-log/thread-feed";
 import { parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import {
   ASSISTANT_CITATION_MAX_TEXT_LENGTH,
@@ -26,19 +30,21 @@ import {
   missedThreadMessageJumpQuote,
   pendingThreadMessageJump,
   requestThreadMessageJump,
+  threadMessageJumpLanding,
   threadMessageJumpStep,
 } from "../threads/threadMessageJump";
 import { promachosBubbleFragments } from "./promachosBubbleFragments";
+import { PROMACHOS_TYPING_ROW_ID, promachosFeedRows } from "./promachosFeed";
 import {
   PROMACHOS_REPLY_THRESHOLD,
   activePromachosReply,
+  clearPromachosReplyIfStill,
   leavePromachosReplyThread,
   locatePromachosReplyQuote,
   pendingPromachosReply,
   promachosQuoteJumps,
   promachosReplyArmed,
   promachosReplyCitation,
-  promachosReplyDestinationText,
   promachosReplyMessageText,
   promachosReplyOffset,
   promachosReplySendable,
@@ -198,28 +204,33 @@ describe("promachosReplyMessageText", () => {
   });
 
   it("counts the quote and its expansion against the longest message a turn takes", () => {
+    const send = { approvalRedirect: false };
     const full = "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
-    expect(promachosReplySendable(null, full)).toBe(true);
-    expect(promachosReplySendable(reply, full)).toBe(false);
+    expect(promachosReplySendable(null, full, send)).toBe(true);
+    expect(promachosReplySendable(reply, full, send)).toBe(false);
     expect(
-      promachosReplySendable(reply, "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 200)),
+      promachosReplySendable(reply, "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 200), send),
     ).toBe(false);
-    expect(promachosReplySendable(reply, "Agreed, do that.")).toBe(true);
+    expect(promachosReplySendable(reply, "Agreed, do that.", send)).toBe(true);
   });
 
-  it("measures a side question as the side chat gets it, without its command", () => {
+  // The swipe and the send both ask this one question, with the same answer for the same draft.
+  it("measures a side question as the side chat gets it, at the swipe and the send alike", () => {
     const expanded = (text: string) =>
       expandAssistantCitationsForProvider(promachosReplyMessageText(reply, text)).length;
     // The longest side question whose quoted, expanded prompt is exactly the limit.
     const question = "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS - (expanded("x") - 1));
     expect(expanded(question)).toBe(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
-    const typed = `/side ${question}`;
-    expect(promachosReplyDestinationText(typed, true)).toBe(question);
-    expect(promachosReplySendable(reply, promachosReplyDestinationText(typed, true))).toBe(true);
-    expect(promachosReplySendable(reply, `${question}x`)).toBe(false);
+    expect(expanded(`${question}x`)).toBe(PROVIDER_SEND_TURN_MAX_INPUT_CHARS + 1);
+    const send = { approvalRedirect: false };
+    expect(promachosReplySendable(reply, `/side ${question}`, send)).toBe(true);
+    expect(promachosReplySendable(reply, `/side ${question}x`, send)).toBe(false);
+    expect(promachosReplySendable(reply, question, send)).toBe(true);
+    expect(promachosReplySendable(reply, `${question}x`, send)).toBe(false);
     // An approval redirect sends `/side` as its text, so there the command counts.
-    expect(promachosReplyDestinationText(typed, false)).toBe(typed);
-    expect(promachosReplySendable(reply, promachosReplyDestinationText(typed, false))).toBe(false);
+    const redirect = { approvalRedirect: true };
+    expect(promachosReplySendable(reply, `/side ${question}`, redirect)).toBe(false);
+    expect(promachosReplySendable(reply, question, redirect)).toBe(true);
   });
 });
 
@@ -296,6 +307,28 @@ describe("a tapped quote of the open thread", () => {
     finishThreadMessageJump(threadKey);
   });
 
+  it("opens the sheet for a loaded message the feed shows no row for", () => {
+    // His reply is in the thread's data while he writes it, but the chat shows his typing line.
+    const writing = {
+      type: "message",
+      id: quote.messageId,
+      createdAt: "2026-11-23T14:00:00.000Z",
+      runId: "run-1",
+      message: { role: "assistant", streaming: true },
+    } as unknown as ThreadFeedEntry;
+    const shown = promachosFeedRows([writing]);
+    expect(threadFeedEntryMatchesSource(writing, quote.messageId)).toBe(true);
+    expect(shown.map((row) => row.id)).toContain(PROMACHOS_TYPING_ROW_ID);
+    const rowIndex = shown.findIndex((row) => threadFeedEntryMatchesSource(row, quote.messageId));
+    expect(threadMessageJumpLanding(rowIndex)).toBe("missed");
+    expect(threadMessageJumpLanding(0)).toBe("landed");
+
+    requestThreadMessageJump(threadKey, quote.messageId, quote);
+    finishThreadMessageJump(threadKey, threadMessageJumpLanding(rowIndex));
+    expect(missedThreadMessageJumpQuote(threadKey)).toBe(quote);
+    dismissMissedThreadMessageJumpQuote();
+  });
+
   it("shows no sheet for a missed jump that no quote asked for", () => {
     requestThreadMessageJump(threadKey, quote.messageId);
     finishThreadMessageJump(threadKey, "missed");
@@ -317,6 +350,30 @@ describe("pending reply", () => {
     expect(pendingPromachosReply("env-1:thread-2")).toBeNull();
     setPromachosReply("env-1:thread-1", null);
     expect(pendingPromachosReply("env-1:thread-1")).toBeNull();
+  });
+
+  it("is not sent stale or cleared for a send that waited while it changed", () => {
+    const key = "env-1:thread-redirect";
+    const first = promachosReplyCitation(source, "Second thought.", () => undefined)!;
+    const second = promachosReplyCitation(source, "Another thought.", () => undefined)!;
+    // The send reads the reply, then waits on the approval it declines.
+    setPromachosReply(key, first);
+    const read = pendingPromachosReply(key);
+
+    setPromachosReply(key, second);
+    expect(pendingPromachosReply(key) !== read).toBe(true);
+    clearPromachosReplyIfStill(key, read);
+    expect(pendingPromachosReply(key)).toBe(second);
+
+    setPromachosReply(key, null);
+    expect(pendingPromachosReply(key) !== read).toBe(true);
+    clearPromachosReplyIfStill(key, read);
+    expect(pendingPromachosReply(key)).toBeNull();
+
+    setPromachosReply(key, first);
+    expect(pendingPromachosReply(key) !== read).toBe(false);
+    clearPromachosReplyIfStill(key, read);
+    expect(pendingPromachosReply(key)).toBeNull();
   });
 
   it("comes back after a failed send only while the thread is still open", () => {

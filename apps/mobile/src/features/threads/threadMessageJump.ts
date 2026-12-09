@@ -62,6 +62,14 @@ export function threadMessageJumpStep(input: {
   return !input.historyUnloaded || input.historyFailed ? "miss" : "load";
 }
 
+/**
+ * How a jump ends once its message is loaded: at the message's row, or missed when the feed shows
+ * no row for it, as while a Promachos reply still being written stands as his typing line.
+ */
+export function threadMessageJumpLanding(rowIndex: number): "landed" | "missed" {
+  return rowIndex === -1 ? "missed" : "landed";
+}
+
 /** The quote this thread could not jump to, until its sheet closes. */
 export function missedThreadMessageJumpQuote(threadKey: string): AssistantCitation | null {
   return missedQuote?.threadKey === threadKey ? missedQuote.quote : null;

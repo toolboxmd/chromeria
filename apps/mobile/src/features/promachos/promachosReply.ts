@@ -94,16 +94,19 @@ export function promachosReplyMessageText(reply: AssistantCitation | null, text:
   return text.length === 0 ? quote : `${quote}\n${text}`;
 }
 
-/** The text a send's destination gets: a side question goes without its `/side` command. */
-export function promachosReplyDestinationText(text: string, sideChat: boolean): string {
-  return (sideChat ? parseSideChatCommand(text)?.prompt : undefined) ?? text;
-}
-
-/** Whether a message with this reply fits a turn, quote and its expansion for the provider included. */
-export function promachosReplySendable(reply: AssistantCitation | null, text: string): boolean {
-  return (
-    reply === null || assistantCitationDraftWithinLimit(promachosReplyMessageText(reply, text))
-  );
+/**
+ * Whether a message with this reply fits a turn, the quote and its expansion for the provider
+ * included. Measured as its destination gets it, at the swipe and at the send alike: a side
+ * question goes without its `/side` command, while an approval redirect sends `/side` as text.
+ */
+export function promachosReplySendable(
+  reply: AssistantCitation | null,
+  text: string,
+  send: { readonly approvalRedirect: boolean },
+): boolean {
+  if (reply === null) return true;
+  const sent = (send.approvalRedirect ? undefined : parseSideChatCommand(text)?.prompt) ?? text;
+  return assistantCitationDraftWithinLimit(promachosReplyMessageText(reply, sent));
 }
 
 /** The reply the composer shows and sends; a queued-run edit saves only its own text, so none. */
@@ -142,6 +145,18 @@ export function setPromachosReply(threadKey: string, reply: AssistantCitation | 
 
 export function pendingPromachosReply(threadKey: string): AssistantCitation | null {
   return replies.get(threadKey) ?? null;
+}
+
+/**
+ * Clears the reply a send took, unless the user chose another or dismissed it while the send
+ * waited; a newer reply is never the one this send carried.
+ */
+export function clearPromachosReplyIfStill(
+  threadKey: string,
+  reply: AssistantCitation | null,
+): void {
+  if (reply !== null && pendingPromachosReply(threadKey) === reply)
+    setPromachosReply(threadKey, null);
 }
 
 /** The visit a send starts in; a reply goes back only to the visit that sent it. */

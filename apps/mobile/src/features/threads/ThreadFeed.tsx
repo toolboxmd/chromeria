@@ -409,6 +409,7 @@ import { perfProbe, type PerfProbe } from "../development/perf-probe-hooks";
 import { PromachosBubbles } from "../promachos/PromachosBubbles";
 import { PromachosChatContext } from "../promachos/PromachosChatContext";
 import { PromachosReplyContext } from "../promachos/PromachosReplyContext";
+import { threadMessageJumpLanding } from "./threadMessageJump";
 import { locatePromachosReplyQuote, promachosReplyCitation } from "../promachos/promachosReply";
 import {
   PromachosTimestampReveal,
@@ -502,6 +503,8 @@ export interface ThreadFeedProps {
   /** A message to scroll to once it is in the feed; see `onJumpedToMessage`. */
   readonly jumpToMessageId?: MessageId | null;
   readonly onJumpedToMessage?: () => void;
+  /** Fork: the message is loaded but the feed shows no row for it (toolboxmd/chromeria#1206). */
+  readonly onMissedJump?: () => void;
   /** Opens the feed at this row instead of its end, when the first render holds the row. */
   readonly resumePosition?: ThreadWorkGroupScrollPosition;
   readonly contentInsetEndAdjustment: SharedValue<number>;
@@ -4481,10 +4484,15 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     const list = listRef.current;
     if (!list) return;
     let cancelled = false;
+    const landing = threadMessageJumpLanding(index);
     const positioning =
-      index === -1 ? undefined : list.scrollToIndex({ index, viewPosition: 0.2, animated: false });
+      landing === "missed"
+        ? undefined
+        : list.scrollToIndex({ index, viewPosition: 0.2, animated: false });
     void Promise.resolve(positioning).then(() => {
-      if (!cancelled && listRef.current === list) props.onJumpedToMessage?.();
+      if (cancelled || listRef.current !== list) return;
+      if (landing === "missed") props.onMissedJump?.();
+      else props.onJumpedToMessage?.();
     });
     return () => {
       cancelled = true;
