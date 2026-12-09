@@ -273,6 +273,7 @@ import { McpServerIconsProvider } from "./McpServerIconsContext";
 import { PromachosChatScope } from "../promachos/PromachosChatScope";
 import { PromachosChatContext } from "../promachos/PromachosChatContext";
 import { PromachosReplyPill } from "../promachos/PromachosReplyPill";
+import { PromachosScrollEdgeFade } from "../promachos/PromachosScrollEdgeFade";
 import { AssistantCitationSheet } from "../../components/AssistantCitationSheet";
 import {
   activePromachosReply,
@@ -2036,6 +2037,12 @@ function ThreadDetailBody(
               </ColumnWidth>
             </WorkspaceMutationIdProvider>
           </RenderErrorBoundary>
+          {promachosChat && Platform.OS === "ios" ? (
+            <PromachosScrollEdgeFade
+              edge="top"
+              height={navigationHeaderHeight > 0 ? navigationHeaderHeight + 24 : 0}
+            />
+          ) : null}
         </View>
       ) : (
         <View className="flex-1" />
@@ -2110,6 +2117,13 @@ function ThreadDetailBody(
               {/* No paddingTop here: the overlay's measured height becomes the
                 list's bottom inset, so any padding above the pill/composer
                 pushes the resting content floor up by the same amount. */}
+              {promachosChat && Platform.OS === "ios" && !questionInFlow && !composerSlotHidden ? (
+                <PromachosScrollEdgeFade
+                  edge="bottom"
+                  height={estimatedOverlayHeight + controlInsets.bottom + 24}
+                  offset={-controlInsets.bottom}
+                />
+              ) : null}
               <View onLayout={handleComposerOverlayLayout} className="w-full">
                 <View className="w-full self-center" style={{ maxWidth: contentMaxWidth }}>
                   <FloatingWorkingControl

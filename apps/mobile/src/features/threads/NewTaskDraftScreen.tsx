@@ -2,6 +2,7 @@ import { T, useGT, useMessages, Var } from "gt-react-native";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { DraftEnvironmentControl } from "./DraftEnvironmentControl";
 import { promachosPicksModel } from "@t3tools/client-runtime/promachos/start";
+import { PromachosDraftContext } from "../promachos/promachosDraft";
 import { usePromachosDraftModels } from "../promachos/promachosHome";
 import { NativeScrollEdgeEffectsContext } from "../../native/NativeScrollViewMarker";
 import { DraftThreadHeader } from "./DraftThreadHeader";
@@ -32,7 +33,7 @@ import {
   usePreventRemove,
   useRoute,
 } from "@react-navigation/native";
-import { useEffect, useRef, useState } from "react";
+import { use, useEffect, useRef, useState } from "react";
 import { Platform, Pressable, View } from "react-native";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { KeyboardController, KeyboardStickyView } from "react-native-keyboard-controller";
@@ -184,12 +185,13 @@ export function NewTaskDraftScreen(props: {
   const { getShare, isLoading: isIncomingShareInboxLoading } = useIncomingShare();
   const { projectScopes, selectedProject, selectedProjectKey, setProject } = flow;
   // Fork: a new Promachos conversation shows no project, machine or branch choices.
+  const promachosDraftRoute = use(PromachosDraftContext);
   const promachosModels = usePromachosDraftModels(
     selectedProject
       ? { environmentId: selectedProject.environmentId, projectId: selectedProject.id }
       : null,
   );
-  const promachos = promachosModels !== null;
+  const promachos = promachosModels !== null || promachosDraftRoute;
   // selectedProject falls back to the environment's first project; remember only a chosen one.
   useRememberThreadProject(
     selectedProject &&
@@ -293,6 +295,7 @@ export function NewTaskDraftScreen(props: {
     });
   const queuesInsteadOfStarting = !environmentConnected || attachmentsUploading;
   const promptInputRef = useRef<ComposerEditorHandle>(null);
+  const autoFocusedDraftKeyRef = useRef<string | null>(null);
   const loadedBranchesProjectKeyRef = useRef<string | null>(null);
   const [isReturningToProjectPicker, setIsReturningToProjectPicker] = useState(false);
   const incomingShare = props.incomingShareId ? getShare(props.incomingShareId) : null;
@@ -406,6 +409,22 @@ export function NewTaskDraftScreen(props: {
   const isImportingContext = flow.draftKey ? contextImports[flow.draftKey] === true : false;
   const isComposerInteractionLocked =
     isIncomingShareTransferPending || flow.submitting || isImportingContext;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the composer once when opening a fresh Promachos conversation draft
+  useEffect(() => {
+    if (
+      !promachos ||
+      !isFocused ||
+      !flow.selectedModel ||
+      isComposerInteractionLocked ||
+      !flow.draftKey ||
+      autoFocusedDraftKeyRef.current === flow.draftKey
+    ) {
+      return;
+    }
+    autoFocusedDraftKeyRef.current = flow.draftKey;
+    const frame = requestAnimationFrame(() => promptInputRef.current?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [flow.draftKey, flow.selectedModel, isComposerInteractionLocked, isFocused, promachos]);
   const { environments, selectedEnvironmentId, switchEnvironment, switchingToEnvironmentId } = flow;
   const cycleEnvironment = () => {
     if (isComposerInteractionLocked) return true;
@@ -765,13 +784,24 @@ export function NewTaskDraftScreen(props: {
   // Keep the current surface until the local draft selection is ready. Publishing
   // an empty loading surface here flashes between two already-cached threads.
   if (!selectedProject) return null;
+  if (
+    promachosDraftRoute &&
+    !props.draftId &&
+    requestedInitialProjectAvailable &&
+    (selectedProject.environmentId !== props.initialProjectRef?.environmentId ||
+      selectedProject.id !== props.initialProjectRef?.projectId)
+  ) {
+    return null;
+  }
 
   const setupBlockReason =
     isIncomingShareReady && !isImportingShare
       ? cloneBlocksStart
         ? gt`Wait for the project clone to finish.`
         : flow.submitting
-          ? gt`Starting the thread…`
+          ? promachos
+            ? gt`Starting the conversation…`
+            : gt`Starting the thread…`
           : flow.workspaceMode === "worktree" &&
               (!flow.isGitRepoKnown || (flow.isGitRepo && !flow.selectedBranchName))
             ? gt`Choose a base branch before creating a worktree.`
@@ -1056,14 +1086,53 @@ export function NewTaskDraftScreen(props: {
     </View>
   );
 
+  const promachosHeroViewport = (
+    headerInset: number,
+    bottomInset: number,
+    viewportHeight: number,
+  ) =>
+    viewportHeight < 160 ? null : (
+      <View
+        pointerEvents="none"
+        collapsable={false}
+        style={{
+          position: "absolute",
+          top: headerInset,
+          bottom: bottomInset,
+          left: 0,
+          right: 0,
+          justifyContent: "center",
+          alignItems: "center",
+          paddingHorizontal: 24,
+        }}
+        testID="promachos-new-chat-hero"
+      >
+        <Text className="text-center text-2xl font-t3-medium tracking-tight text-foreground">
+          <T>Start a conversation</T>
+        </Text>
+      </View>
+    );
+
   if (!flow.selectedModel) {
     return (
-      <ThreadScreenFallback header={<AppBar title={gt`New thread`} onBack={goBack} />}>
+      <ThreadScreenFallback
+        header={
+          <AppBar title={promachos ? gt`New conversation` : gt`New thread`} onBack={goBack} />
+        }
+      >
         <KeyboardStickyView pointerEvents="box-none" style={{ flex: 1 }}>
           <View pointerEvents="box-none" className="flex-1 justify-end gap-3 p-4">
-            {environmentControl}
+            {promachos ? null : environmentControl}
             <Text className="text-foreground-muted">
-              {environmentConnected && selectedEnvironmentServerConfig ? (
+              {promachos ? (
+                environmentConnected && selectedEnvironmentServerConfig ? (
+                  <T>
+                    No model is available on <Var>{selectedEnvironmentLabel}</Var> yet.
+                  </T>
+                ) : (
+                  <T>Connect to an environment to start a conversation.</T>
+                )
+              ) : environmentConnected && selectedEnvironmentServerConfig ? (
                 <T>
                   Your draft is saved on this device. <Var>{selectedEnvironmentLabel}</Var> has no
                   model available. Install or sign in to a provider there to choose one.
@@ -1110,7 +1179,7 @@ export function NewTaskDraftScreen(props: {
           <DraftThreadHeader thread={thread} project={selectedProject} cwd={flow.workspaceCwd} />
         }
         draftMode={{
-          content: promachos ? () => null : heroViewport,
+          content: promachos ? promachosHeroViewport : heroViewport,
           controls: draftControls,
           editorRef: promptInputRef,
           sendBlockedReason: setupBlockReason,

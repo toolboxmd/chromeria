@@ -30,7 +30,7 @@ export type PromachosFragment =
       readonly kind: "bubble";
       readonly markdown: string;
       readonly offset: number;
-      /** A table alone is its own card rather than a bubble. */
+      /** A table or code block alone is its own card rather than a bubble. */
       readonly card: boolean;
     }
   | { readonly kind: "break"; readonly offset: number }
@@ -53,7 +53,7 @@ export function promachosBubbleFragments(markdown: string): PromachosFragment[] 
             kind: "bubble",
             markdown: markdown.slice(offset, end(item.blocks.at(-1)!)),
             offset,
-            card: item.blocks.every((block) => block.type === "table"),
+            card: item.blocks.every((block) => block.type === "table" || block.type === "code"),
           },
         ];
       }

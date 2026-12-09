@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { DEFAULT_THREAD_ROW_PERMISSIONS } from "../../state/thread-row-permissions";
-import { promachosConversationSwipes } from "./promachosSwipe";
+import {
+  promachosConversationSwipeResetKey,
+  promachosConversationSwipes,
+  shouldResetPromachosSwipesOnFocusChange,
+} from "./promachosSwipe";
 
 describe("promachosConversationSwipes", () => {
   it.each([
@@ -29,5 +33,31 @@ describe("promachosConversationSwipes", () => {
         supported: false,
       }),
     ).toBe(false);
+  });
+});
+
+describe("promachosConversationSwipeResetKey", () => {
+  it("changes when resetGeneration increments or the group changes", () => {
+    const base = {
+      environmentId: "env-1",
+      threadId: "thread-1",
+      group: "active" as const,
+      resetGeneration: 0,
+    };
+    expect(promachosConversationSwipeResetKey(base)).not.toBe(
+      promachosConversationSwipeResetKey({ ...base, resetGeneration: 1 }),
+    );
+    expect(promachosConversationSwipeResetKey(base)).not.toBe(
+      promachosConversationSwipeResetKey({ ...base, group: "settled" }),
+    );
+  });
+});
+
+describe("shouldResetPromachosSwipesOnFocusChange", () => {
+  it("resets on leaving or returning to the list, and stays stable otherwise", () => {
+    expect(shouldResetPromachosSwipesOnFocusChange(true, false)).toBe(true);
+    expect(shouldResetPromachosSwipesOnFocusChange(false, true)).toBe(true);
+    expect(shouldResetPromachosSwipesOnFocusChange(true, true)).toBe(false);
+    expect(shouldResetPromachosSwipesOnFocusChange(false, false)).toBe(false);
   });
 });

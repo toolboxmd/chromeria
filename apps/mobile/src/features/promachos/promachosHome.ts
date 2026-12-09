@@ -16,12 +16,14 @@ import { use } from "react";
 
 import { useEnvironmentServerConfig, useProjects, useServerConfigs } from "../../state/entities";
 import { mobilePreferencesAtom } from "../../state/preferences";
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import { useMobileProjectGroupingSettings } from "../../state/project-grouping";
 import {
   navigationCustomizationAvailable,
   resolveHiddenNavigationTabs,
 } from "../layout/workspace/navigation-tab-order";
 import { PromachosDraftContext } from "./promachosDraft";
+import { selectPromachosStartHome } from "./promachosStartHome";
 
 /**
  * The homes the connected environments name: `start` is where a new conversation opens, null when
@@ -36,10 +38,11 @@ export function usePromachosHome(active = true): {
   const projects = useProjects();
   const configs = useServerConfigs();
   const grouping = useMobileProjectGroupingSettings();
+  const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
   const homes = active ? promachosHomes(configs, projects, null) : [];
   return {
     homes,
-    start: homes[0] ?? null,
+    start: selectPromachosStartHome(homes, connectedEnvironmentIds),
     refs: promachosHomeRefs(projects, homes, grouping),
   };
 }

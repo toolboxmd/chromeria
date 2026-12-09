@@ -13,7 +13,7 @@ import { ThreadSwipeable } from "../home/thread-swipe-actions";
 import type { useThreadListActions } from "../home/useThreadListActions";
 import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
 import { CustomSnoozeSheet } from "../threads/CustomSnoozeSheet";
-import { promachosConversationSwipes } from "./promachosSwipe";
+import { promachosConversationSwipeResetKey, promachosConversationSwipes } from "./promachosSwipe";
 import {
   resolveThreadListV2SnoozeMenuSelection,
   resolveThreadListV2SnoozePresets,
@@ -33,6 +33,8 @@ export function PromachosConversationSwipe(props: {
   readonly snoozePresets: ReadonlyArray<SnoozePresetSetting> | undefined;
   readonly nowMs: number;
   readonly actions: ReturnType<typeof useThreadListActions>;
+  readonly resetGeneration?: number;
+  readonly dormant?: boolean;
   readonly children: ReactNode;
 }) {
   const { thread, actions } = props;
@@ -129,7 +131,13 @@ export function PromachosConversationSwipe(props: {
       ) : null}
       <ThreadSwipeable
         threadKey={`${thread.environmentId}:${thread.id}`}
-        resetKey={`${thread.environmentId}:${thread.id}:${props.group}`}
+        resetKey={promachosConversationSwipeResetKey({
+          environmentId: thread.environmentId,
+          threadId: thread.id,
+          group: props.group,
+          resetGeneration: props.resetGeneration ?? 0,
+        })}
+        dormant={props.dormant}
         backgroundColor={theme[layout.usesSplitView ? "--color-drawer" : "--color-screen"]}
         enableTrackpadSwipe
         fullSwipeAction="primary"
