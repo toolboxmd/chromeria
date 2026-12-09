@@ -19,6 +19,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   cleanPromachosNoticeLabel,
+  isPromachosNoticeEqual,
   promachosNoticeForTurnItem,
   promachosStartsTimeGroup,
   promachosTurnItemDisposition,
@@ -389,6 +390,46 @@ describe("promachosNoticeForTurnItem", () => {
       tone: "neutral",
       target: { threadId: ThreadId.make("child-fork") },
     });
+  });
+
+  it("preserves remoteChild on subagent notices and detects tone/target changes in isPromachosNoticeEqual", () => {
+    const remoteChild = {
+      environmentId: "env-remote" as never,
+      threadId: ThreadId.make("remote-child-1"),
+      label: "bestia",
+      availability: "current" as const,
+    };
+    const running = promachosNoticeForTurnItem({
+      ...base,
+      status: "running",
+      type: "subagent",
+      title: "Remote Drafter",
+      subagentId: NodeId.make("sub-remote"),
+      origin: "app_owned",
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("provider-1"),
+      childThreadId: null,
+      remoteChild,
+      prompt: "Run checks",
+      result: null,
+    });
+    const completed = promachosNoticeForTurnItem({
+      ...base,
+      status: "completed",
+      type: "subagent",
+      title: "Remote Drafter",
+      subagentId: NodeId.make("sub-remote"),
+      origin: "app_owned",
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("provider-1"),
+      childThreadId: null,
+      remoteChild,
+      prompt: "Run checks",
+      result: null,
+    });
+    expect(running?.target?.remoteChild).toEqual(remoteChild);
+    expect(isPromachosNoticeEqual(running ?? undefined, completed ?? undefined)).toBe(false);
+    expect(isPromachosNoticeEqual(completed ?? undefined, { ...completed! })).toBe(true);
   });
 });
 

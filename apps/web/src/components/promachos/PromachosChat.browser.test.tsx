@@ -193,9 +193,8 @@ it("reveals Reply and time beside his messages on hover without reserving vertic
     expect(getComputedStyle(meta).position).toBe("absolute");
     const bubbleBox = bubble.element().getBoundingClientRect();
     const metaBox = meta.getBoundingClientRect();
-    // Meta floats in the right gutter beside the bubble, not stacked underneath it.
-    expect(metaBox.left).toBeGreaterThanOrEqual(bubbleBox.right - 1);
-    expect(metaBox.bottom).toBeLessThanOrEqual(bubbleBox.bottom + 12);
+    // Meta floats cleanly below the bubble without overlapping bubble text or reserving vertical height.
+    expect(metaBox.top).toBeGreaterThanOrEqual(bubbleBox.bottom - 1);
 
     await userEvent.hover(screen.getByText("How did it go?"));
     await vi.waitFor(() => expect(getComputedStyle(meta).opacity).toBe("0"));
@@ -359,9 +358,166 @@ it("reserves 0 px for hidden user and assistant hover toolbars on narrow desktop
   expect(
     replyBubble.getBoundingClientRect().top - userBubble.getBoundingClientRect().bottom,
   ).toBeLessThanOrEqual(16);
+
+  // Hovering the user bubble reveals Copy message and Copy prompt link above the following row.
+  await userEvent.hover(userBubble);
+  const inlineUserActions = userBubble
+    .closest<HTMLElement>("[data-timeline-row-id]")!
+    .querySelector<HTMLElement>('[data-user-message-actions="inline"]')!;
+  await vi.waitFor(() => expect(getComputedStyle(inlineUserActions).opacity).toBe("1"));
+
+  for (const label of ["Copy message", "Copy prompt link"]) {
+    const button = page
+      .elementLocator(inlineUserActions)
+      .getByRole("button", { name: label })
+      .element();
+    const rect = button.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    expect(hit, `elementFromPoint for ${label}`).not.toBeNull();
+    expect(button.contains(hit), `${label} should not be intercepted by the next row`).toBe(true);
+  }
 });
 
-it("renders PromachosNoticeLine as plain text in read-only timelines and routes unconnected remote targets safely", async () => {
+it.each([375, 480, 640, 900])(
+  "keeps revealed PromachosAssistantMeta clear of wide multi-line bubble glyphs and clickable at %dpx",
+  async (width) => {
+    const threadId = ThreadId.make(`thread-overlap-${width}`);
+    const runId = RunId.make(`run-overlap-${width}`);
+    // Older date forces a longer day-aware timestamp ("Mar 17, 19:12" / "Mar 17, 7:12 PM").
+    const at = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
+    const item = {
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      status: "completed" as const,
+      title: null,
+      startedAt: at,
+      completedAt: at,
+      updatedAt: at,
+    };
+    const wideText =
+      "This is a wide multi-line Promachos assistant bubble whose final line stretches across the bubble width to verify the hover Reply button and older timestamp never cover any text glyphs.";
+    const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        {
+          ...item,
+          id: TurnItemId.make(`a1-${width}`),
+          ordinal: 1,
+          type: "assistant_message" as const,
+          messageId: MessageId.make(`a1-${width}`),
+          text: wideText,
+          streaming: false,
+        },
+        {
+          ...item,
+          id: TurnItemId.make(`a2-${width}`),
+          ordinal: 2,
+          type: "assistant_message" as const,
+          messageId: MessageId.make(`a2-${width}`),
+          text: "Follow-up bubble directly underneath.",
+          streaming: false,
+        },
+      ].map((turnItem, position) => ({
+        item: turnItem,
+        position,
+        visibility: "local" as const,
+        sourceThreadId: threadId,
+        sourceItemId: turnItem.id,
+      })),
+      optimisticMessages: [],
+    });
+    const container = document.createElement("div");
+    container.style.cssText = `height: 500px; width: ${width}px; display: flex; flex-direction: column;`;
+    await using screen = await render(
+      <MessagesTimeline
+        presentation="promachos"
+        timelineEntries={timelineEntries}
+        onReplyToResponse={() => true}
+        isWorking={false}
+        listRef={createRef<LegendListRef | null>()}
+        latestRun={{
+          runId,
+          status: "completed",
+          startedAt: "2026-03-17T19:12:28.000Z",
+          completedAt: "2026-03-17T19:12:28.000Z",
+        }}
+        turnDiffSummaries={[]}
+        runs={[]}
+        routeThreadKey={`environment-local:${threadId}`}
+        onOpenThread={() => {}}
+        onForkFromRun={async () => {}}
+        supportsConversationRollback={false}
+        onRevertToTurnCount={() => {}}
+        isRevertingCheckpoint={false}
+        onImageExpand={() => {}}
+        activeThreadEnvironmentId={"environment-local" as never}
+        markdownCwd={undefined}
+        resolvedTheme="light"
+        timestampFormat="24-hour"
+        workspaceRoot={undefined}
+        anchorMessageId={null}
+        onAnchorReady={() => {}}
+        onAnchorSizeChanged={() => {}}
+        contentInsetEndAdjustment={0}
+        emptyPlaceholderInset={0}
+        liveFollowEnabled
+        onIsAtEndChange={() => {}}
+      />,
+      { container },
+    );
+
+    const firstParagraph = screen.getByText(wideText).element();
+    const firstBubble = firstParagraph.closest<HTMLElement>("div")!;
+    const secondBubble = screen
+      .getByText("Follow-up bubble directly underneath.")
+      .element()
+      .closest<HTMLElement>("div")!;
+    await expect.element(page.elementLocator(firstBubble)).toBeVisible();
+    await expect.element(page.elementLocator(secondBubble)).toBeVisible();
+
+    // Resting bubble-to-bubble gap stays tight.
+    expect(
+      secondBubble.getBoundingClientRect().top - firstBubble.getBoundingClientRect().bottom,
+    ).toBeLessThanOrEqual(16);
+
+    const row = firstBubble.closest<HTMLElement>("[data-timeline-row-id]")!;
+    const meta = row.querySelector<HTMLElement>("[data-promachos-assistant-meta]")!;
+    await userEvent.hover(firstBubble);
+    await vi.waitFor(() => expect(getComputedStyle(meta).opacity).toBe("1"));
+
+    // Assert zero rectangle intersection with every glyph line rect inside the bubble.
+    const metaRect = meta.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(firstParagraph);
+    for (const glyphRect of range.getClientRects()) {
+      const overlaps =
+        metaRect.left < glyphRect.right &&
+        metaRect.right > glyphRect.left &&
+        metaRect.top < glyphRect.bottom &&
+        metaRect.bottom > glyphRect.top;
+      expect(overlaps, `meta overlaps glyph rect at ${width}px`).toBe(false);
+    }
+
+    // Assert elementFromPoint hits the Reply button above the following row.
+    const replyButton = page
+      .elementLocator(meta)
+      .getByRole("button", { name: "Reply to this response" })
+      .element();
+    const replyRect = replyButton.getBoundingClientRect();
+    const hit = document.elementFromPoint(
+      replyRect.left + replyRect.width / 2,
+      replyRect.top + replyRect.height / 2,
+    );
+    expect(hit, `elementFromPoint for Reply at ${width}px`).not.toBeNull();
+    expect(replyButton.contains(hit), `Reply button intercepted at ${width}px`).toBe(true);
+  },
+);
+
+it("renders PromachosNoticeLine as plain text in read-only timelines and routes inherited remoteChild via linked/source viewer", async () => {
   const onOpenThread = vi.fn();
   const localNotice = {
     label: "Fix build · completed",
@@ -376,18 +532,18 @@ it("renders PromachosNoticeLine as plain text in read-only timelines and routes 
   await expect.element(readOnlyScreen.getByText("Fix build · completed")).toBeVisible();
   expect(readOnlyScreen.container.querySelector("button")).toBeNull();
 
-  // Remote child on an unconnected environment cannot open directly without a parent linked route.
-  const remoteNotice = {
-    label: "Remote task · completed",
+  // Genuinely unresolved remote target (no remoteChild descriptor, unconnected env) stays plain text.
+  const unresolvedRemoteNotice = {
+    label: "Unresolved remote · completed",
     tone: "completed" as const,
     target: {
       threadId: ThreadId.make("remote-child-1"),
       environmentId: EnvironmentId.make("env-remote-unconnected"),
     },
   };
-  await using remoteScreen = await render(
+  await using unresolvedScreen = await render(
     <PromachosNoticeLine
-      notice={remoteNotice}
+      notice={unresolvedRemoteNotice}
       parentRef={{
         environmentId: EnvironmentId.make("env-local"),
         threadId: ThreadId.make("parent-1"),
@@ -395,7 +551,38 @@ it("renders PromachosNoticeLine as plain text in read-only timelines and routes 
       onOpenThread={onOpenThread}
     />,
   );
-  await expect.element(remoteScreen.getByText("Remote task · completed")).toBeVisible();
-  expect(remoteScreen.container.querySelector("button")).toBeNull();
+  await expect.element(unresolvedScreen.getByText("Unresolved remote · completed")).toBeVisible();
+  expect(unresolvedScreen.container.querySelector("button")).toBeNull();
+
+  // Inherited subagent with remoteChild descriptor (no local subagent record on forked parent) remains clickable.
+  const inheritedRemoteNotice = {
+    label: "Inherited remote · completed",
+    tone: "completed" as const,
+    target: {
+      threadId: ThreadId.make("remote-child-2"),
+      environmentId: EnvironmentId.make("env-remote-unconnected"),
+      subagentId: NodeId.make("sub-inherited"),
+      remoteChild: {
+        environmentId: EnvironmentId.make("env-remote-unconnected"),
+        threadId: ThreadId.make("remote-child-2"),
+        label: "bestia",
+        availability: "current" as const,
+      },
+    },
+  };
+  await using inheritedScreen = await render(
+    <PromachosNoticeLine
+      notice={inheritedRemoteNotice}
+      parentRef={{
+        environmentId: EnvironmentId.make("env-local"),
+        threadId: ThreadId.make("forked-parent"),
+      }}
+      onOpenThread={onOpenThread}
+    />,
+  );
+  const inheritedButton = inheritedScreen.container.querySelector("button");
+  expect(inheritedButton).not.toBeNull();
+  await page.elementLocator(inheritedButton!).click();
+  // Routes via linked-read instead of direct onOpenThread on an unconnected environment.
   expect(onOpenThread).not.toHaveBeenCalled();
 });

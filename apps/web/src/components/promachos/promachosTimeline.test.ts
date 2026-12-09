@@ -15,6 +15,7 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import { deriveTimelineEntriesFromVisibleTurnItems, type TimelineEntry } from "../../session-logic";
 import {
+  computeStableMessagesTimelineRows,
   deriveMessagesTimelineRows,
   type MessagesTimelineRow,
 } from "../chat/MessagesTimeline.logic";
@@ -672,6 +673,59 @@ describe("Promachos V2 timeline", () => {
         },
       }),
     ]);
+  });
+
+  it("propagates live subagent status transitions through computeStableMessagesTimelineRows", () => {
+    const now = DateTime.makeUnsafe(at(5));
+    const makeSub = (status: "running" | "completed"): OrchestrationV2ProjectedTurnItem => ({
+      item: {
+        id: TurnItemId.make("sub-live"),
+        threadId: ThreadId.make("chat"),
+        runId: RunId.make("run-1"),
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status,
+        title: "Drafter: build",
+        startedAt: now,
+        completedAt: status === "completed" ? now : null,
+        updatedAt: now,
+        type: "subagent",
+        subagentId: NodeId.make("sub-live"),
+        origin: "provider_native",
+        driver: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId: ProviderInstanceId.make("provider-1"),
+        childThreadId: ThreadId.make("child-live"),
+        prompt: "Build project",
+        result: null,
+      },
+      position: 0,
+      visibility: "local",
+      sourceThreadId: ThreadId.make("chat"),
+      sourceItemId: TurnItemId.make("sub-live"),
+    });
+
+    const firstRows = promachosTimelineRows([
+      { kind: "event", id: "sub-live-row", createdAt: at(5), projectedItem: makeSub("running") },
+    ]);
+    const stable1 = computeStableMessagesTimelineRows(firstRows, { byId: new Map(), result: [] });
+
+    const secondRows = promachosTimelineRows([
+      { kind: "event", id: "sub-live-row", createdAt: at(5), projectedItem: makeSub("completed") },
+    ]);
+    const stable2 = computeStableMessagesTimelineRows(secondRows, stable1);
+
+    const noticeRow = stable2.result.find(
+      (row) => row.id === `${PROMACHOS_NOTICE_ROW_PREFIX}sub-live-row`,
+    );
+    expect(noticeRow).toMatchObject({
+      kind: "thinking",
+      label: "Drafter: build",
+      promachosNotice: expect.objectContaining({ tone: "completed" }),
+    });
   });
 
   it("preserves errors and subagent/notification/handoff notices in order inside a mixed work row, while hiding system_notice and compaction", () => {

@@ -1249,7 +1249,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
             floatActions && "@min-[37rem]:hidden",
             ctx.promachos &&
               !coarsePointer &&
-              "pointer-events-none absolute end-0 top-full z-10 w-auto rounded-md bg-background/95 px-1.5 py-0.5 shadow-xs focus-within:pointer-events-auto group-hover:pointer-events-auto",
+              "pointer-events-none absolute end-0 top-full z-20 w-auto rounded-md border border-border/60 bg-background/95 px-1.5 py-0.5 shadow-xs focus-within:pointer-events-auto group-hover:pointer-events-auto",
             ACTIONS_REVEAL_CLASS_NAME,
           )}
           data-user-message-actions="inline"

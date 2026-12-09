@@ -1663,7 +1663,10 @@ const ConversationTimeline = memo(function ConversationTimeline({
     <TimelineRowCtx value={sharedState}>
       {gapControls(item.id)}
       <div
-        className="messages-timeline-row-frame"
+        className={cn(
+          "messages-timeline-row-frame",
+          promachos && "relative hover:z-20 focus-within:z-20",
+        )}
         onPlayCapture={(event) => onAudioPlaybackChange(item.id, event)}
         onPauseCapture={(event) => onAudioPlaybackChange(item.id, event)}
         onEndedCapture={(event) => onAudioPlaybackChange(item.id, event)}
@@ -1756,6 +1759,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
               promachos && PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
             )}
             data-assistant-citation-viewport="true"
+            data-promachos-timeline={promachos ? "" : undefined}
             // Scopes the find ::highlight rules in index.css to a timeline that is searching.
             data-thread-find-highlights={findActive ? "" : undefined}
           >
@@ -2027,7 +2031,8 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
                 ? "pb-2"
                 : "pb-4",
         (row.kind === "message" && row.message.role === "assistant") ||
-          row.kind === "assistant-meta"
+          row.kind === "assistant-meta" ||
+          (ctx.promachos && row.kind === "sent-message")
           ? "group/assistant"
           : null,
       )}

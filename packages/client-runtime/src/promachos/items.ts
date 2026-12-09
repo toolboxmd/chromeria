@@ -1,6 +1,7 @@
 import type {
   EnvironmentId,
   NodeId,
+  OrchestrationV2RemoteTaskChild,
   OrchestrationV2Subagent,
   OrchestrationV2TurnItem,
   ThreadId,
@@ -19,6 +20,7 @@ export interface PromachosNoticeTarget {
   readonly environmentId?: EnvironmentId | null | undefined;
   readonly subagentId?: NodeId | undefined;
   readonly taskIds?: ReadonlyArray<NodeId> | undefined;
+  readonly remoteChild?: OrchestrationV2RemoteTaskChild | undefined;
 }
 
 export interface PromachosNotice {
@@ -142,6 +144,7 @@ export function promachosNoticeForTurnItem(
       const target: PromachosNoticeTarget = {
         ...(child !== null ? { threadId: child.threadId, environmentId: child.environmentId } : {}),
         subagentId: item.subagentId,
+        ...(item.remoteChild !== undefined ? { remoteChild: item.remoteChild } : {}),
       };
       return { label, tone, target };
     }
@@ -208,6 +211,49 @@ export function resolvePromachosNoticeTarget(
     return { threadId: target.threadId, environmentId: target.environmentId ?? null };
   }
   return null;
+}
+
+/** Structural equality for PromachosNotice so timeline row memoization preserves live updates. */
+export function isPromachosNoticeEqual(
+  a: PromachosNotice | undefined,
+  b: PromachosNotice | undefined,
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  if (a.label !== b.label || a.tone !== b.tone) return false;
+  const at = a.target;
+  const bt = b.target;
+  if (at === bt) return true;
+  if (at === undefined || bt === undefined) return false;
+  if (
+    at.threadId !== bt.threadId ||
+    at.environmentId !== bt.environmentId ||
+    at.subagentId !== bt.subagentId
+  ) {
+    return false;
+  }
+  const aTasks = at.taskIds;
+  const bTasks = bt.taskIds;
+  if (aTasks !== bTasks) {
+    if (
+      aTasks === undefined ||
+      bTasks === undefined ||
+      aTasks.length !== bTasks.length ||
+      aTasks.some((id, index) => id !== bTasks[index])
+    ) {
+      return false;
+    }
+  }
+  if (at.remoteChild !== bt.remoteChild) {
+    if (
+      at.remoteChild === undefined ||
+      bt.remoteChild === undefined ||
+      JSON.stringify(at.remoteChild) !== JSON.stringify(bt.remoteChild)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // A pause this long starts a new group under its own time line.

@@ -133,9 +133,7 @@ export function SentMessageTimelineRow({
   const ctx = use(TimelineRowCtx);
 
   return (
-    <div
-      className={cn("relative min-w-0 px-1 py-0.5", ctx.promachos && "@container group/assistant")}
-    >
+    <div className={cn("relative min-w-0 px-1 py-0.5", ctx.promachos && "@container")}>
       <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
       {/* Sent messages have no message id; citations name their turn item instead. */}
       <AssistantCitationSource
@@ -298,7 +296,7 @@ function AssistantMessageMeta({
   );
 }
 
-/** Promachos mode: only Reply and the time, floated out of flow on hover or focus. */
+/** Promachos mode: only Reply and the time, floated cleanly below his bubbles on hover or focus. */
 function PromachosAssistantMeta({
   at,
   reply,
@@ -311,7 +309,7 @@ function PromachosAssistantMeta({
 
   return (
     <div
-      className="pointer-events-none absolute end-1 bottom-1 z-10 flex items-center gap-1 rounded-md bg-background/95 px-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 @min-[37rem]:bg-transparent @min-[37rem]:px-0 pointer-coarse:pointer-events-auto pointer-coarse:static pointer-coarse:mt-0.5 pointer-coarse:bg-transparent pointer-coarse:px-0 pointer-coarse:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 group-hover/assistant:pointer-events-auto group-hover/assistant:opacity-100"
+      className="pointer-events-none absolute start-1 top-full z-20 flex items-center gap-1 rounded-md border border-border/60 bg-background/95 px-1.5 py-0.5 text-xs tabular-nums shadow-xs opacity-0 transition-opacity duration-200 pointer-coarse:pointer-events-auto pointer-coarse:static pointer-coarse:mt-0.5 pointer-coarse:border-0 pointer-coarse:bg-transparent pointer-coarse:px-0 pointer-coarse:py-0 pointer-coarse:shadow-none pointer-coarse:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 group-hover/assistant:pointer-events-auto group-hover/assistant:opacity-100"
       data-promachos-assistant-meta=""
     >
       {reply ? <AssistantReplyButton message={reply.message} itemId={reply.itemId} /> : null}
