@@ -149,23 +149,30 @@ export const resolvePurposeIntent = Effect.fnUntraced(function* (input: {
 
 /**
  * Every delegation entry point resolves here: a child serves its authenticated
- * calling run's purpose unless the caller explicitly assigns another.
+ * calling run's purpose unless the caller explicitly assigns another. An unscoped
+ * calling run whose thread has since selected an Issue or PR delegates that task.
  */
 export const resolveDelegatedPurposeIntent = (input: {
   readonly intent: PurposeIntent | undefined;
   readonly selection: PurposeSelection | undefined;
   readonly parentThreadId: ThreadId;
   readonly parentRun: Pick<OrchestrationV2Run, "id" | "purpose">;
-}) =>
-  resolvePurposeIntent({
+}) => {
+  const runScope = executionPurposeOf(input.parentRun).scope;
+  const selected = purposeSelectionOf({ purposeSelection: input.selection }).scope;
+  return resolvePurposeIntent({
     intent: input.intent ?? { version: 1, intent: { type: "inherit" } },
     selection: input.selection,
     inherited: {
       version: 1,
-      scope: executionPurposeOf(input.parentRun).scope,
+      scope:
+        runScope.type === "unscoped" && runScope.reason !== "mixed" && selected.type === "single"
+          ? selected
+          : runScope,
       provenance: { type: "parent_run", threadId: input.parentThreadId, runId: input.parentRun.id },
     },
   });
+};
 
 /** Validated system causes keep one owner only when every cause agrees. */
 export function purposeFromCauses(

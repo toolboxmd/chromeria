@@ -966,7 +966,7 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("a delegated child inherits a deliberately unscoped parent run exactly", () =>
+it.effect("a delegated child inherits an unscoped parent run until its thread links a task", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const sink = yield* EventSink.EventSinkV2;
@@ -1035,6 +1035,38 @@ it.effect("a delegated child inherits a deliberately unscoped parent run exactly
       scope: { type: "unscoped", reason: "deliberate" },
       provenance: { type: "parent_run", threadId: parentId, runId: parentRun.id },
     });
+    // chromeria#1086: the run linked its Issue after admission; later children serve it.
+    const selection = (yield* orchestrator.getThreadShell(parentId))!.purposeSelection!;
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("unscoped-inherit-agent-link"),
+      threadId: parentId,
+      purposeSelection: { expectedRevision: selection.revision, scope: scopedA },
+    });
+    yield* orchestrator.dispatch({
+      type: "delegated_task.request",
+      commandId: CommandId.make("unscoped-inherit-delegate-after-link"),
+      parentThreadId: parentId,
+      parentRunId: parentRun.id,
+      parentNodeId,
+      task: "isolated child fixture after link",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdBy: "agent",
+      creationSource: "mcp",
+      completionWake: "always",
+    });
+    const linked = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+      (candidate) => candidate.id !== task.id,
+    )!;
+    const linkedChild = yield* orchestrator.getThreadProjection(linked.childThreadId!);
+    assert.deepEqual(linkedChild.runs[0]?.purpose, {
+      version: 1,
+      scope: scopedA,
+      provenance: { type: "parent_run", threadId: parentId, runId: parentRun.id },
+    });
+    assert.deepEqual(linkedChild.thread.purposeSelection, { revision: 1, scope: scopedA });
   }).pipe(Effect.provide(layerTest)),
 );
 
