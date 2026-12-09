@@ -5,8 +5,9 @@ replies show as bubbles, one per paragraph, and yours on the right. While he wor
 one status line under your message names what he is doing, then turns into
 "Typing…" just before his reply. Tables sit on their own card. A gray line gives
 the time after an hour's pause or when a new day starts, and marks a handoff or
-a fork. Background steps, such as a Drafter finishing, show no line. On web and
-desktop, point at one of his messages to see its time and a Reply button.
+a fork. Background updates, such as a Drafter finishing, show as a compact inline
+status line that opens its thread when available. On web and
+desktop, point at one of his messages to see its time and a Reply button beside it.
 Questions and approvals appear as cards in the chat. The conversation list shows
 the start of each conversation's newest message, or what he is doing while he works
 or needs you. A dot on the row shows its state: blue while he works, orange when he

@@ -423,7 +423,11 @@ import {
   promachosRunIds,
   promachosWorkGroupIds,
 } from "../promachos/promachosFeed";
-import { PromachosLine, PromachosStatusLine } from "../promachos/PromachosStatusLine";
+import {
+  PromachosLine,
+  PromachosNoticeLine,
+  PromachosStatusLine,
+} from "../promachos/PromachosStatusLine";
 
 // iOS interactive dismissal starts only once the finger reaches the keyboard, below the floating
 // composer, so a drag toward older messages dismisses it explicitly.
@@ -2406,7 +2410,13 @@ function renderFeedEntryRow(
   }
 
   if (entry.type === "thinking" && entry.id.startsWith(PROMACHOS_NOTICE_ROW_PREFIX)) {
-    return <PromachosLine kind="notice" label={entry.label ?? ""} />;
+    return (
+      <PromachosNoticeLine
+        notice={entry.promachosNotice ?? { label: entry.label ?? "", tone: "neutral" }}
+        environmentId={props.environmentId}
+        threadId={props.threadId}
+      />
+    );
   }
 
   if (

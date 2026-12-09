@@ -10,6 +10,10 @@ import {
   worktreeSetupSettledTurn,
 } from "@t3tools/client-runtime/worktree-setup";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
+import {
+  isPromachosNoticeEqual,
+  type PromachosNotice,
+} from "@t3tools/client-runtime/promachos/items";
 import { keepWarmPingRunIds, keepWarmPingsLabel } from "@t3tools/client-runtime/thread-idle-mode";
 import {
   isLiveSubagentTurnItem,
@@ -607,6 +611,8 @@ type MessagesTimelineRowContent =
       createdAt: string | null;
       /** Replaces "Thinking" while the run has done nothing since launching children that still run. */
       label?: string;
+      /** Structured Promachos inline notice metadata (tone + optional child thread target). */
+      promachosNotice?: PromachosNotice;
       groupId?: string;
       expanded?: boolean;
     }
@@ -3073,7 +3079,8 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.createdAt === bt.createdAt &&
         a.groupId === bt.groupId &&
         a.expanded === bt.expanded &&
-        a.label === bt.label
+        a.label === bt.label &&
+        isPromachosNoticeEqual(a.promachosNotice, bt.promachosNotice)
       );
     }
     case "worktree-setup": {

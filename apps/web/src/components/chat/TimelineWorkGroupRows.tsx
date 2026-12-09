@@ -66,7 +66,11 @@ import {
 } from "./TimelineWorkEntryRow.logic";
 import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
 import { useMcpServerIcon } from "./McpServerIconsContext";
-import { PromachosLine, PromachosStatusLine } from "../promachos/PromachosChrome";
+import {
+  PromachosLine,
+  PromachosNoticeLine,
+  PromachosStatusLine,
+} from "../promachos/PromachosChrome";
 import {
   PROMACHOS_NOTICE_ROW_PREFIX,
   PROMACHOS_STATUS_ROW_ID,
@@ -453,7 +457,14 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
     return <PromachosLine kind="time" at={row.createdAt} />;
   }
   if (ctx.promachos && row.id.startsWith(PROMACHOS_NOTICE_ROW_PREFIX)) {
-    return <PromachosLine kind="notice" label={row.label ?? ""} />;
+    const notice = row.promachosNotice ?? { label: row.label ?? "", tone: "neutral" as const };
+    return (
+      <PromachosNoticeLine
+        notice={notice}
+        parentRef={ctx.threadRef}
+        onOpenThread={ctx.onOpenThread}
+      />
+    );
   }
   if (ctx.promachos && (row.id === PROMACHOS_STATUS_ROW_ID || row.id === PROMACHOS_TYPING_ROW_ID)) {
     return <PromachosStatusLine label={row.label} typing={row.id === PROMACHOS_TYPING_ROW_ID} />;

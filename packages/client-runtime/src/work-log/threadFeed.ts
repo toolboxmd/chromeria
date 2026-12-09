@@ -282,6 +282,8 @@ type ThreadFeedEntryContent =
       readonly createdAt: string;
       readonly runId: RunId | null;
       readonly label?: string;
+      /** Structured Promachos inline notice metadata (tone + optional child thread target). */
+      readonly promachosNotice?: import("../promachos/items.ts").PromachosNotice;
       /** Shown instead of "Thinking" while the provider has not started a turn. */
       readonly providerStartingLabel?: string;
       /** The starting provider's driver, whose logo replaces the thinking icon. */

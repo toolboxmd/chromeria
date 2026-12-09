@@ -26,7 +26,11 @@ import { AssistantCitationSource } from "./AssistantCitationSource";
 import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
 import { cn } from "~/lib/utils";
 import { PROMACHOS_BUBBLE_MARKDOWN } from "../promachos/promachosBubbles";
-import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
+import {
+  formatChatTimestampTooltip,
+  formatDayAwareTimestamp,
+  formatShortTimestamp,
+} from "../../timestampFormat";
 import { readThreadTurnItems } from "../../state/entities";
 import { useV2ItemSupport } from "../../state/v2ItemSupport";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
@@ -51,7 +55,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
 
   return (
     <>
-      <div className="relative min-w-0 px-1 py-0.5">
+      <div className={cn("relative min-w-0 px-1 py-0.5", ctx.promachos && "@container")}>
         <MessageAuthorHeading>{APP_BASE_NAME}</MessageAuthorHeading>
         <div
           data-thread-find-text="true"
@@ -133,7 +137,7 @@ export function SentMessageTimelineRow({
   const ctx = use(TimelineRowCtx);
 
   return (
-    <div className={cn("min-w-0 px-1 py-0.5", ctx.promachos && "group/assistant")}>
+    <div className={cn("relative min-w-0 px-1 py-0.5", ctx.promachos && "@container")}>
       <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
       {/* Sent messages have no message id; citations name their turn item instead. */}
       <AssistantCitationSource
@@ -296,7 +300,7 @@ function AssistantMessageMeta({
   );
 }
 
-/** Promachos mode: only Reply and the time, shown on hover or focus under his bubbles. */
+/** Promachos mode: only Reply and time-of-day in the right gutter on hover or focus. */
 function PromachosAssistantMeta({
   at,
   reply,
@@ -309,15 +313,17 @@ function PromachosAssistantMeta({
 
   return (
     <div
-      className="mt-0.5 flex items-center gap-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100"
+      className="pointer-events-none absolute end-1 bottom-0.5 z-20 flex flex-col items-end gap-0.5 text-xs tabular-nums opacity-0 transition-opacity duration-200 @min-[36rem]:flex-row @min-[36rem]:items-center @min-[36rem]:gap-1 pointer-coarse:pointer-events-auto pointer-coarse:static pointer-coarse:mt-0.5 pointer-coarse:flex-row pointer-coarse:items-center pointer-coarse:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 group-hover/assistant:pointer-events-auto group-hover/assistant:opacity-100"
       data-promachos-assistant-meta=""
     >
       {reply ? <AssistantReplyButton message={reply.message} itemId={reply.itemId} /> : null}
       <SharedTooltipTrigger
-        render={<p className="text-muted-foreground text-xs tabular-nums" />}
+        render={
+          <p className="whitespace-nowrap text-muted-foreground text-2xs leading-none tabular-nums @min-[36rem]:text-xs" />
+        }
         label={formatChatTimestampTooltip(at, ctx.timestampFormat, m)}
       >
-        {formatDayAwareTimestamp(at, ctx.timestampFormat, undefined, undefined, m)}
+        {formatShortTimestamp(at, ctx.timestampFormat)}
       </SharedTooltipTrigger>
     </div>
   );

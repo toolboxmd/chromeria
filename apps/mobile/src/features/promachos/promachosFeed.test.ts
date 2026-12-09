@@ -79,7 +79,7 @@ describe("promachosFeedRows", () => {
     ]);
   });
 
-  it("hides a Drafter it started, and starts a time line after a long pause or a new day", () => {
+  it("shows a Drafter notice inline, and starts a time line after a long pause or a new day", () => {
     // Local wall-clock times, so the day boundary holds in any timezone.
     const local = (day: number, hour: number, minute: number) =>
       new Date(2026, 10, day, hour, minute).toISOString();
@@ -98,7 +98,21 @@ describe("promachosFeedRows", () => {
       row({
         type: "activity-group",
         id: "drafter",
-        activities: [activity("subagent", "Started Drafter: fix the build")],
+        activities: [
+          {
+            id: "subagent-activity",
+            summary: "Started Drafter: fix the build",
+            projectedItem: {
+              item: {
+                type: "subagent",
+                status: "completed",
+                title: "Drafter: fix the build",
+                subagentId: "sub-1",
+                childThreadId: "child-1",
+              },
+            },
+          },
+        ],
       }),
       row({
         type: "message",
@@ -112,6 +126,7 @@ describe("promachosFeedRows", () => {
     ).toEqual([
       ["promachos-time:a", null],
       ["a", null],
+      ["promachos-notice:subagent-activity", "Drafter: fix the build"],
       ["promachos-time:b", null],
       ["b", null],
     ]);
@@ -220,8 +235,31 @@ describe("promachosFeedRows", () => {
         id: "mixed-all",
         activities: [
           activity("error", "Provider failed"),
-          activity("subagent", "Started Drafter: fix tests"),
-          activity("notification", "Delegated task finished"),
+          {
+            id: "subagent-activity",
+            summary: "Started Drafter: fix tests",
+            projectedItem: {
+              item: {
+                type: "subagent",
+                status: "completed",
+                title: "Drafter: fix tests",
+                subagentId: "sub-2",
+                childThreadId: null,
+              },
+            },
+          },
+          {
+            id: "notification-activity",
+            summary: 'Delegated task "Check PR" completed',
+            projectedItem: {
+              item: {
+                type: "notification",
+                source: { kind: "delegated_task", taskIds: ["task-1"], childThreadId: "child-pr" },
+                outcome: "completed",
+                summary: 'Delegated task "Check PR" completed',
+              },
+            },
+          },
           activity("handoff", "Switched provider"),
           { ...activity("dynamic_tool", "Asking for a secret"), live: true },
         ],
@@ -233,6 +271,20 @@ describe("promachosFeedRows", () => {
         type: "activity-group",
         id: "mixed-all",
         activities: [activity("error", "Provider failed")],
+      }),
+      expect.objectContaining({
+        type: "thinking",
+        id: "promachos-notice:subagent-activity",
+        label: "Drafter: fix tests",
+      }),
+      expect.objectContaining({
+        type: "thinking",
+        id: "promachos-notice:notification-activity",
+        label: "Check PR · completed",
+        promachosNotice: expect.objectContaining({
+          tone: "completed",
+          target: expect.objectContaining({ threadId: "child-pr" }),
+        }),
       }),
       expect.objectContaining({
         type: "thinking",

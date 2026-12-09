@@ -17,7 +17,14 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { promachosStartsTimeGroup, promachosTurnItemDisposition } from "./items.ts";
+import {
+  cleanPromachosNoticeLabel,
+  isPromachosNoticeEqual,
+  promachosNoticeForTurnItem,
+  promachosStartsTimeGroup,
+  promachosTurnItemDisposition,
+  resolvePromachosNoticeTarget,
+} from "./items.ts";
 
 const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
 
@@ -181,8 +188,8 @@ describe("promachosTurnItemDisposition", () => {
     expect(promachosTurnItemDisposition(running)).toBe("hide");
   });
 
-  it("classifies handoff and fork as notice, and hides subagent and notification wakes", () => {
-    const wakeItems: ReadonlyArray<OrchestrationV2TurnItem> = [
+  it("classifies handoff, fork, subagent, and notification items as notice", () => {
+    const noticeItems: ReadonlyArray<OrchestrationV2TurnItem> = [
       {
         ...base,
         type: "subagent",
@@ -201,8 +208,6 @@ describe("promachosTurnItemDisposition", () => {
         outcome: "completed",
         summary: "Done",
       },
-    ];
-    const noticeItems: ReadonlyArray<OrchestrationV2TurnItem> = [
       {
         ...base,
         type: "handoff",
@@ -224,9 +229,6 @@ describe("promachosTurnItemDisposition", () => {
 
     for (const item of noticeItems) {
       expect(promachosTurnItemDisposition(item), item.type).toBe("notice");
-    }
-    for (const item of wakeItems) {
-      expect(promachosTurnItemDisposition(item), item.type).toBe("hide");
     }
   });
 
@@ -264,6 +266,170 @@ describe("promachosTurnItemDisposition", () => {
     for (const item of hiddenItems) {
       expect(promachosTurnItemDisposition(item), item.type).toBe("hide");
     }
+  });
+});
+
+describe("promachosNoticeForTurnItem", () => {
+  it("strips noisy delegated-task quotes and maps outcomes to semantic tones and targets", () => {
+    expect(cleanPromachosNoticeLabel('Delegated task "Fix Promachos spacing" completed')).toBe(
+      "Fix Promachos spacing · completed",
+    );
+    expect(cleanPromachosNoticeLabel("Subagent: Drafter: run checks")).toBe("Drafter: run checks");
+
+    const completed = promachosNoticeForTurnItem({
+      ...base,
+      type: "notification",
+      source: {
+        kind: "delegated_task",
+        taskIds: [NodeId.make("task-1")],
+        childThreadId: ThreadId.make("child-1"),
+      },
+      outcome: "completed",
+      summary: 'Delegated task "Fix Promachos spacing" completed',
+    });
+    expect(completed).toEqual({
+      label: "Fix Promachos spacing · completed",
+      tone: "completed",
+      target: {
+        threadId: ThreadId.make("child-1"),
+        subagentId: NodeId.make("task-1"),
+        taskIds: [NodeId.make("task-1")],
+      },
+    });
+
+    const failed = promachosNoticeForTurnItem({
+      ...base,
+      type: "notification",
+      source: { kind: "delegated_task", taskIds: [NodeId.make("task-2")] },
+      outcome: "failed",
+      summary: 'Delegated task "Run tests" failed',
+    });
+    expect(failed).toEqual({
+      label: "Run tests · failed",
+      tone: "failed",
+      target: {
+        subagentId: NodeId.make("task-2"),
+        taskIds: [NodeId.make("task-2")],
+      },
+    });
+
+    expect(
+      resolvePromachosNoticeTarget(failed?.target, [
+        {
+          id: NodeId.make("task-2"),
+          childThreadId: ThreadId.make("resolved-child"),
+          remoteChild: undefined,
+        },
+      ]),
+    ).toEqual({ threadId: ThreadId.make("resolved-child"), environmentId: null });
+  });
+
+  it("keeps multi-task Run group completion notices non-clickable regardless of subagent order", () => {
+    const taskA = NodeId.make("task-a");
+    const taskB = NodeId.make("task-b");
+    const subA = { id: taskA, childThreadId: ThreadId.make("child-a"), remoteChild: undefined };
+    const subB = { id: taskB, childThreadId: ThreadId.make("child-b"), remoteChild: undefined };
+
+    const aggregate = promachosNoticeForTurnItem({
+      ...base,
+      type: "notification",
+      source: {
+        kind: "delegated_task",
+        taskIds: [taskA, taskB],
+        childThreadId: ThreadId.make("child-a"),
+      },
+      outcome: "completed",
+      summary: "Run group completed",
+    });
+    expect(aggregate).toEqual({ label: "Run group completed", tone: "completed" });
+    expect(aggregate?.target).toBeUndefined();
+
+    // Defensive check on resolvePromachosNoticeTarget with multi-task targets in either order.
+    const multiTarget = { taskIds: [taskA, taskB] };
+    expect(resolvePromachosNoticeTarget(multiTarget, [subA, subB])).toBeNull();
+    expect(resolvePromachosNoticeTarget(multiTarget, [subB, subA])).toBeNull();
+  });
+
+  it("does not link a fork notice back to the current thread", () => {
+    const sourceThreadId = ThreadId.make("source-thread");
+    const fromRun = promachosNoticeForTurnItem({
+      ...base,
+      type: "fork",
+      title: "Forked from conversation",
+      providerThreadId: undefined,
+      source: { type: "run", threadId: sourceThreadId, runId: RunId.make("run-source") },
+      targetThreadId: base.threadId,
+    });
+    expect(fromRun).toEqual({
+      label: "Forked from conversation",
+      tone: "neutral",
+      target: { threadId: sourceThreadId },
+    });
+
+    const selfTarget = promachosNoticeForTurnItem({
+      ...base,
+      type: "fork",
+      title: "Forked from conversation",
+      providerThreadId: undefined,
+      source: { type: "node", nodeId: NodeId.make("node-1") },
+      targetThreadId: base.threadId,
+    });
+    expect(selfTarget).toEqual({ label: "Forked from conversation", tone: "neutral" });
+    expect(selfTarget?.target).toBeUndefined();
+
+    const otherFork = promachosNoticeForTurnItem({
+      ...base,
+      type: "fork",
+      title: "Conversation fork",
+      providerThreadId: undefined,
+      source: { type: "node", nodeId: NodeId.make("node-1") },
+      targetThreadId: ThreadId.make("child-fork"),
+    });
+    expect(otherFork).toEqual({
+      label: "Conversation fork",
+      tone: "neutral",
+      target: { threadId: ThreadId.make("child-fork") },
+    });
+  });
+
+  it("preserves remoteChild on subagent notices and detects tone/target changes in isPromachosNoticeEqual", () => {
+    const remoteChild = {
+      environmentId: "env-remote" as never,
+      threadId: ThreadId.make("remote-child-1"),
+      label: "bestia",
+      availability: "current" as const,
+    };
+    const running = promachosNoticeForTurnItem({
+      ...base,
+      status: "running",
+      type: "subagent",
+      title: "Remote Drafter",
+      subagentId: NodeId.make("sub-remote"),
+      origin: "app_owned",
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("provider-1"),
+      childThreadId: null,
+      remoteChild,
+      prompt: "Run checks",
+      result: null,
+    });
+    const completed = promachosNoticeForTurnItem({
+      ...base,
+      status: "completed",
+      type: "subagent",
+      title: "Remote Drafter",
+      subagentId: NodeId.make("sub-remote"),
+      origin: "app_owned",
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("provider-1"),
+      childThreadId: null,
+      remoteChild,
+      prompt: "Run checks",
+      result: null,
+    });
+    expect(running?.target?.remoteChild).toEqual(remoteChild);
+    expect(isPromachosNoticeEqual(running ?? undefined, completed ?? undefined)).toBe(false);
+    expect(isPromachosNoticeEqual(completed ?? undefined, { ...completed! })).toBe(true);
   });
 });
 

@@ -1,3 +1,4 @@
+import "./promachosTimeline.css";
 import type { MaintainScrollAtEndOptions } from "@legendapp/list/react";
 import { useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";

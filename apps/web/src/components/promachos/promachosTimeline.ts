@@ -1,7 +1,10 @@
 import { RunAttemptId, RunId, type TurnItemId } from "@t3tools/contracts";
 import {
+  cleanPromachosNoticeLabel,
+  promachosNoticeForTurnItem,
   promachosStartsTimeGroup,
   promachosTurnItemDisposition,
+  type PromachosNotice,
   type PromachosTurnItemDisposition,
 } from "@t3tools/client-runtime/promachos/items";
 
@@ -20,6 +23,7 @@ type FoldInput = Pick<
 
 export interface PromachosTimelineOptions {
   readonly labelForLiveWork?: (entry: WorkLogEntry, active: boolean) => string;
+  readonly subagentFallbackLabel?: string;
 }
 
 /** The one status row while he works; its label names his latest live step. */
@@ -31,7 +35,7 @@ export const PROMACHOS_TIME_ROW_PREFIX = "promachos-time:";
 export const PROMACHOS_NOTICE_ROW_PREFIX = "promachos-notice:";
 
 // Fallback for legacy/synthetic work entries that carry no projected V2 item.
-const LEGACY_NOTICE_ITEM_TYPES = new Set(["handoff", "fork"]);
+const LEGACY_NOTICE_ITEM_TYPES = new Set(["handoff", "fork", "subagent", "notification"]);
 
 function workEntryPromachosDisposition(
   entry: WorkLogEntry,
@@ -121,14 +125,28 @@ export function promachosTimelineRows(
       if (disposition === "keep") {
         keptBatch.push(entry);
       } else if (disposition === "notice") {
-        const noticeLabel = entry.detail ?? entry.label;
-        if (noticeLabel) {
+        const notice: PromachosNotice | null =
+          entry.projectedItem !== undefined
+            ? promachosNoticeForTurnItem(
+                entry.projectedItem.item,
+                entry.detail ??
+                  entry.label ??
+                  (entry.projectedItem.item.type === "subagent"
+                    ? (options?.subagentFallbackLabel ?? "Subagent")
+                    : undefined),
+              )
+            : (() => {
+                const label = cleanPromachosNoticeLabel(entry.detail ?? entry.label ?? "");
+                return label ? { label, tone: "neutral" as const } : null;
+              })();
+        if (notice !== null) {
           flushKept();
           push({
             kind: "thinking",
             id: `${PROMACHOS_NOTICE_ROW_PREFIX}${entry.id}`,
             createdAt: entry.createdAt,
-            label: noticeLabel,
+            label: notice.label,
+            promachosNotice: notice,
           });
         }
       }
@@ -180,16 +198,20 @@ export function promachosTimelineRows(
         if (disposition === "notice") {
           const members = row.subagents ?? [row.projectedItem];
           for (const member of members) {
-            const memberItem = member.item;
-            const noticeLabel =
-              memberItem.type === "system_notice" ? memberItem.message : memberItem.title;
-            if (noticeLabel) {
-              const noticeId = row.subagents ? memberItem.id : row.id;
+            const notice = promachosNoticeForTurnItem(
+              member.item,
+              member.item.type === "subagent"
+                ? (options?.subagentFallbackLabel ?? "Subagent")
+                : undefined,
+            );
+            if (notice !== null) {
+              const noticeId = row.subagents ? member.item.id : row.id;
               push({
                 kind: "thinking",
                 id: `${PROMACHOS_NOTICE_ROW_PREFIX}${noticeId}`,
                 createdAt: row.createdAt,
-                label: noticeLabel,
+                label: notice.label,
+                promachosNotice: notice,
               });
             }
           }
