@@ -7,11 +7,9 @@ import {
 import * as RemoteSecretPersistence from "../secrets/remoteSecretPersistence.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import {
-  executionPurposeOf,
   isPromachosThread,
   OrchestratorMcpCapabilitiesResult,
   PurposeIntent,
-  type TrackingReference,
 } from "@t3tools/contracts";
 import type { PreviewSnapshotTool } from "../mcp/toolkits/preview/tools.ts";
 import { toolEffect } from "../mcp/McpToolEffects.ts";
@@ -59,7 +57,6 @@ import { assertNotLinked, callerLinkOrigin } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { loadCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import { PurposeAdmissionError } from "../orchestration-v2/ExecutionPurpose.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as PeerAuthority from "./PeerAuthority.ts";
@@ -208,8 +205,6 @@ const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const requestOwner = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
-  // Preserve the resolved task reference for keyed remote worker launches across turns.
-  const forwardedWorkerReferences = new Map<string, TrackingReference>();
 
   /**
    * The caller's own limits here, which travel with every call it forwards.
@@ -392,61 +387,6 @@ const make = Effect.gen(function* () {
                 delegatedContinuation: evidence,
               }));
             }
-          }
-        }
-      }
-      if (
-        toolName === "t3_thread_launch" &&
-        args.prismRole === "worker" &&
-        args.delegatedFrom === undefined &&
-        ((typeof args.message === "string" && args.message.trim().length > 0) ||
-          (Array.isArray(args.attachments) && args.attachments.length > 0))
-      ) {
-        const intentType = isPurposeIntent(args.purposeIntent)
-          ? args.purposeIntent.intent.type
-          : undefined;
-        if (intentType !== "reference") {
-          const workerRefKey =
-            typeof args.clientRequestId === "string"
-              ? `${requestNamespace(scope)}:${environmentId}:${args.clientRequestId}`
-              : undefined;
-          let resolvedReference =
-            workerRefKey === undefined ? undefined : forwardedWorkerReferences.get(workerRefKey);
-          if (
-            resolvedReference === undefined &&
-            (args.purposeIntent === undefined || intentType === "inherit") &&
-            scope.thread !== undefined
-          ) {
-            const parent = yield* threads
-              .getThreadRecords(scope.thread.threadId, ["runs"])
-              .pipe(Effect.mapError(unavailable));
-            const activeRun = ThreadManagement.latestActiveRun(parent);
-            const activeScope =
-              activeRun === undefined ? undefined : executionPurposeOf(activeRun).scope;
-            if (activeScope?.type === "single") {
-              resolvedReference = activeScope.reference;
-            }
-          }
-          if (resolvedReference !== undefined) {
-            if (workerRefKey !== undefined && !forwardedWorkerReferences.has(workerRefKey)) {
-              if (forwardedWorkerReferences.size >= 1000) {
-                const oldestKey = forwardedWorkerReferences.keys().next().value;
-                if (oldestKey !== undefined) forwardedWorkerReferences.delete(oldestKey);
-              }
-              forwardedWorkerReferences.set(workerRefKey, resolvedReference);
-            }
-            ({ environmentId: _target, ...args } = yield* encode({
-              ...(params as Record<string, unknown>),
-              purposeIntent: {
-                version: 1,
-                intent: { type: "reference", reference: resolvedReference },
-              },
-            }));
-          } else {
-            return yield* new OrchestratorMcpFailure({
-              code: "invalid_request",
-              message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,
-            });
           }
         }
       }
