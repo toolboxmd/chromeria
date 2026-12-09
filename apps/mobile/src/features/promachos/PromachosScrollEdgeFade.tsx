@@ -26,13 +26,21 @@ const BOTTOM_STOPS = [
 export function PromachosScrollEdgeFade(props: {
   readonly edge: "top" | "bottom";
   readonly height: number;
-  readonly surface?: "screen" | "drawer";
+  readonly surface?: "screen" | "drawer" | "sheet-solid";
   readonly offset?: number;
 }) {
   const theme = useUniwindTheme();
   const gradientId = `promachos-scroll-edge-fade-${useId().replaceAll(":", "")}`;
   if (props.height <= 0) return null;
-  const color = String(theme[props.surface === "drawer" ? "--color-drawer" : "--color-screen"]);
+  const color = String(
+    theme[
+      props.surface === "drawer"
+        ? "--color-drawer"
+        : props.surface === "sheet-solid"
+          ? "--color-sheet-solid"
+          : "--color-screen"
+    ],
+  );
   const offset = props.offset ?? 0;
   const stops = props.edge === "top" ? TOP_STOPS : BOTTOM_STOPS;
   return (

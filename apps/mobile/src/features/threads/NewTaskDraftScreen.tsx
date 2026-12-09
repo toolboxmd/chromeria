@@ -197,6 +197,7 @@ export function NewTaskDraftScreen(props: {
       promachosModels,
       promachosDraftRoute,
       draftId: props.draftId,
+      initialProjectApplied: flow.draftKey !== null,
       requestedInitialProjectAvailable: Boolean(
         props.initialProjectRef?.environmentId &&
         props.initialProjectRef.projectId &&

@@ -37,6 +37,10 @@ describe("resolvePromachosDraftPresentation", () => {
     environmentId: EnvironmentId.make("env-1"),
     projectId: ProjectId.make("proj-other"),
   };
+  const otherMachineProject = {
+    environmentId: EnvironmentId.make("env-2"),
+    projectId: ProjectId.make("proj-2"),
+  };
 
   it("treats a reopened saved Promachos draft as an ordinary thread once home is cleared or changed", () => {
     expect(
@@ -44,6 +48,7 @@ describe("resolvePromachosDraftPresentation", () => {
         promachosModels: null,
         promachosDraftRoute: true,
         draftId: "new-task:saved-1",
+        initialProjectApplied: true,
         requestedInitialProjectAvailable: false,
         selectedProject: otherProject,
         initialProjectRef: undefined,
@@ -57,6 +62,7 @@ describe("resolvePromachosDraftPresentation", () => {
         promachosModels: null,
         promachosDraftRoute: true,
         draftId: undefined,
+        initialProjectApplied: false,
         requestedInitialProjectAvailable: true,
         selectedProject: otherProject,
         initialProjectRef: {
@@ -67,12 +73,30 @@ describe("resolvePromachosDraftPresentation", () => {
     ).toEqual({ promachos: false, awaitingInitialProject: true });
   });
 
+  it("does not blank a fresh Promachos draft after retargeting to another machine", () => {
+    expect(
+      resolvePromachosDraftPresentation({
+        promachosModels: null,
+        promachosDraftRoute: true,
+        draftId: undefined,
+        initialProjectApplied: true,
+        requestedInitialProjectAvailable: true,
+        selectedProject: otherMachineProject,
+        initialProjectRef: {
+          environmentId: String(homeProject.environmentId),
+          projectId: String(homeProject.projectId),
+        },
+      }),
+    ).toEqual({ promachos: false, awaitingInitialProject: false });
+  });
+
   it("renders as Promachos once the resolved project is in Promachos home", () => {
     expect(
       resolvePromachosDraftPresentation({
         promachosModels: [],
         promachosDraftRoute: true,
         draftId: undefined,
+        initialProjectApplied: true,
         requestedInitialProjectAvailable: true,
         selectedProject: homeProject,
         initialProjectRef: {

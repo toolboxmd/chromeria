@@ -15,13 +15,14 @@ export function selectPromachosStartHome(
 /**
  * Resolves Promachos presentation for a draft screen so it stays strictly aligned with the
  * creation payload: only a draft whose resolved project is currently in Promachos home renders as
- * a Promachos conversation, while a fresh `promachos: "1"` route still switching onto its target
- * home project waits instead of flashing an unrelated fallback project.
+ * a Promachos conversation, while a fresh `promachos: "1"` route still switching onto its initial
+ * home project (before its draft has been created) waits instead of flashing a fallback project.
  */
 export function resolvePromachosDraftPresentation(input: {
   readonly promachosModels: ReadonlyArray<unknown> | null;
   readonly promachosDraftRoute: boolean;
   readonly draftId: string | undefined;
+  readonly initialProjectApplied: boolean;
   readonly requestedInitialProjectAvailable: boolean;
   readonly selectedProject: ScopedProjectRef | null;
   readonly initialProjectRef:
@@ -34,6 +35,7 @@ export function resolvePromachosDraftPresentation(input: {
   const awaitingInitialProject =
     input.promachosDraftRoute &&
     !input.draftId &&
+    !input.initialProjectApplied &&
     input.requestedInitialProjectAvailable &&
     input.selectedProject !== null &&
     (input.selectedProject.environmentId !== input.initialProjectRef?.environmentId ||

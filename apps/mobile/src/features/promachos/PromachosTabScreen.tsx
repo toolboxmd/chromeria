@@ -3,6 +3,7 @@ import { AndroidHomeFabLayout } from "../home/AndroidHomeFab";
 import { usePromachosCompose } from "./usePromachosCompose";
 import { Button } from "../../components/ui/Button";
 import { openSettings } from "../settings/settings-navigation";
+import { useAndroidFloatingTabs } from "../settings/appearance/AppearancePreferencesProvider";
 import { useAtomValue } from "@effect/atom-react";
 import { useIsFocused } from "@react-navigation/native";
 import {
@@ -89,9 +90,15 @@ export function PromachosTabScreen() {
   const { layout } = useAdaptiveWorkspaceLayout();
   const deviceType = useDeviceType();
   const sidebarTabs = useSidebarWorkspaceTabs();
-  // Match WorkspaceRootScreen's surface selection so split sidebars with a toolbar use bg-screen.
+  const androidFloatingTabs = useAndroidFloatingTabs();
+  // Match WorkspaceRootScreen's surface selection: Android ScreenContent paints bg-sheet-solid,
+  // while iOS split sidebars with a toolbar paint bg-screen and picker sidebars paint bg-drawer.
   const sidebarPicker = sidebarTabs === "picker" || (deviceType === "pad" && layout.usesSplitView);
-  const edgeFadeSurface = sidebarPicker ? "drawer" : "screen";
+  const edgeFadeSurface =
+    Platform.OS === "android" ? "sheet-solid" : sidebarPicker ? "drawer" : "screen";
+  const showBottomFade =
+    bottomClearance > 0 &&
+    (Platform.OS === "ios" || (androidFloatingTabs && !layout.usesSplitView));
   return (
     <View className="flex-1">
       <ScrollView
@@ -122,7 +129,7 @@ export function PromachosTabScreen() {
           surface={edgeFadeSurface}
         />
       ) : null}
-      {bottomClearance > 0 ? (
+      {showBottomFade ? (
         <PromachosScrollEdgeFade
           edge="bottom"
           height={bottomClearance + 24}
