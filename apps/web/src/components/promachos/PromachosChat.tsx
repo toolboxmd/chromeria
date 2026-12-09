@@ -34,7 +34,7 @@ export function PromachosInlineCardHost({
     <div
       ref={hostRef}
       className={cn(
-        "mx-auto flex w-full max-w-(--chat-max-width) flex-col items-start empty:hidden",
+        "mx-auto flex w-full max-w-(--chat-content-max-width) flex-col items-start empty:hidden",
         PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
       )}
       data-promachos-inline-card-host=""
@@ -43,9 +43,10 @@ export function PromachosInlineCardHost({
 }
 
 /**
- * Renders a composer card inline in the chat when the chat has a host for it,
+ * Renders the composer's question card inline in the chat when the chat has a host for it,
  * and attached to the composer otherwise. The card keeps its owner, so its
- * handlers and state are the composer's own.
+ * handlers and state are the composer's own. Inline it is a whole card; attached it
+ * tucks under the composer.
  */
 export function PromachosInlineCard({
   host,
@@ -54,8 +55,17 @@ export function PromachosInlineCard({
   host: HTMLElement | null;
   children: ReactNode;
 }) {
-  if (host === null) return <ComposerBanner.Attachment>{children}</ComposerBanner.Attachment>;
-  return createPortal(<div className="w-full max-w-lg pb-4">{children}</div>, host);
+  const card = (
+    <ComposerBanner.Root
+      data-chat-composer-top-drawer="true"
+      variant="info"
+      detached={host !== null}
+    >
+      {children}
+    </ComposerBanner.Root>
+  );
+  if (host === null) return <ComposerBanner.Attachment>{card}</ComposerBanner.Attachment>;
+  return createPortal(<div className="w-full max-w-lg pb-4">{card}</div>, host);
 }
 
 /**
