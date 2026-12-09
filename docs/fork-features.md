@@ -4609,6 +4609,8 @@ sources and reasons.
     "apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx",
     "apps/web/src/speech/useEnvironmentSpeechInput.ts",
     "apps/web/src/speech/voiceInputSession.ts",
+    "packages/client-runtime/src/state/session.test.ts",
+    "packages/client-runtime/src/state/session.ts",
     "packages/client-runtime/src/voice-input/controller.test.ts",
     "packages/client-runtime/src/voice-input/controller.ts"
   ],

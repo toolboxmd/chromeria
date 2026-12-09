@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import { EnvironmentId, type AuthSessionState } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -13,6 +14,7 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import {
   AVAILABLE_CONNECTION_STATE,
+  ConnectionBlockedError,
   PrimaryConnectionTarget,
   type PreparedConnection,
 } from "../connection/model.ts";
@@ -161,6 +163,36 @@ describe("environment session state", () => {
       yield* SubscriptionRef.set(harness.transport, Option.some(rpcSession()));
       expect(sessionDeniesScope(yield* harness.nextSettled(), "orchestration:read")).toBe(true);
       expect(yield* Ref.get(harness.originChecks)).toBe(1);
+
+      // Wrapped DPoP credential renewal failures distinguish host refusals from clock skew.
+      const hostRefusal: AsyncResult.AsyncResult<AuthSessionState, unknown> = AsyncResult.failure(
+        Cause.fail(
+          new RpcHttp.RemoteEnvironmentAuthFetchError({
+            message: "Could not authorize the environment request.",
+            cause: new ConnectionBlockedError({
+              reason: "authentication",
+              hop: "server",
+              detail: "Credential revoked",
+            }),
+          }),
+        ),
+      );
+      expect(sessionDeniesScope(hostRefusal, "orchestration:operate")).toBe(true);
+
+      const clockSkew: AsyncResult.AsyncResult<AuthSessionState, unknown> = AsyncResult.failure(
+        Cause.fail(
+          new RpcHttp.RemoteEnvironmentAuthFetchError({
+            message: "Could not authorize the environment request.",
+            cause: new ConnectionBlockedError({
+              reason: "authentication",
+              hop: "server",
+              failureCause: "clock_skew",
+              detail: "Clock skew",
+            }),
+          }),
+        ),
+      );
+      expect(sessionDeniesScope(clockSkew, "orchestration:operate")).toBe(false);
     }),
   );
 });

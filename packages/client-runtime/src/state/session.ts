@@ -19,8 +19,9 @@ import { HttpClient } from "effect/http";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
+import { isHostCredentialRefusal } from "../connection/errors.ts";
+import { ConnectionBlockedError, type PreparedConnection } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
-import type { PreparedConnection } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
@@ -66,8 +67,31 @@ const isSessionRejectionError = Schema.is(
   ]),
 );
 const isSessionResponse = Schema.is(AuthSessionState);
+const isConnectionBlockedError = Schema.is(ConnectionBlockedError);
 const isUndeclaredStatusError = Schema.is(RemoteEnvironmentAuthUndeclaredStatusError);
 const isAuthFetchError = Schema.is(RemoteEnvironmentAuthFetchError);
+
+/**
+ * True only when the host itself refused the credential or scope, never on a network drop
+ * or clock-skew renewal error. Shared by session-scope checks and voice-startup fallbacks.
+ */
+export function isEnvironmentHostRejection(error: unknown): boolean {
+  if (isUndeclaredStatusError(error)) {
+    return error.status === 401 || error.status === 403;
+  }
+  if (isConnectionBlockedError(error)) {
+    return isHostCredentialRefusal(error);
+  }
+  // A twice-rejected relay credential arrives wrapping `authenticated: false`; a DPoP renewal
+  // refusal arrives wrapping a server-hop `ConnectionBlockedError`.
+  if (isAuthFetchError(error)) {
+    return (
+      isSessionResponse(error.cause) ||
+      (isConnectionBlockedError(error.cause) && isHostCredentialRefusal(error.cause))
+    );
+  }
+  return isSessionRejectionError(error);
+}
 
 /**
  * True only when the host said no: its session lacks the scope, or it rejected the credential.
@@ -82,13 +106,7 @@ export function sessionDeniesScope(
 }
 
 function isSessionRejection(cause: Cause.Cause<unknown>): boolean {
-  const error = Option.getOrNull(Cause.findErrorOption(cause));
-  if (isUndeclaredStatusError(error)) {
-    return error.status === 401 || error.status === 403;
-  }
-  // A twice-rejected relay credential arrives wrapping the `authenticated: false` response.
-  if (isAuthFetchError(error)) return isSessionResponse(error.cause);
-  return isSessionRejectionError(error);
+  return isEnvironmentHostRejection(Option.getOrNull(Cause.findErrorOption(cause)));
 }
 
 export const fetchEnvironmentSessionState = Effect.fn(

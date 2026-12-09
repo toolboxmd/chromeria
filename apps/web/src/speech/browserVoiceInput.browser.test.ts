@@ -1,4 +1,5 @@
 import { BearerConnectionTarget, ConnectionBlockedError } from "@t3tools/client-runtime/connection";
+import { RemoteEnvironmentAuthFetchError } from "@t3tools/client-runtime/rpc";
 import { VoiceInputController } from "@t3tools/client-runtime/voice-input";
 import {
   DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
@@ -510,8 +511,8 @@ it("ends capture on a DPoP host credential refusal wrapped in RemoteEnvironmentA
   const platform = createBrowserVoiceInputPlatform({
     getPrepared: () => {
       if (blockedError) {
-        const error = Object.assign(new Error("Could not authorize the environment request."), {
-          _tag: "RemoteEnvironmentAuthFetchError",
+        const error = new RemoteEnvironmentAuthFetchError({
+          message: "Could not authorize the environment request.",
           cause: blockedError,
         });
         blockedError = null;

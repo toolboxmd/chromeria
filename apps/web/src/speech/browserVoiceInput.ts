@@ -11,22 +11,14 @@ import {
   VoiceTranscriptionError,
   type VoiceTranscriptionOptions,
 } from "@t3tools/client-runtime/voice-input";
-import {
-  ConnectionBlockedError,
-  isHostCredentialRefusal,
-  type PreparedConnection,
-} from "@t3tools/client-runtime/connection";
-import {
-  AuthSessionState,
-  EnvironmentAuthInvalidError,
-  EnvironmentConnectApprovalPendingError,
-  EnvironmentOperationForbiddenError,
-  EnvironmentScopeRequiredError,
-  type CloudSpeechModelId,
-  type CloudSpeechProvider,
-  type EnvironmentSpeechStatus,
-  type SpeechStreamText,
-  type SpeechTranscriptionOptions,
+import type { PreparedConnection } from "@t3tools/client-runtime/connection";
+import { isEnvironmentHostRejection } from "@t3tools/client-runtime/state/session";
+import type {
+  CloudSpeechModelId,
+  CloudSpeechProvider,
+  EnvironmentSpeechStatus,
+  SpeechStreamText,
+  SpeechTranscriptionOptions,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
@@ -37,36 +29,6 @@ import { msg } from "gt-react";
 import { m } from "../i18n/messages";
 
 const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
-const isEnvironmentRejectionError = Schema.is(
-  Schema.Union([
-    EnvironmentAuthInvalidError,
-    EnvironmentConnectApprovalPendingError,
-    EnvironmentScopeRequiredError,
-    EnvironmentOperationForbiddenError,
-  ]),
-);
-const isAuthSessionState = Schema.is(AuthSessionState);
-const isConnectionBlockedError = Schema.is(ConnectionBlockedError);
-
-function isHostRejection(error: unknown): boolean {
-  if (isEnvironmentRejectionError(error)) return true;
-  if (isConnectionBlockedError(error)) return isHostCredentialRefusal(error);
-  if (typeof error !== "object" || error === null || !("_tag" in error)) return false;
-  if (
-    error._tag === "RemoteEnvironmentAuthUndeclaredStatusError" &&
-    "status" in error &&
-    (error.status === 401 || error.status === 403)
-  ) {
-    return true;
-  }
-  if (error._tag === "RemoteEnvironmentAuthFetchError" && "cause" in error) {
-    return (
-      isAuthSessionState(error.cause) ||
-      (isConnectionBlockedError(error.cause) && isHostCredentialRefusal(error.cause))
-    );
-  }
-  return false;
-}
 
 export function createBrowserVoiceInputPlatform(input: {
   /** Read per request, so a recording made across a reconnect still reaches its environment. */
@@ -139,7 +101,7 @@ export function createBrowserVoiceInputPlatform(input: {
       } catch (error) {
         throwIfVoiceTranscriptionAborted(options.signal);
         // Confirmed missing key or host denial ends capture; a reconnect falls back to finish.
-        if (isVoiceTranscriptionError(error) || isHostRejection(error)) throw error;
+        if (isVoiceTranscriptionError(error) || isEnvironmentHostRejection(error)) throw error;
       }
       throwIfVoiceTranscriptionAborted(options.signal);
       return {
@@ -152,7 +114,7 @@ export function createBrowserVoiceInputPlatform(input: {
       status = await runEnvironmentSpeech(getEnvironmentSpeechStatus(input.getPrepared()), options);
     } catch (error) {
       throwIfVoiceTranscriptionAborted(options.signal);
-      if (isHostRejection(error)) throw error;
+      if (isEnvironmentHostRejection(error)) throw error;
       // A reconnect during startup falls back to uploading the kept audio on finish.
       return { locale: "auto", transcribe: transcribeRecording };
     }
@@ -190,7 +152,7 @@ export function createBrowserVoiceInputPlatform(input: {
       url = await runEnvironmentSpeech(getEnvironmentSpeechStreamUrl(input.getPrepared()), options);
     } catch (error) {
       throwIfVoiceTranscriptionAborted(options.signal);
-      if (isHostRejection(error)) throw error;
+      if (isEnvironmentHostRejection(error)) throw error;
       return batch;
     }
     if (!canStream()) return batch;
