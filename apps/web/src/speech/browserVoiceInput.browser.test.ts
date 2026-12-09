@@ -231,7 +231,8 @@ it("streams the opening audio in order when the destination becomes ready during
   microphone.feed(continuing);
   await platform.recorder.stop();
   expect(feed.mock.calls).toEqual([[opening], [continuing]]);
-  expect(platform.recorder.uri).toBeNull();
+  expect(platform.recorder.uri).not.toBeNull();
+  platform.deleteRecording(platform.recorder.uri!);
   await expect(transcription.streaming?.finish({ signal: abort.signal })).resolves.toBe("hello");
 });
 
@@ -364,4 +365,108 @@ it("keeps a streamed take when the speech socket drops and sends it as a recordi
     [Math.fround(0.1), Math.fround(0.2)],
   ]);
   expect(commitDraft).toHaveBeenCalledWith("kept", { start: 4, end: 4 });
+});
+
+it("falls back to batch upload when the speech socket drops while finishing or ticket setup fails", async () => {
+  using microphone = capture();
+  const sockets: EventTarget[] = [];
+  let failTicket = false;
+  let failFirstBatch = true;
+  using _socket = stubGlobal(
+    "WebSocket",
+    class extends EventTarget {
+      constructor() {
+        super();
+        sockets.push(this);
+        queueMicrotask(() => this.dispatchEvent(new Event("open")));
+      }
+      revision = 0;
+      send(data: unknown) {
+        if (typeof data !== "string") {
+          const revision = this.revision++;
+          queueMicrotask(() =>
+            this.dispatchEvent(
+              new MessageEvent("message", { data: JSON.stringify({ type: "update", revision }) }),
+            ),
+          );
+          return;
+        }
+        const message = JSON.parse(data) as { type: string };
+        if (message.type === "start") {
+          this.dispatchEvent(new MessageEvent("message", { data: '{"type":"ready"}' }));
+        } else if (message.type === "finish") {
+          // Drop the socket after Finish while waiting for the final transcript.
+          queueMicrotask(() => this.dispatchEvent(new Event("close")));
+        }
+      }
+      close() {}
+    },
+  );
+  const requests: Uint8Array[] = [];
+  const fetch = globalThis.fetch;
+  using _network = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url.endsWith("/api/voice/status")) return Response.json(status);
+    if (request.url.includes("/api/auth/websocket-ticket/")) {
+      if (failTicket) return new Response(null, { status: 503 });
+      return Response.json({ ticket: "stream-ticket", expiresAt: "2030-01-01T00:00:00.000Z" });
+    }
+    if (request.url.endsWith("/api/voice/transcribe")) {
+      requests.push(decodeSpeechPcmRequest(new Uint8Array(await request.arrayBuffer())).pcm);
+      if (failFirstBatch) {
+        failFirstBatch = false;
+        return new Response(null, { status: 503 });
+      }
+      return Response.json({ text: "recovered" });
+    }
+    return fetch(input, init);
+  });
+  const onError = vi.fn();
+  const platform = createBrowserVoiceInputPlatform({
+    getPrepared: () => prepared,
+    hasAudioConsent: () => true,
+    getStreamingEnabled: () => true,
+    getTranscriptionOptions: () => DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+    getMicrophoneId: () => "",
+    onLevel() {},
+    onDurationLimit() {},
+    onText() {},
+    onError,
+  });
+  const commitDraft = vi.fn();
+  const controller = new VoiceInputController({
+    recorder: platform.recorder,
+    retryFailedRecording: true,
+    getTranscriber: () => platform.transcriber,
+    requestPermission: async () => ({ granted: true, canAskAgain: true }),
+    configureRecording: async () => {},
+    releaseRecording: async () => platform.cancelRecording(),
+    deleteRecording: platform.deleteRecording,
+    readDraft: () => ({ ownerKey: "draft", text: "", selection: { start: 0, end: 0 } }),
+    commitDraft,
+    onStateChange() {},
+  });
+  using _controller = { [Symbol.dispose]: () => controller.dispose() };
+
+  // Case 1: socket closes during streaming.finish(); fallback batch fails once, then Retry succeeds.
+  await controller.start();
+  await vi.waitFor(() => expect(sockets).toHaveLength(1));
+  microphone.feed(new Float32Array([0.25]));
+  await controller.stop();
+  expect(controller.currentState.phase).toBe("error");
+  expect(platform.recorder.uri).not.toBeNull();
+  await controller.start();
+  expect(controller.currentState.phase).toBe("idle");
+  expect(commitDraft).toHaveBeenCalledWith("recovered", { start: 9, end: 9 });
+  expect(requests).toHaveLength(2);
+
+  // Case 2: WebSocket ticket request fails during capture; recording keeps going and batch uploads on stop.
+  failTicket = true;
+  await controller.start();
+  microphone.feed(new Float32Array([0.5]));
+  await controller.stop();
+  expect(onError).not.toHaveBeenCalled();
+  expect(controller.currentState.phase).toBe("idle");
+  expect(requests).toHaveLength(3);
+  expect([...new Float32Array(requests[2]!.slice().buffer)]).toEqual([Math.fround(0.5)]);
 });

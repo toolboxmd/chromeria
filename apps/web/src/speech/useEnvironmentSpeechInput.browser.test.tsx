@@ -409,6 +409,7 @@ it.each([["revoked", null]])(
 it("keeps recording across a reconnect and sends the take on the new connection", async () => {
   setup({ destination: "env-a" });
   await using screen = await render(<Probe />);
+  const initialPrepared = mocks.prepared.get("env-a");
   await act(() => mocks.voice.start());
   expect(mocks.voice.state.phase).toBe("recording");
   mocks.connected.delete("env-a");
@@ -421,10 +422,13 @@ it("keeps recording across a reconnect and sends the take on the new connection"
   mocks.connected.add("env-a");
   mocks.canDictate.add("env-a");
   await screen.rerender(<Probe />);
+  const replacementPrepared = mocks.prepared.get("env-a");
+  expect(replacementPrepared).not.toBe(initialPrepared);
   expect(mocks.voice.state.phase).toBe("recording");
   await act(() => mocks.voice.stop());
   expect(mocks.platforms).toEqual(["env-a"]);
-  expect(mocks.sentOn).toEqual([mocks.prepared.get("env-a")]);
+  expect(mocks.sentOn).toHaveLength(1);
+  expect(mocks.sentOn[0]).toBe(replacementPrepared);
   expect(mocks.committed).toHaveBeenCalledExactlyOnceWith("dictated", expect.anything());
 });
 

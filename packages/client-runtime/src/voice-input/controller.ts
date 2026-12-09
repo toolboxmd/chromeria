@@ -611,14 +611,29 @@ export class VoiceInputController {
       try {
         const live = this.liveTranscription ? await this.liveTranscription : null;
         if (live && "error" in live) throw live.error;
-        transcribingFile = live?.text == null && !transcription.streaming;
-        transcript =
-          live?.text ??
-          (await runTranscriptionOperation(() =>
-            transcription.streaming
-              ? transcription.streaming.finish({ signal })
-              : transcription.transcribe(recordingUri!, { signal }),
-          ));
+        if (live?.text != null) {
+          transcript = live.text;
+        } else if (transcription.streaming) {
+          try {
+            transcript = await runTranscriptionOperation(() =>
+              transcription.streaming!.finish({ signal }),
+            );
+          } catch (streamError) {
+            if (!recordingUri || signal.aborted || errorCode(streamError) === "cancelled") {
+              throw streamError;
+            }
+            // The stream dropped while finishing; fall back to uploading the retained recording.
+            transcribingFile = true;
+            transcript = await runTranscriptionOperation(() =>
+              transcription.transcribe(recordingUri, { signal }),
+            );
+          }
+        } else {
+          transcribingFile = true;
+          transcript = await runTranscriptionOperation(() =>
+            transcription.transcribe(recordingUri!, { signal }),
+          );
+        }
       } catch (error) {
         if (this.isCurrent(operationToken)) {
           if (

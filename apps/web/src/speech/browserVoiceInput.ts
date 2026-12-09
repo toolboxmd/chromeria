@@ -101,10 +101,14 @@ export function createBrowserVoiceInputPlatform(input: {
         transcribe: transcribeRecording,
       };
     }
-    const status = await runEnvironmentSpeech(
-      getEnvironmentSpeechStatus(input.getPrepared()),
-      options,
-    );
+    let status: EnvironmentSpeechStatus;
+    try {
+      status = await runEnvironmentSpeech(getEnvironmentSpeechStatus(input.getPrepared()), options);
+    } catch {
+      throwIfVoiceTranscriptionAborted(options.signal);
+      // A reconnect during startup falls back to uploading the kept audio on finish.
+      return { locale: "auto", transcribe: transcribeRecording };
+    }
     throwIfVoiceTranscriptionAborted(options.signal);
     onStatus?.(status);
     throwIfVoiceTranscriptionAborted(options.signal);
@@ -134,10 +138,13 @@ export function createBrowserVoiceInputPlatform(input: {
     ) {
       return batch;
     }
-    const url = await runEnvironmentSpeech(
-      getEnvironmentSpeechStreamUrl(input.getPrepared()),
-      options,
-    );
+    let url: string;
+    try {
+      url = await runEnvironmentSpeech(getEnvironmentSpeechStreamUrl(input.getPrepared()), options);
+    } catch {
+      throwIfVoiceTranscriptionAborted(options.signal);
+      return batch;
+    }
     if (!canStream()) return batch;
     return {
       locale: nativeStreaming ? language : batchLocale,

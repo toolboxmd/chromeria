@@ -188,7 +188,7 @@ export class VoiceInputSession {
       ? createBrowserVoiceInputPlatform({
           ...platformInput,
           getPrepared: () => {
-            if (!this.connection) throw new Error("The environment is not connected.");
+            if (!this.connection) throw new Error(m(msg("The environment is not connected.")));
             return this.connection;
           },
           cloudProvider: key.cloudProvider,
@@ -211,8 +211,9 @@ export class VoiceInputSession {
         this.target?.ownerKey !== options.draft.ownerKey
       )
         return null;
-      const cleanupPrepared =
-        this.target?.readContext().cleanupPrepared ?? preferences.cleanupPrepared;
+      const cleanupPrepared = this.target
+        ? this.target.readContext().cleanupPrepared
+        : preferences.cleanupPrepared;
       if (!cleanupPrepared)
         return Promise.reject(
           new Error(m(msg("The draft's environment is unavailable for transcript cleanup."))),
