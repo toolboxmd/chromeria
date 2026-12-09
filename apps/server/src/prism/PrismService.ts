@@ -296,16 +296,22 @@ const make = Effect.gen(function* () {
             model,
           )?.slug ?? model;
         const isUiColor = (selection: ModelSelection) =>
-          preferences.some(
-            (color) =>
-              (color.instanceId === selection.instanceId ||
-                resolveFallbackInstanceChain(
-                  color.instanceId,
-                  fallbacks,
-                  sameDriver(providers, color.instanceId),
-                ).includes(selection.instanceId)) &&
-              slug(color.instanceId, color.model) === slug(selection.instanceId, selection.model),
-          );
+          preferences.some((color) => {
+            if (
+              color.instanceId !== selection.instanceId &&
+              !resolveFallbackInstanceChain(
+                color.instanceId,
+                fallbacks,
+                sameDriver(providers, color.instanceId),
+              ).includes(selection.instanceId)
+            )
+              return false;
+            const sourceModel = slug(color.instanceId, color.model);
+            return (
+              slug(selection.instanceId, sourceModel) ===
+              slug(selection.instanceId, selection.model)
+            );
+          });
         if (ui && !isUiColor(explicit) && !isUiColor(modelSelection))
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",

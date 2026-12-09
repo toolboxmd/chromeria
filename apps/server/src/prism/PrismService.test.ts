@@ -2157,6 +2157,69 @@ describe("PrismService instance fallbacks", () => {
             ),
           ),
         );
+
+        const emptyPrimary: ServerProvider = {
+          ...p1,
+          status: "error",
+          models: [],
+        };
+        const aliasBackup: ServerProvider = {
+          ...p2,
+          models: [
+            ...p2.models,
+            {
+              slug: "claude-fable-5-2",
+              name: "Claude Fable 5.2",
+              aliases: ["fable"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        };
+        yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          const acceptedAlias = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            explicit: { instanceId: claude2, model: "claude-fable-5-2" },
+          });
+          assert.deepStrictEqual(acceptedAlias.modelSelection, {
+            instanceId: claude2,
+            model: "claude-fable-5-2",
+          });
+
+          const rejectedOtherModel = yield* Effect.flip(
+            service.resolve({
+              projectId,
+              role: "worker",
+              lane: "ui",
+              explicit: { instanceId: claude2, model: "claude-opus-5-5" },
+            }),
+          );
+          assert.strictEqual(rejectedOtherModel.code, "invalid_request");
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([emptyPrimary, aliasBackup]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      worker: {
+                        lanes: {
+                          ui: [{ instanceId: claude1, model: "Fable" }],
+                        },
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
       }),
   );
 });
