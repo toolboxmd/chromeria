@@ -422,6 +422,40 @@ describe("new thread model fallback", () => {
       },
     });
     expect(rejectedAliasedFinalFallback).toEqual({ selection, fallback: null });
+
+    // Combined chain + final-alias case: A (model-scoped exhausted) -> [B] (also model-scoped
+    // exhausted) with final fallback B/fable returns A with fallback: null.
+    const exhaustedChainSub2 = provider({
+      instanceId: sub2Id,
+      models: [
+        {
+          slug: "claude-fable-5-2",
+          name: "Fable",
+          isCustom: false,
+          aliases: ["fable"],
+          capabilities: null,
+        },
+      ],
+      usageLimits: {
+        checkedAt: limited.usageLimits!.checkedAt,
+        windows: [{ ...window, usedPercent: 100, modelIds: ["claude-fable-5-2"] }],
+      },
+    });
+    const combinedExhausted = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: { instanceId: selection.instanceId, model: "Fable" },
+      fallbackSelection: { instanceId: sub2Id, model: "fable" },
+      providers: [modelScopedLimited, exhaustedChainSub2],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id] },
+      },
+    });
+    expect(combinedExhausted).toEqual({
+      selection: { instanceId: selection.instanceId, model: "Fable" },
+      fallback: null,
+    });
   });
   it.each([undefined])("treats an unknown reset as exhausted: %s", (resetsAt) => {
     expect(

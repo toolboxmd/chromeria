@@ -63,6 +63,16 @@ export const projectDefaultSelection = Effect.fn("Prism.projectDefaultSelection"
   );
 });
 
+function findProviderModel(provider: ServerProvider | undefined, model: string) {
+  if (!provider) return undefined;
+  const normalized = model.toLowerCase();
+  return provider.models.find(
+    (candidate) =>
+      candidate.slug === model ||
+      candidate.aliases?.some((alias) => alias.toLowerCase() === normalized),
+  );
+}
+
 /** Native launch callers validate adapter admission before creating a thread/run. */
 export const validateLaunchSelection = Effect.fn("Prism.validateLaunchSelection")(function* (
   selection: ModelSelection,
@@ -117,11 +127,7 @@ export const validateLaunchSelection = Effect.fn("Prism.validateLaunchSelection"
       code: "provider_unavailable",
       message: `Provider ${selection.instanceId} is unavailable for launch.`,
     });
-  const model = provider.models.find(
-    (candidate) =>
-      candidate.slug === selection.model ||
-      candidate.aliases?.some((alias) => alias.toLowerCase() === selection.model.toLowerCase()),
-  );
+  const model = findProviderModel(provider, selection.model);
   if (!model)
     return yield* new OrchestratorMcpFailure({
       code: "model_unavailable",
@@ -160,7 +166,7 @@ function usageBlock(
   model: string,
 ) {
   // Model-scoped windows list slugs; a Color may name the model by an alias.
-  const slug = provider.models.find((m) => m.aliases?.includes(model))?.slug ?? model;
+  const slug = findProviderModel(provider, model)?.slug ?? model;
   const window = exhaustedWindow(provider, now, slug);
   if (window)
     return `${window.label} usage window is exhausted ${window.resetsAt ? `until ${window.resetsAt}` : "with no reported reset"}`;
@@ -285,9 +291,10 @@ const make = Effect.gen(function* () {
         const providers = ui ? yield* registry.getProviders : [];
         // A Color may name a model by an alias of the slug a selection carries.
         const slug = (instanceId: string, model: string) =>
-          providers
-            .find((p) => p.instanceId === instanceId)
-            ?.models.find((m) => m.slug === model || m.aliases?.includes(model))?.slug ?? model;
+          findProviderModel(
+            providers.find((p) => p.instanceId === instanceId),
+            model,
+          )?.slug ?? model;
         const isUiColor = (selection: ModelSelection) =>
           preferences.some(
             (color) =>
@@ -348,9 +355,7 @@ const make = Effect.gen(function* () {
         if (started.length >= count) break;
         const primaryProvider = providers.find((p) => p.instanceId === candidate.instanceId);
         const resolvedSourceModel =
-          primaryProvider?.models.find(
-            (m) => m.slug === candidate.model || m.aliases?.includes(candidate.model),
-          )?.slug ?? candidate.model;
+          findProviderModel(primaryProvider, candidate.model)?.slug ?? candidate.model;
         const attemptInstanceIds = [
           candidate.instanceId,
           ...resolveFallbackInstanceChain(
@@ -421,9 +426,7 @@ const make = Effect.gen(function* () {
             // No credit check for an unavailable instance or an unadvertised model.
             const mayUseCredits =
               provider.availability !== "unavailable" &&
-              provider.models.some(
-                (m) => m.slug === attempt.model || m.aliases?.includes(attempt.model),
-              );
+              findProviderModel(provider, attempt.model) !== undefined;
             const credits: CodexCreditAdmission = mayUseCredits
               ? (creditAdmissions.get(attempt.instanceId) ??
                 (yield* codexCreditAdmission(provider, now, settings.getSettings, failures)))
@@ -444,9 +447,7 @@ const make = Effect.gen(function* () {
             skip(attempt, "provider is unavailable");
             continue;
           }
-          const model = provider.models.find(
-            (m) => m.slug === attempt.model || m.aliases?.includes(attempt.model),
-          );
+          const model = findProviderModel(provider, attempt.model);
           if (!model && !rechecking && (preferences.length > 0 || provider.models.length > 0)) {
             skip(attempt, "model is not advertised by the provider");
             continue;
@@ -483,11 +484,10 @@ const make = Effect.gen(function* () {
             continue;
           }
           const advertisedModel = rechecking
-            ? (yield* registry.getProviders)
-                .find((p) => p.instanceId === validated.instanceId)
-                ?.models.find(
-                  (m) => m.slug === validated.model || m.aliases?.includes(validated.model),
-                )
+            ? findProviderModel(
+                (yield* registry.getProviders).find((p) => p.instanceId === validated.instanceId),
+                validated.model,
+              )
             : model;
           // New Color options must be advertised; legacy effort still works with older catalogs.
           const descriptors = advertisedModel?.capabilities?.optionDescriptors;

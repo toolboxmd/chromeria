@@ -2043,6 +2043,69 @@ describe("PrismService instance fallbacks", () => {
           instanceId: claude3,
           model: "claude-opus-5-5",
         });
+
+        // Mixed-case saved alias ("Fable") resolves case-insensitively across usageBlock,
+        // source-model lookup, and backup advertisement.
+        const p1MixedAlias = yield* makeClaude(claude1, {
+          usageLimits: {
+            checkedAt: "2026-11-26T00:00:00Z",
+            windows: [
+              {
+                id: "five_hour",
+                kind: "session" as const,
+                label: "Session",
+                usedPercent: 100,
+                modelIds: ["claude-fable-5-2"],
+                resetsAt: "2026-12-01T00:00:00Z",
+              },
+            ],
+          },
+          models: [
+            {
+              slug: "claude-fable-5-2",
+              name: "Fable",
+              isCustom: false,
+              aliases: ["fable"],
+              capabilities: null,
+            },
+          ],
+        });
+        const p2MixedAlias = yield* makeClaude(claude2, {
+          models: [
+            {
+              slug: "claude-fable-5-2",
+              name: "Fable",
+              isCustom: false,
+              aliases: ["fable"],
+              capabilities: null,
+            },
+          ],
+        });
+        const mixedResult = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({ projectId, role: "reviewer" });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1MixedAlias, p2MixedAlias]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: { models: [{ instanceId: claude1, model: "Fable" }] },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(mixedResult.modelSelection, {
+          instanceId: claude2,
+          model: "claude-fable-5-2",
+        });
       }),
   );
 
