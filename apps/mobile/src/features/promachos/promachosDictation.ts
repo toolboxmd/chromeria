@@ -243,6 +243,26 @@ export function isPromachosDictationStillSendable(
   );
 }
 
+/**
+ * Applies a user-initiated composer draft text change and advances the dictation send epoch
+ * synchronously whenever the text actually changed, so an edit-and-undo during a pending editor
+ * flush permanently cancels the old auto-send while an unchanged editor acknowledgement does not.
+ */
+export function applyPromachosComposerTextChange(input: {
+  readonly currentText: string;
+  readonly nextText: string;
+  readonly isSubmissionLocked: boolean;
+  readonly onChangeDraftMessage: (value: string) => void;
+  readonly onAdvanceSendEpoch: () => void;
+}): boolean {
+  if (input.isSubmissionLocked) return false;
+  if (input.nextText !== input.currentText) {
+    input.onAdvanceSendEpoch();
+  }
+  input.onChangeDraftMessage(input.nextText);
+  return true;
+}
+
 export async function runPromachosDictationAutoSend(input: {
   readonly target: PromachosDictationTarget;
   readonly expectedText: string;

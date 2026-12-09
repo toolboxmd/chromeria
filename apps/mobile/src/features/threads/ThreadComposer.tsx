@@ -157,6 +157,7 @@ import {
   PROMACHOS_DICTATION_AUTO_SEND_IDLE,
   PROMACHOS_DICTATION_BAR_HEIGHT_LARGE,
   PROMACHOS_DICTATION_BAR_HEIGHT_REGULAR,
+  applyPromachosComposerTextChange,
   armPromachosDictationSend,
   clearPromachosDictationNotice,
   clearPromachosDictationSend,
@@ -329,6 +330,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const pendingPastedTextAttachmentCountRef = useRef(0);
   const pendingNativeImagePasteCountRef = useRef(0);
   const pendingNativeImagesRef = useRef(0);
+  const dictationSendEpochRef = useRef(0);
   const [pendingNativeImageCount, setPendingNativeImageCount] = useState(0);
   const [pendingPastedTextAttachmentCount, setPendingPastedTextAttachmentCount] = useState(0);
   const settingsRoutePresentedRef = useRef(false);
@@ -513,7 +515,17 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     selectedProviderStatus,
     hasThread: !props.isDraft,
     hasCompactableConversation: props.hasCompactableConversation,
-    onChangeDraftMessage: props.onChangeDraftMessage,
+    onChangeDraftMessage: (value) => {
+      applyPromachosComposerTextChange({
+        currentText: getComposerDraftSnapshot(composerDraftKey).text,
+        nextText: value,
+        isSubmissionLocked: false,
+        onChangeDraftMessage: props.onChangeDraftMessage,
+        onAdvanceSendEpoch: () => {
+          dictationSendEpochRef.current += 1;
+        },
+      });
+    },
     offersUsageLimits: usageLimitsOffered,
     onUsageLimits:
       usageLimitsOffered && draftAttachments.length === 0 ? openUsageLimits : undefined,
@@ -620,7 +632,6 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     : PROMACHOS_DICTATION_BAR_HEIGHT_REGULAR;
 
   const promachosMountedRef = useRef(true);
-  const dictationSendEpochRef = useRef(0);
   const previousDictationOwnerRef = useRef({
     ownerKey: composerOwnerKey,
     draftKey: composerDraftKey,
@@ -733,6 +744,18 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   };
 
   const onEditorFocusChange = props.onEditorFocusChange;
+  const handleUserDraftTextChange = (nextText: string) => {
+    applyPromachosComposerTextChange({
+      currentText: getComposerDraftSnapshot(composerDraftKey).text,
+      nextText,
+      isSubmissionLocked,
+      onChangeDraftMessage: props.onChangeDraftMessage,
+      onAdvanceSendEpoch: () => {
+        dictationSendEpochRef.current += 1;
+      },
+    });
+  };
+
   const handleFocus = () => {
     setIsFocused(true);
     settingsSheetPresentation.onEditorFocusChange(true);
@@ -1299,7 +1322,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   selection={composerMenu.selection}
                   onChangeText={(text) => {
                     perfProbe?.key();
-                    if (!isSubmissionLocked) props.onChangeDraftMessage(text);
+                    handleUserDraftTextChange(text);
                   }}
                   onSelectionChange={composerMenu.onSelectionChange}
                   onPasteImages={(uris) => {
@@ -1335,7 +1358,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                         text: paste.text,
                       });
                       const selection = { start: insertion.cursor, end: insertion.cursor };
-                      props.onChangeDraftMessage(insertion.value);
+                      handleUserDraftTextChange(insertion.value);
                       composerMenu.onSelectionChange(selection);
                     };
                     const capabilities = props.serverConfig?.environment.capabilities;

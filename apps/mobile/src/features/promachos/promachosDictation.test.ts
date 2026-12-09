@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   PROMACHOS_DICTATION_AUTO_SEND_IDLE,
+  applyPromachosComposerTextChange,
   armPromachosDictationSend,
   classifyPromachosDictationError,
   clearPromachosDictationNotice,
@@ -644,6 +645,83 @@ describe("runPromachosDictationAutoSend async handoff", () => {
     expect(await run).toBe("dispatched");
     expect(tryUsageLimitsCommand).toHaveBeenCalledWith("/usage-limits", false);
     expect(dispatchSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels a held-flush send when the user edits and undoes back to the same text, but allows an unchanged editor acknowledgement", async () => {
+    // 1. Held flush + actual edit ("hello" -> "hello!") + undo ("hello!" -> "hello") -> 0 sends.
+    let draftText = "hello";
+    let sendEpoch = 1;
+    const flushEditUndo = Promise.withResolvers<void>();
+    const dispatchEditUndo = vi.fn(async () => {});
+
+    const editUndoRun = runPromachosDictationAutoSend({
+      target: TARGET,
+      expectedText: "hello",
+      readLiveState: () => makeLiveState({ currentDraftText: draftText, sendEpoch }),
+      flushPendingInput: () => flushEditUndo.promise,
+      tryUsageLimitsCommand: () => false,
+      dispatchSend: dispatchEditUndo,
+    });
+
+    applyPromachosComposerTextChange({
+      currentText: draftText,
+      nextText: "hello!",
+      isSubmissionLocked: false,
+      onChangeDraftMessage: (value) => {
+        draftText = value;
+      },
+      onAdvanceSendEpoch: () => {
+        sendEpoch += 1;
+      },
+    });
+    applyPromachosComposerTextChange({
+      currentText: draftText,
+      nextText: "hello",
+      isSubmissionLocked: false,
+      onChangeDraftMessage: (value) => {
+        draftText = value;
+      },
+      onAdvanceSendEpoch: () => {
+        sendEpoch += 1;
+      },
+    });
+    expect(draftText).toBe("hello");
+    flushEditUndo.resolve();
+
+    expect(await editUndoRun).toBe("aborted");
+    expect(dispatchEditUndo).not.toHaveBeenCalled();
+
+    // 2. Held flush + unchanged editor acknowledgement ("hello" -> "hello") -> 1 intended send.
+    let ackText = "hello";
+    let ackEpoch = 1;
+    const flushAck = Promise.withResolvers<void>();
+    const dispatchAck = vi.fn(async () => {});
+
+    const ackRun = runPromachosDictationAutoSend({
+      target: TARGET,
+      expectedText: "hello",
+      readLiveState: () => makeLiveState({ currentDraftText: ackText, sendEpoch: ackEpoch }),
+      flushPendingInput: () => flushAck.promise,
+      tryUsageLimitsCommand: () => false,
+      dispatchSend: dispatchAck,
+    });
+
+    applyPromachosComposerTextChange({
+      currentText: ackText,
+      nextText: "hello",
+      isSubmissionLocked: false,
+      onChangeDraftMessage: (value) => {
+        ackText = value;
+      },
+      onAdvanceSendEpoch: () => {
+        ackEpoch += 1;
+      },
+    });
+    expect(ackEpoch).toBe(1);
+    flushAck.resolve();
+
+    expect(await ackRun).toBe("dispatched");
+    expect(dispatchAck).toHaveBeenCalledTimes(1);
   });
 
   it("invalidates stillSendable across a held approval decline when focus or draft changes", async () => {
