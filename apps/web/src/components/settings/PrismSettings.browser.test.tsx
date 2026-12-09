@@ -7,22 +7,25 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
+  type ServerSettingsPatch,
 } from "@t3tools/contracts";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { expect, it, vi } from "vite-plus/test";
 
 import { act, render } from "../../../test/render";
 
 const color = (model: string) => ({ instanceId: ProviderInstanceId.make("codex"), model });
 const envId = EnvironmentId.make("env-1");
+const env2Id = EnvironmentId.make("env-2");
 
 const mockState: {
   scope: unknown;
-  settings: unknown;
+  settings: typeof DEFAULT_UNIFIED_SETTINGS;
   providers: Map<EnvironmentId, readonly ServerProvider[]>;
   updateSettings: ReturnType<typeof vi.fn>;
 } = {
   scope: null,
-  settings: null,
+  settings: DEFAULT_UNIFIED_SETTINGS,
   providers: new Map(),
   updateSettings: vi.fn(),
 };
@@ -30,9 +33,10 @@ const mockState: {
 function setup(overrides?: {
   readonly prismInstanceFallbacks?: Record<string, readonly ProviderInstanceId[]>;
   readonly providers?: readonly ServerProvider[];
+  readonly allEnvironments?: boolean;
 }) {
   const providers = overrides?.providers ?? [];
-  const settings = {
+  const makeSettings = (fallbacks: Record<string, readonly ProviderInstanceId[]>) => ({
     ...DEFAULT_UNIFIED_SETTINGS,
     providerInstances: Object.fromEntries(
       providers.map((provider) => [
@@ -61,39 +65,77 @@ function setup(overrides?: {
         },
       },
     },
-    prismInstanceFallbacks: overrides?.prismInstanceFallbacks ?? {},
-  };
-  const environment =
-    providers.length > 0
+    prismInstanceFallbacks: fallbacks,
+  });
+
+  const applySettings = (nextSettings: typeof DEFAULT_UNIFIED_SETTINGS) => {
+    const environment =
+      providers.length > 0
+        ? {
+            environmentId: envId,
+            label: "Local",
+            connection: { phase: "connected" as const },
+            serverConfig: { settings: nextSettings },
+          }
+        : null;
+    const secondEnvironment = overrides?.allEnvironments
       ? {
-          environmentId: envId,
-          label: "Local",
+          environmentId: env2Id,
+          label: "Remote",
           connection: { phase: "connected" as const },
-          serverConfig: { settings },
+          serverConfig: { settings: makeSettings({}) },
         }
       : null;
-  mockState.settings = settings;
-  mockState.providers = environment ? new Map([[envId, providers]]) : new Map();
-  mockState.scope = environment
-    ? {
-        scope: { kind: "environment", environmentId: envId, environmentIds: [envId] },
-        search: {},
-        environment,
-        environments: [environment],
-        target: { environmentId: envId, projectId: null, settings },
-        connectedEnvironments: [environment],
-        targets: [{ environmentId: envId, projectId: null, settings }],
-      }
-    : {
-        scope: { kind: "all", environmentIds: [] },
-        search: {},
-        environment: null,
-        environments: [],
-        target: null,
-        connectedEnvironments: [],
-        targets: [],
-      };
-  mockState.updateSettings = vi.fn().mockResolvedValue(undefined);
+    const environments = [environment, secondEnvironment].filter((item) => item !== null);
+    mockState.settings = nextSettings;
+    mockState.providers = environment ? new Map([[envId, providers]]) : new Map();
+    mockState.scope =
+      environment && secondEnvironment
+        ? {
+            scope: { kind: "all", environmentIds: [envId, env2Id] },
+            search: {},
+            environment: null,
+            environments,
+            target: { environmentId: envId, projectId: null, settings: nextSettings },
+            connectedEnvironments: environments,
+            targets: environments.map((env) => ({
+              environmentId: env.environmentId,
+              projectId: null,
+              settings: env.serverConfig.settings,
+            })),
+          }
+        : environment
+          ? {
+              scope: { kind: "environment", environmentId: envId, environmentIds: [envId] },
+              search: {},
+              environment,
+              environments: [environment],
+              target: { environmentId: envId, projectId: null, settings: nextSettings },
+              connectedEnvironments: [environment],
+              targets: [{ environmentId: envId, projectId: null, settings: nextSettings }],
+            }
+          : {
+              scope: { kind: "all", environmentIds: [] },
+              search: {},
+              environment: null,
+              environments: [],
+              target: null,
+              connectedEnvironments: [],
+              targets: [],
+            };
+  };
+
+  applySettings(makeSettings(overrides?.prismInstanceFallbacks ?? {}));
+  mockState.updateSettings = vi.fn(
+    async ({ input }: { environmentId: EnvironmentId; input: { patch: ServerSettingsPatch } }) => {
+      const next = applyServerSettingsPatch(mockState.settings, input.patch);
+      applySettings({
+        ...mockState.settings,
+        prismInstanceFallbacks: next.prismInstanceFallbacks,
+      });
+      return next;
+    },
+  );
 }
 
 vi.mock(import("./SettingsScopeContext"), async (original) => ({
@@ -207,7 +249,8 @@ it("adds, reorders, and removes same-driver instance fallbacks", async () => {
   expect(row).not.toBeNull();
   expect(row.textContent).toContain("Claude Backup");
 
-  // Add Claude Third
+  // Add Claude Third; the RPC stub returns updated settings and the rerender publishes the observation,
+  // unlocking the editor through the real save barrier without manual store resets.
   await act(() =>
     row.querySelector<HTMLElement>('[aria-label="Add Claude Main fallback"]')!.click(),
   );
@@ -216,11 +259,10 @@ it("adds, reorders, and removes same-driver instance fallbacks", async () => {
     environmentId: envId,
     input: { patch: { prismInstanceFallbacks: { [claude1]: [claude2, claude3] } } },
   });
-
-  // Rerender with both fallbacks saved, then reorder (move 2nd up)
-  setup({ providers, prismInstanceFallbacks: { [claude1]: [claude2, claude3] } });
-  prismSaveStore.setState({ pendingWrite: null, saveError: null });
   await act(() => screen.rerender(<PrismSettings />));
+  await vi.waitFor(() => expect(prismSaveStore.getState().pendingWrite).toBeNull());
+
+  // Reorder (move 2nd up) after the acknowledged save unlocked the editor.
   const rowAfterAdd = container.querySelector<HTMLElement>(`#prism-fallback-${claude1}`)!;
   await act(() =>
     rowAfterAdd
@@ -231,11 +273,10 @@ it("adds, reorders, and removes same-driver instance fallbacks", async () => {
     environmentId: envId,
     input: { patch: { prismInstanceFallbacks: { [claude1]: [claude3, claude2] } } },
   });
-
-  // Remove 1st fallback
-  setup({ providers, prismInstanceFallbacks: { [claude1]: [claude3, claude2] } });
-  prismSaveStore.setState({ pendingWrite: null, saveError: null });
   await act(() => screen.rerender(<PrismSettings />));
+  await vi.waitFor(() => expect(prismSaveStore.getState().pendingWrite).toBeNull());
+
+  // Remove 1st fallback after the second acknowledged save unlocked the editor.
   const rowAfterReorder = container.querySelector<HTMLElement>(`#prism-fallback-${claude1}`)!;
   await act(() =>
     rowAfterReorder
@@ -246,4 +287,18 @@ it("adds, reorders, and removes same-driver instance fallbacks", async () => {
     environmentId: envId,
     input: { patch: { prismInstanceFallbacks: { [claude1]: [claude2] } } },
   });
+  await act(() => screen.rerender(<PrismSettings />));
+  await vi.waitFor(() => expect(prismSaveStore.getState().pendingWrite).toBeNull());
+
+  // All-environments scope with multiple environments disables editing and shows guidance.
+  setup({ providers, prismInstanceFallbacks: { [claude1]: [claude2] }, allEnvironments: true });
+  await act(() => screen.rerender(<PrismSettings />));
+  const section = container.querySelector<HTMLElement>("#prism-instance-fallbacks")!;
+  expect(section.textContent).toContain(
+    "Instance fallbacks apply per environment. Select a specific environment to edit them.",
+  );
+  expect(
+    section.querySelector<HTMLButtonElement>('[aria-label="Remove Claude Main fallback 1"]')!
+      .disabled,
+  ).toBe(true);
 });

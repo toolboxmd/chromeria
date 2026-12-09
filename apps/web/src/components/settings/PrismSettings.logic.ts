@@ -13,6 +13,8 @@ import {
   type ProviderInstanceId,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { msg } from "gt-react";
+import { m } from "../../i18n/messages";
 import { colorKey } from "./ColorPicker.logic";
 import { planScopedSettingsClear, planScopedSettingsPatch } from "./scopedSettings";
 
@@ -278,6 +280,14 @@ export function planPrismInstanceFallbacksPatch(
   instanceId: ProviderInstanceId,
   fallbacks: readonly ProviderInstanceId[],
 ): ReturnType<typeof planScopedSettingsPatch> {
+  if (scope.kind === "all" && scope.environmentIds.length > 1) {
+    return {
+      serverWrites: [],
+      clientPatch: {},
+      hasClientWrite: false,
+      unavailableReason: m(msg("Select a specific environment to edit instance fallbacks.")),
+    };
+  }
   return planScopedSettingsPatch(scope, environments, {
     prismInstanceFallbacks: { [instanceId]: fallbacks },
   });

@@ -10,6 +10,7 @@ import {
   type ProviderConsumeResetCreditInput,
   type ServerProviderSlashCommand,
   isProviderAvailable,
+  isProviderDriverKind,
   PROVIDER_DISPLAY_NAMES,
   type ServerProvider,
   type ServerProviderUsageLimits,
@@ -110,17 +111,22 @@ export function resolveNewThreadModelSelection(input: {
         input.projectId ?? null,
         candidate.instanceId,
       ));
+  const driverForInstance = (instanceId: ProviderInstanceId) =>
+    input.providers.find((entry) => entry.instanceId === instanceId)?.driver ??
+    input.settings?.providerInstances[instanceId]?.driver ??
+    (isProviderDriverKind(instanceId) ? instanceId : undefined);
   for (const fallbackInstanceId of resolveFallbackInstanceChain(
     selection.instanceId,
     input.settings?.prismInstanceFallbacks,
+    (targetId) => driverForInstance(targetId) === provider.driver,
   )) {
     const candidate = input.providers.find((entry) => entry.instanceId === fallbackInstanceId);
-    if (!candidate) continue;
+    if (!candidate || candidate.driver !== provider.driver) continue;
     const advertised = candidate.models.find(
       (entry) => entry.slug === selection.model || entry.aliases?.includes(selection.model),
     );
-    if (!advertised && candidate.models.length > 0) continue;
-    const model = advertised?.slug ?? selection.model;
+    if (!advertised) continue;
+    const model = advertised.slug;
     if (!canUseProvider(candidate, model)) continue;
     return {
       selection: { ...selection, instanceId: fallbackInstanceId, model },

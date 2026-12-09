@@ -273,10 +273,12 @@ export function prismRoleModels(
 /**
  * Ordered, deduplicated fallback instance ids for `instanceId`, following transitive
  * chains (`A -> [B]`, `B -> [C]` => `[B, C]`) with cycle protection.
+ * When `accept` is supplied, rejected targets are neither returned nor traversed.
  */
 export function resolveFallbackInstanceChain(
   instanceId: ProviderInstanceId,
   fallbacks: Readonly<Record<string, ReadonlyArray<ProviderInstanceId>>> | undefined,
+  accept?: (targetId: ProviderInstanceId) => boolean,
 ): ReadonlyArray<ProviderInstanceId> {
   if (!fallbacks) return [];
   const seen = new Set<string>([instanceId]);
@@ -289,6 +291,7 @@ export function resolveFallbackInstanceChain(
     for (const target of targets) {
       if (seen.has(target)) continue;
       seen.add(target);
+      if (accept && !accept(target)) continue;
       result.push(target);
       queue.push(target);
     }

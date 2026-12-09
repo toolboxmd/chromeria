@@ -5,9 +5,11 @@ import {
   DEFAULT_PRISM_LANE,
   isPrismRunGroupRole,
   isProviderAvailable,
+  isProviderDriverKind,
   OrchestratorMcpFailure,
   prismRoleModels,
   resolveFallbackInstanceChain,
+  resolveProjectProviderInstanceEnabled,
   type ModelSelection,
   type OrchestratorMcpTaskRole,
   type PrismDelegateRole,
@@ -15,6 +17,7 @@ import {
   type PrismRole,
   type PrismRoleKits,
   type ProjectId,
+  type ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -212,7 +215,7 @@ function roleRun(kits: PrismRoleKits, role: PrismRole): number {
   return isPrismRunGroupRole(role) ? kits[role].run : 1;
 }
 
-function selectionKey(selection: ModelSelection): string {
+export function prismSelectionKey(selection: ModelSelection): string {
   const options = [...(selection.options ?? [])]
     .toSorted((a, b) => a.id.localeCompare(b.id))
     .map((option) => [option.id, option.value]);
@@ -234,6 +237,7 @@ const make = Effect.gen(function* () {
           }),
       ),
       Effect.map((saved) => ({
+        saved,
         kits: resolveProjectSettings(saved, projectId).settings.prismRoles,
         fallbacks: saved.prismInstanceFallbacks,
       })),
@@ -242,7 +246,7 @@ const make = Effect.gen(function* () {
     readPrismSettings(input.projectId).pipe(Effect.map(({ kits }) => roleRun(kits, input.role)));
   const resolve: PrismService["Service"]["resolve"] = Effect.fn("PrismService.resolve")(
     function* (input) {
-      const { kits, fallbacks } = yield* readPrismSettings(input.projectId);
+      const { saved, kits, fallbacks } = yield* readPrismSettings(input.projectId);
       const kit = kits[input.role];
       const kitText = input.bare
         ? ""
@@ -260,6 +264,18 @@ const make = Effect.gen(function* () {
           code: "invalid_request",
           message: "The ui lane is only for the worker role.",
         });
+      const driverForInstance = (
+        snapshot: readonly ServerProvider[],
+        instanceId: ProviderInstanceId,
+      ) =>
+        snapshot.find((p) => p.instanceId === instanceId)?.driver ??
+        saved.providerInstances[instanceId]?.driver ??
+        (isProviderDriverKind(instanceId) ? instanceId : undefined);
+      const sameDriver = (snapshot: readonly ServerProvider[], sourceId: ProviderInstanceId) => {
+        const driver = driverForInstance(snapshot, sourceId);
+        return (targetId: ProviderInstanceId) =>
+          driver !== undefined && driverForInstance(snapshot, targetId) === driver;
+      };
       const preferences = prismRoleModels(kits, input.role, input.lane ?? DEFAULT_PRISM_LANE);
       if (input.explicit !== undefined) {
         const explicit = input.explicit;
@@ -274,9 +290,11 @@ const make = Effect.gen(function* () {
           preferences.some(
             (color) =>
               (color.instanceId === selection.instanceId ||
-                resolveFallbackInstanceChain(color.instanceId, fallbacks).includes(
-                  selection.instanceId,
-                )) &&
+                resolveFallbackInstanceChain(
+                  color.instanceId,
+                  fallbacks,
+                  sameDriver(providers, color.instanceId),
+                ).includes(selection.instanceId)) &&
               slug(color.instanceId, color.model) === slug(selection.instanceId, selection.model),
           );
         if (ui && !isUiColor(explicit) && !isUiColor(modelSelection))
@@ -327,16 +345,31 @@ const make = Effect.gen(function* () {
         if (started.length >= count) break;
         const attemptInstanceIds = [
           candidate.instanceId,
-          ...resolveFallbackInstanceChain(candidate.instanceId, fallbacks),
+          ...resolveFallbackInstanceChain(
+            candidate.instanceId,
+            fallbacks,
+            sameDriver(providers, candidate.instanceId),
+          ),
         ];
         for (const attemptInstanceId of attemptInstanceIds) {
-          const attempt =
-            attemptInstanceId === candidate.instanceId
-              ? candidate
-              : { ...candidate, instanceId: attemptInstanceId };
+          const isFallback = attemptInstanceId !== candidate.instanceId;
+          const attempt = isFallback ? { ...candidate, instanceId: attemptInstanceId } : candidate;
           let provider = providers.find((p) => p.instanceId === attempt.instanceId);
           if (!provider?.enabled) {
             skip(attempt, provider ? "provider is disabled" : "provider is not configured");
+            continue;
+          }
+          const projectOverride =
+            saved.projectSettingsOverrides[input.projectId]?.providerInstances?.[attempt.instanceId]
+              ?.enabled;
+          const projectEnabled =
+            projectOverride !== undefined
+              ? projectOverride
+              : Object.hasOwn(saved.providerInstances, attempt.instanceId)
+                ? resolveProjectProviderInstanceEnabled(saved, input.projectId, attempt.instanceId)
+                : provider.enabled;
+          if (!projectEnabled) {
+            skip(attempt, "provider is disabled for this project");
             continue;
           }
           const showRoom = failures.filter(
@@ -407,12 +440,18 @@ const make = Effect.gen(function* () {
             { ...attempt, model: model?.slug ?? attempt.model },
             provider.driver,
           );
+          if (startedKeys.has(prismSelectionKey(selection))) {
+            skip(attempt, "selection is already included in this Run group");
+            continue;
+          }
           const validated = yield* (
             input.validate ? input.validate(selection) : Effect.succeed(selection)
           ).pipe(
             Effect.catchIf(
               (error) =>
-                error.code === "provider_unavailable" || error.code === "model_unavailable",
+                error.code === "provider_unavailable" ||
+                error.code === "model_unavailable" ||
+                (isFallback && error.code === "invalid_request"),
               (error) => Effect.succeed(error.message),
             ),
           );
@@ -437,12 +476,21 @@ const make = Effect.gen(function* () {
             invalidColorOptions.length > 0
               ? invalidColorOptions
               : invalidOptionSelections(validated.options ?? [], descriptors);
-          if (invalid.length > 0)
+          if (invalid.length > 0) {
+            const message = `Model ${validated.model} on provider ${validated.instanceId} rejected options: ${invalid.join(" ")}`;
+            if (
+              isFallback &&
+              invalidOptionSelections(attempt.options ?? [], undefined).length === 0
+            ) {
+              skip(attempt, message);
+              continue;
+            }
             return yield* new OrchestratorMcpFailure({
               code: "invalid_request",
-              message: `Model ${validated.model} on provider ${validated.instanceId} rejected options: ${invalid.join(" ")}`,
+              message,
             });
-          const key = selectionKey(validated);
+          }
+          const key = prismSelectionKey(validated);
           if (startedKeys.has(key)) {
             skip(attempt, "selection is already included in this Run group");
             continue;

@@ -178,6 +178,42 @@ describe("new thread model fallback", () => {
       },
     });
     expect(fellThrough.selection).toEqual(fallback);
+
+    // Skips a fallback instance with an empty model catalog so a later working fallback wins.
+    const sub2EmptyCatalog = provider({ instanceId: sub2Id, models: [] });
+    const skippedEmptyCatalog = resolveNewThreadModelSelection({
+      ...defaults,
+      providers: [limited, sub2EmptyCatalog, sub3Available, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(skippedEmptyCatalog.selection).toEqual({
+      ...selection,
+      instanceId: sub3Id,
+    });
+
+    // Rejects cross-driver fallback edges (direct and transitive) even when the model slug matches.
+    const crossDriverWithSameModel = provider({
+      instanceId: fallback.instanceId,
+      driver: available.driver,
+      models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],
+    });
+    const crossDriverSkipped = resolveNewThreadModelSelection({
+      ...defaults,
+      providers: [limited, crossDriverWithSameModel, sub3Available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: {
+          [selection.instanceId]: [fallback.instanceId],
+          [fallback.instanceId]: [sub3Id],
+        },
+      },
+    });
+    expect(crossDriverSkipped.selection).toEqual(fallback);
   });
   it.each([undefined])("treats an unknown reset as exhausted: %s", (resetsAt) => {
     expect(

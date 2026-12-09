@@ -3124,7 +3124,10 @@ const make = Effect.gen(function* () {
           );
         const providers = yield* loadProviders;
         const cwd = yield* parentWorkspaceCwd(parent);
-        const targets: Array<Effect.Success<ReturnType<typeof resolveTargetRechecking>>> = [];
+        const targets = new Map<
+          string,
+          Effect.Success<ReturnType<typeof resolveTargetRechecking>>
+        >();
         // Prism walks the role's Colors in order; one that cannot start yields to the next.
         const colors = yield* prism.resolve({
           projectId: parent.thread.projectId,
@@ -3146,17 +3149,17 @@ const make = Effect.gen(function* () {
               skipProjectEnablementFilter: false,
             }).pipe(
               Effect.map((resolved) => {
-                targets.push(resolved);
+                targets.set(Prism.prismSelectionKey(resolved.modelSelection), resolved);
                 return resolved.modelSelection;
               }),
             ),
         });
-        const [first, ...rest] = yield* Effect.forEach(
-          colors.modelSelections,
-          (modelSelection, index) =>
-            resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode, targets[index]).pipe(
-              Effect.map((runtimeMode) => ({ modelSelection, runtimeMode })),
-            ),
+        const [first, ...rest] = yield* Effect.forEach(colors.modelSelections, (modelSelection) =>
+          resolveRuntimeMode(
+            parent.thread.runtimeMode,
+            input.runtimeMode,
+            targets.get(Prism.prismSelectionKey(modelSelection)),
+          ).pipe(Effect.map((runtimeMode) => ({ modelSelection, runtimeMode }))),
         );
         const title = firstLineTitle(input.title);
         yield* threadManagement

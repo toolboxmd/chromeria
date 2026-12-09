@@ -1332,6 +1332,12 @@ describe("PrismService instance fallbacks", () => {
   const claude1 = ProviderInstanceId.make("claudeAgent");
   const claude2 = ProviderInstanceId.make("claude-2");
   const claude3 = ProviderInstanceId.make("claude-3");
+  const codex2 = ProviderInstanceId.make("codex-2");
+  const claudeProviderInstances = {
+    [claude1]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true, config: {} },
+    [claude2]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true, config: {} },
+    [claude3]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true, config: {} },
+  };
   const exhausted = {
     checkedAt: "2026-11-26T00:00:00Z",
     windows: [
@@ -1396,6 +1402,7 @@ describe("PrismService instance fallbacks", () => {
               Layer.mergeAll(
                 registry([p1, p2]),
                 Settings.layerTest({
+                  providerInstances: claudeProviderInstances,
                   prismRoles: {
                     reviewer: {
                       models: [{ instanceId: claude1, model: "claude-opus-5-5", effort: "high" }],
@@ -1432,6 +1439,7 @@ describe("PrismService instance fallbacks", () => {
               Layer.mergeAll(
                 registry([p1, p2Disabled, p3]),
                 Settings.layerTest({
+                  providerInstances: claudeProviderInstances,
                   prismRoles: {
                     reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
                   },
@@ -1458,6 +1466,7 @@ describe("PrismService instance fallbacks", () => {
               Layer.mergeAll(
                 registry([p1, p2Exhausted]),
                 Settings.layerTest({
+                  providerInstances: claudeProviderInstances,
                   prismRoles: {
                     reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
                   },
@@ -1480,7 +1489,6 @@ describe("PrismService instance fallbacks", () => {
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
-        const codex2 = ProviderInstanceId.make("codex-2");
         const codexWeeklyExhausted = {
           checkedAt: "2026-11-26T00:00:00Z",
           windows: [
@@ -1516,6 +1524,18 @@ describe("PrismService instance fallbacks", () => {
                   Layer.mergeAll(
                     registry([p1, p2]),
                     Settings.layerTest({
+                      providerInstances: {
+                        [instanceId]: {
+                          driver: ProviderDriverKind.make("codex"),
+                          enabled: true,
+                          config: {},
+                        },
+                        [codex2]: {
+                          driver: ProviderDriverKind.make("codex"),
+                          enabled: true,
+                          config: {},
+                        },
+                      },
                       prismRoles: {
                         reviewer: { models: [{ instanceId, model: "configured" }] },
                       },
@@ -1534,7 +1554,7 @@ describe("PrismService instance fallbacks", () => {
   );
 
   it.effect(
-    "does not start fallbacks for a working Color slot and deduplicates Run group selections",
+    "does not start fallbacks for a working Color slot and deduplicates Run group selections before validation",
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
@@ -1554,6 +1574,7 @@ describe("PrismService instance fallbacks", () => {
                 Layer.mergeAll(
                   registry([p1Ok, p2]),
                   Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
                     prismRoles: {
                       reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
                     },
@@ -1569,11 +1590,20 @@ describe("PrismService instance fallbacks", () => {
           [claude1],
         );
 
-        // Two slots [claude1, claude2] where claude1 -> [claude2]: slot 1 lands on claude2,
-        // slot 2 skips duplicate claude2 and falls through to claude3 if configured.
+        // Slots [claude1, claude2, claude3] with claude1 -> [claude2] and claude2 having no fallback:
+        // claude2 is validated once, deduplicated before validating slot 2, and slot 3 validates claude3.
+        const validatedIds: Array<ProviderInstanceId> = [];
         const deduped = yield* Effect.gen(function* () {
           const service = yield* Prism.PrismService;
-          return yield* service.resolve({ projectId, role: "reviewer", count: 2 });
+          return yield* service.resolve({
+            projectId,
+            role: "reviewer",
+            count: 2,
+            validate: (selection) => {
+              validatedIds.push(selection.instanceId);
+              return Effect.succeed(selection);
+            },
+          });
         }).pipe(
           Effect.provide(
             Prism.layer.pipe(
@@ -1581,25 +1611,242 @@ describe("PrismService instance fallbacks", () => {
                 Layer.mergeAll(
                   registry([p1Exhausted, p2, p3]),
                   Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
                     prismRoles: {
                       reviewer: {
                         models: [
                           { instanceId: claude1, model: "claude-opus-5-5" },
                           { instanceId: claude2, model: "claude-opus-5-5" },
+                          { instanceId: claude3, model: "claude-opus-5-5" },
                         ],
                       },
                     },
-                    prismInstanceFallbacks: { [claude1]: [claude2], [claude2]: [claude3] },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
                   }),
                 ),
               ),
             ),
           ),
         );
+        assert.deepStrictEqual(validatedIds, [claude2, claude3]);
         assert.deepStrictEqual(
           deduped.modelSelections.map((s) => s.instanceId),
           [claude2, claude3],
         );
+      }),
+  );
+
+  it.effect("skips fallback instances disabled for the project and continues to the next", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+      const p1 = yield* makeClaude(claude1, { usageLimits: exhausted });
+      const p2 = yield* makeClaude(claude2);
+      const p3 = yield* makeClaude(claude3);
+      const result = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* service.resolve({ projectId, role: "reviewer" });
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, p2, p3]),
+                Settings.layerTest({
+                  providerInstances: claudeProviderInstances,
+                  projectSettingsOverrides: {
+                    [projectId]: {
+                      providerInstances: { [claude2]: { enabled: false } },
+                    },
+                  },
+                  prismRoles: {
+                    reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                  },
+                  prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.strictEqual(result.modelSelection.instanceId, claude3);
+    }),
+  );
+
+  it.effect("enforces same-driver identity on direct, transitive, and explicit ui fallbacks", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+      const p1 = yield* makeClaude(claude1, { usageLimits: exhausted });
+      const p2 = yield* makeClaude(claude2);
+      const codexWithOpus = {
+        ...(yield* provider),
+        models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+      };
+      const sharedProviderInstances = {
+        ...claudeProviderInstances,
+        [instanceId]: { driver: ProviderDriverKind.make("codex"), enabled: true, config: {} },
+      };
+
+      // Cross-driver direct and transitive bridge (claude1 -> codex -> claude2) must not be traversed.
+      const error = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* Effect.flip(service.resolve({ projectId, role: "reviewer" }));
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, codexWithOpus, p2]),
+                Settings.layerTest({
+                  providerInstances: sharedProviderInstances,
+                  prismRoles: {
+                    reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                  },
+                  prismInstanceFallbacks: {
+                    [claude1]: [instanceId],
+                    [instanceId]: [claude2],
+                  },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.strictEqual(error.code, "provider_unavailable");
+
+      // Explicit ui lane selection rejects cross-driver fallback even with the same model slug.
+      const uiError = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* Effect.flip(
+          service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            explicit: { instanceId, model: "claude-opus-5-5" },
+          }),
+        );
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, codexWithOpus]),
+                Settings.layerTest({
+                  providerInstances: sharedProviderInstances,
+                  prismRoles: {
+                    worker: {
+                      lanes: { ui: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                    },
+                  },
+                  prismInstanceFallbacks: { [claude1]: [instanceId] },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.strictEqual(uiError.code, "invalid_request");
+    }),
+  );
+
+  it.effect(
+    "skips a backup with incompatible options while preserving original options for the next backup",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+        const p1 = yield* makeClaude(claude1, { usageLimits: exhausted });
+        const p2Limited = yield* makeClaude(claude2, {
+          models: [
+            {
+              slug: "claude-opus-5-5",
+              name: "Opus",
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "effort",
+                    label: "Effort",
+                    type: "select" as const,
+                    options: [{ id: "low", label: "Low" }],
+                  },
+                ],
+              },
+            },
+          ],
+        });
+        const p3 = yield* makeClaude(claude3);
+
+        // Descriptor incompatibility on claude2 skips to claude3 with original effort: high.
+        const descriptorFallback = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({ projectId, role: "reviewer" });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1, p2Limited, p3]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: {
+                        models: [{ instanceId: claude1, model: "claude-opus-5-5", effort: "high" }],
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(descriptorFallback.modelSelection, {
+          instanceId: claude3,
+          model: "claude-opus-5-5",
+          options: [{ id: "effort", value: "high" }],
+        });
+
+        // Validator invalid_request on backup claude2 also skips to claude3.
+        const p2Full = yield* makeClaude(claude2);
+        const validatorFallback = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({
+            projectId,
+            role: "reviewer",
+            validate: (pick) =>
+              pick.instanceId === claude2
+                ? Effect.fail(
+                    new OrchestratorMcpFailure({
+                      code: "invalid_request",
+                      message: "Option rejected on backup.",
+                    }),
+                  )
+                : Effect.succeed(pick),
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1, p2Full, p3]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: {
+                        models: [{ instanceId: claude1, model: "claude-opus-5-5", effort: "high" }],
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(validatorFallback.modelSelection, {
+          instanceId: claude3,
+          model: "claude-opus-5-5",
+          options: [{ id: "effort", value: "high" }],
+        });
       }),
   );
 
@@ -1636,6 +1883,7 @@ describe("PrismService instance fallbacks", () => {
                 Layer.mergeAll(
                   registry([p1, p2, p3]),
                   Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
                     prismRoles: {
                       worker: {
                         lanes: {

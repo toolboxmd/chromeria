@@ -452,6 +452,20 @@ describe("prism instance fallbacks", () => {
       }),
     ).toBe(true);
   });
+
+  it("refuses multi-environment All environments writes for instance fallbacks", () => {
+    const envs = [environment("one"), environment("two")];
+    const allScope = resolveSettingsScope({}, [], envs);
+    const blocked = planPrismInstanceFallbacksPatch(allScope, envs, claude1, [claude2]);
+    expect(blocked.serverWrites).toEqual([]);
+    expect(blocked.unavailableReason).toBeDefined();
+
+    const singleScope = resolveSettingsScope({ machine: envs[0]!.environmentId }, [], envs);
+    const allowed = planPrismInstanceFallbacksPatch(singleScope, envs, claude1, [claude2]);
+    expect(allowed.serverWrites.map((write) => write.environmentId)).toEqual([
+      envs[0]!.environmentId,
+    ]);
+  });
 });
 
 it("resets environment Prism roles without changing the Promachos launch kit", () => {

@@ -200,6 +200,7 @@ export function PrismSettings() {
   const [openRole, setOpenRole] = useState<PageRole | null>(null);
   const [workerLane, setWorkerLane] = useState<PrismLane>("medium");
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
+  const isAllEnvironmentsScope = scope.kind === "all" && scope.environmentIds.length > 1;
 
   const providersByEnvironment = useEnvironmentProviders();
   const providers =
@@ -218,7 +219,8 @@ export function PrismSettings() {
     environmentEntries,
     settings.prismInstanceFallbacks,
   );
-  const fallbacksDisabled = !target || isProjectScope || pendingWrite !== null;
+  const fallbacksDisabled =
+    !target || isProjectScope || isAllEnvironmentsScope || pendingWrite !== null;
   const options = getCustomModelOptionsByInstance(settings, providers);
   const disabledReason = useScopedModelDisabledReason(settings, entries);
   const providerChoices = colorProviderChoices(entries, options, disabledReason, resolve);
@@ -360,6 +362,13 @@ export function PrismSettings() {
           <p role="status" className="px-3 text-sm text-muted-foreground sm:px-4">
             <T>
               Instance fallbacks apply per environment. Switch to an environment scope to edit them.
+            </T>
+          </p>
+        )}
+        {isAllEnvironmentsScope && (
+          <p role="status" className="px-3 text-sm text-muted-foreground sm:px-4">
+            <T>
+              Instance fallbacks apply per environment. Select a specific environment to edit them.
             </T>
           </p>
         )}
