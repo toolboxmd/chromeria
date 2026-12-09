@@ -322,6 +322,74 @@ describe("promachosNoticeForTurnItem", () => {
       ]),
     ).toEqual({ threadId: ThreadId.make("resolved-child"), environmentId: null });
   });
+
+  it("keeps multi-task Run group completion notices non-clickable regardless of subagent order", () => {
+    const taskA = NodeId.make("task-a");
+    const taskB = NodeId.make("task-b");
+    const subA = { id: taskA, childThreadId: ThreadId.make("child-a"), remoteChild: undefined };
+    const subB = { id: taskB, childThreadId: ThreadId.make("child-b"), remoteChild: undefined };
+
+    const aggregate = promachosNoticeForTurnItem({
+      ...base,
+      type: "notification",
+      source: {
+        kind: "delegated_task",
+        taskIds: [taskA, taskB],
+        childThreadId: ThreadId.make("child-a"),
+      },
+      outcome: "completed",
+      summary: "Run group completed",
+    });
+    expect(aggregate).toEqual({ label: "Run group completed", tone: "completed" });
+    expect(aggregate?.target).toBeUndefined();
+
+    // Defensive check on resolvePromachosNoticeTarget with multi-task targets in either order.
+    const multiTarget = { taskIds: [taskA, taskB] };
+    expect(resolvePromachosNoticeTarget(multiTarget, [subA, subB])).toBeNull();
+    expect(resolvePromachosNoticeTarget(multiTarget, [subB, subA])).toBeNull();
+  });
+
+  it("does not link a fork notice back to the current thread", () => {
+    const sourceThreadId = ThreadId.make("source-thread");
+    const fromRun = promachosNoticeForTurnItem({
+      ...base,
+      type: "fork",
+      title: "Forked from conversation",
+      providerThreadId: undefined,
+      source: { type: "run", threadId: sourceThreadId, runId: RunId.make("run-source") },
+      targetThreadId: base.threadId,
+    });
+    expect(fromRun).toEqual({
+      label: "Forked from conversation",
+      tone: "neutral",
+      target: { threadId: sourceThreadId },
+    });
+
+    const selfTarget = promachosNoticeForTurnItem({
+      ...base,
+      type: "fork",
+      title: "Forked from conversation",
+      providerThreadId: undefined,
+      source: { type: "node", nodeId: NodeId.make("node-1") },
+      targetThreadId: base.threadId,
+    });
+    expect(selfTarget).toEqual({ label: "Forked from conversation", tone: "neutral" });
+    expect(selfTarget?.target).toBeUndefined();
+
+    const otherFork = promachosNoticeForTurnItem({
+      ...base,
+      type: "fork",
+      title: "Conversation fork",
+      providerThreadId: undefined,
+      source: { type: "node", nodeId: NodeId.make("node-1") },
+      targetThreadId: ThreadId.make("child-fork"),
+    });
+    expect(otherFork).toEqual({
+      label: "Conversation fork",
+      tone: "neutral",
+      target: { threadId: ThreadId.make("child-fork") },
+    });
+  });
 });
 
 describe("promachosStartsTimeGroup", () => {

@@ -612,6 +612,68 @@ describe("Promachos V2 timeline", () => {
     ]);
   });
 
+  it("keeps untitled provider-native subagent events visible with a fallback label and child target", () => {
+    const now = DateTime.makeUnsafe(at(5));
+    const untitled: OrchestrationV2ProjectedTurnItem = {
+      item: {
+        id: TurnItemId.make("sub-untitled"),
+        threadId: ThreadId.make("chat"),
+        runId: RunId.make("run-1"),
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "subagent",
+        subagentId: NodeId.make("sub-untitled"),
+        origin: "provider_native",
+        driver: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId: ProviderInstanceId.make("provider-1"),
+        childThreadId: ThreadId.make("child-native"),
+        prompt: "Inspect files",
+        result: null,
+      },
+      position: 0,
+      visibility: "local",
+      sourceThreadId: ThreadId.make("chat"),
+      sourceItemId: TurnItemId.make("sub-untitled"),
+    };
+    const rows = promachosTimelineRows(
+      [
+        {
+          kind: "event",
+          id: "sub-event",
+          createdAt: at(5),
+          projectedItem: untitled,
+        },
+      ],
+      { subagentFallbackLabel: "Subagent" },
+    ).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
+
+    expect(rows).toEqual([
+      expect.objectContaining({
+        kind: "thinking",
+        id: `${PROMACHOS_NOTICE_ROW_PREFIX}sub-event`,
+        label: "Subagent",
+        promachosNotice: {
+          label: "Subagent",
+          tone: "completed",
+          target: {
+            threadId: ThreadId.make("child-native"),
+            environmentId: null,
+            subagentId: NodeId.make("sub-untitled"),
+          },
+        },
+      }),
+    ]);
+  });
+
   it("preserves errors and subagent/notification/handoff notices in order inside a mixed work row, while hiding system_notice and compaction", () => {
     const rows = promachosTimelineRows([
       {

@@ -74,7 +74,11 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
           if (disposition === "keep") {
             push(row);
           } else if (disposition === "notice") {
-            const notice = promachosNoticeForTurnItem(only.projectedItem.item, only.summary);
+            const notice = promachosNoticeForTurnItem(
+              only.projectedItem.item,
+              only.summary ||
+                (only.projectedItem.item.type === "subagent" ? "Subagent" : undefined),
+            );
             if (notice !== null) {
               push(lineRow(row, PROMACHOS_NOTICE_ROW_PREFIX, notice.label, only.id, notice));
             }
@@ -110,7 +114,8 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
           } else if (disposition === "notice") {
             const notice = promachosNoticeForTurnItem(
               activity.projectedItem.item,
-              activity.summary,
+              activity.summary ||
+                (activity.projectedItem.item.type === "subagent" ? "Subagent" : undefined),
             );
             if (notice !== null) {
               flushKept();

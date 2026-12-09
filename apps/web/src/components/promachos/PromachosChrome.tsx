@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
-  resolvePromachosNoticeTarget,
+  findPromachosNoticeSubagent,
   type PromachosNotice,
   type PromachosNoticeTone,
 } from "@t3tools/client-runtime/promachos/items";
@@ -13,6 +13,7 @@ import type { MouseEvent } from "react";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { environmentThreadDetails } from "../../state/threads";
 import { ActivityShimmerOverlay } from "../chat/TimelineRowParts";
+import { useSubagentOpen } from "../chat/useSubagentOpen";
 
 /** The chat's centered name pill: the conversation's title. */
 export function PromachosTitlePill({
@@ -127,28 +128,21 @@ function PromachosNoticeIndicator({ tone }: { tone: PromachosNoticeTone }) {
 
 function PromachosNoticeRowContent({
   notice,
-  target,
-  onOpenThread,
+  onOpen,
 }: {
   notice: PromachosNotice;
-  target: { readonly threadId: ThreadId; readonly environmentId: EnvironmentId | null } | null;
-  onOpenThread?: ((threadId: ThreadId, environmentId?: EnvironmentId) => void) | undefined;
+  onOpen?: (() => void) | undefined;
 }) {
-  const interactive = target !== null && onOpenThread !== undefined;
   return (
     <div
       className="flex min-w-0 max-w-full items-center justify-center py-1 text-muted-foreground/80 text-xs"
       data-promachos-notice-line=""
       data-promachos-notice-tone={notice.tone}
     >
-      {interactive ? (
+      {onOpen !== undefined ? (
         <button
           type="button"
-          onClick={() =>
-            target.environmentId === null
-              ? onOpenThread(target.threadId)
-              : onOpenThread(target.threadId, target.environmentId)
-          }
+          onClick={onOpen}
           className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-0.5 text-muted-foreground/85 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <PromachosNoticeIndicator tone={notice.tone} />
@@ -165,6 +159,8 @@ function PromachosNoticeRowContent({
   );
 }
 
+const noopOpenThread = () => undefined;
+
 function PromachosLinkedNoticeLine({
   notice,
   parentRef,
@@ -174,10 +170,49 @@ function PromachosLinkedNoticeLine({
   parentRef: ScopedThreadRef;
   onOpenThread?: ((threadId: ThreadId, environmentId?: EnvironmentId) => void) | undefined;
 }) {
-  const target = useAtomValue(environmentThreadDetails.threadAtom(parentRef), (thread) =>
-    resolvePromachosNoticeTarget(notice.target, thread?.projection.subagents),
+  const agent = useAtomValue(environmentThreadDetails.threadAtom(parentRef), (thread) =>
+    findPromachosNoticeSubagent(notice.target, thread?.projection.subagents),
   );
-  return <PromachosNoticeRowContent notice={notice} target={target} onOpenThread={onOpenThread} />;
+  const fallback =
+    notice.target?.threadId !== undefined
+      ? {
+          threadId: notice.target.threadId,
+          environmentId: notice.target.environmentId ?? null,
+        }
+      : null;
+  const navigation = useSubagentOpen(parentRef, agent, onOpenThread ?? noopOpenThread, fallback);
+  return (
+    <>
+      {navigation.viewer}
+      <PromachosNoticeRowContent
+        notice={notice}
+        onOpen={navigation.canOpen && onOpenThread !== undefined ? navigation.open : undefined}
+      />
+    </>
+  );
+}
+
+function PromachosDirectNoticeLine({
+  notice,
+  onOpenThread,
+}: {
+  notice: PromachosNotice;
+  onOpenThread?: ((threadId: ThreadId, environmentId?: EnvironmentId) => void) | undefined;
+}) {
+  const fallback =
+    notice.target?.threadId !== undefined
+      ? {
+          threadId: notice.target.threadId,
+          environmentId: notice.target.environmentId ?? null,
+        }
+      : null;
+  const navigation = useSubagentOpen(null, null, onOpenThread ?? noopOpenThread, fallback);
+  return (
+    <PromachosNoticeRowContent
+      notice={notice}
+      onOpen={navigation.canOpen && onOpenThread !== undefined ? navigation.open : undefined}
+    />
+  );
 }
 
 /** Compact, column-fitted inline status line for Promachos mode (clickable when a child thread resolves). */
@@ -199,8 +234,8 @@ export function PromachosNoticeLine({
       />
     );
   }
-  const directTarget = resolvePromachosNoticeTarget(notice.target, undefined);
-  return (
-    <PromachosNoticeRowContent notice={notice} target={directTarget} onOpenThread={onOpenThread} />
-  );
+  if (notice.target !== undefined) {
+    return <PromachosDirectNoticeLine notice={notice} onOpenThread={onOpenThread} />;
+  }
+  return <PromachosNoticeRowContent notice={notice} />;
 }

@@ -787,6 +787,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     ? promachosTimelineRows(projectedRows, {
         labelForLiveWork: (entry, active) =>
           liveWorkEntryLabel(entry, workspaceRoot, active, m, windowsHost),
+        subagentFallbackLabel: gt`Subagent`,
       })
     : projectedRows;
   const rows = useStableRows(rawRows, listIdentityKey);

@@ -105,17 +105,22 @@ export function promachosNoticeForTurnItem(
             : item.outcome === "cancelled"
               ? "warning"
               : "neutral";
+      // Multi-task Run group / aggregate notices must not link to one arbitrary member.
+      if (item.source.kind === "delegated_task" && item.source.taskIds.length > 1) {
+        return { label, tone };
+      }
       const childThreadId = notificationChildThreadId(item.source);
       const subagentId = notificationSubagentId(item.source);
-      const taskIds = item.source.kind === "delegated_task" ? item.source.taskIds : undefined;
+      const taskIds =
+        item.source.kind === "delegated_task" && item.source.taskIds.length === 1
+          ? item.source.taskIds
+          : undefined;
       const target: PromachosNoticeTarget | undefined =
-        childThreadId !== undefined ||
-        subagentId !== undefined ||
-        (taskIds !== undefined && taskIds.length > 0)
+        childThreadId !== undefined || subagentId !== undefined || taskIds !== undefined
           ? {
               ...(childThreadId !== undefined ? { threadId: childThreadId } : {}),
               ...(subagentId !== undefined ? { subagentId } : {}),
-              ...(taskIds !== undefined && taskIds.length > 0 ? { taskIds } : {}),
+              ...(taskIds !== undefined ? { taskIds } : {}),
             }
           : undefined;
       return target === undefined ? { label, tone } : { label, tone, target };
@@ -150,7 +155,11 @@ export function promachosNoticeForTurnItem(
     case "fork": {
       const label = cleanPromachosNoticeLabel(item.title || fallbackLabel || "");
       if (!label) return null;
-      return { label, tone: "neutral", target: { threadId: item.targetThreadId } };
+      const relatedThreadId =
+        item.source.type === "run" ? item.source.threadId : item.targetThreadId;
+      return relatedThreadId !== item.threadId
+        ? { label, tone: "neutral", target: { threadId: relatedThreadId } }
+        : { label, tone: "neutral" };
     }
     case "handoff": {
       const label = cleanPromachosNoticeLabel(item.title || fallbackLabel || "");
@@ -164,6 +173,23 @@ export function promachosNoticeForTurnItem(
   }
 }
 
+/** Finds the single parent subagent record matching a Promachos notice target, if unambiguous. */
+export function findPromachosNoticeSubagent<
+  T extends Pick<OrchestrationV2Subagent, "id" | "childThreadId" | "remoteChild">,
+>(target: PromachosNoticeTarget | undefined, subagents: ReadonlyArray<T> | undefined): T | null {
+  if (target === undefined || subagents === undefined) return null;
+  if (target.taskIds !== undefined && target.taskIds.length > 1) return null;
+  const singleTaskId =
+    target.subagentId ?? (target.taskIds?.length === 1 ? target.taskIds[0] : undefined);
+  if (singleTaskId !== undefined) {
+    return subagents.find((candidate) => candidate.id === singleTaskId) ?? null;
+  }
+  if (target.threadId !== undefined) {
+    return subagents.find((candidate) => candidate.childThreadId === target.threadId) ?? null;
+  }
+  return null;
+}
+
 /** Resolves a Promachos notice's clickable child thread from direct fields or parent subagents. */
 export function resolvePromachosNoticeTarget(
   target: PromachosNoticeTarget | undefined,
@@ -172,16 +198,9 @@ export function resolvePromachosNoticeTarget(
     | undefined,
 ): { readonly threadId: ThreadId; readonly environmentId: EnvironmentId | null } | null {
   if (target === undefined) return null;
-  const matched = subagents?.find((candidate) =>
-    target.subagentId !== undefined
-      ? candidate.id === target.subagentId
-      : target.taskIds !== undefined && target.taskIds.length > 0
-        ? target.taskIds.includes(candidate.id)
-        : target.threadId !== undefined
-          ? candidate.childThreadId === target.threadId
-          : false,
-  );
-  if (matched !== undefined) {
+  if (target.taskIds !== undefined && target.taskIds.length > 1) return null;
+  const matched = findPromachosNoticeSubagent(target, subagents);
+  if (matched !== null) {
     const resolved = subagentChildTarget(matched);
     if (resolved !== null) return resolved;
   }

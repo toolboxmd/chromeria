@@ -23,6 +23,7 @@ type FoldInput = Pick<
 
 export interface PromachosTimelineOptions {
   readonly labelForLiveWork?: (entry: WorkLogEntry, active: boolean) => string;
+  readonly subagentFallbackLabel?: string;
 }
 
 /** The one status row while he works; its label names his latest live step. */
@@ -126,7 +127,14 @@ export function promachosTimelineRows(
       } else if (disposition === "notice") {
         const notice: PromachosNotice | null =
           entry.projectedItem !== undefined
-            ? promachosNoticeForTurnItem(entry.projectedItem.item, entry.detail ?? entry.label)
+            ? promachosNoticeForTurnItem(
+                entry.projectedItem.item,
+                entry.detail ??
+                  entry.label ??
+                  (entry.projectedItem.item.type === "subagent"
+                    ? (options?.subagentFallbackLabel ?? "Subagent")
+                    : undefined),
+              )
             : (() => {
                 const label = cleanPromachosNoticeLabel(entry.detail ?? entry.label ?? "");
                 return label ? { label, tone: "neutral" as const } : null;
@@ -190,7 +198,12 @@ export function promachosTimelineRows(
         if (disposition === "notice") {
           const members = row.subagents ?? [row.projectedItem];
           for (const member of members) {
-            const notice = promachosNoticeForTurnItem(member.item);
+            const notice = promachosNoticeForTurnItem(
+              member.item,
+              member.item.type === "subagent"
+                ? (options?.subagentFallbackLabel ?? "Subagent")
+                : undefined,
+            );
             if (notice !== null) {
               const noticeId = row.subagents ? member.item.id : row.id;
               push({

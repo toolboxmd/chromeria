@@ -51,52 +51,56 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
 
   return (
     <>
-      <div className="relative min-w-0 px-1 py-0.5">
+      <div className={cn("relative min-w-0 px-1 py-0.5", ctx.promachos && "@container")}>
         <MessageAuthorHeading>{APP_BASE_NAME}</MessageAuthorHeading>
-        <div className={cn(ctx.promachos && "flex items-end gap-1.5")}>
-          <div
-            className={cn(ctx.promachos && "min-w-0 max-w-[82%]")}
-            data-thread-find-text="true"
-            ref={readAloudHighlightRoot(readAloudId)}
-            onMouseMove={(event) => hoverReadAloudWord(readAloudId, event.nativeEvent)}
-            onMouseLeave={() => clearReadAloudHover(readAloudId)}
-            onClick={(event) => {
-              const reading = jumpReadAloudOnClick(readAloudId, text, event.nativeEvent);
-              if (reading)
-                void reading.then(() => toastReadAloudError(readAloudId, gt`Could not read aloud`));
-            }}
+        <div
+          data-thread-find-text="true"
+          ref={readAloudHighlightRoot(readAloudId)}
+          onMouseMove={(event) => hoverReadAloudWord(readAloudId, event.nativeEvent)}
+          onMouseLeave={() => clearReadAloudHover(readAloudId)}
+          onClick={(event) => {
+            const reading = jumpReadAloudOnClick(readAloudId, text, event.nativeEvent);
+            if (reading)
+              void reading.then(() => toastReadAloudError(readAloudId, gt`Could not read aloud`));
+          }}
+        >
+          <AssistantCitationSource
+            messageId={row.message.id}
+            {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
+            itemKey={row.id}
+            request={ctx.citationRequest}
+            listRef={ctx.listRef}
           >
-            <AssistantCitationSource
-              messageId={row.message.id}
-              {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
-              itemKey={row.id}
-              request={ctx.citationRequest}
-              listRef={ctx.listRef}
-            >
-              <ChatMarkdown
-                {...(ctx.promachos ? PROMACHOS_BUBBLE_MARKDOWN : {})}
-                text={messageText}
-                renderInsights
-                previewMarkdownFences
-                cwd={ctx.markdownCwd}
-                agentDirectories={() =>
-                  ctx.threadRef && row.projectedItem
-                    ? agentWorkingDirectories(readThreadTurnItems(ctx.threadRef), row.projectedItem)
-                    : []
-                }
-                threadRef={ctx.threadRef ?? undefined}
-                isStreaming={Boolean(row.message.streaming)}
-                streamingId={row.message.id}
-                lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
-                skills={ctx.skills}
-                headingLevelOffset={MESSAGE_HEADING_LEVEL}
-                onUseArtifactTemplate={ctx.onUseArtifactTemplate}
-                onRunShellCommand={ctx.onRunShellCommand}
-                onImageExpand={ctx.onImageExpand}
-              />
-            </AssistantCitationSource>
+            <ChatMarkdown
+              {...(ctx.promachos ? PROMACHOS_BUBBLE_MARKDOWN : {})}
+              text={messageText}
+              renderInsights
+              previewMarkdownFences
+              cwd={ctx.markdownCwd}
+              agentDirectories={() =>
+                ctx.threadRef && row.projectedItem
+                  ? agentWorkingDirectories(readThreadTurnItems(ctx.threadRef), row.projectedItem)
+                  : []
+              }
+              threadRef={ctx.threadRef ?? undefined}
+              isStreaming={Boolean(row.message.streaming)}
+              streamingId={row.message.id}
+              lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
+              skills={ctx.skills}
+              headingLevelOffset={MESSAGE_HEADING_LEVEL}
+              onUseArtifactTemplate={ctx.onUseArtifactTemplate}
+              onRunShellCommand={ctx.onRunShellCommand}
+              onImageExpand={ctx.onImageExpand}
+            />
+          </AssistantCitationSource>
+        </div>
+        {!row.showAssistantMeta && row.projectedItem?.item.status === "interrupted" ? (
+          <div className="mt-1.5 flex">
+            <AssistantStatusBadge status="interrupted" />
           </div>
-          {ctx.promachos && !row.message.streaming ? (
+        ) : null}
+        {ctx.promachos ? (
+          row.message.streaming ? null : (
             <PromachosAssistantMeta
               at={row.message.updatedAt}
               reply={
@@ -105,14 +109,8 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
                   : undefined
               }
             />
-          ) : null}
-        </div>
-        {!row.showAssistantMeta && row.projectedItem?.item.status === "interrupted" ? (
-          <div className="mt-1.5 flex">
-            <AssistantStatusBadge status="interrupted" />
-          </div>
-        ) : null}
-        {!ctx.promachos && row.showAssistantMeta ? (
+          )
+        ) : row.showAssistantMeta ? (
           <AssistantMessageMeta
             className="mt-1.5"
             projectedItem={row.projectedItem}
@@ -135,43 +133,41 @@ export function SentMessageTimelineRow({
   const ctx = use(TimelineRowCtx);
 
   return (
-    <div className={cn("min-w-0 px-1 py-0.5", ctx.promachos && "group/assistant")}>
+    <div
+      className={cn("relative min-w-0 px-1 py-0.5", ctx.promachos && "@container group/assistant")}
+    >
       <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
       {/* Sent messages have no message id; citations name their turn item instead. */}
-      <div className={cn(ctx.promachos && "flex items-end gap-1.5")}>
-        <div className={cn(ctx.promachos && "min-w-0 max-w-[82%]")}>
-          <AssistantCitationSource
-            messageId={MessageId.make(row.id)}
-            {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
-            itemKey={row.id}
-            request={ctx.citationRequest}
-            listRef={ctx.listRef}
-          >
-            <ChatMarkdown
-              {...(ctx.promachos ? PROMACHOS_BUBBLE_MARKDOWN : {})}
-              text={row.text}
-              previewMarkdownFences
-              cwd={ctx.markdownCwd}
-              threadRef={ctx.threadRef ?? undefined}
-              lineBreaks={shouldPreserveAssistantLineBreaks(row.text)}
-              skills={ctx.skills}
-              headingLevelOffset={MESSAGE_HEADING_LEVEL}
-              onUseArtifactTemplate={ctx.onUseArtifactTemplate}
-              onRunShellCommand={ctx.onRunShellCommand}
-              onImageExpand={ctx.onImageExpand}
-            />
-          </AssistantCitationSource>
-        </div>
-        {ctx.promachos ? (
-          <PromachosAssistantMeta
-            at={row.createdAt}
-            reply={{
-              message: { id: MessageId.make(row.id), text: row.text },
-              itemId: TurnItemId.make(row.id),
-            }}
-          />
-        ) : null}
-      </div>
+      <AssistantCitationSource
+        messageId={MessageId.make(row.id)}
+        {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
+        itemKey={row.id}
+        request={ctx.citationRequest}
+        listRef={ctx.listRef}
+      >
+        <ChatMarkdown
+          {...(ctx.promachos ? PROMACHOS_BUBBLE_MARKDOWN : {})}
+          text={row.text}
+          previewMarkdownFences
+          cwd={ctx.markdownCwd}
+          threadRef={ctx.threadRef ?? undefined}
+          lineBreaks={shouldPreserveAssistantLineBreaks(row.text)}
+          skills={ctx.skills}
+          headingLevelOffset={MESSAGE_HEADING_LEVEL}
+          onUseArtifactTemplate={ctx.onUseArtifactTemplate}
+          onRunShellCommand={ctx.onRunShellCommand}
+          onImageExpand={ctx.onImageExpand}
+        />
+      </AssistantCitationSource>
+      {ctx.promachos ? (
+        <PromachosAssistantMeta
+          at={row.createdAt}
+          reply={{
+            message: { id: MessageId.make(row.id), text: row.text },
+            itemId: TurnItemId.make(row.id),
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -302,7 +298,7 @@ function AssistantMessageMeta({
   );
 }
 
-/** Promachos mode: only Reply and the time, shown on hover or focus beside his bubbles. */
+/** Promachos mode: only Reply and the time, floated out of flow on hover or focus. */
 function PromachosAssistantMeta({
   at,
   reply,
@@ -315,7 +311,7 @@ function PromachosAssistantMeta({
 
   return (
     <div
-      className="flex shrink-0 items-center gap-1 self-end pb-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100"
+      className="pointer-events-none absolute end-1 bottom-1 z-10 flex items-center gap-1 rounded-md bg-background/95 px-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 @min-[37rem]:bg-transparent @min-[37rem]:px-0 pointer-coarse:pointer-events-auto pointer-coarse:static pointer-coarse:mt-0.5 pointer-coarse:bg-transparent pointer-coarse:px-0 pointer-coarse:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 group-hover/assistant:pointer-events-auto group-hover/assistant:opacity-100"
       data-promachos-assistant-meta=""
     >
       {reply ? <AssistantReplyButton message={reply.message} itemId={reply.itemId} /> : null}

@@ -1,16 +1,18 @@
 import "~/index.css";
 
 import { type LegendListRef } from "@legendapp/list/react";
-import { MessageId, NodeId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import { EnvironmentId, MessageId, NodeId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { createRef, useState } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
+import { SideThreadsOpenContext } from "../../hooks/useSideThreadTrigger";
 import { deriveTimelineEntriesFromVisibleTurnItems } from "../../session-logic";
 import { MessagesTimeline } from "../chat/MessagesTimeline";
 import { PromachosInlineCard, PromachosInlineCardHost } from "./PromachosChat";
+import { PromachosNoticeLine } from "./PromachosChrome";
 
 function Chat({ inline }: { inline: boolean }) {
   const [host, setHost] = useState<HTMLDivElement | null>(null);
@@ -179,7 +181,7 @@ it("reveals Reply and time beside his messages on hover without reserving vertic
     { container },
   );
 
-  // His reply and a message he sent with `send_to_user` are both bubbles with hover meta beside them (0 px below).
+  // His reply and a message he sent with `send_to_user` are both bubbles with out-of-flow hover meta (0 px below).
   for (const [text, messageId] of [
     ["All checks passed.", "answer"],
     ["Here is the draft.", "sent"],
@@ -188,9 +190,10 @@ it("reveals Reply and time beside his messages on hover without reserving vertic
     await expect.element(bubble).toBeVisible();
     const row = bubble.element().closest<HTMLElement>("[data-timeline-row-id]")!;
     const meta = row.querySelector<HTMLElement>("[data-promachos-assistant-meta]")!;
+    expect(getComputedStyle(meta).position).toBe("absolute");
     const bubbleBox = bubble.element().getBoundingClientRect();
     const metaBox = meta.getBoundingClientRect();
-    // Meta sits horizontally beside the bubble, not stacked underneath it.
+    // Meta floats in the right gutter beside the bubble, not stacked underneath it.
     expect(metaBox.left).toBeGreaterThanOrEqual(bubbleBox.right - 1);
     expect(metaBox.bottom).toBeLessThanOrEqual(bubbleBox.bottom + 12);
 
@@ -212,28 +215,31 @@ it("reveals Reply and time beside his messages on hover without reserving vertic
     );
   }
 
-  // Tight resting gap between consecutive Promachos bubbles (no ~26px invisible hover row gap).
-  const sentRowBox = screen
-    .getByText("Here is the draft.")
-    .element()
-    .closest<HTMLElement>("[data-timeline-row-id]")!
-    .getBoundingClientRect();
-  const answerBubbleBox = screen
-    .getByText("All checks passed.")
-    .element()
-    .closest<HTMLElement>("[data-timeline-row-id]")!
-    .getBoundingClientRect();
-  expect(answerBubbleBox.top - sentRowBox.bottom).toBeLessThanOrEqual(2);
-
-  // User bubble hover actions float beside the bubble instead of reserving vertical height below it.
+  // Tight resting gap measured directly between visible bubble edges (not outer row wrappers).
   const userBubble = screen
     .getByText("How did it go?")
     .element()
     .closest<HTMLElement>("[data-user-message-bubble]")!;
-  const userRow = userBubble.closest<HTMLElement>("[data-timeline-row-id]")!;
+  const sentBubble = screen.getByText("Here is the draft.").element().closest<HTMLElement>("div")!;
+  const answerBubble = screen
+    .getByText("All checks passed.")
+    .element()
+    .closest<HTMLElement>("div")!;
   expect(
-    userRow.getBoundingClientRect().bottom - userBubble.getBoundingClientRect().bottom,
-  ).toBeLessThanOrEqual(12);
+    sentBubble.getBoundingClientRect().top - userBubble.getBoundingClientRect().bottom,
+  ).toBeLessThanOrEqual(16);
+  expect(
+    answerBubble.getBoundingClientRect().top - sentBubble.getBoundingClientRect().bottom,
+  ).toBeLessThanOrEqual(16);
+
+  // Floated user timestamp sits outside the dark outbound bubble so it keeps normal canvas contrast in light mode.
+  const floatedUserActions = userBubble
+    .closest<HTMLElement>("[data-timeline-row-id]")!
+    .querySelector<HTMLElement>('[data-user-message-actions="float"]')!;
+  expect(userBubble.contains(floatedUserActions)).toBe(false);
+  const userTimestamp = floatedUserActions.querySelector<HTMLElement>("p")!;
+  const bubbleTextColor = getComputedStyle(screen.getByText("How did it go?").element()).color;
+  expect(getComputedStyle(userTimestamp).color).not.toBe(bubbleTextColor);
 
   // Clean inline status line stays strictly inside the chat column and navigates on click.
   const noticeLine = screen.container.querySelector<HTMLElement>("[data-promachos-notice-line]")!;
@@ -250,4 +256,146 @@ it("reveals Reply and time beside his messages on hover without reserving vertic
 
   await noticeButton.click();
   expect(onOpenThread).toHaveBeenCalledWith(childThreadId);
+});
+
+it("reserves 0 px for hidden user and assistant hover toolbars on narrow desktop panes (< 37rem)", async () => {
+  const threadId = ThreadId.make("thread-narrow-promachos");
+  const runId = RunId.make("run-narrow");
+  const at = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
+  const item = {
+    threadId,
+    runId,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    status: "completed" as const,
+    title: null,
+    startedAt: at,
+    completedAt: at,
+    updatedAt: at,
+  };
+  const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+    visibleTurnItems: [
+      {
+        ...item,
+        id: TurnItemId.make("q-narrow"),
+        ordinal: 1,
+        type: "user_message" as const,
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+        messageId: MessageId.make("q-narrow"),
+        inputIntent: "turn_start" as const,
+        text: "Short question",
+        attachments: [],
+      },
+      {
+        ...item,
+        id: TurnItemId.make("a-narrow"),
+        ordinal: 2,
+        type: "assistant_message" as const,
+        messageId: MessageId.make("a-narrow"),
+        text: "Short reply",
+        streaming: false,
+      },
+    ].map((turnItem, position) => ({
+      item: turnItem,
+      position,
+      visibility: "local" as const,
+      sourceThreadId: threadId,
+      sourceItemId: turnItem.id,
+    })),
+    optimisticMessages: [],
+  });
+  const container = document.createElement("div");
+  // 480px < 37rem (592px) triggers narrow-pane layout.
+  container.style.cssText = "height: 500px; width: 480px; display: flex; flex-direction: column;";
+  await using screen = await render(
+    <MessagesTimeline
+      presentation="promachos"
+      timelineEntries={timelineEntries}
+      isWorking={false}
+      listRef={createRef<LegendListRef | null>()}
+      latestRun={{
+        runId,
+        status: "completed",
+        startedAt: "2026-03-17T19:12:28.000Z",
+        completedAt: "2026-03-17T19:12:28.000Z",
+      }}
+      turnDiffSummaries={[]}
+      runs={[]}
+      routeThreadKey={`environment-local:${threadId}`}
+      onOpenThread={() => {}}
+      onForkFromRun={async () => {}}
+      supportsConversationRollback={false}
+      onRevertToTurnCount={() => {}}
+      isRevertingCheckpoint={false}
+      onImageExpand={() => {}}
+      activeThreadEnvironmentId={"environment-local" as never}
+      markdownCwd={undefined}
+      resolvedTheme="light"
+      timestampFormat="24-hour"
+      workspaceRoot={undefined}
+      anchorMessageId={null}
+      onAnchorReady={() => {}}
+      onAnchorSizeChanged={() => {}}
+      contentInsetEndAdjustment={0}
+      emptyPlaceholderInset={0}
+      liveFollowEnabled
+      onIsAtEndChange={() => {}}
+    />,
+    { container },
+  );
+
+  const userBubble = screen
+    .getByText("Short question")
+    .element()
+    .closest<HTMLElement>("[data-user-message-bubble]")!;
+  const replyBubble = screen.getByText("Short reply").element().closest<HTMLElement>("div")!;
+  await expect.element(page.elementLocator(replyBubble)).toBeVisible();
+
+  // Visible bubble-to-bubble gap stays tight (<= 16px) even below 37rem on fine pointers.
+  expect(
+    replyBubble.getBoundingClientRect().top - userBubble.getBoundingClientRect().bottom,
+  ).toBeLessThanOrEqual(16);
+});
+
+it("renders PromachosNoticeLine as plain text in read-only timelines and routes unconnected remote targets safely", async () => {
+  const onOpenThread = vi.fn();
+  const localNotice = {
+    label: "Fix build · completed",
+    tone: "completed" as const,
+    target: { threadId: ThreadId.make("child-1") },
+  };
+  await using readOnlyScreen = await render(
+    <SideThreadsOpenContext value={false}>
+      <PromachosNoticeLine notice={localNotice} parentRef={null} onOpenThread={onOpenThread} />
+    </SideThreadsOpenContext>,
+  );
+  await expect.element(readOnlyScreen.getByText("Fix build · completed")).toBeVisible();
+  expect(readOnlyScreen.container.querySelector("button")).toBeNull();
+
+  // Remote child on an unconnected environment cannot open directly without a parent linked route.
+  const remoteNotice = {
+    label: "Remote task · completed",
+    tone: "completed" as const,
+    target: {
+      threadId: ThreadId.make("remote-child-1"),
+      environmentId: EnvironmentId.make("env-remote-unconnected"),
+    },
+  };
+  await using remoteScreen = await render(
+    <PromachosNoticeLine
+      notice={remoteNotice}
+      parentRef={{
+        environmentId: EnvironmentId.make("env-local"),
+        threadId: ThreadId.make("parent-1"),
+      }}
+      onOpenThread={onOpenThread}
+    />,
+  );
+  await expect.element(remoteScreen.getByText("Remote task · completed")).toBeVisible();
+  expect(remoteScreen.container.querySelector("button")).toBeNull();
+  expect(onOpenThread).not.toHaveBeenCalled();
 });
