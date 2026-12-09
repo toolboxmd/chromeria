@@ -15,11 +15,13 @@ import {
   type SpeechTranscriptionOptions,
 } from "@t3tools/contracts";
 
-import { act, render, stubGlobal } from "../../test/render";
+import { act, fakeTimers, render, stubGlobal } from "../../test/render";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
+import { useComposerTypingGuard } from "../components/chat/useComposerTypingGuard";
 import { VoiceInputSetup } from "../components/chat/VoiceInputSetup";
 import type { createBrowserVoiceInputPlatform } from "./browserVoiceInput";
 import { useEnvironmentSpeechInput } from "./useEnvironmentSpeechInput";
+import { useHasActiveVoiceInput } from "./voiceInputSession";
 import {
   chooseAudioDestination,
   chooseTranscriptCleanup,
@@ -714,4 +716,68 @@ it("delivers a queued submission for a persistent draft after switching owners",
   });
   await vi.waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith("dictated"));
   expect(mocks.storedDraft).toBe("dictated");
+});
+
+it("holds incoming thread requests while dictating and releases them after cancel or post-commit idle", async () => {
+  setup({ destination: "env-a" });
+  let guard!: ReturnType<typeof useComposerTypingGuard>;
+  function DictatingGuardProbe(props: {
+    readonly ownerKey: string;
+    readonly requestIds: readonly string[];
+  }) {
+    const dictating = useHasActiveVoiceInput(props.ownerKey);
+    const nextGuard = useComposerTypingGuard(props.ownerKey, props.requestIds, dictating);
+    useLayoutEffect(() => {
+      guard = nextGuard;
+    });
+    const voice = useEnvironmentSpeechInput({
+      environmentId: EnvironmentId.make(THREAD_ENV),
+      ownerKey: props.ownerKey,
+      readDraft: () => ({
+        text: mocks.draft,
+        selection: { start: mocks.draft.length, end: mocks.draft.length },
+      }),
+      commitDraft: (text, selection) => {
+        mocks.committed(text, selection);
+        nextGuard.onDraftChange();
+      },
+    });
+    useLayoutEffect(() => {
+      mocks.voice = voice;
+    });
+    return null;
+  }
+
+  await using screen = await render(<DictatingGuardProbe ownerKey="thread-a" requestIds={[]} />);
+  using _timers = fakeTimers();
+  await act(() => mocks.voice.start());
+  expect(mocks.voice.state.phase).toBe("recording");
+  // Editor freeze blurs the composer; incoming approval/question still stays held.
+  await act(() => guard.onBlur());
+  await screen.rerender(<DictatingGuardProbe ownerKey="thread-a" requestIds={["approval-1"]} />);
+  expect([...guard.heldRequestIds]).toEqual(["approval-1"]);
+
+  // Idle timer does not release while dictation continues past the typing-idle window.
+  await act(async () => {
+    vi.advanceTimersByTime(30_000);
+  });
+  expect([...guard.heldRequestIds]).toEqual(["approval-1"]);
+
+  // Stopping commits the transcript and keeps the request held until typing idle elapses.
+  await act(() => mocks.voice.stop());
+  expect(mocks.voice.state.phase).toBe("idle");
+  expect([...guard.heldRequestIds]).toEqual(["approval-1"]);
+  await act(async () => {
+    vi.advanceTimersByTime(1_600);
+  });
+  expect([...guard.heldRequestIds]).toEqual([]);
+
+  // Cancelling without committing releases newly held requests immediately.
+  await act(() => mocks.voice.start());
+  await screen.rerender(
+    <DictatingGuardProbe ownerKey="thread-a" requestIds={["approval-1", "question-2"]} />,
+  );
+  expect([...guard.heldRequestIds]).toEqual(["question-2"]);
+  await act(() => mocks.voice.cancel());
+  expect([...guard.heldRequestIds]).toEqual([]);
 });

@@ -379,6 +379,7 @@ export class VoiceInputSession {
   private publish(snapshot: VoiceInputSessionSnapshot): void {
     this.snapshot = snapshot;
     for (const listener of this.listeners) listener();
+    for (const listener of sessionStateListeners) listener();
   }
 
   private publishActivity(activity: VoiceInputSessionActivity): void {
@@ -391,12 +392,22 @@ export class VoiceInputSession {
 
 const sessions = new Map<VoiceInputSession, number>();
 const registryListeners = new Set<() => void>();
+const sessionStateListeners = new Set<() => void>();
+
+function subscribeSessionState(listener: () => void): () => void {
+  sessionStateListeners.add(listener);
+  return () => sessionStateListeners.delete(listener);
+}
 
 export function hasActiveVoiceInput(ownerKey: string): boolean {
   for (const session of sessions.keys()) {
     if (session.ownerKey === ownerKey && voiceInputBlocksSubmission(session.state)) return true;
   }
   return false;
+}
+
+export function useHasActiveVoiceInput(ownerKey: string): boolean {
+  return useSyncExternalStore(subscribeSessionState, () => hasActiveVoiceInput(ownerKey));
 }
 
 function sameKey(session: VoiceInputSession, key: SessionKey): boolean {
@@ -433,6 +444,7 @@ function retainVoiceInputSession(
     sessions.delete(session);
     session.dispose();
     for (const listener of registryListeners) listener();
+    for (const listener of sessionStateListeners) listener();
   };
 }
 

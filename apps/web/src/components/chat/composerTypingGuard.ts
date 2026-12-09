@@ -5,6 +5,7 @@ export function createComposerTypingGuardState() {
     seen: new Set<string>(),
     held: new Set<string>(),
     focused: false,
+    dictating: false,
     lastTypedAt: -Infinity,
   };
 }
@@ -12,6 +13,7 @@ export function createComposerTypingGuardState() {
 type TypingGuardEvent =
   | { type: "requests"; requestIds: readonly string[]; now: number }
   | { type: "type"; now: number }
+  | { type: "dictation"; active: boolean; now: number }
   | { type: "focus" | "blur" | "send" | "idle" };
 
 export function updateComposerTypingGuard(
@@ -25,8 +27,8 @@ export function updateComposerTypingGuard(
       for (const id of event.requestIds) {
         if (
           !seen.has(id) &&
-          state.focused &&
-          event.now - state.lastTypedAt < COMPOSER_TYPING_IDLE_MS
+          (state.dictating ||
+            (state.focused && event.now - state.lastTypedAt < COMPOSER_TYPING_IDLE_MS))
         ) {
           held.add(id);
         }
@@ -43,16 +45,39 @@ export function updateComposerTypingGuard(
     }
     case "type":
       return { ...state, lastTypedAt: event.now };
+    case "dictation": {
+      if (state.dictating === event.active) return state;
+      if (event.active) {
+        return { ...state, dictating: true };
+      }
+      const keepHeld = event.now - state.lastTypedAt < COMPOSER_TYPING_IDLE_MS;
+      return {
+        ...state,
+        dictating: false,
+        held: keepHeld || state.held.size === 0 ? state.held : new Set<string>(),
+      };
+    }
     case "focus":
       return { ...state, focused: true };
     case "blur":
-    case "send":
+      return {
+        ...state,
+        held: state.dictating || state.held.size === 0 ? state.held : new Set<string>(),
+        lastTypedAt: -Infinity,
+        focused: false,
+      };
     case "idle":
+      if (state.dictating) return state;
       return {
         ...state,
         held: state.held.size === 0 ? state.held : new Set<string>(),
         lastTypedAt: -Infinity,
-        focused: event.type === "blur" ? false : state.focused,
+      };
+    case "send":
+      return {
+        ...state,
+        held: state.held.size === 0 ? state.held : new Set<string>(),
+        lastTypedAt: -Infinity,
       };
   }
 }
