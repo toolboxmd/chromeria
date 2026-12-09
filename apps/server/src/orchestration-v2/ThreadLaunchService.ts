@@ -137,6 +137,7 @@ export interface ThreadLaunchInput {
   readonly purposeIntent?: PurposeIntent | undefined;
   readonly purposeSource?: ExecutionPurpose | undefined;
   readonly purposeParentRun?: { readonly threadId: ThreadId; readonly runId: RunId } | undefined;
+  readonly requirePurposeReference?: boolean | undefined;
   readonly bare?: BareLaunchRequest | undefined;
   readonly tools?: import("@t3tools/contracts").ThreadToolsRequest | undefined;
   readonly bareReadGrant?: BareReadGrant | undefined;
@@ -1818,6 +1819,21 @@ const make = Effect.gen(function* () {
           "dispatch-message",
         )(
           new ExecutionPurposeAdmission.PurposeAdmissionError({ reason: "inherit_source_missing" }),
+        );
+      }
+      if (
+        input.requirePurposeReference === true &&
+        input.initialMessage !== undefined &&
+        input.purposeIntent?.intent.type !== "reference" &&
+        purposeSource?.scope.type !== "single"
+      ) {
+        return yield* mapError(
+          input,
+          "dispatch-message",
+        )(
+          new ExecutionPurposeAdmission.PurposeAdmissionError({
+            reason: "worker_reference_required",
+          }),
         );
       }
       const launchReceipt = yield* readReceipt(input, input.commandId);

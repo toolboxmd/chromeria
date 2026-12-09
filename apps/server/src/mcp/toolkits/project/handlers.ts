@@ -472,6 +472,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             scope.thread?.providerInstanceId,
             { turnItems, subagents },
           );
+          if (callerRunId === null && caller.activeRunId === null) {
+            callerRunId = caller.latestRunId;
+          }
         }
         const effectiveDelegatedFrom =
           scope.client?.linked === true ? input.delegatedFrom : undefined;
@@ -854,6 +857,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ...(linkOrigin === undefined || input.workflowRun === undefined
                   ? {}
                   : { workflowRun: input.workflowRun }),
+                ...(input.prismRole === "worker" ? { requirePurposeReference: true } : {}),
               }).pipe(
                 Effect.mapError((error) => {
                   if (error._tag === "AttachmentClaimError") {

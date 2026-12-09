@@ -4958,6 +4958,25 @@ it.effect(
         type: "unscoped",
         reason: "unknown_cause",
       });
+      // A worker launch with requirePurposeReference refuses before creating a thread when conflict turns scope into unknown_cause.
+      const workerRefused = yield* Effect.flip(
+        launches.launch({
+          ...launchInput({
+            command: "inherit-conflict-worker",
+            thread: "thread:inherit-conflict-worker",
+            message: "Worker with conflicting subagent",
+          }),
+          purposeIntent: { version: 1 as const, intent: { type: "inherit" as const } },
+          purposeParentRun: { threadId: parent.threadId, runId: parentRun.id },
+          requirePurposeReference: true,
+        }),
+      );
+      expect(String(workerRefused.cause)).toContain("purposeIntent");
+      expect(
+        yield* Effect.exit(
+          threads.getThreadProjection(ThreadId.make("thread:inherit-conflict-worker")),
+        ),
+      ).toMatchObject({ _tag: "Failure" });
       // Replaying the same launch key after the subagent completes still returns the same thread.
       yield* sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = ${subagentId}`;
       const replayed = yield* launches.replayOrLaunch(launchArgs, launches.launch(launchArgs));

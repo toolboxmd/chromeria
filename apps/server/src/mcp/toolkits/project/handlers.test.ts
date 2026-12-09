@@ -2106,6 +2106,13 @@ it.effect(
           deletedAt: null,
         } as unknown as OrchestrationV2ThreadShell,
       });
+      let callerActiveRunId: typeof callerRunId | null = callerRunId;
+      let callerPendingTasks: ReadonlyArray<{
+        readonly taskId: string;
+        readonly kind: "subagent";
+        readonly providerInstanceId: ProviderInstanceId;
+        readonly runId: typeof callerRunId;
+      }> = [];
       const overridden = Layer.merge(
         dependencies,
         Layer.mock(ThreadManagement.ThreadManagementService)({
@@ -2119,7 +2126,9 @@ it.effect(
                     providerInstanceId: modelSelection.instanceId,
                     runtimeMode: "full-access",
                     interactionMode: "default",
-                    activeRunId: callerRunId,
+                    activeRunId: callerActiveRunId,
+                    latestRunId: callerRunId,
+                    pendingBackgroundTasks: callerPendingTasks,
                     archivedAt: null,
                     deletedAt: null,
                   } as unknown as OrchestrationV2ThreadShell)
@@ -2233,5 +2242,36 @@ it.effect(
         message: expect.stringContaining("purposeIntent"),
       });
       expect(launched).toHaveLength(1);
+
+      // An idle caller with two live background subagents from different runs still supplies
+      // purposeParentRun (latestRunId) for a non-worker explicit inherit launch so ThreadLaunchService
+      // records unknown_cause rather than failing with inherit_source_missing.
+      callerActiveRunId = null;
+      callerPendingTasks = [
+        {
+          taskId: "sub:1",
+          kind: "subagent",
+          providerInstanceId: modelSelection.instanceId,
+          runId: "run:older" as typeof callerRunId,
+        },
+        {
+          taskId: "sub:2",
+          kind: "subagent",
+          providerInstanceId: modelSelection.instanceId,
+          runId: callerRunId,
+        },
+      ];
+      const conflictingReviewer = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Reviewer with explicit inherit under conflicting background subagents",
+          projectId,
+          prismRole: "reviewer",
+          message: "Review the change.",
+          purposeIntent: { version: 1, intent: { type: "inherit" } },
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(overridden));
+      expect(conflictingReviewer.at(-1)?.isFailure).toBe(false);
+      expect(launched).toHaveLength(2);
+      expect(launched[1]?.purposeParentRun).toEqual({ threadId: callerId, runId: callerRunId });
     }),
 );
