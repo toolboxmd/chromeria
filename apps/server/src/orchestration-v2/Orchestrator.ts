@@ -12276,6 +12276,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
       const hasProviderPendingSubagent = parentProjection.providerThreads.some(
         (pt) =>
+          pt.appThreadId === command.parentThreadId &&
           pt.providerInstanceId === parentRun.providerInstanceId &&
           (pt.pendingBackgroundTasks ?? []).some((task) => task.kind === "subagent"),
       );
@@ -12293,6 +12294,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             )).subagents,
         };
         const parentBackgroundRecords = needsTurnItemsForSubagentConflict(
+          command.parentThreadId,
           parentRun.providerInstanceId,
           baseBackgroundRecords,
         )
@@ -12309,6 +12311,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }
           : baseBackgroundRecords;
         conflictingBackgroundSubagent = hasConflictingBackgroundSubagent(
+          command.parentThreadId,
           parentRun.providerInstanceId,
           parentRun.id,
           parentBackgroundRecords,
@@ -12991,6 +12994,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       subagents: parentProjection.subagents,
     };
     const remoteParentBackgroundRecords = needsTurnItemsForSubagentConflict(
+      command.parentThreadId,
       parentRun.providerInstanceId,
       baseRemoteBackgroundRecords,
     )
@@ -13007,6 +13011,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       : baseRemoteBackgroundRecords;
     const effectiveRemotePurposeParentRun = hasConflictingBackgroundSubagent(
+      command.parentThreadId,
       parentRun.providerInstanceId,
       parentRun.id,
       remoteParentBackgroundRecords,

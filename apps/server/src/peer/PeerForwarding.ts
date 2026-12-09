@@ -517,6 +517,7 @@ const make = Effect.gen(function* () {
                   ]);
                   const records =
                     McpInvocationContext.needsTurnItemsForSubagentConflict(
+                      scope.thread.threadId,
                       scope.thread.providerInstanceId,
                       baseRecords,
                     ) ||
@@ -544,6 +545,7 @@ const make = Effect.gen(function* () {
                   if (activeRunId === null) return undefined;
                   if (
                     McpInvocationContext.hasConflictingBackgroundSubagent(
+                      scope.thread.threadId,
                       scope.thread.providerInstanceId,
                       activeRunId,
                       records,

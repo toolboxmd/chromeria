@@ -485,10 +485,14 @@ export const callingRunIdForShell = (
  * turn-item history on the common path where no such pending subagent exists.
  */
 export const needsTurnItemsForSubagentConflict = (
+  threadId: ThreadId,
   providerInstanceId: ProviderInstanceId | undefined,
   records: {
     readonly providerThreads?: ReadonlyArray<
-      Pick<OrchestrationV2ProviderThread, "providerInstanceId" | "pendingBackgroundTasks">
+      Pick<
+        OrchestrationV2ProviderThread,
+        "appThreadId" | "providerInstanceId" | "pendingBackgroundTasks"
+      >
     >;
     readonly subagents?: ReadonlyArray<
       Pick<OrchestrationV2Subagent, "id" | "runId" | "nativeTaskRef">
@@ -497,6 +501,7 @@ export const needsTurnItemsForSubagentConflict = (
 ): boolean =>
   (records.providerThreads ?? []).some(
     (pt) =>
+      pt.appThreadId === threadId &&
       pt.providerInstanceId === providerInstanceId &&
       (pt.pendingBackgroundTasks ?? []).some(
         (task) =>
@@ -515,17 +520,19 @@ export const needsTurnItemsForSubagentConflict = (
   );
 
 /**
- * Whether any live background subagent on this provider instance belongs to a run other than
- * `expectedRunId` (or an unknown run). Reads raw provider-thread rosters and active native
- * subagents rather than the shell projection, which hides pending background work while a
- * newer run is active.
+ * Whether any live background subagent sharing this thread's credential belongs to a run other
+ * than `expectedRunId`. Filters `providerThreads` by `appThreadId` to ignore delegated child threads.
  */
 export const hasConflictingBackgroundSubagent = (
+  threadId: ThreadId,
   providerInstanceId: ProviderInstanceId | undefined,
   expectedRunId: RunId,
   records: {
     readonly providerThreads?: ReadonlyArray<
-      Pick<OrchestrationV2ProviderThread, "providerInstanceId" | "pendingBackgroundTasks">
+      Pick<
+        OrchestrationV2ProviderThread,
+        "appThreadId" | "providerInstanceId" | "pendingBackgroundTasks"
+      >
     >;
     readonly subagents?: ReadonlyArray<
       Pick<
@@ -541,6 +548,7 @@ export const hasConflictingBackgroundSubagent = (
   const ambiguous = (runId: RunId | null | undefined) => runId == null || runId !== expectedRunId;
   const hasConflictingProviderTask = (records.providerThreads ?? []).some(
     (pt) =>
+      pt.appThreadId === threadId &&
       pt.providerInstanceId === providerInstanceId &&
       (pt.pendingBackgroundTasks ?? []).some(
         (task) => task.kind === "subagent" && ambiguous(resolvePendingSubagentRunId(task, records)),

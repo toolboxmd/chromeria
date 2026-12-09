@@ -530,6 +530,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   .getThreadRecords(caller.id, ["runs", "providerThreads", "subagents"])
                   .pipe(Effect.mapError(unavailable));
                 const callerRecords = McpInvocationContext.needsTurnItemsForSubagentConflict(
+                  caller.id,
                   scope.thread?.providerInstanceId,
                   baseCallerRecords,
                 )
@@ -544,6 +545,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 callerSingle =
                   callerRun !== undefined &&
                   !McpInvocationContext.hasConflictingBackgroundSubagent(
+                    caller.id,
                     scope.thread?.providerInstanceId,
                     callerRunId,
                     callerRecords,

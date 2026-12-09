@@ -191,11 +191,12 @@ it("resolves callingRunIdForShell and detects conflicting background subagents a
   ).toBe(runA);
 
   // Even when the shell projection hides pendingBackgroundTasks during active run B,
-  // raw providerThreads and active provider_native subagents expose the conflict with run A.
+  // raw providerThreads for this thread and active provider_native subagents expose the conflict with run A.
   expect(
-    hasConflictingBackgroundSubagent(provider, runB, {
+    hasConflictingBackgroundSubagent(parentThreadId, provider, runB, {
       providerThreads: [
         {
+          appThreadId: parentThreadId,
           providerInstanceId: provider,
           pendingBackgroundTasks: [{ taskId: "sub:a", kind: "subagent", runId: runA }],
         },
@@ -203,7 +204,7 @@ it("resolves callingRunIdForShell and detects conflicting background subagents a
     }),
   ).toBe(true);
   expect(
-    hasConflictingBackgroundSubagent(provider, runB, {
+    hasConflictingBackgroundSubagent(parentThreadId, provider, runB, {
       subagents: [
         {
           id: NodeId.make("node:a"),
@@ -217,11 +218,25 @@ it("resolves callingRunIdForShell and detects conflicting background subagents a
     }),
   ).toBe(true);
   expect(
-    hasConflictingBackgroundSubagent(provider, runB, {
+    hasConflictingBackgroundSubagent(parentThreadId, provider, runB, {
       providerThreads: [
         {
+          appThreadId: parentThreadId,
           providerInstanceId: provider,
           pendingBackgroundTasks: [{ taskId: "sub:b", kind: "subagent", runId: runB }],
+        },
+      ],
+    }),
+  ).toBe(false);
+  // A separate delegated child thread's providerThread included in the parent's projection
+  // cannot use the parent's thread credential and must not trigger a conflict.
+  expect(
+    hasConflictingBackgroundSubagent(parentThreadId, provider, runB, {
+      providerThreads: [
+        {
+          appThreadId: ThreadId.make("thread:delegated-child"),
+          providerInstanceId: provider,
+          pendingBackgroundTasks: [{ taskId: "sub:child", kind: "subagent", runId: runA }],
         },
       ],
     }),

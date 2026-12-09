@@ -385,6 +385,7 @@ const make = Effect.gen(function* () {
         Pick<import("@t3tools/contracts").OrchestrationV2TurnItem, "id" | "runId" | "nativeItemRef">
       >;
     } = McpInvocationContext.needsTurnItemsForSubagentConflict(
+      scope.thread.threadId,
       scope.thread.providerInstanceId,
       parentBase,
     )
@@ -520,6 +521,7 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.map((runtimeMode) => ({ ...color, runtimeMode }))),
     );
     const purposeParentRun = McpInvocationContext.hasConflictingBackgroundSubagent(
+      scope.thread.threadId,
       scope.thread.providerInstanceId,
       parentRun.id,
       parent,
@@ -663,6 +665,7 @@ const make = Effect.gen(function* () {
           >
         >;
       } = McpInvocationContext.needsTurnItemsForSubagentConflict(
+        scope.thread.threadId,
         scope.thread.providerInstanceId,
         parentBase,
       )
@@ -865,6 +868,7 @@ const make = Effect.gen(function* () {
           message: PRISM_DELEGATE_ROLE_ERROR,
         });
       const purposeParentRun = McpInvocationContext.hasConflictingBackgroundSubagent(
+        scope.thread.threadId,
         scope.thread.providerInstanceId,
         parentRun.id,
         parent,

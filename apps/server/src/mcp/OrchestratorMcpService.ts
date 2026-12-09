@@ -1860,6 +1860,7 @@ const make = Effect.gen(function* () {
       const { providerThreads } = yield* loadThreadRecords(threadId, ["providerThreads"]);
       const hasProviderPendingSubagent = (providerThreads ?? []).some(
         (pt) =>
+          pt.appThreadId === threadId &&
           pt.providerInstanceId === providerInstanceId &&
           (pt.pendingBackgroundTasks ?? []).some((task) => task.kind === "subagent"),
       );
@@ -1879,13 +1880,18 @@ const make = Effect.gen(function* () {
       } else {
         const { subagents } = yield* loadThreadRecords(threadId, ["subagents"]);
         const base = { providerThreads, subagents };
-        const records = needsTurnItemsForSubagentConflict(providerInstanceId, base)
+        const records = needsTurnItemsForSubagentConflict(threadId, providerInstanceId, base)
           ? {
               ...base,
               turnItems: (yield* loadThreadRecords(threadId, ["turnItems"])).turnItems,
             }
           : base;
-        conflicting = hasConflictingBackgroundSubagent(providerInstanceId, parentRun.id, records);
+        conflicting = hasConflictingBackgroundSubagent(
+          threadId,
+          providerInstanceId,
+          parentRun.id,
+          records,
+        );
       }
       if (!conflicting) {
         return parentRun;
