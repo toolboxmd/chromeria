@@ -457,10 +457,20 @@ describe("new thread model fallback", () => {
       fallback: null,
     });
 
-    // Custom primary slug colliding with a stock alias on backup B must NOT switch to B's stock model.
+    // Custom primary slug colliding with an earlier stock alias on primary or backup B
+    // must keep exact slug "fable" and NOT switch to B's stock model.
     const customSlugPrimary = provider({
       instanceId: selection.instanceId,
-      models: [{ slug: "fable", name: "Custom Fable", isCustom: true, capabilities: null }],
+      models: [
+        {
+          slug: "claude-fable-5-2",
+          name: "Fable",
+          isCustom: false,
+          aliases: ["fable"],
+          capabilities: null,
+        },
+        { slug: "fable", name: "Custom Fable", isCustom: true, capabilities: null },
+      ],
       usageLimits: limited.usageLimits,
     });
     const stockAliasBackup = provider({

@@ -2221,7 +2221,8 @@ describe("PrismService instance fallbacks", () => {
           ),
         );
 
-        // Custom primary slug colliding with a stock alias on backup B must NOT match B's stock model.
+        // Custom primary slug colliding with an earlier stock alias on primary or backup B
+        // must keep exact slug "fable" and NOT match B's stock model.
         const customPrimary: ServerProvider = {
           ...p1,
           usageLimits: {
@@ -2238,6 +2239,13 @@ describe("PrismService instance fallbacks", () => {
           },
           models: [
             ...p1.models,
+            {
+              slug: "claude-fable-5-2",
+              name: "Claude Fable 5.2",
+              aliases: ["fable"],
+              isCustom: false,
+              capabilities: null,
+            },
             {
               slug: "fable",
               name: "Custom Fable",
@@ -2285,6 +2293,62 @@ describe("PrismService instance fallbacks", () => {
               Layer.provide(
                 Layer.mergeAll(
                   registry([customPrimary, aliasBackup, exactCustomBackup]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      worker: {
+                        lanes: {
+                          ui: [{ instanceId: claude1, model: "fable" }],
+                        },
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Stale-unavailable backup re-probe: when primary resolved exact slug "fable" and
+        // validate refreshes unavailable B to alias "fable" -> "claude-fable-5-2", skip B.
+        const staleUnavailableBackup: ServerProvider = {
+          ...p2,
+          availability: "unavailable",
+          models: [],
+        };
+        let dynamicProviders: readonly ServerProvider[] = [
+          customPrimary,
+          staleUnavailableBackup,
+          exactCustomBackup,
+        ];
+        yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          const recheckedResult = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, aliasBackup, exactCustomBackup];
+                return Effect.succeed({ ...selection, model: "claude-fable-5-2" });
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(recheckedResult.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Database.layerMemory,
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({
+                    getProviders: Effect.sync(() => dynamicProviders),
+                  }),
                   Settings.layerTest({
                     providerInstances: claudeProviderInstances,
                     prismRoles: {

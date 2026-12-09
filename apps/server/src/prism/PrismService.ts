@@ -69,14 +69,11 @@ function findProviderModel(
   options?: { readonly exactSlugOnly?: boolean },
 ) {
   if (!provider) return undefined;
-  if (options?.exactSlugOnly) {
-    return provider.models.find((candidate) => candidate.slug === model);
-  }
+  const exact = provider.models.find((candidate) => candidate.slug === model);
+  if (exact || options?.exactSlugOnly) return exact;
   const normalized = model.toLowerCase();
-  return provider.models.find(
-    (candidate) =>
-      candidate.slug === model ||
-      candidate.aliases?.some((alias) => alias.toLowerCase() === normalized),
+  return provider.models.find((candidate) =>
+    candidate.aliases?.some((alias) => alias.toLowerCase() === normalized),
   );
 }
 
@@ -502,10 +499,15 @@ const make = Effect.gen(function* () {
             skip(attempt, validated.replace(/\.$/, ""));
             continue;
           }
+          if (rechecking && exactSlugOnly && validated.model !== attempt.model) {
+            skip(attempt, "model is not advertised by the provider");
+            continue;
+          }
           const advertisedModel = rechecking
             ? findProviderModel(
                 (yield* registry.getProviders).find((p) => p.instanceId === validated.instanceId),
                 validated.model,
+                { exactSlugOnly },
               )
             : model;
           // New Color options must be advertised; legacy effort still works with older catalogs.

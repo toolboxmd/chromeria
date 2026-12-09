@@ -124,13 +124,11 @@ export function resolveNewThreadModelSelection(input: {
     model: string,
     options?: { readonly exactSlugOnly?: boolean },
   ) => {
-    if (options?.exactSlugOnly) {
-      return candidate.models.find((entry) => entry.slug === model);
-    }
+    const exact = candidate.models.find((entry) => entry.slug === model);
+    if (exact || options?.exactSlugOnly) return exact;
     const normalized = model.toLowerCase();
-    return candidate.models.find(
-      (entry) =>
-        entry.slug === model || entry.aliases?.some((alias) => alias.toLowerCase() === normalized),
+    return candidate.models.find((entry) =>
+      entry.aliases?.some((alias) => alias.toLowerCase() === normalized),
     );
   };
   const primaryMatch = findProviderModel(provider, selection.model);
