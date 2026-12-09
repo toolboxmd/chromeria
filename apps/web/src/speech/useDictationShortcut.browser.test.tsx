@@ -111,6 +111,21 @@ it.each([
   },
 );
 
+it("keeps recording when an auto press is released before startup finishes", async () => {
+  const speech = actions(true, "auto");
+  const startup = Promise.withResolvers<void>();
+  speech.start.mockReturnValue(startup.promise);
+  await using _screen = await render(<Probe speech={speech} />);
+  using clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  press();
+  clock.mockReturnValue(900);
+  window.dispatchEvent(new KeyboardEvent("keyup", { code: "KeyD" }));
+  startup.resolve();
+  await startup.promise;
+  expect(speech.start).toHaveBeenCalledOnce();
+  expect(speech.stop).not.toHaveBeenCalled();
+});
+
 const escape = () =>
   new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true });
 

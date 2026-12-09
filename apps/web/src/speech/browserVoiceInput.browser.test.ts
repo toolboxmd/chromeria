@@ -34,9 +34,10 @@ function capture() {
       class {
         audioWorklet = { addModule: async () => {} };
         createMediaStreamSource() {
-          return { connect() {} };
+          return { connect() {}, disconnect() {} };
         }
         resume = async () => {};
+        suspend = async () => {};
         close = async () => {};
       },
     ),

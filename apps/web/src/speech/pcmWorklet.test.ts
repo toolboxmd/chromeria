@@ -59,6 +59,9 @@ it("meters microphone-only capture like transcription without emitting PCM", asy
   expect(microphone.port.postMessage.mock.calls.every(([data]) => typeof data === "number")).toBe(
     true,
   );
+  // A stopped processor must end, or it would run in every later recording on the same context.
+  expect(microphone.process([])).toBe(true);
   microphone.port.onmessage?.({ data: "stop" });
   expect(microphone.port.postMessage).toHaveBeenLastCalledWith("stopped");
+  expect(microphone.process([])).toBe(false);
 });
