@@ -371,6 +371,57 @@ describe("new thread model fallback", () => {
       instanceId: selection.instanceId,
       model: "Fable",
     });
+
+    // Skips a backup with status "error" (e.g. failed CLI health check) in favor of the next healthy backup.
+    const sub2ErrorStatus = provider({
+      instanceId: sub2Id,
+      status: "error",
+      auth: { status: "unknown" },
+      models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],
+    });
+    const skippedErrorStatus = resolveNewThreadModelSelection({
+      ...defaults,
+      providers: [limited, sub2ErrorStatus, sub3Available, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(skippedErrorStatus.selection).toEqual({
+      ...selection,
+      instanceId: sub3Id,
+    });
+
+    // Resolves input.fallbackSelection.model alias before checking exhaustedUsageWindow so an
+    // exhausted model-scoped fallback cannot be reselected via an alias.
+    const exhaustedFallbackWithAlias = provider({
+      instanceId: fallback.instanceId,
+      driver: available.driver,
+      models: [
+        {
+          slug: "claude-fable-5-2",
+          name: "Fable",
+          isCustom: false,
+          aliases: ["fable"],
+          capabilities: null,
+        },
+      ],
+      usageLimits: {
+        checkedAt: limited.usageLimits!.checkedAt,
+        windows: [{ ...window, usedPercent: 100, modelIds: ["claude-fable-5-2"] }],
+      },
+    });
+    const rejectedAliasedFinalFallback = resolveNewThreadModelSelection({
+      ...defaults,
+      fallbackSelection: { instanceId: fallback.instanceId, model: "fable" },
+      providers: [limited, exhaustedFallbackWithAlias],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+      },
+    });
+    expect(rejectedAliasedFinalFallback).toEqual({ selection, fallback: null });
   });
   it.each([undefined])("treats an unknown reset as exhausted: %s", (resetsAt) => {
     expect(

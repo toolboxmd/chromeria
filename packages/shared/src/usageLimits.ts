@@ -119,13 +119,17 @@ export function resolveNewThreadModelSelection(input: {
   if (input.explicitSelection || !selection) return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
   if (!provider) return unchanged;
-  const normalizedSelectionModel = selection.model.toLowerCase();
-  const resolvedSourceModel =
-    provider.models.find(
-      (entry) =>
-        entry.slug === selection.model ||
-        entry.aliases?.some((alias) => alias.toLowerCase() === normalizedSelectionModel),
-    )?.slug ?? selection.model;
+  const resolveModelSlug = (candidate: ServerProvider, model: string): string => {
+    const normalized = model.toLowerCase();
+    return (
+      candidate.models.find(
+        (entry) =>
+          entry.slug === model ||
+          entry.aliases?.some((alias) => alias.toLowerCase() === normalized),
+      )?.slug ?? model
+    );
+  };
+  const resolvedSourceModel = resolveModelSlug(provider, selection.model);
   const window = exhaustedUsageWindow(provider, input.now, resolvedSourceModel);
   if (!window) return unchanged;
   const canUseProvider = (
@@ -135,6 +139,8 @@ export function resolveNewThreadModelSelection(input: {
     candidate !== undefined &&
     candidate.enabled &&
     candidate.installed &&
+    candidate.status !== "error" &&
+    candidate.status !== "disabled" &&
     candidate.auth.status !== "unauthenticated" &&
     isProviderAvailable(candidate) &&
     !exhaustedUsageWindow(candidate, input.now, model) &&
@@ -178,7 +184,12 @@ export function resolveNewThreadModelSelection(input: {
   const fallback = input.providers.find(
     (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
   );
-  if (!canUseProvider(fallback, input.fallbackSelection.model)) return unchanged;
+  if (
+    !fallback ||
+    !canUseProvider(fallback, resolveModelSlug(fallback, input.fallbackSelection.model))
+  ) {
+    return unchanged;
+  }
   return {
     selection: input.fallbackSelection,
     fallback: { provider, resetsAt: window.resetsAt ?? null },
