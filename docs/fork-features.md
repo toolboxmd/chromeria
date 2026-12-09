@@ -1910,7 +1910,9 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/features/threads/thread-workflow-opening.tsx",
     "apps/mobile/src/features/threads/work-log-layout.tsx",
     "apps/mobile/src/features/threads/ThreadWorkspaceSheet.tsx",
-    "apps/mobile/src/features/threads/worktree-setup-card.tsx"
+    "apps/mobile/src/features/threads/worktree-setup-card.tsx",
+    "apps/mobile/src/native/voiceTranscription.android.ts",
+    "apps/mobile/src/native/voiceTranscription.android.test.ts"
   ],
   "sharedFiles": [
     "apps/mobile/src/features/threads/ThreadFeed.tsx",

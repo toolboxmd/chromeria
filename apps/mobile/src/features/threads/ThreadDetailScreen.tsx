@@ -272,9 +272,11 @@ import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input"
 import { McpServerIconsProvider } from "./McpServerIconsContext";
 import { PromachosChatScope } from "../promachos/PromachosChatScope";
 import { PromachosChatContext } from "../promachos/PromachosChatContext";
+import { PromachosDictationNotice } from "../promachos/PromachosDictationNotice";
 import { PromachosReplyPill } from "../promachos/PromachosReplyPill";
 import { PromachosScrollEdgeFade } from "../promachos/PromachosScrollEdgeFade";
 import { AssistantCitationSheet } from "../../components/AssistantCitationSheet";
+import { clearPromachosDictationNotice } from "../promachos/promachosDictation";
 import {
   activePromachosReply,
   leavePromachosReplyThread,
@@ -1528,6 +1530,7 @@ function ThreadDetailBody(
       // Fork: a reply and a missed quote belong to the visit that made them.
       dismissMissedThreadMessageJumpQuote();
       leavePromachosReplyThread(selectedThreadKey);
+      clearPromachosDictationNotice(selectedThreadKey);
     };
   }, [selectedThreadKey]);
   const handleToggleUserInputCollapsed = () => {
@@ -1652,6 +1655,9 @@ function ThreadDetailBody(
             );
           }
         : undefined;
+    if (scope.aborted || stillSendable?.() === false) {
+      return null;
+    }
     let dismissingKeyboard = false;
     const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
       if (
@@ -2049,6 +2055,10 @@ function ThreadDetailBody(
       ) : (
         <View className="flex-1" />
       )}
+
+      {showContent && promachosChat ? (
+        <PromachosDictationNotice threadKey={selectedThreadKey} top={navigationHeaderHeight + 8} />
+      ) : null}
 
       {showContent ? (
         <ThreadBrowserFloat
