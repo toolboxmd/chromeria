@@ -1123,6 +1123,18 @@ describe("orchestrator MCP toolkit", () => {
         const delegationStartSequence = yield* orchestrator.getThreadEventSequence(parentThreadId);
         const delegatedCall = yield* invoke("delegate_task", {
           task: delegatedPrompt,
+          purposeIntent: {
+            version: 1,
+            intent: {
+              type: "reference",
+              reference: {
+                host: "github.com",
+                repository: "example/repo",
+                kind: "issue",
+                number: 1,
+              },
+            },
+          },
           target: {
             providerInstanceId: codexInstanceId,
             model: codexModel,

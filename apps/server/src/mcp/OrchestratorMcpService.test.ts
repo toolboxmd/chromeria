@@ -1493,6 +1493,19 @@ describe("OrchestratorMcpService provider resolution", () => {
           rootNodeId: parentNodeId,
           providerInstanceId: codexInstanceId,
           modelSelection,
+          purpose: {
+            version: 1,
+            scope: {
+              type: "single",
+              reference: {
+                host: "github.com",
+                repository: "example/repo",
+                kind: "issue",
+                number: 1,
+              },
+            },
+            provenance: { type: "declared" },
+          },
         },
       ],
       contextTransfers: [],
@@ -3755,6 +3768,18 @@ describe("OrchestratorMcpService provider resolution", () => {
             text: "Delegate a review and wait for it.",
             attachments: [],
             dispatchMode: { type: "start_immediately" },
+            purposeIntent: {
+              version: 1,
+              intent: {
+                type: "reference",
+                reference: {
+                  host: "github.com",
+                  repository: "example/repo",
+                  kind: "issue",
+                  number: 1,
+                },
+              },
+            },
           });
           const call = yield* service
             .delegateTask(scope, {

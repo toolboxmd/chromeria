@@ -3110,6 +3110,13 @@ export const seedParent = Effect.fn("PeerAuthority.seedParent")(function* (
     dispatchMode: { type: "start_immediately" },
     createdBy: "user",
     creationSource: "web",
+    purposeIntent: {
+      version: 1,
+      intent: {
+        type: "reference",
+        reference: { host: "github.com", repository: "example/repo", kind: "issue", number: 1 },
+      },
+    },
   });
   yield* activate(node, threadId);
 });

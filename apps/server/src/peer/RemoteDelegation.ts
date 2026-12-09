@@ -689,10 +689,11 @@ const make = Effect.gen(function* () {
           ? linkRuntimeMode
           : parentModes.runtimeMode;
       const commandId = singleCommandId(scope, key);
+      const isRetry = yield* threads.hasReceipt(commandId);
       const prismRole =
         input.prismRole === undefined
           ? Prism.delegatedPrismRole(input.role)
-          : admitDelegateRole(input.prismRole, yield* threads.hasReceipt(commandId));
+          : admitDelegateRole(input.prismRole, isRetry);
       if (prismRole === undefined)
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
@@ -703,6 +704,7 @@ const make = Effect.gen(function* () {
         selection: parent.thread.purposeSelection,
         parentThreadId: parent.thread.id,
         parentRun,
+        requireReference: prismRole === "worker" && !isRetry,
       }).pipe(
         Effect.mapError(
           (error) =>

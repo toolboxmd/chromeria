@@ -32,6 +32,7 @@ export class PurposeAdmissionError extends Schema.TaggedError<PurposeAdmissionEr
       "delegated_launch_missing",
       "remote_launch_mismatch",
       "intent_reused",
+      "worker_reference_required",
     ]),
   },
 ) {
@@ -53,6 +54,8 @@ export class PurposeAdmissionError extends Schema.TaggedError<PurposeAdmissionEr
         return "The continuation does not match the original remote purpose launch.";
       case "intent_reused":
         return "This command id was already admitted with a different purpose intent.";
+      case "worker_reference_required":
+        return 'Starting a worker requires an Issue or PR reference when the calling run has none. Pass purposeIntent: { version: 1, intent: { type: "reference", reference: { host, repository, kind, number } } }.';
     }
   }
 }
@@ -148,24 +151,39 @@ export const resolvePurposeIntent = Effect.fnUntraced(function* (input: {
 });
 
 /**
- * Every delegation entry point resolves here: a child serves its authenticated
- * calling run's purpose unless the caller explicitly assigns another.
+ * Every delegation entry point resolves here: an omitted intent inherits a
+ * scoped parent run's reference, records unknown_cause when the parent run is
+ * deliberately unscoped, and can require a single Issue/PR reference for
+ * worker starts.
  */
-export const resolveDelegatedPurposeIntent = (input: {
+export const resolveDelegatedPurposeIntent = Effect.fnUntraced(function* (input: {
   readonly intent: PurposeIntent | undefined;
   readonly selection: PurposeSelection | undefined;
   readonly parentThreadId: ThreadId;
   readonly parentRun: Pick<OrchestrationV2Run, "id" | "purpose">;
-}) =>
-  resolvePurposeIntent({
+  readonly requireReference?: boolean | undefined;
+}) {
+  const parentScope = executionPurposeOf(input.parentRun).scope;
+  const inheritedScope: ExecutionPurposeScope =
+    input.intent === undefined &&
+    parentScope.type === "unscoped" &&
+    parentScope.reason === "deliberate"
+      ? { type: "unscoped", reason: "unknown_cause" }
+      : parentScope;
+  const resolved = yield* resolvePurposeIntent({
     intent: input.intent ?? { version: 1, intent: { type: "inherit" } },
     selection: input.selection,
     inherited: {
       version: 1,
-      scope: executionPurposeOf(input.parentRun).scope,
+      scope: inheritedScope,
       provenance: { type: "parent_run", threadId: input.parentThreadId, runId: input.parentRun.id },
     },
   });
+  if (input.requireReference === true && resolved.purpose.scope.type !== "single") {
+    return yield* new PurposeAdmissionError({ reason: "worker_reference_required" });
+  }
+  return resolved;
+});
 
 /** Validated system causes keep one owner only when every cause agrees. */
 export function purposeFromCauses(

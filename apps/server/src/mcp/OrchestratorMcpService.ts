@@ -110,7 +110,10 @@ import {
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runGroupMembers } from "../orchestration-v2/RunGroups.ts";
-import { PurposeAdmissionError } from "../orchestration-v2/ExecutionPurpose.ts";
+import {
+  PurposeAdmissionError,
+  resolveDelegatedPurposeIntent,
+} from "../orchestration-v2/ExecutionPurpose.ts";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
@@ -4334,6 +4337,15 @@ const make = Effect.gen(function* () {
           : admitDelegateRole(input.prismRole, isRetryOfAcceptedDelegation);
       if (prismRole === undefined)
         return yield* failure("invalid_request", PRISM_DELEGATE_ROLE_ERROR);
+      if (prismRole === "worker" && !isRetryOfAcceptedDelegation) {
+        yield* resolveDelegatedPurposeIntent({
+          intent: input.purposeIntent,
+          selection: parent.thread.purposeSelection,
+          parentThreadId: parent.thread.id,
+          parentRun,
+          requireReference: true,
+        }).pipe(Effect.mapError((error) => failure("invalid_request", error.message)));
+      }
       const explicitTarget =
         input.target === undefined
           ? undefined

@@ -34,6 +34,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
+import { PurposeAdmissionError } from "../../../orchestration-v2/ExecutionPurpose.ts";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
 import { outputRequestProblem } from "../../../orchestration-v2/runOutput.ts";
 import * as ThreadImportService from "../../../orchestration-v2/ThreadImportService.ts";
@@ -447,6 +448,33 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 Effect.map((launched) => launched !== null && launched.deletedAt === null),
                 Effect.mapError(unavailable),
               );
+        const startsRun = Boolean(input.message?.trim()) || attachments.length > 0;
+        if (
+          !launchedBefore &&
+          input.prismRole === "worker" &&
+          input.delegatedFrom === undefined &&
+          startsRun
+        ) {
+          let hasReference = input.purposeIntent?.intent.type === "reference";
+          if (
+            !hasReference &&
+            input.purposeIntent?.intent.type === "inherit" &&
+            caller?.activeRunId != null
+          ) {
+            const callerRecords = yield* context.threads
+              .getThreadRecords(caller.id, ["runs"])
+              .pipe(Effect.mapError(unavailable));
+            const callerRun = callerRecords.runs.find((run) => run.id === caller.activeRunId);
+            hasReference =
+              callerRun !== undefined && executionPurposeOf(callerRun).scope.type === "single";
+          }
+          if (!hasReference) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,
+            });
+          }
+        }
         const launches = yield* ThreadLaunch.ThreadLaunchService;
         const result = yield* launches
           .replayOrLaunch(

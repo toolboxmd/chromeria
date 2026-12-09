@@ -1276,10 +1276,19 @@ const parentScope: McpInvocationContext.McpInvocationScope = {
   issuedAt: 1,
 };
 
+const defaultParentPurpose: ExecutionPurpose = {
+  version: 1,
+  scope: {
+    type: "single",
+    reference: { host: "github.com", repository: "example/repo", kind: "issue", number: 1 },
+  },
+  provenance: { type: "declared" },
+};
+
 /** The laptop's parent thread, mid-turn when its agent delegates. */
 const seedParent = (
   laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
-  purpose?: ExecutionPurpose,
+  purpose: ExecutionPurpose | undefined = defaultParentPurpose,
   parentModelSelection: ModelSelection = modelSelection,
 ) =>
   Effect.gen(function* () {
@@ -1637,8 +1646,27 @@ it.effect.each([
                 },
               } as const);
         yield* seedParent(a, { version: 1, scope: parentScope, provenance: { type: "declared" } });
+        if (parent === "unscoped") {
+          const refusedWorker = yield* a.call("delegate_task", {
+            task: "Unscoped worker should be refused.",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: instanceId,
+              model: "gpt-5.4",
+            },
+            ...(launchIntent === "inherit"
+              ? { purposeIntent: { version: 1, intent: { type: "inherit" } } }
+              : {}),
+            mode: "async",
+            clientRequestId: `remote-worker-refused-${launchIntent}`,
+          });
+          expect(refusedWorker.isError).toBe(true);
+          expect(JSON.stringify(refusedWorker.content)).toContain("purposeIntent");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+        }
         const launched = yield* a.call("delegate_task", {
           task: "Unscoped purpose fixture in an isolated peer.",
+          ...(parent === "unscoped" ? { prismRole: "researcher" } : {}),
           target: {
             environmentId: box.environmentId,
             providerInstanceId: instanceId,
@@ -1654,11 +1682,14 @@ it.effect.each([
         const childId = (yield* Ref.get(thread.launched))!;
         const child = yield* actual.threads.getThreadProjection(childId);
         const original = child.runs[0]!;
-        const expectedScope = parentScope;
+        const expectedScope =
+          parent === "unscoped" && launchIntent === "omitted"
+            ? ({ type: "unscoped", reason: "unknown_cause" } as const)
+            : parentScope;
         expect(original.purpose?.scope).toEqual(expectedScope);
         expect(child.thread.delegatedFrom?.purposeLaunch?.purpose).toEqual({
           version: 1,
-          scope: parentScope,
+          scope: expectedScope,
           provenance: { type: "parent_run", threadId: parentThreadId, runId: parentRunId },
         });
         const now = yield* DateTime.now;
@@ -1711,6 +1742,7 @@ it.effect("a follow-up sent there after the parent's own run ended continues tha
       yield* Ref.set(thread.holdRead, true);
       const launched = yield* a.call("delegate_task", {
         task: "Run the suite on the box.",
+        prismRole: "researcher",
         target: {
           environmentId: box.environmentId,
           providerInstanceId: instanceId,
@@ -1993,7 +2025,7 @@ it.effect.each(["target", "environmentId"] as const)(
             launchId: expect.any(String),
             purpose: {
               version: 1,
-              scope: { type: "unscoped", reason: "legacy_no_intent" },
+              scope: defaultParentPurpose.scope,
               provenance: { type: "parent_run", threadId: parentThreadId, runId: parentRunId },
             },
           },

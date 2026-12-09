@@ -1987,3 +1987,57 @@ it.effect(
       });
     }),
 );
+
+it.effect("t3_thread_launch refuses a worker run without an Issue or PR reference", () =>
+  Effect.gen(function* () {
+    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+    const { projectId, dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "full-access",
+      launched,
+    });
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+          Layer.provide(prismDependencies),
+          Layer.provide(dependencies),
+        ),
+      ),
+    );
+    const refused = yield* toolkit
+      .handle("t3_thread_launch", {
+        title: "Worker without issue",
+        projectId,
+        prismRole: "worker",
+        message: "Implement the fix.",
+      })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    expect(refused[0]?.encodedResult).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("purposeIntent"),
+    });
+    expect(launched).toHaveLength(0);
+
+    const accepted = yield* toolkit
+      .handle("t3_thread_launch", {
+        title: "Worker with issue",
+        projectId,
+        prismRole: "worker",
+        message: "Implement the fix.",
+        purposeIntent: {
+          version: 1,
+          intent: {
+            type: "reference",
+            reference: {
+              host: "github.com",
+              repository: "example/repo",
+              kind: "issue",
+              number: 1200,
+            },
+          },
+        },
+      })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    expect(accepted.at(-1)?.isFailure).toBe(false);
+    expect(launched).toHaveLength(1);
+  }),
+);
