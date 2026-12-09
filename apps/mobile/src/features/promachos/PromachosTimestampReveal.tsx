@@ -12,7 +12,7 @@ import Animated, {
 } from "react-native-reanimated";
 
 import { AppText as Text } from "../../components/ui/AppText";
-import { PromachosChatContext } from "./PromachosBubbles";
+import { PromachosChatContext } from "./PromachosChatContext";
 import {
   PROMACHOS_REVEAL_WIDTH,
   promachosRevealGutterPlacement,

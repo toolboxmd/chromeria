@@ -14,7 +14,7 @@ import { defaultMinSize, fillMaxWidth, size } from "@expo/ui/jetpack-compose/mod
 import { View } from "react-native";
 import { use } from "react";
 
-import { PromachosChatContext } from "../../features/promachos/PromachosBubbles";
+import { PromachosChatContext } from "../../features/promachos/PromachosChatContext";
 import { useControlTheme } from "./useControlTheme";
 import { useScaledTextRole } from "../../features/settings/appearance/useScaledTextRole";
 import type { ButtonProps } from "./Button";

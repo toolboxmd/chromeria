@@ -258,6 +258,10 @@ vi.mock("../features/promachos/PromachosTimestampReveal", () => ({
   PromachosTimestampReveal: ({ children }: { children?: ReactNode }) => children,
   PromachosTimestampRow: ({ children }: { children?: ReactNode }) => children,
 }));
+// Fork: a Promachos bubble's reply swipe is a gesture wrapper around it.
+vi.mock("../features/promachos/PromachosBubbleReplySwipe", () => ({
+  PromachosBubbleReplySwipe: ({ children }: { children?: ReactNode }) => children,
+}));
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0 }),
 }));

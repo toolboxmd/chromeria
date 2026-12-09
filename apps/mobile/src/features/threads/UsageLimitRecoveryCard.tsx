@@ -22,7 +22,7 @@ import { useDeadlinePassed } from "../../lib/clock";
 import { notifyClipboardWriteStart } from "../../lib/clipboardWriteObserver";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { PromachosChatContext } from "../promachos/PromachosBubbles";
+import { PromachosChatContext } from "../promachos/PromachosChatContext";
 
 export function UsageLimitRecoveryCard({
   thread,

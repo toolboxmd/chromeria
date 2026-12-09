@@ -14306,5 +14306,7 @@
   "93ff7b4cde035335": "Wight-läge väntar på den här tråden",
   "1d659db6a6efa72d": "Wight-läge på",
   "ffa91e60b329298a": "Vid inaktivitet: av",
-  "dc47ce120d6d222b": "Promachos"
+  "dc47ce120d6d222b": "Promachos",
+  "e40f8ce5655dca01": ["Svarar på: ", ["quote"]],
+  "10f20fe7ed18a8e2": "Avbryt svar"
 }

@@ -1,13 +1,14 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useIsFocused } from "@react-navigation/native";
-import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import type { AssistantCitation, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useWorkspaceTabsSelector } from "../layout/workspace/WorkspaceTabsContext";
-import { PromachosChatContext } from "./PromachosBubbles";
+import { PromachosChatContext } from "./PromachosChatContext";
+import { PromachosQuoteThreadContext, PromachosReplyContext } from "./PromachosReplyContext";
 import { usePromachosChatModels } from "./promachosHome";
 import { promachosConversationMembershipAtom } from "./promachosLaunch";
 
@@ -20,6 +21,7 @@ export function PromachosChatScope(props: {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
   readonly threadId: ThreadId;
+  readonly onReplyToBubble: ((citation: AssistantCitation) => void) | null;
   readonly children: ReactNode;
 }) {
   const chat =
@@ -53,5 +55,17 @@ export function PromachosChatScope(props: {
       promachosConversation: { environmentId: props.environmentId, threadId: props.threadId },
     });
   }, [remember, current, outside, save, props.environmentId, props.threadId]);
-  return <PromachosChatContext value={chat}>{props.children}</PromachosChatContext>;
+  const quoteThread = useMemo(
+    () => ({ environmentId: props.environmentId, threadId: props.threadId }),
+    [props.environmentId, props.threadId],
+  );
+  return (
+    <PromachosChatContext value={chat}>
+      <PromachosQuoteThreadContext value={quoteThread}>
+        <PromachosReplyContext value={props.onReplyToBubble}>
+          {props.children}
+        </PromachosReplyContext>
+      </PromachosQuoteThreadContext>
+    </PromachosChatContext>
+  );
 }
