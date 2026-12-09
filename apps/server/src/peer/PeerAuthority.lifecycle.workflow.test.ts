@@ -1073,6 +1073,7 @@ it.live("lifecycle381: a valid old-peer result has unknown follow-up purpose", (
       yield* seedParent(a, parentId);
       const launched = yield* nativeCall(a, parentId, "delegate_task", {
         task: "Legacy purpose compatibility",
+        prismRole: "researcher",
         clientRequestId: "old-purpose-delegate",
         purposeIntent: { version: 1, intent: { type: "unscoped" } },
         target: {

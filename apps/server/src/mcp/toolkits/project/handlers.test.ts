@@ -1987,3 +1987,340 @@ it.effect(
       });
     }),
 );
+
+it.effect("t3_thread_launch refuses a worker run without an Issue or PR reference", () =>
+  Effect.gen(function* () {
+    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+    const { projectId, dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "full-access",
+      launched,
+    });
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+          Layer.provide(prismDependencies),
+          Layer.provide(dependencies),
+        ),
+      ),
+    );
+    const refused = yield* toolkit
+      .handle("t3_thread_launch", {
+        title: "Worker without issue",
+        projectId,
+        prismRole: "worker",
+        message: "Implement the fix.",
+      })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    expect(refused[0]?.encodedResult).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("purposeIntent"),
+    });
+    expect(launched).toHaveLength(0);
+
+    // Non-linked callers cannot bypass the worker-reference check by supplying delegatedFrom.
+    const forgedDelegatedFrom = yield* toolkit
+      .handle("t3_thread_launch", {
+        title: "Worker with forged delegatedFrom",
+        projectId,
+        prismRole: "worker",
+        message: "Implement the fix.",
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("env:forged"),
+          threadId: ThreadId.make("thread:forged"),
+          title: "Forged",
+        },
+      })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    expect(forgedDelegatedFrom[0]?.encodedResult).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("purposeIntent"),
+    });
+    expect(launched).toHaveLength(0);
+
+    const accepted = yield* toolkit
+      .handle("t3_thread_launch", {
+        title: "Worker with issue",
+        projectId,
+        prismRole: "worker",
+        message: "Implement the fix.",
+        purposeIntent: {
+          version: 1,
+          intent: {
+            type: "reference",
+            reference: {
+              host: "github.com",
+              repository: "example/repo",
+              kind: "issue",
+              number: 1200,
+            },
+          },
+        },
+      })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    expect(accepted.at(-1)?.isFailure).toBe(false);
+    expect(launched).toHaveLength(1);
+  }),
+);
+
+it.effect(
+  "t3_thread_launch auto-inherits a scoped caller run for worker and still refuses partial launch retries when unscoped",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const callerId = ThreadId.make("thread:scoped-caller");
+      const callerRunId = "run:scoped-caller";
+      let callerScope:
+        | {
+            readonly type: "single";
+            readonly reference: {
+              readonly host: string;
+              readonly repository: string;
+              readonly kind: "issue";
+              readonly number: number;
+            };
+          }
+        | { readonly type: "unscoped"; readonly reason: "deliberate" } = {
+        type: "single",
+        reference: {
+          host: "github.com",
+          repository: "example/repo",
+          kind: "issue",
+          number: 1200,
+        },
+      };
+      const { projectId, modelSelection, dependencies } = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched,
+        callerThread: {
+          id: callerId,
+          projectId: ProjectId.make("project:client-target"),
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus",
+          },
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          activeRunId: callerRunId,
+          archivedAt: null,
+          deletedAt: null,
+        } as unknown as OrchestrationV2ThreadShell,
+      });
+      let callerActiveRunId: typeof callerRunId | null = callerRunId;
+      let callerPendingTasks: ReadonlyArray<{
+        readonly taskId: string;
+        readonly kind: "subagent";
+        readonly providerInstanceId: ProviderInstanceId;
+        readonly runId: typeof callerRunId;
+      }> = [];
+      const overridden = Layer.merge(
+        dependencies,
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: (threadId) =>
+            Effect.succeed(
+              threadId === callerId
+                ? ({
+                    id: callerId,
+                    projectId,
+                    modelSelection,
+                    providerInstanceId: modelSelection.instanceId,
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    activeRunId: callerActiveRunId,
+                    latestRunId: callerRunId,
+                    pendingBackgroundTasks: callerPendingTasks,
+                    archivedAt: null,
+                    deletedAt: null,
+                  } as unknown as OrchestrationV2ThreadShell)
+                : // Simulate a partial launch: thread shell exists, but no run was admitted yet.
+                  ({
+                    id: threadId,
+                    projectId,
+                    modelSelection,
+                    archivedAt: null,
+                    deletedAt: null,
+                  } as unknown as OrchestrationV2ThreadShell),
+            ),
+          getThreadRecords: (threadId) =>
+            Effect.succeed({
+              runs:
+                threadId === callerId
+                  ? [
+                      {
+                        id: callerRunId,
+                        purpose: {
+                          version: 1,
+                          scope: callerScope,
+                          provenance: { type: "declared" },
+                        },
+                      },
+                    ]
+                  : [
+                      // An unrelated run on the thread (different userMessageId) must not exempt a partial launch.
+                      {
+                        id: "run:unrelated",
+                        userMessageId: "message:unrelated",
+                      },
+                    ],
+              messages: [],
+            } as never),
+          hasReceipt: () => Effect.succeed(false),
+        }),
+      );
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(prismDependencies),
+            Layer.provide(overridden),
+          ),
+        ),
+      );
+      const inherited = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Scoped worker omitting purposeIntent",
+          projectId,
+          prismRole: "worker",
+          message: "Implement the fix.",
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(overridden));
+      expect(inherited.at(-1)?.isFailure).toBe(false);
+      expect(launched).toHaveLength(1);
+      expect(launched[0]?.purposeIntent).toEqual({ version: 1, intent: { type: "inherit" } });
+
+      // Partial launch retry (existing shell with only an unrelated run) from an unscoped run is still refused.
+      callerScope = { type: "unscoped", reason: "deliberate" };
+      const refusedPartialRetry = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Partial retry from unscoped run",
+          projectId,
+          prismRole: "worker",
+          message: "Implement the fix.",
+          clientRequestId: "partial-launch-retry",
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(overridden));
+      expect(refusedPartialRetry[0]?.encodedResult).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("purposeIntent"),
+      });
+      expect(launched).toHaveLength(1);
+
+      // A local thread caller (not an authenticated linked peer) cannot spoof delegatedFrom.purposeLaunch.
+      const refusedSpoofedLaunch = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Spoofed delegatedFrom from local thread",
+          projectId,
+          prismRole: "worker",
+          message: "Implement the fix.",
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("env:other"),
+            threadId: ThreadId.make("thread:other"),
+            title: "Spoofed",
+            purposeLaunch: {
+              environmentId: EnvironmentId.make("env:other"),
+              threadId: ThreadId.make("thread:other"),
+              runId: "run:other" as never,
+              launchId: "launch:other",
+              purpose: {
+                version: 1,
+                scope: {
+                  type: "single",
+                  reference: {
+                    host: "github.com",
+                    repository: "example/repo",
+                    kind: "issue",
+                    number: 1200,
+                  },
+                },
+                provenance: { type: "declared" },
+              },
+            },
+          },
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(overridden));
+      expect(refusedSpoofedLaunch[0]?.encodedResult).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("purposeIntent"),
+      });
+      expect(launched).toHaveLength(1);
+
+      // An idle caller with two live background subagents from different runs still supplies
+      // purposeParentRun (latestRunId) for a non-worker explicit inherit launch so ThreadLaunchService
+      // records unknown_cause rather than failing with inherit_source_missing.
+      callerActiveRunId = null;
+      callerPendingTasks = [
+        {
+          taskId: "sub:1",
+          kind: "subagent",
+          providerInstanceId: modelSelection.instanceId,
+          runId: "run:older" as typeof callerRunId,
+        },
+        {
+          taskId: "sub:2",
+          kind: "subagent",
+          providerInstanceId: modelSelection.instanceId,
+          runId: callerRunId,
+        },
+      ];
+      const conflictingReviewer = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Reviewer with explicit inherit under conflicting background subagents",
+          projectId,
+          prismRole: "reviewer",
+          message: "Review the change.",
+          purposeIntent: { version: 1, intent: { type: "inherit" } },
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(overridden));
+      expect(conflictingReviewer.at(-1)?.isFailure).toBe(false);
+      expect(launched).toHaveLength(2);
+      expect(launched[1]?.purposeParentRun).toEqual({ threadId: callerId, runId: callerRunId });
+      expect(launched[1]?.purposeSource?.scope).toEqual({
+        type: "unscoped",
+        reason: "unknown_cause",
+      });
+
+      // Even if getThreadRecords no longer shows the conflicting subagent (TOCTOU after shell read),
+      // observed shell ambiguity still refuses an omitted-intent worker launch on B's Issue.
+      callerScope = {
+        type: "single",
+        reference: {
+          host: "github.com",
+          repository: "example/repo",
+          kind: "issue",
+          number: 1200,
+        },
+      };
+      const refusedAmbiguousWorker = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Worker under observed shell ambiguity",
+          projectId,
+          prismRole: "worker",
+          message: "Implement the fix.",
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(overridden));
+      expect(refusedAmbiguousWorker[0]?.encodedResult).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("purposeIntent"),
+      });
+      expect(launched).toHaveLength(2);
+
+      // An active caller with a conflicting live background subagent also preserves
+      // purposeParentRun (activeRunId) and unknown_cause purposeSource for non-worker inherit.
+      callerActiveRunId = callerRunId;
+      const activeConflictingReviewer = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Reviewer with explicit inherit from active conflicting caller",
+          projectId,
+          prismRole: "reviewer",
+          message: "Review the change.",
+          purposeIntent: { version: 1, intent: { type: "inherit" } },
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(overridden));
+      expect(activeConflictingReviewer.at(-1)?.isFailure).toBe(false);
+      expect(launched).toHaveLength(3);
+      expect(launched[2]?.purposeParentRun).toEqual({ threadId: callerId, runId: callerRunId });
+      expect(launched[2]?.purposeSource?.scope).toEqual({
+        type: "unscoped",
+        reason: "unknown_cause",
+      });
+    }),
+);

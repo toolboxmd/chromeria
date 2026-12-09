@@ -87,6 +87,10 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as KeepWarm from "../keepWarm/KeepWarmService.ts";
+import {
+  hasConflictingBackgroundSubagent,
+  needsTurnItemsForSubagentConflict,
+} from "../mcp/McpInvocationContext.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
@@ -133,6 +137,7 @@ export interface ThreadLaunchInput {
   readonly purposeIntent?: PurposeIntent | undefined;
   readonly purposeSource?: ExecutionPurpose | undefined;
   readonly purposeParentRun?: { readonly threadId: ThreadId; readonly runId: RunId } | undefined;
+  readonly requirePurposeReference?: boolean | undefined;
   readonly bare?: BareLaunchRequest | undefined;
   readonly tools?: import("@t3tools/contracts").ThreadToolsRequest | undefined;
   readonly bareReadGrant?: BareReadGrant | undefined;
@@ -613,7 +618,14 @@ const make = Effect.gen(function* () {
             "read-receipt",
             threadId,
           )(new ExecutionPurposeAdmission.PurposeAdmissionError({ reason: "intent_reused" }));
-        source = executionPurposeOf(parentRun);
+        source =
+          run?.purpose?.provenance.type === "parent_run" &&
+          run.purpose.provenance.threadId === input.purposeParentRun.threadId &&
+          run.purpose.provenance.runId === input.purposeParentRun.runId &&
+          run.purpose.scope.type === "unscoped" &&
+          run.purpose.scope.reason === "unknown_cause"
+            ? run.purpose
+            : executionPurposeOf(parentRun);
       }
       if (
         source !== undefined &&
@@ -1752,14 +1764,15 @@ const make = Effect.gen(function* () {
           },
         };
       } else if (
+        purposeSource === undefined &&
         input.purposeIntent?.intent.type === "inherit" &&
         input.purposeParentRun !== undefined
       ) {
         const source = input.purposeParentRun;
-        const parent = yield* threads
-          .getThreadRecords(source.threadId, ["runs"])
+        const baseParent = yield* threads
+          .getThreadRecords(source.threadId, ["runs", "providerThreads", "subagents"])
           .pipe(Effect.mapError(mapError(input, "dispatch-message")));
-        const run = parent.runs.find((candidate) => candidate.id === source.runId);
+        const run = baseParent.runs.find((candidate) => candidate.id === source.runId);
         if (run === undefined) {
           return yield* mapError(
             input,
@@ -1770,9 +1783,29 @@ const make = Effect.gen(function* () {
             }),
           );
         }
+        const parentWithTurnItems = needsTurnItemsForSubagentConflict(
+          source.threadId,
+          run.providerInstanceId,
+          baseParent,
+        )
+          ? {
+              ...baseParent,
+              turnItems: (yield* threads
+                .getThreadRecords(source.threadId, ["turnItems"])
+                .pipe(Effect.mapError(mapError(input, "dispatch-message")))).turnItems,
+            }
+          : baseParent;
+        const conflicting = hasConflictingBackgroundSubagent(
+          source.threadId,
+          run.providerInstanceId,
+          source.runId,
+          parentWithTurnItems,
+        );
         purposeSource = {
           version: 1,
-          scope: executionPurposeOf(run).scope,
+          scope: conflicting
+            ? { type: "unscoped", reason: "unknown_cause" }
+            : executionPurposeOf(run).scope,
           provenance: {
             type: "parent_run",
             threadId: source.threadId,
@@ -1787,6 +1820,21 @@ const make = Effect.gen(function* () {
           "dispatch-message",
         )(
           new ExecutionPurposeAdmission.PurposeAdmissionError({ reason: "inherit_source_missing" }),
+        );
+      }
+      if (
+        input.requirePurposeReference === true &&
+        input.initialMessage !== undefined &&
+        input.purposeIntent?.intent.type !== "reference" &&
+        purposeSource?.scope.type !== "single"
+      ) {
+        return yield* mapError(
+          input,
+          "dispatch-message",
+        )(
+          new ExecutionPurposeAdmission.PurposeAdmissionError({
+            reason: "worker_reference_required",
+          }),
         );
       }
       const launchReceipt = yield* readReceipt(input, input.commandId);

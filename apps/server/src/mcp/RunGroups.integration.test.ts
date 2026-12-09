@@ -853,13 +853,23 @@ describe("Run groups", () => {
   );
 
   it.live.each([
-    { name: "legacy", intent: undefined, launch: "inherit" },
-    { name: "legacy", intent: undefined, launch: "omitted" },
-    { name: "deliberate", intent: { version: 1, intent: { type: "unscoped" } }, launch: "inherit" },
-    { name: "deliberate", intent: { version: 1, intent: { type: "unscoped" } }, launch: "omitted" },
+    { name: "legacy", intent: undefined, launch: "inherit", expectedReason: "legacy_no_intent" },
+    { name: "legacy", intent: undefined, launch: "omitted", expectedReason: "legacy_no_intent" },
+    {
+      name: "deliberate",
+      intent: { version: 1, intent: { type: "unscoped" } },
+      launch: "inherit",
+      expectedReason: "deliberate",
+    },
+    {
+      name: "deliberate",
+      intent: { version: 1, intent: { type: "unscoped" } },
+      launch: "omitted",
+      expectedReason: "unknown_cause",
+    },
   ] as const)(
-    "inherits the exact $name unscoped parent run with $launch intent",
-    ({ intent, launch }) =>
+    "records $expectedReason for non-worker and refuses worker from $name unscoped parent with $launch intent",
+    ({ intent, launch, expectedReason }) =>
       withParent(
         roastRun([codexColor, claudeColor], 2),
         () => Effect.succeed<TurnOutcome>("hang"),
@@ -872,12 +882,20 @@ describe("Run groups", () => {
                 ? { purposeIntent: { version: 1, intent: { type: "inherit" } } }
                 : {}),
             };
+            const refusedWorker = yield* invoke("delegate_task", {
+              ...args,
+              target: { providerInstanceId: codex, model: codexModel },
+            });
+            expect(refusedWorker.isError).toBe(true);
+            expect(JSON.stringify(refusedWorker.content)).toContain("purposeIntent");
+
             const started = yield* group(
               yield* invoke("delegate_task", { ...args, prismRole: "roast" }),
             );
             const single = yield* decodeTask(
               (yield* invoke("delegate_task", {
                 ...args,
+                prismRole: "roast",
                 target: { providerInstanceId: codex, model: codexModel },
               })).structuredContent,
             ).pipe(Effect.orDie);
@@ -888,7 +906,7 @@ describe("Run groups", () => {
                 version: 1,
                 scope: {
                   type: "unscoped",
-                  reason: intent === undefined ? "legacy_no_intent" : "deliberate",
+                  reason: expectedReason,
                 },
                 provenance: { type: "parent_run", threadId: parentThreadId, runId: active.id },
               });
@@ -896,7 +914,9 @@ describe("Run groups", () => {
                 (yield* orchestrator.getThreadProjection(task.childThreadId!)).runs[0]?.purpose,
               ).toEqual(member.purpose);
               // An inherited legacy scope is still unaccountable, but no longer blames this caller.
-              expect(task.warnings ?? []).toHaveLength(intent === undefined ? 1 : 0);
+              expect(task.warnings ?? []).toHaveLength(
+                expectedReason === "legacy_no_intent" ? 1 : 0,
+              );
               expect(task.warnings?.join(" ")).not.toContain("caller omitted");
             }
           }),
@@ -1845,7 +1865,11 @@ describe("Run groups", () => {
       ({ invoke }) =>
         Effect.gen(function* () {
           for (const prismRole of ["worker", "planner"]) {
-            const result = yield* invoke("delegate_task", { task: "Do it.", prismRole });
+            const result = yield* invoke("delegate_task", {
+              task: "Do it.",
+              prismRole,
+              ...(prismRole === "worker" ? { purposeIntent: parentIntent } : {}),
+            });
             expect(result.isError).toBe(false);
             const task = yield* decodeTask(result.structuredContent).pipe(Effect.orDie);
             expect(task.providerInstanceId).toBe(codex);
@@ -1966,6 +1990,7 @@ describe("Run groups", () => {
             const workerCall = yield* invoke("delegate_task", {
               task: "Implement and review.",
               prismRole: "worker",
+              purposeIntent: parentIntent,
             });
             expect(workerCall.isError).toBe(false);
             const workerTask = yield* decodeTask(workerCall.structuredContent).pipe(Effect.orDie);
@@ -2043,6 +2068,7 @@ describe("Run groups", () => {
             const workerCall = yield* invoke("delegate_task", {
               task: "Implement and review.",
               prismRole: "worker",
+              purposeIntent: parentIntent,
             });
             expect(workerCall.isError).toBe(false);
             const workerTask = yield* decodeTask(workerCall.structuredContent).pipe(Effect.orDie);
@@ -2146,6 +2172,7 @@ describe("Run groups", () => {
             const workerCall = yield* invoke("delegate_task", {
               task: "Implement and review.",
               prismRole: "worker",
+              purposeIntent: parentIntent,
             });
             expect(workerCall.isError).toBe(false);
             const workerTask = yield* decodeTask(workerCall.structuredContent).pipe(Effect.orDie);

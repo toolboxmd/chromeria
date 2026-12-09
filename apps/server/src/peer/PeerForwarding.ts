@@ -57,6 +57,7 @@ import { assertNotLinked, callerLinkOrigin } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { loadCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { PurposeAdmissionError } from "../orchestration-v2/ExecutionPurpose.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as PeerAuthority from "./PeerAuthority.ts";
@@ -64,6 +65,7 @@ import { PeerReturnPair } from "@t3tools/contracts";
 import {
   ChatAttachment,
   AttachmentCreateUploadUrlInput,
+  executionPurposeOf,
   PeerAttachmentUploadResult,
   type PeerRequestProtocol,
 } from "@t3tools/contracts";
@@ -479,6 +481,116 @@ const make = Effect.gen(function* () {
             message: "The destination does not advertise bare launch; nothing was forwarded.",
           });
       }
+      const receipts = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
+      let workerRequestIdentity: RequestReceipts.RequestIdentity | undefined;
+      if (
+        toolName === "t3_thread_launch" &&
+        args.prismRole === "worker" &&
+        args.delegatedFrom === undefined &&
+        ((typeof args.message === "string" && args.message.trim().length > 0) ||
+          (Array.isArray(args.attachments) && args.attachments.length > 0))
+      ) {
+        const intentType = isPurposeIntent(args.purposeIntent)
+          ? args.purposeIntent.intent.type
+          : undefined;
+        if (intentType !== "reference") {
+          workerRequestIdentity =
+            Option.isSome(receipts) && typeof args.clientRequestId === "string"
+              ? ((yield* RequestReceipts.CurrentRequest) ??
+                (yield* receipts.value.identify(
+                  scope,
+                  toolName,
+                  { environmentId, ...args },
+                  args.clientRequestId,
+                )))
+              : undefined;
+          const resolveCallerReference =
+            args.purposeIntent === undefined || intentType === "inherit"
+              ? Effect.fnUntraced(function* () {
+                  if (scope.thread === undefined || caller.caller === undefined) {
+                    return undefined;
+                  }
+                  const baseRecords = yield* threads.getThreadRecords(scope.thread.threadId, [
+                    "runs",
+                    "providerThreads",
+                    "subagents",
+                  ]);
+                  const records =
+                    McpInvocationContext.needsTurnItemsForSubagentConflict(
+                      scope.thread.threadId,
+                      scope.thread.providerInstanceId,
+                      baseRecords,
+                    ) ||
+                    (McpInvocationContext.callingRunIdForShell(
+                      caller.caller,
+                      scope.thread.providerInstanceId,
+                      baseRecords,
+                    ) === null &&
+                      McpInvocationContext.isLiveCallerShell(
+                        caller.caller,
+                        scope.thread.providerInstanceId,
+                      ))
+                      ? {
+                          ...baseRecords,
+                          turnItems: (yield* threads.getThreadRecords(scope.thread.threadId, [
+                            "turnItems",
+                          ])).turnItems,
+                        }
+                      : baseRecords;
+                  const activeRunId = McpInvocationContext.callingRunIdForShell(
+                    caller.caller,
+                    scope.thread.providerInstanceId,
+                    records,
+                  );
+                  if (activeRunId === null) return undefined;
+                  if (
+                    McpInvocationContext.hasConflictingBackgroundSubagent(
+                      scope.thread.threadId,
+                      scope.thread.providerInstanceId,
+                      activeRunId,
+                      records,
+                    )
+                  ) {
+                    return undefined;
+                  }
+                  const activeRun = records.runs.find((run) => run.id === activeRunId);
+                  if (activeRun === undefined) return undefined;
+                  const activeScope = executionPurposeOf(activeRun).scope;
+                  return activeScope.type === "single" ? activeScope.reference : undefined;
+                }, Effect.mapError(unavailable))
+              : () => Effect.undefined;
+          const outcome =
+            workerRequestIdentity !== undefined && Option.isSome(receipts)
+              ? yield* receipts.value.forwardedWorkerReference(
+                  workerRequestIdentity,
+                  resolveCallerReference,
+                )
+              : yield* resolveCallerReference().pipe(
+                  Effect.map((reference) =>
+                    reference === undefined
+                      ? ({ type: "none" } as const)
+                      : ({ type: "reference", reference } as const),
+                  ),
+                );
+          if (outcome.type === "reference") {
+            ({ environmentId: _target, ...args } = yield* encode({
+              ...(params as Record<string, unknown>),
+              ...(typeof args.clientRequestId === "string"
+                ? { clientRequestId: args.clientRequestId }
+                : {}),
+              purposeIntent: {
+                version: 1,
+                intent: { type: "reference", reference: outcome.reference },
+              },
+            }));
+          } else {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,
+            });
+          }
+        }
+      }
       const carriesPurpose =
         args.purposeIntent !== undefined ||
         args.delegatedContinuation !== undefined ||
@@ -503,7 +615,6 @@ const make = Effect.gen(function* () {
         }
       }
       // A pending upload lives here, so it cannot go with the call.
-      const receipts = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
       let expectedLinkIdentity = options?.expectedLinkIdentity;
       if (
         Option.isSome(receipts) &&
@@ -511,6 +622,7 @@ const make = Effect.gen(function* () {
         (!readOnly || toolName === "preview_snapshot")
       ) {
         const identity =
+          workerRequestIdentity ??
           (yield* RequestReceipts.CurrentRequest) ??
           (yield* receipts.value.identify(
             scope,

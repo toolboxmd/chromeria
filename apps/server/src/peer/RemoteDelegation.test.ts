@@ -393,6 +393,7 @@ const boxToolkitLayer = (
   const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
     readRestartCutView: (run, runs) => Effect.succeed(restartCutView(run, runs)),
     readRunRecovery: () => Effect.succeed({ state: "none" as const }),
+    hasReceipt: () => Ref.get(thread.runless).pipe(Effect.map((runless) => !runless)),
     getThreadShell: shellOf,
     getProjectThreadRecords: (input) => projectionOf(input.threadId),
     getThreadRecords: (threadId) => projectionOf(threadId),
@@ -1232,7 +1233,16 @@ const makeLaptop = (
       Layer.provide(layerLaunchCatalog),
 
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
-      Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
+      Layer.provide(
+        Layer.mock(ProjectService.ProjectService)({
+          getById: () =>
+            Effect.succeedSome({
+              id: ProjectId.make("project:laptop"),
+              workspaceRoot,
+              repositoryIdentity: null,
+            } as never),
+        }),
+      ),
       Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
       Layer.provide(Layer.mock(ThreadLaunch.ThreadLaunchService)({})),
@@ -1276,10 +1286,19 @@ const parentScope: McpInvocationContext.McpInvocationScope = {
   issuedAt: 1,
 };
 
+const defaultParentPurpose: ExecutionPurpose = {
+  version: 1,
+  scope: {
+    type: "single",
+    reference: { host: "github.com", repository: "example/repo", kind: "issue", number: 1 },
+  },
+  provenance: { type: "declared" },
+};
+
 /** The laptop's parent thread, mid-turn when its agent delegates. */
 const seedParent = (
   laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
-  purpose?: ExecutionPurpose,
+  purpose: ExecutionPurpose | undefined = defaultParentPurpose,
   parentModelSelection: ModelSelection = modelSelection,
 ) =>
   Effect.gen(function* () {
@@ -1637,8 +1656,27 @@ it.effect.each([
                 },
               } as const);
         yield* seedParent(a, { version: 1, scope: parentScope, provenance: { type: "declared" } });
+        if (parent === "unscoped") {
+          const refusedWorker = yield* a.call("delegate_task", {
+            task: "Unscoped worker should be refused.",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: instanceId,
+              model: "gpt-5.4",
+            },
+            ...(launchIntent === "inherit"
+              ? { purposeIntent: { version: 1, intent: { type: "inherit" } } }
+              : {}),
+            mode: "async",
+            clientRequestId: `remote-worker-refused-${launchIntent}`,
+          });
+          expect(refusedWorker.isError).toBe(true);
+          expect(JSON.stringify(refusedWorker.content)).toContain("purposeIntent");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+        }
         const launched = yield* a.call("delegate_task", {
           task: "Unscoped purpose fixture in an isolated peer.",
+          ...(parent === "unscoped" ? { prismRole: "researcher" } : {}),
           target: {
             environmentId: box.environmentId,
             providerInstanceId: instanceId,
@@ -1654,11 +1692,14 @@ it.effect.each([
         const childId = (yield* Ref.get(thread.launched))!;
         const child = yield* actual.threads.getThreadProjection(childId);
         const original = child.runs[0]!;
-        const expectedScope = parentScope;
+        const expectedScope =
+          parent === "unscoped" && launchIntent === "omitted"
+            ? ({ type: "unscoped", reason: "unknown_cause" } as const)
+            : parentScope;
         expect(original.purpose?.scope).toEqual(expectedScope);
         expect(child.thread.delegatedFrom?.purposeLaunch?.purpose).toEqual({
           version: 1,
-          scope: parentScope,
+          scope: expectedScope,
           provenance: { type: "parent_run", threadId: parentThreadId, runId: parentRunId },
         });
         const now = yield* DateTime.now;
@@ -1688,6 +1729,231 @@ it.effect.each([
     ).pipe(Effect.provide(layerLoopbackServerTest)),
 );
 
+it.effect(
+  "conflicting live background subagents across completed runs refuse omitted worker purpose and allow explicit reference retry (local and remote)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const actual = yield* makeRealBox;
+        const b = yield* servePeer(box, boxToolkitLayer(thread, actual));
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers, linking);
+        yield* linkTo(a.links, b, "full-access");
+        const referenceA = {
+          host: "github.com",
+          repository: "example/repo",
+          kind: "issue" as const,
+          number: 11,
+        };
+        const referenceB = {
+          host: "github.com",
+          repository: "example/repo",
+          kind: "issue" as const,
+          number: 22,
+        };
+        yield* seedParent(a, {
+          version: 1,
+          scope: { type: "single", reference: referenceA },
+          provenance: { type: "declared" },
+        });
+        const now = yield* DateTime.now;
+        const providerThreadId = ProviderThreadId.make("provider-thread:laptop-parent");
+        const run2Id = RunId.make("run:laptop-parent:2");
+        const run2RootNode = NodeId.make("node:laptop-parent:2");
+        yield* a.sink.write({
+          commandId: CommandId.make("command:seed:conflicting-bg-subagents"),
+          events: [
+            {
+              id: EventId.make("event:complete-run-1"),
+              type: "run.updated",
+              threadId: parentThreadId,
+              runId: parentRunId,
+              nodeId: parentRootNode,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: parentRunId,
+                threadId: parentThreadId,
+                ordinal: 1,
+                providerInstanceId: instanceId,
+                modelSelection,
+                providerThreadId,
+                userMessageId: MessageId.make("message:seed-user:laptop-parent"),
+                rootNodeId: parentRootNode,
+                activeAttemptId: null,
+                status: "completed",
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                checkpointId: null,
+                contextHandoffId: null,
+                purpose: {
+                  version: 1,
+                  scope: { type: "single", reference: referenceA },
+                  provenance: { type: "declared" },
+                },
+              },
+            },
+            {
+              id: EventId.make("event:seed-node-2"),
+              type: "node.updated",
+              threadId: parentThreadId,
+              runId: run2Id,
+              nodeId: run2RootNode,
+              driver,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: run2RootNode,
+                threadId: parentThreadId,
+                runId: run2Id,
+                parentNodeId: null,
+                rootNodeId: run2RootNode,
+                kind: "root_turn",
+                status: "completed",
+                countsForRun: true,
+                providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                runtimeRequestId: null,
+                checkpointScopeId: null,
+                startedAt: now,
+                completedAt: now,
+              },
+            },
+            {
+              id: EventId.make("event:seed-run-2"),
+              type: "run.updated",
+              threadId: parentThreadId,
+              runId: run2Id,
+              nodeId: run2RootNode,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: run2Id,
+                threadId: parentThreadId,
+                ordinal: 2,
+                providerInstanceId: instanceId,
+                modelSelection,
+                providerThreadId,
+                userMessageId: MessageId.make("message:seed-user:laptop-parent:2"),
+                rootNodeId: run2RootNode,
+                activeAttemptId: null,
+                status: "completed",
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                checkpointId: null,
+                contextHandoffId: null,
+                purpose: {
+                  version: 1,
+                  scope: { type: "single", reference: referenceB },
+                  provenance: { type: "declared" },
+                },
+              },
+            },
+            {
+              id: EventId.make("event:seed-two-live-bg-subagents"),
+              type: "provider-thread.updated",
+              threadId: parentThreadId,
+              driver,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: providerThreadId,
+                driver,
+                providerInstanceId: instanceId,
+                providerSessionId: null,
+                appThreadId: parentThreadId,
+                ownerNodeId: run2RootNode,
+                nativeThreadRef: { driver, nativeId: "native:laptop-parent", strength: "strong" },
+                nativeConversationHeadRef: null,
+                status: "idle",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 2,
+                handoffIds: [],
+                forkedFrom: null,
+                pendingBackgroundTasks: [
+                  {
+                    taskId: "bg-subagent-run-1",
+                    kind: "subagent",
+                    runId: parentRunId,
+                  },
+                  {
+                    taskId: "bg-subagent-run-2",
+                    kind: "subagent",
+                    runId: run2Id,
+                  },
+                ],
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+
+        const refusedLocal = yield* a.call("delegate_task", {
+          task: "Local worker without explicit reference under conflicting background subagents.",
+          target: { providerInstanceId: instanceId, model: "gpt-5.4" },
+          mode: "async",
+          clientRequestId: "conflict-bg-local-refused",
+        });
+        expect(refusedLocal.isError).toBe(true);
+        expect(JSON.stringify(refusedLocal.content)).toContain("purposeIntent");
+
+        const acceptedLocal = yield* a.call("delegate_task", {
+          task: "Local worker retry with explicit reference under conflicting background subagents.",
+          target: { providerInstanceId: instanceId, model: "gpt-5.4" },
+          purposeIntent: { version: 1, intent: { type: "reference", reference: referenceB } },
+          mode: "async",
+          clientRequestId: "conflict-bg-local-retry",
+        });
+        expect(acceptedLocal.isError, JSON.stringify(acceptedLocal.content)).toBe(false);
+        expect(
+          (acceptedLocal.structuredContent as { purpose: { scope: unknown } }).purpose.scope,
+        ).toEqual({ type: "single", reference: referenceB });
+
+        const refusedRemote = yield* a.call("delegate_task", {
+          task: "Remote worker without explicit reference under conflicting background subagents.",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: "conflict-bg-remote-refused",
+        });
+        expect(refusedRemote.isError).toBe(true);
+        expect(JSON.stringify(refusedRemote.content)).toContain("purposeIntent");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        const acceptedRemote = yield* a.call("delegate_task", {
+          task: "Remote worker retry with explicit reference under conflicting background subagents.",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          purposeIntent: { version: 1, intent: { type: "reference", reference: referenceB } },
+          mode: "async",
+          clientRequestId: "conflict-bg-remote-retry",
+        });
+        expect(acceptedRemote.isError, JSON.stringify(acceptedRemote.content)).toBe(false);
+        const remoteChildId = (yield* Ref.get(thread.launched))!;
+        const remoteChild = yield* actual.threads.getThreadProjection(remoteChildId);
+        expect(remoteChild.runs[0]?.purpose?.scope).toEqual({
+          type: "single",
+          reference: referenceB,
+        });
+      }),
+    ).pipe(Effect.provide(layerLoopbackServerTest)),
+);
+
 // Fork: a remote follow-up continues the thread there and records no new task here.
 it.effect("a follow-up sent there after the parent's own run ended continues that thread", () =>
   Effect.scoped(
@@ -1711,6 +1977,7 @@ it.effect("a follow-up sent there after the parent's own run ended continues tha
       yield* Ref.set(thread.holdRead, true);
       const launched = yield* a.call("delegate_task", {
         task: "Run the suite on the box.",
+        prismRole: "researcher",
         target: {
           environmentId: box.environmentId,
           providerInstanceId: instanceId,
@@ -1993,7 +2260,7 @@ it.effect.each(["target", "environmentId"] as const)(
             launchId: expect.any(String),
             purpose: {
               version: 1,
-              scope: { type: "unscoped", reason: "legacy_no_intent" },
+              scope: defaultParentPurpose.scope,
               provenance: { type: "parent_run", threadId: parentThreadId, runId: parentRunId },
             },
           },
