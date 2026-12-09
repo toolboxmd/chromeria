@@ -273,6 +273,7 @@ import { McpServerIconsProvider } from "./McpServerIconsContext";
 import { PromachosChatScope } from "../promachos/PromachosChatScope";
 import { PromachosChatContext } from "../promachos/PromachosChatContext";
 import { PromachosReplyPill } from "../promachos/PromachosReplyPill";
+import { PromachosScrollEdgeFade } from "../promachos/PromachosScrollEdgeFade";
 import { AssistantCitationSheet } from "../../components/AssistantCitationSheet";
 import {
   activePromachosReply,
@@ -281,7 +282,7 @@ import {
   setPromachosReply,
   usePromachosReply,
 } from "../promachos/promachosReply";
-import { usePromachosChatModels } from "../promachos/promachosHome";
+import { usePromachosChatModels, usePromachosDraftModels } from "../promachos/promachosHome";
 
 export interface ThreadDetailScreenProps {
   readonly draftMode?: {
@@ -591,11 +592,13 @@ function ThreadDetailBody(
   const openLinkedThread = useOpenLinkedThread();
   const openLinkedRead = useOpenLinkedThreadRead();
   const openInspector = useOpenThreadInspector();
-  const promachosChat =
-    usePromachosChatModels({
-      environmentId: props.environmentId,
-      projectId: props.selectedThread.projectId,
-    }) !== null;
+  const promachosProject = {
+    environmentId: props.environmentId,
+    projectId: props.selectedThread.projectId,
+  };
+  const promachosChatModels = usePromachosChatModels(promachosProject);
+  const promachosDraftModels = usePromachosDraftModels(promachosProject);
+  const promachosChat = (props.draftMode ? promachosDraftModels : promachosChatModels) !== null;
   const promachosCardVariables = useMemo(
     () =>
       promachosChat
@@ -2036,6 +2039,12 @@ function ThreadDetailBody(
               </ColumnWidth>
             </WorkspaceMutationIdProvider>
           </RenderErrorBoundary>
+          {promachosChat && Platform.OS === "ios" ? (
+            <PromachosScrollEdgeFade
+              edge="top"
+              height={navigationHeaderHeight > 0 ? navigationHeaderHeight + 36 : 0}
+            />
+          ) : null}
         </View>
       ) : (
         <View className="flex-1" />
@@ -2110,6 +2119,13 @@ function ThreadDetailBody(
               {/* No paddingTop here: the overlay's measured height becomes the
                 list's bottom inset, so any padding above the pill/composer
                 pushes the resting content floor up by the same amount. */}
+              {promachosChat && Platform.OS === "ios" && !questionInFlow && !composerSlotHidden ? (
+                <PromachosScrollEdgeFade
+                  edge="bottom"
+                  height={estimatedOverlayHeight + controlInsets.bottom + 36}
+                  offset={-controlInsets.bottom}
+                />
+              ) : null}
               <View onLayout={handleComposerOverlayLayout} className="w-full">
                 <View className="w-full self-center" style={{ maxWidth: contentMaxWidth }}>
                   <FloatingWorkingControl

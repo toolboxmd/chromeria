@@ -3,6 +3,7 @@ import { AndroidHomeFabLayout } from "../home/AndroidHomeFab";
 import { usePromachosCompose } from "./usePromachosCompose";
 import { Button } from "../../components/ui/Button";
 import { openSettings } from "../settings/settings-navigation";
+import { useAndroidFloatingTabs } from "../settings/appearance/AppearancePreferencesProvider";
 import { useAtomValue } from "@effect/atom-react";
 import { useIsFocused } from "@react-navigation/native";
 import {
@@ -25,14 +26,15 @@ import {
 } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { AsyncResult } from "effect/reactivity";
-import { use, useEffect, useMemo, useState } from "react";
-import { View } from "react-native";
+import { use, useEffect, useMemo, useRef, useState } from "react";
+import { Platform, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import * as Dialog from "../../components/ui/Dialog";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListSection } from "../../components/ui/ListSection";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
+import { useBarOverlap } from "../../components/ui/useBarInset";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { useNowMinuteMs } from "../../lib/clock";
 import {
@@ -63,11 +65,15 @@ import {
 import { THREAD_LIST_V2_SETTLED_PAGE_COUNT } from "../threads/threadListV2";
 import { useThreadListNow } from "../threads/use-thread-list-now";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
+import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";
 import { useWorkspaceTabControls } from "../layout/workspace/WorkspaceTabsContext";
+import { useDeviceType } from "../../native/native-layout-metrics";
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 import { PromachosConversationRow } from "./PromachosConversationRow";
 import { PromachosConversationSwipe } from "./PromachosConversationSwipe";
+import { PromachosScrollEdgeFade } from "./PromachosScrollEdgeFade";
 import { usePromachosHome } from "./promachosHome";
+import { shouldResetPromachosSwipesOnFocusChange } from "./promachosSwipe";
 
 const createHome = createEnvironmentRpcCommand(connectionAtomRuntime, {
   label: "promachos:create-home",
@@ -80,28 +86,55 @@ export function PromachosTabScreen() {
   const navigation = useNavigation();
   const { start, refs } = usePromachosHome();
   const bottomClearance = useWorkspaceTabControls()?.bottomClearance ?? 0;
+  const headerOverlap = useBarOverlap();
+  const { layout } = useAdaptiveWorkspaceLayout();
+  const deviceType = useDeviceType();
+  const sidebarTabs = useSidebarWorkspaceTabs();
+  const androidFloatingTabs = useAndroidFloatingTabs();
+  // Match WorkspaceRootScreen's surface selection: Android ScreenContent paints bg-sheet-solid,
+  // while iOS split sidebars with a toolbar paint bg-screen and picker sidebars paint bg-drawer.
+  const sidebarPicker = sidebarTabs === "picker" || (deviceType === "pad" && layout.usesSplitView);
+  const edgeFadeSurface =
+    Platform.OS === "android" ? "sheet-solid" : sidebarPicker ? "drawer" : "screen";
+  const showBottomFade = bottomClearance > 0 && (Platform.OS === "ios" || androidFloatingTabs);
   return (
-    <ScrollView
-      contentInsetAdjustmentBehavior="automatic"
-      contentContainerStyle={{ paddingTop: 4, paddingBottom: bottomClearance + 16 }}
-    >
-      {start !== null ? (
-        <PromachosConversationList homeRefs={refs} />
-      ) : (
-        <View className="items-center gap-4 px-8 pt-24">
-          <Text className="text-center text-foreground-secondary">
-            {gt`Choose the project that is the Promachos home to see his conversations.`}
-          </Text>
-          {/* The button starts its own row; this box centres it. */}
-          <View>
-            <Button
-              label={gt`Choose home`}
-              onPress={() => openSettings(navigation, "SettingsPromachos")}
-            />
+    <View className="flex-1">
+      <ScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        contentContainerStyle={{ paddingTop: 4, paddingBottom: bottomClearance + 16 }}
+      >
+        {start !== null ? (
+          <PromachosConversationList homeRefs={refs} />
+        ) : (
+          <View className="items-center gap-4 px-8 pt-24">
+            <Text className="text-center text-foreground-secondary">
+              {gt`Choose the project that is the Promachos home to see his conversations.`}
+            </Text>
+            {/* The button starts its own row; this box centres it. */}
+            <View>
+              <Button
+                label={gt`Choose home`}
+                onPress={() => openSettings(navigation, "SettingsPromachos")}
+              />
+            </View>
           </View>
-        </View>
-      )}
-    </ScrollView>
+        )}
+      </ScrollView>
+      {Platform.OS === "ios" ? (
+        <PromachosScrollEdgeFade
+          edge="top"
+          height={headerOverlap > 0 ? headerOverlap + 28 : 0}
+          surface={edgeFadeSurface}
+        />
+      ) : null}
+      {showBottomFade ? (
+        <PromachosScrollEdgeFade
+          edge="bottom"
+          height={bottomClearance + 24}
+          surface={edgeFadeSurface}
+        />
+      ) : null}
+    </View>
   );
 }
 
@@ -136,6 +169,15 @@ function PromachosConversationList(props: { readonly homeRefs: ReadonlyArray<Sco
   // Counted against every loaded shell: a row the tag filter hides is still loaded.
   const settledCount = groups.settled.length + olderSettled.unloadedCount(allThreads);
   const shownSettled = listedSettled.slice(0, settledVisibleCount);
+  const listFocused = useIsFocused() && use(NativeWorkspaceTabActivityContext)?.active !== false;
+  const [swipeResetGeneration, setSwipeResetGeneration] = useState(0);
+  const wasListFocusedRef = useRef(listFocused);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- resets open swipe rows when leaving or returning to the Promachos tab
+  useEffect(() => {
+    if (!shouldResetPromachosSwipesOnFocusChange(wasListFocusedRef.current, listFocused)) return;
+    wasListFocusedRef.current = listFocused;
+    setSwipeResetGeneration((generation) => generation + 1);
+  }, [listFocused]);
   useForgetConversationOnList();
   const rows = (
     group: "active" | "snoozed" | "settled",
@@ -151,16 +193,19 @@ function PromachosConversationList(props: { readonly homeRefs: ReadonlyArray<Sco
         snoozePresets={snoozePresetsByEnvironmentId.get(thread.environmentId)}
         nowMs={nowMs}
         actions={actions}
+        resetGeneration={swipeResetGeneration}
+        dormant={!listFocused}
       >
         <PromachosConversationRow
           thread={thread}
           nowMs={nowMs}
-          onPress={() =>
+          onPress={() => {
+            setSwipeResetGeneration((generation) => generation + 1);
             selectDetail({
               name: "Thread",
               params: { environmentId: thread.environmentId, threadId: thread.id },
-            })
-          }
+            });
+          }}
         />
       </PromachosConversationSwipe>
     ));

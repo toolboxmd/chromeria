@@ -48,6 +48,13 @@ describe("promachosBubbleFragments", () => {
     expect(cards).toEqual([false, true]);
   });
 
+  it("marks a standalone code block as a card, but keeps heading plus code in a bubble", () => {
+    const cards = promachosBubbleFragments(
+      "Run this:\n\n```sh\necho hi\n```\n\n## With heading\n\n```ts\nconst x = 1;\n```\n\n    indented",
+    ).map((fragment) => fragment.kind === "bubble" && fragment.card);
+    expect(cards).toEqual([false, true, false, true]);
+  });
+
   it("leaves a thematic break between bubbles", () => {
     expect(fragments("Before.\n\n---\n\nAfter.")).toEqual(["Before.", "---", "After."]);
   });
