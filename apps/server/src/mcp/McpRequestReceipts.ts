@@ -1,7 +1,7 @@
 import { latestPrRemoval } from "../orchestration-v2/selectedPrRemoval.ts";
 import { interactiveAuthority } from "../peer/PeerAuthorityRecord.ts";
 import { isSqlError } from "effect/sql/SqlError";
-import { CommandId, OrchestratorMcpFailure } from "@t3tools/contracts";
+import { CommandId, OrchestratorMcpFailure, TrackingReference } from "@t3tools/contracts";
 import { sha256 } from "@noble/hashes/sha2";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -19,6 +19,9 @@ import * as Ref from "effect/Ref";
 const json = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ value: Schema.optional(Schema.Unknown) })),
+);
+const decodeForwardedWorkerReference = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ reference: TrackingReference })),
 );
 
 /** Semantic object order is immaterial; array order and every supplied value remain significant. */
@@ -138,6 +141,15 @@ export class McpRequestReceipts extends Context.Service<
       attempt: LinkPurposeAttempt,
     ) => Effect.Effect<
       { identity: RequestIdentity; pending: boolean; unlinkUrl: string | null },
+      OrchestratorMcpFailure
+    >;
+    readonly forwardedWorkerReference: (
+      identity: RequestIdentity,
+      resolve: () => Effect.Effect<TrackingReference | undefined, OrchestratorMcpFailure>,
+    ) => Effect.Effect<
+      | { readonly type: "reference"; readonly reference: TrackingReference }
+      | { readonly type: "pre_upgrade_replay" }
+      | { readonly type: "none" },
       OrchestratorMcpFailure
     >;
     readonly replay: <A>(
@@ -512,6 +524,47 @@ const make = Effect.gen(function* () {
         FROM mcp_request_receipts WHERE id=${phase.id}`;
       return { identity: phase, pending: row!.state === "bound", unlinkUrl: row!.unlinkUrl };
     }, Effect.mapError(unavailable)),
+    forwardedWorkerReference: Effect.fn("McpRequestReceipts.forwardedWorkerReference")(
+      function* (identity, resolve) {
+        const phaseId = requestDigest(["worker-launch-reference", identity.id]);
+        const readStored = () =>
+          sql<{
+            result_json: string | null;
+          }>`SELECT result_json FROM mcp_request_receipts WHERE id=${phaseId}
+            AND generation=${identity.generation} AND input_digest=${identity.inputDigest}`.pipe(
+            Effect.mapError(unavailable),
+          );
+        const existing = (yield* readStored())[0];
+        if (existing?.result_json !== undefined && existing.result_json !== null) {
+          const decoded = yield* decodeForwardedWorkerReference(existing.result_json).pipe(
+            Effect.mapError(unavailable),
+          );
+          return { type: "reference" as const, reference: decoded.reference };
+        }
+        const bound =
+          yield* sql`SELECT 1 FROM mcp_request_destinations WHERE request_id=${identity.id} LIMIT 1`.pipe(
+            Effect.mapError(unavailable),
+          );
+        if (bound.length > 0) {
+          return { type: "pre_upgrade_replay" as const };
+        }
+        const reference = yield* resolve();
+        if (reference === undefined) {
+          return { type: "none" as const };
+        }
+        yield* sql`INSERT INTO mcp_request_receipts (id,generation,input_digest,state,result_json)
+          VALUES (${phaseId},${identity.generation},${identity.inputDigest},'completed',${json({ reference })})
+          ON CONFLICT DO NOTHING`.pipe(Effect.mapError(unavailable));
+        const persisted = (yield* readStored())[0];
+        if (persisted?.result_json === undefined || persisted.result_json === null) {
+          return yield* unavailable(undefined);
+        }
+        const decoded = yield* decodeForwardedWorkerReference(persisted.result_json).pipe(
+          Effect.mapError(unavailable),
+        );
+        return { type: "reference" as const, reference: decoded.reference };
+      },
+    ),
     bindDestination,
     destination,
   });

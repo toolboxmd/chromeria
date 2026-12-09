@@ -3083,6 +3083,7 @@ export const seedParent = Effect.fn("PeerAuthority.seedParent")(function* (
   threadId: ThreadId,
   linkOrigin?: OrchestrationV2LinkOrigin,
   prismRole?: "promachos",
+  options?: { readonly unscoped?: boolean },
 ) {
   yield* node.threads.dispatch({
     type: "thread.create",
@@ -3110,13 +3111,22 @@ export const seedParent = Effect.fn("PeerAuthority.seedParent")(function* (
     dispatchMode: { type: "start_immediately" },
     createdBy: "user",
     creationSource: "web",
-    purposeIntent: {
-      version: 1,
-      intent: {
-        type: "reference",
-        reference: { host: "github.com", repository: "example/repo", kind: "issue", number: 1 },
-      },
-    },
+    ...(options?.unscoped === true
+      ? {}
+      : {
+          purposeIntent: {
+            version: 1,
+            intent: {
+              type: "reference",
+              reference: {
+                host: "github.com",
+                repository: "example/repo",
+                kind: "issue",
+                number: 1,
+              },
+            },
+          },
+        }),
   });
   yield* activate(node, threadId);
 });

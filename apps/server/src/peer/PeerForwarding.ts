@@ -57,6 +57,7 @@ import { assertNotLinked, callerLinkOrigin } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { loadCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { PurposeAdmissionError } from "../orchestration-v2/ExecutionPurpose.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as PeerAuthority from "./PeerAuthority.ts";
@@ -64,6 +65,7 @@ import { PeerReturnPair } from "@t3tools/contracts";
 import {
   ChatAttachment,
   AttachmentCreateUploadUrlInput,
+  executionPurposeOf,
   PeerAttachmentUploadResult,
   type PeerRequestProtocol,
 } from "@t3tools/contracts";
@@ -420,6 +422,97 @@ const make = Effect.gen(function* () {
         args.clientRequestId = yield* random.uuidV4().pipe(Effect.orDie);
       const callerRequestId =
         typeof args.clientRequestId === "string" ? args.clientRequestId : undefined;
+      const receipts = Option.orElse(
+        yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts),
+        () => requestOwner,
+      );
+      const requestIdentity =
+        Option.isSome(receipts) &&
+        typeof args.clientRequestId === "string" &&
+        (!readOnly || toolName === "preview_snapshot")
+          ? ((yield* RequestReceipts.CurrentRequest) ??
+            (yield* receipts.value.identify(
+              scope,
+              toolName,
+              { environmentId, ...args },
+              args.clientRequestId,
+            )))
+          : undefined;
+      if (
+        toolName === "t3_thread_launch" &&
+        args.prismRole === "worker" &&
+        args.delegatedFrom === undefined &&
+        ((typeof args.message === "string" && args.message.trim().length > 0) ||
+          (Array.isArray(args.attachments) && args.attachments.length > 0))
+      ) {
+        const intentType = isPurposeIntent(args.purposeIntent)
+          ? args.purposeIntent.intent.type
+          : undefined;
+        if (intentType !== "reference") {
+          const resolveCallerReference = Effect.fnUntraced(function* () {
+            const activeRunId = caller.caller?.activeRunId;
+            if (scope.thread === undefined || activeRunId == null) {
+              return undefined;
+            }
+            const records = yield* threads
+              .getThreadRecords(scope.thread.threadId, ["runs"])
+              .pipe(Effect.mapError(unavailable));
+            const activeRun = records.runs.find((run) => run.id === activeRunId);
+            if (activeRun === undefined) return undefined;
+            const activeScope = executionPurposeOf(activeRun).scope;
+            return activeScope.type === "single" ? activeScope.reference : undefined;
+          });
+          if (args.purposeIntent === undefined || intentType === "inherit") {
+            const outcome =
+              requestIdentity !== undefined && Option.isSome(receipts)
+                ? yield* receipts.value.forwardedWorkerReference(
+                    requestIdentity,
+                    resolveCallerReference,
+                  )
+                : yield* resolveCallerReference().pipe(
+                    Effect.map((reference) =>
+                      reference === undefined
+                        ? ({ type: "none" } as const)
+                        : ({ type: "reference", reference } as const),
+                    ),
+                  );
+            if (outcome.type === "reference") {
+              ({ environmentId: _target, ...args } = yield* encode({
+                ...(params as Record<string, unknown>),
+                ...(typeof args.clientRequestId === "string"
+                  ? { clientRequestId: args.clientRequestId }
+                  : {}),
+                purposeIntent: {
+                  version: 1,
+                  intent: { type: "reference", reference: outcome.reference },
+                },
+              }));
+            } else if (outcome.type === "none") {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,
+              });
+            }
+          } else {
+            const preUpgradeReplay =
+              requestIdentity !== undefined &&
+              Option.isSome(receipts) &&
+              typeof args.clientRequestId === "string" &&
+              Option.isSome(
+                yield* receipts.value.destination(
+                  requestIdentity,
+                  RequestReceipts.requestDigest([toolName, args.clientRequestId]),
+                ),
+              );
+            if (!preUpgradeReplay) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,
+              });
+            }
+          }
+        }
+      }
       let requestProtocol: PeerRequestProtocol | undefined;
       // Browser reads and actions name the same opening owner. Its verified
       // identity exists independently of a mutation receipt or action id.
@@ -503,21 +596,12 @@ const make = Effect.gen(function* () {
         }
       }
       // A pending upload lives here, so it cannot go with the call.
-      const receipts = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
       let expectedLinkIdentity = options?.expectedLinkIdentity;
       if (
+        requestIdentity !== undefined &&
         Option.isSome(receipts) &&
-        typeof args.clientRequestId === "string" &&
-        (!readOnly || toolName === "preview_snapshot")
+        typeof args.clientRequestId === "string"
       ) {
-        const identity =
-          (yield* RequestReceipts.CurrentRequest) ??
-          (yield* receipts.value.identify(
-            scope,
-            toolName,
-            { environmentId, ...args },
-            args.clientRequestId,
-          ));
         const destination = yield* links.get(environmentId).pipe(Effect.mapError(unavailable));
         if (Option.isNone(destination)) return yield* unavailable();
         if (
@@ -532,7 +616,7 @@ const make = Effect.gen(function* () {
         // imported destination ledger cannot reinterpret historical source intent.
         // A batch has one distinct caller key per actual downstream operation.
         yield* receipts.value.bindDestination(
-          identity,
+          requestIdentity,
           RequestReceipts.requestDigest([toolName, args.clientRequestId]),
           environmentId,
           destination.value.launchIdentity,

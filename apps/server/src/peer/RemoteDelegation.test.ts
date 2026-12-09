@@ -393,6 +393,7 @@ const boxToolkitLayer = (
   const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
     readRestartCutView: (run, runs) => Effect.succeed(restartCutView(run, runs)),
     readRunRecovery: () => Effect.succeed({ state: "none" as const }),
+    hasReceipt: () => Ref.get(thread.runless).pipe(Effect.map((runless) => !runless)),
     getThreadShell: shellOf,
     getProjectThreadRecords: (input) => projectionOf(input.threadId),
     getThreadRecords: (threadId) => projectionOf(threadId),

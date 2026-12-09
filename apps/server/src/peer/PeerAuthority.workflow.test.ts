@@ -1039,7 +1039,7 @@ it.live(
         const target = ThreadId.make("r2-existing-target");
         const unrelated = ThreadId.make("r2-other-local-thread");
         yield* seedParent(a, parent);
-        yield* seedParent(b, target);
+        yield* seedParent(b, target, undefined, undefined, { unscoped: true });
         yield* seedParent(b, unrelated);
         const cached = yield* b.registry.issue({
           threadId: target,
@@ -1141,6 +1141,18 @@ it.live(
           {
             task: "Keep delegated scope",
             mode: "async",
+            purposeIntent: {
+              version: 1,
+              intent: {
+                type: "reference",
+                reference: {
+                  host: "github.com",
+                  repository: "example/repo",
+                  kind: "issue",
+                  number: 1,
+                },
+              },
+            },
             target: { providerInstanceId: instanceId, model: "gpt-5.4" },
             clientRequestId: "r2-local-delegated",
           },
@@ -1781,7 +1793,7 @@ it.live.each(["auto", "steer", "restart", "restart-only"] as const)(
         const target = ThreadId.make(`r3-${mode}-target`);
         const unrelated = ThreadId.make(`r3-${mode}-unrelated`);
         yield* seedParent(a, parent);
-        yield* seedParent(b, target);
+        yield* seedParent(b, target, undefined, undefined, { unscoped: true });
         yield* seedParent(b, unrelated);
         yield* a.forwarding.call(
           caller(a, parent),
@@ -2437,7 +2449,7 @@ it.live("promoting a queued input retains its original contributor on the active
       const parent = ThreadId.make("reattach-source"),
         target = ThreadId.make("reattach-target");
       yield* seedParent(a, parent);
-      yield* seedParent(b, target);
+      yield* seedParent(b, target, undefined, undefined, { unscoped: true });
       const active = yield* activeProvider(b, target);
       yield* a.forwarding.call(
         caller(a, parent),
@@ -2492,7 +2504,7 @@ it.live("promoting a queued input retains its original contributor on the active
       expect(effects).toHaveLength(1);
       yield* b.authority.checkEffect(effects[0]!.effect_id, target);
       const localTarget = ThreadId.make("reattach-local-target");
-      yield* seedParent(b, localTarget);
+      yield* seedParent(b, localTarget, undefined, undefined, { unscoped: true });
       const localRun = yield* activeProvider(b, localTarget);
       yield* b.threads.dispatch({
         type: "message.dispatch",
@@ -3515,6 +3527,18 @@ it.live("round8-cancel: native task cancellation must retain live originating mo
       const delegated = yield* nativeCall(b, parent, "delegate_task", {
         task: "Local child",
         mode: "async",
+        purposeIntent: {
+          version: 1,
+          intent: {
+            type: "reference",
+            reference: {
+              host: "github.com",
+              repository: "example/repo",
+              kind: "issue",
+              number: 1,
+            },
+          },
+        },
         clientRequestId: "r8-cancel-child",
         target: { providerInstanceId: instanceId, model: "gpt-5.4" },
       });
@@ -3626,6 +3650,18 @@ it.live(
         const delegated = yield* nativeCall(b, parent, "delegate_task", {
           task: "Local child",
           mode: "async",
+          purposeIntent: {
+            version: 1,
+            intent: {
+              type: "reference",
+              reference: {
+                host: "github.com",
+                repository: "example/repo",
+                kind: "issue",
+                number: 1,
+              },
+            },
+          },
           clientRequestId: "r8-cancel-child",
           target: { providerInstanceId: instanceId, model: "gpt-5.4" },
         });
@@ -3746,4 +3782,164 @@ it.live("a write whose tool declares no request key still runs on a linked envir
       expect(refused.message).toBe("Every message needs a createdAt that is a date.");
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live(
+  "remote top-level worker launches inherit and persist the caller reference across turns and refuse unscoped callers",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* makeNode(
+          descriptorOf("worker-ref-b", "B", { peerAuthority: 1 }),
+          "memory",
+          {
+            attachmentRequests: true,
+          },
+        );
+        const a = yield* makeNode(
+          descriptorOf("worker-ref-a", "A", { peerAuthority: 1 }),
+          "memory",
+          {
+            attachmentRequests: true,
+          },
+        );
+        yield* linkTo(a.links, b, "full-access");
+        const unscopedParent = ThreadId.make("worker-ref-unscoped");
+        const scopedParent = ThreadId.make("worker-ref-scoped");
+        yield* seedParent(a, unscopedParent, undefined, undefined, { unscoped: true });
+        yield* seedParent(a, scopedParent);
+
+        // Unscoped caller is refused at the source before reaching the peer.
+        const refused = yield* nativeCall(a, unscopedParent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          prismRole: "worker",
+          title: "Unscoped remote worker",
+          message: "Work without an issue",
+          clientRequestId: "worker-ref-unscoped-key",
+        });
+        expect(refused.isError).toBe(true);
+        expect(json(refused.content)).toContain(
+          "Starting a worker requires an Issue or PR reference",
+        );
+
+        // Scoped caller succeeds for both omitted and explicit inherit purposeIntent.
+        const omittedReq = {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          prismRole: "worker",
+          title: "Scoped remote worker (omitted)",
+          message: "Implement the fix",
+          clientRequestId: "worker-ref-omitted-key",
+        };
+        const inheritReq = {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          prismRole: "worker",
+          title: "Scoped remote worker (inherit)",
+          message: "Implement the fix",
+          purposeIntent: { version: 1, intent: { type: "inherit" } },
+          clientRequestId: "worker-ref-inherit-key",
+        };
+        const firstOmitted = yield* nativeCall(a, scopedParent, "t3_thread_launch", omittedReq);
+        expect(firstOmitted.isError, json(firstOmitted.content)).not.toBe(true);
+        const omittedThreadId = (yield* decodeLaunchReceipt(firstOmitted.structuredContent))
+          .threadId;
+
+        const firstInherit = yield* nativeCall(a, scopedParent, "t3_thread_launch", inheritReq);
+        expect(firstInherit.isError, json(firstInherit.content)).not.toBe(true);
+        const inheritThreadId = (yield* decodeLaunchReceipt(firstInherit.structuredContent))
+          .threadId;
+
+        for (const workerThreadId of [omittedThreadId, inheritThreadId]) {
+          const workerRuns = (yield* b.threads.getThreadRecords(workerThreadId, ["runs"])).runs;
+          expect(workerRuns).toHaveLength(1);
+          expect(workerRuns[0]?.purpose?.scope).toMatchObject({
+            type: "single",
+            reference: { host: "github.com", repository: "example/repo", kind: "issue", number: 1 },
+          });
+        }
+
+        // Move scopedParent to a later unscoped turn, then to Issue #2; retries still return original threads.
+        const activeId = (yield* a.threads.getThreadShell(scopedParent))!.activeRunId!;
+        yield* a.threads.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("worker-ref-stop-1"),
+          threadId: scopedParent,
+          runId: activeId,
+          holdQueue: true,
+        });
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("worker-ref-unscoped-turn"),
+          threadId: scopedParent,
+          messageId: MessageId.make("worker-ref-unscoped-msg"),
+          text: "Now unscoped",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+          purposeIntent: { version: 1, intent: { type: "unscoped" } },
+        });
+        yield* activate(a, scopedParent);
+
+        const retryOmittedUnscoped = yield* nativeCall(
+          a,
+          scopedParent,
+          "t3_thread_launch",
+          omittedReq,
+        );
+        expect(retryOmittedUnscoped.isError, json(retryOmittedUnscoped.content)).not.toBe(true);
+        expect((yield* decodeLaunchReceipt(retryOmittedUnscoped.structuredContent)).threadId).toBe(
+          omittedThreadId,
+        );
+
+        const unscopedRunId = (yield* a.threads.getThreadShell(scopedParent))!.activeRunId!;
+        yield* a.threads.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("worker-ref-stop-2"),
+          threadId: scopedParent,
+          runId: unscopedRunId,
+          holdQueue: true,
+        });
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("worker-ref-issue2-turn"),
+          threadId: scopedParent,
+          messageId: MessageId.make("worker-ref-issue2-msg"),
+          text: "Now on issue 2",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+          purposeIntent: {
+            version: 1,
+            intent: {
+              type: "reference",
+              reference: {
+                host: "github.com",
+                repository: "example/repo",
+                kind: "issue",
+                number: 2,
+              },
+            },
+          },
+        });
+        yield* activate(a, scopedParent);
+
+        const retryInheritIssue2 = yield* nativeCall(
+          a,
+          scopedParent,
+          "t3_thread_launch",
+          inheritReq,
+        );
+        expect(retryInheritIssue2.isError, json(retryInheritIssue2.content)).not.toBe(true);
+        expect((yield* decodeLaunchReceipt(retryInheritIssue2.structuredContent)).threadId).toBe(
+          inheritThreadId,
+        );
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );

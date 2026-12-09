@@ -755,9 +755,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               }
               return yield* ThreadMessageIntake.launchThread({
                 purposeIntent: effectivePurposeIntent,
-                ...(caller?.activeRunId == null
+                ...(effectivePurposeParentRun === undefined
                   ? {}
-                  : { purposeParentRun: { threadId: caller.id, runId: caller.activeRunId } }),
+                  : { purposeParentRun: effectivePurposeParentRun }),
                 commandId,
                 threadId,
                 ...(input.tools === undefined ? {} : { tools: input.tools }),

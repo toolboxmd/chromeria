@@ -4399,6 +4399,18 @@ it.effect.each([
             dispatchMode: { type: "start_immediately" },
             createdBy: "user",
             creationSource: "web",
+            purposeIntent: {
+              version: 1,
+              intent: {
+                type: "reference",
+                reference: {
+                  host: "github.com",
+                  repository: "example/repo",
+                  kind: "issue",
+                  number: 1,
+                },
+              },
+            },
           });
         let parentId = rootId;
         for (let depth = 1; depth <= 8; depth++) {
@@ -4522,6 +4534,18 @@ it.effect.each(["full-access", "approval-required"] as const)(
           dispatchMode: { type: "start_immediately" },
           createdBy: "user",
           creationSource: "web",
+          purposeIntent: {
+            version: 1,
+            intent: {
+              type: "reference",
+              reference: {
+                host: "github.com",
+                repository: "example/repo",
+                kind: "issue",
+                number: 1,
+              },
+            },
+          },
         });
         const scope: Invocation.McpInvocationScope = {
           environmentId: EnvironmentId.make("bare:mcp"),
