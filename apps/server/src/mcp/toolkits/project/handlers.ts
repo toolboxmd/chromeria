@@ -451,15 +451,31 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const startsRun = Boolean(input.message?.trim()) || attachments.length > 0;
         let effectivePurposeIntent = input.purposeIntent;
         if (input.prismRole === "worker" && startsRun) {
+          const existingLaunch = launchedBefore
+            ? yield* context.threads.getThreadRecords(threadId, ["runs", "messages"]).pipe(
+                Effect.map((records) => ({
+                  admitted: records.runs.some((run) => run.userMessageId === messageId),
+                  message: records.messages.find((message) => message.id === messageId),
+                })),
+                Effect.mapError(unavailable),
+              )
+            : undefined;
           const alreadyAdmittedRun =
-            launchedBefore &&
-            (yield* context.threads.getThreadRecords(threadId, ["runs"]).pipe(
-              Effect.map((records) => records.runs.length > 0),
-              Effect.mapError(unavailable),
-            ));
-          if (!alreadyAdmittedRun) {
+            existingLaunch?.admitted === true ||
+            (launchedBefore &&
+              (yield* context.threads.hasReceipt(CommandId.make(`${commandId}:initial-message`))));
+          if (alreadyAdmittedRun) {
+            if (
+              effectivePurposeIntent === undefined &&
+              existingLaunch?.message?.purposeIntent?.intent.type === "inherit"
+            ) {
+              effectivePurposeIntent = existingLaunch.message.purposeIntent;
+            }
+          } else {
             const linkedRemotePurpose =
-              linkOrigin !== undefined ? input.delegatedFrom?.purposeLaunch?.purpose : undefined;
+              scope.client?.linked === true
+                ? input.delegatedFrom?.purposeLaunch?.purpose
+                : undefined;
             if (linkedRemotePurpose !== undefined) {
               if (linkedRemotePurpose.scope.type !== "single") {
                 return yield* new OrchestratorMcpFailure({

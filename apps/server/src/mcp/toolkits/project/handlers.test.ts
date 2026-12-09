@@ -2146,8 +2146,16 @@ it.effect(
                         },
                       },
                     ]
-                  : [],
+                  : [
+                      // An unrelated run on the thread (different userMessageId) must not exempt a partial launch.
+                      {
+                        id: "run:unrelated",
+                        userMessageId: "message:unrelated",
+                      },
+                    ],
+              messages: [],
             } as never),
+          hasReceipt: () => Effect.succeed(false),
         }),
       );
       const toolkit = yield* ProjectToolkit.pipe(
@@ -2170,7 +2178,7 @@ it.effect(
       expect(launched).toHaveLength(1);
       expect(launched[0]?.purposeIntent).toEqual({ version: 1, intent: { type: "inherit" } });
 
-      // Partial launch retry (existing shell, zero runs) from an unscoped run is still refused.
+      // Partial launch retry (existing shell with only an unrelated run) from an unscoped run is still refused.
       callerScope = { type: "unscoped", reason: "deliberate" };
       const refusedPartialRetry = yield* toolkit
         .handle("t3_thread_launch", {
@@ -2182,6 +2190,45 @@ it.effect(
         })
         .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(overridden));
       expect(refusedPartialRetry[0]?.encodedResult).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("purposeIntent"),
+      });
+      expect(launched).toHaveLength(1);
+
+      // A local thread caller (not an authenticated linked peer) cannot spoof delegatedFrom.purposeLaunch.
+      const refusedSpoofedLaunch = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Spoofed delegatedFrom from local thread",
+          projectId,
+          prismRole: "worker",
+          message: "Implement the fix.",
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("env:other"),
+            threadId: ThreadId.make("thread:other"),
+            title: "Spoofed",
+            purposeLaunch: {
+              environmentId: EnvironmentId.make("env:other"),
+              threadId: ThreadId.make("thread:other"),
+              runId: "run:other" as never,
+              launchId: "launch:other",
+              purpose: {
+                version: 1,
+                scope: {
+                  type: "single",
+                  reference: {
+                    host: "github.com",
+                    repository: "example/repo",
+                    kind: "issue",
+                    number: 1200,
+                  },
+                },
+                provenance: { type: "declared" },
+              },
+            },
+          },
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(overridden));
+      expect(refusedSpoofedLaunch[0]?.encodedResult).toMatchObject({
         code: "invalid_request",
         message: expect.stringContaining("purposeIntent"),
       });

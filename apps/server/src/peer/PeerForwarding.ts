@@ -58,6 +58,7 @@ import { assertNotLinked, callerLinkOrigin } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { loadCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { PurposeAdmissionError } from "../orchestration-v2/ExecutionPurpose.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as PeerAuthority from "./PeerAuthority.ts";
@@ -393,25 +394,44 @@ const make = Effect.gen(function* () {
       }
       if (
         toolName === "t3_thread_launch" &&
-        scope.thread !== undefined &&
         args.prismRole === "worker" &&
-        args.purposeIntent === undefined &&
-        args.delegatedFrom === undefined
+        args.delegatedFrom === undefined &&
+        ((typeof args.message === "string" && args.message.trim().length > 0) ||
+          (Array.isArray(args.attachments) && args.attachments.length > 0))
       ) {
-        const parent = yield* threads
-          .getThreadRecords(scope.thread.threadId, ["runs"])
-          .pipe(Effect.mapError(unavailable));
-        const activeRun = ThreadManagement.latestActiveRun(parent);
-        const activeScope =
-          activeRun === undefined ? undefined : executionPurposeOf(activeRun).scope;
-        if (activeScope?.type === "single") {
-          ({ environmentId: _target, ...args } = yield* encode({
-            ...(params as Record<string, unknown>),
-            purposeIntent: {
-              version: 1,
-              intent: { type: "reference", reference: activeScope.reference },
-            },
-          }));
+        const intentType = isPurposeIntent(args.purposeIntent)
+          ? args.purposeIntent.intent.type
+          : undefined;
+        if (intentType !== "reference") {
+          let resolvedReference = undefined;
+          if (
+            (args.purposeIntent === undefined || intentType === "inherit") &&
+            scope.thread !== undefined
+          ) {
+            const parent = yield* threads
+              .getThreadRecords(scope.thread.threadId, ["runs"])
+              .pipe(Effect.mapError(unavailable));
+            const activeRun = ThreadManagement.latestActiveRun(parent);
+            const activeScope =
+              activeRun === undefined ? undefined : executionPurposeOf(activeRun).scope;
+            if (activeScope?.type === "single") {
+              resolvedReference = activeScope.reference;
+            }
+          }
+          if (resolvedReference !== undefined) {
+            ({ environmentId: _target, ...args } = yield* encode({
+              ...(params as Record<string, unknown>),
+              purposeIntent: {
+                version: 1,
+                intent: { type: "reference", reference: resolvedReference },
+              },
+            }));
+          } else {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,
+            });
+          }
         }
       }
       if (

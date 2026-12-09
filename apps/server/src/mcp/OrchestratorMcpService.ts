@@ -4271,11 +4271,14 @@ const make = Effect.gen(function* () {
               operation: "delegate-task",
             }),
           ));
+        const acceptedRemote =
+          input.clientRequestId !== undefined &&
+          (yield* remoteDelegation.acceptedAsTask(scope, input.clientRequestId));
         const placementRole =
           input.prismRole === undefined
             ? Prism.delegatedPrismRole(input.role)
-            : admitDelegateRole(input.prismRole, acceptedHere);
-        if (placementRole === "worker" && !acceptedHere) {
+            : admitDelegateRole(input.prismRole, acceptedHere || acceptedRemote);
+        if (placementRole === "worker" && !acceptedHere && !acceptedRemote) {
           const { parent } = yield* loadThreadCaller(callerScope, "delegate_task");
           const parentRun =
             ThreadManagementService.latestActiveRun(parent) ??
