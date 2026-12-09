@@ -1,4 +1,13 @@
 import { ReadAloudPreference, ReadAloudSettings } from "./readAloud.ts";
+import {
+  ProjectSpectrumSettings,
+  SpectrumSettings,
+  DEFAULT_SPECTRUM_SETTINGS,
+} from "./spectrumSettings.ts";
+import { WebResearchSettings, WebResearchSettingsPatch } from "./webResearch.ts";
+import { forkOpaqueSettingsFields } from "./forkSettings.ts";
+import { CredentialVaultSettings, DEFAULT_CREDENTIAL_VAULT_SETTINGS } from "./previewCredential.ts";
+import { PrismProjectRoleKits, PrismRoleKits, PrismRoleKitsPatch } from "./prism.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
   AuthOrchestrationOperateScope,
@@ -18,6 +27,7 @@ import {
   EnvironmentId,
   ForwardCompatibleNullable,
   CliArgsString,
+  IsoDateTime,
   ForwardCompatibleOptional,
   OmittedWhenNull,
   ProjectId,
@@ -62,6 +72,7 @@ import {
   ProviderInstanceId,
   ProviderDriverKind,
 } from "./providerInstance.ts";
+import { ThreadIdleMode } from "./threadIdleMode.ts";
 import { PullRequestMergeMethod } from "./pullRequest.ts";
 import {
   CloudSpeechModelId,
@@ -364,6 +375,12 @@ export const LoadBalancingWeights = Schema.Record(
   Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
 );
 
+export const AutoBalanceSettings = Schema.Struct({
+  enabled: Schema.Boolean,
+  weights: LoadBalancingWeights,
+});
+export type AutoBalanceSettings = typeof AutoBalanceSettings.Type;
+
 export const DiffColorScheme = Schema.Literals(["red-green", "blue-orange"]);
 
 export const ChatWidth = Schema.Literals(["comfortable", "wide", "full"]);
@@ -443,6 +460,7 @@ export const ClientSettingsSchema = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed("chat" as const)),
   ),
   effortDisplay: EffortDisplay.pipe(Schema.withDecodingDefault(Effect.succeed("label" as const))),
+  // Fork: used only by a client with no primary server; otherwise migrated once to `autoBalance`.
   loadBalancingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   loadBalancingWeights: LoadBalancingWeights.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   appearanceContrast: AppearanceContrast.pipe(
@@ -491,6 +509,7 @@ export const ClientSettingsSchema = Schema.Struct({
   browserProfiles: Schema.Array(BrowserProfile).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  chromeBrowserProfileIds: Schema.optionalKey(Schema.Array(BrowserProfileId)),
 
   browserDefaultProfileId: BrowserProfileId.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_BROWSER_PROFILE_ID)),
@@ -1268,6 +1287,8 @@ export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "speechProjectCustomWords",
   "mcpServers",
   "disabledSkills",
+  "prismRoles",
+  "spectrum",
 ] as const;
 export type ProjectScopedServerSettingKey = (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number];
 
@@ -1276,9 +1297,13 @@ export const ProjectProviderInstanceOverride = Schema.Struct({
 });
 export type ProjectProviderInstanceOverride = typeof ProjectProviderInstanceOverride.Type;
 
-/** Absent keys inherit; null is a value for nullable settings.
- * providerInstances overrides fields per instance; other keys replace the whole setting. */
+/**
+ * An absent key inherits the environment value; `null` is a real value where the type is nullable.
+ * `prismRoles` and `spectrum` overlay environment values partially; other scoped keys replace whole.
+ * `providerInstances` keeps the settings.json shape but overrides per `ProviderInstanceId`.
+ */
 export const ProjectSettingsOverrides = Schema.Struct({
+  ...forkOpaqueSettingsFields,
   worktreeCleanup: Schema.optionalKey(WorktreeCleanup),
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
@@ -1306,6 +1331,8 @@ export const ProjectSettingsOverrides = Schema.Struct({
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
   speechProjectCustomWords: Schema.optionalKey(SpeechCustomWords),
+  prismRoles: Schema.optionalKey(PrismProjectRoleKits),
+  spectrum: Schema.optionalKey(ProjectSpectrumSettings),
   providerInstances: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, ProjectProviderInstanceOverride),
   ),
@@ -1444,10 +1471,33 @@ export const CloudSpeechCredentials = Schema.Struct({
 });
 
 export const ServerSettings = Schema.Struct({
-  // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
+  webResearch: WebResearchSettings.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed({
+        host: null,
+        searxngUrl: "https://bestia.napoleon-sun.ts.net:8888",
+      }),
+    ),
+  ),
+  // Null means no client has migrated this preference yet; an empty value is
+  // authoritative so another device cannot resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   providerModelPreferences: Schema.NullOr(ProviderModelPreferences).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  ...forkOpaqueSettingsFields,
+  // Saved `wightModes` stays opaque above; the settings service moves it here on load.
+  threadIdleModes: Schema.Record(ThreadId, ThreadIdleMode).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  autoUpdateProviders: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  spectrum: SpectrumSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_SPECTRUM_SETTINGS)),
+  ),
+  prismRoles: PrismRoleKits.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** Codex instances Prism may run on credits once their plan windows are spent; absent means on. */
+  prismUseCredits: Schema.Record(ProviderInstanceId, Schema.Boolean).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
   ),
   worktreeCleanup: WorktreeCleanup.pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   storageCleanup: StorageCleanupSettings.pipe(
@@ -1532,6 +1582,12 @@ export const ServerSettings = Schema.Struct({
   providerDisplayNamesMigrated: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
+  /**
+   * Whether project `prismRoles` overrides are partial role maps. Earlier builds stored whole kits
+   * whose empty lists ran unset roles on the caller's model; the one-time rewrite drops those. A write
+   * declaring partial overrides sets it too, so a later deliberate empty list is never rewritten.
+   */
+  prismRoleOverridesPartial: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 
   enableAgentDeviceAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Enabling the Device panel must not grant providers device control. */
@@ -1551,7 +1607,7 @@ export const ServerSettings = Schema.Struct({
   ),
   idleCompaction: Schema.optionalKey(IdleCompactionMode),
   snoozeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  autoResumeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  autoResumeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   snoozePresets: SnoozePresetSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SNOOZE_PRESETS)),
   ),
@@ -1585,6 +1641,15 @@ export const ServerSettings = Schema.Struct({
   workflowSkippedRunsKept: WorkflowSkippedRunsKept.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT)),
   ),
+  /**
+   * Fork: Auto balance, read by this machine's composer clients and its agents' worktree
+   * delegations. Weights are per environment id; 0 is Manual only. Null until first set.
+   */
+  autoBalance: Schema.NullOr(AutoBalanceSettings).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /** Fork: which of this machine's projects is the Promachos home. Every client reads it from here. */
+  promachosHome: Schema.NullOr(ProjectId).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   /** Beta: Claude and Codex predict the next prompt after completed turns. Codex follows a change at once; open Claude threads after they restart. */
   promptSuggestionsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Beta: agents reach HTTP MCP servers T3 signed in to through T3, which adds the sign-in. */
@@ -1714,6 +1779,10 @@ export const ServerSettings = Schema.Struct({
   mcpServers: McpServers.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** Skill names hidden from every agent on this environment. */
   disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  // Edited in settings.json only; preview_fill_credential reads it.
+  credentialVault: CredentialVaultSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_CREDENTIAL_VAULT_SETTINGS)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -1967,7 +2036,7 @@ export const providerInstanceConfigEnabledFlag = (config: unknown): boolean | un
 
 // Must match each driver's enabled decoding default.
 const DEFAULT_DISABLED_PROVIDER_DRIVERS: ReadonlySet<ProviderDriverKind> = new Set(
-  ["cursor", "fx", "kiro", "muse", "pi", "opencode", "antigravity"].map((driver) =>
+  ["cursor", "grok", "fx", "kiro", "muse", "pi", "opencode", "antigravity"].map((driver) =>
     ProviderDriverKind.make(driver),
   ),
 );
@@ -1985,7 +2054,6 @@ const defaultEnabledForDriver = (driver: ProviderDriverKind): boolean =>
 export const resolveProviderInstanceEnabled = (
   instance: Pick<ProviderInstanceConfig, "driver" | "enabled" | "config">,
 ): boolean => {
-  if (instance.driver === "grok") return false;
   const configEnabled = providerInstanceConfigEnabledFlag(instance.config);
   if (instance.enabled === false || configEnabled === false) {
     return false;
@@ -1998,15 +2066,14 @@ export const resolveProjectProviderInstanceEnabled = (
   projectId: ProjectId | null,
   instanceId: ProviderInstanceId,
 ): boolean => {
-  const instanceConfig = Object.hasOwn(settings.providerInstances, instanceId)
-    ? settings.providerInstances[instanceId]
-    : undefined;
-  if (instanceConfig?.driver === "grok") return false;
   const override =
     projectId === null
       ? undefined
       : settings.projectSettingsOverrides[projectId]?.providerInstances?.[instanceId]?.enabled;
   if (override !== undefined) return override;
+  const instanceConfig = Object.hasOwn(settings.providerInstances, instanceId)
+    ? settings.providerInstances[instanceId]
+    : undefined;
   return instanceConfig !== undefined
     ? resolveProviderInstanceEnabled(instanceConfig)
     : isUnconfiguredDefaultInstanceEnabled(instanceId);
@@ -2153,6 +2220,7 @@ const ModelSelectionPatch = Schema.Struct({
 });
 
 export const ServerSettingsPatch = Schema.Struct({
+  webResearch: Schema.optionalKey(WebResearchSettingsPatch),
   setModelFavorites: Schema.optionalKey(
     Schema.Array(Schema.Struct({ ...ModelFavorite.fields, favorite: Schema.Boolean })),
   ),
@@ -2170,6 +2238,23 @@ export const ServerSettingsPatch = Schema.Struct({
       favorites: Schema.optionalKey(ModelFavorites),
       providerModelPreferences: Schema.optionalKey(ProviderModelPreferences),
     }),
+  ),
+  prismRoles: Schema.optionalKey(PrismRoleKitsPatch),
+  prismUseCredits: Schema.optionalKey(Schema.Record(ProviderInstanceId, Schema.Boolean)),
+  spectrum: Schema.optionalKey(SpectrumSettings),
+  threadIdleModes: Schema.optionalKey(Schema.Record(ThreadId, Schema.NullOr(ThreadIdleMode))),
+  // Applied under the settings write lock, only to an entry that is still the `expected` activation.
+  threadIdleModesIfCurrent: Schema.optionalKey(
+    Schema.Record(
+      ThreadId,
+      Schema.Struct({
+        expected: Schema.Struct({
+          type: Schema.Literals(["wight", "keepWarm"]),
+          enabledAt: IsoDateTime,
+        }),
+        next: Schema.NullOr(ThreadIdleMode),
+      }),
+    ),
   ),
   worktreeCleanup: Schema.optionalKey(
     Schema.NullOr(
@@ -2206,6 +2291,7 @@ export const ServerSettingsPatch = Schema.Struct({
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
   agentFeedback: Schema.optionalKey(Schema.Struct({ mode: AgentFeedbackMode })),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
+  autoUpdateProviders: Schema.optionalKey(Schema.Boolean),
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),
   requireConnectDeviceApproval: Schema.optionalKey(Schema.Boolean),
@@ -2252,6 +2338,12 @@ export const ServerSettingsPatch = Schema.Struct({
       ),
     ),
   ),
+  /**
+   * The writer stores partial Prism project overrides. Older clients send unset roles back as empty
+   * lists, so an undeclared write drops empty Prism lists; only a declared write stores one. Client
+   * runtime sets it on every project override write and never clears the stored marker.
+   */
+  prismRoleOverridesPartial: Schema.optionalKey(Schema.Boolean),
   enableAgentDeviceAccess: Schema.optionalKey(Schema.Boolean),
   enableDeviceSupport: Schema.optionalKey(Schema.Boolean),
   deviceOnboardingCompleted: Schema.optionalKey(Schema.Boolean),
@@ -2275,6 +2367,10 @@ export const ServerSettingsPatch = Schema.Struct({
   threadGroupsEnabled: Schema.optionalKey(Schema.Boolean),
   workflowsEnabled: Schema.optionalKey(Schema.Boolean),
   workflowSkippedRunsKept: Schema.optionalKey(WorkflowSkippedRunsKept),
+  autoBalance: Schema.optionalKey(Schema.NullOr(AutoBalanceSettings)),
+  // Applied under the settings service's write lock, only while `autoBalance` is unset.
+  migrateAutoBalance: Schema.optionalKey(AutoBalanceSettings),
+  promachosHome: Schema.optionalKey(Schema.NullOr(ProjectId)),
   promptSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),
   mcpGatewayEnabled: Schema.optionalKey(Schema.Boolean),
   backgroundActivity: Schema.optionalKey(
@@ -2382,7 +2478,7 @@ export function requiredScopesForServerSettingsPatch(
   let changesSettings = false;
   let changesAccess = false;
   for (const [key, value] of Object.entries(patch)) {
-    if (value === undefined) continue;
+    if (value === undefined || key === "prismRoleOverridesPartial") continue;
     if (key === "requireConnectDeviceApproval" || key === "enablePreviewTunnel") {
       changesAccess = true;
     } else if (
@@ -2426,7 +2522,11 @@ export function requiredScopesForServerSettingsPatch(
 export function requiredScopesForProjectMutation(
   mutation: ProjectMutation,
 ): ReadonlyArray<AuthEnvironmentScope> {
-  if (mutation.type === "project.delete" || mutation.scripts === undefined) {
+  if (
+    mutation.type === "project.delete" ||
+    mutation.type === "project.restore" ||
+    mutation.scripts === undefined
+  ) {
     return [AuthOrchestrationOperateScope];
   }
   return [
@@ -2459,6 +2559,7 @@ export const ClientSettingsPatch = Schema.Struct({
   browserCustomSearchUrl: Schema.optionalKey(BrowserCustomSearchUrl),
   browserAutoShowFloatingPreview: Schema.optionalKey(Schema.Boolean),
   browserProfiles: Schema.optionalKey(Schema.Array(BrowserProfile)),
+  chromeBrowserProfileIds: Schema.optionalKey(Schema.Array(BrowserProfileId)),
   browserDefaultProfileId: Schema.optionalKey(BrowserProfileId),
   confirmQuit: Schema.optionalKey(QuitConfirmationMode),
   confirmThreadArchive: Schema.optionalKey(Schema.Boolean),
