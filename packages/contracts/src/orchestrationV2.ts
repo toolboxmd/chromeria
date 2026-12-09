@@ -4509,6 +4509,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("delegated_task.request"),
     purposeIntent: Schema.optional(PurposeIntent),
     requirePurposeReference: Schema.optional(Schema.Boolean),
+    parentPurposeAmbiguous: Schema.optional(Schema.Boolean),
     bare: Schema.optional(ThreadBare),
     tools: Schema.optional(ThreadTools),
     projectId: Schema.optional(ProjectId),
@@ -4741,6 +4742,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     type: Schema.Literal("delegated_task.remote.request"),
     purposeIntent: Schema.optional(PurposeIntent),
     requirePurposeReference: Schema.optional(Schema.Boolean),
+    parentPurposeAmbiguous: Schema.optional(Schema.Boolean),
     commandId: CommandId,
     parentThreadId: ThreadId,
     parentRunId: RunId,
@@ -4770,6 +4772,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("delegated_task.group.request"),
     purposeIntent: Schema.optional(PurposeIntent),
+    parentPurposeAmbiguous: Schema.optional(Schema.Boolean),
     ...OrchestrationV2CreationFields,
     commandId: CommandId,
     parentThreadId: ThreadId,
@@ -4792,6 +4795,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("delegated_task.remote.group.request"),
     purposeIntent: Schema.optional(PurposeIntent),
+    parentPurposeAmbiguous: Schema.optional(Schema.Boolean),
     commandId: CommandId,
     parentThreadId: ThreadId,
     parentRunId: RunId,

@@ -600,6 +600,7 @@ const make = Effect.gen(function* () {
           .dispatch({
             type: "delegated_task.remote.group.request",
             ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
+            ...(parentAmbiguous ? { parentPurposeAmbiguous: true } : {}),
             commandId: group.commandId,
             parentThreadId: scope.thread.threadId,
             parentRunId: parentRun.id,
@@ -998,6 +999,7 @@ const make = Effect.gen(function* () {
         .dispatch({
           type: "delegated_task.remote.request",
           ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
+          ...(parentAmbiguous ? { parentPurposeAmbiguous: true } : {}),
           ...(prismRole === "worker" && !isRetry ? { requirePurposeReference: true } : {}),
           commandId,
           parentThreadId: scope.thread.threadId,

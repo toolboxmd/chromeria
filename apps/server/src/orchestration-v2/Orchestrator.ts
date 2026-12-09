@@ -12274,68 +12274,74 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
-      const pendingProviderThreadRows = yield* forkSql`
-        SELECT 1
-        FROM orchestration_v2_projection_provider_threads
-        WHERE thread_id = ${command.parentThreadId}
-          AND CASE WHEN json_valid(payload_json)
-            THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
-            ELSE 0 END
-        LIMIT 1
-      `.pipe(
-        Effect.mapError(
-          (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-        ),
-      );
-      let conflictingBackgroundSubagent = false;
-      if (pendingProviderThreadRows.length > 0) {
-        const baseBackgroundRecords = yield* projectionStore
-          .getThreadRecords(command.parentThreadId, ["providerThreads", "subagents"])
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-            ),
-          );
-        const parentBackgroundRecords = needsTurnItemsForSubagentConflict(
-          command.parentThreadId,
-          parentRun.providerInstanceId,
-          baseBackgroundRecords,
-        )
-          ? {
-              ...baseBackgroundRecords,
-              turnItems: (yield* projectionStore
-                .getThreadRecords(command.parentThreadId, ["turnItems"])
-                .pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-                  ),
-                )).turnItems,
-            }
-          : baseBackgroundRecords;
-        conflictingBackgroundSubagent = hasConflictingBackgroundSubagent(
-          command.parentThreadId,
-          parentRun.providerInstanceId,
-          parentRun.id,
-          parentBackgroundRecords,
-        );
-      } else {
-        const conflictingNativeRows = yield* forkSql`
+      let conflictingBackgroundSubagent = command.parentPurposeAmbiguous === true;
+      if (!conflictingBackgroundSubagent) {
+        const pendingProviderThreadRows = yield* forkSql`
           SELECT 1
-          FROM orchestration_v2_projection_subagents
+          FROM orchestration_v2_projection_provider_threads
           WHERE thread_id = ${command.parentThreadId}
-            AND status IN ('pending', 'running', 'waiting')
-            AND origin = 'provider_native'
-            AND provider_instance_id = ${parentRun.providerInstanceId}
-            AND (run_id IS NULL OR run_id != ${parentRun.id})
+            AND CASE WHEN json_valid(payload_json)
+              THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
+              ELSE 0 END
           LIMIT 1
         `.pipe(
           Effect.mapError(
             (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
           ),
         );
-        conflictingBackgroundSubagent = conflictingNativeRows.length > 0;
+        if (pendingProviderThreadRows.length > 0) {
+          const baseBackgroundRecords = yield* projectionStore
+            .getThreadRecords(command.parentThreadId, ["providerThreads", "subagents"])
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+              ),
+            );
+          const parentBackgroundRecords = needsTurnItemsForSubagentConflict(
+            command.parentThreadId,
+            parentRun.providerInstanceId,
+            baseBackgroundRecords,
+          )
+            ? {
+                ...baseBackgroundRecords,
+                turnItems: (yield* projectionStore
+                  .getThreadRecords(command.parentThreadId, ["turnItems"])
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new OrchestratorProjectionError({
+                          threadId: command.parentThreadId,
+                          cause,
+                        }),
+                    ),
+                  )).turnItems,
+              }
+            : baseBackgroundRecords;
+          conflictingBackgroundSubagent = hasConflictingBackgroundSubagent(
+            command.parentThreadId,
+            parentRun.providerInstanceId,
+            parentRun.id,
+            parentBackgroundRecords,
+          );
+        } else {
+          const conflictingNativeRows = yield* forkSql`
+            SELECT 1
+            FROM orchestration_v2_projection_subagents
+            WHERE thread_id = ${command.parentThreadId}
+              AND status IN ('pending', 'running', 'waiting')
+              AND origin = 'provider_native'
+              AND provider_instance_id = ${parentRun.providerInstanceId}
+              AND (run_id IS NULL OR run_id != ${parentRun.id})
+            LIMIT 1
+          `.pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+            ),
+          );
+          conflictingBackgroundSubagent = conflictingNativeRows.length > 0;
+        }
       }
       const effectivePurposeParentRun = conflictingBackgroundSubagent
         ? {
@@ -13014,21 +13020,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             )).turnItems,
         }
       : baseRemoteBackgroundRecords;
-    const effectiveRemotePurposeParentRun = hasConflictingBackgroundSubagent(
-      command.parentThreadId,
-      parentRun.providerInstanceId,
-      parentRun.id,
-      remoteParentBackgroundRecords,
-    )
-      ? {
-          id: parentRun.id,
-          purpose: {
-            version: 1 as const,
-            scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-            provenance: { type: "legacy" as const },
-          },
-        }
-      : parentRun;
+    const effectiveRemotePurposeParentRun =
+      command.parentPurposeAmbiguous === true ||
+      hasConflictingBackgroundSubagent(
+        command.parentThreadId,
+        parentRun.providerInstanceId,
+        parentRun.id,
+        remoteParentBackgroundRecords,
+      )
+        ? {
+            id: parentRun.id,
+            purpose: {
+              version: 1 as const,
+              scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
+              provenance: { type: "legacy" as const },
+            },
+          }
+        : parentRun;
     const resolvedRemotePurpose = yield* ExecutionPurpose.resolveDelegatedPurposeIntent({
       intent: command.purposeIntent,
       selection: parentProjection.thread.purposeSelection,

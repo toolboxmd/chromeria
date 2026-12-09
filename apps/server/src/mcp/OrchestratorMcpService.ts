@@ -3219,7 +3219,9 @@ const make = Effect.gen(function* () {
             : readRunGroup(scope, groupId, members);
         }
         const { parent } = yield* loadThreadCaller(callerScope, "delegate_task");
-        const parentRun = (yield* resolveParentRun(scope, parent))?.run;
+        const resolvedParent = yield* resolveParentRun(scope, parent);
+        const parentRun = resolvedParent?.run;
+        const parentRunAmbiguous = resolvedParent?.ambiguous === true;
         if (
           parentRun === undefined ||
           parentRun.rootNodeId === null ||
@@ -3270,6 +3272,7 @@ const make = Effect.gen(function* () {
           .dispatch({
             type: "delegated_task.group.request",
             ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
+            ...(parentRunAmbiguous ? { parentPurposeAmbiguous: true } : {}),
             createdBy: "agent",
             creationSource: "mcp",
             commandId,
@@ -4714,6 +4717,7 @@ const make = Effect.gen(function* () {
               type: "delegated_task.request",
               ...(resolvedTools === undefined ? {} : { tools: resolvedTools }),
               ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
+              ...(parentRunAmbiguous ? { parentPurposeAmbiguous: true } : {}),
               ...(prismRole === "worker" && !isRetryOfAcceptedDelegation
                 ? { requirePurposeReference: true }
                 : {}),
