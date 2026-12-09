@@ -527,6 +527,135 @@ it.each([375, 480, 640, 900])(
   },
 );
 
+it.each([375, 480, 640, 900])(
+  "keeps Markdown footnote sections clear of PromachosAssistantMeta and footnote backlink clickable at %dpx",
+  async (width) => {
+    await using _viewport = await wideViewport();
+    const threadId = ThreadId.make(`thread-footnote-${width}`);
+    const runId = RunId.make(`run-footnote-${width}`);
+    const at = DateTime.makeUnsafe("2026-03-17T23:45:00.000Z");
+    const footnoteBody =
+      "Footnote explanation that stretches across the footnote section to verify the right gutter keeps Reply and time clear of both footnote text and the backlink.";
+    const markdown = `Claim with a citation.[^1]\n\n[^1]: ${footnoteBody}`;
+    const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        {
+          id: TurnItemId.make(`fn-${width}`),
+          threadId,
+          runId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed" as const,
+          title: null,
+          startedAt: at,
+          completedAt: at,
+          updatedAt: at,
+          type: "assistant_message" as const,
+          messageId: MessageId.make(`fn-${width}`),
+          text: markdown,
+          streaming: false,
+        },
+      ].map((turnItem, position) => ({
+        item: turnItem,
+        position,
+        visibility: "local" as const,
+        sourceThreadId: threadId,
+        sourceItemId: turnItem.id,
+      })),
+      optimisticMessages: [],
+    });
+    const container = document.createElement("div");
+    container.style.cssText = `height: 500px; width: ${width}px; display: flex; flex-direction: column;`;
+    await using screen = await render(
+      <MessagesTimeline
+        presentation="promachos"
+        timelineEntries={timelineEntries}
+        onReplyToResponse={() => true}
+        isWorking={false}
+        listRef={createRef<LegendListRef | null>()}
+        latestRun={{
+          runId,
+          status: "completed",
+          startedAt: "2026-03-17T23:45:00.000Z",
+          completedAt: "2026-03-17T23:45:00.000Z",
+        }}
+        turnDiffSummaries={[]}
+        runs={[]}
+        routeThreadKey={`environment-local:${threadId}`}
+        onOpenThread={() => {}}
+        onForkFromRun={async () => {}}
+        supportsConversationRollback={false}
+        onRevertToTurnCount={() => {}}
+        isRevertingCheckpoint={false}
+        onImageExpand={() => {}}
+        activeThreadEnvironmentId={"environment-local" as never}
+        markdownCwd={undefined}
+        resolvedTheme="light"
+        timestampFormat="12-hour"
+        workspaceRoot={undefined}
+        anchorMessageId={null}
+        onAnchorReady={() => {}}
+        onAnchorSizeChanged={() => {}}
+        contentInsetEndAdjustment={0}
+        emptyPlaceholderInset={0}
+        liveFollowEnabled
+        onIsAtEndChange={() => {}}
+      />,
+      { container },
+    );
+
+    const section = screen.container.querySelector<HTMLElement>("section.footnotes")!;
+    await expect.element(page.elementLocator(section)).toBeVisible();
+    const row = section.closest<HTMLElement>("[data-timeline-row-id]")!;
+    const meta = row.querySelector<HTMLElement>("[data-promachos-assistant-meta]")!;
+    await userEvent.hover(section);
+    await vi.waitFor(() => expect(getComputedStyle(meta).opacity).toBe("1"));
+
+    // (a) Zero glyph-rect intersection between meta and footnote text.
+    const metaRect = meta.getBoundingClientRect();
+    const footnoteParagraph = section.querySelector<HTMLElement>("p")!;
+    const range = document.createRange();
+    range.selectNodeContents(footnoteParagraph);
+    for (const glyphRect of range.getClientRects()) {
+      const overlaps =
+        metaRect.left < glyphRect.right &&
+        metaRect.right > glyphRect.left &&
+        metaRect.top < glyphRect.bottom &&
+        metaRect.bottom > glyphRect.top;
+      expect(overlaps, `meta overlaps footnote glyph rect at ${width}px`).toBe(false);
+    }
+
+    // (b) elementFromPoint at the footnote ↩ backlink hits the backlink (not Reply).
+    const backlink = section.querySelector<HTMLAnchorElement>("a[data-footnote-backref]")!;
+    const backlinkRect = backlink.getBoundingClientRect();
+    const backlinkHit = document.elementFromPoint(
+      backlinkRect.left + backlinkRect.width / 2,
+      backlinkRect.top + backlinkRect.height / 2,
+    );
+    expect(backlinkHit, `elementFromPoint for backlink at ${width}px`).not.toBeNull();
+    expect(backlink.contains(backlinkHit), `footnote backlink intercepted at ${width}px`).toBe(
+      true,
+    );
+
+    // (c) elementFromPoint at Reply hits Reply.
+    const replyButton = page
+      .elementLocator(meta)
+      .getByRole("button", { name: "Reply to this response" })
+      .element();
+    const replyRect = replyButton.getBoundingClientRect();
+    const replyHit = document.elementFromPoint(
+      replyRect.left + replyRect.width / 2,
+      replyRect.top + replyRect.height / 2,
+    );
+    expect(replyHit, `elementFromPoint for Reply at ${width}px`).not.toBeNull();
+    expect(replyButton.contains(replyHit), `Reply button intercepted at ${width}px`).toBe(true);
+  },
+);
+
 it("isolates Promachos row z-index so sibling overlays at z-20 win over hovered toolbars when topFadeEnabled is false", async () => {
   const threadId = ThreadId.make("thread-isolation");
   const runId = RunId.make("run-isolation");
