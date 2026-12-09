@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vite-plus/test";
-import { commands } from "vite-plus/test/browser";
+import { commands, userEvent } from "vite-plus/test/browser";
 
 import "../../index.css";
 
@@ -96,4 +96,70 @@ it("keeps rows at rest when the list reorders", async () => {
     expect(row("two").scrollLeft).toBe(0);
     expect(row("one").scrollLeft).toBe(64);
   });
+});
+
+it("opens on a mouse drag, which sends no wheel events, and keeps a plain click", async () => {
+  const onOpen = vi.fn();
+  await using screen = await render(
+    <ul style={{ width: 300 }}>
+      <li data-testid="below" style={{ height: 40 }} />
+      <li data-testid="one">
+        <PromachosSwipeRow leading={action("Snooze one")} trailing={action("Settle one")}>
+          {/* A link, as the conversation row is: the browser would drag it as a link. */}
+          <a
+            href="#one"
+            style={{ display: "block", height: 72 }}
+            onClick={(event) => {
+              event.preventDefault();
+              onOpen();
+            }}
+          >
+            one
+          </a>
+        </PromachosSwipeRow>
+      </li>
+    </ul>,
+    // The row is plain markup; it needs no route.
+    { router: false },
+  );
+  const row = screen
+    .getByTestId("one")
+    .element()
+    .querySelector<HTMLElement>("[data-promachos-swipe-row]")!;
+  const dragTo = async (from: number, to: number) => {
+    await userEvent.hover(row, { position: { x: from, y: 36 } });
+    await commands.pointerDown();
+    await userEvent.hover(row, { position: { x: (from + to) / 2, y: 38 } });
+    await userEvent.hover(row, { position: { x: to, y: 36 } });
+    await commands.pointerUp();
+  };
+
+  // Dragging the row left pulls the trailing action in, and the release opens no conversation.
+  await dragTo(220, 120);
+  await vi.waitFor(() => expect(row.scrollLeft).toBe(128));
+  expect(onOpen).not.toHaveBeenCalled();
+
+  // Dragging it back right, past rest, shows the leading action.
+  await dragTo(80, 240);
+  await vi.waitFor(() => expect(row.scrollLeft).toBe(0));
+  expect(onOpen).not.toHaveBeenCalled();
+
+  // A press that leaves the row and lets go elsewhere is over: coming back without the button
+  // held moves nothing and leaves the snap points on.
+  await dragTo(200, 136);
+  await vi.waitFor(() => expect(row.scrollLeft).toBe(64));
+  await userEvent.hover(row, { position: { x: 200, y: 36 } });
+  await commands.pointerDown();
+  await userEvent.hover(screen.getByTestId("below"), { position: { x: 200, y: 10 } });
+  await commands.pointerUp();
+  await userEvent.hover(row, { position: { x: 200, y: 36 } });
+  await userEvent.hover(row, { position: { x: 120, y: 36 } });
+  expect(row.scrollLeft).toBe(64);
+  expect(row.style.scrollSnapType).toBe("");
+
+  // A short drag falls back to rest, and a press without movement is still a click.
+  await dragTo(100, 80);
+  await vi.waitFor(() => expect(row.scrollLeft).toBe(64));
+  await userEvent.click(screen.getByRole("link", { name: "one" }));
+  expect(onOpen).toHaveBeenCalledTimes(1);
 });

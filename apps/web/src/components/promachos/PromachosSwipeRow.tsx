@@ -1,5 +1,13 @@
 import { createElement } from "react";
-import type { MouseEvent, ReactNode, TouchEvent, UIEvent, WheelEvent } from "react";
+import type {
+  DragEvent,
+  MouseEvent,
+  PointerEvent as ReactPointerEvent,
+  ReactNode,
+  TouchEvent,
+  UIEvent,
+  WheelEvent,
+} from "react";
 
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
@@ -55,6 +63,94 @@ function trackOpenRow(row: HTMLElement) {
   } else if (!open && openRow === row) {
     forgetOpenRow();
   }
+}
+
+// A mouse has no sideways scroll, so a press dragged sideways moves the row as a finger would.
+const DRAG_START_PX = 6;
+let drag: {
+  readonly row: HTMLElement;
+  readonly pointerId: number;
+  readonly startX: number;
+  readonly startY: number;
+  readonly startLeft: number;
+  moved: boolean;
+} | null = null;
+// The click that ends a drag belongs to the drag, not to the conversation under it.
+let draggedRow: HTMLElement | null = null;
+
+function startDrag(event: ReactPointerEvent<HTMLElement>) {
+  draggedRow = null;
+  if (drag !== null) endDrag();
+  if (event.pointerType !== "mouse" || event.button !== 0) return;
+  drag = {
+    row: event.currentTarget,
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    startLeft: event.currentTarget.scrollLeft,
+    moved: false,
+  };
+  // The release can land anywhere, the row included once it holds the capture.
+  window.addEventListener("pointerup", endDrag, true);
+  window.addEventListener("pointercancel", endDrag, true);
+}
+
+function moveDrag(event: ReactPointerEvent<HTMLElement>) {
+  if (drag === null || drag.pointerId !== event.pointerId || drag.row !== event.currentTarget) {
+    return;
+  }
+  // A release this window never saw (over another window) leaves no button held.
+  if ((event.buttons & 1) === 0) return endDrag();
+  const { row } = drag;
+  const dx = event.clientX - drag.startX;
+  if (!drag.moved) {
+    if (Math.abs(dx) < DRAG_START_PX) return;
+    drag.moved = true;
+    closingRows.delete(row);
+    // Snap points would pull every step of the drag to an edge.
+    row.style.scrollSnapType = "none";
+    row.style.userSelect = "none";
+    row.setPointerCapture(event.pointerId);
+  }
+  row.scrollLeft = drag.startLeft - dx;
+}
+
+function endDrag(event?: PointerEvent) {
+  window.removeEventListener("pointerup", endDrag, true);
+  window.removeEventListener("pointercancel", endDrag, true);
+  if (drag === null) return;
+  const { row, moved, pointerId } = drag;
+  drag = null;
+  if (!moved) return;
+  // Only a release is followed by a click to swallow; a cancelled press is not.
+  draggedRow = event?.type === "pointerup" ? row : null;
+  if (row.hasPointerCapture(pointerId)) row.releasePointerCapture(pointerId);
+  const rest = restLeft(row);
+  const max = row.scrollWidth - row.clientWidth;
+  const half = ACTION_WIDTH_PX / 2;
+  const target = row.scrollLeft > rest + half ? max : row.scrollLeft < rest - half ? 0 : rest;
+  row.style.scrollSnapType = "";
+  row.style.userSelect = "";
+  row.scrollTo({ left: target, behavior: "smooth" });
+}
+
+// The browser would take a pressed move over the row's link as a link drag and cancel the
+// pointer. A sideways one is the swipe; one that starts up or down still drags the link out.
+function keepSidewaysDrag(event: DragEvent<HTMLElement>) {
+  if (drag === null || drag.row !== event.currentTarget) return;
+  const dx = Math.abs(event.clientX - drag.startX);
+  const dy = Math.abs(event.clientY - drag.startY);
+  if (dx >= dy) event.preventDefault();
+  else endDrag();
+}
+
+function swallowDragClick(event: MouseEvent<HTMLElement>) {
+  if (draggedRow !== event.currentTarget) return;
+  draggedRow = null;
+  // Enter on the row's link is a click with no pointer behind it.
+  if (event.detail === 0) return;
+  event.preventDefault();
+  event.stopPropagation();
 }
 
 const ROW_TAG = "promachos-swipe-row";
@@ -125,10 +221,10 @@ function SwipeAction({ action, snap }: { action: PromachosSwipeAction; snap: str
 }
 
 /**
- * A list row that swipes sideways as a row in Messages or Mail does, with one action behind each
- * edge. It is a real horizontal scroller with snap points: the trackpad, touch and momentum are the
- * browser's own, vertical scrolling passes through to the list, and the desktop back/forward swipe
- * leaves it alone because that swipe ignores horizontal scrollers.
+ * A list row that swipes sideways as in Messages or Mail, one action behind each edge. It is a
+ * real horizontal scroller with snap points, so trackpad, touch and momentum are the browser's
+ * own and the desktop history swipe (which ignores horizontal scrollers) leaves it alone. A
+ * mouse has no sideways scroll, so it drags the row.
  */
 export function PromachosSwipeRow({
   leading,
@@ -152,6 +248,10 @@ export function PromachosSwipeRow({
         if (event.deltaX !== 0) closingRows.delete(event.currentTarget);
       },
       onTouchStart: (event: TouchEvent<HTMLElement>) => closingRows.delete(event.currentTarget),
+      onPointerDown: startDrag,
+      onPointerMove: moveDrag,
+      onDragStart: keepSidewaysDrag,
+      onClickCapture: swallowDragClick,
       className:
         "flex snap-x snap-mandatory overflow-x-auto overflow-y-hidden overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
     },
