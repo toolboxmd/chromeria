@@ -113,12 +113,21 @@ export function resolveNewThreadModelSelection(input: {
   readonly now: number;
   readonly settings?: ServerSettings;
   readonly projectId?: ProjectId | null;
+  readonly workspaceRoot?: string | null | undefined;
 }) {
   const selection = input.explicitSelection ?? input.defaultSelection;
   const unchanged = { selection, fallback: null };
   if (input.explicitSelection || !selection) return unchanged;
-  const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
-  if (!provider) return unchanged;
+  const withWorkspaceCatalog = (candidate: ServerProvider): ServerProvider => {
+    if (!input.workspaceRoot) return candidate;
+    const models = candidate.workspaceSnapshots?.find(
+      (snapshot) => snapshot.cwd === input.workspaceRoot,
+    )?.models;
+    return models === undefined ? candidate : { ...candidate, models };
+  };
+  const rawProvider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
+  if (!rawProvider) return unchanged;
+  const provider = withWorkspaceCatalog(rawProvider);
   const findProviderModel = (
     candidate: ServerProvider,
     model: string,
@@ -162,8 +171,9 @@ export function resolveNewThreadModelSelection(input: {
     input.settings?.prismInstanceFallbacks,
     (targetId) => driverForInstance(targetId) === provider.driver,
   )) {
-    const candidate = input.providers.find((entry) => entry.instanceId === fallbackInstanceId);
-    if (!candidate || candidate.driver !== provider.driver) continue;
+    const rawCandidate = input.providers.find((entry) => entry.instanceId === fallbackInstanceId);
+    if (!rawCandidate || rawCandidate.driver !== provider.driver) continue;
+    const candidate = withWorkspaceCatalog(rawCandidate);
     const advertised = findProviderModel(candidate, resolvedSourceModel, {
       exactSlugOnly: primaryMatch !== undefined,
     });
@@ -177,13 +187,14 @@ export function resolveNewThreadModelSelection(input: {
     if (!canUseProvider(candidate, model)) continue;
     return {
       selection: { ...selection, instanceId: fallbackInstanceId, model },
-      fallback: { provider, resetsAt: window.resetsAt ?? null },
+      fallback: { provider: rawProvider, resetsAt: window.resetsAt ?? null },
     };
   }
   if (!input.fallbackSelection) return unchanged;
-  const fallback = input.providers.find(
+  const rawFallback = input.providers.find(
     (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
   );
+  const fallback = rawFallback ? withWorkspaceCatalog(rawFallback) : undefined;
   if (
     !fallback ||
     !canUseProvider(
@@ -196,7 +207,7 @@ export function resolveNewThreadModelSelection(input: {
   }
   return {
     selection: input.fallbackSelection,
-    fallback: { provider, resetsAt: window.resetsAt ?? null },
+    fallback: { provider: rawProvider, resetsAt: window.resetsAt ?? null },
   };
 }
 

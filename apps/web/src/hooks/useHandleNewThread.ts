@@ -196,6 +196,7 @@ export function createNewThreadHandler(router: AnyRouter) {
       providers: environmentServerConfigs.get(projectRef.environmentId)?.providers ?? [],
       settings: targetServerSettings,
       projectId: projectRef.projectId,
+      workspaceRoot: project?.workspaceRoot ?? null,
       now: Date.now(),
     });
     const projectDefaultModelSelection = fallbackResolution.fallback

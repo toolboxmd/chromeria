@@ -166,6 +166,7 @@ export function defaultNewThreadModel(
     now: Date.now(),
     ...(config ? { settings: config.settings } : {}),
     projectId: project?.id ?? null,
+    workspaceRoot: project?.workspaceRoot ?? null,
   }).selection;
 }
 

@@ -503,6 +503,72 @@ describe("new thread model fallback", () => {
       instanceId: sub3Id,
       model: "fable",
     });
+
+    // Workspace-scoped catalogs in resolveNewThreadModelSelection:
+    // 1) B advertises the model only in the active workspace -> B wins.
+    const wsOnlySub2 = provider({
+      instanceId: sub2Id,
+      models: [{ slug: "other-model", name: "Other", isCustom: false, capabilities: null }],
+      workspaceSnapshots: [
+        {
+          cwd: "/repo/active",
+          checkedAt: limited.usageLimits!.checkedAt,
+          slashCommands: [],
+          skills: [],
+          models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],
+        },
+      ],
+    });
+    const wsActiveMatch = resolveNewThreadModelSelection({
+      ...defaults,
+      workspaceRoot: "/repo/active",
+      providers: [limited, wsOnlySub2, sub3Available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(wsActiveMatch.selection).toEqual({ ...selection, instanceId: sub2Id });
+
+    // 2) B advertises the model machine-wide, but active workspace catalog omits it -> B skipped, C wins.
+    const wsOmittedSub2 = provider({
+      instanceId: sub2Id,
+      models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],
+      workspaceSnapshots: [
+        {
+          cwd: "/repo/active",
+          checkedAt: limited.usageLimits!.checkedAt,
+          slashCommands: [],
+          skills: [],
+          models: [{ slug: "other-model", name: "Other", isCustom: false, capabilities: null }],
+        },
+      ],
+    });
+    const wsOmittedSkip = resolveNewThreadModelSelection({
+      ...defaults,
+      workspaceRoot: "/repo/active",
+      providers: [limited, wsOmittedSub2, sub3Available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(wsOmittedSkip.selection).toEqual({ ...selection, instanceId: sub3Id });
+
+    // 3) No workspace catalog for workspaceRoot -> falls back to machine catalog as before.
+    const wsMissingCatalog = resolveNewThreadModelSelection({
+      ...defaults,
+      workspaceRoot: "/repo/unlisted",
+      providers: [limited, wsOmittedSub2, sub3Available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(wsMissingCatalog.selection).toEqual({ ...selection, instanceId: sub2Id });
   });
   it.each([undefined])("treats an unknown reset as exhausted: %s", (resetsAt) => {
     expect(

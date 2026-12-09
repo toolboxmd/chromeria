@@ -1049,3 +1049,6 @@ apps/mobile/src/features/threads/worktree-setup-card.tsx
 # Prism ordered per-instance fallback chains (#1214)
 packages/shared/src/usageLimits.ts
 packages/shared/src/usageLimits.test.ts
+apps/web/src/hooks/useHandleNewThread.ts
+apps/web/src/lib/seedDraftModelSelection.ts
+apps/mobile-nitro/src/state/newChat.ts

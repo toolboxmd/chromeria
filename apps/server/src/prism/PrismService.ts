@@ -49,6 +49,7 @@ import {
 export const projectDefaultSelection = Effect.fn("Prism.projectDefaultSelection")(function* (
   projectId: ProjectId,
   settings: NonNullable<Parameters<typeof resolveNewThreadModelSelection>[0]["settings"]>,
+  workspaceRoot?: string,
 ) {
   const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
   return (
@@ -58,6 +59,7 @@ export const projectDefaultSelection = Effect.fn("Prism.projectDefaultSelection"
       providers,
       settings,
       projectId,
+      workspaceRoot,
       now: DateTime.toEpochMillis(yield* DateTime.now),
     }).selection ?? undefined
   );
@@ -106,6 +108,7 @@ function isProviderLaunchEligible(
 export const validateLaunchSelection = Effect.fn("Prism.validateLaunchSelection")(function* (
   selection: ModelSelection,
   bare?: boolean,
+  workspaceRoot?: string,
 ) {
   const adapters = yield* ProviderAdapterRegistryV2;
   if (!(yield* adapters.list()).includes(selection.instanceId))
@@ -137,11 +140,13 @@ export const validateLaunchSelection = Effect.fn("Prism.validateLaunchSelection"
   let provider = (yield* registry.getProviders).find(
     (candidate) => candidate.instanceId === selection.instanceId,
   );
+  if (provider !== undefined) provider = withWorkspaceCatalog(provider, workspaceRoot);
   // An unattended caller can retain a stale unavailable snapshot after a provider is repaired.
   if (!isProviderLaunchEligible(provider)) {
-    provider = (yield* registry.refreshInstance(selection.instanceId)).find(
+    const refreshed = (yield* registry.refreshInstance(selection.instanceId)).find(
       (candidate) => candidate.instanceId === selection.instanceId,
     );
+    provider = refreshed === undefined ? undefined : withWorkspaceCatalog(refreshed, workspaceRoot);
   }
   if (!isProviderLaunchEligible(provider))
     return yield* new OrchestratorMcpFailure({

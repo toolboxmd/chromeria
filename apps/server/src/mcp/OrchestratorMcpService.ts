@@ -1948,6 +1948,7 @@ const make = Effect.gen(function* () {
     const inherited = yield* Prism.projectDefaultSelection(
       request.projectId,
       resolveProjectSettings(settings, request.projectId, project.value).settings,
+      project.value.workspaceRoot,
     ).pipe(Effect.provideService(ProviderRegistry.ProviderRegistry, providerRegistry));
     const resolved = yield* prism.resolve({
       projectId: request.projectId,
@@ -1957,7 +1958,7 @@ const make = Effect.gen(function* () {
       inherited,
       count: request.count,
       validate: (selection) =>
-        Prism.validateLaunchSelection(selection).pipe(
+        Prism.validateLaunchSelection(selection, undefined, project.value.workspaceRoot).pipe(
           Effect.provideService(
             ProviderAdapterRegistry.ProviderAdapterRegistryV2,
             providerAdapters,

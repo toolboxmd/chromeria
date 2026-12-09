@@ -1436,7 +1436,10 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/features/usage/UsageLimitsSection.tsx",
     "docs/user/usage.md",
     "packages/shared/src/usageLimits.ts",
-    "packages/shared/src/usageLimits.test.ts"
+    "packages/shared/src/usageLimits.test.ts",
+    "apps/web/src/hooks/useHandleNewThread.ts",
+    "apps/web/src/lib/seedDraftModelSelection.ts",
+    "apps/mobile-nitro/src/state/newChat.ts"
   ],
   "sharedFiles": [
     "apps/server/src/mcp/toolkits/project/handlers.test.ts",

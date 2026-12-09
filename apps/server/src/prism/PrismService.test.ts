@@ -789,6 +789,88 @@ it.effect(
           }),
         );
         assert.strictEqual(error.code, "invalid_request");
+
+        // Workspace-only model: accepted when workspaceRoot matches, rejected for another workspace.
+        const wsOnlyModel = {
+          slug: "ws-only-model",
+          name: "Workspace Only",
+          isCustom: true,
+          capabilities: null,
+        };
+        const wsProvider: ServerProvider = {
+          ...p,
+          workspaceSnapshots: [
+            {
+              cwd: "/repo/active",
+              checkedAt: "2026-10-08T00:00:00Z",
+              slashCommands: [],
+              skills: [],
+              models: [...p.models, wsOnlyModel],
+            },
+          ],
+        };
+        const staleWsProvider: ServerProvider = {
+          ...p,
+          availability: "unavailable",
+          status: "error",
+          models: [],
+        };
+        const wsValidDirect = yield* Prism.validateLaunchSelection(
+          { instanceId, model: "ws-only-model" },
+          undefined,
+          "/repo/active",
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([wsProvider]),
+              }),
+              Layer.mock(Adapters.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([instanceId]),
+              }),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(wsValidDirect, { instanceId, model: "ws-only-model" });
+
+        const wsRejectedOther = yield* Effect.flip(
+          Prism.validateLaunchSelection(
+            { instanceId, model: "ws-only-model" },
+            undefined,
+            "/repo/other",
+          ),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([wsProvider]),
+              }),
+              Layer.mock(Adapters.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([instanceId]),
+              }),
+            ),
+          ),
+        );
+        assert.strictEqual(wsRejectedOther.code, "model_unavailable");
+
+        const wsValidAfterRefresh = yield* Prism.validateLaunchSelection(
+          { instanceId, model: "ws-only-model" },
+          undefined,
+          "/repo/active",
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([staleWsProvider]),
+                refreshInstance: () => Effect.succeed([wsProvider]),
+              }),
+              Layer.mock(Adapters.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([instanceId]),
+              }),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(wsValidAfterRefresh, { instanceId, model: "ws-only-model" });
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
