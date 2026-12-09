@@ -1,3 +1,4 @@
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
 import { createRuntimeCommand } from "@t3tools/client-runtime/state/runtime";
 import * as Effect from "effect/Effect";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
@@ -123,3 +124,9 @@ const mobilePreferencesState = createMobilePreferencesState(mobilePreferencesRun
 
 export const mobilePreferencesAtom = mobilePreferencesState.preferencesAtom;
 export const saveMobilePreferences = mobilePreferencesState.savePreferences;
+
+export const mobileThreadSortOrderAtom = Atom.make(
+  (get) =>
+    AsyncResult.getOrElse(get(mobilePreferencesAtom), () => null)?.threadSortOrder ??
+    DEFAULT_CLIENT_SETTINGS.sidebarThreadSortOrder,
+);

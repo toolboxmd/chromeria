@@ -1,14 +1,16 @@
-import { useGT } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 import { Pressable, ScrollView } from "react-native";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { Chip } from "../../components/ui/Chip";
 import { ListFilterMenu } from "../layout/workspace/ListFilterMenu";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import type { EnvironmentId } from "@t3tools/contracts";
-import type {
-  HomeListFilterMenuEnvironment,
-  HomeListFilterMenuProject,
+import {
+  buildHomeThreadSortMenu,
+  type HomeListFilterMenuEnvironment,
+  type HomeListFilterMenuProject,
 } from "./home-list-filter-menu";
+import { useHomeThreadSortOrder } from "./home-list-options";
 
 export function ThreadListFilters(props: {
   readonly environments: ReadonlyArray<HomeListFilterMenuEnvironment>;
@@ -24,6 +26,9 @@ export function ThreadListFilters(props: {
 }) {
   const gt = useGT();
   const { themeAppearance } = useAppearancePreferences();
+  const m = useMessages();
+  const { threadSortOrder, setThreadSortOrder } = useHomeThreadSortOrder();
+  const sortMenu = buildHomeThreadSortMenu(threadSortOrder, setThreadSortOrder, m);
   const selectedEnvironment = props.environments.find(
     (environment) => environment.environmentId === props.selectedEnvironmentId,
   );
@@ -91,6 +96,16 @@ export function ThreadListFilters(props: {
             if (project) props.onProjectChange(project.key);
           }
         }}
+      />
+      <ListFilterMenu
+        label={sortMenu.items.find((item) => item.selected)?.title ?? sortMenu.title}
+        accessibilityLabel={sortMenu.title}
+        actions={sortMenu.items.map(({ id, title, selected }) => ({
+          id,
+          title,
+          state: selected ? "on" : "off",
+        }))}
+        onSelect={(id) => sortMenu.items.find((item) => item.id === id)?.onPress()}
       />
       {props.selectedEnvironmentId !== null || props.selectedProjectKey !== null ? (
         <Pressable
