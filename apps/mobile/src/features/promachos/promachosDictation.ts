@@ -267,11 +267,11 @@ export async function runPromachosDictationAutoSend(input: {
   readonly target: PromachosDictationTarget;
   readonly expectedText: string;
   readonly readLiveState: () => PromachosDictationLiveState;
-  readonly flushPendingInput: () => Promise<void> | undefined;
-  readonly tryUsageLimitsCommand: (flushedText: string, holdsOnlyText: boolean) => boolean;
+  readonly tryUsageLimitsCommand: (committedText: string, holdsOnlyText: boolean) => boolean;
   readonly dispatchSend: (stillSendable: () => boolean) => Promise<void>;
 }): Promise<"aborted" | "usage-limits" | "dispatched"> {
-  const expectedEpoch = input.readLiveState().sendEpoch;
+  const live = input.readLiveState();
+  const expectedEpoch = live.sendEpoch;
   const stillSendable = () =>
     isPromachosDictationStillSendable(
       input.target,
@@ -280,10 +280,7 @@ export async function runPromachosDictationAutoSend(input: {
       input.readLiveState(),
     );
   if (!stillSendable()) return "aborted";
-  await input.flushPendingInput();
-  if (!stillSendable()) return "aborted";
-  const postFlushLive = input.readLiveState();
-  if (input.tryUsageLimitsCommand(postFlushLive.currentDraftText, postFlushLive.holdsOnlyText)) {
+  if (input.tryUsageLimitsCommand(live.currentDraftText, live.holdsOnlyText)) {
     return "usage-limits";
   }
   await input.dispatchSend(stillSendable);

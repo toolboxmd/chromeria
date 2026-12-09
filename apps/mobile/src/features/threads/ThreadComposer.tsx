@@ -814,9 +814,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         target: dictationAutoSend.target,
         expectedText: dictationAutoSend.expectedText,
         readLiveState: readPromachosDictationLiveState,
-        flushPendingInput: () => inputRef.current?.flushPendingInput(),
-        tryUsageLimitsCommand: (flushedText, liveHoldsOnlyText) => {
-          if (!usageLimitsOffered || !isUsageLimitsCommand(flushedText) || !liveHoldsOnlyText) {
+        tryUsageLimitsCommand: (committedText, liveHoldsOnlyText) => {
+          if (!usageLimitsOffered || !isUsageLimitsCommand(committedText) || !liveHoldsOnlyText) {
             return false;
           }
           if (openUsageLimits()) onChangeDraftMessage("");

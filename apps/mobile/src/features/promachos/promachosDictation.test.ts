@@ -508,159 +508,193 @@ describe("runPromachosDictationAutoSend async handoff", () => {
     };
   }
 
-  it.each([
-    ["focus lost mid-flush", { screenFocused: false }],
-    ["resetGeneration changed mid-flush with identical text", { resetGeneration: 4 }],
-    ["native image paste started mid-flush", { hasPendingNativeImages: true }],
-    ["permission lost mid-flush", { canOperateThread: false }],
-    ["disconnected mid-flush", { connectionState: "reconnecting" as const }],
-  ])("aborts during a held flushPendingInput when %s", async (_label, mutation) => {
-    let live = makeLiveState();
-    const flush = Promise.withResolvers<void>();
-    const tryUsageLimitsCommand = vi.fn(() => false);
-    const dispatchSend = vi.fn(async () => {});
+  it("invokes dispatchSend synchronously without flushing native editor input", async () => {
+    let dispatchedSynchronously = false;
+    const live = makeLiveState();
 
     const run = runPromachosDictationAutoSend({
       target: TARGET,
       expectedText: "Dictated message",
       readLiveState: () => live,
-      flushPendingInput: () => flush.promise,
-      tryUsageLimitsCommand,
-      dispatchSend,
-    });
-
-    live = makeLiveState(mutation);
-    flush.resolve();
-
-    expect(await run).toBe("aborted");
-    expect(tryUsageLimitsCommand).not.toHaveBeenCalled();
-    expect(dispatchSend).not.toHaveBeenCalled();
-  });
-
-  it("checks committed body after flush before running the /usage-limits local command", async () => {
-    // Intervening edit during flush prevents /usage-limits from erasing the user's draft.
-    let live = makeLiveState({ currentDraftText: "/usage-limits" });
-    const flush = Promise.withResolvers<void>();
-    const tryUsageLimitsCommand = vi.fn(() => true);
-    const dispatchSend = vi.fn(async () => {});
-
-    const abortedRun = runPromachosDictationAutoSend({
-      target: TARGET,
-      expectedText: "/usage-limits",
-      readLiveState: () => live,
-      flushPendingInput: () => flush.promise,
-      tryUsageLimitsCommand,
-      dispatchSend,
-    });
-
-    live = makeLiveState({ currentDraftText: "/usage-limits plus my note" });
-    flush.resolve();
-
-    expect(await abortedRun).toBe("aborted");
-    expect(tryUsageLimitsCommand).not.toHaveBeenCalled();
-    expect(dispatchSend).not.toHaveBeenCalled();
-
-    // Unchanged /usage-limits after flush runs the local command and does not dispatch a turn.
-    const unchangedLive = makeLiveState({ currentDraftText: "/usage-limits" });
-    const usageLimitsRun = await runPromachosDictationAutoSend({
-      target: TARGET,
-      expectedText: "/usage-limits",
-      readLiveState: () => unchangedLive,
-      flushPendingInput: async () => {},
-      tryUsageLimitsCommand,
-      dispatchSend,
-    });
-    expect(usageLimitsRun).toBe("usage-limits");
-    expect(tryUsageLimitsCommand).toHaveBeenCalledWith("/usage-limits", true);
-    expect(dispatchSend).not.toHaveBeenCalled();
-  });
-
-  it("cancels permanently across a blur-then-refocus round-trip via the monotonic sendEpoch", async () => {
-    let live = makeLiveState({ sendEpoch: 5 });
-    const flush = Promise.withResolvers<void>();
-    const dispatchSend = vi.fn(async () => {});
-
-    const run = runPromachosDictationAutoSend({
-      target: TARGET,
-      expectedText: "Dictated message",
-      readLiveState: () => live,
-      flushPendingInput: () => flush.promise,
       tryUsageLimitsCommand: () => false,
-      dispatchSend,
+      dispatchSend: async (stillSendable) => {
+        dispatchedSynchronously = stillSendable();
+      },
+    });
+
+    expect(dispatchedSynchronously).toBe(true);
+    expect(await run).toBe("dispatched");
+  });
+
+  it.each([
+    ["focus lost", { screenFocused: false }],
+    ["resetGeneration changed with identical text", { resetGeneration: 4 }],
+    ["native image paste started", { hasPendingNativeImages: true }],
+    ["permission lost", { canOperateThread: false }],
+    ["disconnected", { connectionState: "reconnecting" as const }],
+    ["thread switched", { ownerKey: "env-1:thread-2", draftKey: "env-1:thread-2" }],
+  ])(
+    "aborts before dispatch and invalidates stillSendable mid-dispatch when %s",
+    async (_label, mutation) => {
+      // 1. Precondition already violated before dispatch -> immediate abort.
+      const tryUsageLimitsCommand = vi.fn(() => false);
+      const dispatchAborted = vi.fn(async () => {});
+      const preResult = await runPromachosDictationAutoSend({
+        target: TARGET,
+        expectedText: "Dictated message",
+        readLiveState: () => makeLiveState(mutation),
+        tryUsageLimitsCommand,
+        dispatchSend: dispatchAborted,
+      });
+      expect(preResult).toBe("aborted");
+      expect(tryUsageLimitsCommand).not.toHaveBeenCalled();
+      expect(dispatchAborted).not.toHaveBeenCalled();
+
+      // 2. Violation happens while dispatchSend is suspended (e.g. approval decline) -> stillSendable() becomes false.
+      let live = makeLiveState();
+      const pendingDispatch = Promise.withResolvers<void>();
+      let sendableBefore = false;
+      let sendableAfter = true;
+
+      const inFlight = runPromachosDictationAutoSend({
+        target: TARGET,
+        expectedText: "Dictated message",
+        readLiveState: () => live,
+        tryUsageLimitsCommand: () => false,
+        dispatchSend: async (stillSendable) => {
+          sendableBefore = stillSendable();
+          await pendingDispatch.promise;
+          sendableAfter = stillSendable();
+        },
+      });
+
+      live = makeLiveState(mutation);
+      pendingDispatch.resolve();
+
+      await inFlight;
+      expect(sendableBefore).toBe(true);
+      expect(sendableAfter).toBe(false);
+    },
+  );
+
+  it("checks committed body and live holdsOnlyText before running the /usage-limits local command", async () => {
+    // Body mismatch aborts instead of running /usage-limits.
+    const tryUsageLimitsCommand = vi.fn(
+      (committedText: string, holdsOnlyText: boolean) =>
+        committedText === "/usage-limits" && holdsOnlyText,
+    );
+    const dispatchSend = vi.fn(async () => {});
+
+    expect(
+      await runPromachosDictationAutoSend({
+        target: TARGET,
+        expectedText: "/usage-limits",
+        readLiveState: () => makeLiveState({ currentDraftText: "/usage-limits plus my note" }),
+        tryUsageLimitsCommand,
+        dispatchSend,
+      }),
+    ).toBe("aborted");
+    expect(tryUsageLimitsCommand).not.toHaveBeenCalled();
+    expect(dispatchSend).not.toHaveBeenCalled();
+
+    // Reply or attachment present -> dispatches as an ordinary reply instead of /usage-limits.
+    expect(
+      await runPromachosDictationAutoSend({
+        target: TARGET,
+        expectedText: "/usage-limits",
+        readLiveState: () =>
+          makeLiveState({ currentDraftText: "/usage-limits", holdsOnlyText: false }),
+        tryUsageLimitsCommand,
+        dispatchSend,
+      }),
+    ).toBe("dispatched");
+    expect(tryUsageLimitsCommand).toHaveBeenCalledWith("/usage-limits", false);
+    expect(dispatchSend).toHaveBeenCalledTimes(1);
+
+    // Unchanged /usage-limits with only text -> runs local command and does not dispatch a turn.
+    dispatchSend.mockClear();
+    expect(
+      await runPromachosDictationAutoSend({
+        target: TARGET,
+        expectedText: "/usage-limits",
+        readLiveState: () =>
+          makeLiveState({ currentDraftText: "/usage-limits", holdsOnlyText: true }),
+        tryUsageLimitsCommand,
+        dispatchSend,
+      }),
+    ).toBe("usage-limits");
+    expect(tryUsageLimitsCommand).toHaveBeenLastCalledWith("/usage-limits", true);
+    expect(dispatchSend).not.toHaveBeenCalled();
+  });
+
+  it("invalidates stillSendable permanently across a blur-then-refocus round-trip via the monotonic sendEpoch", async () => {
+    let live = makeLiveState({ sendEpoch: 5 });
+    const pendingDispatch = Promise.withResolvers<void>();
+    let sendableBefore = false;
+    let sendableAfter = true;
+
+    const run = runPromachosDictationAutoSend({
+      target: TARGET,
+      expectedText: "Dictated message",
+      readLiveState: () => live,
+      tryUsageLimitsCommand: () => false,
+      dispatchSend: async (stillSendable) => {
+        sendableBefore = stillSendable();
+        await pendingDispatch.promise;
+        sendableAfter = stillSendable();
+      },
     });
 
     // Blur increments sendEpoch; returning to focus keeps the incremented epoch.
     live = makeLiveState({ screenFocused: false, sendEpoch: 6 });
     live = makeLiveState({ screenFocused: true, sendEpoch: 6 });
-    flush.resolve();
+    pendingDispatch.resolve();
 
-    expect(await run).toBe("aborted");
-    expect(dispatchSend).not.toHaveBeenCalled();
+    await run;
+    expect(sendableBefore).toBe(true);
+    expect(sendableAfter).toBe(false);
   });
 
   it("blocks dictation auto-send when a synchronous pending-image delta arrives before React commits", async () => {
     let pendingNativeImagesSync = 0;
-    const flush = Promise.withResolvers<void>();
-    const dispatchSend = vi.fn(async () => {});
+    const pendingDispatch = Promise.withResolvers<void>();
+    let sendableAfter = true;
 
     const run = runPromachosDictationAutoSend({
       target: TARGET,
       expectedText: "Dictated message",
       readLiveState: () => makeLiveState({ hasPendingNativeImages: pendingNativeImagesSync > 0 }),
-      flushPendingInput: () => flush.promise,
       tryUsageLimitsCommand: () => false,
-      dispatchSend,
+      dispatchSend: async (stillSendable) => {
+        await pendingDispatch.promise;
+        sendableAfter = stillSendable();
+      },
     });
 
     // Simulate native onPasteImagesPending(+1) mutating the ref synchronously before re-render.
     pendingNativeImagesSync = Math.max(0, pendingNativeImagesSync + 1);
-    flush.resolve();
+    pendingDispatch.resolve();
 
-    expect(await run).toBe("aborted");
-    expect(dispatchSend).not.toHaveBeenCalled();
+    await run;
+    expect(sendableAfter).toBe(false);
   });
 
-  it("dispatches as an ordinary reply instead of /usage-limits when a reply or attachment arrives during flush", async () => {
-    let live = makeLiveState({ currentDraftText: "/usage-limits", holdsOnlyText: true });
-    const flush = Promise.withResolvers<void>();
-    const tryUsageLimitsCommand = vi.fn(
-      (flushedText: string, holdsOnlyText: boolean) =>
-        flushedText === "/usage-limits" && holdsOnlyText,
-    );
-    const dispatchSend = vi.fn(async () => {});
-
-    const run = runPromachosDictationAutoSend({
-      target: TARGET,
-      expectedText: "/usage-limits",
-      readLiveState: () => live,
-      flushPendingInput: () => flush.promise,
-      tryUsageLimitsCommand,
-      dispatchSend,
-    });
-
-    // User swipes to select a reply while flush is pending.
-    live = makeLiveState({ currentDraftText: "/usage-limits", holdsOnlyText: false });
-    flush.resolve();
-
-    expect(await run).toBe("dispatched");
-    expect(tryUsageLimitsCommand).toHaveBeenCalledWith("/usage-limits", false);
-    expect(dispatchSend).toHaveBeenCalledTimes(1);
-  });
-
-  it("cancels a held-flush send when the user edits and undoes back to the same text, but allows an unchanged editor acknowledgement", async () => {
-    // 1. Held flush + actual edit ("hello" -> "hello!") + undo ("hello!" -> "hello") -> 0 sends.
+  it("invalidates stillSendable on edit-and-undo via applyPromachosComposerTextChange, but keeps it valid on an unchanged editor acknowledgement", async () => {
+    // 1. In-flight dispatch + actual edit ("hello" -> "hello!") + undo ("hello!" -> "hello") -> invalidates stillSendable.
     let draftText = "hello";
     let sendEpoch = 1;
-    const flushEditUndo = Promise.withResolvers<void>();
-    const dispatchEditUndo = vi.fn(async () => {});
+    const pendingEditUndo = Promise.withResolvers<void>();
+    let sendableAfterEditUndo = true;
 
     const editUndoRun = runPromachosDictationAutoSend({
       target: TARGET,
       expectedText: "hello",
       readLiveState: () => makeLiveState({ currentDraftText: draftText, sendEpoch }),
-      flushPendingInput: () => flushEditUndo.promise,
       tryUsageLimitsCommand: () => false,
-      dispatchSend: dispatchEditUndo,
+      dispatchSend: async (stillSendable) => {
+        await pendingEditUndo.promise;
+        sendableAfterEditUndo = stillSendable();
+      },
     });
 
     applyPromachosComposerTextChange({
@@ -686,24 +720,26 @@ describe("runPromachosDictationAutoSend async handoff", () => {
       },
     });
     expect(draftText).toBe("hello");
-    flushEditUndo.resolve();
+    pendingEditUndo.resolve();
 
-    expect(await editUndoRun).toBe("aborted");
-    expect(dispatchEditUndo).not.toHaveBeenCalled();
+    await editUndoRun;
+    expect(sendableAfterEditUndo).toBe(false);
 
-    // 2. Held flush + unchanged editor acknowledgement ("hello" -> "hello") -> 1 intended send.
+    // 2. In-flight dispatch + unchanged editor acknowledgement ("hello" -> "hello") -> stillSendable stays true.
     let ackText = "hello";
     let ackEpoch = 1;
-    const flushAck = Promise.withResolvers<void>();
-    const dispatchAck = vi.fn(async () => {});
+    const pendingAck = Promise.withResolvers<void>();
+    let sendableAfterAck = false;
 
     const ackRun = runPromachosDictationAutoSend({
       target: TARGET,
       expectedText: "hello",
       readLiveState: () => makeLiveState({ currentDraftText: ackText, sendEpoch: ackEpoch }),
-      flushPendingInput: () => flushAck.promise,
       tryUsageLimitsCommand: () => false,
-      dispatchSend: dispatchAck,
+      dispatchSend: async (stillSendable) => {
+        await pendingAck.promise;
+        sendableAfterAck = stillSendable();
+      },
     });
 
     applyPromachosComposerTextChange({
@@ -718,38 +754,10 @@ describe("runPromachosDictationAutoSend async handoff", () => {
       },
     });
     expect(ackEpoch).toBe(1);
-    flushAck.resolve();
+    pendingAck.resolve();
 
-    expect(await ackRun).toBe("dispatched");
-    expect(dispatchAck).toHaveBeenCalledTimes(1);
-  });
-
-  it("invalidates stillSendable across a held approval decline when focus or draft changes", async () => {
-    let live = makeLiveState({ currentDraftText: "Redirect with voice" });
-    const decline = Promise.withResolvers<void>();
-    let sendableBeforeDecline = false;
-    let sendableAfterDecline = true;
-
-    const run = runPromachosDictationAutoSend({
-      target: TARGET,
-      expectedText: "Redirect with voice",
-      readLiveState: () => live,
-      flushPendingInput: async () => {},
-      tryUsageLimitsCommand: () => false,
-      dispatchSend: async (stillSendable) => {
-        sendableBeforeDecline = stillSendable();
-        await decline.promise;
-        sendableAfterDecline = stillSendable();
-      },
-    });
-
-    await Promise.resolve();
-    live = makeLiveState({ currentDraftText: "Redirect with voice", screenFocused: false });
-    decline.resolve();
-
-    await run;
-    expect(sendableBeforeDecline).toBe(true);
-    expect(sendableAfterDecline).toBe(false);
+    await ackRun;
+    expect(sendableAfterAck).toBe(true);
   });
 });
 
