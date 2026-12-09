@@ -327,8 +327,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             target,
             input,
           );
-          // A task or a workflow step there belongs to its run here, not to a group.
-          if (input.delegatedFrom !== undefined || input.workflowRun !== undefined) return launched;
+          // A workflow step there belongs to its run here, not to a group.
+          if (input.workflowRun !== undefined) return launched;
           // The machine there refuses while its Thread groups is off, and an older one has no such tool.
           return yield* Effect.gen(function* () {
             const { threads, caller } = yield* loadCaller();
@@ -476,7 +476,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               (yield* context.threads.hasReceipt(CommandId.make(`${commandId}:initial-message`))));
           if (alreadyAdmittedRun) {
             if (
-              effectivePurposeIntent === undefined &&
+              (effectivePurposeIntent === undefined ||
+                effectivePurposeIntent.intent.type === "inherit") &&
               existingLaunch?.message?.purposeIntent?.intent.type === "inherit"
             ) {
               effectivePurposeIntent = existingLaunch.message.purposeIntent;

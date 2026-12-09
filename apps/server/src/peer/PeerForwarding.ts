@@ -11,6 +11,7 @@ import {
   isPromachosThread,
   OrchestratorMcpCapabilitiesResult,
   PurposeIntent,
+  type TrackingReference,
 } from "@t3tools/contracts";
 import type { PreviewSnapshotTool } from "../mcp/toolkits/preview/tools.ts";
 import { toolEffect } from "../mcp/McpToolEffects.ts";
@@ -207,6 +208,8 @@ const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
   const requestOwner = yield* Effect.serviceOption(RequestReceipts.McpRequestReceipts);
+  // Preserve the resolved task reference for keyed remote worker launches across turns.
+  const forwardedWorkerReferences = new Map<string, TrackingReference>();
 
   /**
    * The caller's own limits here, which travel with every call it forwards.
@@ -403,8 +406,14 @@ const make = Effect.gen(function* () {
           ? args.purposeIntent.intent.type
           : undefined;
         if (intentType !== "reference") {
-          let resolvedReference = undefined;
+          const workerRefKey =
+            typeof args.clientRequestId === "string"
+              ? `${requestNamespace(scope)}:${environmentId}:${args.clientRequestId}`
+              : undefined;
+          let resolvedReference =
+            workerRefKey === undefined ? undefined : forwardedWorkerReferences.get(workerRefKey);
           if (
+            resolvedReference === undefined &&
             (args.purposeIntent === undefined || intentType === "inherit") &&
             scope.thread !== undefined
           ) {
@@ -419,6 +428,13 @@ const make = Effect.gen(function* () {
             }
           }
           if (resolvedReference !== undefined) {
+            if (workerRefKey !== undefined && !forwardedWorkerReferences.has(workerRefKey)) {
+              if (forwardedWorkerReferences.size >= 1000) {
+                const oldestKey = forwardedWorkerReferences.keys().next().value;
+                if (oldestKey !== undefined) forwardedWorkerReferences.delete(oldestKey);
+              }
+              forwardedWorkerReferences.set(workerRefKey, resolvedReference);
+            }
             ({ environmentId: _target, ...args } = yield* encode({
               ...(params as Record<string, unknown>),
               purposeIntent: {
