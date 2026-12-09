@@ -27,6 +27,9 @@ export type SettingsPath =
   | "/settings/diffs"
   | "/settings/keybindings"
   | "/settings/snap-shot"
+  | "/settings/prism"
+  | "/settings/promachos"
+  | "/settings/spectrum"
   | "/settings/providers"
   | "/settings/tools"
   | "/settings/threads"
@@ -79,6 +82,8 @@ export interface SettingsSearchItem {
   readonly textGeneratorsOnly?: boolean;
   readonly secondary?: boolean;
   readonly requiresThreadAutoSettlement?: boolean;
+  // Fork: entries Chromeria added show the Chromeria feature mark in search results.
+  readonly forkAdded?: boolean;
 }
 
 export interface SettingsSearchAvailability {
@@ -124,6 +129,9 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/labs": msg("Labs"),
   "/settings/about": msg("About"),
   "/settings/voice": msg("Voice"),
+  "/settings/prism": msg("Prism"),
+  "/settings/promachos": msg("Promachos"),
+  "/settings/spectrum": msg("Spectrum"),
   "/settings/archived": msg("Archive"),
 };
 
@@ -160,10 +168,12 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
     paths: [
       "/settings/providers",
       "/settings/tools",
+      "/settings/prism",
+      "/settings/promachos",
+      "/settings/spectrum",
       "/settings/threads",
       "/settings/browser",
       "/settings/devices",
-      "/settings/scheduled-tasks",
     ],
   },
   {
@@ -271,7 +281,7 @@ const SOURCE_CONTROL_HOST_TERMS = sourceControlClients.definitions
   .flatMap((definition) => [definition.label, ...(definition.searchKeywords ?? [])])
   .join(" ");
 
-const SETTINGS_SEARCH_ITEMS = [
+export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "storage-worktree-keep-when",
     targetId: "storage-worktrees",
@@ -290,6 +300,43 @@ const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/maintenance",
     scope: "environment-defaults",
     searchTerms: [msg("storage cleanup run now results report removed kept failed")],
+  },
+  {
+    id: "prism-roles",
+    title: msg("Prism role preferences"),
+    to: "/settings/prism",
+    targetId: "prism-roles",
+    scope: "project-defaults",
+    searchTerms: [msg("model routing worker lane kit effort")],
+    forkAdded: true,
+  },
+  {
+    id: "spectrum-defaults",
+    title: msg("Spectrum defaults"),
+    to: "/settings/spectrum",
+    targetId: "spectrum-defaults",
+    scope: "project-defaults",
+    forkAdded: true,
+    searchTerms: [msg("Color White mode council free relay rounds turns fallback label")],
+  },
+  {
+    id: "promachos-home",
+    title: msg("Promachos home"),
+    to: "/settings/promachos",
+    targetId: "promachos-home",
+    scope: "environment-defaults",
+    searchTerms: [msg("home project persona machine conversations")],
+    environmentOnly: true,
+    forkAdded: true,
+  },
+  {
+    id: "promachos-colors",
+    title: msg("Promachos Colors"),
+    to: "/settings/promachos",
+    targetId: "promachos-colors",
+    scope: "project-defaults",
+    searchTerms: [msg("model provider effort fallback persona")],
+    forkAdded: true,
   },
   {
     id: "storage-worktrees",
@@ -923,11 +970,21 @@ const SETTINGS_SEARCH_ITEMS = [
   {
     id: "provider-update-checks",
     title: msg("Provider update checks"),
-    to: "/settings/maintenance",
+    to: "/settings/providers",
     searchTerms: [
       msg("installed cli versions newer available codex claude cursor grok fx kiro opencode"),
     ],
     scope: "environment-defaults",
+    providerSettingsOnly: true,
+  },
+  {
+    id: "auto-update-providers",
+    title: msg("Update providers automatically"),
+    to: "/settings/providers",
+    scope: "environment-defaults",
+    providerSettingsOnly: true,
+    searchTerms: [msg("automatic provider updates cli install codex claude cursor grok opencode")],
+    forkAdded: true,
   },
   {
     id: "continue-threads-after-server-update",
@@ -1648,6 +1705,9 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/threads": null,
   "/settings/browser": null,
   "/settings/devices": null,
+  "/settings/prism": "project-defaults",
+  "/settings/promachos": "project-defaults",
+  "/settings/spectrum": "project-defaults",
   "/settings/source-control": "environment-defaults",
   "/settings/worktrees": "project-defaults",
   "/settings/connections": "connections",
