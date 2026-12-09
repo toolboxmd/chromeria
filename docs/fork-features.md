@@ -4581,25 +4581,40 @@ sources and reasons.
 ```json
 {
   "id": "dictation-startup",
-  "purpose": "Start dictation without opening an output device or waiting for microphone discovery, reuse the suspended audio context between recordings, and keep an auto-mode tap recording when startup outlasts it. Related upstream PRs: pingdotgg/t3code#37690 and pingdotgg/t3code#42088.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/1142"],
-  "prs": ["https://github.com/toolboxmd/chromeria/pull/1144"],
+  "purpose": "Start dictation without opening an output device or waiting for microphone discovery, reuse the suspended audio context between recordings, keep an auto-mode tap recording when startup outlasts it, preserve active dictation recordings across remote reconnects or stream drops, and hold incoming thread approvals/questions while dictating instead of cancelling or hijacking the composer. Related upstream PRs: pingdotgg/t3code#37690, pingdotgg/t3code#42088, and pingdotgg/t3code#51388.",
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/1142",
+    "https://github.com/toolboxmd/chromeria/issues/1212"
+  ],
+  "prs": [
+    "https://github.com/toolboxmd/chromeria/pull/1144",
+    "https://github.com/toolboxmd/chromeria/pull/1213"
+  ],
   "newFiles": ["apps/web/src/speech/browserMicrophones.test.ts"],
   "upstreamFiles": [
     "apps/web/src/components/chat/AssistantCitationChip.browser.test.tsx",
+    "apps/web/src/components/chat/composerTypingGuard.test.ts",
+    "apps/web/src/components/chat/composerTypingGuard.ts",
+    "apps/web/src/components/chat/useComposerTypingGuard.ts",
     "apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx",
     "apps/web/src/speech/browserMicrophones.ts",
     "apps/web/src/speech/browserPcmCapture.browser.test.ts",
     "apps/web/src/speech/browserPcmCapture.ts",
     "apps/web/src/speech/browserVoiceInput.browser.test.ts",
+    "apps/web/src/speech/browserVoiceInput.ts",
     "apps/web/src/speech/pcmWorklet.test.ts",
     "apps/web/src/speech/pcmWorklet.ts",
     "apps/web/src/speech/useDictationShortcut.browser.test.tsx",
     "apps/web/src/speech/useDictationShortcut.ts",
     "apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx",
-    "apps/web/src/speech/voiceInputSession.ts"
+    "apps/web/src/speech/useEnvironmentSpeechInput.ts",
+    "apps/web/src/speech/voiceInputSession.ts",
+    "packages/client-runtime/src/state/session.test.ts",
+    "packages/client-runtime/src/state/session.ts",
+    "packages/client-runtime/src/voice-input/controller.test.ts",
+    "packages/client-runtime/src/voice-input/controller.ts"
   ],
-  "sharedFiles": [],
+  "sharedFiles": ["apps/web/src/components/chat/ChatComposer.tsx"],
   "keywords": ["chooseRecordingMicrophone", "createBrowserPcmCapture", "useDictationShortcut"]
 }
 ```

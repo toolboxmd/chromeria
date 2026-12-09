@@ -19,8 +19,13 @@ import { HttpClient } from "effect/http";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
+import { isHostCredentialRefusal } from "../connection/errors.ts";
+import {
+  ConnectionBlockedError,
+  type PreparedConnection,
+  type SupervisorConnectionState,
+} from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
-import type { PreparedConnection } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
@@ -58,16 +63,39 @@ const MAX_SESSION_STATE_TIMEOUT_MS = 60_000;
 const SESSION_STATE_RETRY_BASE_MS = 2_000;
 const SESSION_STATE_RETRY_MAX_MS = 60_000;
 
-const isSessionRejectionError = Schema.is(
-  Schema.Union([
-    EnvironmentAuthInvalidError,
-    EnvironmentScopeRequiredError,
-    EnvironmentOperationForbiddenError,
-  ]),
+const isEnvironmentAuthInvalidError = Schema.is(EnvironmentAuthInvalidError);
+const isSessionPermissionError = Schema.is(
+  Schema.Union([EnvironmentScopeRequiredError, EnvironmentOperationForbiddenError]),
 );
 const isSessionResponse = Schema.is(AuthSessionState);
+const isConnectionBlockedError = Schema.is(ConnectionBlockedError);
 const isUndeclaredStatusError = Schema.is(RemoteEnvironmentAuthUndeclaredStatusError);
 const isAuthFetchError = Schema.is(RemoteEnvironmentAuthFetchError);
+
+/**
+ * True only when the host itself refused the credential or scope, never on a network drop
+ * or clock-skew renewal error. Shared by session-scope checks and voice-startup fallbacks.
+ */
+export function isEnvironmentHostRejection(error: unknown): boolean {
+  if (isUndeclaredStatusError(error)) {
+    return error.status === 401 || error.status === 403;
+  }
+  if (isConnectionBlockedError(error)) {
+    return isHostCredentialRefusal(error);
+  }
+  if (isEnvironmentAuthInvalidError(error)) {
+    return error.dpopFailureReason !== "time_window";
+  }
+  // A twice-rejected relay credential arrives wrapping `authenticated: false`; a DPoP renewal
+  // refusal arrives wrapping a server-hop `ConnectionBlockedError`.
+  if (isAuthFetchError(error)) {
+    return (
+      isSessionResponse(error.cause) ||
+      (isConnectionBlockedError(error.cause) && isHostCredentialRefusal(error.cause))
+    );
+  }
+  return isSessionPermissionError(error);
+}
 
 /**
  * True only when the host said no: its session lacks the scope, or it rejected the credential.
@@ -82,13 +110,7 @@ export function sessionDeniesScope(
 }
 
 function isSessionRejection(cause: Cause.Cause<unknown>): boolean {
-  const error = Option.getOrNull(Cause.findErrorOption(cause));
-  if (isUndeclaredStatusError(error)) {
-    return error.status === 401 || error.status === 403;
-  }
-  // A twice-rejected relay credential arrives wrapping the `authenticated: false` response.
-  if (isAuthFetchError(error)) return isSessionResponse(error.cause);
-  return isSessionRejectionError(error);
+  return isEnvironmentHostRejection(Option.getOrNull(Cause.findErrorOption(cause)));
 }
 
 export const fetchEnvironmentSessionState = Effect.fn(
@@ -201,25 +223,63 @@ function makeEnvironmentSessionAtoms<R, E>(
     ),
   );
 
+  const connectionStateAtom = Atom.family((environmentId: EnvironmentId) =>
+    runtime.atom(
+      followStreamInEnvironment(
+        environmentId,
+        Stream.unwrap(
+          EnvironmentSupervisor.EnvironmentSupervisor.pipe(
+            Effect.map((supervisor) => SubscriptionRef.changes(supervisor.state)),
+          ),
+        ),
+      ),
+      { initialValue: null as SupervisorConnectionState | null },
+    ),
+  );
+
+  const blockedHostRefusalAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get): Option.Option<ConnectionBlockedError> => {
+      const state = AsyncResult.getOrElse(get(connectionStateAtom(environmentId)), () => null);
+      return state?.phase === "blocked" &&
+        state.lastFailure !== null &&
+        isConnectionBlockedError(state.lastFailure) &&
+        isHostCredentialRefusal(state.lastFailure)
+        ? Option.some(state.lastFailure)
+        : Option.none();
+    }).pipe(Atom.withLabel(`environment-blocked-host-refusal:${environmentId}`)),
+  );
+
   const sessionStateAtom = Atom.family((environmentId: EnvironmentId) => {
     let consecutiveFailures = 0;
     let backoffConnection: RpcSession | null = null;
     return runtime
       .atom((get) => {
-        const prepared = Option.getOrNull(get(preparedConnectionValueAtom(environmentId)));
+        // A host credential refusal blocks reconnect before any socket opens, so report it
+        // directly instead of hanging behind the missing transport.
+        const blockedRefusal = get(blockedHostRefusalAtom(environmentId));
+        const prepared = Option.isSome(blockedRefusal)
+          ? null
+          : Option.getOrNull(get(preparedConnectionValueAtom(environmentId)));
         // Each established connection fetches anew, and a failure retries while it stays up,
         // so a fetch that failed mid-reconnect cannot outlive the socket that recovered.
-        const connection = AsyncResult.getOrElse(get(transportSessionAtom(environmentId)), () =>
-          Option.none(),
-        );
-        if (prepared === null || Option.isNone(connection)) {
-          return Effect.never;
-        }
-        if (connection.value !== backoffConnection) {
+        const connection = Option.isSome(blockedRefusal)
+          ? Option.none<RpcSession>()
+          : AsyncResult.getOrElse(get(transportSessionAtom(environmentId)), () => Option.none());
+        if (
+          Option.isNone(blockedRefusal) &&
+          Option.isSome(connection) &&
+          connection.value !== backoffConnection
+        ) {
           backoffConnection = connection.value;
           consecutiveFailures = 0;
         }
         return Effect.gen(function* () {
+          if (Option.isSome(blockedRefusal)) {
+            return yield* blockedRefusal.value;
+          }
+          if (prepared === null || Option.isNone(connection)) {
+            return yield* Effect.never;
+          }
           const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
           const remoteAuthorization = yield* Effect.serviceOption(
             RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization,
@@ -230,25 +290,26 @@ function makeEnvironmentSessionAtoms<R, E>(
             prepared,
             signer,
             remoteAuthorization,
-          }).pipe(Effect.provideService(HttpClient.HttpClient, client.value));
-        }).pipe(
-          Effect.tap(() =>
-            Effect.sync(() => {
-              consecutiveFailures = 0;
+          }).pipe(
+            Effect.provideService(HttpClient.HttpClient, client.value),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                consecutiveFailures = 0;
+              }),
+            ),
+            Effect.tapError(() => {
+              const delayMs = Math.min(
+                SESSION_STATE_RETRY_BASE_MS * 2 ** consecutiveFailures,
+                SESSION_STATE_RETRY_MAX_MS,
+              );
+              consecutiveFailures += 1;
+              return Effect.sleep(delayMs).pipe(
+                Effect.andThen(Effect.sync(() => get.refreshSelf())),
+                Effect.forkScoped,
+              );
             }),
-          ),
-          Effect.tapError(() => {
-            const delayMs = Math.min(
-              SESSION_STATE_RETRY_BASE_MS * 2 ** consecutiveFailures,
-              SESSION_STATE_RETRY_MAX_MS,
-            );
-            consecutiveFailures += 1;
-            return Effect.sleep(delayMs).pipe(
-              Effect.andThen(Effect.sync(() => get.refreshSelf())),
-              Effect.forkScoped,
-            );
-          }),
-        );
+          );
+        });
       })
       .pipe(
         Atom.swr({ staleTime: 30_000, revalidateOnMount: true }),
