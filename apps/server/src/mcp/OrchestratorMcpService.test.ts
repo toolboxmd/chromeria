@@ -3044,13 +3044,18 @@ describe("OrchestratorMcpService provider resolution", () => {
           }),
           models: [{ slug: folderModel, name: "Folder Model", isCustom: true, capabilities: null }],
         };
-        const runCase = (outcome: "exact" | "missing" | "aliasOnly" | "warmExact") => {
+        const runCase = (
+          outcome: "exact" | "missing" | "aliasOnly" | "warmExact" | "removedWorktreeScanCwd",
+        ) => {
           let scanCount = 0;
+          let observedScanCwd: string | undefined;
+          const logicalCwd =
+            outcome === "removedWorktreeScanCwd" ? "/work/removed-wt" : workspaceRoot;
           const warmBackup = {
             ...coldEmptyBackup,
             workspaceSnapshots: [
               {
-                cwd: workspaceRoot,
+                cwd: logicalCwd,
                 checkedAt: "2026-10-08T00:00:00Z",
                 slashCommands: [],
                 skills: [],
@@ -3081,12 +3086,18 @@ describe("OrchestratorMcpService provider resolution", () => {
             NodeCrypto.layer,
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               hasReceipt: () => Effect.succeed(false),
-              getThreadRecords: (threadId) =>
-                Effect.succeed(
-                  threadId === parentThreadId
-                    ? parentProjection(commands.length > 0 ? [task] : [])
-                    : childProjection,
-                ),
+              getThreadRecords: (threadId) => {
+                if (threadId !== parentThreadId) return Effect.succeed(childProjection);
+                const projection = parentProjection(commands.length > 0 ? [task] : []);
+                return Effect.succeed(
+                  outcome === "removedWorktreeScanCwd"
+                    ? {
+                        ...projection,
+                        thread: { ...projection.thread, worktreePath: logicalCwd },
+                      }
+                    : projection,
+                );
+              },
               dispatch: (command) =>
                 Effect.sync(() => {
                   commands.push(command);
@@ -3122,38 +3133,41 @@ describe("OrchestratorMcpService provider resolution", () => {
             Layer.mock(ProviderRegistry.ProviderRegistry)({
               getProviders: Effect.sync(() => currentProviders),
               refreshInstance: () => Effect.sync(() => currentProviders),
-              refreshWorkspaceSnapshot: ({ instanceId: targetId, cwd }) =>
+              refreshWorkspaceSnapshot: ({ instanceId: targetId, cwd, scanCwd }) =>
                 Effect.sync(() => {
-                  if (targetId === opencode2 && cwd === workspaceRoot) {
+                  if (targetId === opencode2 && cwd === logicalCwd) {
                     scanCount += 1;
-                    const models =
-                      outcome === "exact"
+                    observedScanCwd = scanCwd;
+                    const foundByPhysicalScan =
+                      outcome === "exact" ||
+                      (outcome === "removedWorktreeScanCwd" && scanCwd === workspaceRoot);
+                    const models = foundByPhysicalScan
+                      ? [
+                          {
+                            slug: folderModel,
+                            name: "Scanned Folder",
+                            isCustom: true,
+                            capabilities: null,
+                          },
+                        ]
+                      : outcome === "aliasOnly"
                         ? [
                             {
-                              slug: folderModel,
-                              name: "Scanned Folder",
+                              slug: "local/other-model",
+                              name: "Aliased Model",
                               isCustom: true,
+                              aliases: [folderModel],
                               capabilities: null,
                             },
                           ]
-                        : outcome === "aliasOnly"
-                          ? [
-                              {
-                                slug: "local/other-model",
-                                name: "Aliased Model",
-                                isCustom: true,
-                                aliases: [folderModel],
-                                capabilities: null,
-                              },
-                            ]
-                          : [];
+                        : [];
                     currentProviders = [
                       exhaustedPrimary,
                       {
                         ...coldEmptyBackup,
                         workspaceSnapshots: [
                           {
-                            cwd: workspaceRoot,
+                            cwd: logicalCwd,
                             checkedAt: "2026-10-08T00:00:00Z",
                             slashCommands: [],
                             skills: [],
@@ -3170,7 +3184,8 @@ describe("OrchestratorMcpService provider resolution", () => {
             adapterRegistryLayer([opencode1, opencode2, opencode3]),
             Layer.mock(ProjectService.ProjectService)({
               getById: () => Effect.succeedSome({ id: projectId, workspaceRoot } as never),
-              workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
+              workspaceScanDirectory: (cwd) =>
+                Effect.succeed(cwd === "/work/removed-wt" ? workspaceRoot : cwd),
             }),
             Layer.mock(GitVcsDriver.GitVcsDriver)({}),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
@@ -3189,6 +3204,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             return {
               modelSelection: (commands[0] as { modelSelection: unknown }).modelSelection,
               scanCount,
+              observedScanCwd,
             };
           }).pipe(
             Effect.provide(
@@ -3203,18 +3219,27 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.deepEqual(yield* runCase("exact"), {
           modelSelection: { instanceId: opencode2, model: folderModel },
           scanCount: 1,
+          observedScanCwd: workspaceRoot,
         });
         assert.deepEqual(yield* runCase("missing"), {
           modelSelection: { instanceId: opencode3, model: folderModel },
           scanCount: 1,
+          observedScanCwd: workspaceRoot,
         });
         assert.deepEqual(yield* runCase("aliasOnly"), {
           modelSelection: { instanceId: opencode3, model: folderModel },
           scanCount: 1,
+          observedScanCwd: workspaceRoot,
         });
         assert.deepEqual(yield* runCase("warmExact"), {
           modelSelection: { instanceId: opencode2, model: folderModel },
           scanCount: 0,
+          observedScanCwd: undefined,
+        });
+        assert.deepEqual(yield* runCase("removedWorktreeScanCwd"), {
+          modelSelection: { instanceId: opencode2, model: folderModel },
+          scanCount: 1,
+          observedScanCwd: workspaceRoot,
         });
       }),
   );

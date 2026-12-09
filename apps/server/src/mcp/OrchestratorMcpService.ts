@@ -1950,15 +1950,24 @@ const make = Effect.gen(function* () {
       resolveProjectSettings(settings, request.projectId, project.value).settings,
       project.value.workspaceRoot,
     ).pipe(Effect.provideService(ProviderRegistry.ProviderRegistry, providerRegistry));
+    const scanCwd = yield* Effect.suspend(() =>
+      projects.workspaceScanDirectory(project.value.workspaceRoot),
+    ).pipe(Effect.catchCause(() => Effect.succeed(project.value.workspaceRoot)));
     const resolved = yield* prism.resolve({
       projectId: request.projectId,
       workspaceRoot: project.value.workspaceRoot,
+      workspaceScanCwd: scanCwd,
       role: request.role,
       lane: request.lane,
       inherited,
       count: request.count,
       validate: (selection) =>
-        Prism.validateLaunchSelection(selection, undefined, project.value.workspaceRoot).pipe(
+        Prism.validateLaunchSelection(
+          selection,
+          undefined,
+          project.value.workspaceRoot,
+          scanCwd,
+        ).pipe(
           Effect.provideService(
             ProviderAdapterRegistry.ProviderAdapterRegistryV2,
             providerAdapters,
@@ -3125,6 +3134,12 @@ const make = Effect.gen(function* () {
             "Delegated tasks require an active run owned by this MCP provider session.",
           );
         const cwd = yield* parentWorkspaceCwd(parent);
+        const scanCwd =
+          cwd === undefined
+            ? undefined
+            : yield* Effect.suspend(() => projects.workspaceScanDirectory(cwd)).pipe(
+                Effect.catchCause(() => Effect.succeed(cwd)),
+              );
         const targets = new Map<
           string,
           Effect.Success<ReturnType<typeof resolveTargetRechecking>>
@@ -3133,6 +3148,7 @@ const make = Effect.gen(function* () {
         const colors = yield* prism.resolve({
           projectId: parent.thread.projectId,
           workspaceRoot: cwd,
+          workspaceScanCwd: scanCwd,
           role,
           lane: input.lane,
           inherited: parent.thread.modelSelection,
@@ -4369,11 +4385,18 @@ const make = Effect.gen(function* () {
               ),
             );
       let runtimeTarget = explicitTarget;
+      const scanCwd =
+        cwd === undefined
+          ? undefined
+          : yield* Effect.suspend(() => projects.workspaceScanDirectory(cwd)).pipe(
+              Effect.catchCause(() => Effect.succeed(cwd)),
+            );
       const target = yield* prism.resolve({
         bare: input.bare !== undefined,
         projectId: parent.thread.projectId,
         targetProjectId: input.projectId,
         workspaceRoot: cwd,
+        workspaceScanCwd: scanCwd,
         role: prismRole,
         lane: input.lane,
         explicit: explicitTarget?.modelSelection,

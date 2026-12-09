@@ -2814,7 +2814,16 @@ describe("PrismService instance fallbacks", () => {
           status: "ready",
           auth: { status: "authenticated" },
         };
-        const runColdWorkspaceCase = (outcome: "exact" | "missing" | "aliasOnly" | "warmExact") => {
+        const runColdWorkspaceCase = (
+          outcome:
+            | "exact"
+            | "missing"
+            | "aliasOnly"
+            | "warmExact"
+            | "exhaustedDuringScan"
+            | "coldGlobalExcludedByFolder"
+            | "unconfiguredRole",
+        ) => {
           let scanCount = 0;
           const warmBackup: ServerProvider = {
             ...coldBackup,
@@ -2836,9 +2845,27 @@ describe("PrismService instance fallbacks", () => {
               },
             ],
           };
+          const coldGlobalMatchBackup: ServerProvider = {
+            ...coldBackup,
+            models: [
+              ...coldBackup.models,
+              {
+                slug: "fable",
+                name: "Global Fable",
+                isCustom: true,
+                capabilities: null,
+              },
+            ],
+          };
+          const initialBackup =
+            outcome === "warmExact"
+              ? warmBackup
+              : outcome === "coldGlobalExcludedByFolder"
+                ? coldGlobalMatchBackup
+                : coldBackup;
           let coldProviders: readonly ServerProvider[] = [
             workspacePrimary,
-            outcome === "warmExact" ? warmBackup : coldBackup,
+            initialBackup,
             launchableCustomBackup,
           ];
           const registryLayer = Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -2849,7 +2876,9 @@ describe("PrismService instance fallbacks", () => {
                 if (targetId === claude2 && cwd === "/repo/active") {
                   scanCount += 1;
                   const scannedModels =
-                    outcome === "exact"
+                    outcome === "exact" ||
+                    outcome === "exhaustedDuringScan" ||
+                    outcome === "unconfiguredRole"
                       ? [
                           ...coldBackup.models,
                           {
@@ -2872,7 +2901,22 @@ describe("PrismService instance fallbacks", () => {
                           ]
                         : coldBackup.models;
                   const scannedBackup: ServerProvider = {
-                    ...coldBackup,
+                    ...initialBackup,
+                    ...(outcome === "exhaustedDuringScan"
+                      ? {
+                          usageLimits: {
+                            checkedAt: "2026-11-26T00:00:00.000Z",
+                            windows: [
+                              {
+                                id: "5h",
+                                kind: "session" as const,
+                                label: "5h",
+                                usedPercent: 100,
+                              },
+                            ],
+                          },
+                        }
+                      : {}),
                     workspaceSnapshots: [
                       {
                         cwd: "/repo/active",
@@ -2891,8 +2935,44 @@ describe("PrismService instance fallbacks", () => {
           const adaptersLayer = Layer.mock(Adapters.ProviderAdapterRegistryV2)({
             list: () => Effect.succeed([claude1, claude2, claude3]),
           });
+          const settingsLayer = Settings.layerTest({
+            providerInstances: claudeProviderInstances,
+            ...(outcome === "unconfiguredRole"
+              ? { defaultModelSelection: { instanceId: claude1, model: "fable" } }
+              : {}),
+            prismRoles:
+              outcome === "unconfiguredRole"
+                ? { planner: { models: [] } }
+                : {
+                    worker: {
+                      lanes: {
+                        ui: [{ instanceId: claude1, model: "fable" }],
+                      },
+                    },
+                  },
+            prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+          });
           return Effect.gen(function* () {
             const service = yield* Prism.PrismService;
+            if (outcome === "unconfiguredRole") {
+              const saved = yield* (yield* Settings.ServerSettingsService).getSettings;
+              const inherited = yield* Prism.projectDefaultSelection(
+                projectId,
+                saved,
+                "/repo/active",
+              ).pipe(Effect.provide(registryLayer));
+              const resolved = yield* service.resolve({
+                projectId,
+                workspaceRoot: "/repo/active",
+                role: "planner",
+                inherited,
+                validate: (selection) =>
+                  Prism.validateLaunchSelection(selection, undefined, "/repo/active").pipe(
+                    Effect.provide(Layer.mergeAll(adaptersLayer, registryLayer)),
+                  ),
+              });
+              return { modelSelection: resolved.modelSelection, scanCount };
+            }
             const resolved = yield* service.resolve({
               projectId,
               workspaceRoot: "/repo/active",
@@ -2906,23 +2986,10 @@ describe("PrismService instance fallbacks", () => {
             return { modelSelection: resolved.modelSelection, scanCount };
           }).pipe(
             Effect.provide(
-              Prism.layer.pipe(
-                Layer.provide(
-                  Layer.mergeAll(
-                    Database.layerMemory,
-                    registryLayer,
-                    Settings.layerTest({
-                      providerInstances: claudeProviderInstances,
-                      prismRoles: {
-                        worker: {
-                          lanes: {
-                            ui: [{ instanceId: claude1, model: "fable" }],
-                          },
-                        },
-                      },
-                      prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
-                    }),
-                  ),
+              Layer.mergeAll(
+                settingsLayer,
+                Prism.layer.pipe(
+                  Layer.provide(Layer.mergeAll(Database.layerMemory, registryLayer, settingsLayer)),
                 ),
               ),
             ),
@@ -2943,6 +3010,18 @@ describe("PrismService instance fallbacks", () => {
         assert.deepStrictEqual(yield* runColdWorkspaceCase("warmExact"), {
           modelSelection: { instanceId: claude2, model: "fable" },
           scanCount: 0,
+        });
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("exhaustedDuringScan"), {
+          modelSelection: { instanceId: claude3, model: "fable" },
+          scanCount: 1,
+        });
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("coldGlobalExcludedByFolder"), {
+          modelSelection: { instanceId: claude3, model: "fable" },
+          scanCount: 1,
+        });
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("unconfiguredRole"), {
+          modelSelection: { instanceId: claude2, model: "fable" },
+          scanCount: 1,
         });
       }),
   );

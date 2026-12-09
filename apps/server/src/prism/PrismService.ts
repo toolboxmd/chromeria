@@ -52,6 +52,24 @@ export const projectDefaultSelection = Effect.fn("Prism.projectDefaultSelection"
   workspaceRoot?: string,
 ) {
   const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+  const defaultSelection = settings.defaultModelSelection;
+  if (defaultSelection !== null && defaultSelection !== undefined) {
+    const driverForInstance = (instanceId: ProviderInstanceId) =>
+      providers.find((entry) => entry.instanceId === instanceId)?.driver ??
+      settings.providerInstances[instanceId]?.driver ??
+      (isProviderDriverKind(instanceId) ? instanceId : undefined);
+    const defaultDriver = driverForInstance(defaultSelection.instanceId);
+    const hasInstanceFallbacks =
+      defaultDriver !== undefined &&
+      resolveFallbackInstanceChain(
+        defaultSelection.instanceId,
+        settings.prismInstanceFallbacks,
+        (targetId) => driverForInstance(targetId) === defaultDriver,
+      ).length > 0;
+    if (hasInstanceFallbacks) {
+      return defaultSelection;
+    }
+  }
   return (
     resolveNewThreadModelSelection({
       defaultSelection: settings.defaultModelSelection,
@@ -89,13 +107,18 @@ function scanWorkspaceSnapshot(
   registry: ProviderRegistry.ProviderRegistry["Service"],
   instanceId: ProviderInstanceId,
   cwd: string,
+  scanCwd?: string,
 ): Effect.Effect<ReadonlyArray<ServerProvider> | undefined> {
   if (typeof registry.refreshWorkspaceSnapshot !== "function") {
     return Effect.undefined;
   }
-  return Effect.suspend(() => registry.refreshWorkspaceSnapshot({ instanceId, cwd })).pipe(
-    Effect.catchCause(() => Effect.undefined),
-  );
+  return Effect.suspend(() =>
+    registry.refreshWorkspaceSnapshot({
+      instanceId,
+      cwd,
+      ...(scanCwd !== undefined ? { scanCwd } : {}),
+    }),
+  ).pipe(Effect.catchCause(() => Effect.undefined));
 }
 
 function findProviderModel(
@@ -131,6 +154,7 @@ export const validateLaunchSelection = Effect.fn("Prism.validateLaunchSelection"
   selection: ModelSelection,
   bare?: boolean,
   workspaceRoot?: string,
+  workspaceScanCwd?: string,
 ) {
   const adapters = yield* ProviderAdapterRegistryV2;
   if (!(yield* adapters.list()).includes(selection.instanceId))
@@ -177,17 +201,26 @@ export const validateLaunchSelection = Effect.fn("Prism.validateLaunchSelection"
       code: "provider_unavailable",
       message: `Provider ${selection.instanceId} is unavailable for launch.`,
     });
-  let model = findProviderModel(provider, selection.model);
-  if (!model && isColdWorkspaceCatalog(rawProvider, workspaceRoot)) {
-    const scanned = yield* scanWorkspaceSnapshot(registry, selection.instanceId, workspaceRoot);
+  if (isColdWorkspaceCatalog(rawProvider, workspaceRoot)) {
+    const scanned = yield* scanWorkspaceSnapshot(
+      registry,
+      selection.instanceId,
+      workspaceRoot,
+      workspaceScanCwd,
+    );
     if (scanned !== undefined) {
       rawProvider =
         scanned.find((candidate) => candidate.instanceId === selection.instanceId) ?? rawProvider;
       provider =
         rawProvider === undefined ? undefined : withWorkspaceCatalog(rawProvider, workspaceRoot);
-      model = findProviderModel(provider, selection.model);
+      if (!isProviderLaunchEligible(provider))
+        return yield* new OrchestratorMcpFailure({
+          code: "provider_unavailable",
+          message: `Provider ${selection.instanceId} is unavailable for launch.`,
+        });
     }
   }
+  const model = findProviderModel(provider, selection.model);
   if (!model)
     return yield* new OrchestratorMcpFailure({
       code: "model_unavailable",
@@ -255,6 +288,8 @@ export class PrismService extends Context.Service<
       readonly targetProjectId?: ProjectId | undefined;
       /** Active workspace root used to project workspace-scoped provider catalogs. */
       readonly workspaceRoot?: string | undefined;
+      /** Physical directory to scan when `workspaceRoot` is a logical cache key (e.g. a removed managed worktree). */
+      readonly workspaceScanCwd?: string | undefined;
       readonly role: PrismRole;
       readonly lane?: PrismLane | undefined;
       readonly explicit?: ModelSelection | undefined;
@@ -417,8 +452,26 @@ const make = Effect.gen(function* () {
             f,
           ),
       );
+      const projectSettings = resolveProjectSettings(saved, input.projectId).settings;
+      const projectFallback =
+        preferences.length === 0 &&
+        input.inherited !== undefined &&
+        projectSettings.defaultModelSelection !== null &&
+        projectSettings.fallbackModelSelection !== null &&
+        prismSelectionKey(input.inherited) ===
+          prismSelectionKey(projectSettings.defaultModelSelection) &&
+        prismSelectionKey(projectSettings.fallbackModelSelection) !==
+          prismSelectionKey(input.inherited)
+          ? projectSettings.fallbackModelSelection
+          : undefined;
       const candidates =
-        preferences.length > 0 ? preferences : input.inherited ? [input.inherited] : [];
+        preferences.length > 0
+          ? preferences
+          : input.inherited
+            ? projectFallback !== undefined
+              ? [input.inherited, projectFallback]
+              : [input.inherited]
+            : [];
       const count = Math.max(1, input.count ?? 1);
       const started: Array<ModelSelection> = [];
       const startedKeys = new Set<string>();
@@ -530,21 +583,62 @@ const make = Effect.gen(function* () {
             skip(attempt, "provider is unavailable");
             continue;
           }
-          let model = findProviderModel(provider, attempt.model, { exactSlugOnly });
-          if (!model && !rechecking && isColdWorkspaceCatalog(rawProvider, input.workspaceRoot)) {
+          if (!rechecking && isColdWorkspaceCatalog(rawProvider, input.workspaceRoot)) {
             const scanned = yield* scanWorkspaceSnapshot(
               registry,
               attempt.instanceId,
               input.workspaceRoot,
+              input.workspaceScanCwd,
             );
             if (scanned !== undefined) {
               rawProviders = scanned;
-              rawProvider =
-                rawProviders.find((p) => p.instanceId === attempt.instanceId) ?? rawProvider;
-              provider = projectProvider(rawProvider) ?? provider;
-              model = findProviderModel(provider, attempt.model, { exactSlugOnly });
+              const scannedRawProvider = rawProviders.find(
+                (p) => p.instanceId === attempt.instanceId,
+              );
+              if (scannedRawProvider === undefined) {
+                skip(attempt, "provider is not configured");
+                continue;
+              }
+              if (scannedRawProvider !== rawProvider) {
+                rawProvider = scannedRawProvider;
+                provider = projectProvider(rawProvider) ?? provider;
+                if (!provider.enabled) {
+                  skip(attempt, "provider is disabled");
+                  continue;
+                }
+                if (!isProviderLaunchEligible(provider)) {
+                  skip(attempt, "provider is unavailable");
+                  continue;
+                }
+                const scannedBlock = usageBlock(
+                  provider,
+                  failures,
+                  now,
+                  attempt.model,
+                  exactSlugOnly,
+                );
+                if (scannedBlock !== undefined) {
+                  const mayUseCredits =
+                    findProviderModel(provider, attempt.model, { exactSlugOnly }) !== undefined;
+                  const credits: CodexCreditAdmission = mayUseCredits
+                    ? (creditAdmissions.get(rawProvider) ??
+                      (yield* codexCreditAdmission(provider, now, settings.getSettings, failures)))
+                    : { admitted: false };
+                  if (mayUseCredits) creditAdmissions.set(rawProvider, credits);
+                  if (!credits.admitted) {
+                    skip(
+                      attempt,
+                      credits.reason
+                        ? `${scannedBlock}; credits cannot cover it: ${credits.reason}`
+                        : scannedBlock,
+                    );
+                    continue;
+                  }
+                }
+              }
             }
           }
+          const model = findProviderModel(provider, attempt.model, { exactSlugOnly });
           if (!model && !rechecking && (preferences.length > 0 || provider.models.length > 0)) {
             skip(attempt, "model is not advertised by the provider");
             continue;
