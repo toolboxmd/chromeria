@@ -189,6 +189,10 @@ it("preserves a workspace-only project default and fails over through workspace-
   // ModelPicker projects the same workspace catalog so the selected workspace-only backup has
   // a matching row and exposes its effort descriptor for editing.
   const effectiveConfig = withWorkspaceCatalogConfig(config, "/repo/ws");
+  // Reference stability for modelOptionsCache: same reference on repeated calls and when no
+  // workspace snapshot matches.
+  expect(withWorkspaceCatalogConfig(config, "/repo/ws")).toBe(effectiveConfig);
+  expect(withWorkspaceCatalogConfig(config, "/repo/unlisted")).toBe(config);
   const options = buildModelOptions(effectiveConfig, selection, ProjectId.make("project"));
   const current = findModelOption(effectiveConfig, options, selection);
   expect(current).not.toBeNull();

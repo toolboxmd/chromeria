@@ -2960,6 +2960,11 @@ describe("OrchestratorMcpService provider resolution", () => {
           }),
           Layer.mock(GitVcsDriver.GitVcsDriver)({
             listWorktreePaths: () => Effect.succeed([workspaceRoot, worktreeRoot]),
+            resolveCommit: () =>
+              Effect.succeed({ commitSha: "abc1234", branch: "feat/wt" } as never),
+          }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+            isNonGitProject: () => Effect.succeed(false),
           }),
           Layer.mock(SecretRequests.SecretRequests)({}),
           Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -2978,7 +2983,30 @@ describe("OrchestratorMcpService provider resolution", () => {
             instanceId: opencode2,
             model: rootOnlyModel,
           });
-        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+
+          // When isolation: "worktree" is also set, dispatch creates the worktree from the parent's
+          // checkout (/work/uni-feature), so routing must NOT use the root-only catalog on opencode2.
+          yield* service.delegateTask(scope, {
+            task: "Review in isolated worktree.",
+            prismRole: "reviewer",
+            isolation: "worktree",
+            workspaceStrategy: { type: "root" },
+            mode: "async",
+            clientRequestId: "isolation-worktree-overrides-root-strategy",
+          });
+          assert.deepEqual((commands[1] as { modelSelection: unknown }).modelSelection, {
+            instanceId: opencode3,
+            model: rootOnlyModel,
+          });
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(
+              Layer.provide(Database.layerMemory),
+              Layer.provide(Layer.mock(BareLaunch.BareLaunch)({})),
+              Layer.provide(dependencies),
+            ),
+          ),
+        );
       }),
   );
 

@@ -496,8 +496,19 @@ const make = Effect.gen(function* () {
             skip(attempt, "provider is unavailable");
             continue;
           }
+          const coldWorkspaceCatalog =
+            input.workspaceRoot !== undefined &&
+            input.validate !== undefined &&
+            provider.workspaceSnapshots?.some(
+              (snapshot) => snapshot.cwd === input.workspaceRoot,
+            ) !== true;
           const model = findProviderModel(provider, attempt.model, { exactSlugOnly });
-          if (!model && !rechecking && (preferences.length > 0 || provider.models.length > 0)) {
+          if (
+            !model &&
+            !rechecking &&
+            !coldWorkspaceCatalog &&
+            (preferences.length > 0 || provider.models.length > 0)
+          ) {
             skip(attempt, "model is not advertised by the provider");
             continue;
           }

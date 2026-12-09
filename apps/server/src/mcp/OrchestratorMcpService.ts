@@ -4330,9 +4330,11 @@ const make = Effect.gen(function* () {
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
       // The child runs its destination checkout's folder config, so that checkout's models decide.
       const cwd =
-        input.workspaceStrategy?.type === "existing_worktree"
+        input.isolation !== "worktree" && input.workspaceStrategy?.type === "existing_worktree"
           ? input.workspaceStrategy.worktreePath
-          : input.workspaceStrategy?.type === "root" && destination !== undefined
+          : input.isolation !== "worktree" &&
+              input.workspaceStrategy?.type === "root" &&
+              destination !== undefined
             ? destination.workspaceRoot
             : crossProject === undefined
               ? yield* parentWorkspaceCwd(parent)

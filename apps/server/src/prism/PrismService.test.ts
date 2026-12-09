@@ -2797,6 +2797,91 @@ describe("PrismService instance fallbacks", () => {
           instanceId: claude3,
           model: "fable",
         });
+
+        // Case 10: cold workspace catalog on healthy backup B allows input.validate to scan
+        // workspaceRoot; B wins if scan finds exact "fable", C wins if scan does not.
+        const coldBackup: ServerProvider = {
+          ...p2,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+        };
+        const runColdWorkspaceCase = (foundExact: boolean) => {
+          let coldProviders: readonly ServerProvider[] = [
+            workspacePrimary,
+            coldBackup,
+            exactCustomBackup,
+          ];
+          return Effect.gen(function* () {
+            const service = yield* Prism.PrismService;
+            return yield* service.resolve({
+              projectId,
+              workspaceRoot: "/repo/active",
+              role: "worker",
+              lane: "ui",
+              validate: (selection) => {
+                if (selection.instanceId === claude2) {
+                  const scannedBackup: ServerProvider = {
+                    ...coldBackup,
+                    workspaceSnapshots: [
+                      {
+                        cwd: "/repo/active",
+                        checkedAt: "2026-11-26T00:00:00.000Z",
+                        slashCommands: [],
+                        skills: [],
+                        models: foundExact
+                          ? [
+                              ...coldBackup.models,
+                              {
+                                slug: "fable",
+                                name: "Scanned Fable",
+                                isCustom: true,
+                                capabilities: null,
+                              },
+                            ]
+                          : coldBackup.models,
+                      },
+                    ],
+                  };
+                  coldProviders = [workspacePrimary, scannedBackup, exactCustomBackup];
+                }
+                return Effect.succeed(selection);
+              },
+            });
+          }).pipe(
+            Effect.provide(
+              Prism.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    Database.layerMemory,
+                    Layer.mock(ProviderRegistry.ProviderRegistry)({
+                      getProviders: Effect.sync(() => coldProviders),
+                    }),
+                    Settings.layerTest({
+                      providerInstances: claudeProviderInstances,
+                      prismRoles: {
+                        worker: {
+                          lanes: {
+                            ui: [{ instanceId: claude1, model: "fable" }],
+                          },
+                        },
+                      },
+                      prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          );
+        };
+        assert.deepStrictEqual((yield* runColdWorkspaceCase(true)).modelSelection, {
+          instanceId: claude2,
+          model: "fable",
+        });
+        assert.deepStrictEqual((yield* runColdWorkspaceCase(false)).modelSelection, {
+          instanceId: claude3,
+          model: "fable",
+        });
       }),
   );
 });
