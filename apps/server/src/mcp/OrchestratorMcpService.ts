@@ -4307,17 +4307,18 @@ const make = Effect.gen(function* () {
         input.projectId !== undefined && input.projectId !== parent.thread.projectId
           ? yield* requireProject(input.projectId)
           : undefined;
-      if (input.projectId !== undefined || input.workspaceStrategy !== undefined) {
-        const destination = crossProject ?? (yield* requireProject(parent.thread.projectId));
-        if (input.workspaceStrategy?.type === "existing_worktree") {
-          yield* assertProjectWorktree(
-            destination.workspaceRoot,
-            input.workspaceStrategy.worktreePath,
-          ).pipe(
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
-            Effect.provideService(GitVcsDriver.GitVcsDriver, gitDriver),
-          );
-        }
+      const destination =
+        input.projectId !== undefined || input.workspaceStrategy !== undefined
+          ? (crossProject ?? (yield* requireProject(parent.thread.projectId)))
+          : undefined;
+      if (destination !== undefined && input.workspaceStrategy?.type === "existing_worktree") {
+        yield* assertProjectWorktree(
+          destination.workspaceRoot,
+          input.workspaceStrategy.worktreePath,
+        ).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(GitVcsDriver.GitVcsDriver, gitDriver),
+        );
       }
       const providers = yield* loadProviders;
       const key = yield* requestKey(input.clientRequestId);
@@ -4331,9 +4332,11 @@ const make = Effect.gen(function* () {
       const cwd =
         input.workspaceStrategy?.type === "existing_worktree"
           ? input.workspaceStrategy.worktreePath
-          : crossProject === undefined
-            ? yield* parentWorkspaceCwd(parent)
-            : crossProject.workspaceRoot;
+          : input.workspaceStrategy?.type === "root" && destination !== undefined
+            ? destination.workspaceRoot
+            : crossProject === undefined
+              ? yield* parentWorkspaceCwd(parent)
+              : crossProject.workspaceRoot;
       const prismRole =
         input.prismRole === undefined
           ? Prism.delegatedPrismRole(input.role)

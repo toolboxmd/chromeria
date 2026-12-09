@@ -32,6 +32,12 @@ vi.mock("./threads.ts", () => ({
 }));
 
 import {
+  buildModelOptions,
+  findModelOption,
+  optionDescriptors,
+  withWorkspaceCatalogConfig,
+} from "../features/modelPicker/modelOptions.ts";
+import {
   beginNewChatFromPullRequest,
   defaultNewThreadModel,
   newChatDraftAtom,
@@ -130,7 +136,27 @@ it("preserves a workspace-only project default and fails over through workspace-
             checkedAt: "2026-12-09T00:00:00.000Z",
             slashCommands: [],
             skills: [],
-            models: [{ slug: "ws-only", name: "WS Only", isCustom: true, capabilities: null }],
+            models: [
+              {
+                slug: "ws-only",
+                name: "WS Only",
+                isCustom: true,
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      id: "effort",
+                      label: "Effort",
+                      type: "select",
+                      defaultValue: "medium",
+                      options: [
+                        { id: "medium", label: "Medium" },
+                        { id: "high", label: "High" },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
           },
         ],
       },
@@ -154,8 +180,19 @@ it("preserves a workspace-only project default and fails over through workspace-
     scripts: [],
   } as never;
 
-  expect(defaultNewThreadModel(config, project)).toEqual({
+  const selection = defaultNewThreadModel(config, project);
+  expect(selection).toEqual({
     instanceId: "claude-2",
     model: "ws-only",
   });
+
+  // ModelPicker projects the same workspace catalog so the selected workspace-only backup has
+  // a matching row and exposes its effort descriptor for editing.
+  const effectiveConfig = withWorkspaceCatalogConfig(config, "/repo/ws");
+  const options = buildModelOptions(effectiveConfig, selection, ProjectId.make("project"));
+  const current = findModelOption(effectiveConfig, options, selection);
+  expect(current).not.toBeNull();
+  expect(optionDescriptors(current, selection).map((descriptor) => descriptor.id)).toEqual([
+    "effort",
+  ]);
 });

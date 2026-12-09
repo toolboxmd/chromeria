@@ -36,6 +36,23 @@ export type ProviderGroup = {
 
 type Provider = ServerConfig["providers"][number];
 
+/** Projects each provider's workspace-scoped catalog for `workspaceRoot` when available. */
+export function withWorkspaceCatalogConfig(
+  config: ServerConfig | null,
+  workspaceRoot: string | null | undefined,
+): ServerConfig | null {
+  if (config === null || !workspaceRoot) return config;
+  return {
+    ...config,
+    providers: config.providers.map((provider) => {
+      const models = provider.workspaceSnapshots?.find(
+        (snapshot) => snapshot.cwd === workspaceRoot,
+      )?.models;
+      return models === undefined ? provider : { ...provider, models };
+    }),
+  };
+}
+
 /** A saved selection can name a model by an alias, such as Antigravity's default. */
 function findSelectedModel(provider: Provider | undefined, model: string) {
   return (
