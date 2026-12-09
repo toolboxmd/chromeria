@@ -77,6 +77,20 @@ function findProviderModel(
   );
 }
 
+function isProviderLaunchEligible(
+  provider: ServerProvider | undefined,
+): provider is ServerProvider {
+  return (
+    provider !== undefined &&
+    provider.enabled &&
+    provider.installed &&
+    isProviderAvailable(provider) &&
+    provider.status !== "error" &&
+    provider.status !== "disabled" &&
+    provider.auth.status !== "unauthenticated"
+  );
+}
+
 /** Native launch callers validate adapter admission before creating a thread/run. */
 export const validateLaunchSelection = Effect.fn("Prism.validateLaunchSelection")(function* (
   selection: ModelSelection,
@@ -109,24 +123,16 @@ export const validateLaunchSelection = Effect.fn("Prism.validateLaunchSelection"
       });
   }
   const registry = yield* ProviderRegistry.ProviderRegistry;
-  const eligible = (provider: ServerProvider | undefined) =>
-    provider !== undefined &&
-    provider.enabled &&
-    provider.installed &&
-    isProviderAvailable(provider) &&
-    provider.status !== "error" &&
-    provider.status !== "disabled" &&
-    provider.auth.status !== "unauthenticated";
   let provider = (yield* registry.getProviders).find(
     (candidate) => candidate.instanceId === selection.instanceId,
   );
   // An unattended caller can retain a stale unavailable snapshot after a provider is repaired.
-  if (!eligible(provider)) {
+  if (!isProviderLaunchEligible(provider)) {
     provider = (yield* registry.refreshInstance(selection.instanceId)).find(
       (candidate) => candidate.instanceId === selection.instanceId,
     );
   }
-  if (!provider || !eligible(provider))
+  if (!isProviderLaunchEligible(provider))
     return yield* new OrchestratorMcpFailure({
       code: "provider_unavailable",
       message: `Provider ${selection.instanceId} is unavailable for launch.`,
@@ -361,8 +367,8 @@ const make = Effect.gen(function* () {
       const started: Array<ModelSelection> = [];
       const startedKeys = new Set<string>();
       const skipped: Array<string> = [];
-      // One credit decision per instance for this call; nothing outlives it.
-      const creditAdmissions = new Map<string, CodexCreditAdmission>();
+      // One credit decision per provider snapshot for this call; nothing outlives it.
+      const creditAdmissions = new Map<ServerProvider, CodexCreditAdmission>();
       const skip = (candidate: ModelSelection, reason: string) =>
         skipped.push(`${candidate.instanceId}/${candidate.model}: ${reason}`);
       const enablementProjectId = input.targetProjectId ?? input.projectId;
@@ -444,10 +450,10 @@ const make = Effect.gen(function* () {
               provider.availability !== "unavailable" &&
               findProviderModel(provider, attempt.model, { exactSlugOnly }) !== undefined;
             const credits: CodexCreditAdmission = mayUseCredits
-              ? (creditAdmissions.get(attempt.instanceId) ??
+              ? (creditAdmissions.get(provider) ??
                 (yield* codexCreditAdmission(provider, now, settings.getSettings, failures)))
               : { admitted: false };
-            if (mayUseCredits) creditAdmissions.set(attempt.instanceId, credits);
+            if (mayUseCredits) creditAdmissions.set(provider, credits);
             if (!credits.admitted) {
               skip(
                 attempt,
@@ -525,6 +531,10 @@ const make = Effect.gen(function* () {
             continue;
           }
           if (refreshedProvider !== undefined && refreshedProvider !== provider) {
+            if (!isProviderLaunchEligible(refreshedProvider)) {
+              skip(attempt, "provider is unavailable");
+              continue;
+            }
             const refreshedBlock = usageBlock(
               refreshedProvider,
               failures,
@@ -533,10 +543,9 @@ const make = Effect.gen(function* () {
               exactSlugOnly,
             );
             if (refreshedBlock !== undefined) {
-              const mayUseCredits =
-                refreshedProvider.availability !== "unavailable" && advertisedModel !== undefined;
+              const mayUseCredits = advertisedModel !== undefined;
               const credits: CodexCreditAdmission = mayUseCredits
-                ? (creditAdmissions.get(refreshedProvider.instanceId) ??
+                ? (creditAdmissions.get(refreshedProvider) ??
                   (yield* codexCreditAdmission(
                     refreshedProvider,
                     now,
@@ -544,7 +553,7 @@ const make = Effect.gen(function* () {
                     failures,
                   )))
                 : { admitted: false };
-              if (mayUseCredits) creditAdmissions.set(refreshedProvider.instanceId, credits);
+              if (mayUseCredits) creditAdmissions.set(refreshedProvider, credits);
               if (!credits.admitted) {
                 skip(
                   attempt,

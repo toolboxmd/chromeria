@@ -2364,6 +2364,9 @@ describe("PrismService instance fallbacks", () => {
           // Case 3: refreshed B advertises exact "fable" but reports an exhausted 100% window -> skip B.
           const healthyExactBackup: ServerProvider = {
             ...p2,
+            installed: true,
+            status: "ready",
+            auth: { status: "authenticated" },
             models: [
               ...p2.models,
               {
@@ -2464,6 +2467,25 @@ describe("PrismService instance fallbacks", () => {
             instanceId: claude3,
             model: "fable",
           });
+
+          // Case 7: unavailable backup recovers during validate, then a concurrent failed probe
+          // publishes status: "error" before post-validation read -> skip B, select C.
+          dynamicProviders = [customPrimary, staleUnavailableBackup, exactCustomBackup];
+          const concurrentProbeError = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, availableErrorBackup, exactCustomBackup];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(concurrentProbeError.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
         }).pipe(
           Effect.provide(
             Prism.layer.pipe(
@@ -2489,6 +2511,121 @@ describe("PrismService instance fallbacks", () => {
             ),
           ),
         );
+
+        // Case 8: Codex backup B initially has spent weekly window + spendable credits +
+        // status: "error"; validation refreshes B to ready with spent weekly window AND 100%
+        // individual monthly cap -> re-evaluates credit admission on refreshed snapshot and skips to C.
+        yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+        const codex2 = ProviderInstanceId.make("codex-2");
+        const codex3 = ProviderInstanceId.make("codex-3");
+        const weeklyWindow = {
+          id: "weekly",
+          kind: "weekly" as const,
+          label: "Weekly",
+          usedPercent: 100,
+          resetsAt: "2026-12-01T00:00:00Z",
+        };
+        const codex1Exhausted: ServerProvider = {
+          ...(yield* provider),
+          usageLimits: { checkedAt: "2026-11-26T00:00:00Z", windows: [weeklyWindow] },
+        };
+        const codex2ErrorWithWeekly: ServerProvider = {
+          ...(yield* provider),
+          instanceId: codex2,
+          installed: true,
+          status: "error",
+          auth: { status: "authenticated" },
+          usageLimits: { checkedAt: "2026-11-26T00:00:00Z", windows: [weeklyWindow] },
+        };
+        const codex2RefreshedMonthlySpent: ServerProvider = {
+          ...codex2ErrorWithWeekly,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+          usageLimits: {
+            checkedAt: "2026-11-26T00:00:00Z",
+            windows: [
+              weeklyWindow,
+              {
+                ...weeklyWindow,
+                id: "individual",
+                kind: "monthly",
+                label: "Monthly credit limit",
+              },
+            ],
+          },
+        };
+        const codex3Healthy: ServerProvider = {
+          ...(yield* provider),
+          instanceId: codex3,
+        };
+        let codexProviders: readonly ServerProvider[] = [
+          codex1Exhausted,
+          codex2ErrorWithWeekly,
+          codex3Healthy,
+        ];
+        const codexRefreshedResult = yield* Effect.gen(function* () {
+          yield* registerCodexCreditRead(
+            codex2,
+            Effect.succeed({
+              route: "native",
+              rateLimits: {
+                secondary: { usedPercent: 100, resetsAt: 1_796_083_200 },
+                credits: { hasCredits: true, unlimited: false, balance: "50" },
+              },
+            } satisfies CodexAccountLimits),
+          );
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({
+            projectId,
+            role: "reviewer",
+            validate: (selection) => {
+              if (selection.instanceId === codex2) {
+                codexProviders = [codex1Exhausted, codex2RefreshedMonthlySpent, codex3Healthy];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Database.layerMemory,
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({
+                    getProviders: Effect.sync(() => codexProviders),
+                  }),
+                  Settings.layerTest({
+                    providerInstances: {
+                      [instanceId]: {
+                        driver: ProviderDriverKind.make("codex"),
+                        enabled: true,
+                        config: {},
+                      },
+                      [codex2]: {
+                        driver: ProviderDriverKind.make("codex"),
+                        enabled: true,
+                        config: {},
+                      },
+                      [codex3]: {
+                        driver: ProviderDriverKind.make("codex"),
+                        enabled: true,
+                        config: {},
+                      },
+                    },
+                    prismRoles: {
+                      reviewer: { models: [{ instanceId, model: "configured" }] },
+                    },
+                    prismUseCredits: { [codex2]: true },
+                    prismInstanceFallbacks: { [instanceId]: [codex2, codex3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+          Effect.provideService(CodexCreditReads, new Map()),
+        );
+        assert.strictEqual(codexRefreshedResult.modelSelection.instanceId, codex3);
       }),
   );
 });
