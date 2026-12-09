@@ -788,8 +788,7 @@ export const layerWithOptions = (
                 const frozenCeiling =
                   frozenAuthority?.ceiling ??
                   (Option.isSome(peerAuthority)
-                    ? ((yield* peerAuthority.value.legacyCeiling(threadId).pipe(Effect.orDie)) ??
-                      (yield* peerAuthority.value.ownerCeiling(threadId).pipe(Effect.orDie)))
+                    ? yield* peerAuthority.value.legacyCeiling(threadId).pipe(Effect.orDie)
                     : undefined);
                 const browserToolsAvailable =
                   accessSettings.browser &&

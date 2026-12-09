@@ -3739,6 +3739,350 @@ it.live(
 );
 
 it.live(
+  "#1217: owner-run device access preserves grants, created-work, onward, captured scopes, and replacement matching",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* makeNode(
+          descriptorOf("dev-1217-gates-b", "B", { peerAuthority: 1 }),
+          "disk",
+          { productionKernel: true, attachmentRequests: true, deviceOwner: true },
+        );
+        const a = yield* makeNode(descriptorOf("dev-1217-gates-a", "A", { peerAuthority: 1 }));
+        const c = yield* makeNode(descriptorOf("dev-1217-gates-c", "C", { peerAuthority: 1 }));
+        yield* linkTo(a.links, b, "full-access");
+        yield* linkTo(b.links, c, "full-access");
+        const parent = ThreadId.make("dev-1217-gates-parent");
+        const unrelated = ThreadId.make("dev-1217-gates-unrelated");
+        yield* seedParent(a, parent);
+        yield* seedParent(b, unrelated);
+
+        const launch = yield* nativeCall(a, parent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Launched device target",
+          message: "Run 1",
+          clientRequestId: "dev-1217-gates-launch",
+        });
+        expect(launch.isError, json(launch.content)).not.toBe(true);
+        const target = (yield* decodeLaunchReceipt(launch.structuredContent)).threadId;
+
+        const delegated = yield* nativeCall(a, parent, "delegate_task", {
+          task: "Separate delegated child",
+          mode: "async",
+          target: {
+            environmentId: b.environmentId,
+            projectId: b.project.id,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          clientRequestId: "dev-1217-gates-delegate",
+        });
+        expect(delegated.isError, json(delegated.content)).not.toBe(true);
+        const delegatedReceipt = yield* decodeTaskReceipt(delegated.structuredContent);
+        const delegatedChild = yield* attachedChild(a, parent, delegatedReceipt.taskId);
+
+        const completeActive = (node: typeof a, threadId: ThreadId, eventId: string) =>
+          Effect.gen(function* () {
+            const activeRunId = (yield* node.threads.getThreadShell(threadId))?.activeRunId;
+            if (activeRunId == null) return;
+            const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.find(
+              (candidate) => candidate.id === activeRunId,
+            );
+            if (!run) return;
+            const completedAt = yield* DateTime.now;
+            yield* node.sink.write({
+              events: [
+                {
+                  id: EventId.make(eventId),
+                  type: "run.updated",
+                  threadId,
+                  runId: run.id,
+                  providerInstanceId: instanceId,
+                  occurredAt: completedAt,
+                  payload: { ...run, status: "completed", completedAt },
+                },
+              ],
+            });
+          });
+
+        yield* activate(b, target);
+        yield* completeActive(b, target, "dev-1217-gates-target-r1-end");
+        yield* completeActive(a, parent, "dev-1217-gates-parent-r1-end");
+
+        // Replacement matching on origin must reject paired and read-only records as supersededBy.
+        const aSql = Context.get(a.database, SqlClient.SqlClient);
+        const aLink = yield* a.links.get(b.environmentId);
+        if (Option.isNone(aLink)) return yield* Effect.die("Missing A->B link");
+        const generation = aLink.value.launchIdentity;
+        const bCreation = yield* b.authority.forThread(target);
+        const bDelegated = yield* b.authority.forThread(delegatedChild);
+        if (
+          bCreation === undefined ||
+          !("envelope" in bCreation) ||
+          bDelegated === undefined ||
+          !("envelope" in bDelegated)
+        )
+          return yield* Effect.die("Missing destination authority envelopes");
+        const pairedCheck = yield* a.authority.process(b.environmentId, generation, {
+          id: "dev-1217-superseded-paired",
+          body: {
+            type: "validate",
+            envelope: bCreation.envelope,
+            supersededBy: bDelegated.envelope,
+          },
+        });
+        expect(pairedCheck.result.ok).toBe(false);
+
+        // Start live ancestor run 2 to test read-only replacement rejection and captured peer scope.
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-gates-parent-r2"),
+          threadId: parent,
+          messageId: MessageId.make("dev-1217-gates-parent-r2"),
+          text: "Ancestor follow-up",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(a, parent);
+        yield* a.forwarding.call(
+          caller(a, parent),
+          ProjectToolkit.tools.t3_project_list,
+          b.environmentId,
+          {},
+        );
+        const readOnlyRows = yield* aSql<{
+          record_json: string;
+        }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_project_list' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`;
+        expect(readOnlyRows[0]).toBeDefined();
+        const readOnlyEnvelope = (
+          JSON.parse(readOnlyRows[0]!.record_json) as {
+            envelope: typeof bCreation.envelope;
+          }
+        ).envelope;
+        const readOnlyCheck = yield* a.authority.process(b.environmentId, generation, {
+          id: "dev-1217-superseded-readonly",
+          body: {
+            type: "validate",
+            envelope: bCreation.envelope,
+            supersededBy: readOnlyEnvelope,
+          },
+        });
+        expect(readOnlyCheck.result.ok).toBe(false);
+
+        const ancestorSend = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: target,
+          message: "Peer run 2",
+          mode: "auto",
+          clientRequestId: "dev-1217-gates-ancestor-send",
+        });
+        expect(ancestorSend.isError, json(ancestorSend.content)).not.toBe(true);
+        const bSql = Context.get(b.database, SqlClient.SqlClient);
+        const startEffects = yield* bSql<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
+        yield* b.authority.checkEffect(startEffects[0]!.effect_id, target);
+        yield* activate(b, target);
+
+        const peerAuthority = yield* b.authority.checkThread(target);
+        expect(peerAuthority).toBeDefined();
+        const capturedPeerScope = {
+          ...caller(b, target),
+          capabilities: new Set(["orchestration", "device", "preview"] as const),
+          authority: peerAuthority!,
+        };
+        yield* b.authority.recheckInvocation(capturedPeerScope, "device", target);
+
+        yield* completeActive(a, parent, "dev-1217-gates-parent-r2-end");
+        yield* completeActive(b, target, "dev-1217-gates-target-r2-end");
+
+        // Start owner run 3 on target.
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-gates-user-r3"),
+          threadId: target,
+          messageId: MessageId.make("dev-1217-gates-user-r3"),
+          text: "Owner run 3",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const ownerRun3 = yield* activate(b, target);
+
+        // Captured peer-run invocation MUST still fail across the run change into an owner run.
+        const stalePeerRecheck = yield* Effect.result(
+          b.authority.recheckInvocation(capturedPeerScope, "device", target),
+        );
+        expect(stalePeerRecheck._tag).toBe("Failure");
+        if (stalePeerRecheck._tag === "Failure")
+          expect(stalePeerRecheck.failure.message).toContain(
+            "The originating run is no longer active.",
+          );
+
+        // Capture the owner-run device scope and verify device-only + created-work + onward + grants.
+        const ownerChecked = yield* b.authority.checkDeviceThread(target);
+        expect(ownerChecked.ownerRunId).toBe(ownerRun3);
+        expect(ownerChecked.record).toBeDefined();
+        const ownerDeviceScope = {
+          ...caller(b, target),
+          capabilities: new Set(["orchestration", "device", "preview"] as const),
+          authority: ownerChecked.record!,
+          ownerDeviceRunId: ownerChecked.ownerRunId!,
+        };
+        yield* b.authority.recheckInvocation(ownerDeviceScope, "device", target);
+        expect(
+          (yield* Effect.result(b.authority.recheckInvocation(ownerDeviceScope, "preview", target)))
+            ._tag,
+        ).toBe("Failure");
+
+        // Narrow grant to created-work + onward: false.
+        const grant = (yield* b.authority.grants)[0]!;
+        yield* b.authority.setGrant({
+          ...grant,
+          resourceScope: "created-work",
+          onward: false,
+          device: true,
+        });
+
+        // Unrelated created-work thread is refused on BOTH binding and invocation during owner run.
+        const unrelatedRename = yield* nativeCall(b, target, "t3_thread_update", {
+          threadId: unrelated,
+          action: "rename",
+          title: "Forbidden owner rename",
+        });
+        expect(unrelatedRename.isError, json(unrelatedRename.content)).toBe(true);
+        expect((yield* b.threads.getThreadShell(unrelated))?.title).not.toBe(
+          "Forbidden owner rename",
+        );
+        const unrelatedBinding = yield* Effect.result(
+          b.authority.checkTarget(ownerDeviceScope, { type: "thread", threadId: unrelated }),
+        );
+        expect(unrelatedBinding._tag).toBe("Failure");
+        const unrelatedInvocation = yield* Effect.result(
+          b.authority.recheckInvocation(ownerDeviceScope, "device", unrelated),
+        );
+        expect(unrelatedInvocation._tag).toBe("Failure");
+
+        // Non-device tools on target itself keep existing checkThread gate.
+        const selfRename = yield* nativeCall(b, target, "t3_thread_update", {
+          threadId: target,
+          action: "rename",
+          title: "Forbidden owner self rename",
+        });
+        expect(selfRename.isError, json(selfRename.content)).toBe(true);
+        expect((yield* b.threads.getThreadShell(target))?.title).not.toBe(
+          "Forbidden owner self rename",
+        );
+
+        // onward: false and remote forwarding stay refused during owner runs.
+        const beforeC = yield* c.threads.listProjectThreads({
+          projectId: c.project.id,
+          includeSubagents: true,
+        });
+        const onwardLaunch = yield* nativeCall(b, target, "t3_thread_launch", {
+          environmentId: c.environmentId,
+          projectId: c.project.id,
+          modelSelection: selection,
+          title: "Forbidden onward during owner run",
+          message: "Not executed",
+          clientRequestId: "dev-1217-gates-onward",
+        });
+        expect(onwardLaunch.isError, json(onwardLaunch.content)).toBe(true);
+        expect(
+          yield* c.threads.listProjectThreads({
+            projectId: c.project.id,
+            includeSubagents: true,
+          }),
+        ).toEqual(beforeC);
+        const remoteDevice = yield* nativeCall(b, target, "device_list", {
+          environmentId: c.environmentId,
+        });
+        expect(remoteDevice.isError, json(remoteDevice.content)).toBe(true);
+
+        // Live link device grant toggle is enforced during owner runs.
+        yield* b.authority.setGrant({
+          ...grant,
+          resourceScope: "created-work",
+          onward: false,
+          device: false,
+        });
+        expect((yield* nativeCall(b, target, "device_list", {})).isError).toBe(true);
+        expect(
+          (yield* nativeCall(b, target, "device_open", {
+            deviceId: "fixture-device382",
+            platform: "android",
+            clientRequestId: "dev-1217-gates-open-denied",
+          })).isError,
+        ).toBe(true);
+        expect(
+          (yield* Effect.result(b.authority.recheckInvocation(ownerDeviceScope, "device", target)))
+            ._tag,
+        ).toBe("Failure");
+
+        // Re-enabling device grant restores owner-run device access.
+        yield* b.authority.setGrant({
+          ...grant,
+          resourceScope: "created-work",
+          onward: false,
+          device: true,
+        });
+        const allowedList = yield* nativeCall(b, target, "device_list", {});
+        expect(allowedList.isError, json(allowedList.content)).not.toBe(true);
+
+        // Switching to a new owner run (run 4) invalidates the scope captured during run 3.
+        yield* completeActive(b, target, "dev-1217-gates-user-r3-end");
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-gates-user-r4"),
+          threadId: target,
+          messageId: MessageId.make("dev-1217-gates-user-r4"),
+          text: "Owner run 4",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(b, target);
+        const staleOwnerRecheck = yield* Effect.result(
+          b.authority.recheckInvocation(ownerDeviceScope, "device", target),
+        );
+        expect(staleOwnerRecheck._tag).toBe("Failure");
+        if (staleOwnerRecheck._tag === "Failure")
+          expect(staleOwnerRecheck.failure.message).toContain(
+            "The original owner run is no longer active.",
+          );
+
+        // Revoking the link session immediately refuses owner-run device access.
+        const r4Checked = yield* b.authority.checkDeviceThread(target);
+        expect(r4Checked.ownerRunId).toBeDefined();
+        const r4Scope = {
+          ...caller(b, target),
+          capabilities: new Set(["orchestration", "device", "preview"] as const),
+          authority: r4Checked.record!,
+          ownerDeviceRunId: r4Checked.ownerRunId!,
+        };
+        yield* b.auth.revokeSession(grant.sessionId);
+        expect((yield* nativeCall(b, target, "device_list", {})).isError).toBe(true);
+        expect(
+          (yield* nativeCall(b, target, "device_open", {
+            deviceId: "fixture-device382",
+            platform: "android",
+            clientRequestId: "dev-1217-gates-open-revoked",
+          })).isError,
+        ).toBe(true);
+        expect(
+          (yield* Effect.result(b.authority.recheckInvocation(r4Scope, "device", target)))._tag,
+        ).toBe("Failure");
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live(
   "round7: private webhook URLs retain the frozen runtime ceiling after destination mode increase",
   () =>
     Effect.scoped(

@@ -6350,7 +6350,6 @@ it.effect(
               Layer.mock(PeerAuthority.PeerAuthority)({
                 forThread: () => Ref.get(owner),
                 legacyCeiling: () => Effect.undefined,
-                ownerCeiling: () => Effect.undefined,
               }),
             ),
           ),

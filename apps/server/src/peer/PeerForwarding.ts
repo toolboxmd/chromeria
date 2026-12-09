@@ -345,6 +345,8 @@ const make = Effect.gen(function* () {
             readonly status: string;
             readonly launchStarted: boolean;
             readonly linkIdentity: string | undefined;
+            readonly cancelIntent: boolean;
+            readonly stopRequested: boolean;
           }
         | undefined;
       if (toolName === "t3_thread_send") {
@@ -384,6 +386,8 @@ const make = Effect.gen(function* () {
                 status: task.status,
                 launchStarted: task.remoteChild?.launchStarted === true,
                 linkIdentity: task.remoteChild?.launch?.linkIdentity,
+                cancelIntent: task.remoteChild?.cancelIntent !== undefined,
+                stopRequested: task.remoteChild?.stop !== undefined,
               };
               if (needsPurpose) {
                 const evidence = task.remoteChild?.launch?.delegatedFrom.purposeLaunch;
@@ -1248,6 +1252,8 @@ const make = Effect.gen(function* () {
         Option.isSome(link) &&
         delegatedChildTask !== undefined &&
         delegatedChildTask.launchStarted &&
+        !delegatedChildTask.cancelIntent &&
+        !delegatedChildTask.stopRequested &&
         delegatedChildTask.status !== "cancelled" &&
         delegatedChildTask.status !== "interrupted" &&
         delegatedChildTask.linkIdentity === link.value.launchIdentity

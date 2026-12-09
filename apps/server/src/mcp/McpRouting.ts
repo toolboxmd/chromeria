@@ -10,6 +10,7 @@ import {
   OrchestratorMcpThreadWaitInput,
   OrchestratorMcpDelegateTaskInput,
   PeerCapability,
+  type RunId,
   ThreadId,
   isPeerCapability,
   peerCapabilities,
@@ -119,21 +120,32 @@ export const withContext: <A, E, R>(
       if (Option.isSome(owner)) {
         const scope = invocation.value;
         const threadId = invocation.value.thread.threadId;
-        const current =
-          currentTool.name === "t3_thread_send" && isRemote(params, scope)
-            ? yield* owner.value.forThread(threadId)
-            : yield* owner.value.checkThread(threadId);
+        const remote = isRemote(params, scope);
+        let current: PeerAuthority.Authority | undefined;
+        let ownerDeviceRunId: RunId | undefined;
+        if (currentTool.name === "t3_thread_send" && remote) {
+          current = yield* owner.value.forThread(threadId);
+        } else if (capabilityFor(currentTool.name) === "device" && !remote) {
+          const checked = yield* owner.value.checkDeviceThread(threadId);
+          current = checked.record;
+          ownerDeviceRunId = checked.ownerRunId;
+        } else {
+          current = yield* owner.value.checkThread(threadId);
+        }
         const legacy =
-          current === undefined
-            ? ((yield* owner.value.legacyCeiling(threadId)) ??
-              (yield* owner.value.ownerCeiling(threadId)))
-            : undefined;
-        const { authority: _oldAuthority, legacyPeerCeiling: _oldLegacy, ...credential } = scope;
+          current === undefined ? yield* owner.value.legacyCeiling(threadId) : undefined;
+        const {
+          authority: _oldAuthority,
+          legacyPeerCeiling: _oldLegacy,
+          ownerDeviceRunId: _oldOwnerDeviceRunId,
+          ...credential
+        } = scope;
         const ceiling = current?.ceiling ?? legacy;
         invocation = Option.some({
           ...credential,
           ...(current === undefined ? {} : { authority: current }),
           ...(legacy === undefined ? {} : { legacyPeerCeiling: legacy }),
+          ...(ownerDeviceRunId === undefined ? {} : { ownerDeviceRunId }),
           capabilities:
             ceiling === undefined
               ? scope.capabilities
@@ -146,7 +158,8 @@ export const withContext: <A, E, R>(
         });
       } else if (
         invocation.value.authority !== undefined ||
-        invocation.value.legacyPeerCeiling !== undefined
+        invocation.value.legacyPeerCeiling !== undefined ||
+        invocation.value.ownerDeviceRunId !== undefined
       )
         return yield* unavailable();
     }
