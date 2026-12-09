@@ -499,17 +499,58 @@ const make = Effect.gen(function* () {
             skip(attempt, validated.replace(/\.$/, ""));
             continue;
           }
-          if (rechecking && exactSlugOnly && validated.model !== attempt.model) {
-            skip(attempt, "model is not advertised by the provider");
-            continue;
+          let refreshedProvider: ServerProvider | undefined;
+          if (rechecking) {
+            providers = yield* registry.getProviders;
+            refreshedProvider = providers.find((p) => p.instanceId === validated.instanceId);
           }
           const advertisedModel = rechecking
             ? findProviderModel(
-                (yield* registry.getProviders).find((p) => p.instanceId === validated.instanceId),
-                validated.model,
+                refreshedProvider,
+                exactSlugOnly ? attempt.model : validated.model,
                 { exactSlugOnly },
               )
             : model;
+          if (
+            exactSlugOnly &&
+            (validated.model !== attempt.model ||
+              (rechecking && refreshedProvider !== undefined && advertisedModel === undefined))
+          ) {
+            skip(attempt, "model is not advertised by the provider");
+            continue;
+          }
+          if (rechecking && refreshedProvider !== undefined) {
+            const refreshedBlock = usageBlock(
+              refreshedProvider,
+              failures,
+              now,
+              validated.model,
+              exactSlugOnly,
+            );
+            if (refreshedBlock !== undefined) {
+              const mayUseCredits =
+                refreshedProvider.availability !== "unavailable" && advertisedModel !== undefined;
+              const credits: CodexCreditAdmission = mayUseCredits
+                ? (creditAdmissions.get(refreshedProvider.instanceId) ??
+                  (yield* codexCreditAdmission(
+                    refreshedProvider,
+                    now,
+                    settings.getSettings,
+                    failures,
+                  )))
+                : { admitted: false };
+              if (mayUseCredits) creditAdmissions.set(refreshedProvider.instanceId, credits);
+              if (!credits.admitted) {
+                skip(
+                  attempt,
+                  credits.reason
+                    ? `${refreshedBlock}; credits cannot cover it: ${credits.reason}`
+                    : refreshedBlock,
+                );
+                continue;
+              }
+            }
+          }
           // New Color options must be advertised; legacy effort still works with older catalogs.
           const descriptors = advertisedModel?.capabilities?.optionDescriptors;
           const invalidColorOptions = invalidOptionSelections(

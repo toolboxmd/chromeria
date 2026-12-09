@@ -2324,7 +2324,8 @@ describe("PrismService instance fallbacks", () => {
         ];
         yield* Effect.gen(function* () {
           const service = yield* Prism.PrismService;
-          const recheckedResult = yield* service.resolve({
+          // Case 1: validator canonicalizes alias -> "claude-fable-5-2" on refreshed B -> skip B.
+          const recheckedCanonicalized = yield* service.resolve({
             projectId,
             role: "worker",
             lane: "ui",
@@ -2336,8 +2337,89 @@ describe("PrismService instance fallbacks", () => {
               return Effect.succeed(selection);
             },
           });
-          assert.deepStrictEqual(recheckedResult.modelSelection, {
+          assert.deepStrictEqual(recheckedCanonicalized.modelSelection, {
             instanceId: claude3,
+            model: "fable",
+          });
+
+          // Case 2: validator keeps "fable" unchanged (like MCP) while refreshed B only has
+          // stock "claude-fable-5-2" (alias "fable") -> skip B, select C.
+          dynamicProviders = [customPrimary, staleUnavailableBackup, exactCustomBackup];
+          const recheckedUnchangedAlias = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, aliasBackup, exactCustomBackup];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(recheckedUnchangedAlias.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
+
+          // Case 3: refreshed B advertises exact "fable" but reports an exhausted 100% window -> skip B.
+          const healthyExactBackup: ServerProvider = {
+            ...p2,
+            models: [
+              ...p2.models,
+              {
+                slug: "fable",
+                name: "Custom Fable",
+                isCustom: true,
+                capabilities: null,
+              },
+            ],
+          };
+          const exhaustedExactBackup: ServerProvider = {
+            ...healthyExactBackup,
+            usageLimits: {
+              checkedAt: "2026-09-01T00:00:00.000Z",
+              windows: [
+                {
+                  id: "5h",
+                  kind: "session",
+                  label: "5h",
+                  usedPercent: 100,
+                },
+              ],
+            },
+          };
+          dynamicProviders = [customPrimary, staleUnavailableBackup, exactCustomBackup];
+          const recheckedExhausted = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, exhaustedExactBackup, exactCustomBackup];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(recheckedExhausted.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
+
+          // Case 4: refreshed B advertises exact "fable" with available capacity -> accept B.
+          dynamicProviders = [customPrimary, staleUnavailableBackup, exactCustomBackup];
+          const recheckedHealthy = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, healthyExactBackup, exactCustomBackup];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(recheckedHealthy.modelSelection, {
+            instanceId: claude2,
             model: "fable",
           });
         }).pipe(
