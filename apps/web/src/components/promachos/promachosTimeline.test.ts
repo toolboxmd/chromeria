@@ -227,13 +227,20 @@ describe("Promachos V2 timeline", () => {
     ]);
     expect(rows.map((row) => row.id)).toEqual([PROMACHOS_TYPING_ROW_ID]);
   });
-  it("starts a new group under a time line after an hour's pause", () => {
+  it("starts a new group under a time line after an hour's pause or a new calendar day", () => {
     const row = (id: string, createdAt: string) =>
       ({ kind: "html-render", id, createdAt }) as MessagesTimelineRow;
+    // Local wall-clock times, so the day boundary holds in any timezone.
+    const local = (day: number, hour: number, minute: number) =>
+      new Date(2026, 0, day, hour, minute).toISOString();
     const rows = promachosTimelineRows([
-      row("a", "2026-01-01T08:00:00.000Z"),
-      row("b", "2026-01-01T08:30:00.000Z"),
-      row("c", "2026-01-01T10:00:00.000Z"),
+      row("a", local(1, 8, 0)),
+      row("b", local(1, 8, 30)),
+      row("c", local(1, 10, 0)),
+      row("d", local(1, 23, 50)),
+      { kind: "keep-warm", id: "warm", createdAt: local(1, 23, 55), label: "Cache kept warm" },
+      row("e", local(2, 0, 10)),
+      row("f", local(2, 0, 20)),
     ]);
     expect(rows.map((entry) => entry.id)).toEqual([
       `${PROMACHOS_TIME_ROW_PREFIX}a`,
@@ -241,9 +248,14 @@ describe("Promachos V2 timeline", () => {
       "b",
       `${PROMACHOS_TIME_ROW_PREFIX}c`,
       "c",
+      `${PROMACHOS_TIME_ROW_PREFIX}d`,
+      "d",
+      `${PROMACHOS_TIME_ROW_PREFIX}e`,
+      "e",
+      "f",
     ]);
   });
-  it("shows a real projected system notice as one notice line", () => {
+  it("hides a real projected system notice", () => {
     const now = DateTime.makeUnsafe(at(3));
     const notice = {
       id: TurnItemId.make("notice"),
@@ -278,12 +290,7 @@ describe("Promachos V2 timeline", () => {
     const rows = chat({ ...base, timelineEntries }).filter(
       (row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX),
     );
-    expect(rows).toEqual([
-      expect.objectContaining({
-        kind: "thinking",
-        label: expect.stringContaining("Updated 3 routines"),
-      }),
-    ]);
+    expect(rows).toEqual([]);
   });
 
   it("keeps interactive request cards, mcpSignIn notices, sent-message, and run_interrupt_result", () => {
@@ -517,11 +524,6 @@ describe("Promachos V2 timeline", () => {
 
     expect(completedRows).toEqual([
       expect.objectContaining({
-        kind: "thinking",
-        id: `${PROMACHOS_NOTICE_ROW_PREFIX}compact-done`,
-        label: "Context compacted after 1h idle",
-      }),
-      expect.objectContaining({
         kind: "context-compaction",
         id: "compact-fail",
         failed: true,
@@ -534,7 +536,7 @@ describe("Promachos V2 timeline", () => {
     ]);
   });
 
-  it("emits a notice for every member of a grouped subagent event", () => {
+  it("hides a grouped subagent event", () => {
     const now = DateTime.makeUnsafe(at(5));
     const sub = (id: string, title: string): OrchestrationV2ProjectedTurnItem => ({
       item: {
@@ -578,21 +580,10 @@ describe("Promachos V2 timeline", () => {
       },
     ]).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
 
-    expect(rows).toEqual([
-      expect.objectContaining({
-        kind: "thinking",
-        id: `${PROMACHOS_NOTICE_ROW_PREFIX}sub-1`,
-        label: "Drafter: fix build",
-      }),
-      expect.objectContaining({
-        kind: "thinking",
-        id: `${PROMACHOS_NOTICE_ROW_PREFIX}sub-2`,
-        label: "Drafter: run tests",
-      }),
-    ]);
+    expect(rows).toEqual([]);
   });
 
-  it("preserves both errors and notices in order inside a mixed work row", () => {
+  it("preserves errors and handoff notices in order inside a mixed work row, without legacy wakes", () => {
     const rows = promachosTimelineRows([
       {
         kind: "work",
@@ -608,6 +599,16 @@ describe("Promachos V2 timeline", () => {
             tone: "error",
             itemType: "error",
           },
+          ...(["subagent", "notification", "system_notice", "compaction"] as const).map(
+            (itemType) => ({
+              id: `wake-${itemType}`,
+              createdAt: at(5),
+              runId: RunId.make("run-1"),
+              label: "Delegated task finished",
+              tone: "info" as const,
+              itemType,
+            }),
+          ),
           {
             id: "notice-1",
             createdAt: at(6),

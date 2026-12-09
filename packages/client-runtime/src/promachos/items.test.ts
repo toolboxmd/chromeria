@@ -17,7 +17,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { promachosTurnItemDisposition } from "./items.ts";
+import { promachosStartsTimeGroup, promachosTurnItemDisposition } from "./items.ts";
 
 const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
 
@@ -126,7 +126,7 @@ describe("promachosTurnItemDisposition", () => {
     }
   });
 
-  it("keeps system_notice only when mcpSignIn is active with a providerThreadId, and emits notice otherwise", () => {
+  it("keeps system_notice only when mcpSignIn is active with a providerThreadId, and hides it otherwise", () => {
     const withSignIn: OrchestrationV2TurnItem = {
       ...base,
       providerThreadId: ProviderThreadId.make("pt-1"),
@@ -148,11 +148,11 @@ describe("promachosTurnItemDisposition", () => {
     };
 
     expect(promachosTurnItemDisposition(withSignIn)).toBe("keep");
-    expect(promachosTurnItemDisposition(withoutProviderThread)).toBe("notice");
-    expect(promachosTurnItemDisposition(plainNotice)).toBe("notice");
+    expect(promachosTurnItemDisposition(withoutProviderThread)).toBe("hide");
+    expect(promachosTurnItemDisposition(plainNotice)).toBe("hide");
   });
 
-  it("keeps failed compaction and emits notice for non-failed compaction", () => {
+  it("keeps failed compaction and hides non-failed compaction", () => {
     const failed: OrchestrationV2TurnItem = {
       ...base,
       status: "failed",
@@ -174,12 +174,12 @@ describe("promachosTurnItemDisposition", () => {
     };
 
     expect(promachosTurnItemDisposition(failed)).toBe("keep");
-    expect(promachosTurnItemDisposition(completed)).toBe("notice");
-    expect(promachosTurnItemDisposition(running)).toBe("notice");
+    expect(promachosTurnItemDisposition(completed)).toBe("hide");
+    expect(promachosTurnItemDisposition(running)).toBe("hide");
   });
 
-  it("classifies subagent, handoff, notification, and fork as notice", () => {
-    const noticeItems: ReadonlyArray<OrchestrationV2TurnItem> = [
+  it("classifies handoff and fork as notice, and hides subagent and notification wakes", () => {
+    const wakeItems: ReadonlyArray<OrchestrationV2TurnItem> = [
       {
         ...base,
         type: "subagent",
@@ -193,6 +193,15 @@ describe("promachosTurnItemDisposition", () => {
       },
       {
         ...base,
+        type: "notification",
+        source: { kind: "system" },
+        outcome: "completed",
+        summary: "Done",
+      },
+    ];
+    const noticeItems: ReadonlyArray<OrchestrationV2TurnItem> = [
+      {
+        ...base,
         type: "handoff",
         contextHandoffId: ContextHandoffId.make("handoff-1"),
         fromProviderThreadIds: [],
@@ -200,13 +209,6 @@ describe("promachosTurnItemDisposition", () => {
         fromProviderInstanceIds: [],
         toProviderInstanceId: ProviderInstanceId.make("provider-2"),
         strategy: "full_thread_summary",
-      },
-      {
-        ...base,
-        type: "notification",
-        source: { kind: "system" },
-        outcome: "completed",
-        summary: "Done",
       },
       {
         ...base,
@@ -219,6 +221,9 @@ describe("promachosTurnItemDisposition", () => {
 
     for (const item of noticeItems) {
       expect(promachosTurnItemDisposition(item), item.type).toBe("notice");
+    }
+    for (const item of wakeItems) {
+      expect(promachosTurnItemDisposition(item), item.type).toBe("hide");
     }
   });
 
@@ -256,5 +261,20 @@ describe("promachosTurnItemDisposition", () => {
     for (const item of hiddenItems) {
       expect(promachosTurnItemDisposition(item), item.type).toBe("hide");
     }
+  });
+});
+
+describe("promachosStartsTimeGroup", () => {
+  // Local wall-clock times, so the day boundary holds in any timezone.
+  const local = (day: number, hour: number, minute: number) =>
+    // @effect-diagnostics-next-line globalDate:off -- a local wall-clock fixture.
+    new Date(2026, 0, day, hour, minute).getTime();
+
+  it("starts a group on the first row, after an hour's pause, and across local midnight", () => {
+    expect(promachosStartsTimeGroup(Number.NEGATIVE_INFINITY, local(1, 12, 0))).toBe(true);
+    expect(promachosStartsTimeGroup(local(1, 12, 0), local(1, 12, 59))).toBe(false);
+    expect(promachosStartsTimeGroup(local(1, 12, 0), local(1, 13, 0))).toBe(true);
+    expect(promachosStartsTimeGroup(local(1, 23, 50), local(2, 0, 10))).toBe(true);
+    expect(promachosStartsTimeGroup(local(2, 0, 10), local(2, 0, 20))).toBe(false);
   });
 });

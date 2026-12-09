@@ -99,7 +99,11 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             <AssistantStatusBadge status="interrupted" />
           </div>
         ) : null}
-        {!ctx.promachos && row.showAssistantMeta ? (
+        {ctx.promachos ? (
+          row.message.streaming ? null : (
+            <PromachosAssistantMeta projectedItem={row.projectedItem} message={row.message} />
+          )
+        ) : row.showAssistantMeta ? (
           <AssistantMessageMeta
             className="mt-1.5"
             projectedItem={row.projectedItem}
@@ -272,6 +276,35 @@ function AssistantMessageMeta({
           {formatDayAwareTimestamp(message.updatedAt, ctx.timestampFormat, undefined, undefined, m)}
         </SharedTooltipTrigger>
       )}
+    </div>
+  );
+}
+
+/** Promachos mode: only Reply and the time, shown on hover or focus under his bubbles. */
+function PromachosAssistantMeta({
+  projectedItem,
+  message,
+}: {
+  projectedItem?: Extract<TimelineRow, { kind: "message" }>["projectedItem"];
+  message: ChatMessage;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const m = useMessages();
+
+  return (
+    <div
+      className="mt-0.5 flex items-center gap-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100"
+      data-promachos-assistant-meta=""
+    >
+      {projectedItem ? (
+        <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+      ) : null}
+      <SharedTooltipTrigger
+        render={<p className="text-muted-foreground text-xs tabular-nums" />}
+        label={formatChatTimestampTooltip(message.updatedAt, ctx.timestampFormat, m)}
+      >
+        {formatDayAwareTimestamp(message.updatedAt, ctx.timestampFormat, undefined, undefined, m)}
+      </SharedTooltipTrigger>
     </div>
   );
 }
