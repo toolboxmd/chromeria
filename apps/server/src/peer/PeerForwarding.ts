@@ -507,18 +507,44 @@ const make = Effect.gen(function* () {
           const resolveCallerReference =
             args.purposeIntent === undefined || intentType === "inherit"
               ? Effect.fnUntraced(function* () {
-                  const activeRunId = caller.caller?.activeRunId;
-                  if (scope.thread === undefined || activeRunId == null) {
+                  if (scope.thread === undefined || caller.caller === undefined) {
                     return undefined;
                   }
-                  const records = yield* threads
-                    .getThreadRecords(scope.thread.threadId, ["runs"])
-                    .pipe(Effect.mapError(unavailable));
+                  let activeRunId = McpInvocationContext.callingRunIdForShell(
+                    caller.caller,
+                    scope.thread.providerInstanceId,
+                  );
+                  if (activeRunId === null) {
+                    if (
+                      caller.caller.activeRunId !== null ||
+                      !McpInvocationContext.isLiveCallerShell(
+                        caller.caller,
+                        scope.thread.providerInstanceId,
+                      )
+                    ) {
+                      return undefined;
+                    }
+                    const { runs, turnItems, subagents } = yield* threads.getThreadRecords(
+                      scope.thread.threadId,
+                      ["runs", "turnItems", "subagents"],
+                    );
+                    activeRunId = McpInvocationContext.callingRunIdForShell(
+                      caller.caller,
+                      scope.thread.providerInstanceId,
+                      { turnItems, subagents },
+                    );
+                    if (activeRunId === null) return undefined;
+                    const activeRun = runs.find((run) => run.id === activeRunId);
+                    if (activeRun === undefined) return undefined;
+                    const activeScope = executionPurposeOf(activeRun).scope;
+                    return activeScope.type === "single" ? activeScope.reference : undefined;
+                  }
+                  const records = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]);
                   const activeRun = records.runs.find((run) => run.id === activeRunId);
                   if (activeRun === undefined) return undefined;
                   const activeScope = executionPurposeOf(activeRun).scope;
                   return activeScope.type === "single" ? activeScope.reference : undefined;
-                })
+                }, Effect.mapError(unavailable))
               : () => Effect.undefined;
           const outcome =
             workerRequestIdentity !== undefined && Option.isSome(receipts)

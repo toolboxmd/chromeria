@@ -455,11 +455,32 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 Effect.mapError(unavailable),
               );
         const startsRun = Boolean(input.message?.trim()) || attachments.length > 0;
+        let callerRunId = McpInvocationContext.callingRunIdForShell(
+          caller ?? null,
+          scope.thread?.providerInstanceId,
+        );
+        if (
+          caller !== undefined &&
+          callerRunId === null &&
+          caller.activeRunId === null &&
+          McpInvocationContext.isLiveCallerShell(caller, scope.thread?.providerInstanceId)
+        ) {
+          const { turnItems, subagents } = yield* context.threads
+            .getThreadRecords(caller.id, ["turnItems", "subagents"])
+            .pipe(Effect.mapError(unavailable));
+          callerRunId = McpInvocationContext.callingRunIdForShell(
+            caller,
+            scope.thread?.providerInstanceId,
+            { turnItems, subagents },
+          );
+        }
+        const effectiveDelegatedFrom =
+          scope.client?.linked === true ? input.delegatedFrom : undefined;
         let effectivePurposeIntent = input.purposeIntent;
         let effectivePurposeParentRun =
-          caller?.activeRunId == null
+          caller === undefined || callerRunId === null
             ? undefined
-            : { threadId: caller.id, runId: caller.activeRunId };
+            : { threadId: caller.id, runId: callerRunId };
         if (input.prismRole === "worker" && startsRun) {
           const existingLaunch = launchedBefore
             ? yield* context.threads.getThreadRecords(threadId, ["runs", "messages"]).pipe(
@@ -489,10 +510,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               }
             }
           } else {
-            const linkedRemotePurpose =
-              scope.client?.linked === true
-                ? input.delegatedFrom?.purposeLaunch?.purpose
-                : undefined;
+            const linkedRemotePurpose = effectiveDelegatedFrom?.purposeLaunch?.purpose;
             if (linkedRemotePurpose !== undefined) {
               if (linkedRemotePurpose.scope.type !== "single") {
                 return yield* new OrchestratorMcpFailure({
@@ -506,12 +524,13 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               if (
                 (effectivePurposeIntent === undefined ||
                   effectivePurposeIntent.intent.type === "inherit") &&
-                caller?.activeRunId != null
+                caller !== undefined &&
+                callerRunId !== null
               ) {
                 const callerRecords = yield* context.threads
                   .getThreadRecords(caller.id, ["runs"])
                   .pipe(Effect.mapError(unavailable));
-                const callerRun = callerRecords.runs.find((run) => run.id === caller.activeRunId);
+                const callerRun = callerRecords.runs.find((run) => run.id === callerRunId);
                 callerSingle =
                   callerRun !== undefined && executionPurposeOf(callerRun).scope.type === "single";
               }
@@ -541,7 +560,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               ...(effectivePurposeParentRun === undefined
                 ? {}
                 : { purposeParentRun: effectivePurposeParentRun }),
-              ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
+              ...(effectiveDelegatedFrom === undefined
+                ? {}
+                : { delegatedFrom: effectiveDelegatedFrom }),
               ...(input.bare === undefined ? {} : { bare: input.bare }),
               ...(input.tools === undefined ? {} : { tools: input.tools }),
               ...(linkOrigin === undefined ? {} : { linkOrigin }),
@@ -808,9 +829,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   : {}),
                 ...(linkOrigin === undefined ? {} : { linkOrigin }),
                 // Kept only for genuine linked peers: a local caller cannot supply delegatedFrom.
-                ...(scope.client?.linked !== true || input.delegatedFrom === undefined
+                ...(effectiveDelegatedFrom === undefined
                   ? {}
-                  : { delegatedFrom: input.delegatedFrom }),
+                  : { delegatedFrom: effectiveDelegatedFrom }),
                 // A link's word for it, like `delegatedFrom`: nothing else may name a run.
                 ...(linkOrigin === undefined || input.workflowRun === undefined
                   ? {}

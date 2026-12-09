@@ -9,6 +9,9 @@ import {
   type ProviderInstanceId,
   type ProviderInteractionMode,
   type OrchestrationV2LinkedSender,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2TurnItem,
+  type RunId,
   type RuntimeMode,
   type ThreadId,
   type OrchestrationV2ThreadShell,
@@ -395,3 +398,68 @@ export const isLiveCallerShell = (
       (task) => task.kind === "subagent" && task.providerInstanceId === providerInstanceId,
     ) ??
       false));
+
+/**
+ * The unambiguous run owning the caller's live execution: the active run, or when idle with
+ * background subagents for this provider instance, their single shared originating run.
+ * Returns null when no run is live or when background subagents span multiple or unknown runs.
+ */
+export const callingRunIdForShell = (
+  shell: Pick<
+    OrchestrationV2ThreadShell,
+    "archivedAt" | "activeRunId" | "providerInstanceId" | "pendingBackgroundTasks"
+  > | null,
+  providerInstanceId: ProviderInstanceId | undefined,
+  records?: {
+    readonly turnItems?: ReadonlyArray<
+      Pick<OrchestrationV2TurnItem, "id" | "runId" | "nativeItemRef">
+    >;
+    readonly subagents?: ReadonlyArray<
+      Pick<OrchestrationV2Subagent, "id" | "runId" | "nativeTaskRef">
+    >;
+  },
+): RunId | null => {
+  if (
+    shell === null ||
+    shell.archivedAt !== null ||
+    shell.providerInstanceId !== providerInstanceId
+  ) {
+    return null;
+  }
+  if (shell.activeRunId !== null) {
+    return shell.activeRunId;
+  }
+  const liveSubagents = (shell.pendingBackgroundTasks ?? []).filter(
+    (task) => task.kind === "subagent" && task.providerInstanceId === providerInstanceId,
+  );
+  if (liveSubagents.length === 0) {
+    return null;
+  }
+  let sharedRunId: RunId | null = null;
+  for (const task of liveSubagents) {
+    const resolvedRunId =
+      task.runId ??
+      records?.turnItems?.find(
+        (item) =>
+          String(item.id) === task.taskId ||
+          item.nativeItemRef?.nativeId === task.taskId ||
+          (task.nativeItemId !== undefined && String(item.id) === task.nativeItemId),
+      )?.runId ??
+      records?.subagents?.find(
+        (entry) =>
+          String(entry.id) === task.taskId ||
+          entry.nativeTaskRef?.nativeId === task.taskId ||
+          (task.nativeItemId !== undefined && String(entry.id) === task.nativeItemId),
+      )?.runId ??
+      null;
+    if (resolvedRunId === null) {
+      return null;
+    }
+    if (sharedRunId === null) {
+      sharedRunId = resolvedRunId;
+    } else if (sharedRunId !== resolvedRunId) {
+      return null;
+    }
+  }
+  return sharedRunId;
+};

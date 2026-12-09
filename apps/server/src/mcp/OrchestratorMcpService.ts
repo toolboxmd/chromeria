@@ -181,6 +181,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as ServerSettings from "../serverSettings.ts";
 import * as ScheduledTaskChecks from "../scheduledTaskChecks/ScheduledTaskChecks.ts";
 import {
+  callingRunIdForShell,
   clientModeCeiling,
   isLiveCallerShell,
   intersectModes,
@@ -1844,7 +1845,7 @@ const make = Effect.gen(function* () {
   };
 
   // A background subagent keeps calling tools after the run that started it settles. Its
-  // delegations join that latest run, whose completion cohort wakes the thread once they finish.
+  // delegations join that originating run only when pending subagents identify one unambiguously.
   const backgroundSubagentRun = Effect.fn("OrchestratorMcpService.backgroundSubagentRun")(
     function* (scope: McpInvocationScope, threadId: ThreadId) {
       const shell = yield* threadManagement
@@ -1852,13 +1853,26 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(threadManagementFailure));
       if (
         shell?.activeRunId !== null ||
-        shell.latestRunId === null ||
         !isLiveCallerShell(shell, scope.thread?.providerInstanceId)
       ) {
         return undefined;
       }
+      let runId = callingRunIdForShell(shell, scope.thread?.providerInstanceId);
+      if (runId === null) {
+        const { turnItems, subagents } = yield* loadThreadRecords(threadId, [
+          "turnItems",
+          "subagents",
+        ]);
+        runId = callingRunIdForShell(shell, scope.thread?.providerInstanceId, {
+          turnItems,
+          subagents,
+        });
+      }
+      if (runId === null) {
+        return undefined;
+      }
       const { runs } = yield* loadThreadRecords(threadId, ["runs"], {
-        runIds: [shell.latestRunId],
+        runIds: [runId],
       });
       return runs[0];
     },
