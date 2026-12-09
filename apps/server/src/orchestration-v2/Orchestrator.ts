@@ -2,7 +2,10 @@ import { TOOL_POLICY_MODE_ERROR } from "@t3tools/provider-core/server/toolPolicy
 import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
 import { pendingResponseAdmission } from "../childThreads/pendingResponseAdmission.ts";
 import { ForkCommandInterceptor } from "../fork/ForkCommandInterceptor.ts";
-import { callingRunIdForShell } from "../mcp/McpInvocationContext.ts";
+import {
+  callingRunIdForShell,
+  hasConflictingBackgroundSubagent,
+} from "../mcp/McpInvocationContext.ts";
 import * as ExecutionPurpose from "./ExecutionPurpose.ts";
 import {
   executionPurposeOf,
@@ -12270,11 +12273,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
+      const parentBackgroundRecords = yield* projectionStore
+        .getThreadRecords(command.parentThreadId, ["providerThreads", "subagents", "turnItems"])
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+          ),
+        );
+      const effectivePurposeParentRun = hasConflictingBackgroundSubagent(
+        parentRun.providerInstanceId,
+        parentRun.id,
+        parentBackgroundRecords,
+      )
+        ? {
+            id: parentRun.id,
+            purpose: {
+              version: 1 as const,
+              scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
+              provenance: { type: "legacy" as const },
+            },
+          }
+        : parentRun;
       const delegatedPurpose = yield* ExecutionPurpose.resolveDelegatedPurposeIntent({
         intent: command.purposeIntent,
         selection: parentProjection.thread.purposeSelection,
         parentThreadId: command.parentThreadId,
-        parentRun,
+        parentRun: effectivePurposeParentRun,
       }).pipe(mapDispatchError(command));
       const now = command.createdAt ?? (yield* DateTime.now);
       const idSeed = { commandId: member?.idSeed ?? command.commandId };
@@ -12909,11 +12933,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Parent run ${command.parentRunId} is stopping.`,
       });
     }
+    const remoteParentBackgroundRecords = yield* projectionStore
+      .getThreadRecords(command.parentThreadId, ["providerThreads", "subagents", "turnItems"])
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+        ),
+      );
+    const effectiveRemotePurposeParentRun = hasConflictingBackgroundSubagent(
+      parentRun.providerInstanceId,
+      parentRun.id,
+      remoteParentBackgroundRecords,
+    )
+      ? {
+          id: parentRun.id,
+          purpose: {
+            version: 1 as const,
+            scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
+            provenance: { type: "legacy" as const },
+          },
+        }
+      : parentRun;
     const resolvedRemotePurpose = yield* ExecutionPurpose.resolveDelegatedPurposeIntent({
       intent: command.purposeIntent,
       selection: parentProjection.thread.purposeSelection,
       parentThreadId: command.parentThreadId,
-      parentRun,
+      parentRun: effectiveRemotePurposeParentRun,
     }).pipe(mapDispatchError(command));
     const remotePurposeLaunch = command.remoteChild.launch?.delegatedFrom.purposeLaunch;
     // A launch recorded before omission inherited carries no evidence and stays legacy there.

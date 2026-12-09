@@ -510,35 +510,27 @@ const make = Effect.gen(function* () {
                   if (scope.thread === undefined || caller.caller === undefined) {
                     return undefined;
                   }
+                  const records = yield* threads.getThreadRecords(scope.thread.threadId, [
+                    "runs",
+                    "providerThreads",
+                    "subagents",
+                    "turnItems",
+                  ]);
                   let activeRunId = McpInvocationContext.callingRunIdForShell(
                     caller.caller,
                     scope.thread.providerInstanceId,
+                    records,
                   );
-                  if (activeRunId === null) {
-                    if (
-                      !McpInvocationContext.isLiveCallerShell(
-                        caller.caller,
-                        scope.thread.providerInstanceId,
-                      )
-                    ) {
-                      return undefined;
-                    }
-                    const { runs, turnItems, subagents } = yield* threads.getThreadRecords(
-                      scope.thread.threadId,
-                      ["runs", "turnItems", "subagents"],
-                    );
-                    activeRunId = McpInvocationContext.callingRunIdForShell(
-                      caller.caller,
+                  if (activeRunId === null) return undefined;
+                  if (
+                    McpInvocationContext.hasConflictingBackgroundSubagent(
                       scope.thread.providerInstanceId,
-                      { turnItems, subagents },
-                    );
-                    if (activeRunId === null) return undefined;
-                    const activeRun = runs.find((run) => run.id === activeRunId);
-                    if (activeRun === undefined) return undefined;
-                    const activeScope = executionPurposeOf(activeRun).scope;
-                    return activeScope.type === "single" ? activeScope.reference : undefined;
+                      activeRunId,
+                      records,
+                    )
+                  ) {
+                    return undefined;
                   }
-                  const records = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]);
                   const activeRun = records.runs.find((run) => run.id === activeRunId);
                   if (activeRun === undefined) return undefined;
                   const activeScope = executionPurposeOf(activeRun).scope;

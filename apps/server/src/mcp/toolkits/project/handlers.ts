@@ -527,11 +527,22 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 callerRunId !== null
               ) {
                 const callerRecords = yield* context.threads
-                  .getThreadRecords(caller.id, ["runs"])
+                  .getThreadRecords(caller.id, [
+                    "runs",
+                    "providerThreads",
+                    "subagents",
+                    "turnItems",
+                  ])
                   .pipe(Effect.mapError(unavailable));
                 const callerRun = callerRecords.runs.find((run) => run.id === callerRunId);
                 callerSingle =
-                  callerRun !== undefined && executionPurposeOf(callerRun).scope.type === "single";
+                  callerRun !== undefined &&
+                  !McpInvocationContext.hasConflictingBackgroundSubagent(
+                    scope.thread?.providerInstanceId,
+                    callerRunId,
+                    callerRecords,
+                  ) &&
+                  executionPurposeOf(callerRun).scope.type === "single";
               }
               if (callerSingle) {
                 effectivePurposeIntent = { version: 1, intent: { type: "inherit" } };

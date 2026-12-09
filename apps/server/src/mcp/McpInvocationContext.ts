@@ -9,6 +9,8 @@ import {
   type ProviderInstanceId,
   type ProviderInteractionMode,
   type OrchestrationV2LinkedSender,
+  type OrchestrationV2PendingBackgroundTask,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
   type RunId,
@@ -399,6 +401,36 @@ export const isLiveCallerShell = (
     ) ??
       false));
 
+const resolvePendingSubagentRunId = (
+  task: Pick<OrchestrationV2PendingBackgroundTask, "taskId" | "runId" | "nativeItemId">,
+  records?: {
+    readonly turnItems?: ReadonlyArray<
+      Pick<OrchestrationV2TurnItem, "id" | "runId" | "nativeItemRef">
+    >;
+    readonly subagents?: ReadonlyArray<
+      Pick<OrchestrationV2Subagent, "id" | "runId" | "nativeTaskRef">
+    >;
+  },
+): RunId | null =>
+  task.runId ??
+  records?.turnItems?.find(
+    (item) =>
+      String(item.id) === task.taskId ||
+      item.nativeItemRef?.nativeId === task.taskId ||
+      (task.nativeItemId !== undefined &&
+        (String(item.id) === task.nativeItemId ||
+          item.nativeItemRef?.nativeId === task.nativeItemId)),
+  )?.runId ??
+  records?.subagents?.find(
+    (entry) =>
+      String(entry.id) === task.taskId ||
+      entry.nativeTaskRef?.nativeId === task.taskId ||
+      (task.nativeItemId !== undefined &&
+        (String(entry.id) === task.nativeItemId ||
+          entry.nativeTaskRef?.nativeId === task.nativeItemId)),
+  )?.runId ??
+  null;
+
 /**
  * The unambiguous run owning the caller's live execution: the active run, or when idle with
  * background subagents for this provider instance, their single shared originating run.
@@ -434,21 +466,7 @@ export const callingRunIdForShell = (
     return sharedRunId;
   }
   for (const task of liveSubagents) {
-    const resolvedRunId =
-      task.runId ??
-      records?.turnItems?.find(
-        (item) =>
-          String(item.id) === task.taskId ||
-          item.nativeItemRef?.nativeId === task.taskId ||
-          (task.nativeItemId !== undefined && String(item.id) === task.nativeItemId),
-      )?.runId ??
-      records?.subagents?.find(
-        (entry) =>
-          String(entry.id) === task.taskId ||
-          entry.nativeTaskRef?.nativeId === task.taskId ||
-          (task.nativeItemId !== undefined && String(entry.id) === task.nativeItemId),
-      )?.runId ??
-      null;
+    const resolvedRunId = resolvePendingSubagentRunId(task, records);
     if (resolvedRunId === null) {
       return null;
     }
@@ -459,4 +477,46 @@ export const callingRunIdForShell = (
     }
   }
   return sharedRunId;
+};
+
+/**
+ * Whether any live background subagent on this provider instance belongs to a run other than
+ * `expectedRunId` (or an unknown run). Reads raw provider-thread rosters and active native
+ * subagents rather than the shell projection, which hides pending background work while a
+ * newer run is active.
+ */
+export const hasConflictingBackgroundSubagent = (
+  providerInstanceId: ProviderInstanceId | undefined,
+  expectedRunId: RunId,
+  records: {
+    readonly providerThreads?: ReadonlyArray<
+      Pick<OrchestrationV2ProviderThread, "providerInstanceId" | "pendingBackgroundTasks">
+    >;
+    readonly subagents?: ReadonlyArray<
+      Pick<
+        OrchestrationV2Subagent,
+        "id" | "runId" | "origin" | "providerInstanceId" | "status" | "nativeTaskRef"
+      >
+    >;
+    readonly turnItems?: ReadonlyArray<
+      Pick<OrchestrationV2TurnItem, "id" | "runId" | "nativeItemRef">
+    >;
+  },
+): boolean => {
+  const ambiguous = (runId: RunId | null | undefined) => runId == null || runId !== expectedRunId;
+  const hasConflictingProviderTask = (records.providerThreads ?? []).some(
+    (pt) =>
+      pt.providerInstanceId === providerInstanceId &&
+      (pt.pendingBackgroundTasks ?? []).some(
+        (task) => task.kind === "subagent" && ambiguous(resolvePendingSubagentRunId(task, records)),
+      ),
+  );
+  if (hasConflictingProviderTask) return true;
+  return (records.subagents ?? []).some(
+    (entry) =>
+      entry.origin === "provider_native" &&
+      entry.providerInstanceId === providerInstanceId &&
+      (entry.status === "pending" || entry.status === "running" || entry.status === "waiting") &&
+      ambiguous(entry.runId),
+  );
 };

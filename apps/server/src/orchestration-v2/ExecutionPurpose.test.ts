@@ -1,6 +1,10 @@
 import { expect, it } from "@effect/vitest";
-import { RunId, ThreadId } from "@t3tools/contracts";
+import { NodeId, ProviderInstanceId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import {
+  callingRunIdForShell,
+  hasConflictingBackgroundSubagent,
+} from "../mcp/McpInvocationContext.ts";
 import { purposeAfterAgentLink, resolveDelegatedPurposeIntent } from "./ExecutionPurpose.ts";
 
 const unscoped = { type: "unscoped", reason: "deliberate" } as const;
@@ -123,3 +127,92 @@ it.effect(
       });
     }),
 );
+
+it("resolves callingRunIdForShell and detects conflicting background subagents across runs", () => {
+  const provider = ProviderInstanceId.make("codex");
+  const runA = RunId.make("run:a");
+  const runB = RunId.make("run:b");
+  const base = {
+    archivedAt: null,
+    providerInstanceId: provider,
+  };
+
+  expect(
+    callingRunIdForShell({ ...base, activeRunId: runB, pendingBackgroundTasks: [] }, provider),
+  ).toBe(runB);
+  expect(
+    callingRunIdForShell(
+      {
+        ...base,
+        activeRunId: runB,
+        pendingBackgroundTasks: [
+          { taskId: "sub:a", kind: "subagent", providerInstanceId: provider, runId: runA },
+        ],
+      },
+      provider,
+    ),
+  ).toBeNull();
+  expect(
+    callingRunIdForShell(
+      {
+        ...base,
+        activeRunId: null,
+        pendingBackgroundTasks: [
+          { taskId: "turn-item:a", kind: "subagent", providerInstanceId: provider },
+        ],
+      },
+      provider,
+      { turnItems: [{ id: TurnItemId.make("turn-item:a"), runId: runA, nativeItemRef: null }] },
+    ),
+  ).toBe(runA);
+  expect(
+    callingRunIdForShell(
+      {
+        ...base,
+        activeRunId: null,
+        pendingBackgroundTasks: [
+          { taskId: "node:a", kind: "subagent", providerInstanceId: provider },
+        ],
+      },
+      provider,
+      { subagents: [{ id: NodeId.make("node:a"), runId: runA, nativeTaskRef: null }] },
+    ),
+  ).toBe(runA);
+
+  // Even when the shell projection hides pendingBackgroundTasks during active run B,
+  // raw providerThreads and active provider_native subagents expose the conflict with run A.
+  expect(
+    hasConflictingBackgroundSubagent(provider, runB, {
+      providerThreads: [
+        {
+          providerInstanceId: provider,
+          pendingBackgroundTasks: [{ taskId: "sub:a", kind: "subagent", runId: runA }],
+        },
+      ],
+    }),
+  ).toBe(true);
+  expect(
+    hasConflictingBackgroundSubagent(provider, runB, {
+      subagents: [
+        {
+          id: NodeId.make("node:a"),
+          runId: runA,
+          origin: "provider_native",
+          providerInstanceId: provider,
+          status: "running",
+          nativeTaskRef: null,
+        },
+      ],
+    }),
+  ).toBe(true);
+  expect(
+    hasConflictingBackgroundSubagent(provider, runB, {
+      providerThreads: [
+        {
+          providerInstanceId: provider,
+          pendingBackgroundTasks: [{ taskId: "sub:b", kind: "subagent", runId: runB }],
+        },
+      ],
+    }),
+  ).toBe(false);
+});

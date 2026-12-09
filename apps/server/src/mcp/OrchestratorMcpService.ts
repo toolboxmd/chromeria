@@ -183,6 +183,7 @@ import * as ScheduledTaskChecks from "../scheduledTaskChecks/ScheduledTaskChecks
 import {
   callingRunIdForShell,
   clientModeCeiling,
+  hasConflictingBackgroundSubagent,
   isLiveCallerShell,
   intersectModes,
   type McpInvocationScope,
@@ -1853,47 +1854,14 @@ const make = Effect.gen(function* () {
       threadId: ThreadId,
       parentRun: OrchestrationV2Run,
     ): Effect.fn.Return<Pick<OrchestrationV2Run, "id" | "purpose">, OrchestratorMcpFailure> {
-      const providerInstanceId = scope.thread?.providerInstanceId;
-      const { providerThreads, subagents, turnItems } = yield* loadThreadRecords(threadId, [
+      const records = yield* loadThreadRecords(threadId, [
         "providerThreads",
         "subagents",
         "turnItems",
       ]);
-      const ambiguous = (runId: RunId | null | undefined) =>
-        runId == null || runId !== parentRun.id;
-      const hasConflictingProviderTask = (providerThreads ?? []).some(
-        (pt) =>
-          pt.providerInstanceId === providerInstanceId &&
-          (pt.pendingBackgroundTasks ?? []).some((task) => {
-            if (task.kind !== "subagent") return false;
-            const resolved =
-              task.runId ??
-              (turnItems ?? []).find(
-                (item) =>
-                  String(item.id) === task.taskId ||
-                  item.nativeItemRef?.nativeId === task.taskId ||
-                  (task.nativeItemId !== undefined && String(item.id) === task.nativeItemId),
-              )?.runId ??
-              (subagents ?? []).find(
-                (entry) =>
-                  String(entry.id) === task.taskId ||
-                  entry.nativeTaskRef?.nativeId === task.taskId ||
-                  (task.nativeItemId !== undefined && String(entry.id) === task.nativeItemId),
-              )?.runId ??
-              null;
-            return ambiguous(resolved);
-          }),
-      );
-      const hasConflictingNativeSubagent = (subagents ?? []).some(
-        (entry) =>
-          entry.origin === "provider_native" &&
-          entry.providerInstanceId === providerInstanceId &&
-          (entry.status === "pending" ||
-            entry.status === "running" ||
-            entry.status === "waiting") &&
-          ambiguous(entry.runId),
-      );
-      if (!hasConflictingProviderTask && !hasConflictingNativeSubagent) {
+      if (
+        !hasConflictingBackgroundSubagent(scope.thread?.providerInstanceId, parentRun.id, records)
+      ) {
         return parentRun;
       }
       return {
