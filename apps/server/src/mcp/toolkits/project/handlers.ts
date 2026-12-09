@@ -614,6 +614,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               const { modelSelection, kitText } = yield* prism.resolve({
                 bare: input.bare !== undefined,
                 projectId,
+                workspaceRoot: cwd,
                 role: input.prismRole ?? "planner",
                 lane: input.lane,
                 explicit: validatedModelSelection,

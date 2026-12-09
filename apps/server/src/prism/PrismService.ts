@@ -63,6 +63,17 @@ export const projectDefaultSelection = Effect.fn("Prism.projectDefaultSelection"
   );
 });
 
+function withWorkspaceCatalog(
+  provider: ServerProvider,
+  workspaceRoot: string | undefined,
+): ServerProvider {
+  if (workspaceRoot === undefined) return provider;
+  const models = provider.workspaceSnapshots?.find(
+    (snapshot) => snapshot.cwd === workspaceRoot,
+  )?.models;
+  return models === undefined ? provider : { ...provider, models };
+}
+
 function findProviderModel(
   provider: ServerProvider | undefined,
   model: string,
@@ -203,6 +214,8 @@ export class PrismService extends Context.Service<
       readonly projectId: ProjectId;
       /** Destination project whose provider enablement applies (defaults to `projectId`). */
       readonly targetProjectId?: ProjectId | undefined;
+      /** Active workspace root used to project workspace-scoped provider catalogs. */
+      readonly workspaceRoot?: string | undefined;
       readonly role: PrismRole;
       readonly lane?: PrismLane | undefined;
       readonly explicit?: ModelSelection | undefined;
@@ -297,11 +310,15 @@ const make = Effect.gen(function* () {
         return (targetId: ProviderInstanceId) =>
           driver !== undefined && driverForInstance(snapshot, targetId) === driver;
       };
+      const projectProvider = (provider: ServerProvider | undefined) =>
+        provider === undefined ? undefined : withWorkspaceCatalog(provider, input.workspaceRoot);
       const preferences = prismRoleModels(kits, input.role, input.lane ?? DEFAULT_PRISM_LANE);
       if (input.explicit !== undefined) {
         const explicit = input.explicit;
         const modelSelection = input.validate ? yield* input.validate(explicit) : explicit;
-        const providers = ui ? yield* registry.getProviders : [];
+        const providers = ui
+          ? (yield* registry.getProviders).map((p) => withWorkspaceCatalog(p, input.workspaceRoot))
+          : [];
         // A Color may name a model by an alias of the slug a selection carries.
         const isUiColor = (selection: ModelSelection) =>
           preferences.some((color) => {
@@ -334,7 +351,7 @@ const make = Effect.gen(function* () {
           });
         return { modelSelection, modelSelections: [modelSelection], kitText };
       }
-      let providers = yield* registry.getProviders;
+      let rawProviders = yield* registry.getProviders;
       if (ui && preferences.length === 0)
         return yield* new OrchestratorMcpFailure({
           code: "provider_unavailable",
@@ -357,7 +374,7 @@ const make = Effect.gen(function* () {
       let failures = recorded.filter(
         (f) =>
           !limitRestarted(
-            providers.find((p) => p.instanceId === f.provider_instance_id),
+            rawProviders.find((p) => p.instanceId === f.provider_instance_id),
             f,
           ),
       );
@@ -374,7 +391,9 @@ const make = Effect.gen(function* () {
       const enablementProjectId = input.targetProjectId ?? input.projectId;
       for (const candidate of candidates) {
         if (started.length >= count) break;
-        const primaryProvider = providers.find((p) => p.instanceId === candidate.instanceId);
+        const primaryProvider = projectProvider(
+          rawProviders.find((p) => p.instanceId === candidate.instanceId),
+        );
         const primaryMatch = findProviderModel(primaryProvider, candidate.model);
         const resolvedSourceModel = primaryMatch?.slug ?? candidate.model;
         const attemptInstanceIds = [
@@ -382,7 +401,7 @@ const make = Effect.gen(function* () {
           ...resolveFallbackInstanceChain(
             candidate.instanceId,
             fallbacks,
-            sameDriver(providers, candidate.instanceId),
+            sameDriver(rawProviders, candidate.instanceId),
           ),
         ];
         for (const attemptInstanceId of attemptInstanceIds) {
@@ -391,8 +410,9 @@ const make = Effect.gen(function* () {
           const attempt = isFallback
             ? { ...candidate, instanceId: attemptInstanceId, model: resolvedSourceModel }
             : candidate;
-          let provider = providers.find((p) => p.instanceId === attempt.instanceId);
-          if (!provider?.enabled) {
+          let rawProvider = rawProviders.find((p) => p.instanceId === attempt.instanceId);
+          let provider = projectProvider(rawProvider);
+          if (!rawProvider || !provider?.enabled) {
             skip(attempt, provider ? "provider is disabled" : "provider is not configured");
             continue;
           }
@@ -440,8 +460,10 @@ const make = Effect.gen(function* () {
               (): ReadonlyArray<UsageLimitFailure> => [],
             );
             failures = failures.filter((f) => !cleared.includes(f));
-            providers = yield* registry.getProviders;
-            provider = providers.find((p) => p.instanceId === attempt.instanceId) ?? provider;
+            rawProviders = yield* registry.getProviders;
+            rawProvider =
+              rawProviders.find((p) => p.instanceId === attempt.instanceId) ?? rawProvider;
+            provider = projectProvider(rawProvider) ?? provider;
           }
           const block = usageBlock(provider, failures, now, attempt.model, exactSlugOnly);
           if (block !== undefined) {
@@ -450,10 +472,10 @@ const make = Effect.gen(function* () {
               provider.availability !== "unavailable" &&
               findProviderModel(provider, attempt.model, { exactSlugOnly }) !== undefined;
             const credits: CodexCreditAdmission = mayUseCredits
-              ? (creditAdmissions.get(provider) ??
+              ? (creditAdmissions.get(rawProvider) ??
                 (yield* codexCreditAdmission(provider, now, settings.getSettings, failures)))
               : { admitted: false };
-            if (mayUseCredits) creditAdmissions.set(provider, credits);
+            if (mayUseCredits) creditAdmissions.set(rawProvider, credits);
             if (!credits.admitted) {
               skip(
                 attempt,
@@ -505,14 +527,16 @@ const make = Effect.gen(function* () {
             skip(attempt, validated.replace(/\.$/, ""));
             continue;
           }
+          let rawRefreshedProvider: ServerProvider | undefined;
           let refreshedProvider: ServerProvider | undefined;
           if (input.validate !== undefined) {
-            providers = yield* registry.getProviders;
-            refreshedProvider = providers.find((p) => p.instanceId === validated.instanceId);
-            if (refreshedProvider === undefined) {
+            rawProviders = yield* registry.getProviders;
+            rawRefreshedProvider = rawProviders.find((p) => p.instanceId === validated.instanceId);
+            if (rawRefreshedProvider === undefined) {
               skip(attempt, "provider is not configured");
               continue;
             }
+            refreshedProvider = withWorkspaceCatalog(rawRefreshedProvider, input.workspaceRoot);
           }
           const advertisedModel =
             refreshedProvider !== undefined
@@ -530,7 +554,11 @@ const make = Effect.gen(function* () {
             skip(attempt, "model is not advertised by the provider");
             continue;
           }
-          if (refreshedProvider !== undefined && refreshedProvider !== provider) {
+          if (
+            rawRefreshedProvider !== undefined &&
+            refreshedProvider !== undefined &&
+            rawRefreshedProvider !== rawProvider
+          ) {
             if (!isProviderLaunchEligible(refreshedProvider)) {
               skip(attempt, "provider is unavailable");
               continue;
@@ -545,7 +573,7 @@ const make = Effect.gen(function* () {
             if (refreshedBlock !== undefined) {
               const mayUseCredits = advertisedModel !== undefined;
               const credits: CodexCreditAdmission = mayUseCredits
-                ? (creditAdmissions.get(refreshedProvider) ??
+                ? (creditAdmissions.get(rawRefreshedProvider) ??
                   (yield* codexCreditAdmission(
                     refreshedProvider,
                     now,
@@ -553,7 +581,7 @@ const make = Effect.gen(function* () {
                     failures,
                   )))
                 : { admitted: false };
-              if (mayUseCredits) creditAdmissions.set(refreshedProvider, credits);
+              if (mayUseCredits) creditAdmissions.set(rawRefreshedProvider, credits);
               if (!credits.admitted) {
                 skip(
                   attempt,

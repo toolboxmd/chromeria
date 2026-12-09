@@ -2519,7 +2519,7 @@ describe("PrismService instance fallbacks", () => {
         const codex2 = ProviderInstanceId.make("codex-2");
         const codex3 = ProviderInstanceId.make("codex-3");
         const weeklyWindow = {
-          id: "weekly",
+          id: "secondary",
           kind: "weekly" as const,
           label: "Weekly",
           usedPercent: 100,
@@ -2564,22 +2564,28 @@ describe("PrismService instance fallbacks", () => {
           codex2ErrorWithWeekly,
           codex3Healthy,
         ];
+        let creditReads = 0;
+        const validatedInstances: Array<ProviderInstanceId> = [];
         const codexRefreshedResult = yield* Effect.gen(function* () {
           yield* registerCodexCreditRead(
             codex2,
-            Effect.succeed({
-              route: "native",
-              rateLimits: {
-                secondary: { usedPercent: 100, resetsAt: 1_796_083_200 },
-                credits: { hasCredits: true, unlimited: false, balance: "50" },
-              },
-            } satisfies CodexAccountLimits),
+            Effect.sync(() => {
+              creditReads += 1;
+              return {
+                route: "native",
+                rateLimits: {
+                  secondary: { usedPercent: 100, resetsAt: 1_796_083_200 },
+                  credits: { hasCredits: true, unlimited: false, balance: "50" },
+                },
+              } satisfies CodexAccountLimits;
+            }),
           );
           const service = yield* Prism.PrismService;
           return yield* service.resolve({
             projectId,
             role: "reviewer",
             validate: (selection) => {
+              validatedInstances.push(selection.instanceId);
               if (selection.instanceId === codex2) {
                 codexProviders = [codex1Exhausted, codex2RefreshedMonthlySpent, codex3Healthy];
               }
@@ -2625,7 +2631,90 @@ describe("PrismService instance fallbacks", () => {
           ),
           Effect.provideService(CodexCreditReads, new Map()),
         );
+        assert.strictEqual(creditReads, 1);
+        assert.deepStrictEqual(validatedInstances, [codex2, codex3]);
         assert.strictEqual(codexRefreshedResult.modelSelection.instanceId, codex3);
+
+        // Case 9: workspace-scoped backup catalogs: backup B advertising exact "fable" only in
+        // "/repo/active" wins when workspaceRoot is "/repo/active" and is skipped for "/repo/other".
+        const workspacePrimary: ServerProvider = {
+          ...customPrimary,
+          usageLimits: {
+            checkedAt: "2026-11-26T00:00:00.000Z",
+            windows: [
+              {
+                id: "5h",
+                kind: "session",
+                label: "5h",
+                usedPercent: 100,
+                resetsAt: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+          },
+        };
+        const workspaceScopedBackup: ServerProvider = {
+          ...p2,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+          workspaceSnapshots: [
+            {
+              cwd: "/repo/active",
+              checkedAt: "2026-11-26T00:00:00.000Z",
+              slashCommands: [],
+              skills: [],
+              models: [
+                ...p2.models,
+                {
+                  slug: "fable",
+                  name: "Workspace Fable",
+                  isCustom: true,
+                  capabilities: null,
+                },
+              ],
+            },
+          ],
+        };
+        const runWorkspaceCase = (workspaceRoot: string) =>
+          Effect.gen(function* () {
+            const service = yield* Prism.PrismService;
+            return yield* service.resolve({
+              projectId,
+              workspaceRoot,
+              role: "worker",
+              lane: "ui",
+              validate: (selection) => Effect.succeed(selection),
+            });
+          }).pipe(
+            Effect.provide(
+              Prism.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    registry([workspacePrimary, workspaceScopedBackup, exactCustomBackup]),
+                    Settings.layerTest({
+                      providerInstances: claudeProviderInstances,
+                      prismRoles: {
+                        worker: {
+                          lanes: {
+                            ui: [{ instanceId: claude1, model: "fable" }],
+                          },
+                        },
+                      },
+                      prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          );
+        assert.deepStrictEqual((yield* runWorkspaceCase("/repo/active")).modelSelection, {
+          instanceId: claude2,
+          model: "fable",
+        });
+        assert.deepStrictEqual((yield* runWorkspaceCase("/repo/other")).modelSelection, {
+          instanceId: claude3,
+          model: "fable",
+        });
       }),
   );
 });

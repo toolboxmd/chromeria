@@ -1951,6 +1951,7 @@ const make = Effect.gen(function* () {
     ).pipe(Effect.provideService(ProviderRegistry.ProviderRegistry, providerRegistry));
     const resolved = yield* prism.resolve({
       projectId: request.projectId,
+      workspaceRoot: project.value.workspaceRoot,
       role: request.role,
       lane: request.lane,
       inherited,
@@ -3131,6 +3132,7 @@ const make = Effect.gen(function* () {
         // Prism walks the role's Colors in order; one that cannot start yields to the next.
         const colors = yield* prism.resolve({
           projectId: parent.thread.projectId,
+          workspaceRoot: cwd,
           role,
           lane: input.lane,
           inherited: parent.thread.modelSelection,
@@ -4363,6 +4365,7 @@ const make = Effect.gen(function* () {
         bare: input.bare !== undefined,
         projectId: parent.thread.projectId,
         targetProjectId: input.projectId,
+        workspaceRoot: cwd,
         role: prismRole,
         lane: input.lane,
         explicit: explicitTarget?.modelSelection,
