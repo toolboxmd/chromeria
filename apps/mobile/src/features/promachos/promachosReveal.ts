@@ -22,3 +22,19 @@ export function promachosRevealTime(
 ): string {
   return formatMessageTime(createdAt, Date.parse(createdAt));
 }
+
+/**
+ * Where the time gutter sits so it is on the physical right, the side a left swipe opens. React
+ * Native mirrors `left`/`right` when it swaps them in a right-to-left layout, and always mirrors
+ * flex alignment there, while the rows' `translateX` stays physical.
+ */
+export function promachosRevealGutterPlacement(layout: {
+  readonly isRTL: boolean;
+  readonly swapsLeftAndRight: boolean;
+}) {
+  const edge = layout.isRTL && layout.swapsLeftAndRight ? "left" : "right";
+  return {
+    [edge]: -PROMACHOS_REVEAL_WIDTH,
+    alignItems: layout.isRTL ? "flex-start" : "flex-end",
+  } as const;
+}

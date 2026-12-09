@@ -1,7 +1,8 @@
-import { createContext, use, useState, type ReactNode } from "react";
-import { StyleSheet, View } from "react-native";
-import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import { createContext, use, useEffect, type ReactNode } from "react";
+import { I18nManager, StyleSheet, View } from "react-native";
+import { GestureDetector, usePanGesture } from "react-native-gesture-handler";
 import Animated, {
+  cancelAnimation,
   Extrapolation,
   interpolate,
   useAnimatedStyle,
@@ -12,8 +13,17 @@ import Animated, {
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { PromachosChatContext } from "./PromachosBubbles";
-import { PROMACHOS_REVEAL_WIDTH, promachosRevealOffset } from "./promachosReveal";
+import {
+  PROMACHOS_REVEAL_WIDTH,
+  promachosRevealGutterPlacement,
+  promachosRevealOffset,
+} from "./promachosReveal";
 
+// The layout direction is fixed for the life of the app process.
+const GUTTER_PLACEMENT = promachosRevealGutterPlacement({
+  isRTL: I18nManager.isRTL,
+  swapsLeftAndRight: I18nManager.doLeftAndRightSwapInRTL,
+});
 const RETURN_SPRING = { damping: 26, stiffness: 260, overshootClamping: true };
 
 /** The message rows' shared horizontal offset: 0 at rest, negative while a left swipe shows times. */
@@ -21,33 +31,33 @@ const PromachosTimestampRevealContext = createContext<SharedValue<number> | null
 
 /**
  * In a Promachos chat, a left swipe anywhere on the feed slides every message row aside to show
- * its time, and releasing springs them back. Other threads render the feed untouched.
+ * its time, and releasing springs them back. The wrapper is the same in every thread, so the feed
+ * stays mounted when the chat turns out to be his; only the gesture and the rows' context switch.
  */
 export function PromachosTimestampReveal(props: { readonly children: ReactNode }) {
-  return use(PromachosChatContext) ? (
-    <RevealGesture>{props.children}</RevealGesture>
-  ) : (
-    props.children
-  );
-}
-
-function RevealGesture(props: { readonly children: ReactNode }) {
+  const promachos = use(PromachosChatContext);
   const offset = useSharedValue(0);
-  const [gesture] = useState(() =>
-    Gesture.Pan()
-      // Leftward only: a rightward drag fails this pan, leaving it to a bubble's own gesture.
-      .activeOffsetX(-12)
-      .failOffsetX(12)
-      .failOffsetY([-10, 10])
-      .onUpdate((event) => {
-        offset.set(promachosRevealOffset(event.translationX));
-      })
-      .onFinalize(() => {
-        offset.set(withSpring(0, RETURN_SPRING));
-      }),
-  );
+  const gesture = usePanGesture({
+    enabled: promachos,
+    // Leftward only: a rightward drag fails this pan, leaving it to a bubble's own gesture.
+    activeOffsetX: -12,
+    failOffsetX: 12,
+    failOffsetY: [-10, 10],
+    onUpdate: (event) => {
+      offset.set(promachosRevealOffset(event.translationX));
+    },
+    onFinalize: () => {
+      offset.set(withSpring(0, RETURN_SPRING));
+    },
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a swipe cut off by leaving Promachos mode must not leave the rows shifted when the mode returns
+  useEffect(() => {
+    if (promachos) return;
+    cancelAnimation(offset);
+    offset.set(0);
+  }, [promachos, offset]);
   return (
-    <PromachosTimestampRevealContext value={offset}>
+    <PromachosTimestampRevealContext value={promachos ? offset : null}>
       <GestureDetector gesture={gesture}>
         <View collapsable={false} style={styles.feed}>
           {props.children}
@@ -89,12 +99,12 @@ function RevealedRow(props: {
   return (
     <Animated.View style={rowStyle}>
       {props.children}
-      {/* Outside the row's right edge, so it takes no room and covers nothing at rest. */}
+      {/* Outside the row's physical right edge, so it takes no room and covers nothing at rest. */}
       <Animated.View
         pointerEvents="none"
         accessibilityElementsHidden
         importantForAccessibility="no-hide-descendants"
-        style={[styles.time, timeStyle]}
+        style={[styles.time, GUTTER_PLACEMENT, timeStyle]}
       >
         <Text
           numberOfLines={1}
@@ -114,9 +124,7 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: 0,
     bottom: 0,
-    right: -PROMACHOS_REVEAL_WIDTH,
     width: PROMACHOS_REVEAL_WIDTH,
-    alignItems: "flex-end",
     justifyContent: "center",
   },
 });

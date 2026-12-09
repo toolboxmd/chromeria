@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   PROMACHOS_REVEAL_WIDTH,
+  promachosRevealGutterPlacement,
   promachosRevealOffset,
   promachosRevealTime,
 } from "./promachosReveal";
@@ -39,5 +40,24 @@ describe("promachosRevealTime", () => {
 
   it("is empty for an unreadable time", () => {
     expect(promachosRevealTime(createMessageTimeFormatter(true, "en-US"), "nope")).toBe("");
+  });
+});
+
+describe("promachosRevealGutterPlacement", () => {
+  it("keeps the gutter on the physical right, its text against the outer edge", () => {
+    expect(promachosRevealGutterPlacement({ isRTL: false, swapsLeftAndRight: true })).toEqual({
+      right: -PROMACHOS_REVEAL_WIDTH,
+      alignItems: "flex-end",
+    });
+    // Mirrored: `left` lands on the physical right, and so does `flex-start`.
+    expect(promachosRevealGutterPlacement({ isRTL: true, swapsLeftAndRight: true })).toEqual({
+      left: -PROMACHOS_REVEAL_WIDTH,
+      alignItems: "flex-start",
+    });
+    // Right-to-left without the swap: `right` stays physical, flex alignment still mirrors.
+    expect(promachosRevealGutterPlacement({ isRTL: true, swapsLeftAndRight: false })).toEqual({
+      right: -PROMACHOS_REVEAL_WIDTH,
+      alignItems: "flex-start",
+    });
   });
 });

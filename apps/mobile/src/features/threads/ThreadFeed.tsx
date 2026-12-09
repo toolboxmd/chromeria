@@ -2230,16 +2230,21 @@ function RunFoldButton({
 function renderFeedEntry(...[info, props]: Parameters<typeof renderFeedEntryRow>) {
   const row = renderFeedEntryRow(info, props);
   const entry = info.item;
-  const timed =
-    props.promachos &&
-    row !== null &&
-    entry.type === "message" &&
-    !isCompactionCommandFeedEntry(entry) &&
-    !isThreadMoveMessage(entry.message) &&
-    props.workflowOpening?.messageId !== entry.message.id;
+  // Every row drawn as a bubble; the dividers stored as messages stay where they are.
+  const sentAt =
+    !props.promachos || row === null
+      ? null
+      : entry.type === "sent-message" || entry.type === "guest-pending"
+        ? entry.createdAt
+        : entry.type === "message" &&
+            !isCompactionCommandFeedEntry(entry) &&
+            !isThreadMoveMessage(entry.message) &&
+            props.workflowOpening?.messageId !== entry.message.id
+          ? entry.message.createdAt
+          : null;
   return (
     <PromachosTimestampRow
-      time={timed ? promachosRevealTime(props.formatMessageTime, entry.message.createdAt) : null}
+      time={sentAt === null ? null : promachosRevealTime(props.formatMessageTime, sentAt)}
     >
       {row}
     </PromachosTimestampRow>
