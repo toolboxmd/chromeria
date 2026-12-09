@@ -1045,3 +1045,7 @@ apps/mobile/src/features/threads/thread-workflow-opening.tsx
 apps/mobile/src/features/threads/work-log-layout.tsx
 apps/mobile/src/features/threads/ThreadWorkspaceSheet.tsx
 apps/mobile/src/features/threads/worktree-setup-card.tsx
+
+# Prism ordered per-instance fallback chains (#1214)
+packages/shared/src/usageLimits.ts
+packages/shared/src/usageLimits.test.ts

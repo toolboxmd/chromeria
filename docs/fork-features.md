@@ -1385,7 +1385,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "https://github.com/toolboxmd/chromeria/issues/424",
     "https://github.com/toolboxmd/chromeria/issues/579",
     "https://github.com/toolboxmd/chromeria/issues/1001",
-    "https://github.com/toolboxmd/chromeria/issues/1020"
+    "https://github.com/toolboxmd/chromeria/issues/1020",
+    "https://github.com/toolboxmd/chromeria/issues/1214"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/pull/183",
@@ -1433,7 +1434,9 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/usage/UsageLimits.tsx",
     "apps/web/src/components/usage/UsageLimitsPooled.tsx",
     "apps/mobile/src/features/usage/UsageLimitsSection.tsx",
-    "docs/user/usage.md"
+    "docs/user/usage.md",
+    "packages/shared/src/usageLimits.ts",
+    "packages/shared/src/usageLimits.test.ts"
   ],
   "sharedFiles": [
     "apps/server/src/mcp/toolkits/project/handlers.test.ts",
@@ -1460,7 +1463,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "readRecoveryState",
     "autoResumeLimitedThreads",
     "limitRecovery",
-    "forkRetirement"
+    "forkRetirement",
+    "prismInstanceFallbacks"
   ]
 }
 ```
@@ -1477,7 +1481,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "https://github.com/toolboxmd/chromeria/issues/395",
     "https://github.com/toolboxmd/chromeria/issues/397",
     "https://github.com/toolboxmd/chromeria/issues/399",
-    "https://github.com/toolboxmd/chromeria/issues/400"
+    "https://github.com/toolboxmd/chromeria/issues/400",
+    "https://github.com/toolboxmd/chromeria/issues/1214"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/pull/183",
@@ -1535,7 +1540,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "prismRole",
     "Researcher",
     "Roast",
-    "Judge"
+    "Judge",
+    "prismInstanceFallbacks"
   ]
 }
 ```

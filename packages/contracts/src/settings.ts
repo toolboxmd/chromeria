@@ -1499,6 +1499,10 @@ export const ServerSettings = Schema.Struct({
   prismUseCredits: Schema.Record(ProviderInstanceId, Schema.Boolean).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  /** Ordered per-instance fallback chains Prism and new-thread selection walk when an instance cannot take work. */
+  prismInstanceFallbacks: Schema.Record(ProviderInstanceId, Schema.Array(ProviderInstanceId)).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   worktreeCleanup: WorktreeCleanup.pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   storageCleanup: StorageCleanupSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(StorageCleanupSettings)({}))),
@@ -2241,6 +2245,9 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   prismRoles: Schema.optionalKey(PrismRoleKitsPatch),
   prismUseCredits: Schema.optionalKey(Schema.Record(ProviderInstanceId, Schema.Boolean)),
+  prismInstanceFallbacks: Schema.optionalKey(
+    Schema.Record(ProviderInstanceId, Schema.Array(ProviderInstanceId)),
+  ),
   spectrum: Schema.optionalKey(SpectrumSettings),
   threadIdleModes: Schema.optionalKey(Schema.Record(ThreadId, Schema.NullOr(ThreadIdleMode))),
   // Applied under the settings write lock, only to an entry that is still the `expected` activation.

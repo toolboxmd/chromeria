@@ -270,6 +270,32 @@ export function prismRoleModels(
   return role === "worker" ? kits.worker.lanes[lane] : kits[role].models;
 }
 
+/**
+ * Ordered, deduplicated fallback instance ids for `instanceId`, following transitive
+ * chains (`A -> [B]`, `B -> [C]` => `[B, C]`) with cycle protection.
+ */
+export function resolveFallbackInstanceChain(
+  instanceId: ProviderInstanceId,
+  fallbacks: Readonly<Record<string, ReadonlyArray<ProviderInstanceId>>> | undefined,
+): ReadonlyArray<ProviderInstanceId> {
+  if (!fallbacks) return [];
+  const seen = new Set<string>([instanceId]);
+  const result: Array<ProviderInstanceId> = [];
+  const queue: Array<ProviderInstanceId> = [instanceId];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const targets = Object.hasOwn(fallbacks, current) ? fallbacks[current] : undefined;
+    if (!targets) continue;
+    for (const target of targets) {
+      if (seen.has(target)) continue;
+      seen.add(target);
+      result.push(target);
+      queue.push(target);
+    }
+  }
+  return result;
+}
+
 const kitPatchFields = {
   instructions: Schema.optionalKey(TrimmedString),
   skills: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),

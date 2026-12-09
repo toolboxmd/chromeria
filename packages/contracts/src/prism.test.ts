@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   ProjectId,
+  ProviderInstanceId,
   OrchestratorMcpDelegateTaskInput,
   OrchestrationV2RemoteTaskLaunch,
   OrchestrationV2RemoteTaskChild,
@@ -16,6 +17,7 @@ import {
   PrismRole,
   PrismRoleKits,
   PrismRoleKitsPatch,
+  resolveFallbackInstanceChain,
   StoredPrismRole,
 } from "./prism.ts";
 import { ProjectSettingsOverrides, ServerSettings } from "./settings.ts";
@@ -362,4 +364,28 @@ it("uses the existing model option decoder and rejects malformed Color option ar
   expect(() =>
     decodeColor({ instanceId: "codex", model: "sol", options: [{ id: "serviceTier", value: 3 }] }),
   ).toThrow();
+});
+
+describe("resolveFallbackInstanceChain", () => {
+  const a = ProviderInstanceId.make("claude-a");
+  const b = ProviderInstanceId.make("claude-b");
+  const c = ProviderInstanceId.make("claude-c");
+  const d = ProviderInstanceId.make("claude-d");
+
+  it("follows direct and transitive chains in breadth-first order with deduplication and cycle protection", () => {
+    expect(resolveFallbackInstanceChain(a, undefined)).toEqual([]);
+    expect(resolveFallbackInstanceChain(a, { [a]: [b], [b]: [c] })).toEqual([b, c]);
+    expect(resolveFallbackInstanceChain(a, { [a]: [b, d], [b]: [c] })).toEqual([b, d, c]);
+    expect(resolveFallbackInstanceChain(a, { [a]: [b], [b]: [a, c], [c]: [b] })).toEqual([b, c]);
+    expect(resolveFallbackInstanceChain(a, { [a]: [a, b, b] })).toEqual([b]);
+  });
+
+  it("round-trips prismInstanceFallbacks in ServerSettings", () => {
+    const stored = decodeServerSettings({ prismInstanceFallbacks: { [a]: [b, c] } });
+    expect(stored.prismInstanceFallbacks).toEqual({ [a]: [b, c] });
+    expect(decodeServerSettings(encodeServerSettings(stored)).prismInstanceFallbacks).toEqual({
+      [a]: [b, c],
+    });
+    expect(decodeServerSettings({}).prismInstanceFallbacks).toEqual({});
+  });
 });

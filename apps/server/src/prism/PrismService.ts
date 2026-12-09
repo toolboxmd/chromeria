@@ -7,6 +7,7 @@ import {
   isProviderAvailable,
   OrchestratorMcpFailure,
   prismRoleModels,
+  resolveFallbackInstanceChain,
   type ModelSelection,
   type OrchestratorMcpTaskRole,
   type PrismDelegateRole,
@@ -211,12 +212,19 @@ function roleRun(kits: PrismRoleKits, role: PrismRole): number {
   return isPrismRunGroupRole(role) ? kits[role].run : 1;
 }
 
+function selectionKey(selection: ModelSelection): string {
+  const options = [...(selection.options ?? [])]
+    .toSorted((a, b) => a.id.localeCompare(b.id))
+    .map((option) => [option.id, option.value]);
+  return JSON.stringify([selection.instanceId, selection.model, options]);
+}
+
 const make = Effect.gen(function* () {
   yield* Effect.orDie(initializeResetRedemptions);
   const registry = yield* ProviderRegistry.ProviderRegistry;
   const settings = yield* ServerSettings.ServerSettingsService;
   const sql = yield* SqlClient.SqlClient;
-  const readKits = (projectId: ProjectId) =>
+  const readPrismSettings = (projectId: ProjectId) =>
     settings.getSettings.pipe(
       Effect.mapError(
         () =>
@@ -225,13 +233,16 @@ const make = Effect.gen(function* () {
             message: "Unable to read Prism settings.",
           }),
       ),
-      Effect.map((saved) => resolveProjectSettings(saved, projectId).settings.prismRoles),
+      Effect.map((saved) => ({
+        kits: resolveProjectSettings(saved, projectId).settings.prismRoles,
+        fallbacks: saved.prismInstanceFallbacks,
+      })),
     );
   const run: PrismService["Service"]["run"] = (input) =>
-    readKits(input.projectId).pipe(Effect.map((kits) => roleRun(kits, input.role)));
+    readPrismSettings(input.projectId).pipe(Effect.map(({ kits }) => roleRun(kits, input.role)));
   const resolve: PrismService["Service"]["resolve"] = Effect.fn("PrismService.resolve")(
     function* (input) {
-      const kits = yield* readKits(input.projectId);
+      const { kits, fallbacks } = yield* readPrismSettings(input.projectId);
       const kit = kits[input.role];
       const kitText = input.bare
         ? ""
@@ -262,7 +273,10 @@ const make = Effect.gen(function* () {
         const isUiColor = (selection: ModelSelection) =>
           preferences.some(
             (color) =>
-              color.instanceId === selection.instanceId &&
+              (color.instanceId === selection.instanceId ||
+                resolveFallbackInstanceChain(color.instanceId, fallbacks).includes(
+                  selection.instanceId,
+                )) &&
               slug(color.instanceId, color.model) === slug(selection.instanceId, selection.model),
           );
         if (ui && !isUiColor(explicit) && !isUiColor(modelSelection))
@@ -303,6 +317,7 @@ const make = Effect.gen(function* () {
         preferences.length > 0 ? preferences : input.inherited ? [input.inherited] : [];
       const count = Math.max(1, input.count ?? 1);
       const started: Array<ModelSelection> = [];
+      const startedKeys = new Set<string>();
       const skipped: Array<string> = [];
       // One credit decision per instance for this call; nothing outlives it.
       const creditAdmissions = new Map<string, CodexCreditAdmission>();
@@ -310,113 +325,132 @@ const make = Effect.gen(function* () {
         skipped.push(`${candidate.instanceId}/${candidate.model}: ${reason}`);
       for (const candidate of candidates) {
         if (started.length >= count) break;
-        let provider = providers.find((p) => p.instanceId === candidate.instanceId);
-        if (!provider?.enabled) {
-          skip(candidate, provider ? "provider is disabled" : "provider is not configured");
-          continue;
-        }
-        const showRoom = failures.filter(
-          (f) =>
-            f.provider_instance_id === candidate.instanceId && limitShowsRoom(provider, f, now),
-        );
-        if (showRoom.length > 0) {
-          // A slow check outlives this decision and clears the limit for the next one.
-          const clearing = yield* clearRefilled(
-            showRoom,
-            registry.refreshUsageLimits(candidate.instanceId).pipe(
-              Effect.andThen(registry.getProviders),
-              Effect.map((all) => all.find((p) => p.instanceId === candidate.instanceId)),
-            ),
-          ).pipe(
-            Effect.provideService(SqlClient.SqlClient, sql),
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Prism could not check a refilled usage limit.", { cause }).pipe(
-                Effect.as<ReadonlyArray<UsageLimitFailure>>([]),
-              ),
-            ),
-            Effect.forkDetach,
-          );
-          const cleared = Option.getOrElse(
-            yield* Fiber.join(clearing).pipe(Effect.timeoutOption(READ_BOUND)),
-            (): ReadonlyArray<UsageLimitFailure> => [],
-          );
-          failures = failures.filter((f) => !cleared.includes(f));
-          providers = yield* registry.getProviders;
-          provider = providers.find((p) => p.instanceId === candidate.instanceId) ?? provider;
-        }
-        const block = usageBlock(provider, failures, now, candidate.model);
-        if (block !== undefined) {
-          // No credit check for an unavailable instance or an unadvertised model.
-          const mayUseCredits =
-            provider.availability !== "unavailable" &&
-            provider.models.some(
-              (m) => m.slug === candidate.model || m.aliases?.includes(candidate.model),
-            );
-          const credits: CodexCreditAdmission = mayUseCredits
-            ? (creditAdmissions.get(candidate.instanceId) ??
-              (yield* codexCreditAdmission(provider, now, settings.getSettings, failures)))
-            : { admitted: false };
-          if (mayUseCredits) creditAdmissions.set(candidate.instanceId, credits);
-          if (!credits.admitted) {
-            skip(
-              candidate,
-              credits.reason ? `${block}; credits cannot cover it: ${credits.reason}` : block,
-            );
+        const attemptInstanceIds = [
+          candidate.instanceId,
+          ...resolveFallbackInstanceChain(candidate.instanceId, fallbacks),
+        ];
+        for (const attemptInstanceId of attemptInstanceIds) {
+          const attempt =
+            attemptInstanceId === candidate.instanceId
+              ? candidate
+              : { ...candidate, instanceId: attemptInstanceId };
+          let provider = providers.find((p) => p.instanceId === attempt.instanceId);
+          if (!provider?.enabled) {
+            skip(attempt, provider ? "provider is disabled" : "provider is not configured");
             continue;
           }
+          const showRoom = failures.filter(
+            (f) =>
+              f.provider_instance_id === attempt.instanceId && limitShowsRoom(provider, f, now),
+          );
+          if (showRoom.length > 0) {
+            // A slow check outlives this decision and clears the limit for the next one.
+            const clearing = yield* clearRefilled(
+              showRoom,
+              registry.refreshUsageLimits(attempt.instanceId).pipe(
+                Effect.andThen(registry.getProviders),
+                Effect.map((all) => all.find((p) => p.instanceId === attempt.instanceId)),
+              ),
+            ).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Prism could not check a refilled usage limit.", { cause }).pipe(
+                  Effect.as<ReadonlyArray<UsageLimitFailure>>([]),
+                ),
+              ),
+              Effect.forkDetach,
+            );
+            const cleared = Option.getOrElse(
+              yield* Fiber.join(clearing).pipe(Effect.timeoutOption(READ_BOUND)),
+              (): ReadonlyArray<UsageLimitFailure> => [],
+            );
+            failures = failures.filter((f) => !cleared.includes(f));
+            providers = yield* registry.getProviders;
+            provider = providers.find((p) => p.instanceId === attempt.instanceId) ?? provider;
+          }
+          const block = usageBlock(provider, failures, now, attempt.model);
+          if (block !== undefined) {
+            // No credit check for an unavailable instance or an unadvertised model.
+            const mayUseCredits =
+              provider.availability !== "unavailable" &&
+              provider.models.some(
+                (m) => m.slug === attempt.model || m.aliases?.includes(attempt.model),
+              );
+            const credits: CodexCreditAdmission = mayUseCredits
+              ? (creditAdmissions.get(attempt.instanceId) ??
+                (yield* codexCreditAdmission(provider, now, settings.getSettings, failures)))
+              : { admitted: false };
+            if (mayUseCredits) creditAdmissions.set(attempt.instanceId, credits);
+            if (!credits.admitted) {
+              skip(
+                attempt,
+                credits.reason ? `${block}; credits cannot cover it: ${credits.reason}` : block,
+              );
+              continue;
+            }
+          }
+          // A validator can re-probe stale unavailable snapshots before refusing the candidate.
+          const rechecking =
+            provider.availability === "unavailable" && input.validate !== undefined;
+          if (provider.availability === "unavailable" && !rechecking) {
+            skip(attempt, "provider is unavailable");
+            continue;
+          }
+          const model = provider.models.find(
+            (m) => m.slug === attempt.model || m.aliases?.includes(attempt.model),
+          );
+          if (!model && !rechecking && (preferences.length > 0 || provider.models.length > 0)) {
+            skip(attempt, "model is not advertised by the provider");
+            continue;
+          }
+          const selection = colorModelSelection(
+            { ...attempt, model: model?.slug ?? attempt.model },
+            provider.driver,
+          );
+          const validated = yield* (
+            input.validate ? input.validate(selection) : Effect.succeed(selection)
+          ).pipe(
+            Effect.catchIf(
+              (error) =>
+                error.code === "provider_unavailable" || error.code === "model_unavailable",
+              (error) => Effect.succeed(error.message),
+            ),
+          );
+          if (typeof validated === "string") {
+            skip(attempt, validated.replace(/\.$/, ""));
+            continue;
+          }
+          const advertisedModel = rechecking
+            ? (yield* registry.getProviders)
+                .find((p) => p.instanceId === validated.instanceId)
+                ?.models.find(
+                  (m) => m.slug === validated.model || m.aliases?.includes(validated.model),
+                )
+            : model;
+          // New Color options must be advertised; legacy effort still works with older catalogs.
+          const descriptors = advertisedModel?.capabilities?.optionDescriptors;
+          const invalidColorOptions = invalidOptionSelections(
+            attempt.options ?? [],
+            preferences.length > 0 ? (descriptors ?? []) : descriptors,
+          );
+          const invalid =
+            invalidColorOptions.length > 0
+              ? invalidColorOptions
+              : invalidOptionSelections(validated.options ?? [], descriptors);
+          if (invalid.length > 0)
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: `Model ${validated.model} on provider ${validated.instanceId} rejected options: ${invalid.join(" ")}`,
+            });
+          const key = selectionKey(validated);
+          if (startedKeys.has(key)) {
+            skip(attempt, "selection is already included in this Run group");
+            continue;
+          }
+          startedKeys.add(key);
+          started.push(validated);
+          break;
         }
-        // A validator can re-probe stale unavailable snapshots before refusing the candidate.
-        const rechecking = provider.availability === "unavailable" && input.validate !== undefined;
-        if (provider.availability === "unavailable" && !rechecking) {
-          skip(candidate, "provider is unavailable");
-          continue;
-        }
-        const model = provider.models.find(
-          (m) => m.slug === candidate.model || m.aliases?.includes(candidate.model),
-        );
-        if (!model && !rechecking && (preferences.length > 0 || provider.models.length > 0)) {
-          skip(candidate, "model is not advertised by the provider");
-          continue;
-        }
-        const selection = colorModelSelection(
-          { ...candidate, model: model?.slug ?? candidate.model },
-          provider.driver,
-        );
-        const validated = yield* (
-          input.validate ? input.validate(selection) : Effect.succeed(selection)
-        ).pipe(
-          Effect.catchIf(
-            (error) => error.code === "provider_unavailable" || error.code === "model_unavailable",
-            (error) => Effect.succeed(error.message),
-          ),
-        );
-        if (typeof validated === "string") {
-          skip(candidate, validated.replace(/\.$/, ""));
-          continue;
-        }
-        const advertisedModel = rechecking
-          ? (yield* registry.getProviders)
-              .find((p) => p.instanceId === validated.instanceId)
-              ?.models.find(
-                (m) => m.slug === validated.model || m.aliases?.includes(validated.model),
-              )
-          : model;
-        // New Color options must be advertised; legacy effort still works with older catalogs.
-        const descriptors = advertisedModel?.capabilities?.optionDescriptors;
-        const invalidColorOptions = invalidOptionSelections(
-          candidate.options ?? [],
-          preferences.length > 0 ? (descriptors ?? []) : descriptors,
-        );
-        const invalid =
-          invalidColorOptions.length > 0
-            ? invalidColorOptions
-            : invalidOptionSelections(validated.options ?? [], descriptors);
-        if (invalid.length > 0)
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: `Model ${validated.model} on provider ${validated.instanceId} rejected options: ${invalid.join(" ")}`,
-          });
-        started.push(validated);
       }
       const [first, ...rest] = started;
       if (first !== undefined)

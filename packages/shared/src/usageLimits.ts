@@ -3,6 +3,7 @@ import {
   type ModelSelection,
   type ServerSettings,
   type ProjectId,
+  resolveFallbackInstanceChain,
   resolveProjectProviderInstanceEnabled,
   type UsageLimitsReport,
   type ProviderInstanceId,
@@ -89,28 +90,48 @@ export function resolveNewThreadModelSelection(input: {
 }) {
   const selection = input.explicitSelection ?? input.defaultSelection;
   const unchanged = { selection, fallback: null };
-  if (input.explicitSelection || !selection || !input.fallbackSelection) return unchanged;
+  if (input.explicitSelection || !selection) return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
   const window = exhaustedUsageWindow(provider, input.now, selection.model);
+  if (!provider || !window) return unchanged;
+  const canUseProvider = (
+    candidate: ServerProvider | undefined,
+    model: string,
+  ): candidate is ServerProvider =>
+    candidate !== undefined &&
+    candidate.enabled &&
+    candidate.installed &&
+    candidate.auth.status !== "unauthenticated" &&
+    isProviderAvailable(candidate) &&
+    !exhaustedUsageWindow(candidate, input.now, model) &&
+    (!input.settings ||
+      resolveProjectProviderInstanceEnabled(
+        input.settings,
+        input.projectId ?? null,
+        candidate.instanceId,
+      ));
+  for (const fallbackInstanceId of resolveFallbackInstanceChain(
+    selection.instanceId,
+    input.settings?.prismInstanceFallbacks,
+  )) {
+    const candidate = input.providers.find((entry) => entry.instanceId === fallbackInstanceId);
+    if (!candidate) continue;
+    const advertised = candidate.models.find(
+      (entry) => entry.slug === selection.model || entry.aliases?.includes(selection.model),
+    );
+    if (!advertised && candidate.models.length > 0) continue;
+    const model = advertised?.slug ?? selection.model;
+    if (!canUseProvider(candidate, model)) continue;
+    return {
+      selection: { ...selection, instanceId: fallbackInstanceId, model },
+      fallback: { provider, resetsAt: window.resetsAt ?? null },
+    };
+  }
+  if (!input.fallbackSelection) return unchanged;
   const fallback = input.providers.find(
     (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
   );
-  if (
-    !provider ||
-    !window ||
-    !fallback?.enabled ||
-    !fallback.installed ||
-    fallback.auth.status === "unauthenticated" ||
-    !isProviderAvailable(fallback) ||
-    exhaustedUsageWindow(fallback, input.now, input.fallbackSelection.model) ||
-    (input.settings &&
-      !resolveProjectProviderInstanceEnabled(
-        input.settings,
-        input.projectId ?? null,
-        fallback.instanceId,
-      ))
-  )
-    return unchanged;
+  if (!canUseProvider(fallback, input.fallbackSelection.model)) return unchanged;
   return {
     selection: input.fallbackSelection,
     fallback: { provider, resetsAt: window.resetsAt ?? null },

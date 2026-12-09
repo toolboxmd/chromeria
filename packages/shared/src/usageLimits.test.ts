@@ -105,6 +105,80 @@ describe("new thread model fallback", () => {
       }).selection,
     ).toEqual(selection);
   });
+
+  it("walks prismInstanceFallbacks before fallbackSelection and preserves model and options", () => {
+    const sub2Id = ProviderInstanceId.make("codex-2");
+    const sub3Id = ProviderInstanceId.make("codex-3");
+    const defaultWithOptions = {
+      ...selection,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    };
+    const sub2Exhausted = provider({
+      instanceId: sub2Id,
+      usageLimits: limited.usageLimits,
+      models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],
+    });
+    const sub3Available = provider({
+      instanceId: sub3Id,
+      models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],
+    });
+    const providerInstances = {
+      [sub2Id]: { driver: limited.driver, enabled: true, config: {} },
+      [sub3Id]: { driver: limited.driver, enabled: true, config: {} },
+      [fallback.instanceId]: { driver: available.driver, enabled: true, config: {} },
+    };
+    const result = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: defaultWithOptions,
+      providers: [limited, sub2Exhausted, sub3Available, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: {
+          [selection.instanceId]: [sub2Id],
+          [sub2Id]: [sub3Id],
+        },
+      },
+    });
+    expect(result.selection).toEqual({
+      ...defaultWithOptions,
+      instanceId: sub3Id,
+    });
+    expect(result.fallback?.provider.instanceId).toBe(selection.instanceId);
+
+    // Also works when fallbackSelection is null.
+    const noModelFallback = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: defaultWithOptions,
+      fallbackSelection: null,
+      providers: [limited, sub3Available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub3Id] },
+      },
+    });
+    expect(noModelFallback.selection).toEqual({
+      ...defaultWithOptions,
+      instanceId: sub3Id,
+    });
+
+    // Skips a fallback instance that does not advertise the default model and falls through to fallbackSelection.
+    const sub3WrongModel = provider({
+      instanceId: sub3Id,
+      models: [{ slug: "other-model", name: "Other", isCustom: false, capabilities: null }],
+    });
+    const fellThrough = resolveNewThreadModelSelection({
+      ...defaults,
+      providers: [limited, sub3WrongModel, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub3Id] },
+      },
+    });
+    expect(fellThrough.selection).toEqual(fallback);
+  });
   it.each([undefined])("treats an unknown reset as exhausted: %s", (resetsAt) => {
     expect(
       exhaustedUsageWindow(

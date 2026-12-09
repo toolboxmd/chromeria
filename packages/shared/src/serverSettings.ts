@@ -273,6 +273,26 @@ function mergeSettingsEntries<Value>(
   return Object.fromEntries(next);
 }
 
+function mergePrismInstanceFallbacks(
+  current: ServerSettings["prismInstanceFallbacks"],
+  patch: NonNullable<ServerSettingsPatch["prismInstanceFallbacks"]>,
+): ServerSettings["prismInstanceFallbacks"] {
+  const next = new Map<ProviderInstanceId, ReadonlyArray<ProviderInstanceId>>(
+    Object.entries(current) as Array<[ProviderInstanceId, ReadonlyArray<ProviderInstanceId>]>,
+  );
+  for (const [instanceId, targets] of Object.entries(patch) as Array<
+    [ProviderInstanceId, ReadonlyArray<ProviderInstanceId>]
+  >) {
+    const cleaned = [...new Set(targets.filter((target) => target !== instanceId))];
+    if (cleaned.length === 0) {
+      next.delete(instanceId);
+    } else {
+      next.set(instanceId, cleaned);
+    }
+  }
+  return Object.fromEntries(next);
+}
+
 // Secret persistence keys tokens by trimmed, lowercased host, so merge on the same key.
 const byHost = (tokens: unknown) =>
   Object.fromEntries(
@@ -442,6 +462,8 @@ export function applyServerSettingsPatch(
     projectScriptOverrides: _legacyScripts,
     // A write declaration, not a value: only a declared write sets the marker.
     prismRoleOverridesPartial: partialPrismRoles,
+    // Merged per instance below; an empty list clears the key instead of accumulating stale entries.
+    prismInstanceFallbacks: prismInstanceFallbacksPatch,
     // Fork: replaced whole; a migration fills it only while unset.
     autoBalance: autoBalancePatch,
     migrateAutoBalance,
@@ -693,6 +715,14 @@ export function applyServerSettingsPatch(
     // transport, or keep a variable the client removed.
     ...(mcpServersPatch !== undefined
       ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
+      : {}),
+    ...(prismInstanceFallbacksPatch !== undefined
+      ? {
+          prismInstanceFallbacks: mergePrismInstanceFallbacks(
+            current.prismInstanceFallbacks,
+            prismInstanceFallbacksPatch,
+          ),
+        }
       : {}),
     ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined

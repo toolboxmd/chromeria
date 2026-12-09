@@ -1327,3 +1327,329 @@ describe("Codex on credits", () => {
     }),
   );
 });
+
+describe("PrismService instance fallbacks", () => {
+  const claude1 = ProviderInstanceId.make("claudeAgent");
+  const claude2 = ProviderInstanceId.make("claude-2");
+  const claude3 = ProviderInstanceId.make("claude-3");
+  const exhausted = {
+    checkedAt: "2026-11-26T00:00:00Z",
+    windows: [
+      {
+        id: "five_hour",
+        kind: "session" as const,
+        label: "Session",
+        usedPercent: 100,
+        resetsAt: "2026-12-01T00:00:00Z",
+      },
+    ],
+  };
+  const makeClaude = (id: ProviderInstanceId, overrides: Partial<ServerProvider> = {}) =>
+    Effect.map(
+      buildUnavailableProviderSnapshot({
+        driverKind: "claudeAgent",
+        instanceId: id,
+        reason: "test",
+        checkedAt: "2026-11-26T00:00:00Z",
+      }),
+      (p) => ({
+        ...p,
+        enabled: true,
+        availability: "available" as const,
+        models: [
+          {
+            slug: "claude-opus-5-5",
+            name: "Opus",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "effort",
+                  label: "Effort",
+                  type: "select" as const,
+                  options: [
+                    { id: "low", label: "Low" },
+                    { id: "medium", label: "Medium" },
+                    { id: "high", label: "High" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+        ...overrides,
+      }),
+    );
+
+  it.effect("falls back to a configured instance preserving model, effort, and options", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+      const p1 = yield* makeClaude(claude1, { usageLimits: exhausted });
+      const p2 = yield* makeClaude(claude2);
+      const result = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* service.resolve({ projectId, role: "reviewer" });
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, p2]),
+                Settings.layerTest({
+                  prismRoles: {
+                    reviewer: {
+                      models: [{ instanceId: claude1, model: "claude-opus-5-5", effort: "high" }],
+                    },
+                  },
+                  prismInstanceFallbacks: { [claude1]: [claude2] },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.deepStrictEqual(result.modelSelection, {
+        instanceId: claude2,
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "high" }],
+      });
+    }),
+  );
+
+  it.effect("walks transitive 3+ instance chains and terminates cleanly on cycles", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+      const p1 = yield* makeClaude(claude1, { usageLimits: exhausted });
+      const p2Disabled = yield* makeClaude(claude2, { enabled: false });
+      const p3 = yield* makeClaude(claude3);
+      const transitive = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* service.resolve({ projectId, role: "reviewer" });
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, p2Disabled, p3]),
+                Settings.layerTest({
+                  prismRoles: {
+                    reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                  },
+                  prismInstanceFallbacks: {
+                    [claude1]: [claude2],
+                    [claude2]: [claude3],
+                  },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.strictEqual(transitive.modelSelection.instanceId, claude3);
+
+      const p2Exhausted = yield* makeClaude(claude2, { usageLimits: exhausted });
+      const cycleError = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* Effect.flip(service.resolve({ projectId, role: "reviewer" }));
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, p2Exhausted]),
+                Settings.layerTest({
+                  prismRoles: {
+                    reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                  },
+                  prismInstanceFallbacks: {
+                    [claude1]: [claude2],
+                    [claude2]: [claude1],
+                  },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.strictEqual(cycleError.code, "provider_unavailable");
+    }),
+  );
+
+  it.effect(
+    "prefers Codex credits on primary before falling back, and falls back when credits are disabled",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+        const codex2 = ProviderInstanceId.make("codex-2");
+        const codexWeeklyExhausted = {
+          checkedAt: "2026-11-26T00:00:00Z",
+          windows: [
+            {
+              id: "secondary",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: 100,
+              resetsAt: "2026-12-01T00:00:00Z",
+            },
+          ],
+        };
+        const p1 = { ...(yield* provider), usageLimits: codexWeeklyExhausted };
+        const p2 = { ...(yield* provider), instanceId: codex2 };
+        const runCase = (useCredits: boolean) =>
+          Effect.gen(function* () {
+            yield* registerCodexCreditRead(
+              instanceId,
+              Effect.succeed({
+                route: "native",
+                rateLimits: {
+                  secondary: { usedPercent: 100, resetsAt: 1_796_083_200 },
+                  credits: { hasCredits: true, unlimited: false, balance: "50" },
+                },
+              } satisfies CodexAccountLimits),
+            );
+            const service = yield* Prism.PrismService;
+            return yield* service.resolve({ projectId, role: "reviewer" });
+          }).pipe(
+            Effect.provide(
+              Prism.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    registry([p1, p2]),
+                    Settings.layerTest({
+                      prismRoles: {
+                        reviewer: { models: [{ instanceId, model: "configured" }] },
+                      },
+                      prismUseCredits: { [instanceId]: useCredits },
+                      prismInstanceFallbacks: { [instanceId]: [codex2] },
+                    }),
+                  ),
+                ),
+              ),
+            ),
+            Effect.provideService(CodexCreditReads, new Map()),
+          );
+        assert.strictEqual((yield* runCase(true)).modelSelection.instanceId, instanceId);
+        assert.strictEqual((yield* runCase(false)).modelSelection.instanceId, codex2);
+      }),
+  );
+
+  it.effect(
+    "does not start fallbacks for a working Color slot and deduplicates Run group selections",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+        const p1Ok = yield* makeClaude(claude1);
+        const p1Exhausted = yield* makeClaude(claude1, { usageLimits: exhausted });
+        const p2 = yield* makeClaude(claude2);
+        const p3 = yield* makeClaude(claude3);
+
+        // Single Color slot with working primary starts only primary even when count > 1.
+        const singleSlot = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({ projectId, role: "reviewer", count: 2 });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1Ok, p2]),
+                  Settings.layerTest({
+                    prismRoles: {
+                      reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(
+          singleSlot.modelSelections.map((s) => s.instanceId),
+          [claude1],
+        );
+
+        // Two slots [claude1, claude2] where claude1 -> [claude2]: slot 1 lands on claude2,
+        // slot 2 skips duplicate claude2 and falls through to claude3 if configured.
+        const deduped = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({ projectId, role: "reviewer", count: 2 });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1Exhausted, p2, p3]),
+                  Settings.layerTest({
+                    prismRoles: {
+                      reviewer: {
+                        models: [
+                          { instanceId: claude1, model: "claude-opus-5-5" },
+                          { instanceId: claude2, model: "claude-opus-5-5" },
+                        ],
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2], [claude2]: [claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(
+          deduped.modelSelections.map((s) => s.instanceId),
+          [claude2, claude3],
+        );
+      }),
+  );
+
+  it.effect(
+    "accepts an explicit ui lane selection on a fallback instance of a configured ui Color",
+    () =>
+      Effect.gen(function* () {
+        const p1 = yield* makeClaude(claude1);
+        const p2 = yield* makeClaude(claude2);
+        const p3 = yield* makeClaude(claude3);
+        yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          const accepted = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            explicit: { instanceId: claude2, model: "claude-opus-5-5" },
+          });
+          assert.strictEqual(accepted.modelSelection.instanceId, claude2);
+
+          const rejected = yield* Effect.flip(
+            service.resolve({
+              projectId,
+              role: "worker",
+              lane: "ui",
+              explicit: { instanceId: claude3, model: "claude-opus-5-5" },
+            }),
+          );
+          assert.strictEqual(rejected.code, "invalid_request");
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1, p2, p3]),
+                  Settings.layerTest({
+                    prismRoles: {
+                      worker: {
+                        lanes: {
+                          ui: [{ instanceId: claude1, model: "claude-opus-5-5" }],
+                        },
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+      }),
+  );
+});

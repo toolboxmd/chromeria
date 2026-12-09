@@ -1,3 +1,4 @@
+import type { ProviderInstanceId } from "@t3tools/contracts";
 import { msg } from "gt-react";
 import { useEffect } from "react";
 import { useStore } from "zustand";
@@ -7,6 +8,7 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { prismSaveStore } from "./PrismSettings.state";
 import {
+  planPrismInstanceFallbacksPatch,
   planPrismRolePatch,
   type PrismRoleUpdate,
   type PrismWriteExpectation,
@@ -24,6 +26,10 @@ export function usePrismSettingsSave(): {
     expectation: PrismWriteExpectation,
   ) => Promise<void>;
   saveRole: (update: PrismRoleUpdate) => Promise<void>;
+  saveInstanceFallbacks: (
+    instanceId: ProviderInstanceId,
+    fallbacks: readonly ProviderInstanceId[],
+  ) => Promise<void>;
 } {
   const { scope, environments } = useSettingsScope();
   const { pendingWrite, saveError, setSaveError } = useStore(prismSaveStore);
@@ -69,5 +75,17 @@ export function usePrismSettingsSave(): {
       setSaveError(cause instanceof Error ? cause.message : m(msg("Could not save preferences.")));
       throw cause;
     });
-  return { pendingWrite, saveError, setSaveError, savePlan, saveRole };
+  const saveInstanceFallbacks = (
+    instanceId: ProviderInstanceId,
+    fallbacks: readonly ProviderInstanceId[],
+  ) =>
+    savePlan(planPrismInstanceFallbacksPatch(scope, environments, instanceId, fallbacks), {
+      kind: "instanceFallbacks",
+      instanceId,
+      fallbacks,
+    }).catch((cause: unknown) => {
+      setSaveError(cause instanceof Error ? cause.message : m(msg("Could not save preferences.")));
+      throw cause;
+    });
+  return { pendingWrite, saveError, setSaveError, savePlan, saveRole, saveInstanceFallbacks };
 }
