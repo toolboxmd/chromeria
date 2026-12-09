@@ -18954,7 +18954,7 @@
   "3452a423ce3c0d8e": "Colors, die eine Delegation gemeinsam startet. Über 1 teilen sie sich den Checkout des Aufrufers und wecken ihn einmal, wenn alle fertig sind.",
   "b2daaa4b91e0a18b": "Die erste Color in einer Liste ist primär; die übrigen sind Ausweichoptionen. Es werden nur Anbieter und Modelle angeboten, die unter Anbieter für den ausgewählten Bereich aktiviert sind. Änderungen werden automatisch gespeichert.",
   "51254ca2de446e53": "Verbinde eine Umgebung, um Prism-Präferenzen zu bearbeiten.",
-  "364c312856b06268": "Wenn eine Anbieter-Instanz ein Nutzungslimit erreicht oder nicht verfügbar ist, probieren Prism und neue Threads die konfigurierten Fallbacks desselben Anbieters der Reihe nach aus, bevor zur nächsten Color oder zum Fallback-Modell gewechselt wird.",
+  "993c17060109793b": "Wenn eine Anbieter-Instanz ein Nutzungslimit erreicht oder nicht verfügbar ist, probiert Prism die konfigurierten Fallbacks desselben Anbieters der Reihe nach aus, bevor zur nächsten Color gewechselt wird. Neue Threads probieren sie ebenfalls aus, wenn die Standard-Instanz ein Nutzungslimit erreicht, bevor das Fallback-Modell verwendet wird.",
   "6e39d486c1868c7b": "Instanz-Fallbacks gelten pro Umgebung. Wechsle in einen Umgebungsbereich, um sie zu bearbeiten.",
   "347d94def37d4d05": "Instanz-Fallbacks gelten pro Umgebung. Wähle eine bestimmte Umgebung aus, um sie zu bearbeiten.",
   "5b45d13a3452e34f": "Aktiviere zwei oder mehr Instanzen desselben Anbieters unter Anbieter, um automatisches Failover zwischen Konten zu konfigurieren.",

@@ -18750,7 +18750,7 @@
   "3452a423ce3c0d8e": "Colors som en delegering startar samtidigt. Över 1 delar de anroparens utcheckning och väcker den en gång när alla är klara.",
   "b2daaa4b91e0a18b": "Den första Color i en lista är primär; resten är reserver. Bara leverantörer och modeller som är aktiverade under Leverantörer för det valda omfånget erbjuds. Ändringar sparas automatiskt.",
   "51254ca2de446e53": "Anslut en miljö för att redigera Prism-preferenser.",
-  "364c312856b06268": "När en leverantörsinstans når sin användningsgräns eller är otillgänglig provar Prism och nya trådar dess konfigurerade reserver från samma leverantör i ordning innan de går vidare till nästa Color eller reservmodell.",
+  "993c17060109793b": "När en leverantörsinstans når sin användningsgräns eller är otillgänglig provar Prism dess konfigurerade reserver från samma leverantör i ordning innan det går vidare till nästa Color. Nya trådar provar dem också när standardinstansen når sin användningsgräns, innan reservmodellen används.",
   "6e39d486c1868c7b": "Instansreserver gäller per miljö. Byt till ett miljöomfång för att redigera dem.",
   "347d94def37d4d05": "Instansreserver gäller per miljö. Välj en specifik miljö för att redigera dem.",
   "5b45d13a3452e34f": "Aktivera två eller fler instanser av samma leverantör under Leverantörer för att konfigurera automatisk växling mellan konton.",

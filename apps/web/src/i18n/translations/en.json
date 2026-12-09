@@ -18641,7 +18641,7 @@
   "3452a423ce3c0d8e": "Colors one delegation starts together. Above 1 they share the caller's checkout and wake it once when all finish.",
   "b2daaa4b91e0a18b": "The first Color in a list is primary; the rest are fallbacks. Only providers and models enabled in Providers for the selected scope are offered. Changes save automatically.",
   "51254ca2de446e53": "Connect an environment to edit Prism preferences.",
-  "364c312856b06268": "When a provider instance hits a usage limit or is unavailable, Prism and new threads try its configured same-provider fallbacks in order before moving to the next Color or fallback model.",
+  "993c17060109793b": "When a provider instance hits a usage limit or is unavailable, Prism tries its configured same-provider fallbacks in order before moving to the next Color. New threads also try them when the default instance hits a usage limit, before using the fallback model.",
   "6e39d486c1868c7b": "Instance fallbacks apply per environment. Switch to an environment scope to edit them.",
   "347d94def37d4d05": "Instance fallbacks apply per environment. Select a specific environment to edit them.",
   "5b45d13a3452e34f": "Enable two or more instances of the same provider in Providers to configure automatic failover between accounts.",

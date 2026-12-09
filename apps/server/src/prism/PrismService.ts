@@ -343,6 +343,11 @@ const make = Effect.gen(function* () {
         skipped.push(`${candidate.instanceId}/${candidate.model}: ${reason}`);
       for (const candidate of candidates) {
         if (started.length >= count) break;
+        const primaryProvider = providers.find((p) => p.instanceId === candidate.instanceId);
+        const resolvedSourceModel =
+          primaryProvider?.models.find(
+            (m) => m.slug === candidate.model || m.aliases?.includes(candidate.model),
+          )?.slug ?? candidate.model;
         const attemptInstanceIds = [
           candidate.instanceId,
           ...resolveFallbackInstanceChain(
@@ -353,7 +358,9 @@ const make = Effect.gen(function* () {
         ];
         for (const attemptInstanceId of attemptInstanceIds) {
           const isFallback = attemptInstanceId !== candidate.instanceId;
-          const attempt = isFallback ? { ...candidate, instanceId: attemptInstanceId } : candidate;
+          const attempt = isFallback
+            ? { ...candidate, instanceId: attemptInstanceId, model: resolvedSourceModel }
+            : candidate;
           let provider = providers.find((p) => p.instanceId === attempt.instanceId);
           if (!provider?.enabled) {
             skip(attempt, provider ? "provider is disabled" : "provider is not configured");
@@ -440,6 +447,18 @@ const make = Effect.gen(function* () {
             { ...attempt, model: model?.slug ?? attempt.model },
             provider.driver,
           );
+          // Duplicate option IDs are intrinsically malformed and stay fatal even on backups.
+          const duplicateColorOptions = invalidOptionSelections(attempt.options ?? [], undefined);
+          const duplicateSelectionOptions =
+            duplicateColorOptions.length > 0
+              ? duplicateColorOptions
+              : invalidOptionSelections(selection.options ?? [], undefined);
+          if (duplicateSelectionOptions.length > 0) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: `Model ${selection.model} on provider ${selection.instanceId} rejected options: ${duplicateSelectionOptions.join(" ")}`,
+            });
+          }
           if (startedKeys.has(prismSelectionKey(selection))) {
             skip(attempt, "selection is already included in this Run group");
             continue;

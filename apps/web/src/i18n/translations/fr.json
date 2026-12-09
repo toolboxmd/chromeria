@@ -18953,7 +18953,7 @@
   "3452a423ce3c0d8e": "Colors qu’une délégation démarre ensemble. Au-delà de 1, elles partagent le checkout de l’appelant et le réveillent une seule fois quand toutes ont terminé.",
   "b2daaa4b91e0a18b": "La première Color d’une liste est principale ; les autres sont des secours. Seuls les fournisseurs et modèles activés dans Fournisseurs pour le périmètre sélectionné sont proposés. Les modifications sont enregistrées automatiquement.",
   "51254ca2de446e53": "Connectez un environnement pour modifier les préférences de Prism.",
-  "364c312856b06268": "Lorsqu’une instance de fournisseur atteint sa limite d’utilisation ou est indisponible, Prism et les nouveaux fils essaient dans l’ordre ses instances de secours configurées du même fournisseur avant de passer à la Color suivante ou au modèle de secours.",
+  "993c17060109793b": "Lorsqu’une instance de fournisseur atteint sa limite d’utilisation ou est indisponible, Prism essaie dans l’ordre ses instances de secours configurées du même fournisseur avant de passer à la Color suivante. Les nouveaux fils les essaient aussi lorsque l’instance par défaut atteint une limite d’utilisation, avant d’utiliser le modèle de secours.",
   "6e39d486c1868c7b": "Les instances de secours s’appliquent par environnement. Passez à une portée d’environnement pour les modifier.",
   "347d94def37d4d05": "Les instances de secours s’appliquent par environnement. Sélectionnez un environnement spécifique pour les modifier.",
   "5b45d13a3452e34f": "Activez au moins deux instances du même fournisseur dans Fournisseurs pour configurer le basculement automatique entre comptes.",

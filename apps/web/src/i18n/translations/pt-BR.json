@@ -18888,7 +18888,7 @@
   "3452a423ce3c0d8e": "Colors que uma delegação inicia juntas. Acima de 1, elas compartilham o checkout de quem chamou e o acordam uma vez quando todas terminam.",
   "b2daaa4b91e0a18b": "A primeira Color de uma lista é a principal; as demais são alternativas. Só são oferecidos provedores e modelos ativados em Provedores para o escopo selecionado. As alterações são salvas automaticamente.",
   "51254ca2de446e53": "Conecte um ambiente para editar as preferências do Prism.",
-  "364c312856b06268": "Quando uma instância de provedor atinge o limite de uso ou fica indisponível, o Prism e novas threads tentam em ordem os fallbacks configurados do mesmo provedor antes de passar para a próxima Color ou modelo de fallback.",
+  "993c17060109793b": "Quando uma instância de provedor atinge o limite de uso ou fica indisponível, o Prism tenta em ordem os fallbacks configurados do mesmo provedor antes de passar para a próxima Color. Novas threads também os tentam quando a instância padrão atinge o limite de uso, antes de usar o modelo de fallback.",
   "6e39d486c1868c7b": "Os fallbacks de instância se aplicam por ambiente. Alterne para o escopo de ambiente para editá-los.",
   "347d94def37d4d05": "Os fallbacks de instância se aplicam por ambiente. Selecione um ambiente específico para editá-los.",
   "5b45d13a3452e34f": "Ative duas ou mais instâncias do mesmo provedor em Provedores para configurar o failover automático entre contas.",

@@ -1847,6 +1847,123 @@ describe("PrismService instance fallbacks", () => {
           model: "claude-opus-5-5",
           options: [{ id: "effort", value: "high" }],
         });
+
+        // Duplicate option IDs are intrinsically malformed and fail fatally even when primary is exhausted and backup/next Color exist.
+        const duplicateError = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* Effect.flip(
+            service.resolve({
+              projectId,
+              role: "reviewer",
+              validate: (pick) =>
+                Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code: "invalid_request",
+                    message: `validator saw ${pick.instanceId}`,
+                  }),
+                ),
+            }),
+          );
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1, p2Full, p3]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: {
+                        models: [
+                          {
+                            instanceId: claude1,
+                            model: "claude-opus-5-5",
+                            options: [
+                              { id: "effort", value: "high" },
+                              { id: "effort", value: "low" },
+                            ],
+                          },
+                          { instanceId: claude3, model: "claude-opus-5-5" },
+                        ],
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.strictEqual(duplicateError.code, "invalid_request");
+        assert.include(duplicateError.message, "Option effort was specified more than once.");
+      }),
+  );
+
+  it.effect(
+    "resolves a primary instance alias to its concrete slug when looking up fallback instances",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+        const p1Alias = yield* makeClaude(claude1, {
+          usageLimits: exhausted,
+          models: [
+            {
+              slug: "claude-opus-5-5",
+              name: "Opus",
+              isCustom: false,
+              aliases: ["default-alias"],
+              capabilities: null,
+            },
+          ],
+        });
+        // claude2 maps the same alias to a DIFFERENT model and does not advertise claude-opus-5-5.
+        const p2WrongModelForAlias = yield* makeClaude(claude2, {
+          models: [
+            {
+              slug: "claude-sonnet-5-5",
+              name: "Sonnet",
+              isCustom: false,
+              aliases: ["default-alias"],
+              capabilities: null,
+            },
+          ],
+        });
+        // claude3 advertises the concrete slug without carrying the alias.
+        const p3ConcreteSlug = yield* makeClaude(claude3, {
+          models: [
+            {
+              slug: "claude-opus-5-5",
+              name: "Opus",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        });
+        const result = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({ projectId, role: "reviewer" });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1Alias, p2WrongModelForAlias, p3ConcreteSlug]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: { models: [{ instanceId: claude1, model: "default-alias" }] },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(result.modelSelection, {
+          instanceId: claude3,
+          model: "claude-opus-5-5",
+        });
       }),
   );
 

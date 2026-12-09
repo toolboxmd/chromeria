@@ -23,11 +23,13 @@ const mockState: {
   settings: typeof DEFAULT_UNIFIED_SETTINGS;
   providers: Map<EnvironmentId, readonly ServerProvider[]>;
   updateSettings: ReturnType<typeof vi.fn>;
+  publishLastSaved: () => void;
 } = {
   scope: null,
   settings: DEFAULT_UNIFIED_SETTINGS,
   providers: new Map(),
   updateSettings: vi.fn(),
+  publishLastSaved: () => {},
 };
 
 function setup(overrides?: {
@@ -126,14 +128,22 @@ function setup(overrides?: {
   };
 
   applySettings(makeSettings(overrides?.prismInstanceFallbacks ?? {}));
+  let pendingObservation: typeof DEFAULT_UNIFIED_SETTINGS | null = null;
+  mockState.publishLastSaved = () => {
+    if (pendingObservation) {
+      const next = pendingObservation;
+      pendingObservation = null;
+      applySettings(next);
+    }
+  };
   mockState.updateSettings = vi.fn(
     async ({ input }: { environmentId: EnvironmentId; input: { patch: ServerSettingsPatch } }) => {
       const next = applyServerSettingsPatch(mockState.settings, input.patch);
-      applySettings({
+      pendingObservation = {
         ...mockState.settings,
         prismInstanceFallbacks: next.prismInstanceFallbacks,
-      });
-      return next;
+      };
+      return { _tag: "Success" as const, value: next };
     },
   );
 }
@@ -249,8 +259,8 @@ it("adds, reorders, and removes same-driver instance fallbacks", async () => {
   expect(row).not.toBeNull();
   expect(row.textContent).toContain("Claude Backup");
 
-  // Add Claude Third; the RPC stub returns updated settings and the rerender publishes the observation,
-  // unlocking the editor through the real save barrier without manual store resets.
+  // Add Claude Third: RPC succeeds with { _tag: "Success", value }, keeping the editor locked
+  // until the matching settings observation arrives, with no save error.
   await act(() =>
     row.querySelector<HTMLElement>('[aria-label="Add Claude Main fallback"]')!.click(),
   );
@@ -259,8 +269,16 @@ it("adds, reorders, and removes same-driver instance fallbacks", async () => {
     environmentId: envId,
     input: { patch: { prismInstanceFallbacks: { [claude1]: [claude2, claude3] } } },
   });
+  await vi.waitFor(() => expect(prismSaveStore.getState().pendingWrite?.acknowledged).toBe(true));
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(
+    container.querySelector<HTMLButtonElement>('[aria-label="Remove Claude Main fallback 1"]')!
+      .disabled,
+  ).toBe(true);
+  mockState.publishLastSaved();
   await act(() => screen.rerender(<PrismSettings />));
   await vi.waitFor(() => expect(prismSaveStore.getState().pendingWrite).toBeNull());
+  expect(container.querySelector('[role="alert"]')).toBeNull();
 
   // Reorder (move 2nd up) after the acknowledged save unlocked the editor.
   const rowAfterAdd = container.querySelector<HTMLElement>(`#prism-fallback-${claude1}`)!;
@@ -273,8 +291,11 @@ it("adds, reorders, and removes same-driver instance fallbacks", async () => {
     environmentId: envId,
     input: { patch: { prismInstanceFallbacks: { [claude1]: [claude3, claude2] } } },
   });
+  await vi.waitFor(() => expect(prismSaveStore.getState().pendingWrite?.acknowledged).toBe(true));
+  mockState.publishLastSaved();
   await act(() => screen.rerender(<PrismSettings />));
   await vi.waitFor(() => expect(prismSaveStore.getState().pendingWrite).toBeNull());
+  expect(container.querySelector('[role="alert"]')).toBeNull();
 
   // Remove 1st fallback after the second acknowledged save unlocked the editor.
   const rowAfterReorder = container.querySelector<HTMLElement>(`#prism-fallback-${claude1}`)!;
@@ -287,8 +308,11 @@ it("adds, reorders, and removes same-driver instance fallbacks", async () => {
     environmentId: envId,
     input: { patch: { prismInstanceFallbacks: { [claude1]: [claude2] } } },
   });
+  await vi.waitFor(() => expect(prismSaveStore.getState().pendingWrite?.acknowledged).toBe(true));
+  mockState.publishLastSaved();
   await act(() => screen.rerender(<PrismSettings />));
   await vi.waitFor(() => expect(prismSaveStore.getState().pendingWrite).toBeNull());
+  expect(container.querySelector('[role="alert"]')).toBeNull();
 
   // All-environments scope with multiple environments disables editing and shows guidance.
   setup({ providers, prismInstanceFallbacks: { [claude1]: [claude2] }, allEnvironments: true });

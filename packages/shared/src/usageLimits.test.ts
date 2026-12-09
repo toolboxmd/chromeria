@@ -214,6 +214,105 @@ describe("new thread model fallback", () => {
       },
     });
     expect(crossDriverSkipped.selection).toEqual(fallback);
+
+    // Skips a backup whose option descriptors reject selection.options and preserves options for the next backup.
+    const sub2IncompatibleOptions = provider({
+      instanceId: sub2Id,
+      models: [
+        {
+          slug: selection.model,
+          name: "Sol",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning effort",
+                type: "select",
+                options: [{ id: "low", label: "Low" }],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const sub3CompatibleOptions = provider({
+      instanceId: sub3Id,
+      models: [
+        {
+          slug: selection.model,
+          name: "Sol",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning effort",
+                type: "select",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "high", label: "High" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const skippedIncompatibleOptions = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: defaultWithOptions,
+      providers: [limited, sub2IncompatibleOptions, sub3CompatibleOptions, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(skippedIncompatibleOptions.selection).toEqual({
+      ...defaultWithOptions,
+      instanceId: sub3Id,
+    });
+
+    // Resolves a primary per-instance alias to its concrete slug on backups.
+    const limitedWithAlias = provider({
+      usageLimits: limited.usageLimits,
+      models: [
+        {
+          slug: selection.model,
+          name: "Sol",
+          isCustom: false,
+          aliases: ["default-alias"],
+          capabilities: null,
+        },
+      ],
+    });
+    const sub2DifferentModelAlias = provider({
+      instanceId: sub2Id,
+      models: [
+        {
+          slug: "other-model",
+          name: "Other",
+          isCustom: false,
+          aliases: ["default-alias"],
+          capabilities: null,
+        },
+      ],
+    });
+    const aliasResolved = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: { instanceId: selection.instanceId, model: "default-alias" },
+      providers: [limitedWithAlias, sub2DifferentModelAlias, sub3Available, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(aliasResolved.selection).toEqual({
+      instanceId: sub3Id,
+      model: selection.model,
+    });
   });
   it.each([undefined])("treats an unknown reset as exhausted: %s", (resetsAt) => {
     expect(

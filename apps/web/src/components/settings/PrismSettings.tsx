@@ -353,9 +353,10 @@ export function PrismSettings() {
       <SettingsSection id="prism-instance-fallbacks" title={gt`Instance fallbacks`} variant="plain">
         <p className="px-3 text-sm text-muted-foreground sm:px-4">
           <T>
-            When a provider instance hits a usage limit or is unavailable, Prism and new threads try
-            its configured same-provider fallbacks in order before moving to the next Color or
-            fallback model.
+            When a provider instance hits a usage limit or is unavailable, Prism tries its
+            configured same-provider fallbacks in order before moving to the next Color. New threads
+            also try them when the default instance hits a usage limit, before using the fallback
+            model.
           </T>
         </p>
         {isProjectScope && (

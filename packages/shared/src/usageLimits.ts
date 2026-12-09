@@ -8,6 +8,8 @@ import {
   type UsageLimitsReport,
   type ProviderInstanceId,
   type ProviderConsumeResetCreditInput,
+  type ProviderOptionDescriptor,
+  type ProviderOptionSelection,
   type ServerProviderSlashCommand,
   isProviderAvailable,
   isProviderDriverKind,
@@ -80,6 +82,29 @@ export function exhaustedUsageWindow(
   }
 }
 
+function selectionOptionsCompatible(
+  selections: ReadonlyArray<ProviderOptionSelection> | undefined,
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+): boolean {
+  if (!selections || selections.length === 0) return true;
+  const seen = new Set<string>();
+  for (const selection of selections) {
+    if (seen.has(selection.id)) return false;
+    seen.add(selection.id);
+    if (descriptors === undefined) continue;
+    const descriptor = descriptors.find((candidate) => candidate.id === selection.id);
+    if (descriptor === undefined) return false;
+    if (descriptor.type === "boolean" && typeof selection.value !== "boolean") return false;
+    if (
+      descriptor.type === "select" &&
+      !descriptor.options.some((choice) => choice.id === selection.value)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function resolveNewThreadModelSelection(input: {
   readonly defaultSelection: ModelSelection | null;
   readonly explicitSelection?: ModelSelection | null;
@@ -111,6 +136,10 @@ export function resolveNewThreadModelSelection(input: {
         input.projectId ?? null,
         candidate.instanceId,
       ));
+  const resolvedSourceModel =
+    provider.models.find(
+      (entry) => entry.slug === selection.model || entry.aliases?.includes(selection.model),
+    )?.slug ?? selection.model;
   const driverForInstance = (instanceId: ProviderInstanceId) =>
     input.providers.find((entry) => entry.instanceId === instanceId)?.driver ??
     input.settings?.providerInstances[instanceId]?.driver ??
@@ -123,9 +152,14 @@ export function resolveNewThreadModelSelection(input: {
     const candidate = input.providers.find((entry) => entry.instanceId === fallbackInstanceId);
     if (!candidate || candidate.driver !== provider.driver) continue;
     const advertised = candidate.models.find(
-      (entry) => entry.slug === selection.model || entry.aliases?.includes(selection.model),
+      (entry) => entry.slug === resolvedSourceModel || entry.aliases?.includes(resolvedSourceModel),
     );
     if (!advertised) continue;
+    if (
+      !selectionOptionsCompatible(selection.options, advertised.capabilities?.optionDescriptors)
+    ) {
+      continue;
+    }
     const model = advertised.slug;
     if (!canUseProvider(candidate, model)) continue;
     return {
