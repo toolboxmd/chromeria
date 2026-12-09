@@ -101,6 +101,17 @@ it.effect(
         expect(error.message).toContain("purposeIntent");
       }
 
+      const scopedSelectionError = yield* Effect.flip(
+        resolveDelegatedPurposeIntent({
+          intent: { version: 1, intent: { type: "selection", expectedRevision: 1 } },
+          selection: { revision: 1, scope: issue },
+          parentThreadId,
+          parentRun: unscopedRun,
+          requireReference: true,
+        }),
+      );
+      expect(scopedSelectionError.reason).toBe("worker_reference_required");
+
       const explicitRef = yield* resolveDelegatedPurposeIntent({
         intent: { version: 1, intent: { type: "reference", reference: issue.reference } },
         selection: { revision: 0, scope: unscoped },

@@ -163,6 +163,14 @@ export const resolveDelegatedPurposeIntent = Effect.fnUntraced(function* (input:
   readonly parentRun: Pick<OrchestrationV2Run, "id" | "purpose">;
   readonly requireReference?: boolean | undefined;
 }) {
+  if (
+    input.requireReference === true &&
+    input.intent !== undefined &&
+    input.intent.intent.type !== "reference" &&
+    input.intent.intent.type !== "inherit"
+  ) {
+    return yield* new PurposeAdmissionError({ reason: "worker_reference_required" });
+  }
   const parentScope = executionPurposeOf(input.parentRun).scope;
   const inheritedScope: ExecutionPurposeScope =
     input.intent === undefined &&
