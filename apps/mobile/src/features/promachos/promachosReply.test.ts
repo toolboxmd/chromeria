@@ -232,6 +232,25 @@ describe("promachosReplyMessageText", () => {
     expect(promachosReplySendable(reply, `/side ${question}`, redirect)).toBe(false);
     expect(promachosReplySendable(reply, question, redirect)).toBe(true);
   });
+
+  it("does not count space around the draft, which the send trims away", () => {
+    const expanded = (text: string) =>
+      expandAssistantCitationsForProvider(promachosReplyMessageText(reply, text)).length;
+    const exact = "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS - (expanded("x") - 1));
+    expect(expanded(exact)).toBe(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+    // Each draft's destination payload is exactly the limit; a redirect keeps `/side ` in it.
+    const drafts = [
+      { typed: exact, approvalRedirect: false },
+      { typed: `/side ${exact}`, approvalRedirect: false },
+      { typed: `/side ${exact.slice(6)}`, approvalRedirect: true },
+    ];
+    for (const { typed, approvalRedirect } of drafts) {
+      expect(promachosReplySendable(reply, typed, { approvalRedirect })).toBe(true);
+      expect(promachosReplySendable(reply, `${typed} `, { approvalRedirect })).toBe(true);
+      expect(promachosReplySendable(reply, ` ${typed}\n`, { approvalRedirect })).toBe(true);
+      expect(promachosReplySendable(reply, `${typed}x`, { approvalRedirect })).toBe(false);
+    }
+  });
 });
 
 describe("promachosQuoteJumps", () => {

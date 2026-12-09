@@ -6,6 +6,7 @@ import {
   type AssistantTextSelector,
 } from "@t3tools/shared/assistantCitations";
 import { parseSideChatCommand } from "@t3tools/shared/composerTrigger";
+import { trimMessageText } from "@t3tools/shared/model";
 import { useSyncExternalStore } from "react";
 
 import { assistantCitationDraftWithinLimit } from "../../lib/composerContext";
@@ -105,7 +106,9 @@ export function promachosReplySendable(
   send: { readonly approvalRedirect: boolean },
 ): boolean {
   if (reply === null) return true;
-  const sent = (send.approvalRedirect ? undefined : parseSideChatCommand(text)?.prompt) ?? text;
+  // Trimmed as the send trims it, so space around the draft does not count at the swipe alone.
+  const typed = trimMessageText(text);
+  const sent = (send.approvalRedirect ? undefined : parseSideChatCommand(typed)?.prompt) ?? typed;
   return assistantCitationDraftWithinLimit(promachosReplyMessageText(reply, sent));
 }
 
