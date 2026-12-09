@@ -36,8 +36,17 @@ import * as AuthSessions from "../persistence/AuthSessions.ts";
 import { exceededDispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import {
   AuthSessionId,
+  BareLaunchRequest,
+  DELEGATED_LAUNCH_MESSAGE_MAX_LENGTH,
   EnvironmentId,
   MessageId,
+  ModelSelection,
+  OrchestrationV2DelegatedFrom,
+  OrchestrationV2LinkOrigin,
+  OrchestrationV2ThreadLaunchWorkspaceStrategy,
+  OrchestrationV2WorkflowOrigin,
+  OrchestratorMcpClientRequestId,
+  OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadSendInput,
@@ -49,11 +58,18 @@ import {
   PeerGrantSummary,
   PeerReturnPair,
   type PeerTaskLifecycleRequest,
+  PrismLane,
+  PrismRole,
+  ProjectId,
+  ProviderInteractionMode,
+  PurposeIntent,
+  RuntimeMode,
   ThreadId,
+  ThreadToolsRequest,
+  TrimmedNonEmptyString,
   RunId,
   RuntimeRequestId,
   ScheduledTaskId,
-  OrchestrationV2LinkOrigin,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
@@ -67,6 +83,7 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -74,8 +91,11 @@ import * as PeerNoticeDelivery from "./PeerNoticeDelivery.ts";
 import * as Invocation from "../mcp/McpInvocationContext.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import { compactT3McpToolOutput } from "@t3tools/shared/toolOutput";
 import { requestNamespace, requestGeneration } from "../mcp/requestIdentity.ts";
-import { requestDigest } from "../mcp/McpRequestReceipts.ts";
+import { requestDigest, requestInputDigest } from "../mcp/McpRequestReceipts.ts";
+import { McpAttachmentInput } from "../mcp/toolkits/attachment/input.ts";
 import * as Environment from "../environment/ServerEnvironment.ts";
 import * as Links from "./PeerLinks.ts";
 import * as Automation from "../scheduledTasks/DestinationAutomationAuthority.ts";
@@ -185,37 +205,69 @@ const Frame = Schema.Struct({
       envelope: PeerAuthorityEnvelope,
       pair: PeerReturnPair,
     }),
-    Schema.Struct({
-      type: Schema.Literal("target"),
-      envelope: PeerAuthorityEnvelope,
-      threadId: ThreadId,
-    }),
   ]),
 });
 type Frame = typeof Frame.Type;
+const LegacyThreadLaunchParameters = Schema.Struct({
+  environmentId: OrchestratorMcpEnvironmentTarget,
+  projectId: Schema.optional(ProjectId),
+  scratch: Schema.optional(Schema.Boolean),
+  title: TrimmedNonEmptyString,
+  generateTitle: Schema.optional(Schema.Boolean),
+  modelSelection: Schema.optional(ModelSelection),
+  lane: Schema.optional(PrismLane),
+  prismRole: Schema.optional(PrismRole),
+  bare: Schema.optional(BareLaunchRequest),
+  tools: Schema.optional(ThreadToolsRequest),
+  runtimeMode: Schema.optional(RuntimeMode),
+  interactionMode: Schema.optional(ProviderInteractionMode),
+  workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+  message: Schema.optional(
+    Schema.String.check(Schema.isMaxLength(DELEGATED_LAUNCH_MESSAGE_MAX_LENGTH)),
+  ),
+  attachments: Schema.optional(Schema.Array(McpAttachmentInput).check(Schema.isMaxLength(8))),
+  outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
+  clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+  runGroupMember: Schema.optional(Schema.Unknown),
+  purposeIntent: Schema.optional(PurposeIntent),
+});
+const decodeLegacyLaunchParams = Schema.decodeUnknownOption(LegacyThreadLaunchParameters);
+const encodeLegacyLaunchParams = Schema.encodeUnknownOption(LegacyThreadLaunchParameters);
 const decodeLegacyLaunchItem = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
       type: Schema.String,
-      toolName: Schema.optional(Schema.String),
-      input: Schema.optional(
-        Schema.Struct({
-          environmentId: Schema.optional(Schema.String),
-          clientRequestId: Schema.optional(Schema.String),
-        }),
-      ),
-      output: Schema.optional(
-        Schema.Struct({
-          structuredContent: Schema.optional(
-            Schema.Struct({
-              threadId: Schema.optional(Schema.String),
-            }),
-          ),
-        }),
-      ),
+      status: Schema.optional(Schema.String),
+      toolName: Schema.optional(Schema.NullOr(Schema.String)),
+      input: Schema.optional(Schema.Unknown),
+      output: Schema.optional(Schema.Unknown),
     }),
   ),
 );
+const T3_TOOL_CALL_PROXY_NAME =
+  /^(?:@|mcp[-_]{1,2})?t3[-_ ]?code(?:[-_ ]?direct|-[a-z0-9-]+)?(?:__|[-_.:/ ])tool_call$/i;
+const extractLegacyLaunchInput = (
+  toolName: string | null | undefined,
+  input: unknown,
+): unknown | undefined => {
+  if (resolveT3McpToolId(toolName) === "t3_thread_launch") return input;
+  if (
+    toolName !== "tool_call" &&
+    (toolName == null || !T3_TOOL_CALL_PROXY_NAME.test(toolName.trim()))
+  )
+    return undefined;
+  if (!Predicate.isObject(input)) return undefined;
+  const wrapper =
+    typeof input.name === "string"
+      ? input
+      : Predicate.isObject(input.arguments) && typeof input.arguments.name === "string"
+        ? input.arguments
+        : undefined;
+  if (wrapper?.name !== "t3_thread_launch") return undefined;
+  return Predicate.isObject(wrapper.arguments) ? wrapper.arguments : undefined;
+};
 const Answer = Schema.Struct({
   id: Schema.String,
   result: Schema.Union([
@@ -1165,58 +1217,145 @@ const make = Effect.gen(function* () {
     if (ownedByPair.length > 0) return false;
 
     if (record.localThreadId === null || record.originRunId === null) return false;
-    const tables = yield* sql<{
-      name: string;
-    }>`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_v2_projection_turn_items'`.pipe(
+    const tables = new Set(
+      (yield* sql<{
+        name: string;
+      }>`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('orchestration_v2_projection_turn_items', 'mcp_request_receipts', 'mcp_request_destinations')`.pipe(
+        Effect.mapError(unavailable),
+      )).map((row) => row.name),
+    );
+    if (!tables.has("orchestration_v2_projection_turn_items")) return false;
+    const hasReceipts =
+      tables.has("mcp_request_receipts") && tables.has("mcp_request_destinations");
+
+    const items = yield* sql<{
+      status: string;
+      payload_json: string;
+    }>`SELECT status, payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ${record.localThreadId} AND run_id = ${record.originRunId} AND type = 'dynamic_tool'`.pipe(
       Effect.mapError(unavailable),
     );
-    if (tables.length === 0) return false;
+
+    const namespace = record.envelope.requestOwner?.namespace;
+    const ownerGeneration = record.envelope.requestOwner?.generation;
+    const expectedReceiptGeneration =
+      ownerGeneration !== undefined && ownerGeneration.endsWith(`:${record.peer.generation}`)
+        ? ownerGeneration.slice(0, -(record.peer.generation.length + 1))
+        : undefined;
+    const keylessCandidates = new Set<string>();
+
+    for (const row of items) {
+      if (row.status === "failed" || row.status === "cancelled") continue;
+      const parsed = decodeLegacyLaunchItem(row.payload_json);
+      if (Option.isNone(parsed)) continue;
+      const item = parsed.value;
+      if (item.type !== "dynamic_tool" || item.status === "failed" || item.status === "cancelled")
+        continue;
+      const rawInput = extractLegacyLaunchInput(item.toolName, item.input);
+      if (rawInput === undefined) continue;
+
+      let outputThreadId: string | undefined;
+      if (item.output !== undefined && item.output !== null) {
+        const compact = compactT3McpToolOutput("t3_thread_launch", item.output);
+        if (
+          compact === undefined ||
+          compact.isError === true ||
+          compact.status === "rolled_back" ||
+          typeof compact.threadId !== "string"
+        )
+          continue;
+        outputThreadId = compact.threadId;
+      }
+
+      const decodedOption = decodeLegacyLaunchParams(rawInput);
+      if (Option.isNone(decodedOption)) continue;
+      const decoded = decodedOption.value;
+      if (decoded.environmentId !== record.peer.environmentId) continue;
+
+      // Path 1: Record-specific cryptographic authentication via envelope.digest +
+      // authenticated request/destination receipt (handles sibling launches, all adapters, lost replies).
+      if (namespace !== undefined && typeof decoded.clientRequestId === "string") {
+        const scopedBytes = new TextEncoder().encode(`${namespace}\n${decoded.clientRequestId}`);
+        const scopedKey = `fwd:${Hex.encode(
+          yield* digest.digest(Digest.sha256, scopedBytes).pipe(Effect.orDie),
+        )}`;
+        const expected = `mcp:launch:${requestDigest([namespace, scopedKey])}`;
+        if (expected !== replacementTarget) continue;
+        if (outputThreadId !== undefined && outputThreadId !== replacementTarget) continue;
+        const encodedOption = encodeLegacyLaunchParams(decoded);
+        if (Option.isNone(encodedOption)) continue;
+        const encoded = encodedOption.value;
+        const { environmentId: _env, ...baseArgs } = encoded;
+        const directDigest = requestDigest({
+          tool: "t3_thread_launch",
+          args: { ...baseArgs, clientRequestId: scopedKey },
+        });
+        const routedDigest = requestDigest({
+          tool: "t3_thread_launch",
+          args: {
+            ...baseArgs,
+            clientRequestId: scopedKey,
+            contextCapabilities: record.ceiling.capabilities,
+          },
+        });
+        if (record.envelope.digest !== routedDigest && record.envelope.digest !== directDigest)
+          continue;
+        if (hasReceipts) {
+          if (expectedReceiptGeneration === undefined) continue;
+          const requestId = requestDigest([namespace, "t3_thread_launch", decoded.clientRequestId]);
+          const operation = requestDigest(["t3_thread_launch", decoded.clientRequestId]);
+          const decodedDigest = requestInputDigest(decoded);
+          const encodedDigest = requestInputDigest(encoded);
+          const verified = yield* sql<{
+            id: string;
+          }>`SELECT r.id FROM mcp_request_receipts r JOIN mcp_request_destinations d ON d.request_id = r.id WHERE r.id = ${requestId} AND r.generation = ${expectedReceiptGeneration} AND r.input_digest IN (${decodedDigest}, ${encodedDigest}) AND d.operation = ${operation} AND d.environment_id = ${record.peer.environmentId} AND d.generation = ${record.peer.generation} LIMIT 1`.pipe(
+            Effect.mapError(unavailable),
+          );
+          if (verified.length !== 1) continue;
+        }
+        yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${replacementTarget}) ON CONFLICT DO NOTHING`.pipe(
+          Effect.mapError(unavailable),
+        );
+        return true;
+      }
+
+      // Path 2: Keyless or pre-receipt legacy fallback (completed non-error outputs only).
+      if (
+        row.status === "completed" &&
+        (item.status === undefined || item.status === "completed") &&
+        outputThreadId !== undefined
+      ) {
+        keylessCandidates.add(outputThreadId);
+      }
+    }
+
+    if (!keylessCandidates.has(replacementTarget)) return false;
     const unboundInRun = yield* sql<{
       id: string;
     }>`SELECT r.id FROM peer_authority_records r LEFT JOIN peer_record_targets t ON t.record_id = r.id WHERE t.record_id IS NULL AND json_extract(r.record_json, '$.sessionId') IS NULL AND json_extract(r.record_json, '$.pair') IS NULL AND json_extract(r.record_json, '$.tool') = 't3_thread_launch' AND json_extract(r.record_json, '$.localThreadId') = ${record.localThreadId} AND json_extract(r.record_json, '$.originRunId') = ${record.originRunId} AND json_extract(r.record_json, '$.peer.environmentId') = ${record.peer.environmentId} AND json_extract(r.record_json, '$.peer.generation') = ${record.peer.generation}`.pipe(
       Effect.mapError(unavailable),
     );
     if (unboundInRun.length !== 1 || unboundInRun[0]?.id !== record.id) return false;
-    const items = yield* sql<{
-      payload_json: string;
-    }>`SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ${record.localThreadId} AND run_id = ${record.originRunId}`.pipe(
+    const remaining: string[] = [];
+    for (const candidate of keylessCandidates) {
+      const boundElsewhere = yield* sql<{
+        record_id: string;
+      }>`SELECT t.record_id FROM peer_record_targets t JOIN peer_authority_records r ON r.id = t.record_id WHERE t.thread_id = ${candidate} AND json_extract(r.record_json, '$.tool') = 't3_thread_launch' AND t.record_id != ${record.id} LIMIT 1`.pipe(
+        Effect.mapError(unavailable),
+      );
+      if (boundElsewhere.length > 0) continue;
+      const pairedElsewhere = yield* sql<{
+        task_id: string;
+      }>`SELECT task_id FROM peer_return_pairs WHERE json_extract(pair_json, '$.childEnvironmentId') = ${record.peer.environmentId} AND json_extract(pair_json, '$.childThreadId') = ${candidate} LIMIT 1`.pipe(
+        Effect.mapError(unavailable),
+      );
+      if (pairedElsewhere.length > 0) continue;
+      remaining.push(candidate);
+    }
+    if (remaining.length !== 1 || remaining[0] !== replacementTarget) return false;
+    yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${replacementTarget}) ON CONFLICT DO NOTHING`.pipe(
       Effect.mapError(unavailable),
     );
-    const namespace = record.envelope.requestOwner?.namespace;
-    for (const row of items) {
-      const parsed = decodeLegacyLaunchItem(row.payload_json);
-      if (Option.isNone(parsed)) continue;
-      const item = parsed.value;
-      if (
-        item.type !== "dynamic_tool" ||
-        (item.toolName !== "t3_thread_launch" &&
-          !(item.toolName?.endsWith("__t3_thread_launch") ?? false))
-      )
-        continue;
-      if (item.input?.environmentId !== record.peer.environmentId) continue;
-      const clientKey = item.input?.clientRequestId;
-      if (typeof clientKey === "string" && namespace !== undefined) {
-        const scopedBytes = new TextEncoder().encode(`${namespace}\n${clientKey}`);
-        const scopedHex = Hex.encode(
-          yield* digest.digest(Digest.sha256, scopedBytes).pipe(Effect.orDie),
-        );
-        const expected = `mcp:launch:${requestDigest([namespace, `fwd:${scopedHex}`])}`;
-        if (expected === replacementTarget) {
-          yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${replacementTarget}) ON CONFLICT DO NOTHING`.pipe(
-            Effect.mapError(unavailable),
-          );
-          return true;
-        }
-        continue;
-      }
-      if (item.output?.structuredContent?.threadId === replacementTarget) {
-        yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${replacementTarget}) ON CONFLICT DO NOTHING`.pipe(
-          Effect.mapError(unavailable),
-        );
-        return true;
-      }
-    }
-    return false;
+    return true;
   });
   const assertPinnedOwnerRun = Effect.fn("PeerAuthority.assertPinnedOwnerRun")(function* (
     threadId: ThreadId,
@@ -2585,31 +2724,22 @@ const make = Effect.gen(function* () {
       );
       if (!("envelope" in authority)) return;
       const parent = authority.envelope.pair;
-      if (registerReturn === true && authority.sessionId !== null) {
-        if (parent) {
-          const pair: PeerReturnPair = {
-            parentEnvironmentId: authority.peer.environmentId,
-            parentThreadId: parent.parentThreadId,
-            taskId: parent.taskId,
-            childEnvironmentId: here,
-            childThreadId: threadId,
-            childRunId: null,
-          };
-          yield* sql`INSERT INTO peer_return_pairs (task_id, record_id, pair_json) VALUES (${parent.taskId}, ${authority.id}, ${json(pair)}) ON CONFLICT DO NOTHING`.pipe(
-            Effect.mapError(unavailable),
-          );
-          yield* ask(authority.sessionId, {
-            id: `pair:${authority.id}:${threadId}`,
-            body: { type: "pair", envelope: authority.envelope, pair },
-          });
-        } else if (authority.envelope.requestOwner === undefined) {
-          // Non-receipt peers do not share a deterministic launch namespace with origin;
-          // register the created child write-once before launch returns so lost replies stay bound.
-          yield* ask(authority.sessionId, {
-            id: `target:${authority.id}:${threadId}`,
-            body: { type: "target", envelope: authority.envelope, threadId },
-          }).pipe(Effect.catch(() => Effect.void));
-        }
+      if (registerReturn === true && parent && authority.sessionId !== null) {
+        const pair: PeerReturnPair = {
+          parentEnvironmentId: authority.peer.environmentId,
+          parentThreadId: parent.parentThreadId,
+          taskId: parent.taskId,
+          childEnvironmentId: here,
+          childThreadId: threadId,
+          childRunId: null,
+        };
+        yield* sql`INSERT INTO peer_return_pairs (task_id, record_id, pair_json) VALUES (${parent.taskId}, ${authority.id}, ${json(pair)}) ON CONFLICT DO NOTHING`.pipe(
+          Effect.mapError(unavailable),
+        );
+        yield* ask(authority.sessionId, {
+          id: `pair:${authority.id}:${threadId}`,
+          body: { type: "pair", envelope: authority.envelope, pair },
+        });
       }
     },
   );
@@ -3807,21 +3937,6 @@ const make = Effect.gen(function* () {
           return yield* denied("Pair registration belongs to another action.");
         yield* validate(record, undefined, undefined, "interactive");
         yield* registerPair(frame.body.envelope, frame.body.pair);
-        return { registered: true };
-      }
-      if (frame.body.type === "target") {
-        const record = yield* readInteractive(frame.body.envelope.recordId);
-        if (record.peer.environmentId !== peer || record.peer.generation !== generation)
-          return yield* denied("Target registration belongs to another link.");
-        if (
-          record.sessionId !== null ||
-          record.tool !== "t3_thread_launch" ||
-          record.pair !== undefined ||
-          json(record.envelope) !== json(frame.body.envelope)
-        )
-          return yield* denied("Target registration belongs to another action.");
-        yield* validate(record, undefined, undefined, "interactive");
-        yield* bindTargetThread(frame.body.envelope, frame.body.threadId);
         return { registered: true };
       }
       if (frame.body.type === "validate") {

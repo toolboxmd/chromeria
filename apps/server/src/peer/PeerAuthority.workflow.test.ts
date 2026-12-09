@@ -4452,98 +4452,332 @@ it.live(
 
         const aSql = Context.get(a.database, SqlClient.SqlClient);
         const bSql = Context.get(b.database, SqlClient.SqlClient);
+        const startParentRun = (id: string, text: string) =>
+          Effect.gen(function* () {
+            yield* a.threads.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(id),
+              threadId: parent,
+              messageId: MessageId.make(id),
+              text,
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            return yield* activate(a, parent);
+          });
+        const insertTurnItem = (
+          itemId: string,
+          runId: string,
+          ordinal: number,
+          status: string,
+          payload: Record<string, unknown>,
+        ) =>
+          Effect.gen(function* () {
+            yield* aSql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+              VALUES (${itemId}, ${parent}, ${runId}, ${ordinal}, 'dynamic_tool', ${status}, ${(yield* DateTime.now).toString()}, ${JSON.stringify(
+                { type: "dynamic_tool", status, ...payload },
+              )})`;
+          });
 
-        // 1. Pre-upgrade plain launch: no peer_record_targets row exists on origin, only the
-        // established durable turn item for the launching run (even without stored output).
-        const parentRun1 = (yield* a.threads.getThreadShell(parent))!.activeRunId!;
-        const legacyLaunch = yield* nativeCall(a, parent, "t3_thread_launch", {
-          environmentId: b.environmentId,
-          projectId: b.project.id,
-          modelSelection: selection,
-          title: "Pre-upgrade plain launched worker",
-          message: "Run 1",
-          clientRequestId: "dev-1217-legacy-key",
-        });
-        expect(legacyLaunch.isError, json(legacyLaunch.content)).not.toBe(true);
-        const legacyTarget = (yield* decodeLaunchReceipt(legacyLaunch.structuredContent)).threadId;
-        const legacyCreation = yield* b.authority.forThread(legacyTarget);
-        if (legacyCreation === undefined || !("envelope" in legacyCreation))
-          return yield* Effect.die("Missing legacy launch envelope");
-        yield* aSql`DELETE FROM peer_record_targets WHERE record_id = ${legacyCreation.envelope.recordId}`;
-        yield* aSql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
-          VALUES (${"turn-item:dev-1217-legacy-launch"}, ${parent}, ${parentRun1}, 1, 'dynamic_tool', 'completed', ${(yield* DateTime.now).toString()}, ${JSON.stringify(
-            {
-              type: "dynamic_tool",
-              toolName: "mcp__t3-code__t3_thread_launch",
-              input: {
-                environmentId: b.environmentId,
-                clientRequestId: "dev-1217-legacy-key",
-              },
-            },
-          )})`;
-        yield* activate(b, legacyTarget);
-        yield* completeActive(b, legacyTarget, "dev-1217-legacy-target-r1-end");
-        yield* completeActive(a, parent, "dev-1217-legacy-parent-r1-end");
-
-        // 2. Lost launch reply: suppress post-reply bindTargetThread completely and verify
-        // deterministic prepare-time binding preserves exact child matching.
-        yield* a.threads.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("dev-1217-lost-parent-r2"),
-          threadId: parent,
-          messageId: MessageId.make("dev-1217-lost-parent-r2"),
-          text: "Launch with lost reply",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
-        });
-        yield* activate(a, parent);
-        const bindSpy = vi
-          .spyOn(a.authority, "bindTargetThread")
-          .mockImplementation(() => Effect.void);
-        yield* Effect.addFinalizer(() => Effect.sync(() => bindSpy.mockRestore()));
-        const lostLaunch = yield* nativeCall(a, parent, "t3_thread_launch", {
-          environmentId: b.environmentId,
-          projectId: b.project.id,
-          modelSelection: selection,
-          title: "Lost-reply plain launched worker",
-          message: "Run 1",
-          clientRequestId: "dev-1217-lost-reply-key",
-        });
-        expect(lostLaunch.isError, json(lostLaunch.content)).not.toBe(true);
-        const lostTarget = (yield* decodeLaunchReceipt(lostLaunch.structuredContent)).threadId;
-        const lostCreation = yield* b.authority.forThread(lostTarget);
-        if (lostCreation === undefined || !("envelope" in lostCreation))
-          return yield* Effect.die("Missing lost-reply launch envelope");
-        // Prepare already persisted the deterministic target without relying on bindTargetThread.
-        const boundRows = yield* aSql<{
-          thread_id: string;
-        }>`SELECT thread_id FROM peer_record_targets WHERE record_id = ${lostCreation.envelope.recordId}`;
-        expect(boundRows).toEqual([{ thread_id: lostTarget }]);
-        yield* activate(b, lostTarget);
-        yield* completeActive(b, lostTarget, "dev-1217-lost-target-r1-end");
-        yield* completeActive(a, parent, "dev-1217-lost-parent-r2-end");
-
-        // 3. Start parent run 3 and verify strict same-child matching for BOTH pre-upgrade and lost-reply launches.
-        yield* a.threads.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("dev-1217-legacy-parent-r3"),
-          threadId: parent,
-          messageId: MessageId.make("dev-1217-legacy-parent-r3"),
-          text: "Send follow-ups",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
-        });
-        yield* activate(a, parent);
+        // Observe every reverse control frame B sends to A to prove mixed-version compatibility:
+        // no new control-frame body union tag (such as "target") may ever be emitted.
+        const preExistingFrameTypes = new Set([
+          "validate",
+          "secret-origin",
+          "capture-automation",
+          "capture-legacy-automation",
+          "return",
+          "request-actor",
+          "request-ancestry",
+          "pair",
+        ]);
+        const observedFrameTypes = new Set<string>();
+        const originalProcess = a.authority.process;
+        const processSpy = vi
+          .spyOn(a.authority, "process")
+          .mockImplementation((peer, gen, frame) => {
+            observedFrameTypes.add(frame.body.type);
+            return originalProcess(peer, gen, frame);
+          });
+        yield* Effect.addFinalizer(() => Effect.sync(() => processSpy.mockRestore()));
 
         const aLink = yield* a.links.get(b.environmentId);
         if (Option.isNone(aLink)) return yield* Effect.die("Missing A->B link");
         const generation = aLink.value.launchIdentity;
 
-        // Send to lostTarget: succeeds on lostTarget, MUST be rejected as supersededBy for legacyTarget.
+        // 1. Pre-upgrade sibling launches in the SAME parent run across real persisted adapter shapes:
+        //    - Sibling 1: Codex (`t3-code.t3_thread_launch`, top-level `output.threadId`)
+        //    - Sibling 2: Claude (`mcp__t3-code__t3_thread_launch`, `output.structuredContent.threadId`)
+        //    - Sibling 3: Deferred MCP `tool_call` proxy (`mcp_t3-code_tool_call`, JSON content block)
+        const parentRun1 = (yield* a.threads.getThreadShell(parent))!.activeRunId!;
+        const sibling1Input = {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Pre-upgrade Codex sibling 1",
+          message: "Run 1",
+          clientRequestId: "dev-1217-sib-codex",
+        };
+        const sibling2Input = {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Pre-upgrade Claude sibling 2",
+          message: "Run 1",
+          clientRequestId: "dev-1217-sib-claude",
+        };
+        const sibling3Input = {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Pre-upgrade deferred proxy sibling 3",
+          message: "Run 1",
+          clientRequestId: "dev-1217-sib-proxy",
+        };
+        const launch1 = yield* nativeCall(a, parent, "t3_thread_launch", sibling1Input);
+        const launch2 = yield* nativeCall(a, parent, "t3_thread_launch", sibling2Input);
+        const launch3 = yield* nativeCall(a, parent, "t3_thread_launch", sibling3Input);
+        expect(launch1.isError, json(launch1.content)).not.toBe(true);
+        expect(launch2.isError, json(launch2.content)).not.toBe(true);
+        expect(launch3.isError, json(launch3.content)).not.toBe(true);
+        const sibling1 = (yield* decodeLaunchReceipt(launch1.structuredContent)).threadId;
+        const sibling2 = (yield* decodeLaunchReceipt(launch2.structuredContent)).threadId;
+        const sibling3 = (yield* decodeLaunchReceipt(launch3.structuredContent)).threadId;
+        const creation1 = yield* b.authority.forThread(sibling1);
+        const creation2 = yield* b.authority.forThread(sibling2);
+        const creation3 = yield* b.authority.forThread(sibling3);
+        if (
+          creation1 === undefined ||
+          !("envelope" in creation1) ||
+          creation2 === undefined ||
+          !("envelope" in creation2) ||
+          creation3 === undefined ||
+          !("envelope" in creation3)
+        )
+          return yield* Effect.die("Missing sibling launch envelopes");
+
+        // Simulate pre-upgrade origin DB (no peer_record_targets rows for any of the 3 siblings)
+        // plus realistic provider projections and unrelated tool items in the same run.
+        yield* aSql`DELETE FROM peer_record_targets WHERE record_id IN (${creation1.envelope.recordId}, ${creation2.envelope.recordId}, ${creation3.envelope.recordId})`;
+        yield* insertTurnItem("turn-item:dev-1217-unrelated-search", parentRun1, 1, "completed", {
+          toolName: "ToolSearch",
+          input: { query: "t3_thread_launch" },
+          output: { threadId: sibling1 },
+        });
+        yield* insertTurnItem("turn-item:dev-1217-local-launch", parentRun1, 2, "completed", {
+          toolName: "t3-code.t3_thread_launch",
+          input: { title: "Local sibling", clientRequestId: "dev-1217-local-only" },
+          output: { threadId: sibling1 },
+        });
+        yield* insertTurnItem("turn-item:dev-1217-sib-codex", parentRun1, 3, "completed", {
+          toolName: "t3-code.t3_thread_launch",
+          input: sibling1Input,
+          output: {
+            threadId: sibling1,
+            projectId: b.project.id,
+            modelSelection: selection,
+            status: "preparing",
+          },
+        });
+        yield* insertTurnItem("turn-item:dev-1217-sib-claude", parentRun1, 4, "completed", {
+          toolName: "mcp__t3-code__t3_thread_launch",
+          input: sibling2Input,
+          output: { structuredContent: { threadId: sibling2, projectId: b.project.id } },
+        });
+        yield* insertTurnItem("turn-item:dev-1217-sib-proxy", parentRun1, 5, "completed", {
+          toolName: "mcp_t3-code_tool_call",
+          input: { name: "t3_thread_launch", arguments: sibling3Input },
+          output: [{ type: "text", text: JSON.stringify({ threadId: sibling3 }) }],
+        });
+        for (const [index, target] of [sibling1, sibling2, sibling3].entries()) {
+          yield* activate(b, target);
+          yield* completeActive(b, target, `dev-1217-sib-${index + 1}-r1-end`);
+        }
+        yield* completeActive(a, parent, "dev-1217-legacy-parent-r1-end");
+
+        // Follow-up in parent run 2: each sibling recovers strictly to its own record and rejects cross-sibling supersededBy.
+        const parentRun2 = yield* startParentRun("dev-1217-legacy-parent-r2", "Follow up siblings");
+        const send1 = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: sibling1,
+          message: "Follow up Codex sibling 1",
+          mode: "auto",
+          clientRequestId: "dev-1217-send-sib-1",
+        });
+        expect(send1.isError, json(send1.content)).not.toBe(true);
+        const send1Envelope = (
+          JSON.parse(
+            (yield* aSql<{
+              record_json: string;
+            }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`)[0]!
+              .record_json,
+          ) as { envelope: typeof creation1.envelope }
+        ).envelope;
+        // Before backfill, creation2 and creation3 MUST reject sibling1's send envelope.
+        expect(
+          (yield* a.authority.process(b.environmentId, generation, {
+            id: "dev-1217-wrong-sib2-with-sib1",
+            body: { type: "validate", envelope: creation2.envelope, supersededBy: send1Envelope },
+          })).result.ok,
+        ).toBe(false);
+        expect(
+          (yield* a.authority.process(b.environmentId, generation, {
+            id: "dev-1217-wrong-sib3-with-sib1",
+            body: { type: "validate", envelope: creation3.envelope, supersededBy: send1Envelope },
+          })).result.ok,
+        ).toBe(false);
+
+        const send2 = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: sibling2,
+          message: "Follow up Claude sibling 2",
+          mode: "auto",
+          clientRequestId: "dev-1217-send-sib-2",
+        });
+        const send3 = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: sibling3,
+          message: "Follow up proxy sibling 3",
+          mode: "auto",
+          clientRequestId: "dev-1217-send-sib-3",
+        });
+        expect(send2.isError, json(send2.content)).not.toBe(true);
+        expect(send3.isError, json(send3.content)).not.toBe(true);
+        for (const [index, target] of [sibling1, sibling2, sibling3].entries()) {
+          const effects = yield* bSql<{
+            effect_id: string;
+          }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
+          yield* b.authority.checkEffect(effects[0]!.effect_id, target);
+          yield* activate(b, target);
+          const list = yield* nativeCall(b, target, "device_list", {});
+          expect(list.isError, json(list.content)).not.toBe(true);
+          if (index === 0) {
+            const opened = yield* nativeCall(b, target, "device_open", {
+              deviceId: "fixture-device382",
+              platform: "android",
+              clientRequestId: "dev-1217-open-sib-1",
+            });
+            expect(opened.isError, json(opened.content)).not.toBe(true);
+          }
+        }
+        // Verify exact backfilled peer_record_targets for all 3 siblings.
+        expect(
+          yield* aSql<{
+            thread_id: string;
+          }>`SELECT thread_id FROM peer_record_targets WHERE record_id = ${creation1.envelope.recordId}`,
+        ).toEqual([{ thread_id: sibling1 }]);
+        expect(
+          yield* aSql<{
+            thread_id: string;
+          }>`SELECT thread_id FROM peer_record_targets WHERE record_id = ${creation2.envelope.recordId}`,
+        ).toEqual([{ thread_id: sibling2 }]);
+        expect(
+          yield* aSql<{
+            thread_id: string;
+          }>`SELECT thread_id FROM peer_record_targets WHERE record_id = ${creation3.envelope.recordId}`,
+        ).toEqual([{ thread_id: sibling3 }]);
+
+        // 2. Failed, errored, or tampered tool records MUST NOT authorize pre-upgrade binding.
+        const failedCheckInput = {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Pre-upgrade failed-record check",
+          message: "Run 1",
+          clientRequestId: "dev-1217-failed-check",
+        };
+        const failedCheckLaunch = yield* nativeCall(
+          a,
+          parent,
+          "t3_thread_launch",
+          failedCheckInput,
+        );
+        expect(failedCheckLaunch.isError, json(failedCheckLaunch.content)).not.toBe(true);
+        const failedCheckTarget = (yield* decodeLaunchReceipt(failedCheckLaunch.structuredContent))
+          .threadId;
+        const failedCheckCreation = yield* b.authority.forThread(failedCheckTarget);
+        if (failedCheckCreation === undefined || !("envelope" in failedCheckCreation))
+          return yield* Effect.die("Missing failed-check launch envelope");
+        yield* aSql`DELETE FROM peer_record_targets WHERE record_id = ${failedCheckCreation.envelope.recordId}`;
+        yield* insertTurnItem("turn-item:dev-1217-failed-status", parentRun2, 1, "failed", {
+          toolName: "t3-code.t3_thread_launch",
+          input: failedCheckInput,
+          output: { threadId: failedCheckTarget },
+        });
+        yield* insertTurnItem("turn-item:dev-1217-error-output", parentRun2, 2, "completed", {
+          toolName: "mcp__t3-code__t3_thread_launch",
+          input: failedCheckInput,
+          output: { isError: true, structuredContent: { threadId: failedCheckTarget } },
+        });
+        yield* insertTurnItem("turn-item:dev-1217-tampered-digest", parentRun2, 3, "completed", {
+          toolName: "t3-code.t3_thread_launch",
+          input: { ...failedCheckInput, title: "Tampered title" },
+          output: { threadId: failedCheckTarget },
+        });
+        yield* activate(b, failedCheckTarget);
+        yield* completeActive(b, failedCheckTarget, "dev-1217-failed-target-r1-end");
+        yield* completeActive(a, parent, "dev-1217-legacy-parent-r2-end");
+
+        yield* startParentRun("dev-1217-legacy-parent-r3", "Send failed check");
+        const sendFailedCheck = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: failedCheckTarget,
+          message: "Must fail closed without trustworthy launch evidence",
+          mode: "auto",
+          clientRequestId: "dev-1217-send-failed-check",
+        });
+        expect(sendFailedCheck.isError, json(sendFailedCheck.content)).not.toBe(true);
+        const failedSendEnvelope = (
+          JSON.parse(
+            (yield* aSql<{
+              record_json: string;
+            }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`)[0]!
+              .record_json,
+          ) as { envelope: typeof creation1.envelope }
+        ).envelope;
+        const rejectedFailedRecord = yield* a.authority.process(b.environmentId, generation, {
+          id: "dev-1217-reject-failed-records",
+          body: {
+            type: "validate",
+            envelope: failedCheckCreation.envelope,
+            supersededBy: failedSendEnvelope,
+          },
+        });
+        expect(rejectedFailedRecord.result.ok).toBe(false);
+
+        // 3. Realistic lost launch reply via fixture `dropLaunchResponses` (no mocked bindTargetThread):
+        //    destination creates and binds the thread before the HTTP reply drops, and origin's
+        //    prepare-time deterministic peer_record_targets binding keeps follow-up authorized.
+        yield* Ref.set(a.dropLaunchResponses, 1);
+        const lostLaunch = yield* nativeCall(a, parent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Lost-reply realistic worker",
+          message: "Run 1",
+          clientRequestId: "dev-1217-lost-reply-key",
+        });
+        expect(lostLaunch.isError).toBe(true);
+        const lostBoundRows = yield* bSql<{
+          thread_id: ThreadId;
+        }>`SELECT thread_id FROM peer_thread_authority WHERE thread_id NOT IN (${sibling1}, ${sibling2}, ${sibling3}, ${failedCheckTarget})`;
+        expect(lostBoundRows.length).toBe(1);
+        const lostTarget = lostBoundRows[0]!.thread_id;
+        const lostCreation = yield* b.authority.forThread(lostTarget);
+        if (lostCreation === undefined || !("envelope" in lostCreation))
+          return yield* Effect.die("Missing lost-reply launch envelope");
+        expect(
+          yield* aSql<{
+            thread_id: string;
+          }>`SELECT thread_id FROM peer_record_targets WHERE record_id = ${lostCreation.envelope.recordId}`,
+        ).toEqual([{ thread_id: lostTarget }]);
+        yield* activate(b, lostTarget);
+        yield* completeActive(b, lostTarget, "dev-1217-lost-target-r1-end");
+        yield* completeActive(a, parent, "dev-1217-legacy-parent-r3-end");
+
+        const parentRun4 = yield* startParentRun("dev-1217-legacy-parent-r4", "Follow up lost");
         const sendLost = yield* nativeCall(a, parent, "t3_thread_send", {
           environmentId: b.environmentId,
           threadId: lostTarget,
@@ -4552,24 +4786,25 @@ it.live(
           clientRequestId: "dev-1217-send-lost",
         });
         expect(sendLost.isError, json(sendLost.content)).not.toBe(true);
-        const lostSendRows = yield* aSql<{
-          record_json: string;
-        }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`;
         const lostSendEnvelope = (
-          JSON.parse(lostSendRows[0]!.record_json) as {
-            envelope: typeof legacyCreation.envelope;
-          }
+          JSON.parse(
+            (yield* aSql<{
+              record_json: string;
+            }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`)[0]!
+              .record_json,
+          ) as { envelope: typeof creation1.envelope }
         ).envelope;
-        const wrongTargetForLegacy = yield* a.authority.process(b.environmentId, generation, {
-          id: "dev-1217-wrong-target-for-legacy",
-          body: {
-            type: "validate",
-            envelope: legacyCreation.envelope,
-            supersededBy: lostSendEnvelope,
-          },
-        });
-        expect(wrongTargetForLegacy.result.ok).toBe(false);
-
+        // Cross-child rejection for lost-reply creation against sibling1 and vice versa.
+        expect(
+          (yield* a.authority.process(b.environmentId, generation, {
+            id: "dev-1217-wrong-sib1-with-lost",
+            body: {
+              type: "validate",
+              envelope: creation1.envelope,
+              supersededBy: lostSendEnvelope,
+            },
+          })).result.ok,
+        ).toBe(false);
         const lostEffects = yield* bSql<{
           effect_id: string;
         }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${lostTarget} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
@@ -4577,46 +4812,130 @@ it.live(
         yield* activate(b, lostTarget);
         expect((yield* nativeCall(b, lostTarget, "device_list", {})).isError).not.toBe(true);
 
-        // Send to legacyTarget: succeeds on legacyTarget, MUST be rejected as supersededBy for lostTarget.
-        const sendLegacy = yield* nativeCall(a, parent, "t3_thread_send", {
+        // 4. Keyless pre-upgrade Codex launch: single keyless launch recovers; two sibling keyless
+        //    launches in the same run fail closed because origin cannot distinguish them safely.
+        const keylessSingleInput = {
           environmentId: b.environmentId,
-          threadId: legacyTarget,
-          message: "Follow up pre-upgrade child",
-          mode: "auto",
-          clientRequestId: "dev-1217-send-legacy",
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Pre-upgrade keyless Codex single",
+          message: "Run 1",
+        };
+        const keylessSingleLaunch = yield* nativeCall(
+          a,
+          parent,
+          "t3_thread_launch",
+          keylessSingleInput,
+        );
+        expect(keylessSingleLaunch.isError, json(keylessSingleLaunch.content)).not.toBe(true);
+        const keylessSingle = (yield* decodeLaunchReceipt(keylessSingleLaunch.structuredContent))
+          .threadId;
+        const keylessSingleCreation = yield* b.authority.forThread(keylessSingle);
+        if (keylessSingleCreation === undefined || !("envelope" in keylessSingleCreation))
+          return yield* Effect.die("Missing keyless single creation");
+        yield* aSql`DELETE FROM peer_record_targets WHERE record_id = ${keylessSingleCreation.envelope.recordId}`;
+        yield* insertTurnItem("turn-item:dev-1217-keyless-single", parentRun4, 1, "completed", {
+          toolName: "t3-code.t3_thread_launch",
+          input: keylessSingleInput,
+          output: { threadId: keylessSingle, projectId: b.project.id, status: "preparing" },
         });
-        expect(sendLegacy.isError, json(sendLegacy.content)).not.toBe(true);
-        const legacySendRows = yield* aSql<{
-          record_json: string;
-        }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`;
-        const legacySendEnvelope = (
-          JSON.parse(legacySendRows[0]!.record_json) as {
-            envelope: typeof legacyCreation.envelope;
-          }
-        ).envelope;
-        const wrongTargetForLost = yield* a.authority.process(b.environmentId, generation, {
-          id: "dev-1217-wrong-target-for-lost",
-          body: {
-            type: "validate",
-            envelope: lostCreation.envelope,
-            supersededBy: legacySendEnvelope,
-          },
-        });
-        expect(wrongTargetForLost.result.ok).toBe(false);
+        yield* activate(b, keylessSingle);
+        yield* completeActive(b, keylessSingle, "dev-1217-keyless-single-r1-end");
+        yield* completeActive(a, parent, "dev-1217-legacy-parent-r4-end");
 
-        const legacyEffects = yield* bSql<{
+        const parentRun5 = yield* startParentRun("dev-1217-legacy-parent-r5", "Keyless tests");
+        const sendKeylessSingle = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: keylessSingle,
+          message: "Follow up keyless single",
+          mode: "auto",
+          clientRequestId: "dev-1217-send-keyless-single",
+        });
+        expect(sendKeylessSingle.isError, json(sendKeylessSingle.content)).not.toBe(true);
+        const keylessEffects = yield* bSql<{
           effect_id: string;
-        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${legacyTarget} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
-        yield* b.authority.checkEffect(legacyEffects[0]!.effect_id, legacyTarget);
-        yield* activate(b, legacyTarget);
-        expect((yield* nativeCall(b, legacyTarget, "device_list", {})).isError).not.toBe(true);
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${keylessSingle} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
+        yield* b.authority.checkEffect(keylessEffects[0]!.effect_id, keylessSingle);
+        yield* activate(b, keylessSingle);
+        expect((yield* nativeCall(b, keylessSingle, "device_list", {})).isError).not.toBe(true);
+
+        // Two keyless siblings in parentRun5 must fail closed when unbound.
+        const keylessSibAInput = {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Keyless sibling A",
+          message: "Run 1",
+        };
+        const keylessSibBInput = {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Keyless sibling B",
+          message: "Run 1",
+        };
+        const keylessSibA = (yield* decodeLaunchReceipt(
+          (yield* nativeCall(a, parent, "t3_thread_launch", keylessSibAInput)).structuredContent,
+        )).threadId;
+        const keylessSibB = (yield* decodeLaunchReceipt(
+          (yield* nativeCall(a, parent, "t3_thread_launch", keylessSibBInput)).structuredContent,
+        )).threadId;
+        const keylessSibACreation = yield* b.authority.forThread(keylessSibA);
+        const keylessSibBCreation = yield* b.authority.forThread(keylessSibB);
+        if (
+          keylessSibACreation === undefined ||
+          !("envelope" in keylessSibACreation) ||
+          keylessSibBCreation === undefined ||
+          !("envelope" in keylessSibBCreation)
+        )
+          return yield* Effect.die("Missing keyless sibling creations");
+        yield* aSql`DELETE FROM peer_record_targets WHERE record_id IN (${keylessSibACreation.envelope.recordId}, ${keylessSibBCreation.envelope.recordId})`;
+        yield* insertTurnItem("turn-item:dev-1217-keyless-sib-a", parentRun5, 1, "completed", {
+          toolName: "t3-code.t3_thread_launch",
+          input: keylessSibAInput,
+          output: { threadId: keylessSibA, projectId: b.project.id },
+        });
+        yield* insertTurnItem("turn-item:dev-1217-keyless-sib-b", parentRun5, 2, "completed", {
+          toolName: "t3-code.t3_thread_launch",
+          input: keylessSibBInput,
+          output: { threadId: keylessSibB, projectId: b.project.id },
+        });
+        yield* completeActive(a, parent, "dev-1217-legacy-parent-r5-end");
+
+        yield* startParentRun("dev-1217-legacy-parent-r6", "Ambiguous keyless follow-up");
+        const sendKeylessSibA = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: keylessSibA,
+          message: "Ambiguous keyless sibling must fail closed",
+          mode: "auto",
+          clientRequestId: "dev-1217-send-keyless-sib-a",
+        });
+        expect(sendKeylessSibA.isError, json(sendKeylessSibA.content)).not.toBe(true);
+        const keylessSibASendEnvelope = (
+          JSON.parse(
+            (yield* aSql<{
+              record_json: string;
+            }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`)[0]!
+              .record_json,
+          ) as { envelope: typeof creation1.envelope }
+        ).envelope;
         expect(
-          (yield* nativeCall(b, legacyTarget, "device_open", {
-            deviceId: "fixture-device382",
-            platform: "android",
-            clientRequestId: "dev-1217-open-legacy",
-          })).isError,
-        ).not.toBe(true);
+          (yield* a.authority.process(b.environmentId, generation, {
+            id: "dev-1217-ambiguous-keyless-siblings",
+            body: {
+              type: "validate",
+              envelope: keylessSibACreation.envelope,
+              supersededBy: keylessSibASendEnvelope,
+            },
+          })).result.ok,
+        ).toBe(false);
+
+        // Confirm every reverse control frame observed during the entire workflow stayed
+        // within pre-existing frame union tags (mixed-version safe).
+        expect(observedFrameTypes.size).toBeGreaterThan(0);
+        for (const frameType of observedFrameTypes) {
+          expect(preExistingFrameTypes.has(frameType)).toBe(true);
+        }
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
