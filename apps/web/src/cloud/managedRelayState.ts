@@ -28,6 +28,7 @@ import * as Layer from "effect/Layer";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { runtime } from "../lib/runtime";
+import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { relayEnvironmentDiscovery } from "../state/relay";
 
@@ -48,7 +49,7 @@ const managedRelayQueryManager = createManagedRelayQueryManager(managedRelayAtom
 const managedRelayMutationScheduler = createAtomCommandScheduler();
 
 export const deregisterManagedRelayEnvironmentCommand = createRuntimeCommand(
-  managedRelayAtomRuntime,
+  connectionAtomRuntime,
   {
     label: "web:managed-relay:deregister-environment",
     scheduler: managedRelayMutationScheduler,

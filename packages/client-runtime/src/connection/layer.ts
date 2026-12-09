@@ -95,7 +95,7 @@ export const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscovered
             // nothing else asks before a settings page opens, so ask once this subscription is live.
             asked = true;
             yield* discovery.refresh.pipe(Effect.forkIn(scope));
-          } else if (!current.listed && current.refreshing) {
+          } else if (Option.isNone(current.listedSession) && current.refreshing) {
             // Only a refresh that starts. A reset or an offline update is not a new listing.
             listingGeneration = yield* registry.relayGeneration;
           }
@@ -105,7 +105,7 @@ export const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscovered
       Stream.buffer({ capacity: "unbounded" }),
       Stream.runForEach(
         Effect.fnUntraced(function* ({ current, generation }) {
-          if (!current.listed || generation === undefined) return;
+          if (Option.isNone(current.listedSession) || generation === undefined) return;
           const saved = yield* SubscriptionRef.get(registry.entries);
           for (const { environment, availability, status } of current.environments.values()) {
             const environmentId = environment.environmentId;
@@ -142,6 +142,27 @@ export const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscovered
   },
 );
 
+export const watchAccountRelayRoutes = Effect.fn("connection.watchAccountRelayRoutes")(
+  function* () {
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+    const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+    // Cover an account that was already active before wakeup subscription.
+    yield* discovery.refresh.pipe(Effect.forkScoped);
+    yield* Stream.merge(
+      SubscriptionRef.changes(discovery.state),
+      SubscriptionRef.changes(registry.entries),
+    ).pipe(
+      Stream.runForEach(() =>
+        registry.reconcileRelayRoutes.pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("Could not reconcile account relay routes.", { error }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
 export type ConnectionLayerOptions = RpcSession.RpcSessionOptions &
   RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorizationOptions & {
     readonly routeOrder?: ConnectionDriver.RouteOrder;
@@ -157,7 +178,9 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
       ),
     ),
   );
-  const layerRegistry = EnvironmentRegistry.layer.pipe(Layer.provide(layerDriver));
+  const layerRegistry = EnvironmentRegistry.layer.pipe(
+    Layer.provide(Layer.mergeAll(layerDriver, RelayEnvironmentDiscovery.layer)),
+  );
   const layerOnboarding = ConnectionOnboarding.layer.pipe(Layer.provide(layerRegistry));
   const layerConnectionServices = Layer.mergeAll(
     layerRegistry,
@@ -170,6 +193,7 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
       const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
       const platformSource = yield* PlatformConnectionSource.PlatformConnectionSource;
       yield* watchDiscoveredCompatibility().pipe(Effect.forkScoped);
+      yield* watchAccountRelayRoutes().pipe(Effect.forkScoped);
       yield* registry.start;
       // Platform environments are applied first, or this machine's own environment, which the
       // account also lists, would be saved as a T3 Connect one. An empty scan is a local backend
