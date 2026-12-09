@@ -3023,6 +3023,135 @@ describe("PrismService instance fallbacks", () => {
           modelSelection: { instanceId: claude2, model: "fable" },
           scanCount: 1,
         });
+
+        // Case 11: unconfigured role with Run > 1 does not dispatch project fallbackModelSelection
+        // alongside a healthy inherited primary.
+        const healthyPrimary: ServerProvider = {
+          ...workspacePrimary,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+          usageLimits: undefined,
+        };
+        const runGroupRegistry = Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([healthyPrimary, coldBackup, launchableCustomBackup]),
+          refreshInstance: () =>
+            Effect.succeed([healthyPrimary, coldBackup, launchableCustomBackup]),
+          refreshWorkspaceSnapshot: () =>
+            Effect.succeed([healthyPrimary, coldBackup, launchableCustomBackup]),
+        });
+        const runGroupAdapters = Layer.mock(Adapters.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([claude1, claude2, claude3]),
+        });
+        const runGroupSettings = Settings.layerTest({
+          providerInstances: claudeProviderInstances,
+          defaultModelSelection: { instanceId: claude1, model: "fable" },
+          fallbackModelSelection: { instanceId: claude3, model: "fable" },
+          prismRoles: { reviewer: { models: [], run: 2 } },
+          prismInstanceFallbacks: { [claude1]: [claude2] },
+        });
+        const runGroupResult = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          const saved = yield* (yield* Settings.ServerSettingsService).getSettings;
+          const inherited = yield* Prism.projectDefaultSelection(
+            projectId,
+            saved,
+            "/repo/active",
+          ).pipe(Effect.provide(runGroupRegistry));
+          return yield* service.resolve({
+            projectId,
+            workspaceRoot: "/repo/active",
+            role: "reviewer",
+            inherited,
+            count: 2,
+            validate: (selection) =>
+              Prism.validateLaunchSelection(selection, undefined, "/repo/active").pipe(
+                Effect.provide(Layer.mergeAll(runGroupAdapters, runGroupRegistry)),
+              ),
+          });
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              runGroupSettings,
+              Prism.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(Database.layerMemory, runGroupRegistry, runGroupSettings),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(runGroupResult.modelSelections, [
+          { instanceId: claude1, model: "fable" },
+        ]);
+
+        // Case 12: an instance removed from the registry during its cold workspace scan is
+        // rejected as provider_unavailable on explicit launch and skipped on fallback.
+        let removedProviders: readonly ServerProvider[] = [
+          workspacePrimary,
+          coldBackup,
+          launchableCustomBackup,
+        ];
+        const removedRegistry = Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.sync(() => removedProviders),
+          refreshInstance: () => Effect.sync(() => removedProviders),
+          refreshWorkspaceSnapshot: ({ instanceId: targetId }) =>
+            Effect.sync(() => {
+              if (targetId === claude2) {
+                removedProviders = [workspacePrimary, launchableCustomBackup];
+              }
+              return removedProviders;
+            }),
+        });
+        const explicitRemovedError = yield* Effect.flip(
+          Prism.validateLaunchSelection(
+            { instanceId: claude2, model: "claude-sonnet-4-6" },
+            undefined,
+            "/repo/active",
+          ).pipe(Effect.provide(Layer.mergeAll(runGroupAdapters, removedRegistry))),
+        );
+        assert.strictEqual(explicitRemovedError.code, "provider_unavailable");
+
+        removedProviders = [workspacePrimary, coldBackup, launchableCustomBackup];
+        const fallbackAfterRemoved = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({
+            projectId,
+            workspaceRoot: "/repo/active",
+            role: "worker",
+            lane: "ui",
+            validate: (selection) =>
+              Prism.validateLaunchSelection(selection, undefined, "/repo/active").pipe(
+                Effect.provide(Layer.mergeAll(runGroupAdapters, removedRegistry)),
+              ),
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Database.layerMemory,
+                  removedRegistry,
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      worker: {
+                        lanes: {
+                          ui: [{ instanceId: claude1, model: "fable" }],
+                        },
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(fallbackAfterRemoved.modelSelection, {
+          instanceId: claude3,
+          model: "fable",
+        });
       }),
   );
 });

@@ -209,8 +209,7 @@ export const validateLaunchSelection = Effect.fn("Prism.validateLaunchSelection"
       workspaceScanCwd,
     );
     if (scanned !== undefined) {
-      rawProvider =
-        scanned.find((candidate) => candidate.instanceId === selection.instanceId) ?? rawProvider;
+      rawProvider = scanned.find((candidate) => candidate.instanceId === selection.instanceId);
       provider =
         rawProvider === undefined ? undefined : withWorkspaceCatalog(rawProvider, workspaceRoot);
       if (!isProviderLaunchEligible(provider))
@@ -483,6 +482,8 @@ const make = Effect.gen(function* () {
       const enablementProjectId = input.targetProjectId ?? input.projectId;
       for (const candidate of candidates) {
         if (started.length >= count) break;
+        // Project fallback only applies when the inherited default and its instance chain all fail.
+        if (candidate === projectFallback && started.length > 0) break;
         const primaryProvider = projectProvider(
           rawProviders.find((p) => p.instanceId === candidate.instanceId),
         );
