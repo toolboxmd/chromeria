@@ -181,6 +181,11 @@ const decodeLaunchedChild = Schema.decodeUnknownEffect(
     runId: PeerReturnPair.fields.childRunId,
   }),
 );
+const decodeLaunchedTarget = Schema.decodeUnknownOption(
+  Schema.Struct({
+    threadId: ThreadId,
+  }),
+);
 const decodeAttachment = Schema.decodeUnknownEffect(ChatAttachment);
 const uploadParameters = Schema.Struct({
   upload: AttachmentCreateUploadUrlInput,
@@ -387,7 +392,11 @@ const make = Effect.gen(function* () {
                 launchStarted: task.remoteChild?.launchStarted === true,
                 linkIdentity: task.remoteChild?.launch?.linkIdentity,
                 cancelIntent: task.remoteChild?.cancelIntent !== undefined,
-                stopRequested: task.remoteChild?.stop !== undefined,
+                stopRequested:
+                  (task.remoteChild?.stop !== undefined &&
+                    task.remoteChild.stop.state !== "refused") ||
+                  ((task.remoteChild?.stopCount ?? 0) > 0 &&
+                    task.remoteChild?.stop?.state !== "refused"),
               };
               if (needsPurpose) {
                 const evidence = task.remoteChild?.launch?.delegatedFrom.purposeLaunch;
@@ -1405,6 +1414,11 @@ const make = Effect.gen(function* () {
           childThreadId: child.threadId,
           childRunId: child.runId,
         });
+      }
+      if (envelope !== undefined && toolName === "t3_thread_launch" && Option.isSome(authority)) {
+        const launched = decodeLaunchedTarget(result);
+        if (Option.isSome(launched))
+          yield* authority.value.bindTargetThread(envelope, launched.value.threadId);
       }
       return result;
     },

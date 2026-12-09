@@ -3768,6 +3768,17 @@ it.live(
         expect(launch.isError, json(launch.content)).not.toBe(true);
         const target = (yield* decodeLaunchReceipt(launch.structuredContent)).threadId;
 
+        const siblingLaunch = yield* nativeCall(a, parent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Sibling launched child",
+          message: "Run 1",
+          clientRequestId: "dev-1217-gates-sibling",
+        });
+        expect(siblingLaunch.isError, json(siblingLaunch.content)).not.toBe(true);
+        const sibling = (yield* decodeLaunchReceipt(siblingLaunch.structuredContent)).threadId;
+
         const delegated = yield* nativeCall(a, parent, "delegate_task", {
           task: "Separate delegated child",
           mode: "async",
@@ -3809,6 +3820,8 @@ it.live(
 
         yield* activate(b, target);
         yield* completeActive(b, target, "dev-1217-gates-target-r1-end");
+        yield* activate(b, sibling);
+        yield* completeActive(b, sibling, "dev-1217-gates-sibling-r1-end");
         yield* completeActive(a, parent, "dev-1217-gates-parent-r1-end");
 
         // Replacement matching on origin must reject paired and read-only records as supersededBy.
@@ -3872,6 +3885,61 @@ it.live(
           },
         });
         expect(readOnlyCheck.result.ok).toBe(false);
+
+        // A live send targeting a different sibling child must NOT supersede this child's launch.
+        const siblingSend = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: sibling,
+          message: "Send to sibling only",
+          mode: "auto",
+          clientRequestId: "dev-1217-gates-sibling-send",
+        });
+        expect(siblingSend.isError, json(siblingSend.content)).not.toBe(true);
+        const siblingSendRows = yield* aSql<{
+          record_json: string;
+        }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`;
+        expect(siblingSendRows[0]).toBeDefined();
+        const siblingSendEnvelope = (
+          JSON.parse(siblingSendRows[0]!.record_json) as {
+            envelope: typeof bCreation.envelope;
+          }
+        ).envelope;
+        const wrongChildCheck = yield* a.authority.process(b.environmentId, generation, {
+          id: "dev-1217-superseded-wrong-child",
+          body: {
+            type: "validate",
+            envelope: bCreation.envelope,
+            supersededBy: siblingSendEnvelope,
+          },
+        });
+        expect(wrongChildCheck.result.ok).toBe(false);
+
+        // A non-send write (t3_thread_update) targeting the same child must NOT supersede its launch.
+        const renameTarget = yield* nativeCall(a, parent, "t3_thread_update", {
+          environmentId: b.environmentId,
+          threadId: target,
+          action: "rename",
+          title: "Renamed target during run 2",
+        });
+        expect(renameTarget.isError, json(renameTarget.content)).not.toBe(true);
+        const renameRows = yield* aSql<{
+          record_json: string;
+        }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_update' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`;
+        expect(renameRows[0]).toBeDefined();
+        const renameEnvelope = (
+          JSON.parse(renameRows[0]!.record_json) as {
+            envelope: typeof bCreation.envelope;
+          }
+        ).envelope;
+        const nonSendCheck = yield* a.authority.process(b.environmentId, generation, {
+          id: "dev-1217-superseded-non-send",
+          body: {
+            type: "validate",
+            envelope: bCreation.envelope,
+            supersededBy: renameEnvelope,
+          },
+        });
+        expect(nonSendCheck.result.ok).toBe(false);
 
         const ancestorSend = yield* nativeCall(a, parent, "t3_thread_send", {
           environmentId: b.environmentId,
@@ -4078,6 +4146,262 @@ it.live(
         expect(
           (yield* Effect.result(b.authority.recheckInvocation(r4Scope, "device", target)))._tag,
         ).toBe("Failure");
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live(
+  "#1217: multi-hop owner-run device access honors upstream link grants and revocations",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const c = yield* makeNode(
+          descriptorOf("dev-1217-hop-c", "C", { peerAuthority: 1 }),
+          "disk",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+            deviceOwner: true,
+          },
+        );
+        const b = yield* makeNode(
+          descriptorOf("dev-1217-hop-b", "B", { peerAuthority: 1 }),
+          "disk",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+            deviceOwner: true,
+          },
+        );
+        const a = yield* makeNode(descriptorOf("dev-1217-hop-a", "A", { peerAuthority: 1 }));
+        yield* linkTo(a.links, b, "full-access");
+        yield* linkTo(b.links, c, "full-access");
+        const parent = ThreadId.make("dev-1217-hop-parent");
+        yield* seedParent(a, parent);
+
+        const completeActive = (node: typeof a, threadId: ThreadId, eventId: string) =>
+          Effect.gen(function* () {
+            const activeRunId = (yield* node.threads.getThreadShell(threadId))?.activeRunId;
+            if (activeRunId == null) return;
+            const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.find(
+              (candidate) => candidate.id === activeRunId,
+            );
+            if (!run) return;
+            const completedAt = yield* DateTime.now;
+            yield* node.sink.write({
+              events: [
+                {
+                  id: EventId.make(eventId),
+                  type: "run.updated",
+                  threadId,
+                  runId: run.id,
+                  providerInstanceId: instanceId,
+                  occurredAt: completedAt,
+                  payload: { ...run, status: "completed", completedAt },
+                },
+              ],
+            });
+          });
+
+        const midLaunch = yield* nativeCall(a, parent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Hop B middle thread",
+          message: "Launch on C",
+          clientRequestId: "dev-1217-hop-mid",
+        });
+        expect(midLaunch.isError, json(midLaunch.content)).not.toBe(true);
+        const mid = (yield* decodeLaunchReceipt(midLaunch.structuredContent)).threadId;
+        yield* activate(b, mid);
+
+        const leafLaunch = yield* nativeCall(b, mid, "t3_thread_launch", {
+          environmentId: c.environmentId,
+          projectId: c.project.id,
+          modelSelection: selection,
+          title: "Hop C leaf thread",
+          message: "Initial run",
+          clientRequestId: "dev-1217-hop-leaf",
+        });
+        expect(leafLaunch.isError, json(leafLaunch.content)).not.toBe(true);
+        const leaf = (yield* decodeLaunchReceipt(leafLaunch.structuredContent)).threadId;
+        yield* activate(c, leaf);
+
+        // End all launching runs along A -> B -> C, then start an owner run on C/leaf.
+        yield* completeActive(c, leaf, "dev-1217-hop-leaf-r1-end");
+        yield* completeActive(b, mid, "dev-1217-hop-mid-r1-end");
+        yield* completeActive(a, parent, "dev-1217-hop-parent-r1-end");
+
+        yield* c.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-hop-leaf-owner"),
+          threadId: leaf,
+          messageId: MessageId.make("dev-1217-hop-leaf-owner"),
+          text: "Owner runs device tools on C",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(c, leaf);
+
+        expect((yield* nativeCall(c, leaf, "device_list", {})).isError).not.toBe(true);
+        expect(
+          (yield* nativeCall(c, leaf, "device_open", {
+            deviceId: "fixture-device382",
+            platform: "android",
+            clientRequestId: "dev-1217-hop-open-1",
+          })).isError,
+        ).not.toBe(true);
+
+        // Disabling device or onward on upstream A -> B denies C/leaf even while B -> C stays full-access.
+        const abGrant = (yield* b.authority.grants).find(
+          (grant) => grant.environmentId === a.environmentId,
+        )!;
+        yield* b.authority.setGrant({ ...abGrant, device: false });
+        expect((yield* nativeCall(c, leaf, "device_list", {})).isError).toBe(true);
+        yield* b.authority.setGrant({ ...abGrant, device: true, onward: false });
+        const onwardDenied = yield* nativeCall(c, leaf, "device_list", {});
+        expect(onwardDenied.isError, json(onwardDenied.content)).toBe(true);
+        expect(json(onwardDenied.content)).toContain("onward");
+        yield* b.authority.setGrant({ ...abGrant, device: true, onward: true });
+        expect((yield* nativeCall(c, leaf, "device_list", {})).isError).not.toBe(true);
+
+        // Revoking upstream A -> B session denies C/leaf owner-run device access immediately.
+        yield* b.auth.revokeSession(abGrant.sessionId);
+        const revokedList = yield* nativeCall(c, leaf, "device_list", {});
+        expect(revokedList.isError, json(revokedList.content)).toBe(true);
+        expect(json(revokedList.content)).toContain("The peer grant expired or was revoked.");
+        const revokedOpen = yield* nativeCall(c, leaf, "device_open", {
+          deviceId: "fixture-device382",
+          platform: "android",
+          clientRequestId: "dev-1217-hop-open-revoked",
+        });
+        expect(revokedOpen.isError, json(revokedOpen.content)).toBe(true);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live(
+  "#1217: post-result stop on a delegated task revokes paired follow-ups even while status stays completed",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* makeNode(
+          descriptorOf("dev-1217-stop-b", "B", { peerAuthority: 1 }),
+          "disk",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+            deviceOwner: true,
+          },
+        );
+        const a = yield* makeNode(descriptorOf("dev-1217-stop-a", "A", { peerAuthority: 1 }));
+        yield* linkTo(a.links, b, "full-access");
+        const parent = ThreadId.make("dev-1217-stop-parent");
+        yield* seedParent(a, parent);
+
+        const completeActive = (node: typeof a, threadId: ThreadId, eventId: string) =>
+          Effect.gen(function* () {
+            const activeRunId = (yield* node.threads.getThreadShell(threadId))?.activeRunId;
+            if (activeRunId == null) return;
+            const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.find(
+              (candidate) => candidate.id === activeRunId,
+            );
+            if (!run) return;
+            const completedAt = yield* DateTime.now;
+            yield* node.sink.write({
+              events: [
+                {
+                  id: EventId.make(eventId),
+                  type: "run.updated",
+                  threadId,
+                  runId: run.id,
+                  providerInstanceId: instanceId,
+                  occurredAt: completedAt,
+                  payload: { ...run, status: "completed", completedAt },
+                },
+              ],
+            });
+          });
+
+        const delegated = yield* nativeCall(a, parent, "delegate_task", {
+          task: "Delegated emulator worker",
+          mode: "async",
+          target: {
+            environmentId: b.environmentId,
+            projectId: b.project.id,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          clientRequestId: "dev-1217-post-result-delegate",
+        });
+        expect(delegated.isError, json(delegated.content)).not.toBe(true);
+        const task = yield* decodeTaskReceipt(delegated.structuredContent);
+        const child = yield* attachedChild(a, parent, task.taskId);
+        yield* activate(b, child);
+        yield* completeActive(b, child, "dev-1217-post-result-child-r1-end");
+
+        // Record normal completion with result so status === "completed" and result !== null.
+        yield* a.threads.dispatch({
+          type: "delegated_task.remote.complete",
+          commandId: CommandId.make("dev-1217-post-result-complete"),
+          parentThreadId: parent,
+          taskId: task.taskId,
+          status: "completed",
+          result: "Run 1 done",
+          stoppedThere: "ran-out",
+        });
+        const completedTask = (yield* a.threads.getThreadRecords(parent, [
+          "subagents",
+        ])).subagents.find((entry) => entry.id === task.taskId)!;
+        expect(completedTask.status).toBe("completed");
+        expect(completedTask.result).toBe("Run 1 done");
+
+        // Parent sends a paired follow-up to the completed child, then parent's run ends.
+        const followUp = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: child,
+          message: "Run 2 device check",
+          mode: "auto",
+          clientRequestId: "dev-1217-post-result-followup",
+        });
+        expect(followUp.isError, json(followUp.content)).not.toBe(true);
+        yield* completeActive(a, parent, "dev-1217-stop-parent-r1-end");
+        const bSql = Context.get(b.database, SqlClient.SqlClient);
+        const childStartEffects = yield* bSql<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${child} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
+        yield* b.authority.checkEffect(childStartEffects[0]!.effect_id, child);
+        yield* activate(b, child);
+        expect((yield* nativeCall(b, child, "device_list", {})).isError).not.toBe(true);
+
+        // Stop the result-bearing task via delegated_task.remote.stop: status stays "completed"
+        // while remoteChild.stop / stopCount record the Stop.
+        yield* a.threads.dispatch({
+          type: "delegated_task.remote.stop",
+          commandId: CommandId.make("dev-1217-post-result-stop"),
+          parentThreadId: parent,
+          taskId: task.taskId,
+        });
+        const stoppedTask = (yield* a.threads.getThreadRecords(parent, [
+          "subagents",
+        ])).subagents.find((entry) => entry.id === task.taskId)!;
+        expect(stoppedTask.status).toBe("completed");
+        expect(stoppedTask.remoteChild?.stop?.state).toBe("pending");
+        expect(stoppedTask.remoteChild?.stopCount).toBe(1);
+
+        const stoppedList = yield* nativeCall(b, child, "device_list", {});
+        expect(stoppedList.isError, json(stoppedList.content)).toBe(true);
+        expect(json(stoppedList.content)).toContain(
+          "The originating delegated job was stopped or retired.",
+        );
+        const stoppedOpen = yield* nativeCall(b, child, "device_open", {
+          deviceId: "fixture-device382",
+          platform: "android",
+          clientRequestId: "dev-1217-post-result-open-denied",
+        });
+        expect(stoppedOpen.isError, json(stoppedOpen.content)).toBe(true);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
