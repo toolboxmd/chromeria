@@ -1,8 +1,10 @@
+import { parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import {
   ASSISTANT_CITATION_MAX_TEXT_LENGTH,
   AssistantCitation,
   EnvironmentId,
   MessageId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -16,15 +18,26 @@ import {
   citationText,
   collectMobileAssistantTextSelectors,
 } from "../../lib/assistantCitationSelection";
+import {
+  dismissMissedThreadMessageJumpQuote,
+  finishThreadMessageJump,
+  missedThreadMessageJumpQuote,
+  pendingThreadMessageJump,
+  requestThreadMessageJump,
+  threadMessageJumpStep,
+} from "../threads/threadMessageJump";
 import { promachosBubbleFragments } from "./promachosBubbleFragments";
 import {
   PROMACHOS_REPLY_THRESHOLD,
+  activePromachosReply,
   pendingPromachosReply,
   promachosQuoteJumps,
   promachosReplyArmed,
   promachosReplyCitation,
   promachosReplyMessageText,
+  promachosReplyOccurrence,
   promachosReplyOffset,
+  promachosReplySendable,
   setPromachosReply,
 } from "./promachosReply";
 
@@ -82,6 +95,26 @@ describe("promachosReplyCitation", () => {
     expect(isCitation(citation)).toBe(true);
   });
 
+  it("cites the swiped one of two identical bubbles", () => {
+    const repeated = "Same words.\n\nSomething else.\n\nSame words.";
+    const fragments = promachosBubbleFragments(repeated);
+    const last = fragments.at(-1)!;
+    expect(last).toMatchObject({ kind: "bubble", markdown: "Same words." });
+    const quote = citationText("Same words.");
+    const locate = (before: string) => (text: string) =>
+      collectMobileAssistantTextSelectors(repeated, "0:0", text)[
+        promachosReplyOccurrence(citationText(before), text)
+      ]?.selector;
+    expect(promachosReplyCitation(source, quote, locate(""))).toMatchObject({
+      start: 0,
+      end: 11,
+      prefix: "",
+    });
+    expect(
+      promachosReplyCitation(source, quote, locate(repeated.slice(0, last.offset))),
+    ).toMatchObject({ start: 28, end: 39, prefix: "Same words. Something else. ", suffix: "" });
+  });
+
   it("cuts a long bubble to the longest quote a citation holds", () => {
     const citation = promachosReplyCitation(
       source,
@@ -118,6 +151,28 @@ describe("promachosReplyMessageText", () => {
   it("leaves a message without a reply as written", () => {
     expect(promachosReplyMessageText(null, "Plain message")).toBe("Plain message");
   });
+
+  it("carries the reply into a side question read from the text as typed", () => {
+    const typed = "/side why this one?";
+    // The quote in front would hide the command, so it is read first and the quote added after.
+    expect(parseSideChatCommand(promachosReplyMessageText(reply, typed))).toBeNull();
+    const command = parseSideChatCommand(typed);
+    expect(command).toEqual({ prompt: "why this one?" });
+    const prompt = promachosReplyMessageText(reply, command!.prompt);
+    expect(collectAssistantCitations(prompt).map((match) => match.citation)).toEqual([reply]);
+    expect(prompt.endsWith("\nwhy this one?")).toBe(true);
+    expect(promachosReplyMessageText(reply, "")).toBe(prompt.slice(0, prompt.indexOf("\n")));
+  });
+
+  it("counts the quote and its expansion against the longest message a turn takes", () => {
+    const full = "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+    expect(promachosReplySendable(null, full)).toBe(true);
+    expect(promachosReplySendable(reply, full)).toBe(false);
+    expect(
+      promachosReplySendable(reply, "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 200)),
+    ).toBe(false);
+    expect(promachosReplySendable(reply, "Agreed, do that.")).toBe(true);
+  });
 });
 
 describe("promachosQuoteJumps", () => {
@@ -133,7 +188,64 @@ describe("promachosQuoteJumps", () => {
   });
 });
 
+describe("a tapped quote of the open thread", () => {
+  const threadKey = "env-1:thread-1";
+  const quote = promachosReplyCitation(source, "Second thought.", () => undefined)!;
+  const found = {
+    messageLoaded: false,
+    contentReady: true,
+    historyLoading: false,
+    historyUnloaded: true,
+    historyFailed: false,
+  };
+
+  it("lands at once on a loaded message and can be tapped again", () => {
+    requestThreadMessageJump(threadKey, quote.messageId, quote);
+    expect(pendingThreadMessageJump(threadKey)).toBe(quote.messageId);
+    expect(threadMessageJumpStep({ ...found, messageLoaded: true })).toBe("wait");
+    finishThreadMessageJump(threadKey);
+    expect(pendingThreadMessageJump(threadKey)).toBeNull();
+    expect(missedThreadMessageJumpQuote(threadKey)).toBeNull();
+    requestThreadMessageJump(threadKey, quote.messageId, quote);
+    expect(pendingThreadMessageJump(threadKey)).toBe(quote.messageId);
+    finishThreadMessageJump(threadKey);
+  });
+
+  it("loads earlier history until the message is there", () => {
+    expect(threadMessageJumpStep(found)).toBe("load");
+    expect(threadMessageJumpStep({ ...found, historyLoading: true })).toBe("wait");
+    expect(threadMessageJumpStep({ ...found, contentReady: false })).toBe("wait");
+    expect(threadMessageJumpStep({ ...found, messageLoaded: true })).toBe("wait");
+  });
+
+  it.each([
+    ["history is exhausted", { ...found, historyUnloaded: false }],
+    ["history fails to load", { ...found, historyFailed: true }],
+  ])("opens the quote's sheet when %s", (_, state) => {
+    requestThreadMessageJump(threadKey, quote.messageId, quote);
+    expect(threadMessageJumpStep(state)).toBe("miss");
+    finishThreadMessageJump(threadKey, "missed");
+    expect(pendingThreadMessageJump(threadKey)).toBeNull();
+    expect(missedThreadMessageJumpQuote(threadKey)).toBe(quote);
+    expect(missedThreadMessageJumpQuote("env-1:thread-2")).toBeNull();
+    dismissMissedThreadMessageJumpQuote();
+    expect(missedThreadMessageJumpQuote(threadKey)).toBeNull();
+  });
+
+  it("shows no sheet for a missed jump that no quote asked for", () => {
+    requestThreadMessageJump(threadKey, quote.messageId);
+    finishThreadMessageJump(threadKey, "missed");
+    expect(missedThreadMessageJumpQuote(threadKey)).toBeNull();
+  });
+});
+
 describe("pending reply", () => {
+  it("is not shown or started while a queued message is edited, and returns after", () => {
+    const reply = promachosReplyCitation(source, "Second thought.", () => undefined)!;
+    expect(activePromachosReply(reply, { editingQueuedRun: true })).toBeNull();
+    expect(activePromachosReply(reply, { editingQueuedRun: false })).toBe(reply);
+  });
+
   it("is kept per thread until it is cleared", () => {
     const reply = promachosReplyCitation(source, "Second thought.", () => undefined)!;
     setPromachosReply("env-1:thread-1", reply);

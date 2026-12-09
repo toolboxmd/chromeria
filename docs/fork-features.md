@@ -1877,6 +1877,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/native/SelectableMarkdownText.types.ts",
     "apps/mobile/src/native/SelectableMarkdownText.tsx",
     "apps/mobile/src/lib/assistantCitationSelection.ts",
+    "apps/mobile/src/features/threads/threadMessageJump.ts",
     "apps/mobile/src/features/settings/components/settings-page-targets.ts",
     "apps/mobile/src/features/settings/components/SettingsRow.tsx",
     "apps/mobile/src/features/settings/settings-search.ts",

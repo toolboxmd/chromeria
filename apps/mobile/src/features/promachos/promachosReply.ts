@@ -7,6 +7,8 @@ import {
 } from "@t3tools/shared/assistantCitations";
 import { useSyncExternalStore } from "react";
 
+import { assistantCitationDraftWithinLimit } from "../../lib/composerContext";
+
 /** How far right a bubble must be dragged for its release to start a reply. */
 export const PROMACHOS_REPLY_THRESHOLD = 56;
 /** The share of a drag past the threshold that still moves the bubble. */
@@ -49,11 +51,38 @@ export function promachosReplyCitation(
   return selector ? { version: 1, ...source, ...selector, text: quote } : null;
 }
 
+/**
+ * Which of a quote's occurrences in its segment the swiped bubble is: the count of those in the
+ * text rendered before it, so the second of two identical bubbles cites itself, not the first.
+ */
+export function promachosReplyOccurrence(textBefore: string, quote: string): number {
+  const before = textBefore.replace(/\s+/g, " ");
+  const needle = quote.replace(/\s+/g, " ");
+  let count = 0;
+  for (let at = before.indexOf(needle); at !== -1; at = before.indexOf(needle, at + 1)) count += 1;
+  return count;
+}
+
 /** The text a message is sent with: the reply's quote on its own line above what the user wrote. */
 export function promachosReplyMessageText(reply: AssistantCitation | null, text: string): string {
   if (reply === null) return text;
   const quote = serializeAssistantCitation(reply);
   return text.length === 0 ? quote : `${quote}\n${text}`;
+}
+
+/** Whether a message with this reply fits a turn, quote and its expansion for the provider included. */
+export function promachosReplySendable(reply: AssistantCitation | null, text: string): boolean {
+  return (
+    reply === null || assistantCitationDraftWithinLimit(promachosReplyMessageText(reply, text))
+  );
+}
+
+/** The reply the composer shows and sends; a queued-run edit saves only its own text, so none. */
+export function activePromachosReply(
+  reply: AssistantCitation | null,
+  composer: { readonly editingQueuedRun: boolean },
+): AssistantCitation | null {
+  return composer.editingQueuedRun ? null : reply;
 }
 
 /** Whether tapping a quote scrolls the open thread to its message rather than opening its sheet. */

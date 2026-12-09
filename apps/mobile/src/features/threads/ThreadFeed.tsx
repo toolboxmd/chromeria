@@ -407,7 +407,7 @@ import { useMessageTimeFormatter } from "./useMessageTimeFormatter";
 import { perfProbe, type PerfProbe } from "../development/perf-probe-hooks";
 import { PromachosBubbles, PromachosChatContext } from "../promachos/PromachosBubbles";
 import { PromachosReplyContext } from "../promachos/PromachosReplyContext";
-import { promachosReplyCitation } from "../promachos/promachosReply";
+import { promachosReplyCitation, promachosReplyOccurrence } from "../promachos/promachosReply";
 import {
   PromachosTimestampReveal,
   PromachosTimestampRow,
@@ -1517,11 +1517,14 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
   const { citationSource } = props;
   const replyToBubble =
     replyTo && citationSource
-      ? (markdown: string, path: string) => {
+      ? (markdown: string, markdownBefore: string, path: string) => {
           const citation = promachosReplyCitation(
             { environmentId: props.environmentId, ...citationSource },
             citationText(markdown),
-            (quote) => collectMobileAssistantTextSelectors(liveMarkdown, path, quote)[0]?.selector,
+            (quote) =>
+              collectMobileAssistantTextSelectors(liveMarkdown, path, quote)[
+                promachosReplyOccurrence(citationText(markdownBefore), quote)
+              ]?.selector,
           );
           if (citation) replyTo(citation);
         }
@@ -1628,7 +1631,9 @@ function AssistantMarkdownBlocks(props: {
     | { readonly id: string; readonly markdown: string; readonly readable: boolean }
     | undefined;
   readonly promachosBubbles?: boolean;
-  readonly onReplyToBubble?: ((markdown: string, path: string) => void) | undefined;
+  readonly onReplyToBubble?:
+    | ((markdown: string, markdownBefore: string, path: string) => void)
+    | undefined;
 }) {
   const m = useMessages();
   const { blocks, definitions } = useMemo(() => {
@@ -1706,7 +1711,8 @@ function AssistantMarkdownBlocks(props: {
           renderText={renderText}
           onReply={
             props.onReplyToBubble
-              ? (markdown) => props.onReplyToBubble?.(displayed(markdown), path)
+              ? (markdown, markdownBefore) =>
+                  props.onReplyToBubble?.(displayed(markdown), displayed(markdownBefore), path)
               : undefined
           }
         />

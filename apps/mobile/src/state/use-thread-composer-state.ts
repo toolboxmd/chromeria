@@ -92,6 +92,7 @@ import type { SideChatMessage } from "../features/threads/useStartSideChat";
 import {
   pendingPromachosReply,
   promachosReplyMessageText,
+  promachosReplySendable,
   setPromachosReply,
 } from "../features/promachos/promachosReply";
 import {
@@ -672,6 +673,18 @@ export function useThreadComposerState(input: {
     const body = trimMessageText(draft.text);
     const reply = pendingPromachosReply(threadKey);
     const text = promachosReplyMessageText(reply, body);
+    // Checked while the draft and the reply are still there to shorten.
+    if (!promachosReplySendable(reply, body)) {
+      Dialog.alert(
+        m(msg("Quote is too long")),
+        m(
+          msg(
+            "This quote would make the message too long to send. Shorten the draft or select less text.",
+          ),
+        ),
+      );
+      return null;
+    }
     const attachments = draft.attachments;
     if (
       composerAttachmentUploadBlockReason({
@@ -717,12 +730,14 @@ export function useThreadComposerState(input: {
     }
 
     // A redirect's text answers its approval, so `/side` there is that text, not the command.
-    const sideChatCommand = beforeDispatch === undefined ? parseSideChatCommand(text) : null;
+    // Fork: read from the text as typed; the reply's quote goes with the side question.
+    const sideChatCommand = beforeDispatch === undefined ? parseSideChatCommand(body) : null;
     if (sideChatCommand) {
       if (sideChatUnavailableReason !== null) {
         Dialog.alert(m(msg("Side chat not started")), sideChatUnavailableReason);
       } else if (
         sideChatCommand.prompt.length === 0 &&
+        reply === null &&
         attachments.length === 0 &&
         (draft.context?.records.length ?? 0) === 0
       ) {
@@ -740,6 +755,8 @@ export function useThreadComposerState(input: {
           .filter(isFileBackedComposerAttachment)
           .map(retainComposerAttachmentFileForPreview);
         clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
+        setPromachosReply(threadKey, null);
+        const sideChatPrompt = promachosReplyMessageText(reply, sideChatCommand.prompt);
         const started = await settlePromise(async () => {
           const prepared = await Effect.runPromise(
             prepareTurnAttachments({
@@ -756,7 +773,7 @@ export function useThreadComposerState(input: {
             {
               ...serializeComposerMessageForServer(
                 restoreAttachmentOnlyBootstrapPrompt(
-                  sideChatCommand.prompt,
+                  sideChatPrompt,
                   prepared.attachments.length > 0,
                 ),
                 uploadedComposerContext(draft.context, attachments, prepared.attachments),
@@ -781,6 +798,7 @@ export function useThreadComposerState(input: {
             attachments: [],
           }).catch(() => undefined);
           appendComposerDraftAttachments(threadKey, attachments, { restore: true });
+          setPromachosReply(threadKey, pendingPromachosReply(threadKey) ?? reply);
           if (AsyncResult.isFailure(started)) {
             const error = squashAtomCommandFailure(started);
             Dialog.alert(

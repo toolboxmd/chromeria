@@ -1026,3 +1026,4 @@ packages/provider-core/src/server/snapshot.ts
 apps/web/src/components/chat/rightPanelSurfacePreload.ts
 apps/mobile/src/native/SelectableMarkdownText.tsx
 apps/mobile/src/lib/assistantCitationSelection.ts
+apps/mobile/src/features/threads/threadMessageJump.ts

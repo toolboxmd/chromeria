@@ -1,4 +1,4 @@
-import type { MessageId } from "@t3tools/contracts";
+import type { AssistantCitation, MessageId } from "@t3tools/contracts";
 
 // A palette message result opens its thread at that message. The thread
 // screen reads the request while it shows that thread, and finishes it once
@@ -9,15 +9,24 @@ let pending: {
   readonly threadKey: string;
   readonly messageId: MessageId;
   readonly at: number;
+  readonly quote?: AssistantCitation;
 } | null = null;
+// Fork: a tapped quote whose message could not be found opens in its sheet instead
+// (toolboxmd/chromeria#1206).
+let missedQuote: { readonly threadKey: string; readonly quote: AssistantCitation } | null = null;
 const listeners = new Set<() => void>();
 
 function notify() {
   for (const listener of listeners) listener();
 }
 
-export function requestThreadMessageJump(threadKey: string, messageId: MessageId): void {
-  pending = { threadKey, messageId, at: Date.now() };
+export function requestThreadMessageJump(
+  threadKey: string,
+  messageId: MessageId,
+  quote?: AssistantCitation,
+): void {
+  pending = { threadKey, messageId, at: Date.now(), ...(quote ? { quote } : {}) };
+  missedQuote = null;
   notify();
 }
 
@@ -28,9 +37,37 @@ export function pendingThreadMessageJump(threadKey: string): MessageId | null {
     : null;
 }
 
-export function finishThreadMessageJump(threadKey: string): void {
+export function finishThreadMessageJump(
+  threadKey: string,
+  outcome: "landed" | "missed" = "landed",
+): void {
   if (pending?.threadKey !== threadKey) return;
+  if (outcome === "missed" && pending.quote) missedQuote = { threadKey, quote: pending.quote };
   pending = null;
+  notify();
+}
+
+/** What a pending jump whose message the feed lacks does next. */
+export function threadMessageJumpStep(input: {
+  readonly messageLoaded: boolean;
+  readonly contentReady: boolean;
+  readonly historyLoading: boolean;
+  /** Earlier history, a gap or a deferred turn could still hold the message. */
+  readonly historyUnloaded: boolean;
+  readonly historyFailed: boolean;
+}): "wait" | "load" | "miss" {
+  if (input.messageLoaded || !input.contentReady || input.historyLoading) return "wait";
+  return !input.historyUnloaded || input.historyFailed ? "miss" : "load";
+}
+
+/** The quote this thread could not jump to, until its sheet closes. */
+export function missedThreadMessageJumpQuote(threadKey: string): AssistantCitation | null {
+  return missedQuote?.threadKey === threadKey ? missedQuote.quote : null;
+}
+
+export function dismissMissedThreadMessageJumpQuote(): void {
+  if (missedQuote === null) return;
+  missedQuote = null;
   notify();
 }
 

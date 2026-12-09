@@ -53,6 +53,7 @@ export function SelectableMarkdownText(props: SelectableMarkdownTextProps) {
                   requestThreadMessageJump(
                     scopedThreadKey(quote.environmentId, quote.threadId),
                     quote.messageId,
+                    quote,
                   );
                 else setCitation(quote);
               }

@@ -9,12 +9,12 @@ export const PromachosChatContext = createContext(false);
 
 /**
  * One assistant reply as Promachos bubbles; `renderText` renders each bubble's Markdown, and a
- * right swipe on a bubble calls `onReply` with that bubble's Markdown.
+ * right swipe on a bubble calls `onReply` with that bubble's Markdown and the Markdown before it.
  */
 export function PromachosBubbles(props: {
   readonly markdown: string;
   readonly renderText: (markdown: string) => ReactNode;
-  readonly onReply?: ((markdown: string) => void) | undefined;
+  readonly onReply?: ((markdown: string, markdownBefore: string) => void) | undefined;
 }) {
   const { onReply } = props;
   const fragments = useMemo(() => promachosBubbleFragments(props.markdown), [props.markdown]);
@@ -35,7 +35,11 @@ export function PromachosBubbles(props: {
                 ? "min-w-0 max-w-[82%]"
                 : "min-w-0 max-w-[82%] rounded-[18px] bg-promachos-inbound px-3.5 py-2.5"
             }
-            onReply={onReply ? () => onReply(fragment.markdown) : undefined}
+            onReply={
+              onReply
+                ? () => onReply(fragment.markdown, props.markdown.slice(0, fragment.offset))
+                : undefined
+            }
           >
             {props.renderText(fragment.markdown)}
           </PromachosBubbleReplySwipe>
