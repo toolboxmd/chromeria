@@ -524,23 +524,24 @@ const make = Effect.gen(function* () {
         supportedRuntimeModes: color.supportedRuntimeModes,
       }).pipe(Effect.map((runtimeMode) => ({ ...color, runtimeMode }))),
     );
-    const purposeParentRun =
+    const parentPurposeAmbiguous =
       parentAmbiguous ||
       McpInvocationContext.hasConflictingBackgroundSubagent(
         scope.thread.threadId,
         scope.thread.providerInstanceId,
         parentRun.id,
         parent,
-      )
-        ? {
-            id: parentRun.id,
-            purpose: {
-              version: 1 as const,
-              scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-              provenance: { type: "legacy" as const },
-            },
-          }
-        : parentRun;
+      );
+    const purposeParentRun = parentPurposeAmbiguous
+      ? {
+          id: parentRun.id,
+          purpose: {
+            version: 1 as const,
+            scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
+            provenance: { type: "legacy" as const },
+          },
+        }
+      : parentRun;
     const resolvedPurpose = yield* PurposeAdmission.resolveDelegatedPurposeIntent({
       intent: input.purposeIntent,
       selection: parent.thread.purposeSelection,
@@ -600,7 +601,7 @@ const make = Effect.gen(function* () {
           .dispatch({
             type: "delegated_task.remote.group.request",
             ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
-            ...(parentAmbiguous ? { parentPurposeAmbiguous: true } : {}),
+            ...(parentPurposeAmbiguous ? { parentPurposeAmbiguous: true } : {}),
             commandId: group.commandId,
             parentThreadId: scope.thread.threadId,
             parentRunId: parentRun.id,
@@ -876,23 +877,24 @@ const make = Effect.gen(function* () {
           code: "invalid_request",
           message: PRISM_DELEGATE_ROLE_ERROR,
         });
-      const purposeParentRun =
+      const parentPurposeAmbiguous =
         parentAmbiguous ||
         McpInvocationContext.hasConflictingBackgroundSubagent(
           scope.thread.threadId,
           scope.thread.providerInstanceId,
           parentRun.id,
           parent,
-        )
-          ? {
-              id: parentRun.id,
-              purpose: {
-                version: 1 as const,
-                scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-                provenance: { type: "legacy" as const },
-              },
-            }
-          : parentRun;
+        );
+      const purposeParentRun = parentPurposeAmbiguous
+        ? {
+            id: parentRun.id,
+            purpose: {
+              version: 1 as const,
+              scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
+              provenance: { type: "legacy" as const },
+            },
+          }
+        : parentRun;
       const resolvedPurpose = yield* PurposeAdmission.resolveDelegatedPurposeIntent({
         intent: input.purposeIntent,
         selection: parent.thread.purposeSelection,
@@ -999,7 +1001,7 @@ const make = Effect.gen(function* () {
         .dispatch({
           type: "delegated_task.remote.request",
           ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
-          ...(parentAmbiguous ? { parentPurposeAmbiguous: true } : {}),
+          ...(parentPurposeAmbiguous ? { parentPurposeAmbiguous: true } : {}),
           ...(prismRole === "worker" && !isRetry ? { requirePurposeReference: true } : {}),
           commandId,
           parentThreadId: scope.thread.threadId,

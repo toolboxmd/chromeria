@@ -12993,50 +12993,53 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Parent run ${command.parentRunId} is stopping.`,
       });
     }
-    const baseRemoteBackgroundRecords = {
-      providerThreads: (yield* projectionStore
-        .getThreadRecords(command.parentThreadId, ["providerThreads"])
-        .pipe(
-          Effect.mapError(
-            (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-          ),
-        )).providerThreads,
-      subagents: parentProjection.subagents,
-    };
-    const remoteParentBackgroundRecords = needsTurnItemsForSubagentConflict(
-      command.parentThreadId,
-      parentRun.providerInstanceId,
-      baseRemoteBackgroundRecords,
-    )
-      ? {
-          ...baseRemoteBackgroundRecords,
-          turnItems: (yield* projectionStore
-            .getThreadRecords(command.parentThreadId, ["turnItems"])
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-              ),
-            )).turnItems,
-        }
-      : baseRemoteBackgroundRecords;
-    const effectiveRemotePurposeParentRun =
-      command.parentPurposeAmbiguous === true ||
-      hasConflictingBackgroundSubagent(
+    let remoteParentAmbiguous = command.parentPurposeAmbiguous === true;
+    if (!remoteParentAmbiguous) {
+      const baseRemoteBackgroundRecords = {
+        providerThreads: (yield* projectionStore
+          .getThreadRecords(command.parentThreadId, ["providerThreads"])
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+            ),
+          )).providerThreads,
+        subagents: parentProjection.subagents,
+      };
+      const remoteParentBackgroundRecords = needsTurnItemsForSubagentConflict(
+        command.parentThreadId,
+        parentRun.providerInstanceId,
+        baseRemoteBackgroundRecords,
+      )
+        ? {
+            ...baseRemoteBackgroundRecords,
+            turnItems: (yield* projectionStore
+              .getThreadRecords(command.parentThreadId, ["turnItems"])
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+                ),
+              )).turnItems,
+          }
+        : baseRemoteBackgroundRecords;
+      remoteParentAmbiguous = hasConflictingBackgroundSubagent(
         command.parentThreadId,
         parentRun.providerInstanceId,
         parentRun.id,
         remoteParentBackgroundRecords,
-      )
-        ? {
-            id: parentRun.id,
-            purpose: {
-              version: 1 as const,
-              scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-              provenance: { type: "legacy" as const },
-            },
-          }
-        : parentRun;
+      );
+    }
+    const effectiveRemotePurposeParentRun = remoteParentAmbiguous
+      ? {
+          id: parentRun.id,
+          purpose: {
+            version: 1 as const,
+            scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
+            provenance: { type: "legacy" as const },
+          },
+        }
+      : parentRun;
     const resolvedRemotePurpose = yield* ExecutionPurpose.resolveDelegatedPurposeIntent({
       intent: command.purposeIntent,
       selection: parentProjection.thread.purposeSelection,
