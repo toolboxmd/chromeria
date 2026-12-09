@@ -17,6 +17,7 @@ import {
   PROMACHOS_REVEAL_WIDTH,
   promachosRevealGutterPlacement,
   promachosRevealOffset,
+  promachosRevealTime,
 } from "./promachosReveal";
 
 // The layout direction is fixed for the life of the app process.
@@ -32,7 +33,7 @@ const PromachosTimestampRevealContext = createContext<SharedValue<number> | null
 /**
  * In a Promachos chat, a left swipe anywhere on the feed slides every message row aside to show
  * its time, and releasing springs them back. The wrapper is the same in every thread, so the feed
- * stays mounted when the chat turns out to be his; only the gesture and the rows' context switch.
+ * stays mounted when the chat turns out to be his; only the gesture switches on.
  */
 export function PromachosTimestampReveal(props: { readonly children: ReactNode }) {
   const promachos = use(PromachosChatContext);
@@ -57,7 +58,7 @@ export function PromachosTimestampReveal(props: { readonly children: ReactNode }
     offset.set(0);
   }, [promachos, offset]);
   return (
-    <PromachosTimestampRevealContext value={promachos ? offset : null}>
+    <PromachosTimestampRevealContext value={offset}>
       <GestureDetector gesture={gesture}>
         <View collapsable={false} style={styles.feed}>
           {props.children}
@@ -67,27 +68,49 @@ export function PromachosTimestampReveal(props: { readonly children: ReactNode }
   );
 }
 
-/** One message row of the feed; `time` is null for a row that shows no time. */
+/**
+ * One row of the feed; `sentAt` is null for a row that is not a message bubble. A bubble's row
+ * has the same wrapper in every thread, so it keeps its state when the chat turns out to be his;
+ * only the time beside it comes and goes.
+ */
 export function PromachosTimestampRow(props: {
-  readonly time: string | null;
+  readonly sentAt: string | null;
+  readonly formatMessageTime: (input: string, nowMs?: number) => string;
   readonly children: ReactNode;
 }) {
   const offset = use(PromachosTimestampRevealContext);
-  if (offset === null || props.time === null) return props.children;
+  if (offset === null || props.sentAt === null) return props.children;
   return (
-    <RevealedRow offset={offset} time={props.time}>
+    <BubbleRow offset={offset} sentAt={props.sentAt} formatMessageTime={props.formatMessageTime}>
       {props.children}
-    </RevealedRow>
+    </BubbleRow>
   );
 }
 
-function RevealedRow(props: {
+function BubbleRow(props: {
   readonly offset: SharedValue<number>;
-  readonly time: string;
+  readonly sentAt: string;
+  readonly formatMessageTime: (input: string, nowMs?: number) => string;
   readonly children: ReactNode;
 }) {
   const { offset } = props;
+  const promachos = use(PromachosChatContext);
   const rowStyle = useAnimatedStyle(() => ({ transform: [{ translateX: offset.get() }] }));
+  return (
+    <Animated.View style={rowStyle}>
+      {props.children}
+      {promachos ? (
+        <RevealedTime
+          offset={offset}
+          time={promachosRevealTime(props.formatMessageTime, props.sentAt)}
+        />
+      ) : null}
+    </Animated.View>
+  );
+}
+
+function RevealedTime(props: { readonly offset: SharedValue<number>; readonly time: string }) {
+  const { offset } = props;
   const timeStyle = useAnimatedStyle(() => ({
     opacity: interpolate(
       -offset.get(),
@@ -97,23 +120,20 @@ function RevealedRow(props: {
     ),
   }));
   return (
-    <Animated.View style={rowStyle}>
-      {props.children}
-      {/* Outside the row's physical right edge, so it takes no room and covers nothing at rest. */}
-      <Animated.View
-        pointerEvents="none"
-        accessibilityElementsHidden
-        importantForAccessibility="no-hide-descendants"
-        style={[styles.time, GUTTER_PLACEMENT, timeStyle]}
+    // Outside the row's physical right edge, so it takes no room and covers nothing at rest.
+    <Animated.View
+      pointerEvents="none"
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={[styles.time, GUTTER_PLACEMENT, timeStyle]}
+    >
+      <Text
+        numberOfLines={1}
+        maxFontSizeMultiplier={1.2}
+        className="text-xs tabular-nums text-foreground-tertiary"
       >
-        <Text
-          numberOfLines={1}
-          maxFontSizeMultiplier={1.2}
-          className="text-xs tabular-nums text-foreground-tertiary"
-        >
-          {props.time}
-        </Text>
-      </Animated.View>
+        {props.time}
+      </Text>
     </Animated.View>
   );
 }

@@ -407,7 +407,6 @@ import {
   PromachosTimestampReveal,
   PromachosTimestampRow,
 } from "../promachos/PromachosTimestampReveal";
-import { promachosRevealTime } from "../promachos/promachosReveal";
 import {
   PROMACHOS_NOTICE_ROW_PREFIX,
   PROMACHOS_STATUS_ROW_ID,
@@ -2230,9 +2229,10 @@ function RunFoldButton({
 function renderFeedEntry(...[info, props]: Parameters<typeof renderFeedEntryRow>) {
   const row = renderFeedEntryRow(info, props);
   const entry = info.item;
-  // Every row drawn as a bubble; the dividers stored as messages stay where they are.
+  // Every row drawn as a bubble; the dividers stored as messages stay where they are. The mode is
+  // left out on purpose: a row's wrapper must not change when the chat turns out to be his.
   const sentAt =
-    !props.promachos || row === null
+    row === null
       ? null
       : entry.type === "sent-message" || entry.type === "guest-pending"
         ? entry.createdAt
@@ -2243,9 +2243,7 @@ function renderFeedEntry(...[info, props]: Parameters<typeof renderFeedEntryRow>
           ? entry.message.createdAt
           : null;
   return (
-    <PromachosTimestampRow
-      time={sentAt === null ? null : promachosRevealTime(props.formatMessageTime, sentAt)}
-    >
+    <PromachosTimestampRow sentAt={sentAt} formatMessageTime={props.formatMessageTime}>
       {row}
     </PromachosTimestampRow>
   );
