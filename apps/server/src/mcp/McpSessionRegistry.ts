@@ -143,7 +143,8 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
       : (fallback ?? scope.authority);
     const legacy =
       frozen === undefined && Option.isSome(authority)
-        ? yield* authority.value.legacyCeiling(scope.thread.threadId)
+        ? ((yield* authority.value.legacyCeiling(scope.thread.threadId)) ??
+          (yield* authority.value.ownerCeiling(scope.thread.threadId)))
         : undefined;
     const ceiling = frozen?.ceiling ?? legacy;
     const { authority: _oldAuthority, legacyPeerCeiling: _oldLegacy, ...credential } = scope;

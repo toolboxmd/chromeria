@@ -56,6 +56,7 @@ const scope: McpInvocationScope = {
 };
 const projections = Layer.mock(ProjectionStore.ProjectionStoreV2)({
   getThreadShell: () => Effect.succeed(shell),
+  getRun: () => Effect.undefined,
 });
 const threadService = Layer.mock(Threads.ThreadManagementService)({
   getThreadShell: () => Effect.succeed(shell),

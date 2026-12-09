@@ -1652,6 +1652,79 @@ it.live("round2: existing jobs and incoming runs retain both ceilings and live o
           body: { type: "validate", envelope: original.envelope },
         });
         expect(stillValid.result.ok).toBe(true);
+        // The delegating parent's own follow-up continues the active delegated job after its turn
+        // ends while keeping both ceilings intersected.
+        expect((yield* b.authority.checkThread(child))?.ceiling.capabilities).not.toContain(
+          "preview",
+        );
+        expect((yield* b.authority.checkThread(child))?.ceiling.capabilities).not.toContain(
+          "device",
+        );
+        // An independent non-parent contributor still binds the run to that contributor's live run.
+        const contributor = ThreadId.make(`joint-contributor-${wideJob}`);
+        yield* seedParent(a, contributor);
+        const activeChild = (yield* b.threads.getThreadRecords(child, ["runs"])).runs.find(
+          (run) => run.status === "running",
+        );
+        if (!activeChild) return yield* Effect.die("Missing active child run");
+        yield* b.sink.write({
+          events: [
+            {
+              id: EventId.make("joint-child-finish-before-contributor"),
+              type: "run.updated",
+              threadId: child,
+              runId: activeChild.id,
+              providerInstanceId: instanceId,
+              occurredAt: yield* DateTime.now,
+              payload: { ...activeChild, status: "completed", completedAt: yield* DateTime.now },
+            },
+          ],
+        });
+        const otherSent = yield* nativeCall(
+          a,
+          contributor,
+          "t3_thread_send",
+          {
+            environmentId: b.environmentId,
+            threadId: child,
+            message: "Independent contributor prompt",
+            mode: "auto",
+            clientRequestId: "joint-contributor-send",
+          },
+          wideJob ? narrow : wide,
+        );
+        expect(otherSent.isError, json(otherSent.content)).not.toBe(true);
+        yield* activate(b, child);
+        const otherDescendants = yield* nativeCall(b, child, "create_threads", {
+          threads: [
+            {
+              prompt: "Keep independent contributor live check",
+              target: { providerInstanceId: instanceId, model: "gpt-5.4" },
+            },
+          ],
+          clientRequestId: "joint-contributor-descendant",
+        });
+        expect(otherDescendants.isError, json(otherDescendants.content)).not.toBe(true);
+        const otherDescendant = (yield* decodeCreatedThreads(otherDescendants.structuredContent))
+          .threads[0]?.threadId;
+        if (!otherDescendant) return yield* Effect.die("Missing contributor descendant");
+        const contributorRun = (yield* a.threads.getThreadRecords(contributor, ["runs"])).runs.find(
+          (run) => run.status === "running",
+        );
+        if (!contributorRun) return yield* Effect.die("Missing contributor run");
+        yield* a.sink.write({
+          events: [
+            {
+              id: EventId.make("joint-contributor-finish"),
+              type: "run.updated",
+              threadId: contributor,
+              runId: contributorRun.id,
+              providerInstanceId: instanceId,
+              occurredAt: yield* DateTime.now,
+              payload: { ...contributorRun, status: "completed", completedAt: yield* DateTime.now },
+            },
+          ],
+        });
         const forbidden = yield* nativeCall(b, child, "t3_thread_send", {
           threadId: child,
           message: "Forbidden after contributor ended",
@@ -1665,7 +1738,9 @@ it.live("round2: existing jobs and incoming runs retain both ceilings and live o
             (message) => message.text === "Forbidden after contributor ended",
           ),
         }).toEqual({ denied: true, committed: false });
-        expect((yield* Effect.result(b.authority.checkThread(descendant)))._tag).toBe("Failure");
+        expect((yield* Effect.result(b.authority.checkThread(otherDescendant)))._tag).toBe(
+          "Failure",
+        );
       }
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
@@ -3319,6 +3394,348 @@ it.live("#730: the owner's message starts in launched work after the launching r
       yield* b.authority.checkEffect("effect:owner-turn-continuation-20", target);
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live(
+  "#1217: delegated child keeps device tools on parent follow-ups after launcher and send runs end",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* makeNode(
+          descriptorOf("dev-1217-del-b", "B", { peerAuthority: 1 }),
+          "disk",
+          {
+            productionKernel: true,
+            attachmentRequests: true,
+            deviceOwner: true,
+          },
+        );
+        const a = yield* makeNode(descriptorOf("dev-1217-del-a", "A", { peerAuthority: 1 }));
+        yield* linkTo(a.links, b, "full-access");
+        const parent = ThreadId.make("dev-1217-del-parent");
+        yield* seedParent(a, parent);
+        const launched = yield* nativeCall(a, parent, "delegate_task", {
+          task: "Run emulator check",
+          mode: "async",
+          target: {
+            environmentId: b.environmentId,
+            projectId: b.project.id,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          clientRequestId: "dev-1217-delegate",
+        });
+        expect(launched.isError, json(launched.content)).not.toBe(true);
+        const task = yield* decodeTaskReceipt(launched.structuredContent);
+        const child = yield* attachedChild(a, parent, task.taskId);
+        const childRun1 = yield* activate(b, child);
+        const list1 = yield* nativeCall(b, child, "device_list", {});
+        expect(list1.isError, json(list1.content)).not.toBe(true);
+        const open1 = yield* nativeCall(b, child, "device_open", {
+          deviceId: "fixture-device382",
+          platform: "android",
+          clientRequestId: "dev-1217-open-1",
+        });
+        expect(open1.isError, json(open1.content)).not.toBe(true);
+
+        const completeRun = (node: typeof a, threadId: ThreadId, runId: RunId, eventId: string) =>
+          Effect.gen(function* () {
+            const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.find(
+              (candidate) => candidate.id === runId,
+            );
+            if (!run) return yield* Effect.die(`Missing run ${runId}`);
+            const completedAt = yield* DateTime.now;
+            yield* node.sink.write({
+              events: [
+                {
+                  id: EventId.make(eventId),
+                  type: "run.updated",
+                  threadId,
+                  runId: run.id,
+                  providerInstanceId: instanceId,
+                  occurredAt: completedAt,
+                  payload: { ...run, status: "completed", completedAt },
+                },
+              ],
+            });
+          });
+
+        // End both the child's first run and the parent's launching run.
+        yield* completeRun(b, child, childRun1, "dev-1217-child-r1-end");
+        const parentRun1 = (yield* a.threads.getThreadRecords(parent, ["runs"])).runs[0]!;
+        yield* completeRun(a, parent, parentRun1.id, "dev-1217-parent-r1-end");
+
+        // Start a later parent run, send a follow-up to the delegated child, then end the parent run.
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-parent-r2"),
+          threadId: parent,
+          messageId: MessageId.make("dev-1217-parent-r2"),
+          text: "Continue worker",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const parentRun2 = yield* activate(a, parent);
+        const followUp = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: child,
+          message: "Capture screenshots now",
+          mode: "auto",
+          clientRequestId: "dev-1217-followup",
+        });
+        expect(followUp.isError, json(followUp.content)).not.toBe(true);
+        yield* completeRun(a, parent, parentRun2, "dev-1217-parent-r2-end");
+
+        const sql = Context.get(b.database, SqlClient.SqlClient);
+        const startEffects = yield* sql<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${child} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
+        expect(startEffects[0]).toBeDefined();
+        yield* b.authority.checkEffect(startEffects[0]!.effect_id, child);
+        yield* activate(b, child);
+
+        const list2 = yield* nativeCall(b, child, "device_list", {});
+        expect(list2.isError, json(list2.content)).not.toBe(true);
+        const open2 = yield* nativeCall(b, child, "device_open", {
+          deviceId: "fixture-device382",
+          platform: "android",
+          clientRequestId: "dev-1217-open-2",
+        });
+        expect(open2.isError, json(open2.content)).not.toBe(true);
+
+        // Link device grant ceiling is still enforced live.
+        const grant = (yield* b.authority.grants)[0]!;
+        yield* b.authority.setGrant({ ...grant, device: false });
+        const grantDenied = yield* nativeCall(b, child, "device_list", {});
+        expect(grantDenied.isError, json(grantDenied.content)).toBe(true);
+        yield* b.authority.setGrant({ ...grant, device: true });
+
+        // Cancelling the delegated job immediately revokes device access.
+        const subagent = (yield* a.threads.getThreadRecords(parent, ["subagents"])).subagents.find(
+          (entry) => entry.id === task.taskId,
+        )!;
+        const cancelledAt = yield* DateTime.now;
+        yield* a.sink.write({
+          events: [
+            {
+              id: EventId.make("dev-1217-task-cancelled"),
+              type: "subagent.updated",
+              threadId: parent,
+              runId: parentRun1.id,
+              providerInstanceId: instanceId,
+              occurredAt: cancelledAt,
+              payload: { ...subagent, status: "cancelled", completedAt: cancelledAt },
+            },
+          ],
+        });
+        const cancelledList = yield* nativeCall(b, child, "device_list", {});
+        expect(cancelledList.isError, json(cancelledList.content)).toBe(true);
+        const cancelledOpen = yield* nativeCall(b, child, "device_open", {
+          deviceId: "fixture-device382",
+          platform: "android",
+          clientRequestId: "dev-1217-open-cancelled",
+        });
+        expect(cancelledOpen.isError, json(cancelledOpen.content)).toBe(true);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live(
+  "#1217: launched thread keeps device tools on live ancestor follow-up or user run after launcher ends",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* makeNode(
+          descriptorOf("dev-1217-launch-b", "B", { peerAuthority: 1 }),
+          "disk",
+          { productionKernel: true, attachmentRequests: true, deviceOwner: true },
+        );
+        const a = yield* makeNode(descriptorOf("dev-1217-launch-a", "A", { peerAuthority: 1 }));
+        yield* linkTo(a.links, b, "full-access");
+        const parent = ThreadId.make("dev-1217-launch-parent");
+        const other = ThreadId.make("dev-1217-launch-other");
+        yield* seedParent(a, parent);
+        yield* seedParent(a, other);
+
+        const launch = yield* nativeCall(a, parent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Launched device worker",
+          message: "Run 1",
+          clientRequestId: "dev-1217-launch",
+        });
+        expect(launch.isError, json(launch.content)).not.toBe(true);
+        const target = (yield* decodeLaunchReceipt(launch.structuredContent)).threadId;
+
+        const narrowLaunch = yield* nativeCall(
+          a,
+          parent,
+          "t3_thread_launch",
+          {
+            environmentId: b.environmentId,
+            projectId: b.project.id,
+            modelSelection: selection,
+            title: "Launched without device capability",
+            message: "Run 1",
+            clientRequestId: "dev-1217-narrow-launch",
+          },
+          new Set(["orchestration"]),
+        );
+        expect(narrowLaunch.isError, json(narrowLaunch.content)).not.toBe(true);
+        const narrowTarget = (yield* decodeLaunchReceipt(narrowLaunch.structuredContent)).threadId;
+
+        const completeActive = (node: typeof a, threadId: ThreadId, eventId: string) =>
+          Effect.gen(function* () {
+            const activeRunId = (yield* node.threads.getThreadShell(threadId))?.activeRunId;
+            if (activeRunId == null) return;
+            const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.find(
+              (candidate) => candidate.id === activeRunId,
+            );
+            if (!run) return;
+            const completedAt = yield* DateTime.now;
+            yield* node.sink.write({
+              events: [
+                {
+                  id: EventId.make(eventId),
+                  type: "run.updated",
+                  threadId,
+                  runId: run.id,
+                  providerInstanceId: instanceId,
+                  occurredAt: completedAt,
+                  payload: { ...run, status: "completed", completedAt },
+                },
+              ],
+            });
+          });
+
+        yield* activate(b, target);
+        yield* completeActive(b, target, "dev-1217-target-r1-end");
+        yield* activate(b, narrowTarget);
+        yield* completeActive(b, narrowTarget, "dev-1217-narrow-r1-end");
+        yield* completeActive(a, parent, "dev-1217-launch-parent-r1-end");
+
+        // No live authority at all: unattributed agent run is refused.
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-unattributed-agent"),
+          threadId: target,
+          messageId: MessageId.make("dev-1217-unattributed-agent"),
+          text: "Unattributed agent",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* activate(b, target);
+        const noAuthList = yield* nativeCall(b, target, "device_list", {});
+        expect(noAuthList.isError, json(noAuthList.content)).toBe(true);
+        expect(json(noAuthList.content)).toContain("The originating run is no longer active.");
+        yield* completeActive(b, target, "dev-1217-unattributed-end");
+
+        // Different ancestor thread cannot supersede the ended launcher run.
+        const otherSend = yield* nativeCall(a, other, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: target,
+          message: "Other thread send",
+          mode: "auto",
+          clientRequestId: "dev-1217-other-send",
+        });
+        expect(otherSend.isError, json(otherSend.content)).not.toBe(true);
+        yield* activate(b, target);
+        const otherList = yield* nativeCall(b, target, "device_list", {});
+        expect(otherList.isError, json(otherList.content)).toBe(true);
+        expect(json(otherList.content)).toContain("The originating run is no longer active.");
+        yield* completeActive(b, target, "dev-1217-other-end");
+
+        // Live follow-up from the same ancestor enables device_list and device_open while live.
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-launch-parent-r2"),
+          threadId: parent,
+          messageId: MessageId.make("dev-1217-launch-parent-r2"),
+          text: "Resume launched worker",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(a, parent);
+        const ancestorSend = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: target,
+          message: "Check emulator",
+          mode: "auto",
+          clientRequestId: "dev-1217-ancestor-send",
+        });
+        expect(ancestorSend.isError, json(ancestorSend.content)).not.toBe(true);
+        const sql = Context.get(b.database, SqlClient.SqlClient);
+        const ancestorEffects = yield* sql<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${target} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
+        expect(ancestorEffects[0]).toBeDefined();
+        yield* b.authority.checkEffect(ancestorEffects[0]!.effect_id, target);
+        yield* activate(b, target);
+
+        const ancestorList = yield* nativeCall(b, target, "device_list", {});
+        expect(ancestorList.isError, json(ancestorList.content)).not.toBe(true);
+        const ancestorOpen = yield* nativeCall(b, target, "device_open", {
+          deviceId: "fixture-device382",
+          platform: "android",
+          clientRequestId: "dev-1217-open-ancestor",
+        });
+        expect(ancestorOpen.isError, json(ancestorOpen.content)).not.toBe(true);
+
+        // Ending that non-delegated ancestor send run revokes access again.
+        yield* completeActive(a, parent, "dev-1217-launch-parent-r2-end");
+        const endedAncestorList = yield* nativeCall(b, target, "device_list", {});
+        expect(endedAncestorList.isError, json(endedAncestorList.content)).toBe(true);
+        expect(json(endedAncestorList.content)).toContain(
+          "The originating run is no longer active.",
+        );
+        yield* completeActive(b, target, "dev-1217-ancestor-end");
+
+        // User-started run in the launched thread works after the launcher ended.
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-user-run"),
+          threadId: target,
+          messageId: MessageId.make("dev-1217-user-run"),
+          text: "User asks for emulator check",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(b, target);
+        const userList = yield* nativeCall(b, target, "device_list", {});
+        expect(userList.isError, json(userList.content)).not.toBe(true);
+        const userOpen = yield* nativeCall(b, target, "device_open", {
+          deviceId: "fixture-device382",
+          platform: "android",
+          clientRequestId: "dev-1217-open-user",
+        });
+        expect(userOpen.isError, json(userOpen.content)).not.toBe(true);
+
+        // Creation ceiling is preserved: a thread launched without device capability stays denied.
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-narrow-user-run"),
+          threadId: narrowTarget,
+          messageId: MessageId.make("dev-1217-narrow-user-run"),
+          text: "User asks narrow thread for device",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(b, narrowTarget);
+        const narrowUserList = yield* nativeCall(b, narrowTarget, "device_list", {});
+        expect(narrowUserList.isError, json(narrowUserList.content)).toBe(true);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
 it.live(

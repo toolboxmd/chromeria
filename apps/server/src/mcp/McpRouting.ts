@@ -124,7 +124,10 @@ export const withContext: <A, E, R>(
             ? yield* owner.value.forThread(threadId)
             : yield* owner.value.checkThread(threadId);
         const legacy =
-          current === undefined ? yield* owner.value.legacyCeiling(threadId) : undefined;
+          current === undefined
+            ? ((yield* owner.value.legacyCeiling(threadId)) ??
+              (yield* owner.value.ownerCeiling(threadId)))
+            : undefined;
         const { authority: _oldAuthority, legacyPeerCeiling: _oldLegacy, ...credential } = scope;
         const ceiling = current?.ceiling ?? legacy;
         invocation = Option.some({
