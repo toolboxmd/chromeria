@@ -1,0 +1,339 @@
+import type { VoiceInputPhase, VoiceInputState } from "@t3tools/client-runtime/voice-input";
+import { useSyncExternalStore } from "react";
+
+import type { RemoteClientConnectionState } from "../../lib/connection";
+
+/** Inner bar heights that land the Promachos pill at 76 pt (regular) and 84 pt (large). */
+export const PROMACHOS_DICTATION_BAR_HEIGHT_REGULAR = 72;
+export const PROMACHOS_DICTATION_BAR_HEIGHT_LARGE = 66;
+export const PROMACHOS_DICTATION_NOTICE_DURATION_MS = 2_500;
+
+export type PromachosDictationTarget = {
+  readonly ownerKey: string;
+  readonly draftKey: string;
+  readonly resetGeneration: number;
+};
+
+export type PromachosDictationAutoSendState =
+  | { readonly status: "idle" }
+  | { readonly status: "armed"; readonly target: PromachosDictationTarget }
+  | {
+      readonly status: "ready-to-send";
+      readonly target: PromachosDictationTarget;
+      readonly committedText: string;
+    };
+
+export const PROMACHOS_DICTATION_AUTO_SEND_IDLE: PromachosDictationAutoSendState = {
+  status: "idle",
+};
+
+export type PromachosDictationErrorKind = "none" | "no-speech-notice" | "inline-error";
+
+export type PromachosDictationStopAction = "cancel" | "stop-to-draft" | "busy" | null;
+export type PromachosDictationSendAction = "send" | "sending" | "disabled" | null;
+
+export type PromachosDictationPresentation = {
+  readonly mode: "standard" | "promachos";
+  readonly showsRecordingBar: boolean;
+  readonly stopAction: PromachosDictationStopAction;
+  readonly sendAction: PromachosDictationSendAction;
+  readonly errorKind: PromachosDictationErrorKind;
+};
+
+export function isVoiceInputActivePhase(phase: VoiceInputPhase): boolean {
+  return (
+    phase === "preparing" ||
+    phase === "recording" ||
+    phase === "transcribing" ||
+    phase === "post-processing"
+  );
+}
+
+/**
+ * In Promachos mode, an empty `no-speech` dictation returns cleanly to the pill and drops a short
+ * top notice. Real microphone, permission, network, or transcription errors stay inline and
+ * actionable. Code mode keeps every error inline.
+ */
+export function classifyPromachosDictationError(
+  promachos: boolean,
+  state: VoiceInputState,
+): PromachosDictationErrorKind {
+  if (state.phase !== "error") return "none";
+  if (promachos && state.errorCode === "no-speech") return "no-speech-notice";
+  return "inline-error";
+}
+
+export function resolvePromachosDictationPresentation(input: {
+  readonly promachos: boolean;
+  readonly state: VoiceInputState;
+  readonly autoSend: PromachosDictationAutoSendState;
+  readonly canSendAfterDictation: boolean;
+}): PromachosDictationPresentation {
+  const errorKind = classifyPromachosDictationError(input.promachos, input.state);
+  if (!input.promachos) {
+    return {
+      mode: "standard",
+      showsRecordingBar: false,
+      stopAction: null,
+      sendAction: null,
+      errorKind,
+    };
+  }
+
+  const phase = input.state.phase;
+  if (!isVoiceInputActivePhase(phase)) {
+    return {
+      mode: "promachos",
+      showsRecordingBar: false,
+      stopAction: null,
+      sendAction: null,
+      errorKind,
+    };
+  }
+
+  if (phase === "preparing") {
+    return {
+      mode: "promachos",
+      showsRecordingBar: true,
+      stopAction: "cancel",
+      sendAction: "disabled",
+      errorKind,
+    };
+  }
+
+  if (phase === "recording") {
+    return {
+      mode: "promachos",
+      showsRecordingBar: true,
+      stopAction: "stop-to-draft",
+      sendAction: input.canSendAfterDictation ? "send" : "disabled",
+      errorKind,
+    };
+  }
+
+  return {
+    mode: "promachos",
+    showsRecordingBar: true,
+    stopAction: "busy",
+    sendAction: input.autoSend.status !== "idle" ? "sending" : "disabled",
+    errorKind,
+  };
+}
+
+export function armPromachosDictationSend(
+  target: PromachosDictationTarget,
+  context: {
+    readonly promachos: boolean;
+    readonly phase: VoiceInputPhase;
+    readonly canSendAfterDictation: boolean;
+    readonly screenFocused: boolean;
+    readonly hidden: boolean;
+  },
+): PromachosDictationAutoSendState {
+  if (
+    !context.promachos ||
+    context.phase !== "recording" ||
+    !context.canSendAfterDictation ||
+    !context.screenFocused ||
+    context.hidden
+  ) {
+    return PROMACHOS_DICTATION_AUTO_SEND_IDLE;
+  }
+  return { status: "armed", target };
+}
+
+export function clearPromachosDictationSend(): PromachosDictationAutoSendState {
+  return PROMACHOS_DICTATION_AUTO_SEND_IDLE;
+}
+
+export function recordPromachosDictationCommit(
+  state: PromachosDictationAutoSendState,
+  commit: {
+    readonly ownerKey: string;
+    readonly draftKey: string;
+    readonly resetGeneration: number;
+    readonly text: string;
+  },
+): PromachosDictationAutoSendState {
+  if (state.status !== "armed") return PROMACHOS_DICTATION_AUTO_SEND_IDLE;
+  if (commit.text.trim().length === 0) return PROMACHOS_DICTATION_AUTO_SEND_IDLE;
+  if (
+    state.target.ownerKey !== commit.ownerKey ||
+    state.target.draftKey !== commit.draftKey ||
+    state.target.resetGeneration !== commit.resetGeneration
+  ) {
+    return PROMACHOS_DICTATION_AUTO_SEND_IDLE;
+  }
+  return {
+    status: "ready-to-send",
+    target: state.target,
+    committedText: commit.text,
+  };
+}
+
+export function reconcilePromachosDictationAutoSend(
+  state: PromachosDictationAutoSendState,
+  snapshot: {
+    readonly promachos: boolean;
+    readonly phase: VoiceInputPhase;
+    readonly ownerKey: string;
+    readonly draftKey: string;
+    readonly resetGeneration: number;
+    readonly screenFocused: boolean;
+    readonly hidden: boolean;
+    readonly connectionState: RemoteClientConnectionState;
+    readonly canOperateThread: boolean;
+    readonly canSend: boolean;
+    readonly currentDraftText: string;
+  },
+): {
+  readonly nextState: PromachosDictationAutoSendState;
+  readonly shouldSubmit: boolean;
+} {
+  if (state.status === "idle") {
+    return { nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false };
+  }
+
+  const stillOwnsTarget =
+    snapshot.promachos &&
+    snapshot.screenFocused &&
+    !snapshot.hidden &&
+    snapshot.ownerKey === state.target.ownerKey &&
+    snapshot.draftKey === state.target.draftKey &&
+    snapshot.resetGeneration === state.target.resetGeneration &&
+    (snapshot.canOperateThread || snapshot.connectionState !== "connected");
+
+  if (!stillOwnsTarget) {
+    return { nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false };
+  }
+
+  if (state.status === "armed") {
+    if (
+      snapshot.phase === "recording" ||
+      snapshot.phase === "transcribing" ||
+      snapshot.phase === "post-processing"
+    ) {
+      return { nextState: state, shouldSubmit: false };
+    }
+    return { nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false };
+  }
+
+  if (snapshot.phase === "transcribing" || snapshot.phase === "post-processing") {
+    return { nextState: state, shouldSubmit: false };
+  }
+
+  if (
+    snapshot.phase === "idle" &&
+    snapshot.canSend &&
+    snapshot.currentDraftText.trim().length > 0
+  ) {
+    return { nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: true };
+  }
+
+  return { nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false };
+}
+
+export type PromachosDictationNoticeEntry = {
+  readonly id: number;
+  readonly message: string;
+};
+
+const notices = new Map<string, PromachosDictationNoticeEntry>();
+const noticeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const noticeListeners = new Set<() => void>();
+let nextNoticeId = 0;
+
+function notifyNoticeListeners(): void {
+  for (const listener of noticeListeners) listener();
+}
+
+export function showPromachosDictationNotice(
+  threadKey: string,
+  message: string,
+  durationMs: number = PROMACHOS_DICTATION_NOTICE_DURATION_MS,
+): void {
+  const existingTimer = noticeTimers.get(threadKey);
+  if (existingTimer !== undefined) {
+    clearTimeout(existingTimer);
+    noticeTimers.delete(threadKey);
+  }
+  const entry: PromachosDictationNoticeEntry = { id: ++nextNoticeId, message };
+  notices.set(threadKey, entry);
+  notifyNoticeListeners();
+  if (durationMs > 0) {
+    const timer = setTimeout(() => {
+      if (notices.get(threadKey)?.id !== entry.id) return;
+      notices.delete(threadKey);
+      noticeTimers.delete(threadKey);
+      notifyNoticeListeners();
+    }, durationMs);
+    noticeTimers.set(threadKey, timer);
+  }
+}
+
+export function clearPromachosDictationNotice(threadKey: string): void {
+  const existingTimer = noticeTimers.get(threadKey);
+  if (existingTimer !== undefined) {
+    clearTimeout(existingTimer);
+    noticeTimers.delete(threadKey);
+  }
+  if (!notices.delete(threadKey)) return;
+  notifyNoticeListeners();
+}
+
+export function currentPromachosDictationNotice(
+  threadKey: string,
+): PromachosDictationNoticeEntry | null {
+  return notices.get(threadKey) ?? null;
+}
+
+function subscribeNotices(listener: () => void): () => void {
+  noticeListeners.add(listener);
+  return () => {
+    noticeListeners.delete(listener);
+  };
+}
+
+export function usePromachosDictationNotice(
+  threadKey: string,
+): PromachosDictationNoticeEntry | null {
+  return useSyncExternalStore(subscribeNotices, () => currentPromachosDictationNotice(threadKey));
+}
+
+const autoSends = new Map<string, PromachosDictationAutoSendState>();
+const autoSendListeners = new Set<() => void>();
+
+function notifyAutoSendListeners(): void {
+  for (const listener of autoSendListeners) listener();
+}
+
+export function currentPromachosDictationAutoSend(
+  ownerKey: string,
+): PromachosDictationAutoSendState {
+  return autoSends.get(ownerKey) ?? PROMACHOS_DICTATION_AUTO_SEND_IDLE;
+}
+
+export function setPromachosDictationAutoSend(
+  ownerKey: string,
+  state: PromachosDictationAutoSendState,
+): void {
+  const previous = currentPromachosDictationAutoSend(ownerKey);
+  if (previous === state) return;
+  if (state.status === "idle") {
+    if (!autoSends.delete(ownerKey)) return;
+  } else {
+    autoSends.set(ownerKey, state);
+  }
+  notifyAutoSendListeners();
+}
+
+function subscribeAutoSend(listener: () => void): () => void {
+  autoSendListeners.add(listener);
+  return () => {
+    autoSendListeners.delete(listener);
+  };
+}
+
+export function usePromachosDictationAutoSend(ownerKey: string): PromachosDictationAutoSendState {
+  return useSyncExternalStore(subscribeAutoSend, () => currentPromachosDictationAutoSend(ownerKey));
+}
