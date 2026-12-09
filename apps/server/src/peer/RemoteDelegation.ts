@@ -424,26 +424,30 @@ const make = Effect.gen(function* () {
       );
       if (
         bgRunId === null &&
-        !("turnItems" in parent) &&
         McpInvocationContext.isLiveCallerShell(shell, scope.thread.providerInstanceId)
       ) {
-        const { turnItems } = yield* threads
-          .getThreadRecords(scope.thread.threadId, ["turnItems"])
-          .pipe(
-            Effect.mapError(
-              () =>
-                new OrchestratorMcpFailure({
-                  code: "thread_not_found",
-                  message: "The calling thread was not found.",
-                }),
-            ),
+        if (!("turnItems" in parent)) {
+          const { turnItems } = yield* threads
+            .getThreadRecords(scope.thread.threadId, ["turnItems"])
+            .pipe(
+              Effect.mapError(
+                () =>
+                  new OrchestratorMcpFailure({
+                    code: "thread_not_found",
+                    message: "The calling thread was not found.",
+                  }),
+              ),
+            );
+          parent = { ...parent, turnItems };
+          bgRunId = McpInvocationContext.callingRunIdForShell(
+            shell,
+            scope.thread.providerInstanceId,
+            parent,
           );
-        parent = { ...parent, turnItems };
-        bgRunId = McpInvocationContext.callingRunIdForShell(
-          shell,
-          scope.thread.providerInstanceId,
-          parent,
-        );
+        }
+        if (bgRunId === null && shell?.activeRunId === null) {
+          bgRunId = shell.latestRunId;
+        }
       }
       parentRun =
         (bgRunId === null ? undefined : parent.runs.find((run) => run.id === bgRunId)) ??
@@ -698,26 +702,30 @@ const make = Effect.gen(function* () {
         );
         if (
           bgRunId === null &&
-          !("turnItems" in parent) &&
           McpInvocationContext.isLiveCallerShell(shell, scope.thread.providerInstanceId)
         ) {
-          const { turnItems } = yield* threads
-            .getThreadRecords(scope.thread.threadId, ["turnItems"])
-            .pipe(
-              Effect.mapError(
-                () =>
-                  new OrchestratorMcpFailure({
-                    code: "thread_not_found",
-                    message: "The calling thread was not found.",
-                  }),
-              ),
+          if (!("turnItems" in parent)) {
+            const { turnItems } = yield* threads
+              .getThreadRecords(scope.thread.threadId, ["turnItems"])
+              .pipe(
+                Effect.mapError(
+                  () =>
+                    new OrchestratorMcpFailure({
+                      code: "thread_not_found",
+                      message: "The calling thread was not found.",
+                    }),
+                ),
+              );
+            parent = { ...parent, turnItems };
+            bgRunId = McpInvocationContext.callingRunIdForShell(
+              shell,
+              scope.thread.providerInstanceId,
+              parent,
             );
-          parent = { ...parent, turnItems };
-          bgRunId = McpInvocationContext.callingRunIdForShell(
-            shell,
-            scope.thread.providerInstanceId,
-            parent,
-          );
+          }
+          if (bgRunId === null && shell?.activeRunId === null) {
+            bgRunId = shell.latestRunId;
+          }
         }
         parentRun =
           (bgRunId === null ? undefined : parent.runs.find((run) => run.id === bgRunId)) ??

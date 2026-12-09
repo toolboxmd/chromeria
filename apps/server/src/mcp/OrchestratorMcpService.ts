@@ -1945,6 +1945,11 @@ const make = Effect.gen(function* () {
         });
       }
       if (runId === null) {
+        // Multiple or unresolved live background subagents keep the caller live; fall back to
+        // the latest run as structural parent while conflict detection withholds purpose inheritance.
+        runId = shell.latestRunId;
+      }
+      if (runId === null) {
         return undefined;
       }
       const { runs } = yield* loadThreadRecords(threadId, ["runs"], {

@@ -12210,7 +12210,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
         ownerRunId = callingRunIdForShell(shell, run.providerInstanceId, { turnItems, subagents });
       }
-      return ownerRunId === run.id;
+      return ownerRunId !== null ? ownerRunId === run.id : shell.latestRunId === run.id;
     },
   );
 
