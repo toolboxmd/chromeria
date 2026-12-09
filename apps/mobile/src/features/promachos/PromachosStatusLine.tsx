@@ -2,7 +2,6 @@ import { promachosStatusText } from "@t3tools/client-runtime/promachos/status";
 import { useGT, useLocale } from "gt-react-native";
 import { View, type ColorValue } from "react-native";
 
-import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ShimmeringWorkContent } from "../threads/thread-work-log";
 
@@ -47,7 +46,7 @@ function lineTime(input: string, locale: string, today: string, yesterday: strin
   return `${at.toLocaleDateString(locale, { month: "short", day: "numeric" })} ${time}`;
 }
 
-/** A centered gray line between groups: the time they start, or an event with its icon. */
+/** A centered gray line between groups: the time they start, or an event without a message. */
 export function PromachosLine(
   props:
     | { readonly kind: "time"; readonly at: string }
@@ -56,15 +55,7 @@ export function PromachosLine(
   const gt = useGT();
   const locale = useLocale();
   return (
-    <View className="flex-row items-center justify-center gap-1.5 py-2">
-      {props.kind === "notice" ? (
-        <SymbolView
-          name="clock"
-          size={13}
-          tintColorClassName="accent-foreground-tertiary"
-          type="monochrome"
-        />
-      ) : null}
+    <View className="flex-row items-center justify-center py-2">
       <Text numberOfLines={1} className="shrink text-sm text-foreground-tertiary">
         {props.kind === "time"
           ? lineTime(

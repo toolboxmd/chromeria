@@ -1,5 +1,8 @@
 import type { RunId } from "@t3tools/contracts";
-import { promachosTurnItemDisposition } from "@t3tools/client-runtime/promachos/items";
+import {
+  promachosStartsTimeGroup,
+  promachosTurnItemDisposition,
+} from "@t3tools/client-runtime/promachos/items";
 import type {
   ThreadFeedActivity,
   ThreadFeedEntry,
@@ -12,9 +15,6 @@ export const PROMACHOS_TYPING_ROW_ID = "promachos-typing";
 /** Centered gray lines: a time between groups, or something that happened without a message. */
 export const PROMACHOS_TIME_ROW_PREFIX = "promachos-time:";
 export const PROMACHOS_NOTICE_ROW_PREFIX = "promachos-notice:";
-
-// A pause this long starts a new group under its own time line.
-const TIME_GAP_MS = 60 * 60 * 1000;
 
 type StatusRow = Extract<ThreadFeedEntry, { readonly type: "thinking" }>;
 
@@ -43,7 +43,7 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
   const push = (row: ThreadFeedEntry) => {
     const atMs = Date.parse(row.createdAt);
     if (!Number.isNaN(atMs)) {
-      if (atMs - lastAtMs >= TIME_GAP_MS)
+      if (promachosStartsTimeGroup(lastAtMs, atMs))
         conversation.push(lineRow(row, PROMACHOS_TIME_ROW_PREFIX));
       lastAtMs = atMs;
     }
@@ -62,9 +62,6 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
       case "html-render":
       case "mcp-app":
         push(row);
-        break;
-      case "keep-warm":
-        push(lineRow(row, PROMACHOS_NOTICE_ROW_PREFIX, row.label));
         break;
       case "activity-group": {
         const live = row.activities.findLast((activity) => activity.live === true);
@@ -122,6 +119,7 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
       case "thinking":
         status = statusRow(row, row.label, status);
         break;
+      case "keep-warm":
       case "viewed-images":
         break;
       default: {

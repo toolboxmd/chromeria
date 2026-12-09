@@ -1,5 +1,6 @@
 import { RunAttemptId, RunId, type TurnItemId } from "@t3tools/contracts";
 import {
+  promachosStartsTimeGroup,
   promachosTurnItemDisposition,
   type PromachosTurnItemDisposition,
 } from "@t3tools/client-runtime/promachos/items";
@@ -30,16 +31,7 @@ export const PROMACHOS_TIME_ROW_PREFIX = "promachos-time:";
 export const PROMACHOS_NOTICE_ROW_PREFIX = "promachos-notice:";
 
 // Fallback for legacy/synthetic work entries that carry no projected V2 item.
-const LEGACY_NOTICE_ITEM_TYPES = new Set([
-  "subagent",
-  "handoff",
-  "notification",
-  "system_notice",
-  "fork",
-  "compaction",
-]);
-// A pause this long starts a new group under its own time line.
-const TIME_GAP_MS = 60 * 60 * 1000;
+const LEGACY_NOTICE_ITEM_TYPES = new Set(["handoff", "fork"]);
 
 function workEntryPromachosDisposition(
   entry: WorkLogEntry,
@@ -86,7 +78,7 @@ export function promachosTimelineRows(
   const push = (row: MessagesTimelineRow) => {
     const atMs = row.createdAt === null ? Number.NaN : Date.parse(row.createdAt);
     if (!Number.isNaN(atMs)) {
-      if (atMs - lastAtMs >= TIME_GAP_MS) {
+      if (promachosStartsTimeGroup(lastAtMs, atMs)) {
         conversation.push({
           kind: "thinking",
           id: `${PROMACHOS_TIME_ROW_PREFIX}${row.id}`,
@@ -163,35 +155,14 @@ export function promachosTimelineRows(
       case "mcp-app":
         push(row);
         break;
-      case "keep-warm":
-        push({
-          kind: "thinking",
-          id: `${PROMACHOS_NOTICE_ROW_PREFIX}${row.id}`,
-          createdAt: row.createdAt,
-          label: row.label,
-        });
-        break;
-      case "context-compaction": {
+      case "context-compaction":
         if (row.active) {
           working = true;
           label = row.label;
-          break;
-        }
-        if (row.failed) {
+        } else if (row.failed) {
           push(row);
-          break;
-        }
-        const noticeLabel = row.title && row.compacted ? row.title : row.label;
-        if (noticeLabel) {
-          push({
-            kind: "thinking",
-            id: `${PROMACHOS_NOTICE_ROW_PREFIX}${row.id}`,
-            createdAt: row.createdAt,
-            label: noticeLabel,
-          });
         }
         break;
-      }
       case "event": {
         const { item } = row.projectedItem;
         if (
@@ -267,6 +238,7 @@ export function promachosTimelineRows(
         working = true;
         label = row.label ?? label;
         break;
+      case "keep-warm":
       case "work-toggle":
       case "turn-fold":
       case "attempt-fold":

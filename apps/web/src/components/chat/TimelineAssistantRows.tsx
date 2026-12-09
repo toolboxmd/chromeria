@@ -6,7 +6,7 @@ import {
   readAloudHighlightRoot,
 } from "../../speech/readAloudHighlight";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
-import { MessageId, type TurnItemId } from "@t3tools/contracts";
+import { MessageId, TurnItemId } from "@t3tools/contracts";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import { agentWorkingDirectories } from "@t3tools/client-runtime/workspace-basename-lookup";
 import { T, useGT, useMessages } from "gt-react";
@@ -99,7 +99,18 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             <AssistantStatusBadge status="interrupted" />
           </div>
         ) : null}
-        {!ctx.promachos && row.showAssistantMeta ? (
+        {ctx.promachos ? (
+          row.message.streaming ? null : (
+            <PromachosAssistantMeta
+              at={row.message.updatedAt}
+              reply={
+                row.projectedItem
+                  ? { message: row.message, itemId: row.projectedItem.sourceItemId }
+                  : undefined
+              }
+            />
+          )
+        ) : row.showAssistantMeta ? (
           <AssistantMessageMeta
             className="mt-1.5"
             projectedItem={row.projectedItem}
@@ -122,7 +133,7 @@ export function SentMessageTimelineRow({
   const ctx = use(TimelineRowCtx);
 
   return (
-    <div className="min-w-0 px-1 py-0.5">
+    <div className={cn("min-w-0 px-1 py-0.5", ctx.promachos && "group/assistant")}>
       <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
       {/* Sent messages have no message id; citations name their turn item instead. */}
       <AssistantCitationSource
@@ -146,6 +157,15 @@ export function SentMessageTimelineRow({
           onImageExpand={ctx.onImageExpand}
         />
       </AssistantCitationSource>
+      {ctx.promachos ? (
+        <PromachosAssistantMeta
+          at={row.createdAt}
+          reply={{
+            message: { id: MessageId.make(row.id), text: row.text },
+            itemId: TurnItemId.make(row.id),
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -276,7 +296,40 @@ function AssistantMessageMeta({
   );
 }
 
-function AssistantReplyButton({ message, itemId }: { message: ChatMessage; itemId: TurnItemId }) {
+/** Promachos mode: only Reply and the time, shown on hover or focus under his bubbles. */
+function PromachosAssistantMeta({
+  at,
+  reply,
+}: {
+  at: string;
+  reply: { message: Pick<ChatMessage, "id" | "text">; itemId: TurnItemId } | undefined;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const m = useMessages();
+
+  return (
+    <div
+      className="mt-0.5 flex items-center gap-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100"
+      data-promachos-assistant-meta=""
+    >
+      {reply ? <AssistantReplyButton message={reply.message} itemId={reply.itemId} /> : null}
+      <SharedTooltipTrigger
+        render={<p className="text-muted-foreground text-xs tabular-nums" />}
+        label={formatChatTimestampTooltip(at, ctx.timestampFormat, m)}
+      >
+        {formatDayAwareTimestamp(at, ctx.timestampFormat, undefined, undefined, m)}
+      </SharedTooltipTrigger>
+    </div>
+  );
+}
+
+function AssistantReplyButton({
+  message,
+  itemId,
+}: {
+  message: Pick<ChatMessage, "id" | "text">;
+  itemId: TurnItemId;
+}) {
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
   const { threadRef, onReplyToResponse } = ctx;

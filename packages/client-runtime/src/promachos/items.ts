@@ -22,14 +22,15 @@ export function promachosTurnItemDisposition(
     case "thread_created":
       return "keep";
     case "system_notice":
-      return item.mcpSignIn !== undefined && item.providerThreadId !== null ? "keep" : "notice";
+      if (item.mcpSignIn !== undefined && item.providerThreadId !== null) return "keep";
+      return item.level === "warning" || item.level === "error" ? "notice" : "hide";
     case "compaction":
-      return item.status === "failed" ? "keep" : "notice";
-    case "subagent":
+      return item.status === "failed" ? "keep" : "hide";
     case "handoff":
-    case "notification":
     case "fork":
       return "notice";
+    case "subagent":
+    case "notification":
     case "reasoning":
     case "todo_list":
     case "user_input_request":
@@ -47,4 +48,15 @@ export function promachosTurnItemDisposition(
       return exhaustive;
     }
   }
+}
+
+// A pause this long starts a new group under its own time line.
+const TIME_GAP_MS = 60 * 60 * 1000;
+
+/** Whether a row at `atMs` starts a new group: after a long pause, or on a new local calendar day. */
+export function promachosStartsTimeGroup(lastAtMs: number, atMs: number): boolean {
+  if (atMs - lastAtMs >= TIME_GAP_MS) return true;
+  if (!Number.isFinite(lastAtMs)) return false;
+  // @effect-diagnostics-next-line globalDate:off -- the device's local calendar, outside any Effect.
+  return new Date(lastAtMs).toDateString() !== new Date(atMs).toDateString();
 }

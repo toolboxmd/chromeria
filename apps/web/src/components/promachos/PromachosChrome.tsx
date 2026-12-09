@@ -1,6 +1,5 @@
 import { promachosStatusText } from "@t3tools/client-runtime/promachos/status";
 import { useGT, useLocale } from "gt-react";
-import { ClockIcon } from "lucide-react";
 import type { MouseEvent } from "react";
 
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
@@ -76,15 +75,14 @@ function lineTime(input: string, locale: string, today: string, yesterday: strin
   return `${at.toLocaleDateString(locale, { month: "short", day: "numeric" })} ${time}`;
 }
 
-/** A centered gray line between groups: the time they start, or an event with its icon. */
+/** A centered gray line between groups: the time they start, or an event without a message. */
 export function PromachosLine(
   props: { kind: "time"; at: string } | { kind: "notice"; label: string },
 ) {
   const gt = useGT();
   const locale = useLocale();
   return (
-    <div className="flex items-center justify-center gap-1.5 py-2 text-muted-foreground/80 text-xs">
-      {props.kind === "notice" ? <ClockIcon aria-hidden className="size-3.5 shrink-0" /> : null}
+    <div className="flex items-center justify-center py-2 text-muted-foreground/80 text-xs">
       <span className="min-w-0 truncate">
         {props.kind === "time"
           ? lineTime(
