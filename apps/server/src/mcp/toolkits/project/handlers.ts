@@ -87,6 +87,7 @@ import { ProjectToolkit } from "./tools.ts";
 const isBareLaunchError = Schema.is(BareLaunchError);
 const isToolPolicyError = Schema.is(ToolPolicyError);
 const isRuntimeModeAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
+const isPurposeAdmissionError = Schema.is(PurposeAdmissionError);
 
 const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
   namespace: string,
@@ -103,6 +104,12 @@ const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
 
 function launchFailure(error: ThreadLaunch.ThreadLaunchError) {
   if (isRuntimeModeAboveCeilingError(error.cause)) return dispatchFailure(error.cause);
+  if (isPurposeAdmissionError(error.cause)) {
+    return new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: error.cause.message,
+    });
+  }
   return new OrchestratorMcpFailure({
     code:
       isBareLaunchError(error.cause) || isToolPolicyError(error.cause)
@@ -459,6 +466,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           caller ?? null,
           scope.thread?.providerInstanceId,
         );
+        let callerAmbiguous = false;
         if (
           caller !== undefined &&
           callerRunId === null &&
@@ -472,8 +480,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             scope.thread?.providerInstanceId,
             { turnItems, subagents },
           );
-          if (callerRunId === null && caller.activeRunId === null) {
-            callerRunId = caller.latestRunId;
+          if (callerRunId === null) {
+            callerAmbiguous = true;
+            callerRunId = caller.activeRunId ?? caller.latestRunId;
           }
         }
         const effectiveDelegatedFrom =
@@ -524,6 +533,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             } else if (effectivePurposeIntent?.intent.type !== "reference") {
               let callerSingle = false;
               if (
+                !callerAmbiguous &&
                 (effectivePurposeIntent === undefined ||
                   effectivePurposeIntent.intent.type === "inherit") &&
                 caller !== undefined &&
@@ -857,6 +867,22 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ...(linkOrigin === undefined || input.workflowRun === undefined
                   ? {}
                   : { workflowRun: input.workflowRun }),
+                ...(callerAmbiguous &&
+                effectiveDelegatedFrom?.purposeLaunch === undefined &&
+                effectivePurposeIntent?.intent.type === "inherit" &&
+                effectivePurposeParentRun !== undefined
+                  ? {
+                      purposeSource: {
+                        version: 1 as const,
+                        scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
+                        provenance: {
+                          type: "parent_run" as const,
+                          threadId: effectivePurposeParentRun.threadId,
+                          runId: effectivePurposeParentRun.runId,
+                        },
+                      },
+                    }
+                  : {}),
                 ...(input.prismRole === "worker" ? { requirePurposeReference: true } : {}),
               }).pipe(
                 Effect.mapError((error) => {

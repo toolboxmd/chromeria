@@ -2273,5 +2273,54 @@ it.effect(
       expect(conflictingReviewer.at(-1)?.isFailure).toBe(false);
       expect(launched).toHaveLength(2);
       expect(launched[1]?.purposeParentRun).toEqual({ threadId: callerId, runId: callerRunId });
+      expect(launched[1]?.purposeSource?.scope).toEqual({
+        type: "unscoped",
+        reason: "unknown_cause",
+      });
+
+      // Even if getThreadRecords no longer shows the conflicting subagent (TOCTOU after shell read),
+      // observed shell ambiguity still refuses an omitted-intent worker launch on B's Issue.
+      callerScope = {
+        type: "single",
+        reference: {
+          host: "github.com",
+          repository: "example/repo",
+          kind: "issue",
+          number: 1200,
+        },
+      };
+      const refusedAmbiguousWorker = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Worker under observed shell ambiguity",
+          projectId,
+          prismRole: "worker",
+          message: "Implement the fix.",
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(overridden));
+      expect(refusedAmbiguousWorker[0]?.encodedResult).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("purposeIntent"),
+      });
+      expect(launched).toHaveLength(2);
+
+      // An active caller with a conflicting live background subagent also preserves
+      // purposeParentRun (activeRunId) and unknown_cause purposeSource for non-worker inherit.
+      callerActiveRunId = callerRunId;
+      const activeConflictingReviewer = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Reviewer with explicit inherit from active conflicting caller",
+          projectId,
+          prismRole: "reviewer",
+          message: "Review the change.",
+          purposeIntent: { version: 1, intent: { type: "inherit" } },
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(overridden));
+      expect(activeConflictingReviewer.at(-1)?.isFailure).toBe(false);
+      expect(launched).toHaveLength(3);
+      expect(launched[2]?.purposeParentRun).toEqual({ threadId: callerId, runId: callerRunId });
+      expect(launched[2]?.purposeSource?.scope).toEqual({
+        type: "unscoped",
+        reason: "unknown_cause",
+      });
     }),
 );

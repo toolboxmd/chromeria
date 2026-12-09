@@ -1764,6 +1764,7 @@ const make = Effect.gen(function* () {
           },
         };
       } else if (
+        purposeSource === undefined &&
         input.purposeIntent?.intent.type === "inherit" &&
         input.purposeParentRun !== undefined
       ) {
