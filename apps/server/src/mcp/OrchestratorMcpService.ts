@@ -4271,6 +4271,25 @@ const make = Effect.gen(function* () {
               operation: "delegate-task",
             }),
           ));
+        const placementRole =
+          input.prismRole === undefined
+            ? Prism.delegatedPrismRole(input.role)
+            : admitDelegateRole(input.prismRole, acceptedHere);
+        if (placementRole === "worker" && !acceptedHere) {
+          const { parent } = yield* loadThreadCaller(callerScope, "delegate_task");
+          const parentRun =
+            ThreadManagementService.latestActiveRun(parent) ??
+            (yield* backgroundSubagentRun(scope, parent.thread.id));
+          if (parentRun !== undefined) {
+            yield* resolveDelegatedPurposeIntent({
+              intent: input.purposeIntent,
+              selection: parent.thread.purposeSelection,
+              parentThreadId: parent.thread.id,
+              parentRun,
+              requireReference: true,
+            }).pipe(Effect.mapError((error) => failure("invalid_request", error.message)));
+          }
+        }
         const taskId = yield* delegationPlacement.value.delegate(scope, input, acceptedHere);
         if (taskId !== undefined)
           return yield* input.mode === "wait"

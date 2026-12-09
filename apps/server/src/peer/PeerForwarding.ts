@@ -7,6 +7,7 @@ import {
 import * as RemoteSecretPersistence from "../secrets/remoteSecretPersistence.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import {
+  executionPurposeOf,
   isPromachosThread,
   OrchestratorMcpCapabilitiesResult,
   PurposeIntent,
@@ -388,6 +389,29 @@ const make = Effect.gen(function* () {
               }));
             }
           }
+        }
+      }
+      if (
+        toolName === "t3_thread_launch" &&
+        scope.thread !== undefined &&
+        args.prismRole === "worker" &&
+        args.purposeIntent === undefined &&
+        args.delegatedFrom === undefined
+      ) {
+        const parent = yield* threads
+          .getThreadRecords(scope.thread.threadId, ["runs"])
+          .pipe(Effect.mapError(unavailable));
+        const activeRun = ThreadManagement.latestActiveRun(parent);
+        const activeScope =
+          activeRun === undefined ? undefined : executionPurposeOf(activeRun).scope;
+        if (activeScope?.type === "single") {
+          ({ environmentId: _target, ...args } = yield* encode({
+            ...(params as Record<string, unknown>),
+            purposeIntent: {
+              version: 1,
+              intent: { type: "reference", reference: activeScope.reference },
+            },
+          }));
         }
       }
       if (

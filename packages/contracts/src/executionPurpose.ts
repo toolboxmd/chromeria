@@ -143,7 +143,7 @@ export type PurposeIntent = typeof PurposeIntent.Type;
 
 export const DelegatedPurposeIntent = PurposeIntent.annotate({
   description:
-    "Version 1 execution purpose. Omit to inherit the calling run's task reference; starting a worker requires a reference when the calling run has none. Or choose reference, selection with its revision, or deliberate unscoped.",
+    "Execution purpose v1. Omit to inherit this run's task; workers require a reference when unscoped.",
 });
 const encodePurposeIntent = Schema.encodeSync(Schema.fromJsonString(PurposeIntent));
 

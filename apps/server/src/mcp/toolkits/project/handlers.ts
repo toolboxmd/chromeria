@@ -449,30 +449,49 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 Effect.mapError(unavailable),
               );
         const startsRun = Boolean(input.message?.trim()) || attachments.length > 0;
-        if (
-          !launchedBefore &&
-          input.prismRole === "worker" &&
-          input.delegatedFrom === undefined &&
-          startsRun
-        ) {
-          let hasReference = input.purposeIntent?.intent.type === "reference";
-          if (
-            !hasReference &&
-            input.purposeIntent?.intent.type === "inherit" &&
-            caller?.activeRunId != null
-          ) {
-            const callerRecords = yield* context.threads
-              .getThreadRecords(caller.id, ["runs"])
-              .pipe(Effect.mapError(unavailable));
-            const callerRun = callerRecords.runs.find((run) => run.id === caller.activeRunId);
-            hasReference =
-              callerRun !== undefined && executionPurposeOf(callerRun).scope.type === "single";
-          }
-          if (!hasReference) {
-            return yield* new OrchestratorMcpFailure({
-              code: "invalid_request",
-              message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,
-            });
+        let effectivePurposeIntent = input.purposeIntent;
+        if (input.prismRole === "worker" && startsRun) {
+          const alreadyAdmittedRun =
+            launchedBefore &&
+            (yield* context.threads.getThreadRecords(threadId, ["runs"]).pipe(
+              Effect.map((records) => records.runs.length > 0),
+              Effect.mapError(unavailable),
+            ));
+          if (!alreadyAdmittedRun) {
+            const linkedRemotePurpose =
+              linkOrigin !== undefined ? input.delegatedFrom?.purposeLaunch?.purpose : undefined;
+            if (linkedRemotePurpose !== undefined) {
+              if (linkedRemotePurpose.scope.type !== "single") {
+                return yield* new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message: new PurposeAdmissionError({ reason: "worker_reference_required" })
+                    .message,
+                });
+              }
+            } else if (effectivePurposeIntent?.intent.type !== "reference") {
+              let callerSingle = false;
+              if (
+                (effectivePurposeIntent === undefined ||
+                  effectivePurposeIntent.intent.type === "inherit") &&
+                caller?.activeRunId != null
+              ) {
+                const callerRecords = yield* context.threads
+                  .getThreadRecords(caller.id, ["runs"])
+                  .pipe(Effect.mapError(unavailable));
+                const callerRun = callerRecords.runs.find((run) => run.id === caller.activeRunId);
+                callerSingle =
+                  callerRun !== undefined && executionPurposeOf(callerRun).scope.type === "single";
+              }
+              if (callerSingle) {
+                effectivePurposeIntent = { version: 1, intent: { type: "inherit" } };
+              } else {
+                return yield* new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message: new PurposeAdmissionError({ reason: "worker_reference_required" })
+                    .message,
+                });
+              }
+            }
           }
         }
         const launches = yield* ThreadLaunch.ThreadLaunchService;
@@ -485,7 +504,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               runtimeMode,
               interactionMode,
               createdBy: "agent",
-              purposeIntent: input.purposeIntent,
+              purposeIntent: effectivePurposeIntent,
               ...(caller?.activeRunId == null
                 ? {}
                 : { purposeParentRun: { threadId: caller.id, runId: caller.activeRunId } }),
@@ -702,7 +721,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 }
               }
               return yield* ThreadMessageIntake.launchThread({
-                purposeIntent: input.purposeIntent,
+                purposeIntent: effectivePurposeIntent,
                 ...(caller?.activeRunId == null
                   ? {}
                   : { purposeParentRun: { threadId: caller.id, runId: caller.activeRunId } }),
