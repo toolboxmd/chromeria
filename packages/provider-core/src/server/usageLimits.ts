@@ -1,4 +1,5 @@
 import type {
+  ProviderUsageAccess,
   ProviderUsageLimitsUpdate,
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
@@ -78,11 +79,14 @@ export function applyUsageLimitsUpdate(input: {
       changed = true;
     }
   }
-  if (!changed && previous !== undefined) {
+  const unavailable = update.clearsProbeFailure
+    ? undefined
+    : previous === undefined
+      ? { reason: "probeFailed" as const }
+      : previous.unavailable;
+  if (!changed && previous !== undefined && unavailable === previous.unavailable) {
     return previous;
   }
-  const unavailable =
-    previous === undefined ? { reason: "probeFailed" as const } : previous.unavailable;
   return {
     ...makeUsageLimits({ checkedAt: input.checkedAt, windows: merged.values() }),
     ...(previous?.resetCredits !== undefined ? { resetCredits: previous.resetCredits } : {}),
@@ -139,9 +143,21 @@ const needsUsageAccessLimits: Effect.Effect<ServerProviderUsageLimits> = Effect.
   (now) => ({ checkedAt: DateTime.formatIso(now), windows: [], needsUsageAccess: true }),
 );
 
+/** What a provider reports when usage access is not allowed: prompt if unset, silent unsupported if denied. */
+export const blockedUsageAccessLimits = (
+  access: Exclude<ProviderUsageAccess | undefined, "allowed">,
+): Effect.Effect<ServerProviderUsageLimits> =>
+  access === "denied"
+    ? Effect.map(DateTime.now, (now) =>
+        makeUnavailableUsageLimits({ checkedAt: DateTime.formatIso(now), reason: "unsupported" }),
+      )
+    : needsUsageAccessLimits;
+
 /** Runs a limits read that opens the provider's own sign-in files only once the user allows usage access. */
 export const withUsageAccess = <E, R>(
-  usageAccess: Effect.Effect<boolean>,
+  usageAccess: Effect.Effect<ProviderUsageAccess | undefined>,
   read: Effect.Effect<ServerProviderUsageLimits, E, R>,
 ): Effect.Effect<ServerProviderUsageLimits, E, R> =>
-  Effect.flatMap(usageAccess, (allowed) => (allowed ? read : needsUsageAccessLimits));
+  Effect.flatMap(usageAccess, (access) =>
+    access === "allowed" ? read : blockedUsageAccessLimits(access),
+  );
