@@ -111,7 +111,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     accentColor,
     environment,
     enabled,
-    usageAccess = Effect.succeed(false),
+    usageAccess = Effect.undefined,
     config,
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -231,8 +231,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
 
     // The organization ID comes from Claude's sign-in file, which T3 reads only with usage access.
     const readOrganizationId = usageAccess.pipe(
-      Effect.flatMap((allowed) =>
-        allowed ? ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath) : Effect.undefined,
+      Effect.flatMap((access) =>
+        access === "allowed"
+          ? ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath)
+          : Effect.undefined,
       ),
     );
     // Per-instance capabilities cache: keyed on binary + resolved HOME so
@@ -296,8 +298,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     );
     // A probe holds the organization ID only if access was allowed, so a changed answer probes again.
     const resolveCapabilities = usageAccess.pipe(
-      Effect.flatMap((allowed) =>
-        Cache.get(capabilitiesProbeCache, `${capabilitiesCacheKey}\0${allowed}`),
+      Effect.flatMap((access) =>
+        Cache.get(capabilitiesProbeCache, `${capabilitiesCacheKey}\0${access === "allowed"}`),
       ),
       Effect.map((result) => result.capabilities),
     );
@@ -316,8 +318,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               // Reset credits need Claude's sign-in token, which T3 reads only with usage access.
               (version) =>
                 usageAccess.pipe(
-                  Effect.flatMap((allowed) =>
-                    allowed
+                  Effect.flatMap((access) =>
+                    access === "allowed"
                       ? ClaudeResetCredits.readClaudeResetCredits(configDir, version)
                       : Effect.undefined,
                   ),
@@ -390,10 +392,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       const usageLimits = yield* recordClaudeUsageResponse(scopedLimitNames, {
         response: capabilities.usage,
         checkedAt: capabilities.usageCheckedAt ?? checkedAt,
+        tokenSource: capabilities.tokenSource,
       });
       // Reset credits need Claude's sign-in token, which T3 reads only with usage access.
       const resetCredits =
-        usesSavedOAuth && !usageLimits.unavailable && version && (yield* usageAccess)
+        usesSavedOAuth && !usageLimits.unavailable && version && (yield* usageAccess) === "allowed"
           ? yield* ClaudeResetCredits.readClaudeResetCredits(configDir, version)
           : undefined;
       return {

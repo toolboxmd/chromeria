@@ -9,6 +9,7 @@ import type {
   ResolvedProviderInstanceEnvironment,
   ProviderInstanceId,
   ProviderRuntimeModeLimit,
+  ProviderUsageAccess,
   ServerProvider,
   ServerProviderWorkspaceSnapshot,
 } from "@t3tools/contracts";
@@ -122,9 +123,10 @@ export interface ProviderDriverCreateInput<Config> {
   readonly enabled: boolean;
   /**
    * Whether the user lets T3 read this provider's usage files and sign-in. Absent means not
-   * allowed. Read it on each probe: it changes without recreating the instance.
+   * asked yet; `"denied"` means the user refused. Read it on each probe: it changes without
+   * recreating the instance.
    */
-  readonly usageAccess?: Effect.Effect<boolean>;
+  readonly usageAccess?: Effect.Effect<ProviderUsageAccess | undefined>;
   readonly config: Config;
 }
 
