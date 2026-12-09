@@ -1,3 +1,5 @@
+import { sha256 } from "@noble/hashes/sha2";
+import * as Hex from "effect/encoding/Hex";
 import { layerFixtureHostServices } from "./PeerAuthority.workflow.fixture.ts";
 import { PeerDispatchAuthority } from "./peerEffectAuthority.ts";
 import { assertNotLinked } from "../mcp/linkOrigin.ts";
@@ -11,6 +13,7 @@ import * as Ref from "effect/Ref";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
+import { requestDigest, requestInputDigest } from "../mcp/McpRequestReceipts.ts";
 import * as Schema from "effect/Schema";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "@effect/vitest";
@@ -5120,8 +5123,8 @@ it.live(
           }>`SELECT thread_id FROM peer_record_targets WHERE record_id = ${retryCreation1.envelope.recordId}`,
         ).toEqual([{ thread_id: retryTarget }]);
 
-        // 2. Pre-upgrade launch through real source-owned attachment transfer (source attachment ID
-        //    vs forwarded destination upload ID) alongside a normal sibling launch in the same run.
+        // 2. Single pre-upgrade launch through real source-owned attachment transfer recovers via
+        //    receipts + attachment_transfers (source ID vs forwarded destination ID).
         const pngBytes = new Uint8Array(
           Buffer.from(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
@@ -5134,21 +5137,24 @@ it.live(
           mimeType: "image/png",
           sizeBytes: pngBytes.byteLength,
         };
-        const preparedUpload = yield* nativeCall(a, parent, "t3_attachment_prepare_upload", {
-          upload: uploadMeta,
-          clientRequestId: "dev-1217-attach-upload",
-        });
-        expect(preparedUpload.isError, json(preparedUpload.content)).not.toBe(true);
-        const issued = yield* decodeIssuedUpload(preparedUpload.structuredContent);
         const http = yield* HttpClient.HttpClient;
-        expect(
-          (yield* http.execute(
-            HttpClientRequest.post(`${a.url}${issued.relativeUrl}`).pipe(
-              HttpClientRequest.setBody(HttpBody.uint8Array(pngBytes)),
-            ),
-          )).status,
-        ).toBe(204);
-        const sourceAttachment = { ...uploadMeta, id: issued.attachmentId };
+        const stageAttachment = Effect.fn("test.stageAttachment")(function* (uploadKey: string) {
+          const prepared = yield* nativeCall(a, parent, "t3_attachment_prepare_upload", {
+            upload: uploadMeta,
+            clientRequestId: uploadKey,
+          });
+          expect(prepared.isError, json(prepared.content)).not.toBe(true);
+          const issued = yield* decodeIssuedUpload(prepared.structuredContent);
+          expect(
+            (yield* http.execute(
+              HttpClientRequest.post(`${a.url}${issued.relativeUrl}`).pipe(
+                HttpClientRequest.setBody(HttpBody.uint8Array(pngBytes)),
+              ),
+            )).status,
+          ).toBe(204);
+          return { ...uploadMeta, id: issued.attachmentId };
+        });
+        const sourceAttachment = yield* stageAttachment("dev-1217-attach-upload");
         const attachLaunchInput = {
           environmentId: b.environmentId,
           projectId: b.project.id,
@@ -5158,23 +5164,10 @@ it.live(
           attachments: [sourceAttachment],
           clientRequestId: "dev-1217-attach-launch-key",
         };
-        const normalSibInput = {
-          environmentId: b.environmentId,
-          projectId: b.project.id,
-          modelSelection: selection,
-          title: "Normal sibling alongside attachment launch",
-          message: "Run 1",
-          clientRequestId: "dev-1217-normal-sib-alongside-attach",
-        };
         const attachLaunch = yield* nativeCall(a, parent, "t3_thread_launch", attachLaunchInput);
         expect(attachLaunch.isError, json(attachLaunch.content)).not.toBe(true);
         const attachTarget = (yield* decodeLaunchReceipt(attachLaunch.structuredContent)).threadId;
-        const normalSibLaunch = yield* nativeCall(a, parent, "t3_thread_launch", normalSibInput);
-        expect(normalSibLaunch.isError, json(normalSibLaunch.content)).not.toBe(true);
-        const normalSibTarget = (yield* decodeLaunchReceipt(normalSibLaunch.structuredContent))
-          .threadId;
 
-        // Confirm the attachment truly transferred with a destination attachment ID distinct from source ID.
         const attachMessages = (yield* b.threads.getThreadRecords(attachTarget, ["messages"]))
           .messages;
         const forwardedAttachmentId = attachMessages[0]?.attachments[0]?.id;
@@ -5182,19 +5175,11 @@ it.live(
         expect(forwardedAttachmentId).not.toBe(sourceAttachment.id);
 
         const attachCreation = yield* b.authority.forThread(attachTarget);
-        const normalSibCreation = yield* b.authority.forThread(normalSibTarget);
-        if (
-          attachCreation === undefined ||
-          !("envelope" in attachCreation) ||
-          normalSibCreation === undefined ||
-          !("envelope" in normalSibCreation)
-        )
-          return yield* Effect.die("Missing attachment/sibling creation envelopes");
+        if (attachCreation === undefined || !("envelope" in attachCreation))
+          return yield* Effect.die("Missing attachment creation envelope");
 
-        // Simulate pre-upgrade DB: remove peer_record_targets rows and persist realistic Codex
-        // turn items carrying the ORIGINAL source attachment ID (not the forwarded destination ID).
-        yield* aSql`DELETE FROM peer_record_targets WHERE record_id IN (${attachCreation.envelope.recordId}, ${normalSibCreation.envelope.recordId})`;
-        const nowIso = (yield* DateTime.now).toString();
+        yield* aSql`DELETE FROM peer_record_targets WHERE record_id = ${attachCreation.envelope.recordId}`;
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
         yield* aSql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
           VALUES (${"turn-item:dev-1217-attach-launch"}, ${parent}, ${parentRun3}, 1, 'dynamic_tool', 'completed', ${nowIso}, ${JSON.stringify(
             {
@@ -5205,24 +5190,14 @@ it.live(
               output: { threadId: attachTarget, projectId: b.project.id, status: "preparing" },
             },
           )})`;
-        yield* aSql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
-          VALUES (${"turn-item:dev-1217-normal-sib"}, ${parent}, ${parentRun3}, 2, 'dynamic_tool', 'completed', ${nowIso}, ${JSON.stringify(
-            {
-              type: "dynamic_tool",
-              status: "completed",
-              toolName: "t3-code.t3_thread_launch",
-              input: normalSibInput,
-              output: { threadId: normalSibTarget, projectId: b.project.id, status: "preparing" },
-            },
-          )})`;
         yield* activate(b, attachTarget);
         yield* completeActive(b, attachTarget, "dev-1217-attach-target-r1-end");
-        yield* activate(b, normalSibTarget);
-        yield* completeActive(b, normalSibTarget, "dev-1217-normal-sib-r1-end");
         yield* completeActive(a, parent, "dev-1217-upgrade-parent-r3-end");
 
-        // Follow-up in parentRun4: verify cross-target isolation BEFORE backfill, then live device_list + device_open.
-        yield* startParentRun("dev-1217-upgrade-parent-r4", "Follow up attachment child");
+        const parentRun4 = yield* startParentRun(
+          "dev-1217-upgrade-parent-r4",
+          "Follow up attachment child and test ambiguous multi-launch run",
+        );
         const sendAttach = yield* nativeCall(a, parent, "t3_thread_send", {
           environmentId: b.environmentId,
           threadId: attachTarget,
@@ -5231,53 +5206,6 @@ it.live(
           clientRequestId: "dev-1217-send-attach-target",
         });
         expect(sendAttach.isError, json(sendAttach.content)).not.toBe(true);
-        const attachSendEnvelope = (
-          JSON.parse(
-            (yield* aSql<{
-              record_json: string;
-            }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`)[0]!
-              .record_json,
-          ) as { envelope: typeof attachCreation.envelope }
-        ).envelope;
-        const sendNormalSib = yield* nativeCall(a, parent, "t3_thread_send", {
-          environmentId: b.environmentId,
-          threadId: normalSibTarget,
-          message: "Follow up normal sibling",
-          mode: "auto",
-          clientRequestId: "dev-1217-send-normal-sib",
-        });
-        expect(sendNormalSib.isError, json(sendNormalSib.content)).not.toBe(true);
-        const normalSibSendEnvelope = (
-          JSON.parse(
-            (yield* aSql<{
-              record_json: string;
-            }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`)[0]!
-              .record_json,
-          ) as { envelope: typeof attachCreation.envelope }
-        ).envelope;
-
-        // Cross-target isolation BEFORE either record is backfilled.
-        expect(
-          (yield* a.authority.process(b.environmentId, generation, {
-            id: "dev-1217-normal-sib-cannot-use-attach-send",
-            body: {
-              type: "validate",
-              envelope: normalSibCreation.envelope,
-              supersededBy: attachSendEnvelope,
-            },
-          })).result.ok,
-        ).toBe(false);
-        expect(
-          (yield* a.authority.process(b.environmentId, generation, {
-            id: "dev-1217-attach-cannot-use-normal-sib-send",
-            body: {
-              type: "validate",
-              envelope: attachCreation.envelope,
-              supersededBy: normalSibSendEnvelope,
-            },
-          })).result.ok,
-        ).toBe(false);
-
         const attachEffects = yield* bSql<{
           effect_id: string;
         }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${attachTarget} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
@@ -5296,12 +5224,244 @@ it.live(
           }>`SELECT thread_id FROM peer_record_targets WHERE record_id = ${attachCreation.envelope.recordId}`,
         ).toEqual([{ thread_id: attachTarget }]);
 
-        const normalSibEffects = yield* bSql<{
+        // 3. Ambiguous multi-launch run with transferred attachment + bound sibling MUST fail closed
+        //    so binding one sibling can never associate an attachment receipt with the wrong sibling.
+        const ambigAttachment = yield* stageAttachment("dev-1217-ambig-attach-upload");
+        const ambigAttachInput = {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Ambiguous attachment sibling",
+          message: "Inspect screenshot",
+          attachments: [ambigAttachment],
+          clientRequestId: "dev-1217-ambig-attach-key",
+        };
+        const ambigOtherInput = {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Ambiguous sibling in same run",
+          message: "Run 1",
+          clientRequestId: "dev-1217-ambig-other-key",
+        };
+        const ambigAttachTarget = (yield* decodeLaunchReceipt(
+          (yield* nativeCall(a, parent, "t3_thread_launch", ambigAttachInput)).structuredContent,
+        )).threadId;
+        const ambigOtherTarget = (yield* decodeLaunchReceipt(
+          (yield* nativeCall(a, parent, "t3_thread_launch", ambigOtherInput)).structuredContent,
+        )).threadId;
+        const ambigAttachCreation = yield* b.authority.forThread(ambigAttachTarget);
+        const ambigOtherCreation = yield* b.authority.forThread(ambigOtherTarget);
+        if (
+          ambigAttachCreation === undefined ||
+          !("envelope" in ambigAttachCreation) ||
+          ambigOtherCreation === undefined ||
+          !("envelope" in ambigOtherCreation)
+        )
+          return yield* Effect.die("Missing ambiguous sibling creation envelopes");
+        // Keep ambigAttachCreation bound and delete ambigOtherCreation's binding (and vice versa):
+        // neither may recover via non-digest attachment fallback in a 2-launch run.
+        yield* aSql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+          VALUES (${"turn-item:dev-1217-ambig-attach"}, ${parent}, ${parentRun4}, 1, 'dynamic_tool', 'completed', ${nowIso}, ${JSON.stringify(
+            {
+              type: "dynamic_tool",
+              status: "completed",
+              toolName: "t3-code.t3_thread_launch",
+              input: ambigAttachInput,
+              output: { threadId: ambigAttachTarget, projectId: b.project.id },
+            },
+          )})`;
+        yield* aSql`DELETE FROM peer_record_targets WHERE record_id = ${ambigOtherCreation.envelope.recordId}`;
+        yield* completeActive(a, parent, "dev-1217-upgrade-parent-r4-end");
+
+        yield* startParentRun("dev-1217-upgrade-parent-r5", "Check ambiguous attachment isolation");
+        const sendAmbigAttach = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: ambigAttachTarget,
+          message: "Send to attachment sibling",
+          mode: "auto",
+          clientRequestId: "dev-1217-send-ambig-attach",
+        });
+        expect(sendAmbigAttach.isError, json(sendAmbigAttach.content)).not.toBe(true);
+        const ambigAttachSendEnvelope = (
+          JSON.parse(
+            (yield* aSql<{
+              record_json: string;
+            }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`)[0]!
+              .record_json,
+          ) as { envelope: typeof attachCreation.envelope }
+        ).envelope;
+        // Unbound wrong sibling cannot steal the attachment receipt even when the real sibling is bound.
+        expect(
+          (yield* a.authority.process(b.environmentId, generation, {
+            id: "dev-1217-wrong-sibling-cannot-steal-bound-attach",
+            body: {
+              type: "validate",
+              envelope: ambigOtherCreation.envelope,
+              supersededBy: ambigAttachSendEnvelope,
+            },
+          })).result.ok,
+        ).toBe(false);
+        // Flip binding: bind ambigOtherCreation and unbind ambigAttachCreation; multi-launch
+        // attachment recovery must still fail closed without record-specific digest proof.
+        yield* aSql`INSERT INTO peer_record_targets (record_id, thread_id, legacy_thread_id, confirmed) VALUES (${ambigOtherCreation.envelope.recordId}, ${ambigOtherTarget}, NULL, 1) ON CONFLICT DO NOTHING`;
+        yield* aSql`DELETE FROM peer_record_targets WHERE record_id = ${ambigAttachCreation.envelope.recordId}`;
+        expect(
+          (yield* a.authority.process(b.environmentId, generation, {
+            id: "dev-1217-ambig-attach-fails-closed-in-multi-launch-run",
+            body: {
+              type: "validate",
+              envelope: ambigAttachCreation.envelope,
+              supersededBy: ambigAttachSendEnvelope,
+            },
+          })).result.ok,
+        ).toBe(false);
+
+        // 4. Valid legacy encoded thread ID accepted by destination retry must not conflict with
+        //    origin's precomputed hashed ID and must stay bound across follow-up device calls.
+        const legacyKey = "dev-1217-legacy-encoded-key";
+        const legacyEncodedInput = {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Legacy encoded ID worker",
+          message: "Run 1",
+          clientRequestId: legacyKey,
+        };
+        const originNamespace = `thread:${a.environmentId}:${parent}`;
+        const scopedLegacyKey = `fwd:${Hex.encode(sha256(new TextEncoder().encode(`${originNamespace}\n${legacyKey}`)))}`;
+        const legacyEncodedId = ThreadId.make(
+          `mcp:launch:${encodeURIComponent(originNamespace)}:${encodeURIComponent(scopedLegacyKey)}`,
+        );
+        const hashedLegacyTarget = ThreadId.make(
+          `mcp:launch:${requestDigest([originNamespace, scopedLegacyKey])}`,
+        );
+        expect(legacyEncodedId).not.toBe(hashedLegacyTarget);
+        const bGrant = (yield* b.authority.grants)[0];
+        if (!bGrant)
+          return yield* Effect.die("Missing destination grant for legacy encoded launch");
+        // Seed B with an accepted pre-existing legacy-encoded thread.create receipt + modern
+        // bound mcp_request_receipts row so McpRequestReceipts.launchCommandId selects legacyEncodedId.
+        const { environmentId: _omitEnv, ...forwardedLegacyBase } = legacyEncodedInput;
+        const legacyReceiptId = requestDigest([
+          originNamespace,
+          "t3_thread_launch",
+          scopedLegacyKey,
+        ]);
+        const legacyInputDigest = requestInputDigest({
+          ...forwardedLegacyBase,
+          clientRequestId: scopedLegacyKey,
+        });
+        const legacyGeneration = attachCreation.envelope.requestOwner?.generation;
+        if (legacyGeneration === undefined)
+          return yield* Effect.die("Missing requestOwner generation for legacy receipt");
+        yield* bSql`INSERT INTO mcp_request_receipts (id, generation, input_digest, state)
+          VALUES (${legacyReceiptId}, ${legacyGeneration}, ${legacyInputDigest}, 'bound')`;
+        yield* b.threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(legacyEncodedId),
+          threadId: legacyEncodedId,
+          projectId: b.project.id,
+          title: legacyEncodedInput.title,
+          modelSelection: selection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "agent",
+          creationSource: "mcp",
+          linkOrigin: { sessionId: bGrant.sessionId, label: "A" },
+        });
+        yield* b.threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("dev-1217-hashed-unused-seed"),
+          threadId: hashedLegacyTarget,
+          projectId: b.project.id,
+          title: "Unused hashed ID target",
+          modelSelection: selection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "agent",
+          creationSource: "mcp",
+          linkOrigin: { sessionId: bGrant.sessionId, label: "A" },
+        });
+
+        const retriedLegacyLaunch = yield* nativeCall(
+          a,
+          parent,
+          "t3_thread_launch",
+          legacyEncodedInput,
+        );
+        expect(retriedLegacyLaunch.isError, json(retriedLegacyLaunch.content)).not.toBe(true);
+        const returnedLegacyTarget = (yield* decodeLaunchReceipt(
+          retriedLegacyLaunch.structuredContent,
+        )).threadId;
+        expect(returnedLegacyTarget).toBe(legacyEncodedId);
+        const legacyEncodedCreation = yield* b.authority.forThread(legacyEncodedId);
+        if (legacyEncodedCreation === undefined || !("envelope" in legacyEncodedCreation))
+          return yield* Effect.die("Missing legacy encoded creation envelope");
+        expect(
+          yield* aSql<{
+            thread_id: string;
+            legacy_thread_id: string | null;
+            confirmed: number;
+          }>`SELECT thread_id, legacy_thread_id, confirmed FROM peer_record_targets WHERE record_id = ${legacyEncodedCreation.envelope.recordId}`,
+        ).toEqual([{ thread_id: legacyEncodedId, legacy_thread_id: null, confirmed: 1 }]);
+        yield* activate(b, legacyEncodedId);
+        yield* completeActive(b, legacyEncodedId, "dev-1217-legacy-encoded-r1-end");
+        yield* completeActive(a, parent, "dev-1217-upgrade-parent-r5-end");
+
+        yield* startParentRun("dev-1217-upgrade-parent-r6", "Follow up legacy encoded child");
+        const sendLegacyEncoded = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: legacyEncodedId,
+          message: "Follow up legacy encoded ID",
+          mode: "auto",
+          clientRequestId: "dev-1217-send-legacy-encoded",
+        });
+        expect(sendLegacyEncoded.isError, json(sendLegacyEncoded.content)).not.toBe(true);
+        const legacyEncodedEffects = yield* bSql<{
           effect_id: string;
-        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${normalSibTarget} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
-        yield* b.authority.checkEffect(normalSibEffects[0]!.effect_id, normalSibTarget);
-        yield* activate(b, normalSibTarget);
-        expect((yield* nativeCall(b, normalSibTarget, "device_list", {})).isError).not.toBe(true);
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${legacyEncodedId} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
+        yield* b.authority.checkEffect(legacyEncodedEffects[0]!.effect_id, legacyEncodedId);
+        yield* activate(b, legacyEncodedId);
+        expect((yield* nativeCall(b, legacyEncodedId, "device_list", {})).isError).not.toBe(true);
+        const openedLegacyEncoded = yield* nativeCall(b, legacyEncodedId, "device_open", {
+          deviceId: "fixture-device382",
+          platform: "android",
+          clientRequestId: "dev-1217-open-legacy-encoded",
+        });
+        expect(openedLegacyEncoded.isError, json(openedLegacyEncoded.content)).not.toBe(true);
+
+        // Once confirmed to legacyEncodedId, the unused hashed ID MUST be rejected.
+        const sendHashedWrong = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: hashedLegacyTarget,
+          message: "Send to hashed thread instead of confirmed legacy ID",
+          mode: "auto",
+          clientRequestId: "dev-1217-send-hashed-wrong",
+        });
+        expect(sendHashedWrong.isError, json(sendHashedWrong.content)).not.toBe(true);
+        const hashedSendEnvelope = (
+          JSON.parse(
+            (yield* aSql<{
+              record_json: string;
+            }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`)[0]!
+              .record_json,
+          ) as { envelope: typeof attachCreation.envelope }
+        ).envelope;
+        expect(
+          (yield* a.authority.process(b.environmentId, generation, {
+            id: "dev-1217-hashed-rejected-once-legacy-confirmed",
+            body: {
+              type: "validate",
+              envelope: legacyEncodedCreation.envelope,
+              supersededBy: hashedSendEnvelope,
+            },
+          })).result.ok,
+        ).toBe(false);
       }),
     ).pipe(
       Effect.provide(

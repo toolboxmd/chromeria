@@ -575,7 +575,12 @@ const make = Effect.gen(function* () {
   yield* sql`CREATE TABLE IF NOT EXISTS peer_legacy_authority (thread_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, ceiling_json TEXT NOT NULL)`;
   yield* sql`CREATE TABLE IF NOT EXISTS peer_thread_authority (thread_id TEXT PRIMARY KEY, record_id TEXT NOT NULL)`;
   yield* sql`CREATE TABLE IF NOT EXISTS peer_return_pairs (task_id TEXT PRIMARY KEY, record_id TEXT NOT NULL, pair_json TEXT NOT NULL)`;
-  yield* sql`CREATE TABLE IF NOT EXISTS peer_record_targets (record_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL)`;
+  yield* sql`CREATE TABLE IF NOT EXISTS peer_record_targets (record_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, legacy_thread_id TEXT, confirmed INTEGER NOT NULL DEFAULT 1)`;
+  const targetColumns = yield* sql<{ name: string }>`PRAGMA table_info(peer_record_targets)`;
+  if (!targetColumns.some((column) => column.name === "legacy_thread_id"))
+    yield* sql`ALTER TABLE peer_record_targets ADD COLUMN legacy_thread_id TEXT`;
+  if (!targetColumns.some((column) => column.name === "confirmed"))
+    yield* sql`ALTER TABLE peer_record_targets ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 1`;
   const controlSchema = `CREATE TABLE IF NOT EXISTS peer_control_frames (cursor INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, frame_json TEXT NOT NULL, answer_json TEXT)`;
   yield* sql.unsafe(controlSchema);
   const schema = yield* sql<{
@@ -1185,21 +1190,70 @@ const make = Effect.gen(function* () {
     (task.result !== null &&
       ((task.remoteChild?.stop !== undefined && task.remoteChild.stop.state !== "refused") ||
         ((task.remoteChild?.stopCount ?? 0) > 0 && task.remoteChild?.stop?.state !== "refused")));
-  const targetThreadFor = Effect.fn("PeerAuthority.targetThreadFor")(function* (recordId: string) {
+  const deterministicLaunchThreadIds = (namespace: string, scopedKey: string) => {
+    const hashed = ThreadId.make(`mcp:launch:${requestDigest([namespace, scopedKey])}`);
+    let legacy: ThreadId | null = null;
+    try {
+      legacy = ThreadId.make(
+        `mcp:launch:${encodeURIComponent(namespace)}:${encodeURIComponent(scopedKey)}`,
+      );
+    } catch {
+      legacy = null;
+    }
+    return { hashed, legacy };
+  };
+  const targetBindingFor = Effect.fn("PeerAuthority.targetBindingFor")(function* (
+    recordId: string,
+  ) {
     const rows = yield* sql<{
       thread_id: ThreadId;
-    }>`SELECT thread_id FROM peer_record_targets WHERE record_id = ${recordId}`.pipe(
+      legacy_thread_id: ThreadId | null;
+      confirmed: number;
+    }>`SELECT thread_id, legacy_thread_id, confirmed FROM peer_record_targets WHERE record_id = ${recordId}`.pipe(
       Effect.mapError(unavailable),
     );
-    return rows[0]?.thread_id;
+    const row = rows[0];
+    return row === undefined
+      ? undefined
+      : {
+          threadId: row.thread_id,
+          legacyThreadId: row.legacy_thread_id,
+          confirmed: row.confirmed !== 0,
+        };
+  });
+  const targetThreadFor = Effect.fn("PeerAuthority.targetThreadFor")(function* (recordId: string) {
+    const binding = yield* targetBindingFor(recordId);
+    return binding?.confirmed ? binding.threadId : undefined;
+  });
+  const confirmRecoveredTarget = Effect.fn("PeerAuthority.confirmRecoveredTarget")(function* (
+    recordId: string,
+    target: ThreadId,
+  ) {
+    yield* sql`INSERT INTO peer_record_targets (record_id, thread_id, legacy_thread_id, confirmed) VALUES (${recordId}, ${target}, NULL, 1) ON CONFLICT DO NOTHING`.pipe(
+      Effect.mapError(unavailable),
+    );
+    const stored = yield* targetBindingFor(recordId);
+    return stored !== undefined && stored.confirmed && stored.threadId === target;
   });
   const matchesLaunchedChild = Effect.fn("PeerAuthority.matchesLaunchedChild")(function* (
     record: Authority,
     replacementTarget: ThreadId,
   ) {
     if (record.tool !== "t3_thread_launch" || record.pair !== undefined) return false;
-    const bound = yield* targetThreadFor(record.id);
-    if (bound !== undefined) return bound === replacementTarget;
+    const bound = yield* targetBindingFor(record.id);
+    if (bound !== undefined) {
+      if (bound.confirmed) return bound.threadId === replacementTarget;
+      if (bound.threadId === replacementTarget || bound.legacyThreadId === replacementTarget) {
+        yield* sql`UPDATE peer_record_targets SET thread_id = ${replacementTarget}, legacy_thread_id = NULL, confirmed = 1 WHERE record_id = ${record.id} AND confirmed = 0`.pipe(
+          Effect.mapError(unavailable),
+        );
+        const confirmed = yield* targetBindingFor(record.id);
+        return (
+          confirmed !== undefined && confirmed.confirmed && confirmed.threadId === replacementTarget
+        );
+      }
+      return false;
+    }
 
     // Pre-upgrade plain launch without a peer_record_targets row: reject immediately if
     // replacementTarget is already owned by a delegated pair.
@@ -1215,7 +1269,8 @@ const make = Effect.gen(function* () {
     const existingBindings = yield* sql<{
       record_id: string;
       record_json: string;
-    }>`SELECT t.record_id, r.record_json FROM peer_record_targets t JOIN peer_authority_records r ON r.id = t.record_id WHERE t.thread_id = ${replacementTarget} AND json_extract(r.record_json, '$.tool') = 't3_thread_launch' AND t.record_id != ${record.id}`.pipe(
+      confirmed: number;
+    }>`SELECT t.record_id, r.record_json, t.confirmed FROM peer_record_targets t JOIN peer_authority_records r ON r.id = t.record_id WHERE (t.thread_id = ${replacementTarget} OR (t.confirmed = 0 AND t.legacy_thread_id = ${replacementTarget})) AND json_extract(r.record_json, '$.tool') = 't3_thread_launch' AND t.record_id != ${record.id}`.pipe(
       Effect.mapError(unavailable),
     );
     let hasSameOwnerBoundTarget = false;
@@ -1235,10 +1290,19 @@ const make = Effect.gen(function* () {
       )
         return false;
       if (other.envelope.digest === record.envelope.digest) {
-        yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${replacementTarget}) ON CONFLICT DO NOTHING`.pipe(
-          Effect.mapError(unavailable),
-        );
-        return true;
+        if (row.confirmed === 0) {
+          yield* sql`UPDATE peer_record_targets SET thread_id = ${replacementTarget}, legacy_thread_id = NULL, confirmed = 1 WHERE record_id = ${row.record_id} AND confirmed = 0`.pipe(
+            Effect.mapError(unavailable),
+          );
+          const confirmedOther = yield* targetBindingFor(row.record_id);
+          if (
+            confirmedOther === undefined ||
+            !confirmedOther.confirmed ||
+            confirmedOther.threadId !== replacementTarget
+          )
+            return false;
+        }
+        return yield* confirmRecoveredTarget(record.id, replacementTarget);
       }
       hasSameOwnerBoundTarget = true;
     }
@@ -1270,7 +1334,6 @@ const make = Effect.gen(function* () {
         ? ownerGeneration.slice(0, -(record.peer.generation.length + 1))
         : undefined;
     const keylessCandidates = new Set<string>();
-    const claimedDigestsForOtherTargets = new Set<string>();
     const transformedAttachmentCandidates: Array<{
       readonly clientRequestId: string;
       readonly decodedDigest: string;
@@ -1334,8 +1397,12 @@ const make = Effect.gen(function* () {
         const scopedKey = `fwd:${Hex.encode(
           yield* digest.digest(Digest.sha256, scopedBytes).pipe(Effect.orDie),
         )}`;
-        const expected = `mcp:launch:${requestDigest([namespace, scopedKey])}`;
-        if (outputThreadId !== undefined && outputThreadId !== expected) continue;
+        const expected = deterministicLaunchThreadIds(namespace, scopedKey);
+        const matchesExpected =
+          replacementTarget === expected.hashed ||
+          (expected.legacy !== null && replacementTarget === expected.legacy);
+        if (!matchesExpected) continue;
+        if (outputThreadId !== undefined && outputThreadId !== replacementTarget) continue;
         const encodedOption = encodeLegacyLaunchParams(decoded);
         if (Option.isNone(encodedOption)) continue;
         const encoded = encodedOption.value;
@@ -1368,19 +1435,6 @@ const make = Effect.gen(function* () {
         );
         const decodedDigest = requestInputDigest(decoded);
         const encodedDigest = requestInputDigest(encoded);
-        if (expected !== replacementTarget) {
-          if (
-            yield* verifyReceiptAndDestination(
-              decoded.clientRequestId,
-              decodedDigest,
-              encodedDigest,
-            )
-          ) {
-            for (const candidateDigest of candidateDigests)
-              claimedDigestsForOtherTargets.add(candidateDigest);
-          }
-          continue;
-        }
         if (candidateDigests.includes(record.envelope.digest)) {
           if (
             !(yield* verifyReceiptAndDestination(
@@ -1390,10 +1444,7 @@ const make = Effect.gen(function* () {
             ))
           )
             continue;
-          yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${replacementTarget}) ON CONFLICT DO NOTHING`.pipe(
-            Effect.mapError(unavailable),
-          );
-          return true;
+          return yield* confirmRecoveredTarget(record.id, replacementTarget);
         }
         // Source-owned attachments are rewritten from source attachment IDs to destination upload IDs
         // during forwarding, so envelope.digest reflects the transferred destination IDs while
@@ -1428,114 +1479,71 @@ const make = Effect.gen(function* () {
       }
     }
 
-    // Path 1b: Pre-upgrade keyed launch whose source-owned attachments were transferred to destination
-    // upload IDs before prepare. Authenticated by mcp_request_receipts + mcp_request_destinations +
-    // attachment_transfers, and isolated to the unique unclaimed unbound launch record in this run.
+    if (hasSameOwnerBoundTarget) return false;
+    // Both non-digest fallback paths require this run to have had ONLY ONE launch record to this
+    // peer/generation in total (bound or unbound) so a sibling can never inherit another's receipt.
+    const totalLaunchesInRun = yield* sql<{
+      id: string;
+    }>`SELECT r.id FROM peer_authority_records r WHERE json_extract(r.record_json, '$.sessionId') IS NULL AND json_extract(r.record_json, '$.pair') IS NULL AND json_extract(r.record_json, '$.tool') = 't3_thread_launch' AND json_extract(r.record_json, '$.localThreadId') = ${record.localThreadId} AND json_extract(r.record_json, '$.originRunId') = ${record.originRunId} AND json_extract(r.record_json, '$.peer.environmentId') = ${record.peer.environmentId} AND json_extract(r.record_json, '$.peer.generation') = ${record.peer.generation}`.pipe(
+      Effect.mapError(unavailable),
+    );
+    if (totalLaunchesInRun.length !== 1 || totalLaunchesInRun[0]?.id !== record.id) return false;
+
     if (
       transformedAttachmentCandidates.length > 0 &&
       namespace !== undefined &&
       expectedReceiptGeneration !== undefined &&
       hasReceipts &&
-      hasTransfers &&
-      !claimedDigestsForOtherTargets.has(record.envelope.digest)
+      hasTransfers
     ) {
-      const unboundRows = yield* sql<{
-        id: string;
-        record_json: string;
-      }>`SELECT r.id, r.record_json FROM peer_authority_records r LEFT JOIN peer_record_targets t ON t.record_id = r.id WHERE t.record_id IS NULL AND json_extract(r.record_json, '$.sessionId') IS NULL AND json_extract(r.record_json, '$.pair') IS NULL AND json_extract(r.record_json, '$.tool') = 't3_thread_launch' AND json_extract(r.record_json, '$.localThreadId') = ${record.localThreadId} AND json_extract(r.record_json, '$.originRunId') = ${record.originRunId} AND json_extract(r.record_json, '$.peer.environmentId') = ${record.peer.environmentId} AND json_extract(r.record_json, '$.peer.generation') = ${record.peer.generation}`.pipe(
-        Effect.mapError(unavailable),
-      );
-      const remainingUnbound: string[] = [];
-      for (const unboundRow of unboundRows) {
-        const parsedUnbound = yield* decodeAuthority(unboundRow.record_json).pipe(
-          Effect.mapError(unavailable),
-        );
+      for (const candidate of transformedAttachmentCandidates) {
         if (
-          "envelope" in parsedUnbound &&
-          claimedDigestsForOtherTargets.has(parsedUnbound.envelope.digest)
+          !(yield* verifyReceiptAndDestination(
+            candidate.clientRequestId,
+            candidate.decodedDigest,
+            candidate.encodedDigest,
+          ))
         )
           continue;
-        remainingUnbound.push(unboundRow.id);
-      }
-      if (remainingUnbound.length === 1 && remainingUnbound[0] === record.id) {
-        for (const candidate of transformedAttachmentCandidates) {
-          if (
-            !(yield* verifyReceiptAndDestination(
-              candidate.clientRequestId,
-              candidate.decodedDigest,
-              candidate.encodedDigest,
-            ))
-          )
-            continue;
-          const consumer = `peer-request:${requestDigest([
-            namespace,
-            "t3_thread_launch",
-            candidate.clientRequestId,
-          ])}`;
-          const destination = `peer:${record.peer.environmentId}`;
-          const attachmentOwner = requestDigest(namespace);
-          let allTransferred = true;
-          for (const attachment of candidate.sourceAttachments) {
-            const manifest = json({
-              type: attachment.type,
-              name: attachment.name,
-              mimeType: attachment.mimeType.toLowerCase(),
-              sizeBytes: attachment.sizeBytes,
-            });
-            const binding = requestDigest([
-              attachmentOwner,
-              expectedReceiptGeneration,
-              destination,
-              attachment.id,
-              manifest,
-            ]);
-            const transferred = yield* sql<{
-              attachment_id: string;
-            }>`SELECT attachment_id FROM attachment_transfers WHERE consumer = ${consumer} AND attachment_id = ${attachment.id} AND binding = ${binding} LIMIT 1`.pipe(
-              Effect.mapError(unavailable),
-            );
-            if (transferred.length !== 1) {
-              allTransferred = false;
-              break;
-            }
-          }
-          if (!allTransferred) continue;
-          yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${replacementTarget}) ON CONFLICT DO NOTHING`.pipe(
+        const consumer = `peer-request:${requestDigest([
+          namespace,
+          "t3_thread_launch",
+          candidate.clientRequestId,
+        ])}`;
+        const destination = `peer:${record.peer.environmentId}`;
+        const attachmentOwner = requestDigest(namespace);
+        let allTransferred = true;
+        for (const attachment of candidate.sourceAttachments) {
+          const manifest = json({
+            type: attachment.type,
+            name: attachment.name,
+            mimeType: attachment.mimeType.toLowerCase(),
+            sizeBytes: attachment.sizeBytes,
+          });
+          const binding = requestDigest([
+            attachmentOwner,
+            expectedReceiptGeneration,
+            destination,
+            attachment.id,
+            manifest,
+          ]);
+          const transferred = yield* sql<{
+            attachment_id: string;
+          }>`SELECT attachment_id FROM attachment_transfers WHERE consumer = ${consumer} AND attachment_id = ${attachment.id} AND binding = ${binding} LIMIT 1`.pipe(
             Effect.mapError(unavailable),
           );
-          return true;
+          if (transferred.length !== 1) {
+            allTransferred = false;
+            break;
+          }
         }
+        if (!allTransferred) continue;
+        return yield* confirmRecoveredTarget(record.id, replacementTarget);
       }
     }
 
-    if (hasSameOwnerBoundTarget || !keylessCandidates.has(replacementTarget)) return false;
-    const unboundInRun = yield* sql<{
-      id: string;
-    }>`SELECT r.id FROM peer_authority_records r LEFT JOIN peer_record_targets t ON t.record_id = r.id WHERE t.record_id IS NULL AND json_extract(r.record_json, '$.sessionId') IS NULL AND json_extract(r.record_json, '$.pair') IS NULL AND json_extract(r.record_json, '$.tool') = 't3_thread_launch' AND json_extract(r.record_json, '$.localThreadId') = ${record.localThreadId} AND json_extract(r.record_json, '$.originRunId') = ${record.originRunId} AND json_extract(r.record_json, '$.peer.environmentId') = ${record.peer.environmentId} AND json_extract(r.record_json, '$.peer.generation') = ${record.peer.generation}`.pipe(
-      Effect.mapError(unavailable),
-    );
-    if (unboundInRun.length !== 1 || unboundInRun[0]?.id !== record.id) return false;
-    const remaining: string[] = [];
-    for (const candidate of keylessCandidates) {
-      const boundElsewhere = yield* sql<{
-        record_id: string;
-      }>`SELECT t.record_id FROM peer_record_targets t JOIN peer_authority_records r ON r.id = t.record_id WHERE t.thread_id = ${candidate} AND json_extract(r.record_json, '$.tool') = 't3_thread_launch' AND t.record_id != ${record.id} LIMIT 1`.pipe(
-        Effect.mapError(unavailable),
-      );
-      if (boundElsewhere.length > 0) continue;
-      const pairedElsewhere = yield* sql<{
-        task_id: string;
-      }>`SELECT task_id FROM peer_return_pairs WHERE json_extract(pair_json, '$.childEnvironmentId') = ${record.peer.environmentId} AND json_extract(pair_json, '$.childThreadId') = ${candidate} LIMIT 1`.pipe(
-        Effect.mapError(unavailable),
-      );
-      if (pairedElsewhere.length > 0) continue;
-      remaining.push(candidate);
-    }
-    if (remaining.length !== 1 || remaining[0] !== replacementTarget) return false;
-    yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${replacementTarget}) ON CONFLICT DO NOTHING`.pipe(
-      Effect.mapError(unavailable),
-    );
-    return true;
+    if (keylessCandidates.size !== 1 || !keylessCandidates.has(replacementTarget)) return false;
+    return yield* confirmRecoveredTarget(record.id, replacementTarget);
   });
   const assertPinnedOwnerRun = Effect.fn("PeerAuthority.assertPinnedOwnerRun")(function* (
     threadId: ThreadId,
@@ -2587,7 +2595,7 @@ const make = Effect.gen(function* () {
         typeof (args as { readonly threadId?: unknown }).threadId === "string"
       ) {
         const targetThreadId = (args as { readonly threadId: string }).threadId;
-        yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${targetThreadId}) ON CONFLICT DO NOTHING`.pipe(
+        yield* sql`INSERT INTO peer_record_targets (record_id, thread_id, legacy_thread_id, confirmed) VALUES (${record.id}, ${targetThreadId}, NULL, 1) ON CONFLICT DO NOTHING`.pipe(
           Effect.mapError(unavailable),
         );
       } else if (
@@ -2598,13 +2606,13 @@ const make = Effect.gen(function* () {
         "clientRequestId" in args &&
         typeof (args as { readonly clientRequestId?: unknown }).clientRequestId === "string"
       ) {
-        // Deterministic launch threadId matches McpRequestReceipts.launchCommandId on the destination,
-        // binding the child before dispatch so a lost launch reply retains exact child matching.
-        const deterministicThreadId = `mcp:launch:${requestDigest([
+        // Record both deterministic IDs McpRequestReceipts.launchCommandId can return (hashed and
+        // legacy encoded) as unconfirmed until the reply or verified follow-up confirms one.
+        const { hashed, legacy } = deterministicLaunchThreadIds(
           envelope.requestOwner.namespace,
           (args as { readonly clientRequestId: string }).clientRequestId,
-        ])}`;
-        yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${deterministicThreadId}) ON CONFLICT DO NOTHING`.pipe(
+        );
+        yield* sql`INSERT INTO peer_record_targets (record_id, thread_id, legacy_thread_id, confirmed) VALUES (${record.id}, ${hashed}, ${legacy}, 0) ON CONFLICT DO NOTHING`.pipe(
           Effect.mapError(unavailable),
         );
       }
@@ -2960,11 +2968,21 @@ const make = Effect.gen(function* () {
       json(record.envelope) !== json(envelope)
     )
       return yield* denied("The launched child target does not match its originating launch.");
-    yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${threadId}) ON CONFLICT DO NOTHING`.pipe(
-      Effect.mapError(unavailable),
-    );
-    const stored = yield* targetThreadFor(record.id);
-    if (stored !== threadId)
+    const existing = yield* targetBindingFor(record.id);
+    if (existing === undefined) {
+      yield* sql`INSERT INTO peer_record_targets (record_id, thread_id, legacy_thread_id, confirmed) VALUES (${record.id}, ${threadId}, NULL, 1) ON CONFLICT DO NOTHING`.pipe(
+        Effect.mapError(unavailable),
+      );
+    } else if (
+      !existing.confirmed &&
+      (existing.threadId === threadId || existing.legacyThreadId === threadId)
+    ) {
+      yield* sql`UPDATE peer_record_targets SET thread_id = ${threadId}, legacy_thread_id = NULL, confirmed = 1 WHERE record_id = ${record.id} AND confirmed = 0`.pipe(
+        Effect.mapError(unavailable),
+      );
+    }
+    const stored = yield* targetBindingFor(record.id);
+    if (stored === undefined || !stored.confirmed || stored.threadId !== threadId)
       return yield* denied("The originating launch is already bound to another child thread.");
   });
   const validateReturn: (record: ExecutionRecord) => Effect.Effect<void, OrchestratorMcpFailure> =
