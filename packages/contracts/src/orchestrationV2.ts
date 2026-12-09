@@ -4508,6 +4508,7 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("delegated_task.request"),
     purposeIntent: Schema.optional(PurposeIntent),
+    requirePurposeReference: Schema.optional(Schema.Boolean),
     bare: Schema.optional(ThreadBare),
     tools: Schema.optional(ThreadTools),
     projectId: Schema.optional(ProjectId),

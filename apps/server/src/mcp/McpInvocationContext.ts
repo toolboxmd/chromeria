@@ -480,6 +480,40 @@ export const callingRunIdForShell = (
 };
 
 /**
+ * Whether `hasConflictingBackgroundSubagent` needs `turnItems` to resolve a pending subagent
+ * task that lacks both `task.runId` and a matching entry in `subagents`. Avoids scanning full
+ * turn-item history on the common path where no such pending subagent exists.
+ */
+export const needsTurnItemsForSubagentConflict = (
+  providerInstanceId: ProviderInstanceId | undefined,
+  records: {
+    readonly providerThreads?: ReadonlyArray<
+      Pick<OrchestrationV2ProviderThread, "providerInstanceId" | "pendingBackgroundTasks">
+    >;
+    readonly subagents?: ReadonlyArray<
+      Pick<OrchestrationV2Subagent, "id" | "runId" | "nativeTaskRef">
+    >;
+  },
+): boolean =>
+  (records.providerThreads ?? []).some(
+    (pt) =>
+      pt.providerInstanceId === providerInstanceId &&
+      (pt.pendingBackgroundTasks ?? []).some(
+        (task) =>
+          task.kind === "subagent" &&
+          task.runId === undefined &&
+          !(records.subagents ?? []).some(
+            (entry) =>
+              String(entry.id) === task.taskId ||
+              entry.nativeTaskRef?.nativeId === task.taskId ||
+              (task.nativeItemId !== undefined &&
+                (String(entry.id) === task.nativeItemId ||
+                  entry.nativeTaskRef?.nativeId === task.nativeItemId)),
+          ),
+      ),
+  );
+
+/**
  * Whether any live background subagent on this provider instance belongs to a run other than
  * `expectedRunId` (or an unknown run). Reads raw provider-thread rosters and active native
  * subagents rather than the shell projection, which hides pending background work while a

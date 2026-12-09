@@ -369,13 +369,8 @@ const make = Effect.gen(function* () {
   const delegateGroup: RemoteDelegation["Service"]["delegateGroup"] = Effect.fn(
     "RemoteDelegation.delegateGroup",
   )(function* (scope, input, group) {
-    const parent = yield* threads
-      .getThreadRecords(scope.thread.threadId, [
-        "runs",
-        "providerThreads",
-        "subagents",
-        "turnItems",
-      ])
+    const parentBase = yield* threads
+      .getThreadRecords(scope.thread.threadId, ["runs", "providerThreads", "subagents"])
       .pipe(
         Effect.mapError(
           () =>
@@ -385,8 +380,28 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
+    const parent = McpInvocationContext.needsTurnItemsForSubagentConflict(
+      scope.thread.providerInstanceId,
+      parentBase,
+    )
+      ? {
+          ...parentBase,
+          turnItems: (yield* threads.getThreadRecords(scope.thread.threadId, ["turnItems"]).pipe(
+            Effect.mapError(
+              () =>
+                new OrchestratorMcpFailure({
+                  code: "thread_not_found",
+                  message: "The calling thread was not found.",
+                }),
+            ),
+          )).turnItems,
+        }
+      : parentBase;
     let parentRun = parent.runs
-      .filter(ThreadManagement.isActiveRun)
+      .filter(
+        (run) =>
+          run.status === "preparing" || run.status === "starting" || run.status === "running",
+      )
       .toSorted((left, right) => right.ordinal - left.ordinal)[0];
     if (parentRun === undefined) {
       const shell = yield* threads.getThreadShell(scope.thread.threadId).pipe(
@@ -398,14 +413,38 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-      const bgRunId = McpInvocationContext.callingRunIdForShell(
+      let bgRunId = McpInvocationContext.callingRunIdForShell(
         shell,
         scope.thread.providerInstanceId,
         parent,
       );
-      if (bgRunId !== null) {
-        parentRun = parent.runs.find((run) => run.id === bgRunId);
+      if (
+        bgRunId === null &&
+        !("turnItems" in parent) &&
+        McpInvocationContext.isLiveCallerShell(shell, scope.thread.providerInstanceId)
+      ) {
+        const { turnItems } = yield* threads
+          .getThreadRecords(scope.thread.threadId, ["turnItems"])
+          .pipe(
+            Effect.mapError(
+              () =>
+                new OrchestratorMcpFailure({
+                  code: "thread_not_found",
+                  message: "The calling thread was not found.",
+                }),
+            ),
+          );
+        bgRunId = McpInvocationContext.callingRunIdForShell(
+          shell,
+          scope.thread.providerInstanceId,
+          { ...parent, turnItems },
+        );
       }
+      parentRun =
+        (bgRunId === null ? undefined : parent.runs.find((run) => run.id === bgRunId)) ??
+        parent.runs
+          .filter(ThreadManagement.isActiveRun)
+          .toSorted((left, right) => right.ordinal - left.ordinal)[0];
     }
     if (
       parentRun === undefined ||
@@ -596,13 +635,8 @@ const make = Effect.gen(function* () {
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
     function* (scope, input) {
-      const parent = yield* threads
-        .getThreadRecords(scope.thread.threadId, [
-          "runs",
-          "providerThreads",
-          "subagents",
-          "turnItems",
-        ])
+      const parentBase = yield* threads
+        .getThreadRecords(scope.thread.threadId, ["runs", "providerThreads", "subagents"])
         .pipe(
           Effect.mapError(
             () =>
@@ -612,8 +646,28 @@ const make = Effect.gen(function* () {
               }),
           ),
         );
+      const parent = McpInvocationContext.needsTurnItemsForSubagentConflict(
+        scope.thread.providerInstanceId,
+        parentBase,
+      )
+        ? {
+            ...parentBase,
+            turnItems: (yield* threads.getThreadRecords(scope.thread.threadId, ["turnItems"]).pipe(
+              Effect.mapError(
+                () =>
+                  new OrchestratorMcpFailure({
+                    code: "thread_not_found",
+                    message: "The calling thread was not found.",
+                  }),
+              ),
+            )).turnItems,
+          }
+        : parentBase;
       let parentRun = parent.runs
-        .filter(ThreadManagement.isActiveRun)
+        .filter(
+          (run) =>
+            run.status === "preparing" || run.status === "starting" || run.status === "running",
+        )
         .toSorted((left, right) => right.ordinal - left.ordinal)[0];
       if (parentRun === undefined) {
         const shell = yield* threads.getThreadShell(scope.thread.threadId).pipe(
@@ -625,14 +679,38 @@ const make = Effect.gen(function* () {
               }),
           ),
         );
-        const bgRunId = McpInvocationContext.callingRunIdForShell(
+        let bgRunId = McpInvocationContext.callingRunIdForShell(
           shell,
           scope.thread.providerInstanceId,
           parent,
         );
-        if (bgRunId !== null) {
-          parentRun = parent.runs.find((run) => run.id === bgRunId);
+        if (
+          bgRunId === null &&
+          !("turnItems" in parent) &&
+          McpInvocationContext.isLiveCallerShell(shell, scope.thread.providerInstanceId)
+        ) {
+          const { turnItems } = yield* threads
+            .getThreadRecords(scope.thread.threadId, ["turnItems"])
+            .pipe(
+              Effect.mapError(
+                () =>
+                  new OrchestratorMcpFailure({
+                    code: "thread_not_found",
+                    message: "The calling thread was not found.",
+                  }),
+              ),
+            );
+          bgRunId = McpInvocationContext.callingRunIdForShell(
+            shell,
+            scope.thread.providerInstanceId,
+            { ...parent, turnItems },
+          );
         }
+        parentRun =
+          (bgRunId === null ? undefined : parent.runs.find((run) => run.id === bgRunId)) ??
+          parent.runs
+            .filter(ThreadManagement.isActiveRun)
+            .toSorted((left, right) => right.ordinal - left.ordinal)[0];
       }
       if (
         parentRun === undefined ||

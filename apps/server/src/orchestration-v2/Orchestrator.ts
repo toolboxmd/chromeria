@@ -5,6 +5,7 @@ import { ForkCommandInterceptor } from "../fork/ForkCommandInterceptor.ts";
 import {
   callingRunIdForShell,
   hasConflictingBackgroundSubagent,
+  needsTurnItemsForSubagentConflict,
 } from "../mcp/McpInvocationContext.ts";
 import * as ExecutionPurpose from "./ExecutionPurpose.ts";
 import {
@@ -12273,18 +12274,63 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
-      const parentBackgroundRecords = yield* projectionStore
-        .getThreadRecords(command.parentThreadId, ["providerThreads", "subagents", "turnItems"])
-        .pipe(
+      const hasProviderPendingSubagent = parentProjection.providerThreads.some(
+        (pt) =>
+          pt.providerInstanceId === parentRun.providerInstanceId &&
+          (pt.pendingBackgroundTasks ?? []).some((task) => task.kind === "subagent"),
+      );
+      let conflictingBackgroundSubagent = false;
+      if (hasProviderPendingSubagent) {
+        const baseBackgroundRecords = {
+          providerThreads: parentProjection.providerThreads,
+          subagents: (yield* projectionStore
+            .getThreadRecords(command.parentThreadId, ["subagents"])
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+              ),
+            )).subagents,
+        };
+        const parentBackgroundRecords = needsTurnItemsForSubagentConflict(
+          parentRun.providerInstanceId,
+          baseBackgroundRecords,
+        )
+          ? {
+              ...baseBackgroundRecords,
+              turnItems: (yield* projectionStore
+                .getThreadRecords(command.parentThreadId, ["turnItems"])
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+                  ),
+                )).turnItems,
+            }
+          : baseBackgroundRecords;
+        conflictingBackgroundSubagent = hasConflictingBackgroundSubagent(
+          parentRun.providerInstanceId,
+          parentRun.id,
+          parentBackgroundRecords,
+        );
+      } else {
+        const conflictingNativeRows = yield* forkSql`
+          SELECT 1
+          FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ${command.parentThreadId}
+            AND status IN ('pending', 'running', 'waiting')
+            AND origin = 'provider_native'
+            AND provider_instance_id = ${parentRun.providerInstanceId}
+            AND (run_id IS NULL OR run_id != ${parentRun.id})
+          LIMIT 1
+        `.pipe(
           Effect.mapError(
             (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
           ),
         );
-      const effectivePurposeParentRun = hasConflictingBackgroundSubagent(
-        parentRun.providerInstanceId,
-        parentRun.id,
-        parentBackgroundRecords,
-      )
+        conflictingBackgroundSubagent = conflictingNativeRows.length > 0;
+      }
+      const effectivePurposeParentRun = conflictingBackgroundSubagent
         ? {
             id: parentRun.id,
             purpose: {
@@ -12299,6 +12345,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         selection: parentProjection.thread.purposeSelection,
         parentThreadId: command.parentThreadId,
         parentRun: effectivePurposeParentRun,
+        requireReference: command.requirePurposeReference === true,
       }).pipe(mapDispatchError(command));
       const now = command.createdAt ?? (yield* DateTime.now);
       const idSeed = { commandId: member?.idSeed ?? command.commandId };
@@ -12917,7 +12964,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       parentRun === undefined ||
       (followsUp
         ? parentRun.id !== followUpOwnerRun(parentProjection.runs)?.id
-        : !isActiveRun(parentRun)) ||
+        : !isActiveRun(parentRun) && !(yield* backgroundSubagentOutlivesRun(parentRun))) ||
       parentRun.rootNodeId === null
     ) {
       return yield* new OrchestratorDispatchError({
@@ -12933,13 +12980,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Parent run ${command.parentRunId} is stopping.`,
       });
     }
-    const remoteParentBackgroundRecords = yield* projectionStore
-      .getThreadRecords(command.parentThreadId, ["providerThreads", "subagents", "turnItems"])
+    const baseRemoteBackgroundRecords = yield* projectionStore
+      .getThreadRecords(command.parentThreadId, ["providerThreads", "subagents"])
       .pipe(
         Effect.mapError(
           (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
         ),
       );
+    const remoteParentBackgroundRecords = needsTurnItemsForSubagentConflict(
+      parentRun.providerInstanceId,
+      baseRemoteBackgroundRecords,
+    )
+      ? {
+          ...baseRemoteBackgroundRecords,
+          turnItems: (yield* projectionStore
+            .getThreadRecords(command.parentThreadId, ["turnItems"])
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+              ),
+            )).turnItems,
+        }
+      : baseRemoteBackgroundRecords;
     const effectiveRemotePurposeParentRun = hasConflictingBackgroundSubagent(
       parentRun.providerInstanceId,
       parentRun.id,

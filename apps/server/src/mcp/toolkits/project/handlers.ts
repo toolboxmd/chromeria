@@ -526,14 +526,20 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 caller !== undefined &&
                 callerRunId !== null
               ) {
-                const callerRecords = yield* context.threads
-                  .getThreadRecords(caller.id, [
-                    "runs",
-                    "providerThreads",
-                    "subagents",
-                    "turnItems",
-                  ])
+                const baseCallerRecords = yield* context.threads
+                  .getThreadRecords(caller.id, ["runs", "providerThreads", "subagents"])
                   .pipe(Effect.mapError(unavailable));
+                const callerRecords = McpInvocationContext.needsTurnItemsForSubagentConflict(
+                  scope.thread?.providerInstanceId,
+                  baseCallerRecords,
+                )
+                  ? {
+                      ...baseCallerRecords,
+                      turnItems: (yield* context.threads
+                        .getThreadRecords(caller.id, ["turnItems"])
+                        .pipe(Effect.mapError(unavailable))).turnItems,
+                    }
+                  : baseCallerRecords;
                 const callerRun = callerRecords.runs.find((run) => run.id === callerRunId);
                 callerSingle =
                   callerRun !== undefined &&

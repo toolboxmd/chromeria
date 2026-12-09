@@ -510,13 +510,33 @@ const make = Effect.gen(function* () {
                   if (scope.thread === undefined || caller.caller === undefined) {
                     return undefined;
                   }
-                  const records = yield* threads.getThreadRecords(scope.thread.threadId, [
+                  const baseRecords = yield* threads.getThreadRecords(scope.thread.threadId, [
                     "runs",
                     "providerThreads",
                     "subagents",
-                    "turnItems",
                   ]);
-                  let activeRunId = McpInvocationContext.callingRunIdForShell(
+                  const records =
+                    McpInvocationContext.needsTurnItemsForSubagentConflict(
+                      scope.thread.providerInstanceId,
+                      baseRecords,
+                    ) ||
+                    (McpInvocationContext.callingRunIdForShell(
+                      caller.caller,
+                      scope.thread.providerInstanceId,
+                      baseRecords,
+                    ) === null &&
+                      McpInvocationContext.isLiveCallerShell(
+                        caller.caller,
+                        scope.thread.providerInstanceId,
+                      ))
+                      ? {
+                          ...baseRecords,
+                          turnItems: (yield* threads.getThreadRecords(scope.thread.threadId, [
+                            "turnItems",
+                          ])).turnItems,
+                        }
+                      : baseRecords;
+                  const activeRunId = McpInvocationContext.callingRunIdForShell(
                     caller.caller,
                     scope.thread.providerInstanceId,
                     records,

@@ -186,6 +186,7 @@ import {
   hasConflictingBackgroundSubagent,
   isLiveCallerShell,
   intersectModes,
+  needsTurnItemsForSubagentConflict,
   type McpInvocationScope,
   type McpThreadInvocationScope,
   requireThreadScope,
@@ -1854,11 +1855,13 @@ const make = Effect.gen(function* () {
       threadId: ThreadId,
       parentRun: OrchestrationV2Run,
     ): Effect.fn.Return<Pick<OrchestrationV2Run, "id" | "purpose">, OrchestratorMcpFailure> {
-      const records = yield* loadThreadRecords(threadId, [
-        "providerThreads",
-        "subagents",
-        "turnItems",
-      ]);
+      const base = yield* loadThreadRecords(threadId, ["providerThreads", "subagents"]);
+      const records = needsTurnItemsForSubagentConflict(scope.thread?.providerInstanceId, base)
+        ? {
+            ...base,
+            turnItems: (yield* loadThreadRecords(threadId, ["turnItems"])).turnItems,
+          }
+        : base;
       if (
         !hasConflictingBackgroundSubagent(scope.thread?.providerInstanceId, parentRun.id, records)
       ) {
@@ -1874,6 +1877,25 @@ const make = Effect.gen(function* () {
       };
     },
   );
+
+  // Prefer a running/queued/stopping run; when none is running (e.g. only a `waiting` run
+  // awaits checkpoint), check whether a live background subagent owns an earlier run first.
+  const resolveParentRun = Effect.fn("OrchestratorMcpService.resolveParentRun")(function* (
+    scope: McpInvocationScope,
+    parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+  ) {
+    const running = parent.runs
+      .filter(
+        (run) =>
+          run.status === "preparing" || run.status === "starting" || run.status === "running",
+      )
+      .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+    if (running !== undefined) return running;
+    return (
+      (yield* backgroundSubagentRun(scope, parent.thread.id)) ??
+      ThreadManagementService.latestActiveRun(parent)
+    );
+  });
 
   // A background subagent keeps calling tools after the run that started it settles. Its
   // delegations join that originating run only when pending subagents identify one unambiguously.
@@ -4325,9 +4347,7 @@ const make = Effect.gen(function* () {
             : admitDelegateRole(input.prismRole, acceptedHere || acceptedRemote);
         if (placementRole === "worker" && !acceptedHere && !acceptedRemote) {
           const { parent } = yield* loadThreadCaller(callerScope, "delegate_task");
-          const parentRun =
-            ThreadManagementService.latestActiveRun(parent) ??
-            (yield* backgroundSubagentRun(scope, parent.thread.id));
+          const parentRun = yield* resolveParentRun(scope, parent);
           if (parentRun !== undefined) {
             const purposeParentRun = yield* purposeParentRunForWorker(
               scope,
@@ -4359,9 +4379,7 @@ const make = Effect.gen(function* () {
           "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
         );
       }
-      const parentRun =
-        ThreadManagementService.latestActiveRun(parent) ??
-        (yield* backgroundSubagentRun(scope, parent.thread.id));
+      const parentRun = yield* resolveParentRun(scope, parent);
       if (
         parentRun === undefined ||
         parentRun.rootNodeId === null ||
@@ -4641,6 +4659,9 @@ const make = Effect.gen(function* () {
               type: "delegated_task.request",
               ...(resolvedTools === undefined ? {} : { tools: resolvedTools }),
               ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
+              ...(prismRole === "worker" && !isRetryOfAcceptedDelegation
+                ? { requirePurposeReference: true }
+                : {}),
               createdBy: "agent",
               creationSource: "mcp",
               commandId,
