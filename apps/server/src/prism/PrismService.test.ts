@@ -1554,7 +1554,7 @@ describe("PrismService instance fallbacks", () => {
   );
 
   it.effect(
-    "does not start fallbacks for a working Color slot and deduplicates Run group selections before validation",
+    "does not start fallbacks for a working Color slot and deduplicates Run group selections after validation",
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
@@ -1591,18 +1591,14 @@ describe("PrismService instance fallbacks", () => {
         );
 
         // Slots [claude1, claude2, claude3] with claude1 -> [claude2] and claude2 having no fallback:
-        // claude2 is validated once, deduplicated before validating slot 2, and slot 3 validates claude3.
-        const validatedIds: Array<ProviderInstanceId> = [];
+        // identical validated selections deduplicate so slot 3 supplies claude3.
         const deduped = yield* Effect.gen(function* () {
           const service = yield* Prism.PrismService;
           return yield* service.resolve({
             projectId,
             role: "reviewer",
             count: 2,
-            validate: (selection) => {
-              validatedIds.push(selection.instanceId);
-              return Effect.succeed(selection);
-            },
+            validate: (selection) => Effect.succeed(selection),
           });
         }).pipe(
           Effect.provide(
@@ -1628,11 +1624,57 @@ describe("PrismService instance fallbacks", () => {
             ),
           ),
         );
-        assert.deepStrictEqual(validatedIds, [claude2, claude3]);
         assert.deepStrictEqual(
           deduped.modelSelections.map((s) => s.instanceId),
           [claude2, claude3],
         );
+
+        // Color 1 with options: [] (clears inherited) falling back to claude2 and Color 2 on claude2
+        // with options: undefined (inherits parent high effort in validate) produce two distinct members.
+        const distinctByInheritedOptions = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({
+            projectId,
+            role: "reviewer",
+            count: 2,
+            validate: (selection) =>
+              Effect.succeed(
+                selection.options === undefined
+                  ? { ...selection, options: [{ id: "effort", value: "high" }] }
+                  : { instanceId: selection.instanceId, model: selection.model },
+              ),
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1Exhausted, p2]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: {
+                        models: [
+                          { instanceId: claude1, model: "claude-opus-5-5", options: [] },
+                          { instanceId: claude2, model: "claude-opus-5-5" },
+                        ],
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(distinctByInheritedOptions.modelSelections, [
+          { instanceId: claude2, model: "claude-opus-5-5" },
+          {
+            instanceId: claude2,
+            model: "claude-opus-5-5",
+            options: [{ id: "effort", value: "high" }],
+          },
+        ]);
       }),
   );
 
@@ -1669,6 +1711,43 @@ describe("PrismService instance fallbacks", () => {
         ),
       );
       assert.strictEqual(result.modelSelection.instanceId, claude3);
+
+      // Cross-project delegation: backup claude2 is enabled in parent project P but disabled in
+      // destination project Q (targetProjectId), so Prism reads kits from P and skips claude2 for Q.
+      const destinationProjectId = ProjectId.make("project:destination");
+      const crossProjectResult = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* service.resolve({
+          projectId,
+          targetProjectId: destinationProjectId,
+          role: "reviewer",
+        });
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, p2, p3]),
+                Settings.layerTest({
+                  providerInstances: claudeProviderInstances,
+                  projectSettingsOverrides: {
+                    [projectId]: {
+                      prismRoles: {
+                        reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                      },
+                    },
+                    [destinationProjectId]: {
+                      providerInstances: { [claude2]: { enabled: false } },
+                    },
+                  },
+                  prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.strictEqual(crossProjectResult.modelSelection.instanceId, claude3);
     }),
   );
 

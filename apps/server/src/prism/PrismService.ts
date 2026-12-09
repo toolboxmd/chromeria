@@ -182,6 +182,8 @@ export class PrismService extends Context.Service<
     readonly resolve: (input: {
       readonly bare?: boolean | undefined;
       readonly projectId: ProjectId;
+      /** Destination project whose provider enablement applies (defaults to `projectId`). */
+      readonly targetProjectId?: ProjectId | undefined;
       readonly role: PrismRole;
       readonly lane?: PrismLane | undefined;
       readonly explicit?: ModelSelection | undefined;
@@ -341,6 +343,7 @@ const make = Effect.gen(function* () {
       const creditAdmissions = new Map<string, CodexCreditAdmission>();
       const skip = (candidate: ModelSelection, reason: string) =>
         skipped.push(`${candidate.instanceId}/${candidate.model}: ${reason}`);
+      const enablementProjectId = input.targetProjectId ?? input.projectId;
       for (const candidate of candidates) {
         if (started.length >= count) break;
         const primaryProvider = providers.find((p) => p.instanceId === candidate.instanceId);
@@ -367,13 +370,18 @@ const make = Effect.gen(function* () {
             continue;
           }
           const projectOverride =
-            saved.projectSettingsOverrides[input.projectId]?.providerInstances?.[attempt.instanceId]
-              ?.enabled;
+            saved.projectSettingsOverrides[enablementProjectId]?.providerInstances?.[
+              attempt.instanceId
+            ]?.enabled;
           const projectEnabled =
             projectOverride !== undefined
               ? projectOverride
               : Object.hasOwn(saved.providerInstances, attempt.instanceId)
-                ? resolveProjectProviderInstanceEnabled(saved, input.projectId, attempt.instanceId)
+                ? resolveProjectProviderInstanceEnabled(
+                    saved,
+                    enablementProjectId,
+                    attempt.instanceId,
+                  )
                 : provider.enabled;
           if (!projectEnabled) {
             skip(attempt, "provider is disabled for this project");
@@ -458,10 +466,6 @@ const make = Effect.gen(function* () {
               code: "invalid_request",
               message: `Model ${selection.model} on provider ${selection.instanceId} rejected options: ${duplicateSelectionOptions.join(" ")}`,
             });
-          }
-          if (startedKeys.has(prismSelectionKey(selection))) {
-            skip(attempt, "selection is already included in this Run group");
-            continue;
           }
           const validated = yield* (
             input.validate ? input.validate(selection) : Effect.succeed(selection)

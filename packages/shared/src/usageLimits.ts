@@ -118,8 +118,16 @@ export function resolveNewThreadModelSelection(input: {
   const unchanged = { selection, fallback: null };
   if (input.explicitSelection || !selection) return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
-  const window = exhaustedUsageWindow(provider, input.now, selection.model);
-  if (!provider || !window) return unchanged;
+  if (!provider) return unchanged;
+  const normalizedSelectionModel = selection.model.toLowerCase();
+  const resolvedSourceModel =
+    provider.models.find(
+      (entry) =>
+        entry.slug === selection.model ||
+        entry.aliases?.some((alias) => alias.toLowerCase() === normalizedSelectionModel),
+    )?.slug ?? selection.model;
+  const window = exhaustedUsageWindow(provider, input.now, resolvedSourceModel);
+  if (!window) return unchanged;
   const canUseProvider = (
     candidate: ServerProvider | undefined,
     model: string,
@@ -136,10 +144,7 @@ export function resolveNewThreadModelSelection(input: {
         input.projectId ?? null,
         candidate.instanceId,
       ));
-  const resolvedSourceModel =
-    provider.models.find(
-      (entry) => entry.slug === selection.model || entry.aliases?.includes(selection.model),
-    )?.slug ?? selection.model;
+  const normalizedSourceModel = resolvedSourceModel.toLowerCase();
   const driverForInstance = (instanceId: ProviderInstanceId) =>
     input.providers.find((entry) => entry.instanceId === instanceId)?.driver ??
     input.settings?.providerInstances[instanceId]?.driver ??
@@ -152,7 +157,9 @@ export function resolveNewThreadModelSelection(input: {
     const candidate = input.providers.find((entry) => entry.instanceId === fallbackInstanceId);
     if (!candidate || candidate.driver !== provider.driver) continue;
     const advertised = candidate.models.find(
-      (entry) => entry.slug === resolvedSourceModel || entry.aliases?.includes(resolvedSourceModel),
+      (entry) =>
+        entry.slug === resolvedSourceModel ||
+        entry.aliases?.some((alias) => alias.toLowerCase() === normalizedSourceModel),
     );
     if (!advertised) continue;
     if (

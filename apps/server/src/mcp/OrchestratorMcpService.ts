@@ -4362,6 +4362,7 @@ const make = Effect.gen(function* () {
       const target = yield* prism.resolve({
         bare: input.bare !== undefined,
         projectId: parent.thread.projectId,
+        targetProjectId: input.projectId,
         role: prismRole,
         lane: input.lane,
         explicit: explicitTarget?.modelSelection,

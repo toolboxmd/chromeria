@@ -313,6 +313,64 @@ describe("new thread model fallback", () => {
       instanceId: sub3Id,
       model: selection.model,
     });
+
+    // Resolves primary alias before checking model-scoped exhaustedUsageWindow.
+    const modelScopedLimited = provider({
+      models: [
+        {
+          slug: "claude-fable-5-2",
+          name: "Fable",
+          isCustom: false,
+          aliases: ["fable"],
+          capabilities: null,
+        },
+      ],
+      usageLimits: {
+        checkedAt: limited.usageLimits!.checkedAt,
+        windows: [{ ...window, usedPercent: 100, modelIds: ["claude-fable-5-2"] }],
+      },
+    });
+    const backupWithFable = provider({
+      instanceId: sub3Id,
+      models: [{ slug: "claude-fable-5-2", name: "Fable", isCustom: false, capabilities: null }],
+    });
+    const matchedScopedWindow = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: { instanceId: selection.instanceId, model: "Fable" },
+      providers: [modelScopedLimited, backupWithFable, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub3Id] },
+      },
+    });
+    expect(matchedScopedWindow.selection).toEqual({
+      instanceId: sub3Id,
+      model: "claude-fable-5-2",
+    });
+
+    // Unrelated exhausted model-scoped window keeps the alias on primary when it still has headroom.
+    const unrelatedScopedLimited = provider({
+      ...modelScopedLimited,
+      usageLimits: {
+        checkedAt: limited.usageLimits!.checkedAt,
+        windows: [{ ...window, usedPercent: 100, modelIds: ["claude-other"] }],
+      },
+    });
+    const keptPrimary = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: { instanceId: selection.instanceId, model: "Fable" },
+      providers: [unrelatedScopedLimited, backupWithFable, available],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub3Id] },
+      },
+    });
+    expect(keptPrimary.selection).toEqual({
+      instanceId: selection.instanceId,
+      model: "Fable",
+    });
   });
   it.each([undefined])("treats an unknown reset as exhausted: %s", (resetsAt) => {
     expect(
