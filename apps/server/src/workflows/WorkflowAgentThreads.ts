@@ -9,6 +9,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import {
+  delegatedTaskReportRuns,
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
 } from "@t3tools/provider-core/server/subagentProjection";
@@ -325,19 +326,34 @@ const make = Effect.gen(function* () {
           const ending = run.status === "failed" ? ("failed" as const) : ("stopped" as const);
           return { ending, detail: run.status, reply: "" };
         }
+        const readFailed = failed("Could not read the turn's reply");
+        // A step that completed silently reports from the earlier runs of its task.
+        const controls = yield* threads
+          .getThreadRecords(threadId, ["runs", "messages"], { messageRoles: ["user"] })
+          .pipe(Effect.mapError(readFailed));
+        const reportRuns = delegatedTaskReportRuns(controls, run);
+        const resultRuns = [run, ...reportRuns];
+        const resultRunIds = resultRuns.map((candidate) => candidate.id);
         const records = yield* threads
           .getThreadRecords(threadId, ["messages", "turnItems", "providerTurns"], {
             messageRoles: ["assistant"],
-            messageRunIds: [run.id],
-            turnItemRunId: run.id,
+            messageRunIds: resultRunIds,
+            turnItemRunIds: resultRunIds,
             turnItemTypes: SUBAGENT_RESULT_TURN_ITEM_TYPES,
-            providerTurnAttemptIds: run.activeAttemptId === null ? [] : [run.activeAttemptId],
+            providerTurnAttemptIds: resultRuns.flatMap((candidate) =>
+              candidate.activeAttemptId === null ? [] : [candidate.activeAttemptId],
+            ),
           })
-          .pipe(Effect.mapError(failed("Could not read the turn's reply")));
+          .pipe(Effect.mapError(readFailed));
         return {
           ending: "completed" as const,
           detail: "",
-          reply: subagentResultForRun(records, run).text,
+          reply: subagentResultForRun(
+            { ...records, runs: controls.runs },
+            run,
+            undefined,
+            reportRuns,
+          ).text,
           ...(run.output === undefined ? {} : { output: run.output.value }),
         };
       }
