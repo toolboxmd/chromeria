@@ -15,6 +15,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -540,6 +541,37 @@ describe("providerMaintenanceRunner", () => {
               Effect.andThen(Effect.sleep(runFor)),
               Effect.as(ChildProcessSpawner.ExitCode(0)),
             ),
+          })),
+        ),
+      ),
+    );
+  });
+
+  it.effect("an update stopped by server shutdown ends failed instead of running forever", () => {
+    const started = Deferred.makeUnsafe<void>();
+    return Effect.gen(function* () {
+      const { registry, updateStatesRef } = yield* makeRegistry(baseNativeCliProvider);
+      const serverScope = yield* Scope.make();
+      const updater = yield* makeTestRunner(registry).pipe(Scope.provide(serverScope));
+      yield* updater.updateProvider(NATIVE_CLI_DRIVER).pipe(Effect.forkScoped);
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("30 minutes");
+      const overdue = (yield* Ref.get(updateStatesRef)).at(-1);
+      assert.strictEqual(overdue?.status, "running");
+      assert.include(overdue?.message ?? "", "overdue");
+      yield* Scope.close(serverScope, Exit.void);
+      const last = (yield* Ref.get(updateStatesRef)).at(-1);
+      assert.deepStrictEqual(
+        [last?.status, last?.message],
+        ["failed", "Update stopped before it finished."],
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          layerNonWindowsPlatform,
+          layerLatestVersionHttpClient("1.0.0"),
+          layerMockSpawner(() => ({
+            exitCode: Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
           })),
         ),
       ),
