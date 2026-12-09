@@ -333,6 +333,18 @@ const invokeRouted: <P, A, E, R>(
       const input = yield* decodeWait(params).pipe(Effect.mapError(unavailable));
       return (yield* forwarding.value.waitForThread(scope, environmentId, input)) as A;
     }
+    if (
+      tool.name === "t3_thread_launch" &&
+      typeof params === "object" &&
+      params !== null &&
+      "delegatedFrom" in params &&
+      (params as { readonly delegatedFrom?: unknown }).delegatedFrom !== undefined
+    ) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "Only recorded remote delegations can supply delegatedFrom.",
+      });
+    }
     const result = yield* forwarding.value.call(scope, tool, environmentId, {
       ...(params as object),
       contextCapabilities: peerCapabilities(scope.capabilities),

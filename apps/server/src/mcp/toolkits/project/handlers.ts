@@ -312,6 +312,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             message: "runGroupMember is set only by a linked environment's Run group launch.",
           });
         if (target !== undefined) {
+          if (input.delegatedFrom !== undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "Only recorded remote delegations can supply delegatedFrom.",
+            });
+          }
           // The call carries the caller's modes, so omitted modes inherit
           // them there too, capped by the link's access.
           const forwarding = yield* PeerForwarding.PeerForwarding;
@@ -450,18 +456,22 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               );
         const startsRun = Boolean(input.message?.trim()) || attachments.length > 0;
         let effectivePurposeIntent = input.purposeIntent;
+        let effectivePurposeParentRun =
+          caller?.activeRunId == null
+            ? undefined
+            : { threadId: caller.id, runId: caller.activeRunId };
         if (input.prismRole === "worker" && startsRun) {
           const existingLaunch = launchedBefore
             ? yield* context.threads.getThreadRecords(threadId, ["runs", "messages"]).pipe(
                 Effect.map((records) => ({
-                  admitted: records.runs.some((run) => run.userMessageId === messageId),
+                  run: records.runs.find((run) => run.userMessageId === messageId),
                   message: records.messages.find((message) => message.id === messageId),
                 })),
                 Effect.mapError(unavailable),
               )
             : undefined;
           const alreadyAdmittedRun =
-            existingLaunch?.admitted === true ||
+            existingLaunch?.run !== undefined ||
             (launchedBefore &&
               (yield* context.threads.hasReceipt(CommandId.make(`${commandId}:initial-message`))));
           if (alreadyAdmittedRun) {
@@ -470,6 +480,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               existingLaunch?.message?.purposeIntent?.intent.type === "inherit"
             ) {
               effectivePurposeIntent = existingLaunch.message.purposeIntent;
+              if (existingLaunch.run?.purpose?.provenance.type === "parent_run") {
+                effectivePurposeParentRun = {
+                  threadId: existingLaunch.run.purpose.provenance.threadId,
+                  runId: existingLaunch.run.purpose.provenance.runId,
+                };
+              }
             }
           } else {
             const linkedRemotePurpose =
@@ -521,9 +537,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               interactionMode,
               createdBy: "agent",
               purposeIntent: effectivePurposeIntent,
-              ...(caller?.activeRunId == null
+              ...(effectivePurposeParentRun === undefined
                 ? {}
-                : { purposeParentRun: { threadId: caller.id, runId: caller.activeRunId } }),
+                : { purposeParentRun: effectivePurposeParentRun }),
               ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
               ...(input.bare === undefined ? {} : { bare: input.bare }),
               ...(input.tools === undefined ? {} : { tools: input.tools }),
