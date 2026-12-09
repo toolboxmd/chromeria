@@ -3422,7 +3422,11 @@ it.live(
             deviceOwner: true,
           },
         );
-        const a = yield* makeNode(descriptorOf("dev-1217-del-a", "A", { peerAuthority: 1 }));
+        const a = yield* makeNode(
+          descriptorOf("dev-1217-del-a", "A", { peerAuthority: 1 }),
+          "disk",
+          { attachmentRequests: true },
+        );
         yield* linkTo(a.links, b, "full-access");
         const parent = ThreadId.make("dev-1217-del-parent");
         yield* seedParent(a, parent);
@@ -3517,6 +3521,74 @@ it.live(
         });
         expect(open2.isError, json(open2.content)).not.toBe(true);
 
+        // A follow-up with attachments (t3_thread_send_attachments) from the same delegated parent
+        // also binds the delegated pair so device tools stay authorized after the sending run ends.
+        const childRun2 = (yield* b.threads.getThreadShell(child))!.activeRunId!;
+        yield* completeRun(b, child, childRun2, "dev-1217-child-r2-end");
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-parent-r3"),
+          threadId: parent,
+          messageId: MessageId.make("dev-1217-parent-r3"),
+          text: "Continue worker with attachment",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const parentRun3 = yield* activate(a, parent);
+        const pngBytes = Uint8Array.from(
+          Buffer.from(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            "base64",
+          ),
+        );
+        const uploadMeta = {
+          type: "image" as const,
+          name: "followup.png",
+          mimeType: "image/png",
+          sizeBytes: pngBytes.byteLength,
+        };
+        const prepared = yield* nativeCall(a, parent, "t3_attachment_prepare_upload", {
+          upload: uploadMeta,
+          clientRequestId: "dev-1217-del-attach-upload",
+        });
+        expect(prepared.isError, json(prepared.content)).not.toBe(true);
+        const issued = yield* decodeIssuedUpload(prepared.structuredContent);
+        const http = yield* HttpClient.HttpClient;
+        expect(
+          (yield* http.execute(
+            HttpClientRequest.post(`${a.url}${issued.relativeUrl}`).pipe(
+              HttpClientRequest.setBody(HttpBody.uint8Array(pngBytes)),
+            ),
+          )).status,
+        ).toBe(204);
+        const attachFollowUp = yield* nativeCall(a, parent, "t3_thread_send_attachments", {
+          environmentId: b.environmentId,
+          threadId: child,
+          message: "Inspect screenshot and re-check emulator",
+          attachments: [{ ...uploadMeta, id: issued.attachmentId }],
+          clientRequestId: "dev-1217-followup-attachments",
+        });
+        expect(attachFollowUp.isError, json(attachFollowUp.content)).not.toBe(true);
+        yield* completeRun(a, parent, parentRun3, "dev-1217-parent-r3-end");
+
+        const attachStartEffects = yield* sql<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${child} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
+        expect(attachStartEffects[0]).toBeDefined();
+        yield* b.authority.checkEffect(attachStartEffects[0]!.effect_id, child);
+        yield* activate(b, child);
+
+        const list3 = yield* nativeCall(b, child, "device_list", {});
+        expect(list3.isError, json(list3.content)).not.toBe(true);
+        const open3 = yield* nativeCall(b, child, "device_open", {
+          deviceId: "fixture-device382",
+          platform: "android",
+          clientRequestId: "dev-1217-open-3",
+        });
+        expect(open3.isError, json(open3.content)).not.toBe(true);
+
         // Link device grant ceiling is still enforced live.
         const grant = (yield* b.authority.grants)[0]!;
         yield* b.authority.setGrant({ ...grant, device: false });
@@ -3551,7 +3623,11 @@ it.live(
         });
         expect(cancelledOpen.isError, json(cancelledOpen.content)).toBe(true);
       }),
-    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer, layerFixtureHostServices),
+      ),
+    ),
 );
 
 it.live(
@@ -4531,12 +4607,16 @@ it.live(
           message: "Run 1",
           clientRequestId: "dev-1217-sib-codex",
         };
+        const launch1 = yield* nativeCall(a, parent, "t3_thread_launch", sibling1Input);
+        expect(launch1.isError, json(launch1.content)).not.toBe(true);
+        const sibling1 = (yield* decodeLaunchReceipt(launch1.structuredContent)).threadId;
         const sibling2Input = {
           environmentId: b.environmentId,
           projectId: b.project.id,
           modelSelection: selection,
           title: "Pre-upgrade Claude sibling 2",
           message: "Run 1",
+          contextThreadId: sibling1,
           clientRequestId: "dev-1217-sib-claude",
         };
         const sibling3Input = {
@@ -4547,13 +4627,10 @@ it.live(
           message: "Run 1",
           clientRequestId: "dev-1217-sib-proxy",
         };
-        const launch1 = yield* nativeCall(a, parent, "t3_thread_launch", sibling1Input);
         const launch2 = yield* nativeCall(a, parent, "t3_thread_launch", sibling2Input);
         const launch3 = yield* nativeCall(a, parent, "t3_thread_launch", sibling3Input);
-        expect(launch1.isError, json(launch1.content)).not.toBe(true);
         expect(launch2.isError, json(launch2.content)).not.toBe(true);
         expect(launch3.isError, json(launch3.content)).not.toBe(true);
-        const sibling1 = (yield* decodeLaunchReceipt(launch1.structuredContent)).threadId;
         const sibling2 = (yield* decodeLaunchReceipt(launch2.structuredContent)).threadId;
         const sibling3 = (yield* decodeLaunchReceipt(launch3.structuredContent)).threadId;
         const creation1 = yield* b.authority.forThread(sibling1);

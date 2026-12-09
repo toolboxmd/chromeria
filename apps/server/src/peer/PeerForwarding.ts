@@ -354,16 +354,23 @@ const make = Effect.gen(function* () {
             readonly stopRequested: boolean;
           }
         | undefined;
-      if (toolName === "t3_thread_send") {
-        if (args.delegatedContinuation !== undefined) {
+      if (toolName === "t3_thread_send" || toolName === "t3_thread_send_attachments") {
+        if (toolName === "t3_thread_send" && args.delegatedContinuation !== undefined) {
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
             message:
               "Only the origin's recorded delegated launch can supply continuation evidence.",
           });
         }
-        if (scope.thread !== undefined && typeof args.threadId === "string") {
+        const targetThreadId =
+          typeof args.threadId === "string"
+            ? args.threadId
+            : toolName === "t3_thread_send_attachments" && typeof args.contextThreadId === "string"
+              ? args.contextThreadId
+              : undefined;
+        if (scope.thread !== undefined && targetThreadId !== undefined) {
           const needsPurpose =
+            toolName === "t3_thread_send" &&
             (args.purposeIntent === undefined ||
               (isPurposeIntent(args.purposeIntent) &&
                 args.purposeIntent.intent.type === "inherit")) &&
@@ -376,7 +383,7 @@ const make = Effect.gen(function* () {
               (task) =>
                 task.origin === "app_owned" &&
                 task.remoteChild?.environmentId === environmentId &&
-                task.remoteChild.threadId === args.threadId,
+                task.remoteChild.threadId === targetThreadId,
             );
             if (needsPurpose && matches.length > 1) {
               return yield* new OrchestratorMcpFailure({

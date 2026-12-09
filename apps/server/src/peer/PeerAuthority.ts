@@ -4,6 +4,7 @@ import {
   RemoteSecretOrigin,
   type RemoteSecretControl,
   remoteSecretIntent,
+  PeerCapability,
   peerCapabilities,
 } from "@t3tools/contracts";
 import { rejectMcpClientAudience } from "../auth/EnvironmentAuth.ts";
@@ -232,6 +233,8 @@ const LegacyThreadLaunchParameters = Schema.Struct({
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   runGroupMember: Schema.optional(Schema.Unknown),
   purposeIntent: Schema.optional(PurposeIntent),
+  contextThreadId: Schema.optional(ThreadId),
+  contextCapabilities: Schema.optional(Schema.Array(PeerCapability)),
 });
 const decodeLegacyLaunchParams = Schema.decodeUnknownOption(LegacyThreadLaunchParameters);
 const encodeLegacyLaunchParams = Schema.encodeUnknownOption(LegacyThreadLaunchParameters);
@@ -2590,14 +2593,23 @@ const make = Effect.gen(function* () {
       if (
         (tool === "t3_thread_send" || tool === "t3_thread_send_attachments") &&
         typeof args === "object" &&
-        args !== null &&
-        "threadId" in args &&
-        typeof (args as { readonly threadId?: unknown }).threadId === "string"
+        args !== null
       ) {
-        const targetThreadId = (args as { readonly threadId: string }).threadId;
-        yield* sql`INSERT INTO peer_record_targets (record_id, thread_id, legacy_thread_id, confirmed) VALUES (${record.id}, ${targetThreadId}, NULL, 1) ON CONFLICT DO NOTHING`.pipe(
-          Effect.mapError(unavailable),
-        );
+        const sendArgs = args as {
+          readonly threadId?: unknown;
+          readonly contextThreadId?: unknown;
+        };
+        const targetThreadId =
+          typeof sendArgs.threadId === "string"
+            ? sendArgs.threadId
+            : tool === "t3_thread_send_attachments" && typeof sendArgs.contextThreadId === "string"
+              ? sendArgs.contextThreadId
+              : undefined;
+        if (targetThreadId !== undefined) {
+          yield* sql`INSERT INTO peer_record_targets (record_id, thread_id, legacy_thread_id, confirmed) VALUES (${record.id}, ${targetThreadId}, NULL, 1) ON CONFLICT DO NOTHING`.pipe(
+            Effect.mapError(unavailable),
+          );
+        }
       } else if (
         tool === "t3_thread_launch" &&
         envelope.requestOwner !== undefined &&
