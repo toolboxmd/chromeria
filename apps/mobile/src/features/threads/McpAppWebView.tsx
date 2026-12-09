@@ -27,7 +27,7 @@ import { AsyncResult } from "effect/reactivity";
 import Constants from "expo-constants";
 import { msg, T, useGT, Var } from "gt-react-native";
 import { useNavigation } from "@react-navigation/native";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { use, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Platform, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
@@ -52,6 +52,7 @@ import { useAppearancePreferences } from "../settings/appearance/AppearancePrefe
 import { mcpAppRelayDocument } from "./mcpAppRelayDocument";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
 import { MCP_APP_INLINE_MAX_HEIGHT, mcpAppInlineHeight } from "./mcpAppSizing";
+import { PromachosChatContext } from "../promachos/PromachosBubbles";
 
 const ROW_BOTTOM_MARGIN = 8;
 const PRODUCT_NAME = "T3 Code";
@@ -560,7 +561,10 @@ export function ThreadMcpApp(props: {
   if (presentedFullscreen) {
     return (
       <View
-        style={{ height: framedHeight, marginBottom: ROW_BOTTOM_MARGIN }}
+        style={{
+          height: framedHeight,
+          marginBottom: use(PromachosChatContext) ? 0 : ROW_BOTTOM_MARGIN,
+        }}
         className="items-center justify-center rounded-lg border border-border"
       >
         <Text className="text-sm text-foreground-muted">
@@ -575,7 +579,10 @@ export function ThreadMcpApp(props: {
   if (closed) {
     return (
       <View
-        style={{ height: framedHeight, marginBottom: ROW_BOTTOM_MARGIN }}
+        style={{
+          height: framedHeight,
+          marginBottom: use(PromachosChatContext) ? 0 : ROW_BOTTOM_MARGIN,
+        }}
         className="items-center justify-center gap-2 rounded-lg border border-border"
       >
         <Text className="text-sm text-foreground-muted">
@@ -600,7 +607,14 @@ export function ThreadMcpApp(props: {
   const framed = app.prefersBorder === true && !fullscreen && !unsupported;
   return (
     <View
-      style={fullscreen ? { flex: 1 } : { height: framedHeight, marginBottom: ROW_BOTTOM_MARGIN }}
+      style={
+        fullscreen
+          ? { flex: 1 }
+          : {
+              height: framedHeight,
+              marginBottom: use(PromachosChatContext) ? 0 : ROW_BOTTOM_MARGIN,
+            }
+      }
       className={framed ? "overflow-hidden rounded-lg border border-border" : undefined}
     >
       {unsupported ? (

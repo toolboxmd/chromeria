@@ -50,6 +50,7 @@ import {
   useOlderSettledShelfGrowth,
 } from "../../state/olderSettledShelf";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
+import { threadRowPermissionsAtom } from "../../state/thread-row-permissions-atom";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { savedConnectionsByIdAtom } from "../../state/use-remote-environment-registry";
 import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
@@ -119,6 +120,7 @@ function PromachosConversationList(props: { readonly homeRefs: ReadonlyArray<Sco
     now,
     supports: (environmentId) => settlementEnvironmentIds.has(environmentId),
   });
+  const rowPermissions = useAtomValue(threadRowPermissionsAtom);
   const actions = useThreadListActions();
   const [expanded, setExpanded] = useState({ snoozed: false, settled: false });
   // Shells leave older settled threads out; the Settled group pages them in, as the thread list does.
@@ -145,6 +147,7 @@ function PromachosConversationList(props: { readonly homeRefs: ReadonlyArray<Sco
         thread={thread}
         group={group}
         supported={settlementEnvironmentIds.has(thread.environmentId)}
+        permissions={rowPermissions.get(thread.environmentId)}
         snoozePresets={snoozePresetsByEnvironmentId.get(thread.environmentId)}
         nowMs={nowMs}
         actions={actions}

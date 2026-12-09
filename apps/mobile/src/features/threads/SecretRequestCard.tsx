@@ -24,7 +24,7 @@ import {
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useGT, useMessages } from "gt-react-native";
-import { useRef, useState } from "react";
+import { use, useRef, useState } from "react";
 import { View, type ColorValue } from "react-native";
 
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
@@ -37,6 +37,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { Button } from "../../components/ui/Button";
 import { Chip } from "../../components/ui/Chip";
+import { feedRowClassName, PromachosChatContext } from "../promachos/PromachosBubbles";
 
 const LOCK_SYMBOL: AppSymbolName = { ios: "lock", android: "lock" };
 const PRIVATE_SYMBOL: AppSymbolName = { ios: "checkmark.shield", android: "lock" };
@@ -66,7 +67,13 @@ export function SecretRequestCard(props: {
         ? "checkmark"
         : "minus";
   return (
-    <View className="mb-3 min-h-9 flex-row items-center gap-2 px-1">
+    <View
+      className={feedRowClassName(
+        use(PromachosChatContext),
+        "mb-3",
+        "min-h-9 flex-row items-center gap-2 px-1",
+      )}
+    >
       <SymbolView name={icon} size={13} tintColor={props.iconColor} type="monochrome" />
       <Text className="flex-1 font-sans text-sm text-foreground-muted" numberOfLines={2}>
         {item.label} · {display.label}
@@ -144,7 +151,13 @@ function PendingSecretRequestForm(props: {
   const link = secretRequestLink(item);
 
   return (
-    <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">
+    <View
+      className={feedRowClassName(
+        use(PromachosChatContext),
+        "mb-3",
+        "gap-3 rounded-[20px] border border-border bg-card-alt p-4",
+      )}
+    >
       <View className="gap-1">
         <Text className="font-t3-bold text-base text-foreground">{item.label}</Text>
         {item.reason.trim() ? (

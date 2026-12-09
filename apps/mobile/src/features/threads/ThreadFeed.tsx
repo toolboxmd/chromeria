@@ -144,6 +144,7 @@ import { useNativeWorkspaceColumnsSupported } from "../../native/NativeWorkspace
 import { useDeviceType } from "../../native/native-layout-metrics";
 import { isDuoDevice } from "../../lib/device-type";
 import {
+  Fragment,
   memo,
   use,
   useCallback,
@@ -402,7 +403,13 @@ import {
 } from "./threadFeedEndFollow";
 import { useMessageTimeFormatter } from "./useMessageTimeFormatter";
 import { perfProbe, type PerfProbe } from "../development/perf-probe-hooks";
-import { PromachosBubbles, PromachosChatContext } from "../promachos/PromachosBubbles";
+import {
+  feedRowClassName,
+  PROMACHOS_ROW_GAP,
+  PromachosBubbles,
+  PromachosChatContext,
+  PromachosFeedRow,
+} from "../promachos/PromachosBubbles";
 import {
   PROMACHOS_NOTICE_ROW_PREFIX,
   PROMACHOS_STATUS_ROW_ID,
@@ -1993,7 +2000,7 @@ function ThreadAutomationMessageRow(props: {
   const summary = taskTitle ?? props.text.trim().split(/\r?\n/, 1)[0] ?? "";
 
   return (
-    <View className="mb-2 items-end">
+    <View className={feedRowClassName(use(PromachosChatContext), "mb-2", "items-end")}>
       <View
         className="min-w-0 rounded-[20px]"
         style={{
@@ -2306,7 +2313,13 @@ function renderFeedEntry(
 
   if (entry.type === "pending-fold") {
     return (
-      <View className="mb-1 flex-row items-center border-b border-border-subtle px-2">
+      <View
+        className={feedRowClassName(
+          props.promachos,
+          "mb-1",
+          "flex-row items-center border-b border-border-subtle px-2",
+        )}
+      >
         <View
           className="min-h-11 min-w-0 flex-1 flex-row items-center"
           style={{
@@ -2407,7 +2420,7 @@ function renderFeedEntry(
 
   if (entry.type === "sent-message") {
     return (
-      <View className="mb-1 px-1">
+      <View className={props.promachos ? "px-1" : "mb-1 px-1"}>
         <MarkdownImageAvailableWidthContext value={props.markdownContentWidth}>
           <AssistantMarkdownContent
             markdown={entry.text}
@@ -2712,7 +2725,10 @@ function renderFeedEntry(
       return (
         <Animated.View
           // A prompt sits close to its own response; the answer's margin separates turns.
-          className={cn("items-end", props.userMessageGrouping.groupedWithNext ? "mb-1" : "mb-2")}
+          className={cn(
+            "items-end",
+            !props.promachos && (props.userMessageGrouping.groupedWithNext ? "mb-1" : "mb-2"),
+          )}
           {...(enterAnimated ? { entering: FadeInDown.duration(220) } : {})}
         >
           {presentation.attribution === "t3code" ? (
@@ -3005,9 +3021,11 @@ function renderFeedEntry(
     return (
       <Animated.View
         className={cn(
-          showAssistantMeta && !(message.runId && props.failedRunIds.has(message.runId))
-            ? "mb-5 px-1"
-            : "mb-1 px-1",
+          props.promachos
+            ? "px-1"
+            : showAssistantMeta && !(message.runId && props.failedRunIds.has(message.runId))
+              ? "mb-5 px-1"
+              : "mb-1 px-1",
           hasWideBlock && "w-full",
         )}
         {...(enterAnimated ? { entering: FadeIn.duration(220) } : {})}
@@ -4923,6 +4941,16 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // corrects each row's height as it mounts — the feed visibly jumps.
   const getFixedItemSize = (entry: ThreadFeedRow) => {
     if (gapSeamsByRow.has(entry.id)) return undefined;
+    // Fork: Promachos rows have their own heights and gap; only the HTML frame's is known ahead.
+    if (promachos) {
+      // The setup anchor row carries the worktree row under it, whose height is not known.
+      const carriesSetup =
+        Boolean(props.worktreeSetup || props.preparingWorktree) &&
+        presentedFeed[setupAnchorIndex]?.id === entry.id;
+      return entry.type === "html-render" && !carriesSetup
+        ? htmlRenderRowHeight(htmlRenderFrameHeight(entry.render, contentWidth), PROMACHOS_ROW_GAP)
+        : undefined;
+    }
     if (entry.type === "guest-pending") return undefined;
     if (entry.type === "pending-fold") {
       return workRowSizing.fixedRowHeight === undefined
@@ -5035,6 +5063,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     reflowAnchorRef,
   ]);
 
+  // Fork: a Promachos chat spaces a row and the dividers above it in one place.
+  const FeedRows = promachos ? PromachosFeedRow : Fragment;
   const renderItem = (info: { item: GroupedThreadFeedRow; index: number }) => (
     <DisclosureRow
       key={info.item.id}
@@ -5056,91 +5086,93 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         workspaceRoot={props.workspaceRoot}
       >
         <ThreadMediaVisibility rowId={info.item.id} setRetainedRowId={setRetainedMediaRowId}>
-          {gapControls(info.item.id)}
-          {info.item.type === "message" &&
-          info.item.message.projectedItem?.item.type === "user_message" &&
-          info.item.message.projectedItem.item.freshContext ? (
-            <ThreadContextDivider
-              label={gt`New session`}
-              icon="arrow.clockwise"
-              iconColor={iconSubtleColor}
-            />
-          ) : null}
-          {info.item.type === "message" &&
-          !isCompactionCommandFeedEntry(info.item) &&
-          info.item.message.projectedItem?.item.type === "user_message" &&
-          info.item.message.projectedItem.item.modelSwitch ? (
-            <ThreadModelSwitchDivider
-              environmentId={props.environmentId}
-              modelSwitch={info.item.message.projectedItem.item.modelSwitch}
-              iconColor={iconSubtleColor}
-            />
-          ) : null}
-          {renderFeedEntry(info, {
-            m,
-            promachos,
-            userMessageGrouping: info.item.userMessageGrouping,
-            formatMessageTime,
-            environmentId: props.environmentId,
-            dispatchingMessageId: props.dispatchingMessageId,
-            pendingFoldMessageId,
-            setupFoldRowId,
-            worktreeSetup: props.worktreeSetup,
-            setupDetailsOpen,
-            onOpenSetupDetails: openSetupDetails,
-            onEditPendingMessage: props.onEditPendingMessage,
-            onUseArtifactTemplate: props.onUseArtifactTemplate,
-            onCiteAssistantText: props.onCiteAssistantText,
-            threadId: props.threadId,
-            copiedRowId,
-            expandedWorkRows,
-            workRowSizing,
-            workGroupScrollPositions,
-            terminalAssistantMessageIds,
-            unsettledTurnId,
-            compactionLabelsByEntryId,
-            failedRunIds,
-            onCancelPendingWorkRowCopy: cancelPendingWorkRowCopy,
-            onCopyWorkRow,
-            onToggleWorkGroup,
-            onToggleWorkRow,
-            onToggleToolRow,
-            onToggleUserMessage,
-            onToggleTurnFold,
-            onPressPreview,
-            onPlaybackStart: onInlinePlaybackStart,
-            markdownLinkHandlers,
-            renderMarkdownImage,
-            renderViewedImage,
-            renderReasoning,
-            iconSubtleColor,
-            replyActionSize,
-            screenColor,
-            userBubbleColor,
-            markdownStyles,
-            reviewCommentColors,
-            reviewCommentBubbleWidth,
-            themeAppearance,
-            duoColumns,
-            userBubbleMaxWidth,
-            markdownContentWidth,
-            contentWidth,
-            threadTitle: props.threadTitle,
-            skills: props.skills,
-            workspaceRoot: props.workspaceRoot,
-            workflowOpening,
-          })}
-          {props.worktreeSetup && info.index === setupAnchorIndex ? (
-            <WorktreeSetupCard
-              key={props.threadId}
-              {...props.worktreeSetup}
-              chipCarried={setupFoldRowId !== null}
-              detailsOpen={setupDetailsOpen}
-              onOpenDetails={openSetupDetails}
-            />
-          ) : props.preparingWorktree && info.index === setupAnchorIndex ? (
-            <WorktreePreparingHeader />
-          ) : null}
+          <FeedRows>
+            {gapControls(info.item.id)}
+            {info.item.type === "message" &&
+            info.item.message.projectedItem?.item.type === "user_message" &&
+            info.item.message.projectedItem.item.freshContext ? (
+              <ThreadContextDivider
+                label={gt`New session`}
+                icon="arrow.clockwise"
+                iconColor={iconSubtleColor}
+              />
+            ) : null}
+            {info.item.type === "message" &&
+            !isCompactionCommandFeedEntry(info.item) &&
+            info.item.message.projectedItem?.item.type === "user_message" &&
+            info.item.message.projectedItem.item.modelSwitch ? (
+              <ThreadModelSwitchDivider
+                environmentId={props.environmentId}
+                modelSwitch={info.item.message.projectedItem.item.modelSwitch}
+                iconColor={iconSubtleColor}
+              />
+            ) : null}
+            {renderFeedEntry(info, {
+              m,
+              promachos,
+              userMessageGrouping: info.item.userMessageGrouping,
+              formatMessageTime,
+              environmentId: props.environmentId,
+              dispatchingMessageId: props.dispatchingMessageId,
+              pendingFoldMessageId,
+              setupFoldRowId,
+              worktreeSetup: props.worktreeSetup,
+              setupDetailsOpen,
+              onOpenSetupDetails: openSetupDetails,
+              onEditPendingMessage: props.onEditPendingMessage,
+              onUseArtifactTemplate: props.onUseArtifactTemplate,
+              onCiteAssistantText: props.onCiteAssistantText,
+              threadId: props.threadId,
+              copiedRowId,
+              expandedWorkRows,
+              workRowSizing,
+              workGroupScrollPositions,
+              terminalAssistantMessageIds,
+              unsettledTurnId,
+              compactionLabelsByEntryId,
+              failedRunIds,
+              onCancelPendingWorkRowCopy: cancelPendingWorkRowCopy,
+              onCopyWorkRow,
+              onToggleWorkGroup,
+              onToggleWorkRow,
+              onToggleToolRow,
+              onToggleUserMessage,
+              onToggleTurnFold,
+              onPressPreview,
+              onPlaybackStart: onInlinePlaybackStart,
+              markdownLinkHandlers,
+              renderMarkdownImage,
+              renderViewedImage,
+              renderReasoning,
+              iconSubtleColor,
+              replyActionSize,
+              screenColor,
+              userBubbleColor,
+              markdownStyles,
+              reviewCommentColors,
+              reviewCommentBubbleWidth,
+              themeAppearance,
+              duoColumns,
+              userBubbleMaxWidth,
+              markdownContentWidth,
+              contentWidth,
+              threadTitle: props.threadTitle,
+              skills: props.skills,
+              workspaceRoot: props.workspaceRoot,
+              workflowOpening,
+            })}
+            {props.worktreeSetup && info.index === setupAnchorIndex ? (
+              <WorktreeSetupCard
+                key={props.threadId}
+                {...props.worktreeSetup}
+                chipCarried={setupFoldRowId !== null}
+                detailsOpen={setupDetailsOpen}
+                onOpenDetails={openSetupDetails}
+              />
+            ) : props.preparingWorktree && info.index === setupAnchorIndex ? (
+              <WorktreePreparingHeader />
+            ) : null}
+          </FeedRows>
         </ThreadMediaVisibility>
       </MessageImageGalleryScope>
     </DisclosureRow>
@@ -5278,20 +5310,22 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             ListHeaderComponent={
               <>
                 {usesNativeAutomaticInsets ? null : <View style={{ height: topContentInset }} />}
-                {setupAnchorIndex < 0 && props.worktreeSetup ? (
-                  <WorktreeSetupCard
-                    key={props.threadId}
-                    {...props.worktreeSetup}
-                    chipCarried={setupFoldRowId !== null}
-                    detailsOpen={setupDetailsOpen}
-                    onOpenDetails={openSetupDetails}
-                  />
-                ) : setupAnchorIndex < 0 && props.preparingWorktree ? (
-                  <WorktreePreparingHeader />
-                ) : null}
-                {props.historyControls ? (
-                  <ThreadFeedLoadEarlierControl {...props.historyControls} />
-                ) : null}
+                <FeedRows>
+                  {setupAnchorIndex < 0 && props.worktreeSetup ? (
+                    <WorktreeSetupCard
+                      key={props.threadId}
+                      {...props.worktreeSetup}
+                      chipCarried={setupFoldRowId !== null}
+                      detailsOpen={setupDetailsOpen}
+                      onOpenDetails={openSetupDetails}
+                    />
+                  ) : setupAnchorIndex < 0 && props.preparingWorktree ? (
+                    <WorktreePreparingHeader />
+                  ) : null}
+                  {props.historyControls ? (
+                    <ThreadFeedLoadEarlierControl {...props.historyControls} />
+                  ) : null}
+                </FeedRows>
               </>
             }
             ListFooterComponent={
@@ -5299,7 +5333,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
               props.statusLines?.length ||
               gapSeamsByRow.has(null) ||
               props.footer ? (
-                <>
+                <FeedRows>
                   {gapControls(null)}
                   {props.pendingHandoff ? (
                     <ThreadHandoffDivider
@@ -5314,7 +5348,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                     <ThreadStatusLine key={line.key} line={line} iconColor={iconSubtleColor} />
                   ))}
                   {props.footer}
-                </>
+                </FeedRows>
               ) : null
             }
             contentContainerStyle={{
@@ -5382,7 +5416,7 @@ function ThreadFeedGapControl(props: { loading?: boolean; onLoad: () => Promise<
   const gt = useGT();
   const loading = props.loading === true;
   return (
-    <View className="mb-3 items-center px-2">
+    <View className={feedRowClassName(use(PromachosChatContext), "mb-3", "items-center px-2")}>
       <Button
         label={loading ? gt`Loading skipped activity…` : gt`Load skipped activity`}
         tone="secondary"
@@ -5406,7 +5440,9 @@ function ThreadFeedLoadEarlierControl(props: ThreadFeedHistoryControls) {
     return null;
   }
   return (
-    <View className="mb-3 items-center gap-1.5 px-2">
+    <View
+      className={feedRowClassName(use(PromachosChatContext), "mb-3", "items-center gap-1.5 px-2")}
+    >
       {props.hasMoreHistory ? (
         <View className="self-center">
           <Button

@@ -1804,6 +1804,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/promachos/PromachosSidebar.tsx",
     "apps/web/src/components/promachos/PromachosSwipeRow.browser.test.tsx",
     "apps/web/src/components/promachos/PromachosSwipeRow.tsx",
+    "apps/web/src/components/promachos/promachosSwipeWheel.test.ts",
+    "apps/web/src/components/promachos/promachosSwipeWheel.ts",
     "apps/web/src/components/promachos/promachosBubbles.test.ts",
     "apps/web/src/components/promachos/promachosBubbles.ts",
     "apps/web/src/components/promachos/promachosDraftPlacement.browser.test.tsx",
@@ -1878,7 +1880,19 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/features/settings/components/settings-page-targets.ts",
     "apps/mobile/src/features/settings/components/SettingsRow.tsx",
     "apps/mobile/src/features/settings/settings-search.ts",
-    "apps/mobile/src/state/threadOutboxDelivery.permissions.test.ts"
+    "apps/mobile/src/state/threadOutboxDelivery.permissions.test.ts",
+    "apps/mobile/src/features/threads/FeedbackRequestCard.tsx",
+    "apps/mobile/src/features/threads/HandoffRequestCard.tsx",
+    "apps/mobile/src/features/threads/HtmlRenderWebView.tsx",
+    "apps/mobile/src/features/threads/LinkRequestCard.tsx",
+    "apps/mobile/src/features/threads/ProposedPlanCard.tsx",
+    "apps/mobile/src/features/threads/ThreadGuestShareBar.tsx",
+    "apps/mobile/src/features/threads/thread-context-divider.tsx",
+    "apps/mobile/src/features/threads/thread-handoff-row.tsx",
+    "apps/mobile/src/features/threads/thread-workflow-opening.tsx",
+    "apps/mobile/src/features/threads/work-log-layout.tsx",
+    "apps/mobile/src/features/threads/ThreadWorkspaceSheet.tsx",
+    "apps/mobile/src/features/threads/worktree-setup-card.tsx"
   ],
   "sharedFiles": [
     "apps/mobile/src/features/threads/ThreadFeed.tsx",
@@ -1908,7 +1922,9 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/settings/PromachosSettings.tsx",
     "apps/web/src/components/settings/settingsSearch.ts",
     "apps/web/src/components/settings/settingsSearchFork.test.ts",
-    "packages/client-runtime/src/state/server.ts"
+    "packages/client-runtime/src/state/server.ts",
+    "apps/mobile/src/features/threads/McpAppWebView.tsx",
+    "apps/mobile/src/features/threads/SecretRequestCard.tsx"
   ],
   "keywords": [
     "Promachos",

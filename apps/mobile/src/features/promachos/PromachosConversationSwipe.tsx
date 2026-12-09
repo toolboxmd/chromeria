@@ -1,7 +1,6 @@
 import type { MenuAction } from "@react-native-menu/menu";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import { useGT, useMessages } from "gt-react-native";
 import { useState, type ReactNode } from "react";
@@ -9,11 +8,12 @@ import { useWindowDimensions, View } from "react-native";
 
 import * as Dialog from "../../components/ui/Dialog";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
-import { useEnvironmentScope } from "../../state/session";
+import type { ThreadRowPermissions } from "../../state/thread-row-permissions";
 import { ThreadSwipeable } from "../home/thread-swipe-actions";
 import type { useThreadListActions } from "../home/useThreadListActions";
 import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
 import { CustomSnoozeSheet } from "../threads/CustomSnoozeSheet";
+import { promachosConversationSwipes } from "./promachosSwipe";
 import {
   resolveThreadListV2SnoozeMenuSelection,
   resolveThreadListV2SnoozePresets,
@@ -29,6 +29,7 @@ export function PromachosConversationSwipe(props: {
   readonly group: "active" | "snoozed" | "settled";
   /** False until the thread's server has answered; the row then has no swipe actions. */
   readonly supported: boolean;
+  readonly permissions: ThreadRowPermissions | undefined;
   readonly snoozePresets: ReadonlyArray<SnoozePresetSetting> | undefined;
   readonly nowMs: number;
   readonly actions: ReturnType<typeof useThreadListActions>;
@@ -40,9 +41,8 @@ export function PromachosConversationSwipe(props: {
   const theme = useUniwindTheme();
   const { width } = useWindowDimensions();
   const { layout } = useAdaptiveWorkspaceLayout();
-  const canOperate = useEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope);
   const [customSnoozeOpen, setCustomSnoozeOpen] = useState(false);
-  if (!canOperate || !props.supported) return props.children;
+  if (!promachosConversationSwipes(props)) return props.children;
 
   const now = new Date(props.nowMs).toISOString();
   const swipe = resolveThreadListV2SwipeActions({

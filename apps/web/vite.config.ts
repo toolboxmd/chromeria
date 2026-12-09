@@ -192,6 +192,17 @@ const browserTestProject = {
           await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
           await page.mouse.wheel(deltaX, deltaY);
         },
+        // Fork: one swipe, as wheel events with no pause between them.
+        wheelSeries: async (
+          { page, iframe },
+          selector: string,
+          deltas: ReadonlyArray<readonly [number, number]>,
+        ) => {
+          const box = await iframe.locator(selector).boundingBox();
+          if (box === null) throw new Error(`wheelSeries: no box for ${selector}`);
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          for (const [deltaX, deltaY] of deltas) await page.mouse.wheel(deltaX, deltaY);
+        },
       },
     },
   },
