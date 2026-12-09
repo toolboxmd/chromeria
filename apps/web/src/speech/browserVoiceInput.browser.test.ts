@@ -1,4 +1,4 @@
-import { BearerConnectionTarget } from "@t3tools/client-runtime/connection";
+import { BearerConnectionTarget, ConnectionBlockedError } from "@t3tools/client-runtime/connection";
 import { VoiceInputController } from "@t3tools/client-runtime/voice-input";
 import {
   DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
@@ -413,8 +413,9 @@ it("falls back to batch upload when the speech socket drops while finishing or t
         return Response.json(
           {
             _tag: "EnvironmentScopeRequiredError",
-            scope: "orchestration:operate",
-            detail: "Scope denied",
+            code: "insufficient_scope",
+            requiredScope: "orchestration:operate",
+            traceId: "trace-status-denied",
           },
           { status: 403 },
         );
@@ -494,6 +495,78 @@ it("falls back to batch upload when the speech socket drops while finishing or t
   controller.cancel();
 });
 
+it("ends capture on a DPoP host credential refusal wrapped in RemoteEnvironmentAuthFetchError", async () => {
+  using microphone = capture();
+  let blockedError: ConnectionBlockedError | null = null;
+  const fetch = globalThis.fetch;
+  using _network = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url.endsWith("/api/voice/transcribe")) {
+      return Response.json({ text: "skew kept" });
+    }
+    return fetch(input, init);
+  });
+  const onError = vi.fn();
+  const platform = createBrowserVoiceInputPlatform({
+    getPrepared: () => {
+      if (blockedError) {
+        const error = Object.assign(new Error("Could not authorize the environment request."), {
+          _tag: "RemoteEnvironmentAuthFetchError",
+          cause: blockedError,
+        });
+        blockedError = null;
+        throw error;
+      }
+      return prepared;
+    },
+    hasAudioConsent: () => true,
+    getStreamingEnabled: () => false,
+    getTranscriptionOptions: () => DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+    getMicrophoneId: () => "",
+    onLevel() {},
+    onDurationLimit() {},
+    onText() {},
+    onError,
+  });
+  const commitDraft = vi.fn();
+  const controller = new VoiceInputController({
+    recorder: platform.recorder,
+    retryFailedRecording: true,
+    getTranscriber: () => platform.transcriber,
+    requestPermission: async () => ({ granted: true, canAskAgain: true }),
+    configureRecording: async () => {},
+    releaseRecording: async () => platform.cancelRecording(),
+    deleteRecording: platform.deleteRecording,
+    readDraft: () => ({ ownerKey: "draft", text: "", selection: { start: 0, end: 0 } }),
+    commitDraft,
+    onStateChange() {},
+  });
+  using _controller = { [Symbol.dispose]: () => controller.dispose() };
+
+  // Clock-skew refusal is transient (not a permanent credential refusal) and keeps recording.
+  blockedError = new ConnectionBlockedError({
+    reason: "authentication",
+    hop: "server",
+    failureCause: "clock_skew",
+    detail: "Clock skew",
+  });
+  await controller.start();
+  microphone.feed(new Float32Array([0.2]));
+  await controller.stop();
+  expect(onError).not.toHaveBeenCalled();
+  expect(commitDraft).toHaveBeenCalledWith("skew kept", { start: 9, end: 9 });
+
+  // Server credential refusal stops capture immediately.
+  blockedError = new ConnectionBlockedError({
+    reason: "authentication",
+    hop: "server",
+    detail: "Credential revoked",
+  });
+  await controller.start();
+  await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+  controller.cancel();
+});
+
 it("keeps recording on a transient cloud-key failure but stops on missing key or denial", async () => {
   using microphone = capture();
   let keyMode: "transient" | "missing" | "denied" = "transient";
@@ -512,8 +585,9 @@ it("keeps recording on a transient cloud-key failure but stops on missing key or
       return Response.json(
         {
           _tag: "EnvironmentScopeRequiredError",
-          scope: "orchestration:operate",
-          detail: "Scope denied",
+          code: "insufficient_scope",
+          requiredScope: "orchestration:operate",
+          traceId: "trace-cloud-denied",
         },
         { status: 403 },
       );

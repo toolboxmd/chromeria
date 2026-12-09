@@ -11,10 +11,15 @@ import {
   VoiceTranscriptionError,
   type VoiceTranscriptionOptions,
 } from "@t3tools/client-runtime/voice-input";
-import type { PreparedConnection } from "@t3tools/client-runtime/connection";
+import {
+  ConnectionBlockedError,
+  isHostCredentialRefusal,
+  type PreparedConnection,
+} from "@t3tools/client-runtime/connection";
 import {
   AuthSessionState,
   EnvironmentAuthInvalidError,
+  EnvironmentConnectApprovalPendingError,
   EnvironmentOperationForbiddenError,
   EnvironmentScopeRequiredError,
   type CloudSpeechModelId,
@@ -35,14 +40,17 @@ const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
 const isEnvironmentRejectionError = Schema.is(
   Schema.Union([
     EnvironmentAuthInvalidError,
+    EnvironmentConnectApprovalPendingError,
     EnvironmentScopeRequiredError,
     EnvironmentOperationForbiddenError,
   ]),
 );
 const isAuthSessionState = Schema.is(AuthSessionState);
+const isConnectionBlockedError = Schema.is(ConnectionBlockedError);
 
 function isHostRejection(error: unknown): boolean {
   if (isEnvironmentRejectionError(error)) return true;
+  if (isConnectionBlockedError(error)) return isHostCredentialRefusal(error);
   if (typeof error !== "object" || error === null || !("_tag" in error)) return false;
   if (
     error._tag === "RemoteEnvironmentAuthUndeclaredStatusError" &&
@@ -52,7 +60,10 @@ function isHostRejection(error: unknown): boolean {
     return true;
   }
   if (error._tag === "RemoteEnvironmentAuthFetchError" && "cause" in error) {
-    return isAuthSessionState(error.cause);
+    return (
+      isAuthSessionState(error.cause) ||
+      (isConnectionBlockedError(error.cause) && isHostCredentialRefusal(error.cause))
+    );
   }
   return false;
 }
