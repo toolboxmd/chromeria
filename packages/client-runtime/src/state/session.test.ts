@@ -60,10 +60,11 @@ const makeHarness = Effect.fn("TestSessionState.makeHarness")(function* (
 ) {
   let requestCount = 0;
   const originChecks = yield* Ref.make(0);
+  const state = yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE);
   const transport = yield* SubscriptionRef.make(Option.some(rpcSession()));
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
     target: TARGET,
-    state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+    state,
     session: transport,
     prepared: yield* SubscriptionRef.make(Option.some(PREPARED)),
     connect: Effect.void,
@@ -106,7 +107,13 @@ const makeHarness = Effect.fn("TestSessionState.makeHarness")(function* (
       if (!result.waiting && result._tag !== "Initial") return result;
     }
   });
-  return { transport, originChecks, nextSettled };
+  return {
+    state,
+    transport,
+    originChecks,
+    nextSettled,
+    current: () => registry.get(atom),
+  };
 });
 
 const unreachable = () => Promise.reject(new TypeError("Network request failed"));
@@ -235,5 +242,50 @@ describe("environment session state", () => {
         );
       expect(sessionDeniesScope(bareHostRefusal, "orchestration:operate")).toBe(true);
     }),
+  );
+
+  it.effect(
+    "denies scopes when reconnect blocks on a host credential refusal without a live transport",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(() => Promise.resolve(Response.json(SESSION)));
+        const initial = yield* harness.nextSettled();
+        expect(sessionDeniesScope(initial, "orchestration:read")).toBe(false);
+
+        // Dropping the transport and blocking on clock skew must not deny the scope.
+        yield* SubscriptionRef.set(harness.transport, Option.none());
+        yield* SubscriptionRef.set(harness.state, {
+          ...AVAILABLE_CONNECTION_STATE,
+          phase: "blocked",
+          lastFailure: new ConnectionBlockedError({
+            reason: "authentication",
+            hop: "server",
+            failureCause: "clock_skew",
+            detail: "Clock skew",
+          }),
+        });
+        expect(sessionDeniesScope(harness.current(), "orchestration:read")).toBe(false);
+
+        // Blocking on a host credential refusal must deny scopes immediately even without a transport.
+        yield* SubscriptionRef.set(harness.state, {
+          ...AVAILABLE_CONNECTION_STATE,
+          phase: "blocked",
+          lastFailure: new ConnectionBlockedError({
+            reason: "authentication",
+            hop: "server",
+            detail: "Credential revoked",
+          }),
+        });
+        const refused = yield* harness.nextSettled();
+        expect(refused._tag).toBe("Failure");
+        expect(sessionDeniesScope(refused, "orchestration:read")).toBe(true);
+
+        // Reconnecting with a valid credential clears the denial and re-fetches session scopes.
+        yield* SubscriptionRef.set(harness.state, AVAILABLE_CONNECTION_STATE);
+        yield* SubscriptionRef.set(harness.transport, Option.some(rpcSession()));
+        const recovered = yield* harness.nextSettled();
+        expect(recovered).toMatchObject({ _tag: "Success", value: SESSION });
+        expect(sessionDeniesScope(recovered, "orchestration:read")).toBe(false);
+      }),
   );
 });
