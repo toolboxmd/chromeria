@@ -371,7 +371,9 @@ it("falls back to batch upload when the speech socket drops while finishing or t
   using microphone = capture();
   const sockets: EventTarget[] = [];
   let failTicket = false;
+  let ticketRequests = 0;
   let failFirstBatch = true;
+  let denyStatus = false;
   using _socket = stubGlobal(
     "WebSocket",
     class extends EventTarget {
@@ -406,8 +408,21 @@ it("falls back to batch upload when the speech socket drops while finishing or t
   const fetch = globalThis.fetch;
   using _network = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const request = new Request(input, init);
-    if (request.url.endsWith("/api/voice/status")) return Response.json(status);
+    if (request.url.endsWith("/api/voice/status")) {
+      if (denyStatus) {
+        return Response.json(
+          {
+            _tag: "EnvironmentScopeRequiredError",
+            scope: "orchestration:operate",
+            detail: "Scope denied",
+          },
+          { status: 403 },
+        );
+      }
+      return Response.json(status);
+    }
     if (request.url.includes("/api/auth/websocket-ticket/")) {
+      ticketRequests += 1;
       if (failTicket) return new Response(null, { status: 503 });
       return Response.json({ ticket: "stream-ticket", expiresAt: "2030-01-01T00:00:00.000Z" });
     }
@@ -459,14 +474,98 @@ it("falls back to batch upload when the speech socket drops while finishing or t
   expect(controller.currentState.phase).toBe("idle");
   expect(commitDraft).toHaveBeenCalledWith("recovered", { start: 9, end: 9 });
   expect(requests).toHaveLength(2);
+  expect(ticketRequests).toBe(1);
 
   // Case 2: WebSocket ticket request fails during capture; recording keeps going and batch uploads on stop.
   failTicket = true;
   await controller.start();
+  await vi.waitFor(() => expect(ticketRequests).toBe(2));
   microphone.feed(new Float32Array([0.5]));
   await controller.stop();
   expect(onError).not.toHaveBeenCalled();
   expect(controller.currentState.phase).toBe("idle");
   expect(requests).toHaveLength(3);
   expect([...new Float32Array(requests[2]!.slice().buffer)]).toEqual([Math.fround(0.5)]);
+
+  // Case 3: confirmed host denial during startup ends capture immediately instead of falling back.
+  denyStatus = true;
+  await controller.start();
+  await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+  controller.cancel();
+});
+
+it("keeps recording on a transient cloud-key failure but stops on missing key or denial", async () => {
+  using microphone = capture();
+  let keyMode: "transient" | "missing" | "denied" = "transient";
+  const uploads: Uint8Array[] = [];
+  const fetch = globalThis.fetch;
+  using _network = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url.endsWith("/api/voice/cloud/keys")) {
+      if (keyMode === "transient") return new Response(null, { status: 503 });
+      if (keyMode === "missing") {
+        return Response.json({
+          openai: false,
+          xai: false,
+        });
+      }
+      return Response.json(
+        {
+          _tag: "EnvironmentScopeRequiredError",
+          scope: "orchestration:operate",
+          detail: "Scope denied",
+        },
+        { status: 403 },
+      );
+    }
+    if (request.url.endsWith("/api/voice/cloud/openai/transcribe")) {
+      uploads.push(decodeSpeechPcmRequest(new Uint8Array(await request.arrayBuffer())).pcm);
+      return Response.json({ text: "cloud kept" });
+    }
+    return fetch(input, init);
+  });
+  const onError = vi.fn();
+  const platform = createBrowserVoiceInputPlatform({
+    getPrepared: () => prepared,
+    cloudProvider: "openai",
+    hasAudioConsent: () => true,
+    getStreamingEnabled: () => false,
+    getTranscriptionOptions: () => DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+    getMicrophoneId: () => "",
+    onLevel() {},
+    onDurationLimit() {},
+    onText() {},
+    onError,
+  });
+  const commitDraft = vi.fn();
+  const controller = new VoiceInputController({
+    recorder: platform.recorder,
+    retryFailedRecording: true,
+    getTranscriber: () => platform.transcriber,
+    requestPermission: async () => ({ granted: true, canAskAgain: true }),
+    configureRecording: async () => {},
+    releaseRecording: async () => platform.cancelRecording(),
+    deleteRecording: platform.deleteRecording,
+    readDraft: () => ({ ownerKey: "draft", text: "", selection: { start: 0, end: 0 } }),
+    commitDraft,
+    onStateChange() {},
+  });
+  using _controller = { [Symbol.dispose]: () => controller.dispose() };
+
+  await controller.start();
+  microphone.feed(new Float32Array([0.3]));
+  await controller.stop();
+  expect(onError).not.toHaveBeenCalled();
+  expect(uploads).toHaveLength(1);
+  expect(commitDraft).toHaveBeenCalledWith("cloud kept", { start: 10, end: 10 });
+
+  keyMode = "missing";
+  await controller.start();
+  await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+  controller.cancel();
+
+  keyMode = "denied";
+  await controller.start();
+  await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(2));
+  controller.cancel();
 });

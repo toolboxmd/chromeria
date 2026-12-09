@@ -48,7 +48,7 @@ export function updateComposerTypingGuard(
     case "dictation": {
       if (state.dictating === event.active) return state;
       if (event.active) {
-        return { ...state, dictating: true };
+        return { ...state, dictating: true, lastTypedAt: -Infinity };
       }
       const keepHeld = event.now - state.lastTypedAt < COMPOSER_TYPING_IDLE_MS;
       return {

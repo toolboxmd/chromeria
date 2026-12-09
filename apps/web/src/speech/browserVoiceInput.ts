@@ -12,12 +12,17 @@ import {
   type VoiceTranscriptionOptions,
 } from "@t3tools/client-runtime/voice-input";
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
-import type {
-  SpeechTranscriptionOptions,
-  SpeechStreamText,
-  EnvironmentSpeechStatus,
+import {
+  AuthSessionState,
+  EnvironmentAuthInvalidError,
+  EnvironmentOperationForbiddenError,
+  EnvironmentScopeRequiredError,
+  type CloudSpeechModelId,
+  type CloudSpeechProvider,
+  type EnvironmentSpeechStatus,
+  type SpeechStreamText,
+  type SpeechTranscriptionOptions,
 } from "@t3tools/contracts";
-import type { CloudSpeechModelId, CloudSpeechProvider } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { readAppleSpeechLocales, resolveAppleSpeechLocale } from "./appleSpeech";
@@ -27,6 +32,30 @@ import { msg } from "gt-react";
 import { m } from "../i18n/messages";
 
 const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
+const isEnvironmentRejectionError = Schema.is(
+  Schema.Union([
+    EnvironmentAuthInvalidError,
+    EnvironmentScopeRequiredError,
+    EnvironmentOperationForbiddenError,
+  ]),
+);
+const isAuthSessionState = Schema.is(AuthSessionState);
+
+function isHostRejection(error: unknown): boolean {
+  if (isEnvironmentRejectionError(error)) return true;
+  if (typeof error !== "object" || error === null || !("_tag" in error)) return false;
+  if (
+    error._tag === "RemoteEnvironmentAuthUndeclaredStatusError" &&
+    "status" in error &&
+    (error.status === 401 || error.status === 403)
+  ) {
+    return true;
+  }
+  if (error._tag === "RemoteEnvironmentAuthFetchError" && "cause" in error) {
+    return isAuthSessionState(error.cause);
+  }
+  return false;
+}
 
 export function createBrowserVoiceInputPlatform(input: {
   /** Read per request, so a recording made across a reconnect still reaches its environment. */
@@ -91,10 +120,16 @@ export function createBrowserVoiceInputPlatform(input: {
           code: "unavailable",
           message: m(msg("Choose an OpenRouter model in Settings → Voice.")),
         });
-      await runEnvironmentSpeech(
-        requireCloudSpeechKey(input.getPrepared(), input.cloudProvider),
-        options,
-      );
+      try {
+        await runEnvironmentSpeech(
+          requireCloudSpeechKey(input.getPrepared(), input.cloudProvider),
+          options,
+        );
+      } catch (error) {
+        throwIfVoiceTranscriptionAborted(options.signal);
+        // Confirmed missing key or host denial ends capture; a reconnect falls back to finish.
+        if (isVoiceTranscriptionError(error) || isHostRejection(error)) throw error;
+      }
       throwIfVoiceTranscriptionAborted(options.signal);
       return {
         locale: effectiveSpeechLanguage(cloudSpeechLanguages, recordingOptions.speechLanguage),
@@ -104,8 +139,9 @@ export function createBrowserVoiceInputPlatform(input: {
     let status: EnvironmentSpeechStatus;
     try {
       status = await runEnvironmentSpeech(getEnvironmentSpeechStatus(input.getPrepared()), options);
-    } catch {
+    } catch (error) {
       throwIfVoiceTranscriptionAborted(options.signal);
+      if (isHostRejection(error)) throw error;
       // A reconnect during startup falls back to uploading the kept audio on finish.
       return { locale: "auto", transcribe: transcribeRecording };
     }
@@ -141,8 +177,9 @@ export function createBrowserVoiceInputPlatform(input: {
     let url: string;
     try {
       url = await runEnvironmentSpeech(getEnvironmentSpeechStreamUrl(input.getPrepared()), options);
-    } catch {
+    } catch (error) {
       throwIfVoiceTranscriptionAborted(options.signal);
+      if (isHostRejection(error)) throw error;
       return batch;
     }
     if (!canStream()) return batch;

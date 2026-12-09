@@ -55,15 +55,17 @@ describe("composer typing guard", () => {
     state = updateComposerTypingGuard(state, { type: "idle" });
     expect([...state.held]).toEqual([]);
 
-    // Cancelling dictation without committing releases held requests immediately.
+    // Cancelling dictation without committing releases held requests immediately,
+    // even if typing occurred right before dictation started with no blur.
+    state = updateComposerTypingGuard(state, { type: "type", now: 19_900 });
     state = updateComposerTypingGuard(state, { type: "dictation", active: true, now: 20_000 });
     state = updateComposerTypingGuard(state, {
       type: "requests",
       requestIds: ["approval-1", "question-1", "approval-2"],
-      now: 25_000,
+      now: 20_100,
     });
     expect([...state.held]).toEqual(["approval-2"]);
-    state = updateComposerTypingGuard(state, { type: "dictation", active: false, now: 26_000 });
+    state = updateComposerTypingGuard(state, { type: "dictation", active: false, now: 20_200 });
     expect([...state.held]).toEqual([]);
   });
 });
