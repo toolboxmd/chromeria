@@ -1,3 +1,8 @@
+/* Trap elevated row z-indexes inside the Promachos timeline so sibling overlays (banners, drawers) stay above it. */
+[data-promachos-timeline] {
+  isolation: isolate;
+}
+
 /* Elevate hovered/focused Promachos timeline rows above LegendList's inline item z-index and release paint containment so out-of-flow hover toolbars are neither clipped nor intercepted by following rows. Hover outranks stale focus-within on a sibling row. */
 [data-promachos-timeline]
   .messages-timeline-scroll

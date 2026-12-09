@@ -193,8 +193,8 @@ it("reveals Reply and time beside his messages on hover without reserving vertic
     expect(getComputedStyle(meta).position).toBe("absolute");
     const bubbleBox = bubble.element().getBoundingClientRect();
     const metaBox = meta.getBoundingClientRect();
-    // Meta floats cleanly below the bubble without overlapping bubble text or reserving vertical height.
-    expect(metaBox.top).toBeGreaterThanOrEqual(bubbleBox.bottom - 1);
+    // Meta floats in the right gutter beside the bubble without overlapping text or reserving vertical height.
+    expect(metaBox.left).toBeGreaterThanOrEqual(bubbleBox.right - 1);
 
     await userEvent.hover(screen.getByText("How did it go?"));
     await vi.waitFor(() => expect(getComputedStyle(meta).opacity).toBe("0"));
@@ -379,12 +379,13 @@ it("reserves 0 px for hidden user and assistant hover toolbars on narrow desktop
 });
 
 it.each([375, 480, 640, 900])(
-  "keeps revealed PromachosAssistantMeta clear of wide multi-line bubble glyphs and clickable at %dpx",
+  "keeps revealed PromachosAssistantMeta clear of both current and next bubble glyphs and clickable at %dpx",
   async (width) => {
+    await using _viewport = await wideViewport();
     const threadId = ThreadId.make(`thread-overlap-${width}`);
     const runId = RunId.make(`run-overlap-${width}`);
-    // Older date forces a longer day-aware timestamp ("Mar 17, 19:12" / "Mar 17, 7:12 PM").
-    const at = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
+    // Older date with 12-hour format ("11:45 PM") verifies compact time-of-day in the right gutter.
+    const at = DateTime.makeUnsafe("2026-03-17T23:45:00.000Z");
     const item = {
       threadId,
       runId,
@@ -400,7 +401,9 @@ it.each([375, 480, 640, 900])(
       updatedAt: at,
     };
     const wideText =
-      "This is a wide multi-line Promachos assistant bubble whose final line stretches across the bubble width to verify the hover Reply button and older timestamp never cover any text glyphs.";
+      "This is a wide multi-line Promachos assistant bubble whose final line stretches across the bubble width to verify the hover Reply button and time never cover any text glyphs.";
+    const nextText =
+      "Follow-up bubble directly underneath whose first line must also stay completely uncovered when hovering the bubble above.";
     const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
       visibleTurnItems: [
         {
@@ -418,7 +421,7 @@ it.each([375, 480, 640, 900])(
           ordinal: 2,
           type: "assistant_message" as const,
           messageId: MessageId.make(`a2-${width}`),
-          text: "Follow-up bubble directly underneath.",
+          text: nextText,
           streaming: false,
         },
       ].map((turnItem, position) => ({
@@ -435,6 +438,138 @@ it.each([375, 480, 640, 900])(
     await using screen = await render(
       <MessagesTimeline
         presentation="promachos"
+        timelineEntries={timelineEntries}
+        onReplyToResponse={() => true}
+        isWorking={false}
+        listRef={createRef<LegendListRef | null>()}
+        latestRun={{
+          runId,
+          status: "completed",
+          startedAt: "2026-03-17T23:45:00.000Z",
+          completedAt: "2026-03-17T23:45:00.000Z",
+        }}
+        turnDiffSummaries={[]}
+        runs={[]}
+        routeThreadKey={`environment-local:${threadId}`}
+        onOpenThread={() => {}}
+        onForkFromRun={async () => {}}
+        supportsConversationRollback={false}
+        onRevertToTurnCount={() => {}}
+        isRevertingCheckpoint={false}
+        onImageExpand={() => {}}
+        activeThreadEnvironmentId={"environment-local" as never}
+        markdownCwd={undefined}
+        resolvedTheme="light"
+        timestampFormat="12-hour"
+        workspaceRoot={undefined}
+        anchorMessageId={null}
+        onAnchorReady={() => {}}
+        onAnchorSizeChanged={() => {}}
+        contentInsetEndAdjustment={0}
+        emptyPlaceholderInset={0}
+        liveFollowEnabled
+        onIsAtEndChange={() => {}}
+      />,
+      { container },
+    );
+
+    const firstParagraph = screen.getByText(wideText).element();
+    const secondParagraph = screen.getByText(nextText).element();
+    const firstBubble = firstParagraph.closest<HTMLElement>("div")!;
+    const secondBubble = secondParagraph.closest<HTMLElement>("div")!;
+    await expect.element(page.elementLocator(firstBubble)).toBeVisible();
+    await expect.element(page.elementLocator(secondBubble)).toBeVisible();
+
+    const beforeRect = firstBubble.getBoundingClientRect();
+    // Resting bubble-to-bubble gap stays tight.
+    expect(secondBubble.getBoundingClientRect().top - beforeRect.bottom).toBeLessThanOrEqual(16);
+
+    const row = firstBubble.closest<HTMLElement>("[data-timeline-row-id]")!;
+    const meta = row.querySelector<HTMLElement>("[data-promachos-assistant-meta]")!;
+    await userEvent.hover(firstBubble);
+    await vi.waitFor(() => expect(getComputedStyle(meta).opacity).toBe("1"));
+
+    // Zero layout shift on hover.
+    const afterRect = firstBubble.getBoundingClientRect();
+    expect(afterRect.width).toBe(beforeRect.width);
+    expect(afterRect.height).toBe(beforeRect.height);
+
+    // Assert zero rectangle intersection with every glyph rect in BOTH the current and next bubble.
+    const metaRect = meta.getBoundingClientRect();
+    for (const [label, paragraph] of [
+      ["current bubble", firstParagraph],
+      ["next bubble", secondParagraph],
+    ] as const) {
+      const range = document.createRange();
+      range.selectNodeContents(paragraph);
+      for (const glyphRect of range.getClientRects()) {
+        const overlaps =
+          metaRect.left < glyphRect.right &&
+          metaRect.right > glyphRect.left &&
+          metaRect.top < glyphRect.bottom &&
+          metaRect.bottom > glyphRect.top;
+        expect(overlaps, `meta overlaps ${label} glyph rect at ${width}px`).toBe(false);
+      }
+    }
+
+    // Assert elementFromPoint hits the Reply button cleanly.
+    const replyButton = page
+      .elementLocator(meta)
+      .getByRole("button", { name: "Reply to this response" })
+      .element();
+    const replyRect = replyButton.getBoundingClientRect();
+    const hit = document.elementFromPoint(
+      replyRect.left + replyRect.width / 2,
+      replyRect.top + replyRect.height / 2,
+    );
+    expect(hit, `elementFromPoint for Reply at ${width}px`).not.toBeNull();
+    expect(replyButton.contains(hit), `Reply button intercepted at ${width}px`).toBe(true);
+  },
+);
+
+it("isolates Promachos row z-index so sibling overlays at z-20 win over hovered toolbars when topFadeEnabled is false", async () => {
+  const threadId = ThreadId.make("thread-isolation");
+  const runId = RunId.make("run-isolation");
+  const at = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
+  const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+    visibleTurnItems: [
+      {
+        id: TurnItemId.make("a-iso"),
+        threadId,
+        runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed" as const,
+        title: null,
+        startedAt: at,
+        completedAt: at,
+        updatedAt: at,
+        type: "assistant_message" as const,
+        messageId: MessageId.make("a-iso"),
+        text: "Isolated timeline bubble",
+        streaming: false,
+      },
+    ].map((turnItem, position) => ({
+      item: turnItem,
+      position,
+      visibility: "local" as const,
+      sourceThreadId: threadId,
+      sourceItemId: turnItem.id,
+    })),
+    optimisticMessages: [],
+  });
+  const container = document.createElement("div");
+  container.style.cssText =
+    "position: relative; height: 400px; width: 640px; display: flex; flex-direction: column;";
+  await using screen = await render(
+    <>
+      <MessagesTimeline
+        presentation="promachos"
+        topFadeEnabled={false}
         timelineEntries={timelineEntries}
         onReplyToResponse={() => true}
         isWorking={false}
@@ -466,58 +601,35 @@ it.each([375, 480, 640, 900])(
         emptyPlaceholderInset={0}
         liveFollowEnabled
         onIsAtEndChange={() => {}}
-      />,
-      { container },
-    );
+      />
+      <button
+        type="button"
+        data-testid="sibling-overlay"
+        style={{ position: "absolute", inset: 0, zIndex: 20 }}
+      >
+        Overlay action
+      </button>
+    </>,
+    { container },
+  );
 
-    const firstParagraph = screen.getByText(wideText).element();
-    const firstBubble = firstParagraph.closest<HTMLElement>("div")!;
-    const secondBubble = screen
-      .getByText("Follow-up bubble directly underneath.")
-      .element()
-      .closest<HTMLElement>("div")!;
-    await expect.element(page.elementLocator(firstBubble)).toBeVisible();
-    await expect.element(page.elementLocator(secondBubble)).toBeVisible();
+  const bubble = screen.getByText("Isolated timeline bubble").element();
+  const row = bubble.closest<HTMLElement>("[data-timeline-row-id]")!;
+  const replyButton = row.querySelector<HTMLElement>(
+    'button[aria-label="Reply to this response"]',
+  )!;
+  // Focus the Reply button inside the timeline so the LegendList row elevates to z-index: 100000.
+  replyButton.focus();
+  const overlay = screen.getByTestId("sibling-overlay").element();
+  const replyRect = replyButton.getBoundingClientRect();
+  const hit = document.elementFromPoint(
+    replyRect.left + replyRect.width / 2,
+    replyRect.top + replyRect.height / 2,
+  );
+  expect(hit).toBe(overlay);
+});
 
-    // Resting bubble-to-bubble gap stays tight.
-    expect(
-      secondBubble.getBoundingClientRect().top - firstBubble.getBoundingClientRect().bottom,
-    ).toBeLessThanOrEqual(16);
-
-    const row = firstBubble.closest<HTMLElement>("[data-timeline-row-id]")!;
-    const meta = row.querySelector<HTMLElement>("[data-promachos-assistant-meta]")!;
-    await userEvent.hover(firstBubble);
-    await vi.waitFor(() => expect(getComputedStyle(meta).opacity).toBe("1"));
-
-    // Assert zero rectangle intersection with every glyph line rect inside the bubble.
-    const metaRect = meta.getBoundingClientRect();
-    const range = document.createRange();
-    range.selectNodeContents(firstParagraph);
-    for (const glyphRect of range.getClientRects()) {
-      const overlaps =
-        metaRect.left < glyphRect.right &&
-        metaRect.right > glyphRect.left &&
-        metaRect.top < glyphRect.bottom &&
-        metaRect.bottom > glyphRect.top;
-      expect(overlaps, `meta overlaps glyph rect at ${width}px`).toBe(false);
-    }
-
-    // Assert elementFromPoint hits the Reply button above the following row.
-    const replyButton = page
-      .elementLocator(meta)
-      .getByRole("button", { name: "Reply to this response" })
-      .element();
-    const replyRect = replyButton.getBoundingClientRect();
-    const hit = document.elementFromPoint(
-      replyRect.left + replyRect.width / 2,
-      replyRect.top + replyRect.height / 2,
-    );
-    expect(hit, `elementFromPoint for Reply at ${width}px`).not.toBeNull();
-    expect(replyButton.contains(hit), `Reply button intercepted at ${width}px`).toBe(true);
-  },
-);
-
-it("renders PromachosNoticeLine as plain text in read-only timelines and routes inherited remoteChild via linked/source viewer", async () => {
+it("renders PromachosNoticeLine as plain text in read-only timelines and routes inherited remoteChild via linked-read without RemoteTaskViewer", async () => {
   const onOpenThread = vi.fn();
   const localNotice = {
     label: "Fix build · completed",
@@ -554,7 +666,8 @@ it("renders PromachosNoticeLine as plain text in read-only timelines and routes 
   await expect.element(unresolvedScreen.getByText("Unresolved remote · completed")).toBeVisible();
   expect(unresolvedScreen.container.querySelector("button")).toBeNull();
 
-  // Inherited subagent with remoteChild descriptor (no local subagent record on forked parent) remains clickable.
+  // Inherited subagent with acknowledged remoteChild (lifecycleVersion: 1) and no fork-local subagent
+  // record routes via linked-read instead of opening RemoteTaskViewer with the fork's parentThreadId.
   const inheritedRemoteNotice = {
     label: "Inherited remote · completed",
     tone: "completed" as const,
@@ -567,6 +680,7 @@ it("renders PromachosNoticeLine as plain text in read-only timelines and routes 
         threadId: ThreadId.make("remote-child-2"),
         label: "bestia",
         availability: "current" as const,
+        launch: { lifecycleVersion: 1 } as never,
       },
     },
   };
@@ -583,6 +697,7 @@ it("renders PromachosNoticeLine as plain text in read-only timelines and routes 
   const inheritedButton = inheritedScreen.container.querySelector("button");
   expect(inheritedButton).not.toBeNull();
   await page.elementLocator(inheritedButton!).click();
-  // Routes via linked-read instead of direct onOpenThread on an unconnected environment.
   expect(onOpenThread).not.toHaveBeenCalled();
+  // Does not mount RemoteTaskViewer dialog querying the fork's parentThreadId.
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
 });

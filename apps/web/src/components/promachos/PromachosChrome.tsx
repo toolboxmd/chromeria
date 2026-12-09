@@ -173,7 +173,8 @@ function PromachosLinkedNoticeLine({
   const agent = useAtomValue(environmentThreadDetails.threadAtom(parentRef), (thread) =>
     findPromachosNoticeSubagent(notice.target, thread?.projection.subagents),
   );
-  // Inherited subagent items on forked threads may have no local subagent record yet carry `remoteChild`.
+  // Inherited subagent items on forked threads have no fork-local subagent record, so strip
+  // `launch` to route via linked-read instead of querying RemoteTaskViewer with the fork's parentThreadId.
   const openAgent =
     agent ??
     (notice.target?.remoteChild !== undefined && notice.target.subagentId !== undefined
@@ -184,7 +185,10 @@ function PromachosLinkedNoticeLine({
             notice.target.threadId !== undefined && notice.target.environmentId === null
               ? notice.target.threadId
               : null,
-          remoteChild: notice.target.remoteChild,
+          remoteChild: {
+            ...notice.target.remoteChild,
+            launch: undefined,
+          },
           title: notice.label,
           result: null,
         }
