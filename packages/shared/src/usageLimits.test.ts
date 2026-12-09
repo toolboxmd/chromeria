@@ -456,6 +456,43 @@ describe("new thread model fallback", () => {
       selection: { instanceId: selection.instanceId, model: "Fable" },
       fallback: null,
     });
+
+    // Custom primary slug colliding with a stock alias on backup B must NOT switch to B's stock model.
+    const customSlugPrimary = provider({
+      instanceId: selection.instanceId,
+      models: [{ slug: "fable", name: "Custom Fable", isCustom: true, capabilities: null }],
+      usageLimits: limited.usageLimits,
+    });
+    const stockAliasBackup = provider({
+      instanceId: sub2Id,
+      models: [
+        {
+          slug: "claude-fable-5-2",
+          name: "Fable",
+          isCustom: false,
+          aliases: ["fable"],
+          capabilities: null,
+        },
+      ],
+    });
+    const exactCustomSub3 = provider({
+      instanceId: sub3Id,
+      models: [{ slug: "fable", name: "Custom Fable", isCustom: true, capabilities: null }],
+    });
+    const skippedAliasCollision = resolveNewThreadModelSelection({
+      ...defaults,
+      defaultSelection: { instanceId: selection.instanceId, model: "fable" },
+      providers: [customSlugPrimary, stockAliasBackup, exactCustomSub3],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances,
+        prismInstanceFallbacks: { [selection.instanceId]: [sub2Id, sub3Id] },
+      },
+    });
+    expect(skippedAliasCollision.selection).toEqual({
+      instanceId: sub3Id,
+      model: "fable",
+    });
   });
   it.each([undefined])("treats an unknown reset as exhausted: %s", (resetsAt) => {
     expect(

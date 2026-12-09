@@ -63,8 +63,15 @@ export const projectDefaultSelection = Effect.fn("Prism.projectDefaultSelection"
   );
 });
 
-function findProviderModel(provider: ServerProvider | undefined, model: string) {
+function findProviderModel(
+  provider: ServerProvider | undefined,
+  model: string,
+  options?: { readonly exactSlugOnly?: boolean },
+) {
   if (!provider) return undefined;
+  if (options?.exactSlugOnly) {
+    return provider.models.find((candidate) => candidate.slug === model);
+  }
   const normalized = model.toLowerCase();
   return provider.models.find(
     (candidate) =>
@@ -164,9 +171,12 @@ function usageBlock(
   failures: ReadonlyArray<UsageLimitFailure>,
   now: number,
   model: string,
+  exactSlugOnly?: boolean,
 ) {
   // Model-scoped windows list slugs; a Color may name the model by an alias.
-  const slug = findProviderModel(provider, model)?.slug ?? model;
+  const slug =
+    findProviderModel(provider, model, exactSlugOnly ? { exactSlugOnly: true } : undefined)?.slug ??
+    model;
   const window = exhaustedWindow(provider, now, slug);
   if (window)
     return `${window.label} usage window is exhausted ${window.resetsAt ? `until ${window.resetsAt}` : "with no reported reset"}`;
@@ -290,11 +300,6 @@ const make = Effect.gen(function* () {
         const modelSelection = input.validate ? yield* input.validate(explicit) : explicit;
         const providers = ui ? yield* registry.getProviders : [];
         // A Color may name a model by an alias of the slug a selection carries.
-        const slug = (instanceId: string, model: string) =>
-          findProviderModel(
-            providers.find((p) => p.instanceId === instanceId),
-            model,
-          )?.slug ?? model;
         const isUiColor = (selection: ModelSelection) =>
           preferences.some((color) => {
             if (
@@ -306,11 +311,18 @@ const make = Effect.gen(function* () {
               ).includes(selection.instanceId)
             )
               return false;
-            const sourceModel = slug(color.instanceId, color.model);
-            return (
-              slug(selection.instanceId, sourceModel) ===
-              slug(selection.instanceId, selection.model)
+            const primaryMatch = findProviderModel(
+              providers.find((p) => p.instanceId === color.instanceId),
+              color.model,
             );
+            const selectionProvider = providers.find((p) => p.instanceId === selection.instanceId);
+            const expectedSlug =
+              primaryMatch !== undefined
+                ? primaryMatch.slug
+                : (findProviderModel(selectionProvider, color.model)?.slug ?? color.model);
+            const selectionSlug =
+              findProviderModel(selectionProvider, selection.model)?.slug ?? selection.model;
+            return expectedSlug === selectionSlug;
           });
         if (ui && !isUiColor(explicit) && !isUiColor(modelSelection))
           return yield* new OrchestratorMcpFailure({
@@ -360,8 +372,8 @@ const make = Effect.gen(function* () {
       for (const candidate of candidates) {
         if (started.length >= count) break;
         const primaryProvider = providers.find((p) => p.instanceId === candidate.instanceId);
-        const resolvedSourceModel =
-          findProviderModel(primaryProvider, candidate.model)?.slug ?? candidate.model;
+        const primaryMatch = findProviderModel(primaryProvider, candidate.model);
+        const resolvedSourceModel = primaryMatch?.slug ?? candidate.model;
         const attemptInstanceIds = [
           candidate.instanceId,
           ...resolveFallbackInstanceChain(
@@ -372,6 +384,7 @@ const make = Effect.gen(function* () {
         ];
         for (const attemptInstanceId of attemptInstanceIds) {
           const isFallback = attemptInstanceId !== candidate.instanceId;
+          const exactSlugOnly = isFallback && primaryMatch !== undefined;
           const attempt = isFallback
             ? { ...candidate, instanceId: attemptInstanceId, model: resolvedSourceModel }
             : candidate;
@@ -427,12 +440,12 @@ const make = Effect.gen(function* () {
             providers = yield* registry.getProviders;
             provider = providers.find((p) => p.instanceId === attempt.instanceId) ?? provider;
           }
-          const block = usageBlock(provider, failures, now, attempt.model);
+          const block = usageBlock(provider, failures, now, attempt.model, exactSlugOnly);
           if (block !== undefined) {
             // No credit check for an unavailable instance or an unadvertised model.
             const mayUseCredits =
               provider.availability !== "unavailable" &&
-              findProviderModel(provider, attempt.model) !== undefined;
+              findProviderModel(provider, attempt.model, { exactSlugOnly }) !== undefined;
             const credits: CodexCreditAdmission = mayUseCredits
               ? (creditAdmissions.get(attempt.instanceId) ??
                 (yield* codexCreditAdmission(provider, now, settings.getSettings, failures)))
@@ -453,7 +466,7 @@ const make = Effect.gen(function* () {
             skip(attempt, "provider is unavailable");
             continue;
           }
-          const model = findProviderModel(provider, attempt.model);
+          const model = findProviderModel(provider, attempt.model, { exactSlugOnly });
           if (!model && !rechecking && (preferences.length > 0 || provider.models.length > 0)) {
             skip(attempt, "model is not advertised by the provider");
             continue;

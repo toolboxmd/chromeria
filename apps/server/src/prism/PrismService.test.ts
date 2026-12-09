@@ -2220,6 +2220,87 @@ describe("PrismService instance fallbacks", () => {
             ),
           ),
         );
+
+        // Custom primary slug colliding with a stock alias on backup B must NOT match B's stock model.
+        const customPrimary: ServerProvider = {
+          ...p1,
+          usageLimits: {
+            checkedAt: "2026-09-01T00:00:00.000Z",
+            windows: [
+              {
+                id: "5h",
+                kind: "session",
+                label: "5h",
+                usedPercent: 100,
+                resetsAt: "2026-09-01T05:00:00.000Z",
+              },
+            ],
+          },
+          models: [
+            ...p1.models,
+            {
+              slug: "fable",
+              name: "Custom Fable",
+              isCustom: true,
+              capabilities: null,
+            },
+          ],
+        };
+        const exactCustomBackup: ServerProvider = {
+          ...p3,
+          models: [
+            ...p3.models,
+            {
+              slug: "fable",
+              name: "Custom Fable",
+              isCustom: true,
+              capabilities: null,
+            },
+          ],
+        };
+        yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          const rejectedCollisionUi = yield* Effect.flip(
+            service.resolve({
+              projectId,
+              role: "worker",
+              lane: "ui",
+              explicit: { instanceId: claude2, model: "claude-fable-5-2" },
+            }),
+          );
+          assert.strictEqual(rejectedCollisionUi.code, "invalid_request");
+
+          const autoResult = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+          });
+          assert.deepStrictEqual(autoResult.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([customPrimary, aliasBackup, exactCustomBackup]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      worker: {
+                        lanes: {
+                          ui: [{ instanceId: claude1, model: "fable" }],
+                        },
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
       }),
   );
 });

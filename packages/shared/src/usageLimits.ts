@@ -119,17 +119,22 @@ export function resolveNewThreadModelSelection(input: {
   if (input.explicitSelection || !selection) return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
   if (!provider) return unchanged;
-  const resolveModelSlug = (candidate: ServerProvider, model: string): string => {
+  const findProviderModel = (
+    candidate: ServerProvider,
+    model: string,
+    options?: { readonly exactSlugOnly?: boolean },
+  ) => {
+    if (options?.exactSlugOnly) {
+      return candidate.models.find((entry) => entry.slug === model);
+    }
     const normalized = model.toLowerCase();
-    return (
-      candidate.models.find(
-        (entry) =>
-          entry.slug === model ||
-          entry.aliases?.some((alias) => alias.toLowerCase() === normalized),
-      )?.slug ?? model
+    return candidate.models.find(
+      (entry) =>
+        entry.slug === model || entry.aliases?.some((alias) => alias.toLowerCase() === normalized),
     );
   };
-  const resolvedSourceModel = resolveModelSlug(provider, selection.model);
+  const primaryMatch = findProviderModel(provider, selection.model);
+  const resolvedSourceModel = primaryMatch?.slug ?? selection.model;
   const window = exhaustedUsageWindow(provider, input.now, resolvedSourceModel);
   if (!window) return unchanged;
   const canUseProvider = (
@@ -150,7 +155,6 @@ export function resolveNewThreadModelSelection(input: {
         input.projectId ?? null,
         candidate.instanceId,
       ));
-  const normalizedSourceModel = resolvedSourceModel.toLowerCase();
   const driverForInstance = (instanceId: ProviderInstanceId) =>
     input.providers.find((entry) => entry.instanceId === instanceId)?.driver ??
     input.settings?.providerInstances[instanceId]?.driver ??
@@ -162,11 +166,9 @@ export function resolveNewThreadModelSelection(input: {
   )) {
     const candidate = input.providers.find((entry) => entry.instanceId === fallbackInstanceId);
     if (!candidate || candidate.driver !== provider.driver) continue;
-    const advertised = candidate.models.find(
-      (entry) =>
-        entry.slug === resolvedSourceModel ||
-        entry.aliases?.some((alias) => alias.toLowerCase() === normalizedSourceModel),
-    );
+    const advertised = findProviderModel(candidate, resolvedSourceModel, {
+      exactSlugOnly: primaryMatch !== undefined,
+    });
     if (!advertised) continue;
     if (
       !selectionOptionsCompatible(selection.options, advertised.capabilities?.optionDescriptors)
@@ -186,7 +188,11 @@ export function resolveNewThreadModelSelection(input: {
   );
   if (
     !fallback ||
-    !canUseProvider(fallback, resolveModelSlug(fallback, input.fallbackSelection.model))
+    !canUseProvider(
+      fallback,
+      findProviderModel(fallback, input.fallbackSelection.model)?.slug ??
+        input.fallbackSelection.model,
+    )
   ) {
     return unchanged;
   }
