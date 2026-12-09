@@ -31,11 +31,13 @@ import {
   GitCommandError,
   LEGACY_EXECUTION_PURPOSE,
   MessageId,
+  NodeId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   OrchestrationV2ThreadProjectionJson,
   OrchestratorMcpFailure,
+  RunId,
   ScheduledTaskError,
   ScheduledTaskId,
   type ServerProvider,
@@ -4853,5 +4855,113 @@ it.effect(
         ).toBe(configB);
       }),
     ).pipe(Effect.provide(registered));
+  },
+);
+
+it.effect(
+  "inherit launch records unknown_cause when a conflicting native background subagent overlaps the parent run",
+  () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+      const parent = yield* launches.launch({
+        ...launchInput({
+          command: "inherit-conflict-parent",
+          thread: "thread:inherit-conflict-parent",
+          message: "Work on issue 1200",
+        }),
+        purposeIntent: {
+          version: 1,
+          intent: {
+            type: "reference",
+            reference: {
+              host: "github.com",
+              repository: "example/repo",
+              kind: "issue",
+              number: 1200,
+            },
+          },
+        },
+      });
+      const parentProj = yield* threads.getThreadProjection(parent.threadId);
+      const parentRun = parentProj.runs[0]!;
+      const olderRunId = RunId.make("run:inherit-conflict-parent:older");
+      const subagentId = NodeId.make("node:inherit-conflict-native-subagent");
+      const payload = JSON.stringify({
+        id: subagentId,
+        threadId: parent.threadId,
+        runId: olderRunId,
+        parentNodeId: parentRun.rootNodeId ?? NodeId.make("node:root"),
+        origin: "provider_native",
+        createdBy: "agent",
+        driver: "codex",
+        providerInstanceId: parentRun.providerInstanceId,
+        providerThreadId: null,
+        childThreadId: null,
+        nativeTaskRef: null,
+        role: null,
+        title: "Older native subagent",
+        model: null,
+        prompt: "Older native subagent prompt",
+        status: "running",
+        result: null,
+        error: null,
+        startedAt: nowIso,
+        completedAt: null,
+        updatedAt: nowIso,
+      });
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_subagents (
+          subagent_id,
+          thread_id,
+          run_id,
+          parent_node_id,
+          provider,
+          provider_instance_id,
+          origin,
+          status,
+          started_at,
+          updated_at,
+          payload_json
+        ) VALUES (
+          ${subagentId},
+          ${parent.threadId},
+          ${olderRunId},
+          ${parentRun.rootNodeId ?? NodeId.make("node:root")},
+          ${"codex"},
+          ${parentRun.providerInstanceId},
+          ${"provider_native"},
+          ${"running"},
+          ${nowIso},
+          ${nowIso},
+          ${payload}
+        )
+      `;
+      const launchBase = launchInput({
+        command: "inherit-conflict-reviewer",
+        thread: "thread:inherit-conflict-reviewer",
+        message: "Review with explicit inherit",
+      });
+      const launchArgs = {
+        ...launchBase,
+        messageId: launchBase.initialMessage!.messageId,
+        purposeIntent: { version: 1 as const, intent: { type: "inherit" as const } },
+        purposeParentRun: { threadId: parent.threadId, runId: parentRun.id },
+      };
+      const launched = yield* launches.replayOrLaunch(launchArgs, launches.launch(launchArgs));
+      const childProj = yield* threads.getThreadProjection(launched.threadId);
+      expect(childProj.runs[0]?.purpose?.scope).toEqual({
+        type: "unscoped",
+        reason: "unknown_cause",
+      });
+      // Replaying the same launch key after the subagent completes still returns the same thread.
+      yield* sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = ${subagentId}`;
+      const replayed = yield* launches.replayOrLaunch(launchArgs, launches.launch(launchArgs));
+      expect(replayed.threadId).toBe(launched.threadId);
+    }).pipe(Effect.provide(harness.layer));
   },
 );
