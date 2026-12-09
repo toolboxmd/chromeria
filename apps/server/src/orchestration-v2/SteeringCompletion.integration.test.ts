@@ -4328,6 +4328,18 @@ it.effect.each(["steer", "queue"] as const)("follows a %s send to completion", (
       const accepted = yield* threadManagement.sendToThread(input);
       assert.equal(accepted.delivery, mode === "queue" ? "queued" : "steered");
       const active = started[0]!;
+      // A plain wait already running when Send now moves the message follows the turn it joined.
+      const plainWait =
+        mode === "queue"
+          ? yield* threadManagement
+              .waitForThread({
+                projectId: input.projectId,
+                threadId,
+                runId: accepted.run.id,
+                timeoutMs: 60 * 60 * 1_000,
+              })
+              .pipe(Effect.forkScoped({ startImmediately: true }))
+          : undefined;
       if (mode === "queue") {
         yield* orchestrator.dispatch({
           type: "queued-message.promote-to-steer",
@@ -4369,6 +4381,12 @@ it.effect.each(["steer", "queue"] as const)("follows a %s send to completion", (
       yield* Fiber.join(waiting);
       yield* worker.drain();
 
+      if (plainWait !== undefined) {
+        const plain = yield* Fiber.join(plainWait);
+        assert.equal(plain.run?.id, active.runId);
+        assert.equal(plain.run?.status, "completed");
+        assert.isFalse(plain.timedOut);
+      }
       if (mode === "queue") {
         assert.lengthOf(started, 1);
         assert.lengthOf(steered, 1);

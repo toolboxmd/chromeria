@@ -1505,6 +1505,17 @@ describe("Promachos shelf", () => {
       },
     ]);
     expect(threadJumpTarget(collapsed, "thread.jump.1")).toBeNull();
+    // Thread-group members stay together, as on every other shelf.
+    const group = { id: "pair", name: "Pair" };
+    const grouped = layout(
+      [rows[0]!, { ...rows[1]!, group }, conversation("member", { activeOrderKey: "d", group })],
+      { promachosShelfExpanded: true },
+    );
+    expect(ids(grouped)).toEqual([
+      ThreadId.make("first"),
+      ThreadId.make("member"),
+      ThreadId.make("later"),
+    ]);
   });
 
   it("places Promachos after Working and before Snoozed and Settled, including collapsed shelves", () => {
