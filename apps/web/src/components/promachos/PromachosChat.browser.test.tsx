@@ -1,7 +1,7 @@
 import "~/index.css";
 
 import { type LegendListRef } from "@legendapp/list/react";
-import { MessageId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import { MessageId, NodeId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { createRef, useState } from "react";
 import { expect, it, vi } from "vite-plus/test";
@@ -63,8 +63,9 @@ it("attaches the card to the composer once when the chat has no host", async () 
   );
 });
 
-it("reveals only Reply and the time under his messages on hover", async () => {
+it("reveals Reply and time beside his messages on hover without reserving vertical gap, and renders clickable column-fitted status lines", async () => {
   const threadId = ThreadId.make("thread-hover-meta");
+  const childThreadId = ThreadId.make("thread-child-task");
   const runId = RunId.make("run-1");
   const at = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
   const item = {
@@ -113,6 +114,20 @@ it("reveals only Reply and the time under his messages on hover", async () => {
         text: "All checks passed.",
         streaming: false,
       },
+      {
+        ...item,
+        id: TurnItemId.make("notif-1"),
+        ordinal: 4,
+        type: "notification" as const,
+        source: {
+          kind: "delegated_task" as const,
+          taskIds: [NodeId.make("task-1")],
+          childThreadId,
+        },
+        outcome: "completed" as const,
+        summary:
+          'Delegated task "Fix Promachos vertical spacing and very long delegated task title that must truncate inside the chat column" completed',
+      },
     ].map((turnItem, position) => ({
       item: turnItem,
       position,
@@ -123,6 +138,7 @@ it("reveals only Reply and the time under his messages on hover", async () => {
     optimisticMessages: [],
   });
   const onReplyToResponse = vi.fn();
+  const onOpenThread = vi.fn();
   const container = document.createElement("div");
   container.style.cssText = "height: 600px; width: 900px; display: flex; flex-direction: column;";
   await using screen = await render(
@@ -141,7 +157,7 @@ it("reveals only Reply and the time under his messages on hover", async () => {
       turnDiffSummaries={[]}
       runs={[]}
       routeThreadKey={`environment-local:${threadId}`}
-      onOpenThread={() => {}}
+      onOpenThread={onOpenThread}
       onForkFromRun={async () => {}}
       supportsConversationRollback={false}
       onRevertToTurnCount={() => {}}
@@ -163,17 +179,21 @@ it("reveals only Reply and the time under his messages on hover", async () => {
     { container },
   );
 
-  // His reply and a message he sent with `send_to_user` are both bubbles with the same row.
+  // His reply and a message he sent with `send_to_user` are both bubbles with hover meta beside them (0 px below).
   for (const [text, messageId] of [
     ["All checks passed.", "answer"],
     ["Here is the draft.", "sent"],
   ] as const) {
     const bubble = screen.getByText(text);
     await expect.element(bubble).toBeVisible();
-    const meta = bubble
-      .element()
-      .closest(".group\\/assistant")!
-      .querySelector<HTMLElement>("[data-promachos-assistant-meta]")!;
+    const row = bubble.element().closest<HTMLElement>("[data-timeline-row-id]")!;
+    const meta = row.querySelector<HTMLElement>("[data-promachos-assistant-meta]")!;
+    const bubbleBox = bubble.element().getBoundingClientRect();
+    const metaBox = meta.getBoundingClientRect();
+    // Meta sits horizontally beside the bubble, not stacked underneath it.
+    expect(metaBox.left).toBeGreaterThanOrEqual(bubbleBox.right - 1);
+    expect(metaBox.bottom).toBeLessThanOrEqual(bubbleBox.bottom + 12);
+
     await userEvent.hover(screen.getByText("How did it go?"));
     await vi.waitFor(() => expect(getComputedStyle(meta).opacity).toBe("0"));
     await userEvent.hover(bubble);
@@ -191,4 +211,43 @@ it("reveals only Reply and the time under his messages on hover", async () => {
       }),
     );
   }
+
+  // Tight resting gap between consecutive Promachos bubbles (no ~26px invisible hover row gap).
+  const sentRowBox = screen
+    .getByText("Here is the draft.")
+    .element()
+    .closest<HTMLElement>("[data-timeline-row-id]")!
+    .getBoundingClientRect();
+  const answerBubbleBox = screen
+    .getByText("All checks passed.")
+    .element()
+    .closest<HTMLElement>("[data-timeline-row-id]")!
+    .getBoundingClientRect();
+  expect(answerBubbleBox.top - sentRowBox.bottom).toBeLessThanOrEqual(2);
+
+  // User bubble hover actions float beside the bubble instead of reserving vertical height below it.
+  const userBubble = screen
+    .getByText("How did it go?")
+    .element()
+    .closest<HTMLElement>("[data-user-message-bubble]")!;
+  const userRow = userBubble.closest<HTMLElement>("[data-timeline-row-id]")!;
+  expect(
+    userRow.getBoundingClientRect().bottom - userBubble.getBoundingClientRect().bottom,
+  ).toBeLessThanOrEqual(12);
+
+  // Clean inline status line stays strictly inside the chat column and navigates on click.
+  const noticeLine = screen.container.querySelector<HTMLElement>("[data-promachos-notice-line]")!;
+  await expect.element(page.elementLocator(noticeLine)).toBeVisible();
+  const noticeButton = page.elementLocator(noticeLine).getByRole("button");
+  await expect.element(noticeButton).toBeVisible();
+  expect(noticeButton.element().textContent).toContain("Fix Promachos vertical spacing");
+  expect(noticeButton.element().textContent).not.toContain('Delegated task "');
+
+  const laneBox = noticeLine.closest<HTMLElement>(".chat-content-lane")!.getBoundingClientRect();
+  const noticeBox = noticeButton.element().getBoundingClientRect();
+  expect(noticeBox.left).toBeGreaterThanOrEqual(laneBox.left - 1);
+  expect(noticeBox.right).toBeLessThanOrEqual(laneBox.right + 1);
+
+  await noticeButton.click();
+  expect(onOpenThread).toHaveBeenCalledWith(childThreadId);
 });

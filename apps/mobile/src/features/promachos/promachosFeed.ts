@@ -1,7 +1,9 @@
 import type { RunId } from "@t3tools/contracts";
 import {
+  promachosNoticeForTurnItem,
   promachosStartsTimeGroup,
   promachosTurnItemDisposition,
+  type PromachosNotice,
 } from "@t3tools/client-runtime/promachos/items";
 import type {
   ThreadFeedActivity,
@@ -71,8 +73,11 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
           const disposition = promachosTurnItemDisposition(only.projectedItem.item);
           if (disposition === "keep") {
             push(row);
-          } else if (disposition === "notice" && only.summary) {
-            push(lineRow(row, PROMACHOS_NOTICE_ROW_PREFIX, only.summary, only.id));
+          } else if (disposition === "notice") {
+            const notice = promachosNoticeForTurnItem(only.projectedItem.item, only.summary);
+            if (notice !== null) {
+              push(lineRow(row, PROMACHOS_NOTICE_ROW_PREFIX, notice.label, only.id, notice));
+            }
           }
           break;
         }
@@ -102,9 +107,15 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
             } else {
               keptBatch.push(activity);
             }
-          } else if (disposition === "notice" && activity.summary) {
-            flushKept();
-            push(lineRow(row, PROMACHOS_NOTICE_ROW_PREFIX, activity.summary, activity.id));
+          } else if (disposition === "notice") {
+            const notice = promachosNoticeForTurnItem(
+              activity.projectedItem.item,
+              activity.summary,
+            );
+            if (notice !== null) {
+              flushKept();
+              push(lineRow(row, PROMACHOS_NOTICE_ROW_PREFIX, notice.label, activity.id, notice));
+            }
           }
         }
         flushKept();
@@ -171,12 +182,19 @@ export function promachosWorkGroupIds(feed: ReadonlyArray<ThreadFeedEntry>): Rea
 }
 
 /** A centered line, carried as a labelled status row; the label is the notice's text. */
-function lineRow(row: ThreadFeedEntry, prefix: string, label?: string, key?: string): StatusRow {
+function lineRow(
+  row: ThreadFeedEntry,
+  prefix: string,
+  label?: string,
+  key?: string,
+  promachosNotice?: PromachosNotice,
+): StatusRow {
   return {
     type: "thinking",
     id: `${prefix}${key ?? row.id}`,
     createdAt: row.createdAt,
     runId: "runId" in row ? row.runId : row.message.runId,
     ...(label === undefined ? {} : { label }),
+    ...(promachosNotice === undefined ? {} : { promachosNotice }),
   };
 }

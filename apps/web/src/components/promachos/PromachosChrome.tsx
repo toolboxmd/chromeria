@@ -1,8 +1,17 @@
+import { useAtomValue } from "@effect/atom-react";
+import {
+  resolvePromachosNoticeTarget,
+  type PromachosNotice,
+  type PromachosNoticeTone,
+} from "@t3tools/client-runtime/promachos/items";
 import { promachosStatusText } from "@t3tools/client-runtime/promachos/status";
+import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import { useGT, useLocale } from "gt-react";
+import { CheckIcon, ChevronRightIcon } from "lucide-react";
 import type { MouseEvent } from "react";
 
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
+import { environmentThreadDetails } from "../../state/threads";
 import { ActivityShimmerOverlay } from "../chat/TimelineRowParts";
 
 /** The chat's centered name pill: the conversation's title. */
@@ -82,7 +91,7 @@ export function PromachosLine(
   const gt = useGT();
   const locale = useLocale();
   return (
-    <div className="flex items-center justify-center py-2 text-muted-foreground/80 text-xs">
+    <div className="flex min-w-0 max-w-full items-center justify-center py-2 text-muted-foreground/80 text-xs">
       <span className="min-w-0 truncate">
         {props.kind === "time"
           ? lineTime(
@@ -94,5 +103,104 @@ export function PromachosLine(
           : props.label}
       </span>
     </div>
+  );
+}
+
+function PromachosNoticeIndicator({ tone }: { tone: PromachosNoticeTone }) {
+  switch (tone) {
+    case "completed":
+      return (
+        <CheckIcon aria-hidden="true" className="size-3 shrink-0 text-success-foreground/80" />
+      );
+    case "failed":
+      return (
+        <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-destructive/80" />
+      );
+    case "warning":
+      return <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-warning/80" />;
+    case "running":
+      return <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-primary/70" />;
+    case "neutral":
+      return null;
+  }
+}
+
+function PromachosNoticeRowContent({
+  notice,
+  target,
+  onOpenThread,
+}: {
+  notice: PromachosNotice;
+  target: { readonly threadId: ThreadId; readonly environmentId: EnvironmentId | null } | null;
+  onOpenThread?: ((threadId: ThreadId, environmentId?: EnvironmentId) => void) | undefined;
+}) {
+  const interactive = target !== null && onOpenThread !== undefined;
+  return (
+    <div
+      className="flex min-w-0 max-w-full items-center justify-center py-1 text-muted-foreground/80 text-xs"
+      data-promachos-notice-line=""
+      data-promachos-notice-tone={notice.tone}
+    >
+      {interactive ? (
+        <button
+          type="button"
+          onClick={() =>
+            target.environmentId === null
+              ? onOpenThread(target.threadId)
+              : onOpenThread(target.threadId, target.environmentId)
+          }
+          className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-0.5 text-muted-foreground/85 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <PromachosNoticeIndicator tone={notice.tone} />
+          <span className="min-w-0 truncate">{notice.label}</span>
+          <ChevronRightIcon aria-hidden="true" className="size-3 shrink-0 opacity-60" />
+        </button>
+      ) : (
+        <div className="inline-flex min-w-0 max-w-full items-center gap-1.5 px-2.5 py-0.5">
+          <PromachosNoticeIndicator tone={notice.tone} />
+          <span className="min-w-0 truncate">{notice.label}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PromachosLinkedNoticeLine({
+  notice,
+  parentRef,
+  onOpenThread,
+}: {
+  notice: PromachosNotice;
+  parentRef: ScopedThreadRef;
+  onOpenThread?: ((threadId: ThreadId, environmentId?: EnvironmentId) => void) | undefined;
+}) {
+  const target = useAtomValue(environmentThreadDetails.threadAtom(parentRef), (thread) =>
+    resolvePromachosNoticeTarget(notice.target, thread?.projection.subagents),
+  );
+  return <PromachosNoticeRowContent notice={notice} target={target} onOpenThread={onOpenThread} />;
+}
+
+/** Compact, column-fitted inline status line for Promachos mode (clickable when a child thread resolves). */
+export function PromachosNoticeLine({
+  notice,
+  parentRef,
+  onOpenThread,
+}: {
+  notice: PromachosNotice;
+  parentRef: ScopedThreadRef | null;
+  onOpenThread?: ((threadId: ThreadId, environmentId?: EnvironmentId) => void) | undefined;
+}) {
+  if (notice.target !== undefined && parentRef !== null) {
+    return (
+      <PromachosLinkedNoticeLine
+        notice={notice}
+        parentRef={parentRef}
+        onOpenThread={onOpenThread}
+      />
+    );
+  }
+  const directTarget = resolvePromachosNoticeTarget(notice.target, undefined);
+  return (
+    <PromachosNoticeRowContent notice={notice} target={directTarget} onOpenThread={onOpenThread} />
   );
 }

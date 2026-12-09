@@ -1991,6 +1991,7 @@ function getItemType(item: MessagesTimelineRow) {
 }
 
 const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {
+  const ctx = use(TimelineRowCtx);
   const isExpandedToolGroup = row.kind === "work" && row.isExpandedToolGroup;
   const isSubagentGroup = row.kind === "event" && row.projectedItem.item.type === "subagent";
   const isWorkLogRow =
@@ -2012,8 +2013,8 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
             : row.kind === "message" && row.groupedWithNext
               ? "pb-1"
               : (row.kind === "message" &&
-                    row.message.role === "assistant" &&
-                    !row.showAssistantMeta) ||
+                    (ctx.promachos ||
+                      (row.message.role === "assistant" && !row.showAssistantMeta))) ||
                   row.kind === "worktree-setup" ||
                   row.kind === "event" ||
                   row.kind === "attempt-fold" ||

@@ -1,6 +1,31 @@
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  NodeId,
+  OrchestrationV2Subagent,
+  OrchestrationV2TurnItem,
+  ThreadId,
+} from "@t3tools/contracts";
+
+import { formatSubagentDisplayTitle } from "../state/subagentDisplay.ts";
+import { notificationChildThreadId, notificationSubagentId } from "../state/threadExecution.ts";
+import { subagentChildTarget } from "../state/threadRelationships.ts";
 
 export type PromachosTurnItemDisposition = "keep" | "notice" | "hide";
+
+export type PromachosNoticeTone = "completed" | "failed" | "warning" | "running" | "neutral";
+
+export interface PromachosNoticeTarget {
+  readonly threadId?: ThreadId | undefined;
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly subagentId?: NodeId | undefined;
+  readonly taskIds?: ReadonlyArray<NodeId> | undefined;
+}
+
+export interface PromachosNotice {
+  readonly label: string;
+  readonly tone: PromachosNoticeTone;
+  readonly target?: PromachosNoticeTarget | undefined;
+}
 
 /**
  * Exhaustive classification of every V2 turn item for Promachos mode.
@@ -28,9 +53,9 @@ export function promachosTurnItemDisposition(
       return item.status === "failed" ? "keep" : "hide";
     case "handoff":
     case "fork":
-      return "notice";
     case "subagent":
     case "notification":
+      return "notice";
     case "reasoning":
     case "todo_list":
     case "user_input_request":
@@ -48,6 +73,122 @@ export function promachosTurnItemDisposition(
       return exhaustive;
     }
   }
+}
+
+/** Normalizes raw notice text into a concise single-line label for Promachos status rows. */
+export function cleanPromachosNoticeLabel(raw: string): string {
+  const collapsed = raw.replace(/\s+/gu, " ").trim();
+  if (!collapsed) return "";
+  const delegated = /^Delegated task\s+"([^"]+)"(?:\s+(.+))?$/iu.exec(collapsed);
+  if (delegated !== null) {
+    const title = formatSubagentDisplayTitle(delegated[1]!.trim());
+    const rest = delegated[2]?.trim();
+    return rest ? `${title} · ${rest}` : title;
+  }
+  return formatSubagentDisplayTitle(collapsed);
+}
+
+/** Builds structured notice presentation and optional child-thread target for a notice turn item. */
+export function promachosNoticeForTurnItem(
+  item: OrchestrationV2TurnItem,
+  fallbackLabel?: string,
+): PromachosNotice | null {
+  switch (item.type) {
+    case "notification": {
+      const label = cleanPromachosNoticeLabel(item.summary || fallbackLabel || "");
+      if (!label) return null;
+      const tone: PromachosNoticeTone =
+        item.outcome === "completed"
+          ? "completed"
+          : item.outcome === "failed"
+            ? "failed"
+            : item.outcome === "cancelled"
+              ? "warning"
+              : "neutral";
+      const childThreadId = notificationChildThreadId(item.source);
+      const subagentId = notificationSubagentId(item.source);
+      const taskIds = item.source.kind === "delegated_task" ? item.source.taskIds : undefined;
+      const target: PromachosNoticeTarget | undefined =
+        childThreadId !== undefined ||
+        subagentId !== undefined ||
+        (taskIds !== undefined && taskIds.length > 0)
+          ? {
+              ...(childThreadId !== undefined ? { threadId: childThreadId } : {}),
+              ...(subagentId !== undefined ? { subagentId } : {}),
+              ...(taskIds !== undefined && taskIds.length > 0 ? { taskIds } : {}),
+            }
+          : undefined;
+      return target === undefined ? { label, tone } : { label, tone, target };
+    }
+    case "subagent": {
+      const label = cleanPromachosNoticeLabel(item.title || fallbackLabel || "");
+      if (!label) return null;
+      const tone: PromachosNoticeTone =
+        item.status === "completed"
+          ? "completed"
+          : item.status === "failed"
+            ? "failed"
+            : item.status === "interrupted" || item.status === "cancelled"
+              ? "warning"
+              : item.status === "pending" || item.status === "running" || item.status === "waiting"
+                ? "running"
+                : "neutral";
+      const child = subagentChildTarget(item);
+      const target: PromachosNoticeTarget = {
+        ...(child !== null ? { threadId: child.threadId, environmentId: child.environmentId } : {}),
+        subagentId: item.subagentId,
+      };
+      return { label, tone, target };
+    }
+    case "system_notice": {
+      const label = cleanPromachosNoticeLabel(item.message || fallbackLabel || "");
+      if (!label) return null;
+      const tone: PromachosNoticeTone =
+        item.level === "error" ? "failed" : item.level === "warning" ? "warning" : "neutral";
+      return { label, tone };
+    }
+    case "fork": {
+      const label = cleanPromachosNoticeLabel(item.title || fallbackLabel || "");
+      if (!label) return null;
+      return { label, tone: "neutral", target: { threadId: item.targetThreadId } };
+    }
+    case "handoff": {
+      const label = cleanPromachosNoticeLabel(item.title || fallbackLabel || "");
+      if (!label) return null;
+      return { label, tone: "neutral" };
+    }
+    default: {
+      const label = cleanPromachosNoticeLabel(fallbackLabel || "");
+      return label ? { label, tone: "neutral" } : null;
+    }
+  }
+}
+
+/** Resolves a Promachos notice's clickable child thread from direct fields or parent subagents. */
+export function resolvePromachosNoticeTarget(
+  target: PromachosNoticeTarget | undefined,
+  subagents:
+    | ReadonlyArray<Pick<OrchestrationV2Subagent, "id" | "childThreadId" | "remoteChild">>
+    | undefined,
+): { readonly threadId: ThreadId; readonly environmentId: EnvironmentId | null } | null {
+  if (target === undefined) return null;
+  const matched = subagents?.find((candidate) =>
+    target.subagentId !== undefined
+      ? candidate.id === target.subagentId
+      : target.taskIds !== undefined && target.taskIds.length > 0
+        ? target.taskIds.includes(candidate.id)
+        : target.threadId !== undefined
+          ? candidate.childThreadId === target.threadId
+          : false,
+  );
+  if (matched !== undefined) {
+    const resolved = subagentChildTarget(matched);
+    if (resolved !== null) return resolved;
+  }
+  if (target.threadId !== undefined) {
+    return { threadId: target.threadId, environmentId: target.environmentId ?? null };
+  }
+  return null;
 }
 
 // A pause this long starts a new group under its own time line.

@@ -607,6 +607,8 @@ type MessagesTimelineRowContent =
       createdAt: string | null;
       /** Replaces "Thinking" while the run has done nothing since launching children that still run. */
       label?: string;
+      /** Structured Promachos inline notice metadata (tone + optional child thread target). */
+      promachosNotice?: import("@t3tools/client-runtime/promachos/items").PromachosNotice;
       groupId?: string;
       expanded?: boolean;
     }

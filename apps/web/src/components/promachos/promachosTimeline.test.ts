@@ -536,7 +536,7 @@ describe("Promachos V2 timeline", () => {
     ]);
   });
 
-  it("hides a grouped subagent event", () => {
+  it("renders a grouped subagent event as clean inline notices with child targets", () => {
     const now = DateTime.makeUnsafe(at(5));
     const sub = (id: string, title: string): OrchestrationV2ProjectedTurnItem => ({
       item: {
@@ -580,10 +580,39 @@ describe("Promachos V2 timeline", () => {
       },
     ]).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
 
-    expect(rows).toEqual([]);
+    expect(rows).toEqual([
+      expect.objectContaining({
+        kind: "thinking",
+        id: `${PROMACHOS_NOTICE_ROW_PREFIX}sub-1`,
+        label: "Drafter: fix build",
+        promachosNotice: {
+          label: "Drafter: fix build",
+          tone: "completed",
+          target: {
+            threadId: ThreadId.make("child-sub-1"),
+            environmentId: null,
+            subagentId: NodeId.make("sub-1"),
+          },
+        },
+      }),
+      expect.objectContaining({
+        kind: "thinking",
+        id: `${PROMACHOS_NOTICE_ROW_PREFIX}sub-2`,
+        label: "Drafter: run tests",
+        promachosNotice: {
+          label: "Drafter: run tests",
+          tone: "completed",
+          target: {
+            threadId: ThreadId.make("child-sub-2"),
+            environmentId: null,
+            subagentId: NodeId.make("sub-2"),
+          },
+        },
+      }),
+    ]);
   });
 
-  it("preserves errors and handoff notices in order inside a mixed work row, without legacy wakes", () => {
+  it("preserves errors and subagent/notification/handoff notices in order inside a mixed work row, while hiding system_notice and compaction", () => {
     const rows = promachosTimelineRows([
       {
         kind: "work",
@@ -626,6 +655,16 @@ describe("Promachos V2 timeline", () => {
         kind: "work",
         id: "mixed-work",
         groupedEntries: [expect.objectContaining({ id: "err-1" })],
+      }),
+      expect.objectContaining({
+        kind: "thinking",
+        id: `${PROMACHOS_NOTICE_ROW_PREFIX}wake-subagent`,
+        label: "Delegated task finished",
+      }),
+      expect.objectContaining({
+        kind: "thinking",
+        id: `${PROMACHOS_NOTICE_ROW_PREFIX}wake-notification`,
+        label: "Delegated task finished",
       }),
       expect.objectContaining({
         kind: "thinking",

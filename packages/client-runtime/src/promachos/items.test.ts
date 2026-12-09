@@ -17,7 +17,13 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { promachosStartsTimeGroup, promachosTurnItemDisposition } from "./items.ts";
+import {
+  cleanPromachosNoticeLabel,
+  promachosNoticeForTurnItem,
+  promachosStartsTimeGroup,
+  promachosTurnItemDisposition,
+  resolvePromachosNoticeTarget,
+} from "./items.ts";
 
 const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
 
@@ -181,8 +187,8 @@ describe("promachosTurnItemDisposition", () => {
     expect(promachosTurnItemDisposition(running)).toBe("hide");
   });
 
-  it("classifies handoff and fork as notice, and hides subagent and notification wakes", () => {
-    const wakeItems: ReadonlyArray<OrchestrationV2TurnItem> = [
+  it("classifies handoff, fork, subagent, and notification items as notice", () => {
+    const noticeItems: ReadonlyArray<OrchestrationV2TurnItem> = [
       {
         ...base,
         type: "subagent",
@@ -201,8 +207,6 @@ describe("promachosTurnItemDisposition", () => {
         outcome: "completed",
         summary: "Done",
       },
-    ];
-    const noticeItems: ReadonlyArray<OrchestrationV2TurnItem> = [
       {
         ...base,
         type: "handoff",
@@ -224,9 +228,6 @@ describe("promachosTurnItemDisposition", () => {
 
     for (const item of noticeItems) {
       expect(promachosTurnItemDisposition(item), item.type).toBe("notice");
-    }
-    for (const item of wakeItems) {
-      expect(promachosTurnItemDisposition(item), item.type).toBe("hide");
     }
   });
 
@@ -264,6 +265,62 @@ describe("promachosTurnItemDisposition", () => {
     for (const item of hiddenItems) {
       expect(promachosTurnItemDisposition(item), item.type).toBe("hide");
     }
+  });
+});
+
+describe("promachosNoticeForTurnItem", () => {
+  it("strips noisy delegated-task quotes and maps outcomes to semantic tones and targets", () => {
+    expect(cleanPromachosNoticeLabel('Delegated task "Fix Promachos spacing" completed')).toBe(
+      "Fix Promachos spacing · completed",
+    );
+    expect(cleanPromachosNoticeLabel("Subagent: Drafter: run checks")).toBe("Drafter: run checks");
+
+    const completed = promachosNoticeForTurnItem({
+      ...base,
+      type: "notification",
+      source: {
+        kind: "delegated_task",
+        taskIds: [NodeId.make("task-1")],
+        childThreadId: ThreadId.make("child-1"),
+      },
+      outcome: "completed",
+      summary: 'Delegated task "Fix Promachos spacing" completed',
+    });
+    expect(completed).toEqual({
+      label: "Fix Promachos spacing · completed",
+      tone: "completed",
+      target: {
+        threadId: ThreadId.make("child-1"),
+        subagentId: NodeId.make("task-1"),
+        taskIds: [NodeId.make("task-1")],
+      },
+    });
+
+    const failed = promachosNoticeForTurnItem({
+      ...base,
+      type: "notification",
+      source: { kind: "delegated_task", taskIds: [NodeId.make("task-2")] },
+      outcome: "failed",
+      summary: 'Delegated task "Run tests" failed',
+    });
+    expect(failed).toEqual({
+      label: "Run tests · failed",
+      tone: "failed",
+      target: {
+        subagentId: NodeId.make("task-2"),
+        taskIds: [NodeId.make("task-2")],
+      },
+    });
+
+    expect(
+      resolvePromachosNoticeTarget(failed?.target, [
+        {
+          id: NodeId.make("task-2"),
+          childThreadId: ThreadId.make("resolved-child"),
+          remoteChild: undefined,
+        },
+      ]),
+    ).toEqual({ threadId: ThreadId.make("resolved-child"), environmentId: null });
   });
 });
 
