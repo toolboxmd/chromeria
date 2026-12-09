@@ -12274,25 +12274,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
-      const hasProviderPendingSubagent = parentProjection.providerThreads.some(
-        (pt) =>
-          pt.appThreadId === command.parentThreadId &&
-          pt.providerInstanceId === parentRun.providerInstanceId &&
-          (pt.pendingBackgroundTasks ?? []).some((task) => task.kind === "subagent"),
+      const pendingProviderThreadRows = yield* forkSql`
+        SELECT 1
+        FROM orchestration_v2_projection_provider_threads
+        WHERE thread_id = ${command.parentThreadId}
+          AND CASE WHEN json_valid(payload_json)
+            THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
+            ELSE 0 END
+        LIMIT 1
+      `.pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+        ),
       );
       let conflictingBackgroundSubagent = false;
-      if (hasProviderPendingSubagent) {
-        const baseBackgroundRecords = {
-          providerThreads: parentProjection.providerThreads,
-          subagents: (yield* projectionStore
-            .getThreadRecords(command.parentThreadId, ["subagents"])
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-              ),
-            )).subagents,
-        };
+      if (pendingProviderThreadRows.length > 0) {
+        const baseBackgroundRecords = yield* projectionStore
+          .getThreadRecords(command.parentThreadId, ["providerThreads", "subagents"])
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+            ),
+          );
         const parentBackgroundRecords = needsTurnItemsForSubagentConflict(
           command.parentThreadId,
           parentRun.providerInstanceId,
@@ -13030,6 +13034,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       selection: parentProjection.thread.purposeSelection,
       parentThreadId: command.parentThreadId,
       parentRun: effectiveRemotePurposeParentRun,
+      requireReference: command.requirePurposeReference === true,
     }).pipe(mapDispatchError(command));
     const remotePurposeLaunch = command.remoteChild.launch?.delegatedFrom.purposeLaunch;
     // A launch recorded before omission inherited carries no evidence and stays legacy there.

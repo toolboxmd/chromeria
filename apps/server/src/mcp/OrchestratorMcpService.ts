@@ -1919,11 +1919,11 @@ const make = Effect.gen(function* () {
           run.status === "preparing" || run.status === "starting" || run.status === "running",
       )
       .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-    if (running !== undefined) return running;
-    return (
-      (yield* backgroundSubagentRun(scope, parent.thread.id)) ??
-      ThreadManagementService.latestActiveRun(parent)
-    );
+    if (running !== undefined) return { run: running, ambiguous: false } as const;
+    const background = yield* backgroundSubagentRun(scope, parent.thread.id);
+    if (background !== undefined) return background;
+    const latest = ThreadManagementService.latestActiveRun(parent);
+    return latest === undefined ? undefined : ({ run: latest, ambiguous: false } as const);
   });
 
   // A background subagent keeps calling tools after the run that started it settles. Its
@@ -1950,9 +1950,11 @@ const make = Effect.gen(function* () {
           subagents,
         });
       }
+      let ambiguous = false;
       if (runId === null) {
         // Multiple or unresolved live background subagents keep the caller live; fall back to
-        // the latest run as structural parent while conflict detection withholds purpose inheritance.
+        // the latest run as structural parent while preserving ambiguity for purpose admission.
+        ambiguous = true;
         runId = shell.latestRunId;
       }
       if (runId === null) {
@@ -1961,7 +1963,8 @@ const make = Effect.gen(function* () {
       const { runs } = yield* loadThreadRecords(threadId, ["runs"], {
         runIds: [runId],
       });
-      return runs[0];
+      const run = runs[0];
+      return run === undefined ? undefined : ({ run, ambiguous } as const);
     },
   );
 
@@ -3216,7 +3219,7 @@ const make = Effect.gen(function* () {
             : readRunGroup(scope, groupId, members);
         }
         const { parent } = yield* loadThreadCaller(callerScope, "delegate_task");
-        const parentRun = yield* resolveParentRun(scope, parent);
+        const parentRun = (yield* resolveParentRun(scope, parent))?.run;
         if (
           parentRun === undefined ||
           parentRun.rootNodeId === null ||
@@ -4381,12 +4384,21 @@ const make = Effect.gen(function* () {
             : admitDelegateRole(input.prismRole, acceptedHere || acceptedRemote);
         if (placementRole === "worker" && !acceptedHere && !acceptedRemote) {
           const { parent } = yield* loadThreadCaller(callerScope, "delegate_task");
-          const parentRun = yield* resolveParentRun(scope, parent);
-          if (parentRun !== undefined) {
+          const resolvedParent = yield* resolveParentRun(scope, parent);
+          if (resolvedParent !== undefined) {
             const purposeParentRun =
               input.purposeIntent?.intent.type === "reference"
-                ? parentRun
-                : yield* purposeParentRunForWorker(scope, parent.thread.id, parentRun);
+                ? resolvedParent.run
+                : resolvedParent.ambiguous
+                  ? {
+                      id: resolvedParent.run.id,
+                      purpose: {
+                        version: 1 as const,
+                        scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
+                        provenance: { type: "legacy" as const },
+                      },
+                    }
+                  : yield* purposeParentRunForWorker(scope, parent.thread.id, resolvedParent.run);
             yield* resolveDelegatedPurposeIntent({
               intent: input.purposeIntent,
               selection: parent.thread.purposeSelection,
@@ -4412,7 +4424,9 @@ const make = Effect.gen(function* () {
           "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
         );
       }
-      const parentRun = yield* resolveParentRun(scope, parent);
+      const resolvedParent = yield* resolveParentRun(scope, parent);
+      const parentRun = resolvedParent?.run;
+      const parentRunAmbiguous = resolvedParent?.ambiguous === true;
       if (
         parentRun === undefined ||
         parentRun.rootNodeId === null ||
@@ -4464,7 +4478,16 @@ const make = Effect.gen(function* () {
         const purposeParentRun =
           input.purposeIntent?.intent.type === "reference"
             ? parentRun
-            : yield* purposeParentRunForWorker(scope, parent.thread.id, parentRun);
+            : parentRunAmbiguous
+              ? {
+                  id: parentRun.id,
+                  purpose: {
+                    version: 1 as const,
+                    scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
+                    provenance: { type: "legacy" as const },
+                  },
+                }
+              : yield* purposeParentRunForWorker(scope, parent.thread.id, parentRun);
         yield* resolveDelegatedPurposeIntent({
           intent: input.purposeIntent,
           selection: parent.thread.purposeSelection,

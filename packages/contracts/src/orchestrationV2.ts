@@ -4740,6 +4740,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("delegated_task.remote.request"),
     purposeIntent: Schema.optional(PurposeIntent),
+    requirePurposeReference: Schema.optional(Schema.Boolean),
     commandId: CommandId,
     parentThreadId: ThreadId,
     parentRunId: RunId,

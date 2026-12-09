@@ -22,6 +22,8 @@ import {
 } from "@t3tools/contracts";
 import * as Prism from "../prism/PrismService.ts";
 import * as PurposeAdmission from "../orchestration-v2/ExecutionPurpose.ts";
+
+const isPurposeAdmissionError = Schema.is(PurposeAdmission.PurposeAdmissionError);
 import {
   CommandId,
   type EnvironmentId,
@@ -408,6 +410,7 @@ const make = Effect.gen(function* () {
           run.status === "preparing" || run.status === "starting" || run.status === "running",
       )
       .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+    let parentAmbiguous = false;
     if (parentRun === undefined) {
       const shell = yield* threads.getThreadShell(scope.thread.threadId).pipe(
         Effect.mapError(
@@ -447,6 +450,7 @@ const make = Effect.gen(function* () {
           );
         }
         if (bgRunId === null && shell?.activeRunId === null) {
+          parentAmbiguous = true;
           bgRunId = shell.latestRunId;
         }
       }
@@ -520,21 +524,23 @@ const make = Effect.gen(function* () {
         supportedRuntimeModes: color.supportedRuntimeModes,
       }).pipe(Effect.map((runtimeMode) => ({ ...color, runtimeMode }))),
     );
-    const purposeParentRun = McpInvocationContext.hasConflictingBackgroundSubagent(
-      scope.thread.threadId,
-      scope.thread.providerInstanceId,
-      parentRun.id,
-      parent,
-    )
-      ? {
-          id: parentRun.id,
-          purpose: {
-            version: 1 as const,
-            scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-            provenance: { type: "legacy" as const },
-          },
-        }
-      : parentRun;
+    const purposeParentRun =
+      parentAmbiguous ||
+      McpInvocationContext.hasConflictingBackgroundSubagent(
+        scope.thread.threadId,
+        scope.thread.providerInstanceId,
+        parentRun.id,
+        parent,
+      )
+        ? {
+            id: parentRun.id,
+            purpose: {
+              version: 1 as const,
+              scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
+              provenance: { type: "legacy" as const },
+            },
+          }
+        : parentRun;
     const resolvedPurpose = yield* PurposeAdmission.resolveDelegatedPurposeIntent({
       intent: input.purposeIntent,
       selection: parent.thread.purposeSelection,
@@ -688,6 +694,7 @@ const make = Effect.gen(function* () {
             run.status === "preparing" || run.status === "starting" || run.status === "running",
         )
         .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+      let parentAmbiguous = false;
       if (parentRun === undefined) {
         const shell = yield* threads.getThreadShell(scope.thread.threadId).pipe(
           Effect.mapError(
@@ -727,6 +734,7 @@ const make = Effect.gen(function* () {
             );
           }
           if (bgRunId === null && shell?.activeRunId === null) {
+            parentAmbiguous = true;
             bgRunId = shell.latestRunId;
           }
         }
@@ -867,21 +875,23 @@ const make = Effect.gen(function* () {
           code: "invalid_request",
           message: PRISM_DELEGATE_ROLE_ERROR,
         });
-      const purposeParentRun = McpInvocationContext.hasConflictingBackgroundSubagent(
-        scope.thread.threadId,
-        scope.thread.providerInstanceId,
-        parentRun.id,
-        parent,
-      )
-        ? {
-            id: parentRun.id,
-            purpose: {
-              version: 1 as const,
-              scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-              provenance: { type: "legacy" as const },
-            },
-          }
-        : parentRun;
+      const purposeParentRun =
+        parentAmbiguous ||
+        McpInvocationContext.hasConflictingBackgroundSubagent(
+          scope.thread.threadId,
+          scope.thread.providerInstanceId,
+          parentRun.id,
+          parent,
+        )
+          ? {
+              id: parentRun.id,
+              purpose: {
+                version: 1 as const,
+                scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
+                provenance: { type: "legacy" as const },
+              },
+            }
+          : parentRun;
       const resolvedPurpose = yield* PurposeAdmission.resolveDelegatedPurposeIntent({
         intent: input.purposeIntent,
         selection: parent.thread.purposeSelection,
@@ -988,6 +998,7 @@ const make = Effect.gen(function* () {
         .dispatch({
           type: "delegated_task.remote.request",
           ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
+          ...(prismRole === "worker" && !isRetry ? { requirePurposeReference: true } : {}),
           commandId,
           parentThreadId: scope.thread.threadId,
           parentRunId: parentRun.id,
@@ -1001,13 +1012,21 @@ const make = Effect.gen(function* () {
           completionWake: input.mode === "wait" ? "settled_only" : "always",
         })
         .pipe(
-          Effect.mapError(
-            (error) =>
-              new OrchestratorMcpFailure({
-                code: "orchestration_error",
-                message: `Unable to record the delegated task: ${error.message}`,
-              }),
-          ),
+          Effect.mapError((error) => {
+            if (
+              error._tag === "OrchestratorDispatchError" &&
+              isPurposeAdmissionError(error.cause)
+            ) {
+              return new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: error.cause.message,
+              });
+            }
+            return new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: `Unable to record the delegated task: ${error.message}`,
+            });
+          }),
         );
       const taskEvent = recorded.storedEvents.find(
         (stored) => stored.event.type === "subagent.updated",
