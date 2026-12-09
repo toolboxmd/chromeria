@@ -247,6 +247,8 @@ apps/mobile/src/features/settings/components/settings-page-targets.ts
 apps/mobile/src/features/settings/components/SettingsRow.tsx
 apps/mobile/src/features/settings/settings-search.ts
 apps/mobile/src/state/threadOutboxDelivery.permissions.test.ts
+apps/mobile/src/native/voiceTranscription.android.ts
+apps/mobile/src/native/voiceTranscription.android.test.ts
 
 # Scheduled tasks (#174)
 apps/mobile/src/features/settings/SettingsScheduledTasksRouteScreen.tsx

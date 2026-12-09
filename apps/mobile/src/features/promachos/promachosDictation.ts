@@ -1,4 +1,5 @@
 import type { VoiceInputPhase, VoiceInputState } from "@t3tools/client-runtime/voice-input";
+import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { useSyncExternalStore } from "react";
 
 import type { RemoteClientConnectionState } from "../../lib/connection";
@@ -171,6 +172,38 @@ export function recordPromachosDictationCommit(
   };
 }
 
+/**
+ * Computes a dictation insertion point that never overwrites an inline file or context chip.
+ * When `selection` overlaps any inline reference, collapses to the end of the overlapped range so
+ * `setComposerDraftText` preserves every attached file.
+ */
+export function resolvePromachosDictationSelection(
+  draftText: string,
+  selection: { readonly start: number; readonly end: number },
+): { readonly start: number; readonly end: number } {
+  const clampedStart = Math.max(0, Math.min(draftText.length, selection.start));
+  const clampedEnd = Math.max(clampedStart, Math.min(draftText.length, selection.end));
+  const refs = collectComposerContextReferences(draftText);
+  if (refs.length === 0) {
+    return { start: clampedStart, end: clampedEnd };
+  }
+  let insertion = clampedEnd;
+  let overlapsRef = false;
+  for (const ref of refs) {
+    const rangeOverlaps =
+      clampedStart < clampedEnd && clampedStart < ref.end && clampedEnd > ref.start;
+    const caretInside =
+      clampedStart === clampedEnd && clampedStart > ref.start && clampedStart < ref.end;
+    if (rangeOverlaps || caretInside) {
+      overlapsRef = true;
+      if (ref.end > insertion) insertion = ref.end;
+    }
+  }
+  return overlapsRef
+    ? { start: insertion, end: insertion }
+    : { start: clampedStart, end: clampedEnd };
+}
+
 export function reconcilePromachosDictationAutoSend(
   state: PromachosDictationAutoSendState,
   snapshot: {
@@ -184,27 +217,39 @@ export function reconcilePromachosDictationAutoSend(
     readonly connectionState: RemoteClientConnectionState;
     readonly canOperateThread: boolean;
     readonly canSend: boolean;
+    readonly hasPendingNativeImages: boolean;
     readonly currentDraftText: string;
   },
 ): {
   readonly nextState: PromachosDictationAutoSendState;
   readonly shouldSubmit: boolean;
+  readonly expectedText: string | null;
 } {
   if (state.status === "idle") {
-    return { nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false };
+    return {
+      nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
+      shouldSubmit: false,
+      expectedText: null,
+    };
   }
 
   const stillOwnsTarget =
     snapshot.promachos &&
     snapshot.screenFocused &&
     !snapshot.hidden &&
+    !snapshot.hasPendingNativeImages &&
     snapshot.ownerKey === state.target.ownerKey &&
     snapshot.draftKey === state.target.draftKey &&
     snapshot.resetGeneration === state.target.resetGeneration &&
-    (snapshot.canOperateThread || snapshot.connectionState !== "connected");
+    snapshot.connectionState === "connected" &&
+    snapshot.canOperateThread;
 
   if (!stillOwnsTarget) {
-    return { nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false };
+    return {
+      nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
+      shouldSubmit: false,
+      expectedText: null,
+    };
   }
 
   if (state.status === "armed") {
@@ -213,24 +258,33 @@ export function reconcilePromachosDictationAutoSend(
       snapshot.phase === "transcribing" ||
       snapshot.phase === "post-processing"
     ) {
-      return { nextState: state, shouldSubmit: false };
+      return { nextState: state, shouldSubmit: false, expectedText: null };
     }
-    return { nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false };
+    return {
+      nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
+      shouldSubmit: false,
+      expectedText: null,
+    };
   }
 
   if (snapshot.phase === "transcribing" || snapshot.phase === "post-processing") {
-    return { nextState: state, shouldSubmit: false };
+    return { nextState: state, shouldSubmit: false, expectedText: null };
   }
 
   if (
     snapshot.phase === "idle" &&
     snapshot.canSend &&
-    snapshot.currentDraftText.trim().length > 0
+    snapshot.currentDraftText === state.committedText &&
+    state.committedText.trim().length > 0
   ) {
-    return { nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: true };
+    return {
+      nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
+      shouldSubmit: true,
+      expectedText: state.committedText,
+    };
   }
 
-  return { nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false };
+  return { nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false, expectedText: null };
 }
 
 export type PromachosDictationNoticeEntry = {

@@ -1,5 +1,16 @@
-import type { AssistantCitation, EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
+import type {
+  AssistantCitation,
+  ComposerContextId,
+  EnvironmentId,
+  MessageId,
+  ThreadId,
+} from "@t3tools/contracts";
 import type { VoiceInputErrorCode, VoiceInputState } from "@t3tools/client-runtime/voice-input";
+import { resolveTranscriptCommit } from "../../../../../packages/client-runtime/src/voice-input/controller";
+import {
+  collectComposerContextReferences,
+  formatComposerContextReference,
+} from "@t3tools/shared/composerContextReferences";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -12,6 +23,7 @@ import {
   reconcilePromachosDictationAutoSend,
   recordPromachosDictationCommit,
   resolvePromachosDictationPresentation,
+  resolvePromachosDictationSelection,
   showPromachosDictationNotice,
   type PromachosDictationTarget,
 } from "./promachosDictation";
@@ -64,6 +76,7 @@ function baseSnapshot(
     connectionState: "connected",
     canOperateThread: true,
     canSend: true,
+    hasPendingNativeImages: false,
     currentDraftText: "Hello from dictation",
     ...overrides,
   };
@@ -220,7 +233,11 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
         afterCommit,
         baseSnapshot({ currentDraftText: "Existing draft plus spoken text" }),
       ),
-    ).toEqual({ nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false });
+    ).toEqual({
+      nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
+      shouldSubmit: false,
+      expectedText: null,
+    });
   });
 
   it("submits exactly once when send-after-transcribe finishes on the same draft, even if send later fails", () => {
@@ -252,7 +269,11 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
         armed,
         baseSnapshot({ phase: "transcribing", canSend: false, currentDraftText: "Prior draft" }),
       );
-      expect(whileTranscribing).toEqual({ nextState: armed, shouldSubmit: false });
+      expect(whileTranscribing).toEqual({
+        nextState: armed,
+        shouldSubmit: false,
+        expectedText: null,
+      });
 
       // Transcript commits merged with prior draft text, leaving attachments and reply intact.
       const mergedText = "Prior draft spoken follow-up";
@@ -268,7 +289,7 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
         committedText: mergedText,
       });
 
-      // Voice controller transitions to idle: consume once and submit.
+      // Voice controller transitions to idle: consume once and submit with exact expected text.
       const decision = reconcilePromachosDictationAutoSend(
         ready,
         baseSnapshot({ phase: "idle", canSend: true, currentDraftText: mergedText }),
@@ -276,6 +297,7 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
       expect(decision).toEqual({
         nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
         shouldSubmit: true,
+        expectedText: mergedText,
       });
       expect(pendingPromachosReply(TARGET.ownerKey)).toEqual(citation);
       expect(promachosReplyMessageText(citation, mergedText)).toContain(mergedText);
@@ -288,13 +310,14 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
       expect(afterFailedSend).toEqual({
         nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
         shouldSubmit: false,
+        expectedText: null,
       });
     } finally {
       setPromachosReply(TARGET.ownerKey, null);
     }
   });
 
-  it("clears pending auto-send on route switch, thread switch, draft reset, permission loss, cancel, or empty transcript", () => {
+  it("clears pending auto-send on route switch, thread switch, draft reset, permission loss, offline, body edit, pending images, cancel, or empty transcript", () => {
     const armed = armPromachosDictationSend(TARGET, {
       promachos: true,
       phase: "recording",
@@ -308,36 +331,85 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
       resetGeneration: TARGET.resetGeneration,
       text: "Spoken message",
     });
+    const cleared = {
+      nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
+      shouldSubmit: false,
+      expectedText: null,
+    };
 
     // Route switch away clears pending send; returning later must not submit.
-    const onBlur = reconcilePromachosDictationAutoSend(
-      armed,
-      baseSnapshot({ phase: "transcribing", screenFocused: false }),
-    );
-    expect(onBlur).toEqual({ nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false });
+    expect(
+      reconcilePromachosDictationAutoSend(
+        armed,
+        baseSnapshot({ phase: "transcribing", screenFocused: false }),
+      ),
+    ).toEqual(cleared);
 
     // Switching to another thread or draft never submits there.
     expect(
       reconcilePromachosDictationAutoSend(
         ready,
-        baseSnapshot({ ownerKey: "env-1:thread-2", draftKey: "env-1:thread-2" }),
+        baseSnapshot({
+          ownerKey: "env-1:thread-2",
+          draftKey: "env-1:thread-2",
+          currentDraftText: "Spoken message",
+        }),
       ),
-    ).toEqual({ nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false });
-    expect(
-      reconcilePromachosDictationAutoSend(ready, baseSnapshot({ resetGeneration: 4 })),
-    ).toEqual({ nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false });
-
-    // Losing permission or sendability clears pending send.
+    ).toEqual(cleared);
     expect(
       reconcilePromachosDictationAutoSend(
         ready,
-        baseSnapshot({ canOperateThread: false, canSend: false }),
+        baseSnapshot({ resetGeneration: 4, currentDraftText: "Spoken message" }),
       ),
-    ).toEqual({ nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false });
-    expect(reconcilePromachosDictationAutoSend(ready, baseSnapshot({ canSend: false }))).toEqual({
-      nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
-      shouldSubmit: false,
-    });
+    ).toEqual(cleared);
+
+    // Losing permission, disconnecting, or losing sendability clears pending send.
+    expect(
+      reconcilePromachosDictationAutoSend(
+        ready,
+        baseSnapshot({
+          canOperateThread: false,
+          canSend: false,
+          currentDraftText: "Spoken message",
+        }),
+      ),
+    ).toEqual(cleared);
+    expect(
+      reconcilePromachosDictationAutoSend(
+        ready,
+        baseSnapshot({
+          connectionState: "reconnecting",
+          canOperateThread: true,
+          canSend: true,
+          currentDraftText: "Spoken message",
+        }),
+      ),
+    ).toEqual(cleared);
+    expect(
+      reconcilePromachosDictationAutoSend(
+        ready,
+        baseSnapshot({ canSend: false, currentDraftText: "Spoken message" }),
+      ),
+    ).toEqual(cleared);
+
+    // An intervening draft edit (body mismatch) aborts auto-send and preserves the edit.
+    expect(
+      reconcilePromachosDictationAutoSend(
+        ready,
+        baseSnapshot({ currentDraftText: "Spoken message plus user edit" }),
+      ),
+    ).toEqual(cleared);
+
+    // Pending native images prevent auto-send so no deferred paste send can outlive the route.
+    expect(
+      reconcilePromachosDictationAutoSend(
+        ready,
+        baseSnapshot({
+          hasPendingNativeImages: true,
+          currentDraftText: "Spoken message",
+        }),
+      ),
+    ).toEqual(cleared);
 
     // Cancel without commit (phase returns to idle while prior draft exists) must never submit.
     expect(
@@ -345,7 +417,7 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
         armed,
         baseSnapshot({ phase: "idle", currentDraftText: "Prior draft" }),
       ),
-    ).toEqual({ nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE, shouldSubmit: false });
+    ).toEqual(cleared);
 
     // Empty transcript or error clears pending send.
     expect(
@@ -356,10 +428,53 @@ describe("Promachos one-shot send-after-transcribe state machine", () => {
         text: "   ",
       }),
     ).toEqual(PROMACHOS_DICTATION_AUTO_SEND_IDLE);
-    expect(reconcilePromachosDictationAutoSend(armed, baseSnapshot({ phase: "error" }))).toEqual({
-      nextState: PROMACHOS_DICTATION_AUTO_SEND_IDLE,
-      shouldSubmit: false,
+    expect(reconcilePromachosDictationAutoSend(armed, baseSnapshot({ phase: "error" }))).toEqual(
+      cleared,
+    );
+  });
+});
+
+describe("resolvePromachosDictationSelection", () => {
+  it("preserves inline file chips when the selection covers or intersects a file reference", () => {
+    const fileChip = formatComposerContextReference({
+      kind: "file",
+      contextId: "ctx-file-1" as ComposerContextId,
+      label: "report.pdf",
     });
+    const draftText = `Review ${fileChip} soon`;
+
+    // Selection covering the entire draft (including the file chip) collapses after the chip.
+    const safeSelection = resolvePromachosDictationSelection(draftText, {
+      start: 0,
+      end: draftText.length,
+    });
+    expect(safeSelection).toEqual({ start: draftText.length, end: draftText.length });
+
+    const committed = resolveTranscriptCommit(
+      { ownerKey: TARGET.ownerKey, text: draftText, selection: safeSelection },
+      { ownerKey: TARGET.ownerKey, text: draftText, selection: safeSelection },
+      "please check page two",
+      "en-US",
+    );
+    expect(committed.kind).toBe("commit");
+    if (committed.kind === "commit") {
+      expect(committed.text).toContain(fileChip);
+      expect(committed.text).toContain("please check page two");
+      expect(collectComposerContextReferences(committed.text)).toHaveLength(1);
+    }
+
+    // Selection partially overlapping the file chip collapses to the chip's end.
+    const chipStart = draftText.indexOf(fileChip);
+    const chipEnd = chipStart + fileChip.length;
+    const partial = resolvePromachosDictationSelection(draftText, {
+      start: chipStart - 2,
+      end: chipStart + 4,
+    });
+    expect(partial).toEqual({ start: chipEnd, end: chipEnd });
+
+    // Plain selection away from the chip keeps the user's range intact.
+    const plain = resolvePromachosDictationSelection(draftText, { start: 0, end: 6 });
+    expect(plain).toEqual({ start: 0, end: 6 });
   });
 });
 
