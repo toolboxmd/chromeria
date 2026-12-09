@@ -126,7 +126,7 @@ describe("promachosTurnItemDisposition", () => {
     }
   });
 
-  it("keeps system_notice only when mcpSignIn is active with a providerThreadId, and hides it otherwise", () => {
+  it("keeps an MCP sign-in system_notice, shows warnings and errors as notices, and hides the rest", () => {
     const withSignIn: OrchestrationV2TurnItem = {
       ...base,
       providerThreadId: ProviderThreadId.make("pt-1"),
@@ -150,6 +150,9 @@ describe("promachosTurnItemDisposition", () => {
     expect(promachosTurnItemDisposition(withSignIn)).toBe("keep");
     expect(promachosTurnItemDisposition(withoutProviderThread)).toBe("hide");
     expect(promachosTurnItemDisposition(plainNotice)).toBe("hide");
+    expect(promachosTurnItemDisposition({ ...plainNotice, level: "info" })).toBe("hide");
+    expect(promachosTurnItemDisposition({ ...plainNotice, level: "warning" })).toBe("notice");
+    expect(promachosTurnItemDisposition({ ...plainNotice, level: "error" })).toBe("notice");
   });
 
   it("keeps failed compaction and hides non-failed compaction", () => {

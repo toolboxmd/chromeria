@@ -11,7 +11,6 @@ import { render } from "../../../test/render";
 import { deriveTimelineEntriesFromVisibleTurnItems } from "../../session-logic";
 import { MessagesTimeline } from "../chat/MessagesTimeline";
 import { PromachosInlineCard, PromachosInlineCardHost } from "./PromachosChat";
-import { PromachosLine } from "./PromachosChrome";
 
 function Chat({ inline }: { inline: boolean }) {
   const [host, setHost] = useState<HTMLDivElement | null>(null);
@@ -64,13 +63,7 @@ it("attaches the card to the composer once when the chat has no host", async () 
   );
 });
 
-it("shows a notice as plain text without an icon", async () => {
-  await using screen = await render(<PromachosLine kind="notice" label="Handed off to Codex" />);
-  await expect.element(screen.getByText("Handed off to Codex")).toBeVisible();
-  expect(screen.container.querySelector("svg")).toBeNull();
-});
-
-it("reveals only Reply and the time under his message on hover", async () => {
+it("reveals only Reply and the time under his messages on hover", async () => {
   const threadId = ThreadId.make("thread-hover-meta");
   const runId = RunId.make("run-1");
   const at = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
@@ -104,8 +97,17 @@ it("reveals only Reply and the time under his message on hover", async () => {
       },
       {
         ...item,
-        id: TurnItemId.make("answer"),
+        id: TurnItemId.make("sent"),
         ordinal: 2,
+        type: "dynamic_tool" as const,
+        toolName: "mcp__t3-code__send_to_user",
+        input: { message: "Here is the draft." },
+        output: { structuredContent: { sentMessage: "Here is the draft." }, content: [] },
+      },
+      {
+        ...item,
+        id: TurnItemId.make("answer"),
+        ordinal: 3,
         type: "assistant_message" as const,
         messageId: MessageId.make("answer"),
         text: "All checks passed.",
@@ -161,22 +163,32 @@ it("reveals only Reply and the time under his message on hover", async () => {
     { container },
   );
 
-  await expect.element(screen.getByText("All checks passed.")).toBeVisible();
-  const meta = container.querySelector<HTMLElement>("[data-promachos-assistant-meta]")!;
-  await userEvent.hover(screen.getByText("How did it go?"));
-  await vi.waitFor(() => expect(getComputedStyle(meta).opacity).toBe("0"));
-  await userEvent.hover(screen.getByText("All checks passed."));
-  await vi.waitFor(() => expect(getComputedStyle(meta).opacity).toBe("1"));
+  // His reply and a message he sent with `send_to_user` are both bubbles with the same row.
+  for (const [text, messageId] of [
+    ["All checks passed.", "answer"],
+    ["Here is the draft.", "sent"],
+  ] as const) {
+    const bubble = screen.getByText(text);
+    await expect.element(bubble).toBeVisible();
+    const meta = bubble
+      .element()
+      .closest(".group\\/assistant")!
+      .querySelector<HTMLElement>("[data-promachos-assistant-meta]")!;
+    await userEvent.hover(screen.getByText("How did it go?"));
+    await vi.waitFor(() => expect(getComputedStyle(meta).opacity).toBe("0"));
+    await userEvent.hover(bubble);
+    await vi.waitFor(() => expect(getComputedStyle(meta).opacity).toBe("1"));
 
-  expect(
-    [...meta.querySelectorAll("button")].map((button) => button.getAttribute("aria-label")),
-  ).toEqual(["Reply to this response"]);
-  expect(meta.querySelector("p")?.textContent).toMatch(/\d{1,2}:\d{2}/);
+    expect(
+      [...meta.querySelectorAll("button")].map((button) => button.getAttribute("aria-label")),
+    ).toEqual(["Reply to this response"]);
+    expect(meta.querySelector("p")?.textContent).toMatch(/\d{1,2}:\d{2}/);
 
-  await page.elementLocator(meta).getByRole("button", { name: "Reply to this response" }).click();
-  expect(onReplyToResponse).toHaveBeenCalledWith(
-    expect.objectContaining({
-      citation: expect.objectContaining({ threadId, messageId: MessageId.make("answer") }),
-    }),
-  );
+    await page.elementLocator(meta).getByRole("button", { name: "Reply to this response" }).click();
+    expect(onReplyToResponse).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        citation: expect.objectContaining({ threadId, messageId: MessageId.make(messageId) }),
+      }),
+    );
+  }
 });

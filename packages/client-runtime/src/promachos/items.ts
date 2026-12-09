@@ -22,7 +22,8 @@ export function promachosTurnItemDisposition(
     case "thread_created":
       return "keep";
     case "system_notice":
-      return item.mcpSignIn !== undefined && item.providerThreadId !== null ? "keep" : "hide";
+      if (item.mcpSignIn !== undefined && item.providerThreadId !== null) return "keep";
+      return item.level === "warning" || item.level === "error" ? "notice" : "hide";
     case "compaction":
       return item.status === "failed" ? "keep" : "hide";
     case "handoff":
