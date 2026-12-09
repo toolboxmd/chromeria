@@ -9,7 +9,7 @@ import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as Schema from "effect/Schema";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import {
   CommandId,
   EventId,
@@ -21,6 +21,7 @@ import {
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -4402,6 +4403,369 @@ it.live(
           clientRequestId: "dev-1217-post-result-open-denied",
         });
         expect(stoppedOpen.isError, json(stoppedOpen.content)).toBe(true);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live(
+  "#1217: pre-upgrade plain launch and lost launch reply retain verified same-child binding",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* makeNode(
+          descriptorOf("dev-1217-legacy-b", "B", { peerAuthority: 1 }),
+          "disk",
+          { productionKernel: true, attachmentRequests: true, deviceOwner: true },
+        );
+        const a = yield* makeNode(
+          descriptorOf("dev-1217-legacy-a", "A", { peerAuthority: 1 }),
+          "disk",
+          { attachmentRequests: true },
+        );
+        yield* linkTo(a.links, b, "full-access");
+        const parent = ThreadId.make("dev-1217-legacy-parent");
+        yield* seedParent(a, parent);
+
+        const completeActive = (node: typeof a, threadId: ThreadId, eventId: string) =>
+          Effect.gen(function* () {
+            const activeRunId = (yield* node.threads.getThreadShell(threadId))?.activeRunId;
+            if (activeRunId == null) return;
+            const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.find(
+              (candidate) => candidate.id === activeRunId,
+            );
+            if (!run) return;
+            const completedAt = yield* DateTime.now;
+            yield* node.sink.write({
+              events: [
+                {
+                  id: EventId.make(eventId),
+                  type: "run.updated",
+                  threadId,
+                  runId: run.id,
+                  providerInstanceId: instanceId,
+                  occurredAt: completedAt,
+                  payload: { ...run, status: "completed", completedAt },
+                },
+              ],
+            });
+          });
+
+        const aSql = Context.get(a.database, SqlClient.SqlClient);
+        const bSql = Context.get(b.database, SqlClient.SqlClient);
+
+        // 1. Pre-upgrade plain launch: no peer_record_targets row exists on origin, only the
+        // established durable turn item for the launching run (even without stored output).
+        const parentRun1 = (yield* a.threads.getThreadShell(parent))!.activeRunId!;
+        const legacyLaunch = yield* nativeCall(a, parent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Pre-upgrade plain launched worker",
+          message: "Run 1",
+          clientRequestId: "dev-1217-legacy-key",
+        });
+        expect(legacyLaunch.isError, json(legacyLaunch.content)).not.toBe(true);
+        const legacyTarget = (yield* decodeLaunchReceipt(legacyLaunch.structuredContent)).threadId;
+        const legacyCreation = yield* b.authority.forThread(legacyTarget);
+        if (legacyCreation === undefined || !("envelope" in legacyCreation))
+          return yield* Effect.die("Missing legacy launch envelope");
+        yield* aSql`DELETE FROM peer_record_targets WHERE record_id = ${legacyCreation.envelope.recordId}`;
+        yield* aSql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+          VALUES (${"turn-item:dev-1217-legacy-launch"}, ${parent}, ${parentRun1}, 1, 'dynamic_tool', 'completed', ${(yield* DateTime.now).toString()}, ${JSON.stringify(
+            {
+              type: "dynamic_tool",
+              toolName: "mcp__t3-code__t3_thread_launch",
+              input: {
+                environmentId: b.environmentId,
+                clientRequestId: "dev-1217-legacy-key",
+              },
+            },
+          )})`;
+        yield* activate(b, legacyTarget);
+        yield* completeActive(b, legacyTarget, "dev-1217-legacy-target-r1-end");
+        yield* completeActive(a, parent, "dev-1217-legacy-parent-r1-end");
+
+        // 2. Lost launch reply: suppress post-reply bindTargetThread completely and verify
+        // deterministic prepare-time binding preserves exact child matching.
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-lost-parent-r2"),
+          threadId: parent,
+          messageId: MessageId.make("dev-1217-lost-parent-r2"),
+          text: "Launch with lost reply",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(a, parent);
+        const bindSpy = vi
+          .spyOn(a.authority, "bindTargetThread")
+          .mockImplementation(() => Effect.void);
+        yield* Effect.addFinalizer(() => Effect.sync(() => bindSpy.mockRestore()));
+        const lostLaunch = yield* nativeCall(a, parent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Lost-reply plain launched worker",
+          message: "Run 1",
+          clientRequestId: "dev-1217-lost-reply-key",
+        });
+        expect(lostLaunch.isError, json(lostLaunch.content)).not.toBe(true);
+        const lostTarget = (yield* decodeLaunchReceipt(lostLaunch.structuredContent)).threadId;
+        const lostCreation = yield* b.authority.forThread(lostTarget);
+        if (lostCreation === undefined || !("envelope" in lostCreation))
+          return yield* Effect.die("Missing lost-reply launch envelope");
+        // Prepare already persisted the deterministic target without relying on bindTargetThread.
+        const boundRows = yield* aSql<{
+          thread_id: string;
+        }>`SELECT thread_id FROM peer_record_targets WHERE record_id = ${lostCreation.envelope.recordId}`;
+        expect(boundRows).toEqual([{ thread_id: lostTarget }]);
+        yield* activate(b, lostTarget);
+        yield* completeActive(b, lostTarget, "dev-1217-lost-target-r1-end");
+        yield* completeActive(a, parent, "dev-1217-lost-parent-r2-end");
+
+        // 3. Start parent run 3 and verify strict same-child matching for BOTH pre-upgrade and lost-reply launches.
+        yield* a.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-legacy-parent-r3"),
+          threadId: parent,
+          messageId: MessageId.make("dev-1217-legacy-parent-r3"),
+          text: "Send follow-ups",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* activate(a, parent);
+
+        const aLink = yield* a.links.get(b.environmentId);
+        if (Option.isNone(aLink)) return yield* Effect.die("Missing A->B link");
+        const generation = aLink.value.launchIdentity;
+
+        // Send to lostTarget: succeeds on lostTarget, MUST be rejected as supersededBy for legacyTarget.
+        const sendLost = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: lostTarget,
+          message: "Follow up lost-reply child",
+          mode: "auto",
+          clientRequestId: "dev-1217-send-lost",
+        });
+        expect(sendLost.isError, json(sendLost.content)).not.toBe(true);
+        const lostSendRows = yield* aSql<{
+          record_json: string;
+        }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`;
+        const lostSendEnvelope = (
+          JSON.parse(lostSendRows[0]!.record_json) as {
+            envelope: typeof legacyCreation.envelope;
+          }
+        ).envelope;
+        const wrongTargetForLegacy = yield* a.authority.process(b.environmentId, generation, {
+          id: "dev-1217-wrong-target-for-legacy",
+          body: {
+            type: "validate",
+            envelope: legacyCreation.envelope,
+            supersededBy: lostSendEnvelope,
+          },
+        });
+        expect(wrongTargetForLegacy.result.ok).toBe(false);
+
+        const lostEffects = yield* bSql<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${lostTarget} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
+        yield* b.authority.checkEffect(lostEffects[0]!.effect_id, lostTarget);
+        yield* activate(b, lostTarget);
+        expect((yield* nativeCall(b, lostTarget, "device_list", {})).isError).not.toBe(true);
+
+        // Send to legacyTarget: succeeds on legacyTarget, MUST be rejected as supersededBy for lostTarget.
+        const sendLegacy = yield* nativeCall(a, parent, "t3_thread_send", {
+          environmentId: b.environmentId,
+          threadId: legacyTarget,
+          message: "Follow up pre-upgrade child",
+          mode: "auto",
+          clientRequestId: "dev-1217-send-legacy",
+        });
+        expect(sendLegacy.isError, json(sendLegacy.content)).not.toBe(true);
+        const legacySendRows = yield* aSql<{
+          record_json: string;
+        }>`SELECT record_json FROM peer_authority_records WHERE json_extract(record_json,'$.tool')='t3_thread_send' AND json_extract(record_json,'$.localThreadId')=${parent} ORDER BY rowid DESC LIMIT 1`;
+        const legacySendEnvelope = (
+          JSON.parse(legacySendRows[0]!.record_json) as {
+            envelope: typeof legacyCreation.envelope;
+          }
+        ).envelope;
+        const wrongTargetForLost = yield* a.authority.process(b.environmentId, generation, {
+          id: "dev-1217-wrong-target-for-lost",
+          body: {
+            type: "validate",
+            envelope: lostCreation.envelope,
+            supersededBy: legacySendEnvelope,
+          },
+        });
+        expect(wrongTargetForLost.result.ok).toBe(false);
+
+        const legacyEffects = yield* bSql<{
+          effect_id: string;
+        }>`SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id=${legacyTarget} AND effect_type='provider-turn.start' ORDER BY rowid DESC`;
+        yield* b.authority.checkEffect(legacyEffects[0]!.effect_id, legacyTarget);
+        yield* activate(b, legacyTarget);
+        expect((yield* nativeCall(b, legacyTarget, "device_list", {})).isError).not.toBe(true);
+        expect(
+          (yield* nativeCall(b, legacyTarget, "device_open", {
+            deviceId: "fixture-device382",
+            platform: "android",
+            clientRequestId: "dev-1217-open-legacy",
+          })).isError,
+        ).not.toBe(true);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
+it.live(
+  "#1217: deterministic run-change or peer steer during async upstream owner-run validation fails closed",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* makeNode(
+          descriptorOf("dev-1217-race-b", "B", { peerAuthority: 1 }),
+          "disk",
+          { productionKernel: true, attachmentRequests: true, deviceOwner: true },
+        );
+        const a = yield* makeNode(descriptorOf("dev-1217-race-a", "A", { peerAuthority: 1 }));
+        yield* linkTo(a.links, b, "full-access");
+        const parent = ThreadId.make("dev-1217-race-parent");
+        yield* seedParent(a, parent);
+
+        const completeActive = (node: typeof a, threadId: ThreadId, eventId: string) =>
+          Effect.gen(function* () {
+            const activeRunId = (yield* node.threads.getThreadShell(threadId))?.activeRunId;
+            if (activeRunId == null) return;
+            const run = (yield* node.threads.getThreadRecords(threadId, ["runs"])).runs.find(
+              (candidate) => candidate.id === activeRunId,
+            );
+            if (!run) return;
+            const completedAt = yield* DateTime.now;
+            yield* node.sink.write({
+              events: [
+                {
+                  id: EventId.make(eventId),
+                  type: "run.updated",
+                  threadId,
+                  runId: run.id,
+                  providerInstanceId: instanceId,
+                  occurredAt: completedAt,
+                  payload: { ...run, status: "completed", completedAt },
+                },
+              ],
+            });
+          });
+
+        const launch = yield* nativeCall(a, parent, "t3_thread_launch", {
+          environmentId: b.environmentId,
+          projectId: b.project.id,
+          modelSelection: selection,
+          title: "Owner-run race target",
+          message: "Run 1",
+          clientRequestId: "dev-1217-race-launch",
+        });
+        expect(launch.isError, json(launch.content)).not.toBe(true);
+        const target = (yield* decodeLaunchReceipt(launch.structuredContent)).threadId;
+        yield* activate(b, target);
+        yield* completeActive(b, target, "dev-1217-race-target-r1-end");
+        yield* completeActive(a, parent, "dev-1217-race-parent-r1-end");
+
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-race-owner-r2"),
+          threadId: target,
+          messageId: MessageId.make("dev-1217-race-owner-r2"),
+          text: "Owner run 2",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const ownerRun2 = yield* activate(b, target);
+        const checked = yield* b.authority.checkDeviceThread(target);
+        expect(checked.ownerRunId).toBe(ownerRun2);
+        const ownerScope = {
+          ...caller(b, target),
+          capabilities: new Set(["orchestration", "device", "preview"] as const),
+          authority: checked.record!,
+          ownerDeviceRunId: ownerRun2,
+        };
+
+        // 1. Run switches from ownerRun2 to ownerRun3 while recheckInvocation awaits upstream validation.
+        const inFlight1 = yield* Deferred.make<void>();
+        const release1 = yield* Deferred.make<void>();
+        const inFlight2 = yield* Deferred.make<void>();
+        const release2 = yield* Deferred.make<void>();
+        let gateStage = 1;
+        const originalProcess = a.authority.process;
+        const processSpy = vi
+          .spyOn(a.authority, "process")
+          .mockImplementation((peer, generation, frame) => {
+            if (frame.body.type === "validate" && frame.body.ownerLocal === true) {
+              if (gateStage === 1) {
+                gateStage = 0;
+                return Deferred.succeed(inFlight1, undefined).pipe(
+                  Effect.andThen(Deferred.await(release1)),
+                  Effect.andThen(originalProcess(peer, generation, frame)),
+                );
+              }
+              if (gateStage === 2) {
+                gateStage = 0;
+                return Deferred.succeed(inFlight2, undefined).pipe(
+                  Effect.andThen(Deferred.await(release2)),
+                  Effect.andThen(originalProcess(peer, generation, frame)),
+                );
+              }
+            }
+            return originalProcess(peer, generation, frame);
+          });
+        yield* Effect.addFinalizer(() => Effect.sync(() => processSpy.mockRestore()));
+
+        const pendingRecheck = yield* Effect.forkScoped(
+          b.authority.recheckInvocation(ownerScope, "device", target),
+        );
+        yield* Deferred.await(inFlight1);
+
+        yield* completeActive(b, target, "dev-1217-race-owner-r2-end");
+        yield* b.threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dev-1217-race-owner-r3"),
+          threadId: target,
+          messageId: MessageId.make("dev-1217-race-owner-r3"),
+          text: "Owner run 3",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const ownerRun3 = yield* activate(b, target);
+        yield* Deferred.succeed(release1, undefined);
+
+        const recheckOutcome = yield* Fiber.join(pendingRecheck).pipe(Effect.result);
+        expect(recheckOutcome._tag).toBe("Failure");
+        if (recheckOutcome._tag === "Failure")
+          expect(recheckOutcome.failure.message).toContain(
+            "The original owner run is no longer active.",
+          );
+
+        // 2. Peer steers into ownerRun3 (records peer_run_authority) while checkDeviceThread awaits upstream validation.
+        gateStage = 2;
+        const pendingDeviceCheck = yield* Effect.forkScoped(b.authority.checkDeviceThread(target));
+        yield* Deferred.await(inFlight2);
+        const bSql = Context.get(b.database, SqlClient.SqlClient);
+        yield* bSql`INSERT INTO peer_run_authority (run_id, record_id) VALUES (${ownerRun3}, ${checked.record!.id})`;
+        yield* Deferred.succeed(release2, undefined);
+
+        const checkOutcome = yield* Fiber.join(pendingDeviceCheck).pipe(Effect.result);
+        expect(checkOutcome._tag).toBe("Failure");
+        if (checkOutcome._tag === "Failure")
+          expect(checkOutcome.failure.message).toContain(
+            "The original owner run is no longer active.",
+          );
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );

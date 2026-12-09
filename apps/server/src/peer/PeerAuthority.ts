@@ -185,9 +185,37 @@ const Frame = Schema.Struct({
       envelope: PeerAuthorityEnvelope,
       pair: PeerReturnPair,
     }),
+    Schema.Struct({
+      type: Schema.Literal("target"),
+      envelope: PeerAuthorityEnvelope,
+      threadId: ThreadId,
+    }),
   ]),
 });
 type Frame = typeof Frame.Type;
+const decodeLegacyLaunchItem = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      type: Schema.String,
+      toolName: Schema.optional(Schema.String),
+      input: Schema.optional(
+        Schema.Struct({
+          environmentId: Schema.optional(Schema.String),
+          clientRequestId: Schema.optional(Schema.String),
+        }),
+      ),
+      output: Schema.optional(
+        Schema.Struct({
+          structuredContent: Schema.optional(
+            Schema.Struct({
+              threadId: Schema.optional(Schema.String),
+            }),
+          ),
+        }),
+      ),
+    }),
+  ),
+);
 const Answer = Schema.Struct({
   id: Schema.String,
   result: Schema.Union([
@@ -1113,6 +1141,102 @@ const make = Effect.gen(function* () {
     );
     return rows[0]?.thread_id;
   });
+  const matchesLaunchedChild = Effect.fn("PeerAuthority.matchesLaunchedChild")(function* (
+    record: Authority,
+    replacementTarget: ThreadId,
+  ) {
+    if (record.tool !== "t3_thread_launch" || record.pair !== undefined) return false;
+    const bound = yield* targetThreadFor(record.id);
+    if (bound !== undefined) return bound === replacementTarget;
+
+    // Pre-upgrade plain launch without a peer_record_targets row: reject immediately if
+    // replacementTarget is already owned by another launch or delegated pair.
+    const ownedByOtherLaunch = yield* sql<{
+      record_id: string;
+    }>`SELECT t.record_id FROM peer_record_targets t JOIN peer_authority_records r ON r.id = t.record_id WHERE t.thread_id = ${replacementTarget} AND json_extract(r.record_json, '$.tool') = 't3_thread_launch' AND t.record_id != ${record.id} LIMIT 1`.pipe(
+      Effect.mapError(unavailable),
+    );
+    if (ownedByOtherLaunch.length > 0) return false;
+    const ownedByPair = yield* sql<{
+      task_id: string;
+    }>`SELECT task_id FROM peer_return_pairs WHERE json_extract(pair_json, '$.childEnvironmentId') = ${record.peer.environmentId} AND json_extract(pair_json, '$.childThreadId') = ${replacementTarget} LIMIT 1`.pipe(
+      Effect.mapError(unavailable),
+    );
+    if (ownedByPair.length > 0) return false;
+
+    if (record.localThreadId === null || record.originRunId === null) return false;
+    const tables = yield* sql<{
+      name: string;
+    }>`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_v2_projection_turn_items'`.pipe(
+      Effect.mapError(unavailable),
+    );
+    if (tables.length === 0) return false;
+    const unboundInRun = yield* sql<{
+      id: string;
+    }>`SELECT r.id FROM peer_authority_records r LEFT JOIN peer_record_targets t ON t.record_id = r.id WHERE t.record_id IS NULL AND json_extract(r.record_json, '$.sessionId') IS NULL AND json_extract(r.record_json, '$.pair') IS NULL AND json_extract(r.record_json, '$.tool') = 't3_thread_launch' AND json_extract(r.record_json, '$.localThreadId') = ${record.localThreadId} AND json_extract(r.record_json, '$.originRunId') = ${record.originRunId} AND json_extract(r.record_json, '$.peer.environmentId') = ${record.peer.environmentId} AND json_extract(r.record_json, '$.peer.generation') = ${record.peer.generation}`.pipe(
+      Effect.mapError(unavailable),
+    );
+    if (unboundInRun.length !== 1 || unboundInRun[0]?.id !== record.id) return false;
+    const items = yield* sql<{
+      payload_json: string;
+    }>`SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ${record.localThreadId} AND run_id = ${record.originRunId}`.pipe(
+      Effect.mapError(unavailable),
+    );
+    const namespace = record.envelope.requestOwner?.namespace;
+    for (const row of items) {
+      const parsed = decodeLegacyLaunchItem(row.payload_json);
+      if (Option.isNone(parsed)) continue;
+      const item = parsed.value;
+      if (
+        item.type !== "dynamic_tool" ||
+        (item.toolName !== "t3_thread_launch" &&
+          !(item.toolName?.endsWith("__t3_thread_launch") ?? false))
+      )
+        continue;
+      if (item.input?.environmentId !== record.peer.environmentId) continue;
+      const clientKey = item.input?.clientRequestId;
+      if (typeof clientKey === "string" && namespace !== undefined) {
+        const scopedBytes = new TextEncoder().encode(`${namespace}\n${clientKey}`);
+        const scopedHex = Hex.encode(
+          yield* digest.digest(Digest.sha256, scopedBytes).pipe(Effect.orDie),
+        );
+        const expected = `mcp:launch:${requestDigest([namespace, `fwd:${scopedHex}`])}`;
+        if (expected === replacementTarget) {
+          yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${replacementTarget}) ON CONFLICT DO NOTHING`.pipe(
+            Effect.mapError(unavailable),
+          );
+          return true;
+        }
+        continue;
+      }
+      if (item.output?.structuredContent?.threadId === replacementTarget) {
+        yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${replacementTarget}) ON CONFLICT DO NOTHING`.pipe(
+          Effect.mapError(unavailable),
+        );
+        return true;
+      }
+    }
+    return false;
+  });
+  const assertPinnedOwnerRun = Effect.fn("PeerAuthority.assertPinnedOwnerRun")(function* (
+    threadId: ThreadId,
+    ownerRunId: RunId,
+    expectedRecordId: string,
+  ) {
+    const created = yield* permanentForThread(threadId);
+    const caller = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+    if (
+      created === undefined ||
+      created.id !== expectedRecordId ||
+      caller === null ||
+      caller.deletedAt !== null ||
+      caller.archivedAt !== null ||
+      caller.activeRunId !== ownerRunId ||
+      !(yield* isOwnerRun(threadId, ownerRunId))
+    )
+      return yield* denied("The original owner run is no longer active.");
+    return caller;
+  });
   const isOwnerMessage = Effect.fn("PeerAuthority.isOwnerMessage")(function* (
     threadId: ThreadId,
     messageId: MessageId,
@@ -2021,6 +2145,7 @@ const make = Effect.gen(function* () {
         target.activeRunId !== null &&
         (yield* isOwnerRun(threadId, target.activeRunId))
       ) {
+        const ownerRunId = target.activeRunId;
         const coverage = yield* coverageFor(created);
         const ceiling = yield* validateOwnerLocal(created, coverage);
         yield* checkResource(
@@ -2031,7 +2156,9 @@ const make = Effect.gen(function* () {
           coverage,
           true,
         );
-        return { record: { ...created, ceiling }, ownerRunId: target.activeRunId };
+        // Reverify after async upstream validation so a run change or peer steer cannot sneak through.
+        yield* assertPinnedOwnerRun(threadId, ownerRunId, created.id);
+        return { record: { ...created, ceiling }, ownerRunId };
       }
     }
     return { record: yield* checkThread(threadId), ownerRunId: undefined };
@@ -2142,6 +2269,23 @@ const make = Effect.gen(function* () {
       ) {
         const targetThreadId = (args as { readonly threadId: string }).threadId;
         yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${targetThreadId}) ON CONFLICT DO NOTHING`.pipe(
+          Effect.mapError(unavailable),
+        );
+      } else if (
+        tool === "t3_thread_launch" &&
+        envelope.requestOwner !== undefined &&
+        typeof args === "object" &&
+        args !== null &&
+        "clientRequestId" in args &&
+        typeof (args as { readonly clientRequestId?: unknown }).clientRequestId === "string"
+      ) {
+        // Deterministic launch threadId matches McpRequestReceipts.launchCommandId on the destination,
+        // binding the child before dispatch so a lost launch reply retains exact child matching.
+        const deterministicThreadId = `mcp:launch:${requestDigest([
+          envelope.requestOwner.namespace,
+          (args as { readonly clientRequestId: string }).clientRequestId,
+        ])}`;
+        yield* sql`INSERT INTO peer_record_targets (record_id, thread_id) VALUES (${record.id}, ${deterministicThreadId}) ON CONFLICT DO NOTHING`.pipe(
           Effect.mapError(unavailable),
         );
       }
@@ -2441,22 +2585,31 @@ const make = Effect.gen(function* () {
       );
       if (!("envelope" in authority)) return;
       const parent = authority.envelope.pair;
-      if (registerReturn === true && parent && authority.sessionId !== null) {
-        const pair: PeerReturnPair = {
-          parentEnvironmentId: authority.peer.environmentId,
-          parentThreadId: parent.parentThreadId,
-          taskId: parent.taskId,
-          childEnvironmentId: here,
-          childThreadId: threadId,
-          childRunId: null,
-        };
-        yield* sql`INSERT INTO peer_return_pairs (task_id, record_id, pair_json) VALUES (${parent.taskId}, ${authority.id}, ${json(pair)}) ON CONFLICT DO NOTHING`.pipe(
-          Effect.mapError(unavailable),
-        );
-        yield* ask(authority.sessionId, {
-          id: `pair:${authority.id}:${threadId}`,
-          body: { type: "pair", envelope: authority.envelope, pair },
-        });
+      if (registerReturn === true && authority.sessionId !== null) {
+        if (parent) {
+          const pair: PeerReturnPair = {
+            parentEnvironmentId: authority.peer.environmentId,
+            parentThreadId: parent.parentThreadId,
+            taskId: parent.taskId,
+            childEnvironmentId: here,
+            childThreadId: threadId,
+            childRunId: null,
+          };
+          yield* sql`INSERT INTO peer_return_pairs (task_id, record_id, pair_json) VALUES (${parent.taskId}, ${authority.id}, ${json(pair)}) ON CONFLICT DO NOTHING`.pipe(
+            Effect.mapError(unavailable),
+          );
+          yield* ask(authority.sessionId, {
+            id: `pair:${authority.id}:${threadId}`,
+            body: { type: "pair", envelope: authority.envelope, pair },
+          });
+        } else if (authority.envelope.requestOwner === undefined) {
+          // Non-receipt peers do not share a deterministic launch namespace with origin;
+          // register the created child write-once before launch returns so lost replies stay bound.
+          yield* ask(authority.sessionId, {
+            id: `target:${authority.id}:${threadId}`,
+            body: { type: "target", envelope: authority.envelope, threadId },
+          }).pipe(Effect.catch(() => Effect.void));
+        }
       }
     },
   );
@@ -3656,6 +3809,21 @@ const make = Effect.gen(function* () {
         yield* registerPair(frame.body.envelope, frame.body.pair);
         return { registered: true };
       }
+      if (frame.body.type === "target") {
+        const record = yield* readInteractive(frame.body.envelope.recordId);
+        if (record.peer.environmentId !== peer || record.peer.generation !== generation)
+          return yield* denied("Target registration belongs to another link.");
+        if (
+          record.sessionId !== null ||
+          record.tool !== "t3_thread_launch" ||
+          record.pair !== undefined ||
+          json(record.envelope) !== json(frame.body.envelope)
+        )
+          return yield* denied("Target registration belongs to another action.");
+        yield* validate(record, undefined, undefined, "interactive");
+        yield* bindTargetThread(frame.body.envelope, frame.body.threadId);
+        return { registered: true };
+      }
       if (frame.body.type === "validate") {
         const envelope = frame.body.envelope;
         const record = yield* readInteractive(envelope.recordId);
@@ -3765,12 +3933,10 @@ const make = Effect.gen(function* () {
             json(replacement.value.envelope) === json(frame.body.supersededBy) &&
             replacement.value.localThreadId === record.localThreadId
           ) {
-            const launchedTarget = yield* targetThreadFor(record.id);
             const replacementTarget = yield* targetThreadFor(replacement.value.id);
             if (
-              launchedTarget !== undefined &&
               replacementTarget !== undefined &&
-              launchedTarget === replacementTarget
+              (yield* matchesLaunchedChild(record, replacementTarget))
             ) {
               const live = yield* validate(
                 replacement.value,
@@ -4185,27 +4351,17 @@ const make = Effect.gen(function* () {
           : yield* checkThread(scope.thread.threadId);
     let ownerLocal = false;
     if (scope.ownerDeviceRunId !== undefined) {
-      const created = yield* permanentForThread(scope.thread.threadId);
-      const caller = yield* threads
-        .getThreadShell(scope.thread.threadId)
-        .pipe(Effect.mapError(unavailable));
       if (
         intent !== "device" ||
         lifetime.type !== "run" ||
         scope.client !== undefined ||
-        record === undefined ||
-        created === undefined ||
-        created.id !== record.id ||
-        caller === null ||
-        caller.deletedAt !== null ||
-        caller.archivedAt !== null ||
-        caller.activeRunId !== scope.ownerDeviceRunId ||
-        !(yield* isOwnerRun(scope.thread.threadId, scope.ownerDeviceRunId))
+        record === undefined
       )
         return yield* denied("The original owner run is no longer active.");
+      yield* assertPinnedOwnerRun(scope.thread.threadId, scope.ownerDeviceRunId, record.id);
       ownerLocal = true;
     }
-    const target = yield* loadResource({ type: "thread", threadId });
+    let target = yield* loadResource({ type: "thread", threadId });
     if (target.type !== "thread" || target.thread.archivedAt !== null)
       return yield* denied("The destination context is no longer available.");
     const coverage = record === undefined ? undefined : yield* coverageFor(record);
@@ -4221,9 +4377,10 @@ const make = Effect.gen(function* () {
     }
     let modes: Invocation.ClientModes | undefined = ceiling ?? scope.legacyPeerCeiling;
     if (scope.client === undefined) {
-      const caller = yield* threads
-        .getThreadShell(scope.thread.threadId)
-        .pipe(Effect.mapError(unavailable));
+      const caller =
+        ownerLocal && scope.ownerDeviceRunId !== undefined && record !== undefined
+          ? yield* assertPinnedOwnerRun(scope.thread.threadId, scope.ownerDeviceRunId, record.id)
+          : yield* threads.getThreadShell(scope.thread.threadId).pipe(Effect.mapError(unavailable));
       if (
         caller === null ||
         caller.deletedAt !== null ||
@@ -4233,6 +4390,11 @@ const make = Effect.gen(function* () {
         return yield* denied("The original caller no longer owns a live run.");
       modes = Invocation.intersectModes(caller, modes);
     } else modes = Invocation.intersectModes(Invocation.clientModeCeiling(scope.client), modes);
+    if (ownerLocal) {
+      target = yield* loadResource({ type: "thread", threadId });
+      if (target.type !== "thread" || target.thread.archivedAt !== null)
+        return yield* denied("The destination context is no longer available.");
+    }
     if (lifetime.type === "watch")
       modes = Invocation.intersectModes(modes ?? lifetime.ceiling, lifetime.ceiling);
     if (exceededDispatchModeLimit(modes, target.thread) !== undefined)
