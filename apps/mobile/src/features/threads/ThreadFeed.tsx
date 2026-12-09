@@ -411,6 +411,10 @@ import {
   PromachosFeedRow,
 } from "../promachos/PromachosBubbles";
 import {
+  PromachosTimestampReveal,
+  PromachosTimestampRow,
+} from "../promachos/PromachosTimestampReveal";
+import {
   PROMACHOS_NOTICE_ROW_PREFIX,
   PROMACHOS_STATUS_ROW_ID,
   PROMACHOS_TIME_ROW_PREFIX,
@@ -2228,7 +2232,31 @@ function RunFoldButton({
   );
 }
 
-function renderFeedEntry(
+/** Fork: a Promachos chat's message rows slide aside to show their time (toolboxmd/chromeria#1205). */
+function renderFeedEntry(...[info, props]: Parameters<typeof renderFeedEntryRow>) {
+  const row = renderFeedEntryRow(info, props);
+  const entry = info.item;
+  // Every row drawn as a bubble; the dividers stored as messages stay where they are. The mode is
+  // left out on purpose: a row's wrapper must not change when the chat turns out to be his.
+  const sentAt =
+    row === null
+      ? null
+      : entry.type === "sent-message" || entry.type === "guest-pending"
+        ? entry.createdAt
+        : entry.type === "message" &&
+            !isCompactionCommandFeedEntry(entry) &&
+            !isThreadMoveMessage(entry.message) &&
+            props.workflowOpening?.messageId !== entry.message.id
+          ? entry.message.createdAt
+          : null;
+  return (
+    <PromachosTimestampRow sentAt={sentAt} formatMessageTime={props.formatMessageTime}>
+      {row}
+    </PromachosTimestampRow>
+  );
+}
+
+function renderFeedEntryRow(
   info: { item: ThreadFeedRow; index: number },
   props: Pick<
     ThreadFeedProps,
@@ -2249,7 +2277,7 @@ function renderFeedEntry(
     readonly setupDetailsOpen: boolean;
     readonly onOpenSetupDetails: () => void;
     readonly pendingFoldMessageId: string | null;
-    readonly formatMessageTime: (input: string) => string;
+    readonly formatMessageTime: (input: string, nowMs?: number) => string;
     readonly copiedRowId: string | null;
     readonly expandedWorkRows: Record<string, boolean>;
     readonly workRowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
@@ -5409,7 +5437,11 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     </PresentationSource>
   );
   // Always wrapped, so the feed keeps its state when the chat turns out to be his.
-  return <ScopedVariables variables={promachosBubbleVariables ?? {}}>{feed}</ScopedVariables>;
+  return (
+    <ScopedVariables variables={promachosBubbleVariables ?? {}}>
+      <PromachosTimestampReveal>{feed}</PromachosTimestampReveal>
+    </ScopedVariables>
+  );
 });
 
 function ThreadFeedGapControl(props: { loading?: boolean; onLoad: () => Promise<unknown> }) {

@@ -253,6 +253,11 @@ vi.mock("react-native-reanimated", () => {
     FadeInUp: transition,
   };
 });
+// Fork: the Promachos time reveal is a gesture wrapper around the feed and its rows.
+vi.mock("../features/promachos/PromachosTimestampReveal", () => ({
+  PromachosTimestampReveal: ({ children }: { children?: ReactNode }) => children,
+  PromachosTimestampRow: ({ children }: { children?: ReactNode }) => children,
+}));
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0 }),
 }));
