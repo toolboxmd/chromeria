@@ -10,11 +10,13 @@ import {
 import {
   assistantCitationsToPlainText,
   collectAssistantCitations,
+  expandAssistantCitationsForProvider,
 } from "@t3tools/shared/assistantCitations";
 import * as Schema from "effect/Schema";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  citationSegments,
   citationText,
   collectMobileAssistantTextSelectors,
 } from "../../lib/assistantCitationSelection";
@@ -30,14 +32,18 @@ import { promachosBubbleFragments } from "./promachosBubbleFragments";
 import {
   PROMACHOS_REPLY_THRESHOLD,
   activePromachosReply,
+  leavePromachosReplyThread,
+  locatePromachosReplyQuote,
   pendingPromachosReply,
   promachosQuoteJumps,
   promachosReplyArmed,
   promachosReplyCitation,
+  promachosReplyDestinationText,
   promachosReplyMessageText,
-  promachosReplyOccurrence,
   promachosReplyOffset,
   promachosReplySendable,
+  promachosReplyVisit,
+  restorePromachosReply,
   setPromachosReply,
 } from "./promachosReply";
 
@@ -95,24 +101,51 @@ describe("promachosReplyCitation", () => {
     expect(isCitation(citation)).toBe(true);
   });
 
+  // The feed's swipe: the bubble's rendered text, looked for from where the text before it ends.
+  const locate = vi.fn(locatePromachosReplyQuote);
+  const swipe = (message: string, bubble: number) => {
+    const fragment = promachosBubbleFragments(message).filter(
+      (candidate) => candidate.kind === "bubble",
+    )[bubble]!;
+    return promachosReplyCitation(source, citationText(fragment.markdown), (quote) =>
+      locate(
+        citationSegments(message),
+        "0:0",
+        quote,
+        citationText(message.slice(0, fragment.offset)),
+      ),
+    );
+  };
+
   it("cites the swiped one of two identical bubbles", () => {
     const repeated = "Same words.\n\nSomething else.\n\nSame words.";
-    const fragments = promachosBubbleFragments(repeated);
-    const last = fragments.at(-1)!;
-    expect(last).toMatchObject({ kind: "bubble", markdown: "Same words." });
-    const quote = citationText("Same words.");
-    const locate = (before: string) => (text: string) =>
-      collectMobileAssistantTextSelectors(repeated, "0:0", text)[
-        promachosReplyOccurrence(citationText(before), text)
-      ]?.selector;
-    expect(promachosReplyCitation(source, quote, locate(""))).toMatchObject({
-      start: 0,
-      end: 11,
-      prefix: "",
+    expect(swipe(repeated, 0)).toMatchObject({ start: 0, end: 11, prefix: "" });
+    expect(swipe(repeated, 2)).toMatchObject({
+      start: 28,
+      end: 39,
+      prefix: "Same words. Something else. ",
+      suffix: "",
     });
-    expect(
-      promachosReplyCitation(source, quote, locate(repeated.slice(0, last.offset))),
-    ).toMatchObject({ start: 28, end: 39, prefix: "Same words. Something else. ", suffix: "" });
+  });
+
+  it("cites the swiped bubble when its words also match across the bubble before it", () => {
+    expect(swipe("Yes\n\nYes Yes", 0)).toMatchObject({ text: "Yes", start: 0, end: 3 });
+    expect(swipe("Yes\n\nYes Yes", 1)).toMatchObject({ text: "Yes Yes", start: 4, end: 11 });
+  });
+
+  it("cites the last of more identical bubbles than the selection menu lists", () => {
+    const many = Array.from({ length: 21 }, () => "Same.").join("\n\n");
+    expect(swipe(many, 20)).toMatchObject({ text: "Same.", start: 120, end: 125 });
+    expect(swipe(many, 7)).toMatchObject({ start: 42, end: 47 });
+  });
+
+  it("has nothing to cite in a bubble of only an image, and looks for nothing", () => {
+    locate.mockClear();
+    const withImage = "Look at this.\n\n![chart](https://example.com/chart.png)";
+    expect(promachosBubbleFragments(withImage)).toHaveLength(2);
+    expect(swipe(withImage, 1)).toBeNull();
+    expect(locate).not.toHaveBeenCalled();
+    expect(locatePromachosReplyQuote(citationSegments(withImage), "0:0", "", "")).toBeUndefined();
   });
 
   it("cuts a long bubble to the longest quote a citation holds", () => {
@@ -173,6 +206,21 @@ describe("promachosReplyMessageText", () => {
     ).toBe(false);
     expect(promachosReplySendable(reply, "Agreed, do that.")).toBe(true);
   });
+
+  it("measures a side question as the side chat gets it, without its command", () => {
+    const expanded = (text: string) =>
+      expandAssistantCitationsForProvider(promachosReplyMessageText(reply, text)).length;
+    // The longest side question whose quoted, expanded prompt is exactly the limit.
+    const question = "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS - (expanded("x") - 1));
+    expect(expanded(question)).toBe(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+    const typed = `/side ${question}`;
+    expect(promachosReplyDestinationText(typed, true)).toBe(question);
+    expect(promachosReplySendable(reply, promachosReplyDestinationText(typed, true))).toBe(true);
+    expect(promachosReplySendable(reply, `${question}x`)).toBe(false);
+    // An approval redirect sends `/side` as its text, so there the command counts.
+    expect(promachosReplyDestinationText(typed, false)).toBe(typed);
+    expect(promachosReplySendable(reply, promachosReplyDestinationText(typed, false))).toBe(false);
+  });
 });
 
 describe("promachosQuoteJumps", () => {
@@ -232,6 +280,22 @@ describe("a tapped quote of the open thread", () => {
     expect(missedThreadMessageJumpQuote(threadKey)).toBeNull();
   });
 
+  it("waits out a history load slower than a palette jump is kept for", () => {
+    using now = vi.spyOn(Date, "now").mockReturnValue(0);
+    requestThreadMessageJump(threadKey, quote.messageId, quote);
+    now.mockReturnValue(31_000);
+    expect(pendingThreadMessageJump(threadKey)).toBe(quote.messageId);
+    finishThreadMessageJump(threadKey, "missed");
+    expect(missedThreadMessageJumpQuote(threadKey)).toBe(quote);
+    dismissMissedThreadMessageJumpQuote();
+
+    now.mockReturnValue(0);
+    requestThreadMessageJump(threadKey, quote.messageId);
+    now.mockReturnValue(31_000);
+    expect(pendingThreadMessageJump(threadKey)).toBeNull();
+    finishThreadMessageJump(threadKey);
+  });
+
   it("shows no sheet for a missed jump that no quote asked for", () => {
     requestThreadMessageJump(threadKey, quote.messageId);
     finishThreadMessageJump(threadKey, "missed");
@@ -253,5 +317,33 @@ describe("pending reply", () => {
     expect(pendingPromachosReply("env-1:thread-2")).toBeNull();
     setPromachosReply("env-1:thread-1", null);
     expect(pendingPromachosReply("env-1:thread-1")).toBeNull();
+  });
+
+  it("comes back after a failed send only while the thread is still open", () => {
+    const key = "env-1:thread-visit";
+    const reply = promachosReplyCitation(source, "Second thought.", () => undefined)!;
+    const send = () => {
+      setPromachosReply(key, reply);
+      const visit = promachosReplyVisit(key);
+      setPromachosReply(key, null);
+      return visit;
+    };
+
+    restorePromachosReply(key, reply, send());
+    expect(pendingPromachosReply(key)).toBe(reply);
+
+    const departed = send();
+    leavePromachosReplyThread(key);
+    restorePromachosReply(key, reply, departed);
+    expect(pendingPromachosReply(key)).toBeNull();
+
+    // A reply chosen while the send was failing is the one the user wants.
+    const other = promachosReplyCitation(source, "Another thought.", () => undefined)!;
+    const visit = send();
+    setPromachosReply(key, other);
+    restorePromachosReply(key, reply, visit);
+    expect(pendingPromachosReply(key)).toBe(other);
+    leavePromachosReplyThread(key);
+    expect(pendingPromachosReply(key)).toBeNull();
   });
 });

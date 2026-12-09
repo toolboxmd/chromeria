@@ -7,7 +7,7 @@ import { useEffect, useMemo, type ReactNode } from "react";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useWorkspaceTabsSelector } from "../layout/workspace/WorkspaceTabsContext";
-import { PromachosChatContext } from "./PromachosBubbles";
+import { PromachosChatContext } from "./PromachosChatContext";
 import { PromachosQuoteThreadContext, PromachosReplyContext } from "./PromachosReplyContext";
 import { usePromachosChatModels } from "./promachosHome";
 import { promachosConversationMembershipAtom } from "./promachosLaunch";

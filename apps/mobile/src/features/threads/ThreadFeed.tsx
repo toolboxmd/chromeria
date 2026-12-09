@@ -17,6 +17,7 @@ import { Sheet } from "../../components/ui/Sheet";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListSection } from "../../components/ui/ListSection";
 import {
+  citationSegments,
   citationText,
   collectMobileAssistantTextSelectors,
 } from "../../lib/assistantCitationSelection";
@@ -405,9 +406,10 @@ import {
 } from "./threadFeedEndFollow";
 import { useMessageTimeFormatter } from "./useMessageTimeFormatter";
 import { perfProbe, type PerfProbe } from "../development/perf-probe-hooks";
-import { PromachosBubbles, PromachosChatContext } from "../promachos/PromachosBubbles";
+import { PromachosBubbles } from "../promachos/PromachosBubbles";
+import { PromachosChatContext } from "../promachos/PromachosChatContext";
 import { PromachosReplyContext } from "../promachos/PromachosReplyContext";
-import { promachosReplyCitation, promachosReplyOccurrence } from "../promachos/promachosReply";
+import { locatePromachosReplyQuote, promachosReplyCitation } from "../promachos/promachosReply";
 import {
   PromachosTimestampReveal,
   PromachosTimestampRow,
@@ -1522,9 +1524,12 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
             { environmentId: props.environmentId, ...citationSource },
             citationText(markdown),
             (quote) =>
-              collectMobileAssistantTextSelectors(liveMarkdown, path, quote)[
-                promachosReplyOccurrence(citationText(markdownBefore), quote)
-              ]?.selector,
+              locatePromachosReplyQuote(
+                citationSegments(liveMarkdown),
+                path,
+                quote,
+                citationText(markdownBefore),
+              ),
           );
           if (citation) replyTo(citation);
         }

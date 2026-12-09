@@ -271,11 +271,12 @@ import type { OrchestrationV2ProviderSession } from "@t3tools/contracts";
 import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input";
 import { McpServerIconsProvider } from "./McpServerIconsContext";
 import { PromachosChatScope } from "../promachos/PromachosChatScope";
-import { PromachosChatContext } from "../promachos/PromachosBubbles";
+import { PromachosChatContext } from "../promachos/PromachosChatContext";
 import { PromachosReplyPill } from "../promachos/PromachosReplyPill";
 import { AssistantCitationSheet } from "../../components/AssistantCitationSheet";
 import {
   activePromachosReply,
+  leavePromachosReplyThread,
   promachosReplySendable,
   setPromachosReply,
   usePromachosReply,
@@ -1523,7 +1524,7 @@ function ThreadDetailBody(
       finishThreadMessageJump(selectedThreadKey);
       // Fork: a reply and a missed quote belong to the visit that made them.
       dismissMissedThreadMessageJumpQuote();
-      setPromachosReply(selectedThreadKey, null);
+      leavePromachosReplyThread(selectedThreadKey);
     };
   }, [selectedThreadKey]);
   const handleToggleUserInputCollapsed = () => {

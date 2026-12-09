@@ -5,6 +5,7 @@ import {
   splitsSurrogatePair,
   type AssistantTextSelector,
 } from "@t3tools/shared/assistantCitations";
+import { parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import { useSyncExternalStore } from "react";
 
 import { assistantCitationDraftWithinLimit } from "../../lib/composerContext";
@@ -47,20 +48,43 @@ export function promachosReplyCitation(
       : ASSISTANT_CITATION_MAX_TEXT_LENGTH;
     quote = quote.slice(0, end).trimEnd();
   }
+  // A bubble of only an image renders no text, so it has nothing to quote or to look for.
+  if (quote.length === 0) return null;
   const selector = locate(quote) ?? createAssistantTextSelector(quote, 0, quote.length);
   return selector ? { version: 1, ...source, ...selector, text: quote } : null;
 }
 
 /**
- * Which of a quote's occurrences in its segment the swiped bubble is: the count of those in the
- * text rendered before it, so the second of two identical bubbles cites itself, not the first.
+ * Where a swiped bubble's quote sits in its message. The bubble starts where the text rendered
+ * before it in its segment ends, so the first match from there on is its own, however often the
+ * same words appear and wherever a match straddles two bubbles.
  */
-export function promachosReplyOccurrence(textBefore: string, quote: string): number {
-  const before = textBefore.replace(/\s+/g, " ");
-  const needle = quote.replace(/\s+/g, " ");
-  let count = 0;
-  for (let at = before.indexOf(needle); at !== -1; at = before.indexOf(needle, at + 1)) count += 1;
-  return count;
+export function locatePromachosReplyQuote(
+  segments: ReadonlyArray<{ readonly path: string; readonly text: string }>,
+  path: string,
+  quote: string,
+  textBefore: string,
+): AssistantTextSelector | undefined {
+  const normalize = (value: string) => value.replace(/\s+/g, " ");
+  const needle = normalize(quote);
+  if (needle.trim().length === 0) return undefined;
+  const shown = segments.filter((segment) => segment.text.trim().length > 0);
+  const index = shown.findIndex((segment) => segment.path === path);
+  const segment = shown[index];
+  if (!segment) return undefined;
+  const local = normalize(segment.text).indexOf(needle, normalize(textBefore).trimEnd().length);
+  if (local === -1) return undefined;
+  const through = shown
+    .slice(0, index + 1)
+    .map((entry) => entry.text)
+    .join("\n");
+  const start = normalize(through).length - normalize(segment.text).length + local;
+  const selector = createAssistantTextSelector(
+    normalize(shown.map((entry) => entry.text).join("\n")),
+    start,
+    start + needle.length,
+  );
+  return selector ? { ...selector, text: quote } : undefined;
 }
 
 /** The text a message is sent with: the reply's quote on its own line above what the user wrote. */
@@ -68,6 +92,11 @@ export function promachosReplyMessageText(reply: AssistantCitation | null, text:
   if (reply === null) return text;
   const quote = serializeAssistantCitation(reply);
   return text.length === 0 ? quote : `${quote}\n${text}`;
+}
+
+/** The text a send's destination gets: a side question goes without its `/side` command. */
+export function promachosReplyDestinationText(text: string, sideChat: boolean): string {
+  return (sideChat ? parseSideChatCommand(text)?.prompt : undefined) ?? text;
 }
 
 /** Whether a message with this reply fits a turn, quote and its expansion for the provider included. */
@@ -100,6 +129,8 @@ export function promachosQuoteJumps(
 // The bubble each thread's next message replies to. It lives beside the draft rather than in it,
 // so the composer shows it as a pill and the text box holds only what the user wrote.
 const replies = new Map<string, AssistantCitation>();
+// How often each thread has been left, so a send that fails later knows its visit is over.
+const visits = new Map<string, number>();
 const listeners = new Set<() => void>();
 
 export function setPromachosReply(threadKey: string, reply: AssistantCitation | null): void {
@@ -111,6 +142,27 @@ export function setPromachosReply(threadKey: string, reply: AssistantCitation | 
 
 export function pendingPromachosReply(threadKey: string): AssistantCitation | null {
   return replies.get(threadKey) ?? null;
+}
+
+/** The visit a send starts in; a reply goes back only to the visit that sent it. */
+export function promachosReplyVisit(threadKey: string): number {
+  return visits.get(threadKey) ?? 0;
+}
+
+/** Leaving the thread drops its reply and ends the visit. */
+export function leavePromachosReplyThread(threadKey: string): void {
+  visits.set(threadKey, promachosReplyVisit(threadKey) + 1);
+  setPromachosReply(threadKey, null);
+}
+
+/** Puts back the reply of a send that failed, unless the user left or chose another since. */
+export function restorePromachosReply(
+  threadKey: string,
+  reply: AssistantCitation | null,
+  visit: number,
+): void {
+  if (reply === null || visit !== promachosReplyVisit(threadKey) || replies.has(threadKey)) return;
+  setPromachosReply(threadKey, reply);
 }
 
 function subscribe(listener: () => void): () => void {

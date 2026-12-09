@@ -1,11 +1,8 @@
-import { createContext, useMemo, type ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { View } from "react-native";
 
 import { PromachosBubbleReplySwipe } from "./PromachosBubbleReplySwipe";
 import { promachosBubbleFragments } from "./promachosBubbleFragments";
-
-/** Whether the thread on screen is a Promachos chat, whose replies render as bubbles. */
-export const PromachosChatContext = createContext(false);
 
 /**
  * One assistant reply as Promachos bubbles; `renderText` renders each bubble's Markdown, and a

@@ -91,8 +91,11 @@ import { pendingThreadCreationMessage } from "./pending-thread-creation";
 import type { SideChatMessage } from "../features/threads/useStartSideChat";
 import {
   pendingPromachosReply,
+  promachosReplyDestinationText,
   promachosReplyMessageText,
   promachosReplySendable,
+  promachosReplyVisit,
+  restorePromachosReply,
   setPromachosReply,
 } from "../features/promachos/promachosReply";
 import {
@@ -672,9 +675,15 @@ export function useThreadComposerState(input: {
     // Fork: a reply to a Promachos bubble sends its quote above the text (toolboxmd/chromeria#1206).
     const body = trimMessageText(draft.text);
     const reply = pendingPromachosReply(threadKey);
+    const replyVisit = promachosReplyVisit(threadKey);
     const text = promachosReplyMessageText(reply, body);
     // Checked while the draft and the reply are still there to shorten.
-    if (!promachosReplySendable(reply, body)) {
+    if (
+      !promachosReplySendable(
+        reply,
+        promachosReplyDestinationText(body, beforeDispatch === undefined),
+      )
+    ) {
       Dialog.alert(
         m(msg("Quote is too long")),
         m(
@@ -798,7 +807,7 @@ export function useThreadComposerState(input: {
             attachments: [],
           }).catch(() => undefined);
           appendComposerDraftAttachments(threadKey, attachments, { restore: true });
-          setPromachosReply(threadKey, pendingPromachosReply(threadKey) ?? reply);
+          restorePromachosReply(threadKey, reply, replyVisit);
           if (AsyncResult.isFailure(started)) {
             const error = squashAtomCommandFailure(started);
             Dialog.alert(
@@ -988,7 +997,7 @@ export function useThreadComposerState(input: {
           context: draft.context,
           attachments: [],
         });
-        setPromachosReply(threadKey, pendingPromachosReply(threadKey) ?? reply);
+        restorePromachosReply(threadKey, reply, replyVisit);
         appendComposerDraftAttachments(threadKey, attachments, { restore: true });
         if (freshContext) setFreshSessionPending(threadKey, true);
         setThreadComposerError(

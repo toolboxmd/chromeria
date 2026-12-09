@@ -32,7 +32,9 @@ export function requestThreadMessageJump(
 
 /** The message this thread should open at, if a palette pick asked for one. */
 export function pendingThreadMessageJump(threadKey: string): MessageId | null {
-  return pending?.threadKey === threadKey && Date.now() - pending.at < PENDING_JUMP_MS
+  // Fork: a tapped quote's thread is on screen, so its jump waits out a slow history load.
+  return pending?.threadKey === threadKey &&
+    (pending.quote !== undefined || Date.now() - pending.at < PENDING_JUMP_MS)
     ? pending.messageId
     : null;
 }

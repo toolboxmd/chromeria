@@ -61,7 +61,7 @@ export function citationText(markdown: string): string {
   );
 }
 
-function citationSegments(
+export function citationSegments(
   markdown: string,
   path = "",
   definitions = markdownReferenceDefinitions(markdown),
