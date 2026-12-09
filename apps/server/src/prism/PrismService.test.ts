@@ -789,6 +789,88 @@ it.effect(
           }),
         );
         assert.strictEqual(error.code, "invalid_request");
+
+        // Workspace-only model: accepted when workspaceRoot matches, rejected for another workspace.
+        const wsOnlyModel = {
+          slug: "ws-only-model",
+          name: "Workspace Only",
+          isCustom: true,
+          capabilities: null,
+        };
+        const wsProvider: ServerProvider = {
+          ...p,
+          workspaceSnapshots: [
+            {
+              cwd: "/repo/active",
+              checkedAt: "2026-10-08T00:00:00Z",
+              slashCommands: [],
+              skills: [],
+              models: [...p.models, wsOnlyModel],
+            },
+          ],
+        };
+        const staleWsProvider: ServerProvider = {
+          ...p,
+          availability: "unavailable",
+          status: "error",
+          models: [],
+        };
+        const wsValidDirect = yield* Prism.validateLaunchSelection(
+          { instanceId, model: "ws-only-model" },
+          undefined,
+          "/repo/active",
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([wsProvider]),
+              }),
+              Layer.mock(Adapters.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([instanceId]),
+              }),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(wsValidDirect, { instanceId, model: "ws-only-model" });
+
+        const wsRejectedOther = yield* Effect.flip(
+          Prism.validateLaunchSelection(
+            { instanceId, model: "ws-only-model" },
+            undefined,
+            "/repo/other",
+          ),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([wsProvider]),
+              }),
+              Layer.mock(Adapters.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([instanceId]),
+              }),
+            ),
+          ),
+        );
+        assert.strictEqual(wsRejectedOther.code, "model_unavailable");
+
+        const wsValidAfterRefresh = yield* Prism.validateLaunchSelection(
+          { instanceId, model: "ws-only-model" },
+          undefined,
+          "/repo/active",
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([staleWsProvider]),
+                refreshInstance: () => Effect.succeed([wsProvider]),
+              }),
+              Layer.mock(Adapters.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([instanceId]),
+              }),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(wsValidAfterRefresh, { instanceId, model: "ws-only-model" });
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -1325,5 +1407,1751 @@ describe("Codex on credits", () => {
       });
       assert.deepStrictEqual(result, { outcomes: [skippedFor("", colors)], reads: 0 });
     }),
+  );
+});
+
+describe("PrismService instance fallbacks", () => {
+  const claude1 = ProviderInstanceId.make("claudeAgent");
+  const claude2 = ProviderInstanceId.make("claude-2");
+  const claude3 = ProviderInstanceId.make("claude-3");
+  const codex2 = ProviderInstanceId.make("codex-2");
+  const claudeProviderInstances = {
+    [claude1]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true, config: {} },
+    [claude2]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true, config: {} },
+    [claude3]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true, config: {} },
+  };
+  const exhausted = {
+    checkedAt: "2026-11-26T00:00:00Z",
+    windows: [
+      {
+        id: "five_hour",
+        kind: "session" as const,
+        label: "Session",
+        usedPercent: 100,
+        resetsAt: "2026-12-01T00:00:00Z",
+      },
+    ],
+  };
+  const makeClaude = (id: ProviderInstanceId, overrides: Partial<ServerProvider> = {}) =>
+    Effect.map(
+      buildUnavailableProviderSnapshot({
+        driverKind: "claudeAgent",
+        instanceId: id,
+        reason: "test",
+        checkedAt: "2026-11-26T00:00:00Z",
+      }),
+      (p) => ({
+        ...p,
+        enabled: true,
+        availability: "available" as const,
+        models: [
+          {
+            slug: "claude-opus-5-5",
+            name: "Opus",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "effort",
+                  label: "Effort",
+                  type: "select" as const,
+                  options: [
+                    { id: "low", label: "Low" },
+                    { id: "medium", label: "Medium" },
+                    { id: "high", label: "High" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+        ...overrides,
+      }),
+    );
+
+  it.effect("falls back to a configured instance preserving model, effort, and options", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+      const p1 = yield* makeClaude(claude1, { usageLimits: exhausted });
+      const p2 = yield* makeClaude(claude2);
+      const result = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* service.resolve({ projectId, role: "reviewer" });
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, p2]),
+                Settings.layerTest({
+                  providerInstances: claudeProviderInstances,
+                  prismRoles: {
+                    reviewer: {
+                      models: [{ instanceId: claude1, model: "claude-opus-5-5", effort: "high" }],
+                    },
+                  },
+                  prismInstanceFallbacks: { [claude1]: [claude2] },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.deepStrictEqual(result.modelSelection, {
+        instanceId: claude2,
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "high" }],
+      });
+    }),
+  );
+
+  it.effect("walks transitive 3+ instance chains and terminates cleanly on cycles", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+      const p1 = yield* makeClaude(claude1, { usageLimits: exhausted });
+      const p2Disabled = yield* makeClaude(claude2, { enabled: false });
+      const p3 = yield* makeClaude(claude3);
+      const transitive = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* service.resolve({ projectId, role: "reviewer" });
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, p2Disabled, p3]),
+                Settings.layerTest({
+                  providerInstances: claudeProviderInstances,
+                  prismRoles: {
+                    reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                  },
+                  prismInstanceFallbacks: {
+                    [claude1]: [claude2],
+                    [claude2]: [claude3],
+                  },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.strictEqual(transitive.modelSelection.instanceId, claude3);
+
+      const p2Exhausted = yield* makeClaude(claude2, { usageLimits: exhausted });
+      const cycleError = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* Effect.flip(service.resolve({ projectId, role: "reviewer" }));
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, p2Exhausted]),
+                Settings.layerTest({
+                  providerInstances: claudeProviderInstances,
+                  prismRoles: {
+                    reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                  },
+                  prismInstanceFallbacks: {
+                    [claude1]: [claude2],
+                    [claude2]: [claude1],
+                  },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.strictEqual(cycleError.code, "provider_unavailable");
+    }),
+  );
+
+  it.effect(
+    "prefers Codex credits on primary before falling back, and falls back when credits are disabled",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+        const codexWeeklyExhausted = {
+          checkedAt: "2026-11-26T00:00:00Z",
+          windows: [
+            {
+              id: "secondary",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: 100,
+              resetsAt: "2026-12-01T00:00:00Z",
+            },
+          ],
+        };
+        const p1 = { ...(yield* provider), usageLimits: codexWeeklyExhausted };
+        const p2 = { ...(yield* provider), instanceId: codex2 };
+        const runCase = (useCredits: boolean) =>
+          Effect.gen(function* () {
+            yield* registerCodexCreditRead(
+              instanceId,
+              Effect.succeed({
+                route: "native",
+                rateLimits: {
+                  secondary: { usedPercent: 100, resetsAt: 1_796_083_200 },
+                  credits: { hasCredits: true, unlimited: false, balance: "50" },
+                },
+              } satisfies CodexAccountLimits),
+            );
+            const service = yield* Prism.PrismService;
+            return yield* service.resolve({ projectId, role: "reviewer" });
+          }).pipe(
+            Effect.provide(
+              Prism.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    registry([p1, p2]),
+                    Settings.layerTest({
+                      providerInstances: {
+                        [instanceId]: {
+                          driver: ProviderDriverKind.make("codex"),
+                          enabled: true,
+                          config: {},
+                        },
+                        [codex2]: {
+                          driver: ProviderDriverKind.make("codex"),
+                          enabled: true,
+                          config: {},
+                        },
+                      },
+                      prismRoles: {
+                        reviewer: { models: [{ instanceId, model: "configured" }] },
+                      },
+                      prismUseCredits: { [instanceId]: useCredits },
+                      prismInstanceFallbacks: { [instanceId]: [codex2] },
+                    }),
+                  ),
+                ),
+              ),
+            ),
+            Effect.provideService(CodexCreditReads, new Map()),
+          );
+        assert.strictEqual((yield* runCase(true)).modelSelection.instanceId, instanceId);
+        assert.strictEqual((yield* runCase(false)).modelSelection.instanceId, codex2);
+      }),
+  );
+
+  it.effect(
+    "does not start fallbacks for a working Color slot and deduplicates Run group selections after validation",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+        const p1Ok = yield* makeClaude(claude1);
+        const p1Exhausted = yield* makeClaude(claude1, { usageLimits: exhausted });
+        const p2 = yield* makeClaude(claude2);
+        const p3 = yield* makeClaude(claude3);
+
+        // Single Color slot with working primary starts only primary even when count > 1.
+        const singleSlot = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({ projectId, role: "reviewer", count: 2 });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1Ok, p2]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(
+          singleSlot.modelSelections.map((s) => s.instanceId),
+          [claude1],
+        );
+
+        // Slots [claude1, claude2, claude3] with claude1 -> [claude2] and claude2 having no fallback:
+        // identical validated selections deduplicate so slot 3 supplies claude3.
+        const deduped = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({
+            projectId,
+            role: "reviewer",
+            count: 2,
+            validate: (selection) => Effect.succeed(selection),
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1Exhausted, p2, p3]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: {
+                        models: [
+                          { instanceId: claude1, model: "claude-opus-5-5" },
+                          { instanceId: claude2, model: "claude-opus-5-5" },
+                          { instanceId: claude3, model: "claude-opus-5-5" },
+                        ],
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(
+          deduped.modelSelections.map((s) => s.instanceId),
+          [claude2, claude3],
+        );
+
+        // Color 1 with options: [] (clears inherited) falling back to claude2 and Color 2 on claude2
+        // with options: undefined (inherits parent high effort in validate) produce two distinct members.
+        const distinctByInheritedOptions = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({
+            projectId,
+            role: "reviewer",
+            count: 2,
+            validate: (selection) =>
+              Effect.succeed(
+                selection.options === undefined
+                  ? { ...selection, options: [{ id: "effort", value: "high" }] }
+                  : { instanceId: selection.instanceId, model: selection.model },
+              ),
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1Exhausted, p2]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: {
+                        models: [
+                          { instanceId: claude1, model: "claude-opus-5-5", options: [] },
+                          { instanceId: claude2, model: "claude-opus-5-5" },
+                        ],
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(distinctByInheritedOptions.modelSelections, [
+          { instanceId: claude2, model: "claude-opus-5-5" },
+          {
+            instanceId: claude2,
+            model: "claude-opus-5-5",
+            options: [{ id: "effort", value: "high" }],
+          },
+        ]);
+      }),
+  );
+
+  it.effect("skips fallback instances disabled for the project and continues to the next", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+      const p1 = yield* makeClaude(claude1, { usageLimits: exhausted });
+      const p2 = yield* makeClaude(claude2);
+      const p3 = yield* makeClaude(claude3);
+      const result = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* service.resolve({ projectId, role: "reviewer" });
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, p2, p3]),
+                Settings.layerTest({
+                  providerInstances: claudeProviderInstances,
+                  projectSettingsOverrides: {
+                    [projectId]: {
+                      providerInstances: { [claude2]: { enabled: false } },
+                    },
+                  },
+                  prismRoles: {
+                    reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                  },
+                  prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.strictEqual(result.modelSelection.instanceId, claude3);
+
+      // Cross-project delegation: backup claude2 is enabled in parent project P but disabled in
+      // destination project Q (targetProjectId), so Prism reads kits from P and skips claude2 for Q.
+      const destinationProjectId = ProjectId.make("project:destination");
+      const crossProjectResult = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* service.resolve({
+          projectId,
+          targetProjectId: destinationProjectId,
+          role: "reviewer",
+        });
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, p2, p3]),
+                Settings.layerTest({
+                  providerInstances: claudeProviderInstances,
+                  projectSettingsOverrides: {
+                    [projectId]: {
+                      prismRoles: {
+                        reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                      },
+                    },
+                    [destinationProjectId]: {
+                      providerInstances: { [claude2]: { enabled: false } },
+                    },
+                  },
+                  prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.strictEqual(crossProjectResult.modelSelection.instanceId, claude3);
+    }),
+  );
+
+  it.effect("enforces same-driver identity on direct, transitive, and explicit ui fallbacks", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+      const p1 = yield* makeClaude(claude1, { usageLimits: exhausted });
+      const p2 = yield* makeClaude(claude2);
+      const codexWithOpus = {
+        ...(yield* provider),
+        models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+      };
+      const sharedProviderInstances = {
+        ...claudeProviderInstances,
+        [instanceId]: { driver: ProviderDriverKind.make("codex"), enabled: true, config: {} },
+      };
+
+      // Cross-driver direct and transitive bridge (claude1 -> codex -> claude2) must not be traversed.
+      const error = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* Effect.flip(service.resolve({ projectId, role: "reviewer" }));
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, codexWithOpus, p2]),
+                Settings.layerTest({
+                  providerInstances: sharedProviderInstances,
+                  prismRoles: {
+                    reviewer: { models: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                  },
+                  prismInstanceFallbacks: {
+                    [claude1]: [instanceId],
+                    [instanceId]: [claude2],
+                  },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.strictEqual(error.code, "provider_unavailable");
+
+      // Explicit ui lane selection rejects cross-driver fallback even with the same model slug.
+      const uiError = yield* Effect.gen(function* () {
+        const service = yield* Prism.PrismService;
+        return yield* Effect.flip(
+          service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            explicit: { instanceId, model: "claude-opus-5-5" },
+          }),
+        );
+      }).pipe(
+        Effect.provide(
+          Prism.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry([p1, codexWithOpus]),
+                Settings.layerTest({
+                  providerInstances: sharedProviderInstances,
+                  prismRoles: {
+                    worker: {
+                      lanes: { ui: [{ instanceId: claude1, model: "claude-opus-5-5" }] },
+                    },
+                  },
+                  prismInstanceFallbacks: { [claude1]: [instanceId] },
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.strictEqual(uiError.code, "invalid_request");
+    }),
+  );
+
+  it.effect(
+    "skips a backup with incompatible options while preserving original options for the next backup",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+        const p1 = yield* makeClaude(claude1, { usageLimits: exhausted });
+        const p2Limited = yield* makeClaude(claude2, {
+          models: [
+            {
+              slug: "claude-opus-5-5",
+              name: "Opus",
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "effort",
+                    label: "Effort",
+                    type: "select" as const,
+                    options: [{ id: "low", label: "Low" }],
+                  },
+                ],
+              },
+            },
+          ],
+        });
+        const p3 = yield* makeClaude(claude3);
+
+        // Descriptor incompatibility on claude2 skips to claude3 with original effort: high.
+        const descriptorFallback = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({ projectId, role: "reviewer" });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1, p2Limited, p3]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: {
+                        models: [{ instanceId: claude1, model: "claude-opus-5-5", effort: "high" }],
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(descriptorFallback.modelSelection, {
+          instanceId: claude3,
+          model: "claude-opus-5-5",
+          options: [{ id: "effort", value: "high" }],
+        });
+
+        // Validator invalid_request on backup claude2 also skips to claude3.
+        const p2Full = yield* makeClaude(claude2);
+        const validatorFallback = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({
+            projectId,
+            role: "reviewer",
+            validate: (pick) =>
+              pick.instanceId === claude2
+                ? Effect.fail(
+                    new OrchestratorMcpFailure({
+                      code: "invalid_request",
+                      message: "Option rejected on backup.",
+                    }),
+                  )
+                : Effect.succeed(pick),
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1, p2Full, p3]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: {
+                        models: [{ instanceId: claude1, model: "claude-opus-5-5", effort: "high" }],
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(validatorFallback.modelSelection, {
+          instanceId: claude3,
+          model: "claude-opus-5-5",
+          options: [{ id: "effort", value: "high" }],
+        });
+
+        // Duplicate option IDs are intrinsically malformed and fail fatally even when primary is exhausted and backup/next Color exist.
+        const duplicateError = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* Effect.flip(
+            service.resolve({
+              projectId,
+              role: "reviewer",
+              validate: (pick) =>
+                Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code: "invalid_request",
+                    message: `validator saw ${pick.instanceId}`,
+                  }),
+                ),
+            }),
+          );
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1, p2Full, p3]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: {
+                        models: [
+                          {
+                            instanceId: claude1,
+                            model: "claude-opus-5-5",
+                            options: [
+                              { id: "effort", value: "high" },
+                              { id: "effort", value: "low" },
+                            ],
+                          },
+                          { instanceId: claude3, model: "claude-opus-5-5" },
+                        ],
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.strictEqual(duplicateError.code, "invalid_request");
+        assert.include(duplicateError.message, "Option effort was specified more than once.");
+      }),
+  );
+
+  it.effect(
+    "resolves a primary instance alias to its concrete slug when looking up fallback instances",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+        const p1Alias = yield* makeClaude(claude1, {
+          usageLimits: exhausted,
+          models: [
+            {
+              slug: "claude-opus-5-5",
+              name: "Opus",
+              isCustom: false,
+              aliases: ["default-alias"],
+              capabilities: null,
+            },
+          ],
+        });
+        // claude2 maps the same alias to a DIFFERENT model and does not advertise claude-opus-5-5.
+        const p2WrongModelForAlias = yield* makeClaude(claude2, {
+          models: [
+            {
+              slug: "claude-sonnet-5-5",
+              name: "Sonnet",
+              isCustom: false,
+              aliases: ["default-alias"],
+              capabilities: null,
+            },
+          ],
+        });
+        // claude3 advertises the concrete slug without carrying the alias.
+        const p3ConcreteSlug = yield* makeClaude(claude3, {
+          models: [
+            {
+              slug: "claude-opus-5-5",
+              name: "Opus",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        });
+        const result = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({ projectId, role: "reviewer" });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1Alias, p2WrongModelForAlias, p3ConcreteSlug]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: { models: [{ instanceId: claude1, model: "default-alias" }] },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(result.modelSelection, {
+          instanceId: claude3,
+          model: "claude-opus-5-5",
+        });
+
+        // Mixed-case saved alias ("Fable") resolves case-insensitively across usageBlock,
+        // source-model lookup, and backup advertisement.
+        const p1MixedAlias = yield* makeClaude(claude1, {
+          usageLimits: {
+            checkedAt: "2026-11-26T00:00:00Z",
+            windows: [
+              {
+                id: "five_hour",
+                kind: "session" as const,
+                label: "Session",
+                usedPercent: 100,
+                modelIds: ["claude-fable-5-2"],
+                resetsAt: "2026-12-01T00:00:00Z",
+              },
+            ],
+          },
+          models: [
+            {
+              slug: "claude-fable-5-2",
+              name: "Fable",
+              isCustom: false,
+              aliases: ["fable"],
+              capabilities: null,
+            },
+          ],
+        });
+        const p2MixedAlias = yield* makeClaude(claude2, {
+          models: [
+            {
+              slug: "claude-fable-5-2",
+              name: "Fable",
+              isCustom: false,
+              aliases: ["fable"],
+              capabilities: null,
+            },
+          ],
+        });
+        const mixedResult = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({ projectId, role: "reviewer" });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1MixedAlias, p2MixedAlias]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      reviewer: { models: [{ instanceId: claude1, model: "Fable" }] },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(mixedResult.modelSelection, {
+          instanceId: claude2,
+          model: "claude-fable-5-2",
+        });
+      }),
+  );
+
+  it.effect(
+    "accepts an explicit ui lane selection on a fallback instance of a configured ui Color",
+    () =>
+      Effect.gen(function* () {
+        const p1 = yield* makeClaude(claude1);
+        const p2 = yield* makeClaude(claude2);
+        const p3 = yield* makeClaude(claude3);
+        yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          const accepted = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            explicit: { instanceId: claude2, model: "claude-opus-5-5" },
+          });
+          assert.strictEqual(accepted.modelSelection.instanceId, claude2);
+
+          const rejected = yield* Effect.flip(
+            service.resolve({
+              projectId,
+              role: "worker",
+              lane: "ui",
+              explicit: { instanceId: claude3, model: "claude-opus-5-5" },
+            }),
+          );
+          assert.strictEqual(rejected.code, "invalid_request");
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([p1, p2, p3]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      worker: {
+                        lanes: {
+                          ui: [{ instanceId: claude1, model: "claude-opus-5-5" }],
+                        },
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        const emptyPrimary: ServerProvider = {
+          ...p1,
+          status: "error",
+          models: [],
+        };
+        const aliasBackup: ServerProvider = {
+          ...p2,
+          models: [
+            ...p2.models,
+            {
+              slug: "claude-fable-5-2",
+              name: "Claude Fable 5.2",
+              aliases: ["fable"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        };
+        yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          const acceptedAlias = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            explicit: { instanceId: claude2, model: "claude-fable-5-2" },
+          });
+          assert.deepStrictEqual(acceptedAlias.modelSelection, {
+            instanceId: claude2,
+            model: "claude-fable-5-2",
+          });
+
+          const rejectedOtherModel = yield* Effect.flip(
+            service.resolve({
+              projectId,
+              role: "worker",
+              lane: "ui",
+              explicit: { instanceId: claude2, model: "claude-opus-5-5" },
+            }),
+          );
+          assert.strictEqual(rejectedOtherModel.code, "invalid_request");
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([emptyPrimary, aliasBackup]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      worker: {
+                        lanes: {
+                          ui: [{ instanceId: claude1, model: "Fable" }],
+                        },
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Custom primary slug colliding with an earlier stock alias on primary or backup B
+        // must keep exact slug "fable" and NOT match B's stock model.
+        const customPrimary: ServerProvider = {
+          ...p1,
+          usageLimits: {
+            checkedAt: "2026-09-01T00:00:00.000Z",
+            windows: [
+              {
+                id: "5h",
+                kind: "session",
+                label: "5h",
+                usedPercent: 100,
+                resetsAt: "2026-09-01T05:00:00.000Z",
+              },
+            ],
+          },
+          models: [
+            ...p1.models,
+            {
+              slug: "claude-fable-5-2",
+              name: "Claude Fable 5.2",
+              aliases: ["fable"],
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "fable",
+              name: "Custom Fable",
+              isCustom: true,
+              capabilities: null,
+            },
+          ],
+        };
+        const exactCustomBackup: ServerProvider = {
+          ...p3,
+          models: [
+            ...p3.models,
+            {
+              slug: "fable",
+              name: "Custom Fable",
+              isCustom: true,
+              capabilities: null,
+            },
+          ],
+        };
+        yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          const rejectedCollisionUi = yield* Effect.flip(
+            service.resolve({
+              projectId,
+              role: "worker",
+              lane: "ui",
+              explicit: { instanceId: claude2, model: "claude-fable-5-2" },
+            }),
+          );
+          assert.strictEqual(rejectedCollisionUi.code, "invalid_request");
+
+          const autoResult = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+          });
+          assert.deepStrictEqual(autoResult.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  registry([customPrimary, aliasBackup, exactCustomBackup]),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      worker: {
+                        lanes: {
+                          ui: [{ instanceId: claude1, model: "fable" }],
+                        },
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Stale-unavailable backup re-probe: when primary resolved exact slug "fable" and
+        // validate refreshes unavailable B to alias "fable" -> "claude-fable-5-2", skip B.
+        const staleUnavailableBackup: ServerProvider = {
+          ...p2,
+          availability: "unavailable",
+          models: [],
+        };
+        let dynamicProviders: readonly ServerProvider[] = [
+          customPrimary,
+          staleUnavailableBackup,
+          exactCustomBackup,
+        ];
+        yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          // Case 1: validator canonicalizes alias -> "claude-fable-5-2" on refreshed B -> skip B.
+          const recheckedCanonicalized = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, aliasBackup, exactCustomBackup];
+                return Effect.succeed({ ...selection, model: "claude-fable-5-2" });
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(recheckedCanonicalized.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
+
+          // Case 2: validator keeps "fable" unchanged (like MCP) while refreshed B only has
+          // stock "claude-fable-5-2" (alias "fable") -> skip B, select C.
+          dynamicProviders = [customPrimary, staleUnavailableBackup, exactCustomBackup];
+          const recheckedUnchangedAlias = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, aliasBackup, exactCustomBackup];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(recheckedUnchangedAlias.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
+
+          // Case 3: refreshed B advertises exact "fable" but reports an exhausted 100% window -> skip B.
+          const healthyExactBackup: ServerProvider = {
+            ...p2,
+            installed: true,
+            status: "ready",
+            auth: { status: "authenticated" },
+            models: [
+              ...p2.models,
+              {
+                slug: "fable",
+                name: "Custom Fable",
+                isCustom: true,
+                capabilities: null,
+              },
+            ],
+          };
+          const exhaustedExactBackup: ServerProvider = {
+            ...healthyExactBackup,
+            usageLimits: {
+              checkedAt: "2026-09-01T00:00:00.000Z",
+              windows: [
+                {
+                  id: "5h",
+                  kind: "session",
+                  label: "5h",
+                  usedPercent: 100,
+                },
+              ],
+            },
+          };
+          dynamicProviders = [customPrimary, staleUnavailableBackup, exactCustomBackup];
+          const recheckedExhausted = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, exhaustedExactBackup, exactCustomBackup];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(recheckedExhausted.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
+
+          // Case 4: refreshed B advertises exact "fable" with available capacity -> accept B.
+          dynamicProviders = [customPrimary, staleUnavailableBackup, exactCustomBackup];
+          const recheckedHealthy = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, healthyExactBackup, exactCustomBackup];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(recheckedHealthy.modelSelection, {
+            instanceId: claude2,
+            model: "fable",
+          });
+
+          // Case 5: available backup with status "error" refreshes during validate into a ready
+          // snapshot with a 100% exhausted usage window -> skip B, select C.
+          const availableErrorBackup: ServerProvider = {
+            ...healthyExactBackup,
+            availability: "available",
+            status: "error",
+          };
+          dynamicProviders = [customPrimary, availableErrorBackup, exactCustomBackup];
+          const refreshedFromError = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, exhaustedExactBackup, exactCustomBackup];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(refreshedFromError.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
+
+          // Case 6: unavailable backup is removed from registry before post-validation read -> skip B, select C.
+          dynamicProviders = [customPrimary, staleUnavailableBackup, exactCustomBackup];
+          const removedDuringValidate = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, exactCustomBackup];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(removedDuringValidate.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
+
+          // Case 7: unavailable backup recovers during validate, then a concurrent failed probe
+          // publishes status: "error" before post-validation read -> skip B, select C.
+          dynamicProviders = [customPrimary, staleUnavailableBackup, exactCustomBackup];
+          const concurrentProbeError = yield* service.resolve({
+            projectId,
+            role: "worker",
+            lane: "ui",
+            validate: (selection) => {
+              if (selection.instanceId === claude2) {
+                dynamicProviders = [customPrimary, availableErrorBackup, exactCustomBackup];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+          assert.deepStrictEqual(concurrentProbeError.modelSelection, {
+            instanceId: claude3,
+            model: "fable",
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Database.layerMemory,
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({
+                    getProviders: Effect.sync(() => dynamicProviders),
+                  }),
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      worker: {
+                        lanes: {
+                          ui: [{ instanceId: claude1, model: "fable" }],
+                        },
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Case 8: Codex backup B initially has spent weekly window + spendable credits +
+        // status: "error"; validation refreshes B to ready with spent weekly window AND 100%
+        // individual monthly cap -> re-evaluates credit admission on refreshed snapshot and skips to C.
+        yield* TestClock.setTime(Date.parse("2026-11-26T12:00:00Z"));
+        const codex2 = ProviderInstanceId.make("codex-2");
+        const codex3 = ProviderInstanceId.make("codex-3");
+        const weeklyWindow = {
+          id: "secondary",
+          kind: "weekly" as const,
+          label: "Weekly",
+          usedPercent: 100,
+          resetsAt: "2026-12-01T00:00:00Z",
+        };
+        const codex1Exhausted: ServerProvider = {
+          ...(yield* provider),
+          usageLimits: { checkedAt: "2026-11-26T00:00:00Z", windows: [weeklyWindow] },
+        };
+        const codex2ErrorWithWeekly: ServerProvider = {
+          ...(yield* provider),
+          instanceId: codex2,
+          installed: true,
+          status: "error",
+          auth: { status: "authenticated" },
+          usageLimits: { checkedAt: "2026-11-26T00:00:00Z", windows: [weeklyWindow] },
+        };
+        const codex2RefreshedMonthlySpent: ServerProvider = {
+          ...codex2ErrorWithWeekly,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+          usageLimits: {
+            checkedAt: "2026-11-26T00:00:00Z",
+            windows: [
+              weeklyWindow,
+              {
+                ...weeklyWindow,
+                id: "individual",
+                kind: "monthly",
+                label: "Monthly credit limit",
+              },
+            ],
+          },
+        };
+        const codex3Healthy: ServerProvider = {
+          ...(yield* provider),
+          instanceId: codex3,
+        };
+        let codexProviders: readonly ServerProvider[] = [
+          codex1Exhausted,
+          codex2ErrorWithWeekly,
+          codex3Healthy,
+        ];
+        let creditReads = 0;
+        const validatedInstances: Array<ProviderInstanceId> = [];
+        const codexRefreshedResult = yield* Effect.gen(function* () {
+          yield* registerCodexCreditRead(
+            codex2,
+            Effect.sync(() => {
+              creditReads += 1;
+              return {
+                route: "native",
+                rateLimits: {
+                  secondary: { usedPercent: 100, resetsAt: 1_796_083_200 },
+                  credits: { hasCredits: true, unlimited: false, balance: "50" },
+                },
+              } satisfies CodexAccountLimits;
+            }),
+          );
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({
+            projectId,
+            role: "reviewer",
+            validate: (selection) => {
+              validatedInstances.push(selection.instanceId);
+              if (selection.instanceId === codex2) {
+                codexProviders = [codex1Exhausted, codex2RefreshedMonthlySpent, codex3Healthy];
+              }
+              return Effect.succeed(selection);
+            },
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Database.layerMemory,
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({
+                    getProviders: Effect.sync(() => codexProviders),
+                  }),
+                  Settings.layerTest({
+                    providerInstances: {
+                      [instanceId]: {
+                        driver: ProviderDriverKind.make("codex"),
+                        enabled: true,
+                        config: {},
+                      },
+                      [codex2]: {
+                        driver: ProviderDriverKind.make("codex"),
+                        enabled: true,
+                        config: {},
+                      },
+                      [codex3]: {
+                        driver: ProviderDriverKind.make("codex"),
+                        enabled: true,
+                        config: {},
+                      },
+                    },
+                    prismRoles: {
+                      reviewer: { models: [{ instanceId, model: "configured" }] },
+                    },
+                    prismUseCredits: { [codex2]: true },
+                    prismInstanceFallbacks: { [instanceId]: [codex2, codex3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+          Effect.provideService(CodexCreditReads, new Map()),
+        );
+        assert.strictEqual(creditReads, 1);
+        assert.deepStrictEqual(validatedInstances, [codex2, codex3]);
+        assert.strictEqual(codexRefreshedResult.modelSelection.instanceId, codex3);
+
+        // Case 9: workspace-scoped backup catalogs: backup B advertising exact "fable" only in
+        // "/repo/active" wins when workspaceRoot is "/repo/active" and is skipped for "/repo/other".
+        const workspacePrimary: ServerProvider = {
+          ...customPrimary,
+          usageLimits: {
+            checkedAt: "2026-11-26T00:00:00.000Z",
+            windows: [
+              {
+                id: "5h",
+                kind: "session",
+                label: "5h",
+                usedPercent: 100,
+                resetsAt: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+          },
+        };
+        const workspaceScopedBackup: ServerProvider = {
+          ...p2,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+          workspaceSnapshots: [
+            {
+              cwd: "/repo/active",
+              checkedAt: "2026-11-26T00:00:00.000Z",
+              slashCommands: [],
+              skills: [],
+              models: [
+                ...p2.models,
+                {
+                  slug: "fable",
+                  name: "Workspace Fable",
+                  isCustom: true,
+                  capabilities: null,
+                },
+              ],
+            },
+          ],
+        };
+        const runWorkspaceCase = (workspaceRoot: string) =>
+          Effect.gen(function* () {
+            const service = yield* Prism.PrismService;
+            return yield* service.resolve({
+              projectId,
+              workspaceRoot,
+              role: "worker",
+              lane: "ui",
+              validate: (selection) => Effect.succeed(selection),
+            });
+          }).pipe(
+            Effect.provide(
+              Prism.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    registry([workspacePrimary, workspaceScopedBackup, exactCustomBackup]),
+                    Settings.layerTest({
+                      providerInstances: claudeProviderInstances,
+                      prismRoles: {
+                        worker: {
+                          lanes: {
+                            ui: [{ instanceId: claude1, model: "fable" }],
+                          },
+                        },
+                      },
+                      prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          );
+        assert.deepStrictEqual((yield* runWorkspaceCase("/repo/active")).modelSelection, {
+          instanceId: claude2,
+          model: "fable",
+        });
+        assert.deepStrictEqual((yield* runWorkspaceCase("/repo/other")).modelSelection, {
+          instanceId: claude3,
+          model: "fable",
+        });
+
+        // Case 10: cold workspace catalog on healthy backup B enters through the production
+        // validateLaunchSelection validator and triggers ProviderRegistry.refreshWorkspaceSnapshot:
+        // B wins when scan finds exact "fable", C wins on miss or alias-only match, and a warm
+        // exact B wins without triggering another scan.
+        const coldBackup: ServerProvider = {
+          ...p2,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+        };
+        const launchableCustomBackup: ServerProvider = {
+          ...exactCustomBackup,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+        };
+        const runColdWorkspaceCase = (
+          outcome:
+            | "exact"
+            | "missing"
+            | "aliasOnly"
+            | "warmExact"
+            | "exhaustedDuringScan"
+            | "coldGlobalExcludedByFolder"
+            | "unconfiguredRole",
+        ) => {
+          let scanCount = 0;
+          const warmBackup: ServerProvider = {
+            ...coldBackup,
+            workspaceSnapshots: [
+              {
+                cwd: "/repo/active",
+                checkedAt: "2026-11-26T00:00:00.000Z",
+                slashCommands: [],
+                skills: [],
+                models: [
+                  ...coldBackup.models,
+                  {
+                    slug: "fable",
+                    name: "Warm Fable",
+                    isCustom: true,
+                    capabilities: null,
+                  },
+                ],
+              },
+            ],
+          };
+          const coldGlobalMatchBackup: ServerProvider = {
+            ...coldBackup,
+            models: [
+              ...coldBackup.models,
+              {
+                slug: "fable",
+                name: "Global Fable",
+                isCustom: true,
+                capabilities: null,
+              },
+            ],
+          };
+          const initialBackup =
+            outcome === "warmExact"
+              ? warmBackup
+              : outcome === "coldGlobalExcludedByFolder"
+                ? coldGlobalMatchBackup
+                : coldBackup;
+          let coldProviders: readonly ServerProvider[] = [
+            workspacePrimary,
+            initialBackup,
+            launchableCustomBackup,
+          ];
+          const registryLayer = Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.sync(() => coldProviders),
+            refreshInstance: () => Effect.sync(() => coldProviders),
+            refreshWorkspaceSnapshot: ({ instanceId: targetId, cwd }) =>
+              Effect.sync(() => {
+                if (targetId === claude2 && cwd === "/repo/active") {
+                  scanCount += 1;
+                  const scannedModels =
+                    outcome === "exact" ||
+                    outcome === "exhaustedDuringScan" ||
+                    outcome === "unconfiguredRole"
+                      ? [
+                          ...coldBackup.models,
+                          {
+                            slug: "fable",
+                            name: "Scanned Fable",
+                            isCustom: true,
+                            capabilities: null,
+                          },
+                        ]
+                      : outcome === "aliasOnly"
+                        ? [
+                            ...coldBackup.models,
+                            {
+                              slug: "different-slug",
+                              name: "Aliased Model",
+                              isCustom: true,
+                              aliases: ["fable"],
+                              capabilities: null,
+                            },
+                          ]
+                        : coldBackup.models;
+                  const scannedBackup: ServerProvider = {
+                    ...initialBackup,
+                    ...(outcome === "exhaustedDuringScan"
+                      ? {
+                          usageLimits: {
+                            checkedAt: "2026-11-26T00:00:00.000Z",
+                            windows: [
+                              {
+                                id: "5h",
+                                kind: "session" as const,
+                                label: "5h",
+                                usedPercent: 100,
+                              },
+                            ],
+                          },
+                        }
+                      : {}),
+                    workspaceSnapshots: [
+                      {
+                        cwd: "/repo/active",
+                        checkedAt: "2026-11-26T00:00:00.000Z",
+                        slashCommands: [],
+                        skills: [],
+                        models: scannedModels,
+                      },
+                    ],
+                  };
+                  coldProviders = [workspacePrimary, scannedBackup, launchableCustomBackup];
+                }
+                return coldProviders;
+              }),
+          });
+          const adaptersLayer = Layer.mock(Adapters.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([claude1, claude2, claude3]),
+          });
+          const settingsLayer = Settings.layerTest({
+            providerInstances: claudeProviderInstances,
+            ...(outcome === "unconfiguredRole"
+              ? { defaultModelSelection: { instanceId: claude1, model: "fable" } }
+              : {}),
+            prismRoles:
+              outcome === "unconfiguredRole"
+                ? { planner: { models: [] } }
+                : {
+                    worker: {
+                      lanes: {
+                        ui: [{ instanceId: claude1, model: "fable" }],
+                      },
+                    },
+                  },
+            prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+          });
+          return Effect.gen(function* () {
+            const service = yield* Prism.PrismService;
+            if (outcome === "unconfiguredRole") {
+              const saved = yield* (yield* Settings.ServerSettingsService).getSettings;
+              const inherited = yield* Prism.projectDefaultSelection(
+                projectId,
+                saved,
+                "/repo/active",
+              ).pipe(Effect.provide(registryLayer));
+              const resolved = yield* service.resolve({
+                projectId,
+                workspaceRoot: "/repo/active",
+                role: "planner",
+                inherited,
+                validate: (selection) =>
+                  Prism.validateLaunchSelection(selection, undefined, "/repo/active").pipe(
+                    Effect.provide(Layer.mergeAll(adaptersLayer, registryLayer)),
+                  ),
+              });
+              return { modelSelection: resolved.modelSelection, scanCount };
+            }
+            const resolved = yield* service.resolve({
+              projectId,
+              workspaceRoot: "/repo/active",
+              role: "worker",
+              lane: "ui",
+              validate: (selection) =>
+                Prism.validateLaunchSelection(selection, undefined, "/repo/active").pipe(
+                  Effect.provide(Layer.mergeAll(adaptersLayer, registryLayer)),
+                ),
+            });
+            return { modelSelection: resolved.modelSelection, scanCount };
+          }).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                settingsLayer,
+                Prism.layer.pipe(
+                  Layer.provide(Layer.mergeAll(Database.layerMemory, registryLayer, settingsLayer)),
+                ),
+              ),
+            ),
+          );
+        };
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("exact"), {
+          modelSelection: { instanceId: claude2, model: "fable" },
+          scanCount: 1,
+        });
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("missing"), {
+          modelSelection: { instanceId: claude3, model: "fable" },
+          scanCount: 1,
+        });
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("aliasOnly"), {
+          modelSelection: { instanceId: claude3, model: "fable" },
+          scanCount: 1,
+        });
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("warmExact"), {
+          modelSelection: { instanceId: claude2, model: "fable" },
+          scanCount: 0,
+        });
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("exhaustedDuringScan"), {
+          modelSelection: { instanceId: claude3, model: "fable" },
+          scanCount: 1,
+        });
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("coldGlobalExcludedByFolder"), {
+          modelSelection: { instanceId: claude3, model: "fable" },
+          scanCount: 1,
+        });
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("unconfiguredRole"), {
+          modelSelection: { instanceId: claude2, model: "fable" },
+          scanCount: 1,
+        });
+
+        // Case 11: unconfigured role with Run > 1 does not dispatch project fallbackModelSelection
+        // alongside a healthy inherited primary.
+        const healthyPrimary: ServerProvider = {
+          ...workspacePrimary,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+          usageLimits: undefined,
+        };
+        const runGroupRegistry = Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([healthyPrimary, coldBackup, launchableCustomBackup]),
+          refreshInstance: () =>
+            Effect.succeed([healthyPrimary, coldBackup, launchableCustomBackup]),
+          refreshWorkspaceSnapshot: () =>
+            Effect.succeed([healthyPrimary, coldBackup, launchableCustomBackup]),
+        });
+        const runGroupAdapters = Layer.mock(Adapters.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([claude1, claude2, claude3]),
+        });
+        const runGroupSettings = Settings.layerTest({
+          providerInstances: claudeProviderInstances,
+          defaultModelSelection: { instanceId: claude1, model: "fable" },
+          fallbackModelSelection: { instanceId: claude3, model: "fable" },
+          prismRoles: { reviewer: { models: [], run: 2 } },
+          prismInstanceFallbacks: { [claude1]: [claude2] },
+        });
+        const runGroupResult = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          const saved = yield* (yield* Settings.ServerSettingsService).getSettings;
+          const inherited = yield* Prism.projectDefaultSelection(
+            projectId,
+            saved,
+            "/repo/active",
+          ).pipe(Effect.provide(runGroupRegistry));
+          return yield* service.resolve({
+            projectId,
+            workspaceRoot: "/repo/active",
+            role: "reviewer",
+            inherited,
+            count: 2,
+            validate: (selection) =>
+              Prism.validateLaunchSelection(selection, undefined, "/repo/active").pipe(
+                Effect.provide(Layer.mergeAll(runGroupAdapters, runGroupRegistry)),
+              ),
+          });
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              runGroupSettings,
+              Prism.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(Database.layerMemory, runGroupRegistry, runGroupSettings),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(runGroupResult.modelSelections, [
+          { instanceId: claude1, model: "fable" },
+        ]);
+
+        // Case 12: an instance removed from the registry during its cold workspace scan is
+        // rejected as provider_unavailable on explicit launch and skipped on fallback.
+        let removedProviders: readonly ServerProvider[] = [
+          workspacePrimary,
+          coldBackup,
+          launchableCustomBackup,
+        ];
+        const removedRegistry = Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.sync(() => removedProviders),
+          refreshInstance: () => Effect.sync(() => removedProviders),
+          refreshWorkspaceSnapshot: ({ instanceId: targetId }) =>
+            Effect.sync(() => {
+              if (targetId === claude2) {
+                removedProviders = [workspacePrimary, launchableCustomBackup];
+              }
+              return removedProviders;
+            }),
+        });
+        const explicitRemovedError = yield* Effect.flip(
+          Prism.validateLaunchSelection(
+            { instanceId: claude2, model: "claude-sonnet-4-6" },
+            undefined,
+            "/repo/active",
+          ).pipe(Effect.provide(Layer.mergeAll(runGroupAdapters, removedRegistry))),
+        );
+        assert.strictEqual(explicitRemovedError.code, "provider_unavailable");
+
+        removedProviders = [workspacePrimary, coldBackup, launchableCustomBackup];
+        const fallbackAfterRemoved = yield* Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          return yield* service.resolve({
+            projectId,
+            workspaceRoot: "/repo/active",
+            role: "worker",
+            lane: "ui",
+            validate: (selection) =>
+              Prism.validateLaunchSelection(selection, undefined, "/repo/active").pipe(
+                Effect.provide(Layer.mergeAll(runGroupAdapters, removedRegistry)),
+              ),
+          });
+        }).pipe(
+          Effect.provide(
+            Prism.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Database.layerMemory,
+                  removedRegistry,
+                  Settings.layerTest({
+                    providerInstances: claudeProviderInstances,
+                    prismRoles: {
+                      worker: {
+                        lanes: {
+                          ui: [{ instanceId: claude1, model: "fable" }],
+                        },
+                      },
+                    },
+                    prismInstanceFallbacks: { [claude1]: [claude2, claude3] },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.deepStrictEqual(fallbackAfterRemoved.modelSelection, {
+          instanceId: claude3,
+          model: "fable",
+        });
+      }),
   );
 });

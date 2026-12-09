@@ -105,6 +105,10 @@ const testState = vi.hoisted(() => {
     get targetSettings() {
       return targetSettings;
     },
+    setTargetSettings(next: Record<string, unknown>) {
+      targetSettings = { ...targetSettings, ...next };
+    },
+    targetProviders: [] as unknown[],
     reset(
       nextStoredDraft: typeof storedDraft,
       workspaceDefaults = {
@@ -131,6 +135,7 @@ const testState = vi.hoisted(() => {
         defaultModelSelection: null,
         defaultRuntimeMode: "full-access",
       };
+      testState.targetProviders = [];
       router.state.location.href = "/";
       router.navigate.mockClear();
       draftStore.setDraftThreadContext.mockClear();
@@ -157,7 +162,10 @@ const testServerConfigs = () =>
         },
       },
     ],
-    ["environment-ssh", { settings: testState.targetSettings }],
+    [
+      "environment-ssh",
+      { settings: testState.targetSettings, providers: testState.targetProviders },
+    ],
   ]);
 
 vi.mock("../rpc/atomRegistry", () => ({
@@ -181,7 +189,8 @@ vi.mock("@t3tools/client-runtime/environment", () => ({
   scopeProjectRef: (environmentId: string, projectId: string) => ({ environmentId, projectId }),
   scopeThreadRef: (environmentId: string, threadId: string) => ({ environmentId, threadId }),
 }));
-vi.mock("@t3tools/contracts", () => ({
+vi.mock("@t3tools/contracts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@t3tools/contracts")>()),
   DEFAULT_RUNTIME_MODE: "default",
   DEFAULT_SERVER_SETTINGS: {},
 }));
@@ -232,7 +241,9 @@ vi.mock("../composerDraftStore", () => {
 vi.mock("../lib/chatThreadActions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/chatThreadActions")>()),
   hasExplicitComposerModelSelection: () => testState.draftHasExplicitModelPick,
-  resolveNewThreadModelSelectionOverride: () => ({ instanceId: "codex", model: "project-model" }),
+  resolveNewThreadModelSelectionOverride: (input: {
+    projectDefaultSelection: { instanceId: string; model: string } | null;
+  }) => input.projectDefaultSelection ?? { instanceId: "codex", model: "project-model" },
 }));
 vi.mock("../providerInstances", () => ({ resolveDefaultProviderModelSelection: () => null }));
 vi.mock("../lib/t3ProjectFileDefaults", () => ({
@@ -342,6 +353,74 @@ describe("useNewThreadHandler", () => {
     expect(testState.draftStore.setPrompt).toHaveBeenCalledWith(
       "draft-open",
       "Read the playbook. ",
+    );
+  });
+
+  it("uses options.worktreePath over project.workspaceRoot when resolving fallback models", async () => {
+    testState.reset(null);
+    testState.setTargetSettings({
+      defaultModelSelection: { instanceId: "claude-1", model: "ws-only" },
+      fallbackModelSelection: null,
+      providerInstances: {
+        "claude-1": { driver: "claudeAgent", enabled: true, config: {} },
+        "claude-2": { driver: "claudeAgent", enabled: true, config: {} },
+        "claude-3": { driver: "claudeAgent", enabled: true, config: {} },
+      },
+      projectSettingsOverrides: {},
+      prismInstanceFallbacks: { "claude-1": ["claude-2", "claude-3"] },
+    });
+    const baseProvider = {
+      driver: "claudeAgent",
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      availability: "available",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-12-09T00:00:00.000Z",
+      slashCommands: [],
+      skills: [],
+    };
+    testState.targetProviders = [
+      {
+        ...baseProvider,
+        instanceId: "claude-1",
+        models: [{ slug: "ws-only", name: "WS Only", isCustom: true, capabilities: null }],
+        usageLimits: {
+          checkedAt: "2026-12-09T00:00:00.000Z",
+          windows: [{ id: "5h", kind: "session", label: "5h", usedPercent: 100 }],
+        },
+      },
+      {
+        ...baseProvider,
+        instanceId: "claude-2",
+        models: [{ slug: "other", name: "Other", isCustom: false, capabilities: null }],
+        workspaceSnapshots: [
+          {
+            cwd: "/remote/worktree",
+            checkedAt: "2026-12-09T00:00:00.000Z",
+            slashCommands: [],
+            skills: [],
+            models: [{ slug: "ws-only", name: "WS Only", isCustom: true, capabilities: null }],
+          },
+        ],
+      },
+      {
+        ...baseProvider,
+        instanceId: "claude-3",
+        models: [{ slug: "ws-only", name: "WS Only", isCustom: true, capabilities: null }],
+      },
+    ];
+
+    await useNewThreadHandler()(
+      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+      { worktreePath: "/remote/worktree", branch: "feat/worktree", envMode: "worktree" },
+    );
+
+    expect(testState.draftStore.setModelSelection).toHaveBeenCalledWith(
+      "draft-delayed",
+      { instanceId: "claude-2", model: "ws-only" },
+      { replaceOptions: true },
     );
   });
 });

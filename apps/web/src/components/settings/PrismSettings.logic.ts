@@ -10,8 +10,11 @@ import {
   type PrismRoleKitsPatch,
   type PrismLane,
   type ProjectSettingsOverrides,
+  type ProviderInstanceId,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { msg } from "gt-react";
+import { m } from "../../i18n/messages";
 import { colorKey } from "./ColorPicker.logic";
 import { planScopedSettingsClear, planScopedSettingsPatch } from "./scopedSettings";
 
@@ -26,6 +29,106 @@ export function movePrismPreference<T extends Color>(
   const next = [...models];
   [next[index], next[destination]] = [next[destination]!, next[index]!];
   return next;
+}
+
+export function movePrismInstanceFallback(
+  fallbacks: readonly ProviderInstanceId[],
+  index: number,
+  direction: -1 | 1,
+): readonly ProviderInstanceId[] {
+  const destination = index + direction;
+  if (
+    index < 0 ||
+    index >= fallbacks.length ||
+    destination < 0 ||
+    destination >= fallbacks.length
+  ) {
+    return fallbacks;
+  }
+  const next = [...fallbacks];
+  [next[index], next[destination]] = [next[destination]!, next[index]!];
+  return next;
+}
+
+export function addPrismInstanceFallback(
+  fallbacks: readonly ProviderInstanceId[],
+  instanceId: ProviderInstanceId,
+  targetId: ProviderInstanceId,
+): readonly ProviderInstanceId[] {
+  if (targetId === instanceId || fallbacks.includes(targetId)) return fallbacks;
+  return [...fallbacks, targetId];
+}
+
+export function removePrismInstanceFallback(
+  fallbacks: readonly ProviderInstanceId[],
+  index: number,
+): readonly ProviderInstanceId[] {
+  if (index < 0 || index >= fallbacks.length) return fallbacks;
+  return fallbacks.filter((_, position) => position !== index);
+}
+
+export interface PrismInstanceFallbackEntry {
+  readonly instanceId: ProviderInstanceId;
+  readonly driverKind: string;
+  readonly displayName: string;
+  readonly enabled: boolean;
+  readonly accentColor?: string | undefined;
+  readonly acpRegistryAgentId?: string | undefined;
+  readonly acpRegistryIconUrl?: string | undefined;
+}
+
+export interface PrismInstanceFallbackRow<
+  Entry extends PrismInstanceFallbackEntry = PrismInstanceFallbackEntry,
+> {
+  readonly instanceId: ProviderInstanceId;
+  readonly entry: Entry | undefined;
+  readonly fallbacks: readonly ProviderInstanceId[];
+  readonly availableTargets: readonly Entry[];
+}
+
+export function buildInstanceFallbackRows<Entry extends PrismInstanceFallbackEntry>(
+  entries: readonly Entry[],
+  savedFallbacks: Readonly<Record<string, readonly ProviderInstanceId[]>>,
+): readonly PrismInstanceFallbackRow<Entry>[] {
+  const enabledByDriver = new Map<string, Entry[]>();
+  for (const entry of entries) {
+    if (!entry.enabled) continue;
+    const list = enabledByDriver.get(entry.driverKind);
+    if (list) list.push(entry);
+    else enabledByDriver.set(entry.driverKind, [entry]);
+  }
+  const seen = new Set<string>();
+  const rows: PrismInstanceFallbackRow<Entry>[] = [];
+  for (const entry of entries) {
+    const fallbacks = Object.hasOwn(savedFallbacks, entry.instanceId)
+      ? (savedFallbacks[entry.instanceId] ?? [])
+      : [];
+    const sameDriver = enabledByDriver.get(entry.driverKind) ?? [];
+    if ((!entry.enabled || sameDriver.length < 2) && fallbacks.length === 0) continue;
+    seen.add(entry.instanceId);
+    rows.push({
+      instanceId: entry.instanceId,
+      entry,
+      fallbacks,
+      availableTargets: entry.enabled
+        ? sameDriver.filter(
+            (candidate) =>
+              candidate.instanceId !== entry.instanceId &&
+              !fallbacks.includes(candidate.instanceId),
+          )
+        : [],
+    });
+  }
+  for (const [rawId, fallbacks] of Object.entries(savedFallbacks)) {
+    if (seen.has(rawId) || fallbacks.length === 0) continue;
+    rows.push({
+      instanceId: rawId as ProviderInstanceId,
+      entry: undefined,
+      fallbacks,
+      availableTargets: [],
+    });
+  }
+  return rows;
 }
 
 /** A list row while editing; `entryId` keeps drag identity stable across saves. */
@@ -171,9 +274,33 @@ export function planPrismRolesReset(
   return planPrismKitsReset(scope, environments, PrismDelegateRole.literals);
 }
 
+export function planPrismInstanceFallbacksPatch(
+  scope: Parameters<typeof planScopedSettingsPatch>[0],
+  environments: Parameters<typeof planScopedSettingsPatch>[1],
+  instanceId: ProviderInstanceId,
+  fallbacks: readonly ProviderInstanceId[],
+): ReturnType<typeof planScopedSettingsPatch> {
+  if (scope.kind === "all" && scope.environmentIds.length > 1) {
+    return {
+      serverWrites: [],
+      clientPatch: {},
+      hasClientWrite: false,
+      unavailableReason: m(msg("Select a specific environment to edit instance fallbacks.")),
+    };
+  }
+  return planScopedSettingsPatch(scope, environments, {
+    prismInstanceFallbacks: { [instanceId]: fallbacks },
+  });
+}
+
 export type PrismWriteExpectation =
   | PrismRoleUpdate
-  | { kind: "inherit"; roles?: readonly PrismRole[] };
+  | { kind: "inherit"; roles?: readonly PrismRole[] }
+  | {
+      kind: "instanceFallbacks";
+      instanceId: ProviderInstanceId;
+      fallbacks: readonly ProviderInstanceId[];
+    };
 
 /** A successful RPC is not enough: wait for the streamed settings before building another override. */
 export function prismWriteObserved(
@@ -185,6 +312,10 @@ export function prismWriteObserved(
     const settings = environments.find((env) => env.environmentId === write.environmentId)
       ?.serverConfig?.settings;
     if (!settings) return false;
+    if (expectation.kind === "instanceFallbacks") {
+      const actual = settings.prismInstanceFallbacks[expectation.instanceId] ?? [];
+      return JSON.stringify(actual) === JSON.stringify(expectation.fallbacks);
+    }
     const projectIds = Object.keys(write.patch.projectSettingsOverrides ?? {});
     if (expectation.kind === "inherit") {
       const roles = expectation.roles ?? PrismDelegateRole.literals;

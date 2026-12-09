@@ -1948,15 +1948,26 @@ const make = Effect.gen(function* () {
     const inherited = yield* Prism.projectDefaultSelection(
       request.projectId,
       resolveProjectSettings(settings, request.projectId, project.value).settings,
+      project.value.workspaceRoot,
     ).pipe(Effect.provideService(ProviderRegistry.ProviderRegistry, providerRegistry));
+    const scanCwd = yield* Effect.suspend(() =>
+      projects.workspaceScanDirectory(project.value.workspaceRoot),
+    ).pipe(Effect.catchCause(() => Effect.succeed(project.value.workspaceRoot)));
     const resolved = yield* prism.resolve({
       projectId: request.projectId,
+      workspaceRoot: project.value.workspaceRoot,
+      workspaceScanCwd: scanCwd,
       role: request.role,
       lane: request.lane,
       inherited,
       count: request.count,
       validate: (selection) =>
-        Prism.validateLaunchSelection(selection).pipe(
+        Prism.validateLaunchSelection(
+          selection,
+          undefined,
+          project.value.workspaceRoot,
+          scanCwd,
+        ).pipe(
           Effect.provideService(
             ProviderAdapterRegistry.ProviderAdapterRegistryV2,
             providerAdapters,
@@ -3122,41 +3133,54 @@ const make = Effect.gen(function* () {
             "parent_not_active",
             "Delegated tasks require an active run owned by this MCP provider session.",
           );
-        const providers = yield* loadProviders;
         const cwd = yield* parentWorkspaceCwd(parent);
-        const targets: Array<Effect.Success<ReturnType<typeof resolveTargetRechecking>>> = [];
+        const scanCwd =
+          cwd === undefined
+            ? undefined
+            : yield* Effect.suspend(() => projects.workspaceScanDirectory(cwd)).pipe(
+                Effect.catchCause(() => Effect.succeed(cwd)),
+              );
+        const targets = new Map<
+          string,
+          Effect.Success<ReturnType<typeof resolveTargetRechecking>>
+        >();
         // Prism walks the role's Colors in order; one that cannot start yields to the next.
         const colors = yield* prism.resolve({
           projectId: parent.thread.projectId,
+          workspaceRoot: cwd,
+          workspaceScanCwd: scanCwd,
           role,
           lane: input.lane,
           inherited: parent.thread.modelSelection,
           count: run,
           validate: (selection) =>
-            resolveTargetRechecking({
-              parent,
-              projectId: undefined,
-              providers,
-              cwd,
-              target: {
-                providerInstanceId: selection.instanceId,
-                model: selection.model,
-                options: selection.options,
-              },
-              skipProjectEnablementFilter: false,
-            }).pipe(
+            loadProviders.pipe(
+              Effect.flatMap((currentProviders) =>
+                resolveTargetRechecking({
+                  parent,
+                  projectId: undefined,
+                  providers: currentProviders,
+                  cwd,
+                  target: {
+                    providerInstanceId: selection.instanceId,
+                    model: selection.model,
+                    options: selection.options,
+                  },
+                  skipProjectEnablementFilter: false,
+                }),
+              ),
               Effect.map((resolved) => {
-                targets.push(resolved);
+                targets.set(Prism.prismSelectionKey(resolved.modelSelection), resolved);
                 return resolved.modelSelection;
               }),
             ),
         });
-        const [first, ...rest] = yield* Effect.forEach(
-          colors.modelSelections,
-          (modelSelection, index) =>
-            resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode, targets[index]).pipe(
-              Effect.map((runtimeMode) => ({ modelSelection, runtimeMode })),
-            ),
+        const [first, ...rest] = yield* Effect.forEach(colors.modelSelections, (modelSelection) =>
+          resolveRuntimeMode(
+            parent.thread.runtimeMode,
+            input.runtimeMode,
+            targets.get(Prism.prismSelectionKey(modelSelection)),
+          ).pipe(Effect.map((runtimeMode) => ({ modelSelection, runtimeMode }))),
         );
         const title = firstLineTitle(input.title);
         yield* threadManagement
@@ -4301,17 +4325,18 @@ const make = Effect.gen(function* () {
         input.projectId !== undefined && input.projectId !== parent.thread.projectId
           ? yield* requireProject(input.projectId)
           : undefined;
-      if (input.projectId !== undefined || input.workspaceStrategy !== undefined) {
-        const destination = crossProject ?? (yield* requireProject(parent.thread.projectId));
-        if (input.workspaceStrategy?.type === "existing_worktree") {
-          yield* assertProjectWorktree(
-            destination.workspaceRoot,
-            input.workspaceStrategy.worktreePath,
-          ).pipe(
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
-            Effect.provideService(GitVcsDriver.GitVcsDriver, gitDriver),
-          );
-        }
+      const destination =
+        input.projectId !== undefined || input.workspaceStrategy !== undefined
+          ? (crossProject ?? (yield* requireProject(parent.thread.projectId)))
+          : undefined;
+      if (destination !== undefined && input.workspaceStrategy?.type === "existing_worktree") {
+        yield* assertProjectWorktree(
+          destination.workspaceRoot,
+          input.workspaceStrategy.worktreePath,
+        ).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(GitVcsDriver.GitVcsDriver, gitDriver),
+        );
       }
       const providers = yield* loadProviders;
       const key = yield* requestKey(input.clientRequestId);
@@ -4323,11 +4348,15 @@ const make = Effect.gen(function* () {
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
       // The child runs its destination checkout's folder config, so that checkout's models decide.
       const cwd =
-        input.workspaceStrategy?.type === "existing_worktree"
+        input.isolation !== "worktree" && input.workspaceStrategy?.type === "existing_worktree"
           ? input.workspaceStrategy.worktreePath
-          : crossProject === undefined
-            ? yield* parentWorkspaceCwd(parent)
-            : crossProject.workspaceRoot;
+          : input.isolation !== "worktree" &&
+              input.workspaceStrategy?.type === "root" &&
+              destination !== undefined
+            ? destination.workspaceRoot
+            : crossProject === undefined
+              ? yield* parentWorkspaceCwd(parent)
+              : crossProject.workspaceRoot;
       const prismRole =
         input.prismRole === undefined
           ? Prism.delegatedPrismRole(input.role)
@@ -4356,9 +4385,18 @@ const make = Effect.gen(function* () {
               ),
             );
       let runtimeTarget = explicitTarget;
+      const scanCwd =
+        cwd === undefined
+          ? undefined
+          : yield* Effect.suspend(() => projects.workspaceScanDirectory(cwd)).pipe(
+              Effect.catchCause(() => Effect.succeed(cwd)),
+            );
       const target = yield* prism.resolve({
         bare: input.bare !== undefined,
         projectId: parent.thread.projectId,
+        targetProjectId: input.projectId,
+        workspaceRoot: cwd,
+        workspaceScanCwd: scanCwd,
         role: prismRole,
         lane: input.lane,
         explicit: explicitTarget?.modelSelection,
@@ -4366,19 +4404,22 @@ const make = Effect.gen(function* () {
         validate:
           explicitTarget === undefined
             ? (selection) =>
-                resolveTargetRechecking({
-                  parent,
-                  projectId: input.projectId,
-                  providers,
-                  cwd,
-                  target: {
-                    providerInstanceId: selection.instanceId,
-                    model: selection.model,
-                    options: selection.options,
-                  },
-                  skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
-                  skipAgentModeRefusal: isRetryOfAcceptedDelegation,
-                }).pipe(
+                loadProviders.pipe(
+                  Effect.flatMap((currentProviders) =>
+                    resolveTargetRechecking({
+                      parent,
+                      projectId: input.projectId,
+                      providers: currentProviders,
+                      cwd,
+                      target: {
+                        providerInstanceId: selection.instanceId,
+                        model: selection.model,
+                        options: selection.options,
+                      },
+                      skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
+                      skipAgentModeRefusal: isRetryOfAcceptedDelegation,
+                    }),
+                  ),
                   Effect.map((resolved) => {
                     runtimeTarget = resolved;
                     return resolved.modelSelection;

@@ -74,6 +74,7 @@ import {
   type ModelOption,
   optionDescriptors,
   withOption,
+  withWorkspaceCatalogConfig,
 } from "./modelOptions.ts";
 import { ProviderIcon } from "./ProviderIcon.tsx";
 
@@ -136,23 +137,25 @@ export function useThreadPicks(ref: ThreadRef | null) {
   const draft = useAtomValue(newChatDraftAtom);
   const draftProjectId =
     shell === null && draft !== null && draft.threadId === ref?.threadId ? draft.projectId : null;
-  const draftProject = useAtomValue(
-    ref && draftProjectId
+  const projectId = shell?.projectId ?? draftProjectId;
+  const project = useAtomValue(
+    ref && projectId
       ? environmentProjects.projectAtom({
           environmentId: ref.environmentId,
-          projectId: draftProjectId,
+          projectId,
         })
       : NO_PROJECT,
   );
-  const projectId = shell?.projectId ?? draftProjectId;
+  const workspaceRoot = shell?.worktreePath ?? project?.workspaceRoot ?? null;
+  const effectiveConfig = withWorkspaceCatalogConfig(config, workspaceRoot);
   const selection: ModelSelection | null =
     settings.modelSelection ??
     shell?.modelSelection ??
-    (draftProjectId ? defaultNewThreadModel(config, draftProject) : null);
-  const options = buildModelOptions(config, selection, projectId);
-  const current = findModelOption(config, options, selection);
+    (draftProjectId ? defaultNewThreadModel(config, project) : null);
+  const options = buildModelOptions(effectiveConfig, selection, projectId);
+  const current = findModelOption(effectiveConfig, options, selection);
   return {
-    config,
+    config: effectiveConfig,
     projectId,
     options,
     selection,
@@ -160,7 +163,7 @@ export function useThreadPicks(ref: ThreadRef | null) {
     runtimeMode:
       settings.runtimeMode ??
       shell?.runtimeMode ??
-      (draftProjectId ? defaultNewThreadRuntimeMode(config, draftProject) : "full-access"),
+      (draftProjectId ? defaultNewThreadRuntimeMode(config, project) : "full-access"),
   };
 }
 const NO_SHELL = Atom.make(null);
@@ -651,8 +654,20 @@ function ModelPickerContent() {
   const threadTarget = isDraftTarget(target) ? null : target;
   const draftTarget = isDraftTarget(target) ? target : null;
   const threadPicks = useThreadPicks(threadTarget);
-  const draftConfig = useAtomValue(
+  const draftTargetProject = useAtomValue(
+    draftTarget && draftTarget.projectId
+      ? environmentProjects.projectAtom({
+          environmentId: draftTarget.environmentId,
+          projectId: draftTarget.projectId,
+        })
+      : NO_PROJECT,
+  );
+  const rawDraftConfig = useAtomValue(
     serverEnvironment.configValueAtom(draftTarget?.environmentId ?? null),
+  );
+  const draftConfig = withWorkspaceCatalogConfig(
+    rawDraftConfig,
+    draftTargetProject?.workspaceRoot ?? null,
   );
   const draftOptions = draftTarget
     ? buildModelOptions(draftConfig, draftTarget.selection, draftTarget.projectId)

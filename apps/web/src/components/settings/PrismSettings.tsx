@@ -4,11 +4,14 @@ import {
   PRISM_ROLE_LABELS,
   PrismLane,
   type Color,
+  type ProviderInstanceId,
 } from "@t3tools/contracts";
 import { msg, T, useGT, useMessages, type Msg } from "gt-react";
 import { type ReactNode, useState } from "react";
 import { useEnvironmentProviders } from "../../state/environments";
 import {
+  ArrowDownIcon,
+  ArrowUpIcon,
   ChevronRightIcon,
   FlameIcon,
   MonitorIcon,
@@ -18,6 +21,7 @@ import {
   ScaleIcon,
   SearchCheckIcon,
   SearchIcon,
+  TrashIcon,
 } from "lucide-react";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
 import {
@@ -28,14 +32,22 @@ import { cn } from "../../lib/utils";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { ChromeriaFeatureMark } from "../ChromeriaFeatureMark";
 import { SettingsGroup } from "./SettingsGroup";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsPageContainer, SettingsSection } from "./settingsLayout";
 import { useScopedSettings } from "./useScopedSettings";
 import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
-import { planPrismRolesReset } from "./PrismSettings.logic";
+import {
+  addPrismInstanceFallback,
+  buildInstanceFallbackRows,
+  movePrismInstanceFallback,
+  planPrismRolesReset,
+  removePrismInstanceFallback,
+} from "./PrismSettings.logic";
 import { usePrismSettingsSave } from "./usePrismSettingsSave";
 import { ColorList } from "./ColorList";
 import {
@@ -183,18 +195,32 @@ export function PrismSettings() {
   const resolve = useMessages();
   const { scope, target, targets, environments } = useSettingsScope();
   const settings = useScopedSettings();
-  const { pendingWrite, saveError, setSaveError, savePlan, saveRole } = usePrismSettingsSave();
+  const { pendingWrite, saveError, setSaveError, savePlan, saveRole, saveInstanceFallbacks } =
+    usePrismSettingsSave();
   const [openRole, setOpenRole] = useState<PageRole | null>(null);
   const [workerLane, setWorkerLane] = useState<PrismLane>("medium");
+  const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
+  const isAllEnvironmentsScope = scope.kind === "all" && scope.environmentIds.length > 1;
 
   const providersByEnvironment = useEnvironmentProviders();
   const providers =
     (target && providersByEnvironment.get(target.environmentId)) ?? EMPTY_SERVER_PROVIDERS;
+  const derivedEntries = deriveProviderInstanceEntries(providers);
   const entries = applyProviderInstanceSettings(
-    deriveProviderInstanceEntries(providers),
+    derivedEntries,
     settings,
     target?.projectId ?? null,
   );
+  const environmentEntries = applyProviderInstanceSettings(derivedEntries, settings, null);
+  const environmentEntryById = new Map(
+    environmentEntries.map((entry) => [entry.instanceId, entry]),
+  );
+  const fallbackRows = buildInstanceFallbackRows(
+    environmentEntries,
+    settings.prismInstanceFallbacks,
+  );
+  const fallbacksDisabled =
+    !target || isProjectScope || isAllEnvironmentsScope || pendingWrite !== null;
   const options = getCustomModelOptionsByInstance(settings, providers);
   const disabledReason = useScopedModelDisabledReason(settings, entries);
   const providerChoices = colorProviderChoices(entries, options, disabledReason, resolve);
@@ -323,6 +349,193 @@ export function PrismSettings() {
             </RoleItem>
           ))}
         </SettingsGroup>
+      </SettingsSection>
+      <SettingsSection id="prism-instance-fallbacks" title={gt`Instance fallbacks`} variant="plain">
+        <p className="px-3 text-sm text-muted-foreground sm:px-4">
+          <T>
+            When a provider instance hits a usage limit or is unavailable, Prism tries its
+            configured same-provider fallbacks in order before moving to the next Color. New threads
+            also try them when the default instance hits a usage limit, before using the fallback
+            model.
+          </T>
+        </p>
+        {isProjectScope && (
+          <p role="status" className="px-3 text-sm text-muted-foreground sm:px-4">
+            <T>
+              Instance fallbacks apply per environment. Switch to an environment scope to edit them.
+            </T>
+          </p>
+        )}
+        {isAllEnvironmentsScope && (
+          <p role="status" className="px-3 text-sm text-muted-foreground sm:px-4">
+            <T>
+              Instance fallbacks apply per environment. Select a specific environment to edit them.
+            </T>
+          </p>
+        )}
+        {fallbackRows.length === 0 ? (
+          <p className="px-3 text-sm text-muted-foreground sm:px-4">
+            <T>
+              Enable two or more instances of the same provider in Providers to configure automatic
+              failover between accounts.
+            </T>
+          </p>
+        ) : (
+          <SettingsGroup className="divide-y divide-border/50 overflow-hidden">
+            {fallbackRows.map((row) => {
+              const sourceName = row.entry?.displayName ?? row.instanceId;
+              const commitFallbacks = (next: readonly ProviderInstanceId[]) => {
+                void saveInstanceFallbacks(row.instanceId, next).catch(() => {});
+              };
+              return (
+                <div
+                  key={row.instanceId}
+                  id={`prism-fallback-${row.instanceId}`}
+                  className="space-y-3 p-3 sm:p-4"
+                >
+                  <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                    {row.entry && (
+                      <ProviderInstanceIcon
+                        driverKind={row.entry.driverKind}
+                        displayName={row.entry.displayName}
+                        accentColor={row.entry.accentColor}
+                        acpRegistryAgentId={row.entry.acpRegistryAgentId}
+                        acpRegistryIconUrl={row.entry.acpRegistryIconUrl}
+                        iconClassName="size-4"
+                      />
+                    )}
+                    <span className="truncate">{sourceName}</span>
+                    {(!row.entry || !row.entry.enabled) && (
+                      <span className="text-xs font-normal text-muted-foreground">
+                        <T>(disabled)</T>
+                      </span>
+                    )}
+                  </div>
+                  {row.fallbacks.length > 0 ? (
+                    <ol className="space-y-2">
+                      {row.fallbacks.map((targetId, index) => {
+                        const targetEntry = environmentEntryById.get(targetId);
+                        const position = index + 1;
+                        return (
+                          <li
+                            key={targetId}
+                            className="flex flex-wrap items-center gap-2 rounded-lg border bg-card p-2"
+                          >
+                            <span className="w-16 shrink-0 text-xs text-muted-foreground">
+                              {gt`Fallback ${{ index: position }}`}
+                            </span>
+                            <span className="flex min-w-0 flex-1 items-center gap-2 text-sm">
+                              {targetEntry ? (
+                                <>
+                                  <ProviderInstanceIcon
+                                    driverKind={targetEntry.driverKind}
+                                    displayName={targetEntry.displayName}
+                                    accentColor={targetEntry.accentColor}
+                                    acpRegistryAgentId={targetEntry.acpRegistryAgentId}
+                                    acpRegistryIconUrl={targetEntry.acpRegistryIconUrl}
+                                    iconClassName="size-4"
+                                  />
+                                  <span className="truncate">{targetEntry.displayName}</span>
+                                  {!targetEntry.enabled && (
+                                    <span className="text-xs text-muted-foreground">
+                                      <T>(disabled)</T>
+                                    </span>
+                                  )}
+                                </>
+                              ) : (
+                                <span className="truncate text-muted-foreground">
+                                  {gt`${{ name: targetId }} (unavailable)`}
+                                </span>
+                              )}
+                            </span>
+                            <Button
+                              size="icon-sm"
+                              variant="ghost"
+                              aria-label={gt`Move ${{ sourceName }} fallback ${{ position }} up`}
+                              disabled={fallbacksDisabled || index === 0}
+                              onClick={() =>
+                                commitFallbacks(movePrismInstanceFallback(row.fallbacks, index, -1))
+                              }
+                            >
+                              <ArrowUpIcon />
+                            </Button>
+                            <Button
+                              size="icon-sm"
+                              variant="ghost"
+                              aria-label={gt`Move ${{ sourceName }} fallback ${{ position }} down`}
+                              disabled={fallbacksDisabled || index === row.fallbacks.length - 1}
+                              onClick={() =>
+                                commitFallbacks(movePrismInstanceFallback(row.fallbacks, index, 1))
+                              }
+                            >
+                              <ArrowDownIcon />
+                            </Button>
+                            <Button
+                              size="icon-sm"
+                              variant="ghost"
+                              aria-label={gt`Remove ${{ sourceName }} fallback ${{ position }}`}
+                              disabled={fallbacksDisabled}
+                              onClick={() =>
+                                commitFallbacks(removePrismInstanceFallback(row.fallbacks, index))
+                              }
+                            >
+                              <TrashIcon />
+                            </Button>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      <T>No fallback instances configured.</T>
+                    </p>
+                  )}
+                  {row.availableTargets.length > 0 && (
+                    <Select
+                      value={null}
+                      disabled={fallbacksDisabled}
+                      onValueChange={(targetId) => {
+                        if (!targetId) return;
+                        commitFallbacks(
+                          addPrismInstanceFallback(
+                            row.fallbacks,
+                            row.instanceId,
+                            targetId as ProviderInstanceId,
+                          ),
+                        );
+                      }}
+                    >
+                      <SelectTrigger
+                        size="sm"
+                        className="w-fit"
+                        aria-label={gt`Add ${{ sourceName }} fallback`}
+                      >
+                        <SelectValue>{gt`Add fallback`}</SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup>
+                        {row.availableTargets.map((candidate) => (
+                          <SelectItem key={candidate.instanceId} value={candidate.instanceId}>
+                            <span className="flex min-w-0 items-center gap-2">
+                              <ProviderInstanceIcon
+                                driverKind={candidate.driverKind}
+                                displayName={candidate.displayName}
+                                accentColor={candidate.accentColor}
+                                acpRegistryAgentId={candidate.acpRegistryAgentId}
+                                acpRegistryIconUrl={candidate.acpRegistryIconUrl}
+                                iconClassName="size-4"
+                              />
+                              <span className="truncate">{candidate.displayName}</span>
+                            </span>
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
+                  )}
+                </div>
+              );
+            })}
+          </SettingsGroup>
+        )}
       </SettingsSection>
     </SettingsPageContainer>
   );

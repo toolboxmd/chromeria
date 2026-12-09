@@ -524,6 +524,7 @@ export function NewTaskFlowProvider(
       ? { settings: selectedEnvironmentServerConfig.settings }
       : {}),
     projectId: selectedProject?.id ?? null,
+    workspaceRoot: selectedWorktreePath ?? selectedProject?.workspaceRoot ?? null,
     now: modelSelectionNow,
   }).selection;
   const selectedModelKey = selectedModel

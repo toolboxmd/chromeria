@@ -399,6 +399,14 @@ const withParent = <A, E>(
   purposeIntent?: PurposeIntent,
   installationGateLayer?: typeof ProviderInstallationGate.layer,
   beforeOpen?: Parameters<typeof adapter>[4],
+  customProviders?: {
+    readonly providers: ReadonlyArray<ServerProvider>;
+    readonly extraAdapters?: ReadonlyArray<{
+      readonly instanceId: ProviderInstanceId;
+      readonly driver: string;
+      readonly capabilities: OrchestrationV2ProviderCapabilities;
+    }>;
+  },
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -413,6 +421,9 @@ const withParent = <A, E>(
       const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
         adapter(codex, "codex", CodexProviderCapabilitiesV2, childOutcome),
         adapter(claude, "claudeAgent", ClaudeProviderCapabilitiesV2, childOutcome, beforeOpen),
+        ...(customProviders?.extraAdapters ?? []).map((entry) =>
+          adapter(entry.instanceId, entry.driver, entry.capabilities, childOutcome),
+        ),
       ]);
       const offers = yield* Ref.make<
         ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
@@ -482,10 +493,12 @@ const withParent = <A, E>(
         Layer.provideMerge(layerOrchestration),
         Layer.provide(layerRegistry),
         Layer.provide(
-          ProviderRegistryMock.layer([
-            provider(codex, "codex", codexModel),
-            provider(claude, "claudeAgent", claudeModel),
-          ]),
+          ProviderRegistryMock.layer(
+            customProviders?.providers ?? [
+              provider(codex, "codex", codexModel),
+              provider(claude, "claudeAgent", claudeModel),
+            ],
+          ),
         ),
         Layer.provide(layerSettings),
         Layer.provide(unusedScheduledTasks),
@@ -2230,5 +2243,90 @@ describe("Run groups", () => {
             }
           }),
       ),
+  );
+
+  it.effect(
+    "checks each deduplicated Run group member against its own runtime-mode capabilities",
+    () => {
+      const claude2 = ProviderInstanceId.make("claude-2");
+      const claude2Color = { instanceId: claude2, model: claudeModel };
+      const exhaustedClaude = {
+        ...provider(claude, "claudeAgent", claudeModel),
+        usageLimits: {
+          checkedAt: "2026-11-26T00:00:00Z",
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session" as const,
+              label: "Session",
+              usedPercent: 100,
+              resetsAt: "2099-12-01T00:00:00Z",
+            },
+          ],
+        },
+      };
+      return withParent(
+        {
+          providerInstances: {
+            [codex]: { driver: ProviderDriverKind.make("codex"), enabled: true, config: {} },
+            [claude]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+              config: {},
+            },
+            [claude2]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+              config: {},
+            },
+          },
+          prismInstanceFallbacks: { [claude]: [claude2] },
+          prismRoles: {
+            reviewer: {
+              run: 2,
+              models: [claudeColor, claude2Color, codexColor],
+            },
+          },
+        },
+        () => Effect.succeed("complete"),
+        ({ invoke }) =>
+          Effect.gen(function* () {
+            // Slot 1 (claude) falls back to claude2, slot 2 (claude2) deduplicates, slot 3 (codex)
+            // does not support auto-accept-edits and must be checked against codex's capabilities.
+            const result = yield* invoke("delegate_task", {
+              task: "Review runtime mode.",
+              prismRole: "reviewer",
+              runtimeMode: "auto-accept-edits",
+              clientRequestId: "dedup-runtime-mode",
+            });
+            const error = declaredFailure(result);
+            expect(error?.code).toBe("invalid_request");
+            expect(error?.message).toContain(`Provider ${codex} does not offer runtime mode`);
+          }),
+        undefined,
+        undefined,
+        undefined,
+        {
+          providers: [
+            {
+              ...provider(codex, "codex", codexModel),
+              supportedRuntimeModes: ["approval-required", "full-access"],
+            },
+            exhaustedClaude,
+            {
+              ...provider(claude2, "claudeAgent", claudeModel),
+              supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+            },
+          ],
+          extraAdapters: [
+            {
+              instanceId: claude2,
+              driver: "claudeAgent",
+              capabilities: ClaudeProviderCapabilitiesV2,
+            },
+          ],
+        },
+      );
+    },
   );
 });

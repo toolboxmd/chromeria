@@ -979,6 +979,7 @@ export default function ChatView(props: ChatViewProps) {
         providers: providersByEnvironment.get(draftThread.environmentId) ?? [],
         settings,
         projectId: draftThread.projectId,
+        workspaceRoot: draftThread.worktreePath ?? fallbackDraftProject?.workspaceRoot ?? null,
         now: Date.parse(`${nowMinute}:00Z`),
       })
     : null;

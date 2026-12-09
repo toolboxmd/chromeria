@@ -600,7 +600,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 validatedModelSelection ??
                 caller?.modelSelection ??
                 (projectDefaults
-                  ? yield* Prism.projectDefaultSelection(projectId, projectDefaults)
+                  ? yield* Prism.projectDefaultSelection(projectId, projectDefaults, cwd)
                   : undefined);
 
               const prism = yield* Prism.PrismService;
@@ -611,24 +611,28 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   code: "invalid_request",
                   message: "Promachos persona cannot be combined with bare launch.",
                 });
+              const scanCwd = yield* Project.ProjectService.pipe(
+                Effect.flatMap((projects) => projects.workspaceScanDirectory(cwd)),
+                Effect.catchCause(() => Effect.succeed(cwd)),
+              );
               const { modelSelection, kitText } = yield* prism.resolve({
                 bare: input.bare !== undefined,
                 projectId,
+                workspaceRoot: cwd,
+                workspaceScanCwd: scanCwd,
                 role: input.prismRole ?? "planner",
                 lane: input.lane,
                 explicit: validatedModelSelection,
                 inherited,
                 validate: (selection) =>
-                  Prism.validateLaunchSelection(selection, input.bare !== undefined).pipe(
+                  Prism.validateLaunchSelection(
+                    selection,
+                    input.bare !== undefined,
+                    cwd,
+                    scanCwd,
+                  ).pipe(
                     Effect.provideService(ProviderAdapterRegistryV2, adapters),
-                    Effect.provideService(ProviderRegistry.ProviderRegistry, {
-                      ...providerRegistry,
-                      getProviders: providerRegistry.getProviders.pipe(
-                        Effect.map((providers) =>
-                          OrchestrationMcp.withWorkspaceModels(providers, cwd),
-                        ),
-                      ),
-                    }),
+                    Effect.provideService(ProviderRegistry.ProviderRegistry, providerRegistry),
                   ),
               });
               if (modelSelection === undefined)

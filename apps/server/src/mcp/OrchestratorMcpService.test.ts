@@ -2828,6 +2828,422 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
+  it.effect(
+    "uses the project root catalog when delegating with workspaceStrategy { type: 'root' } from a non-root parent worktree",
+    () =>
+      Effect.gen(function* () {
+        const opencode1 = ProviderInstanceId.make("opencode");
+        const opencode2 = ProviderInstanceId.make("opencode-backup");
+        const opencode3 = ProviderInstanceId.make("opencode-third");
+        const workspaceRoot = "/work/uni";
+        const worktreeRoot = "/work/uni-feature";
+        const rootOnlyModel = "uni/root-only";
+        const machineModels = [
+          { slug: "opencode/big-pickle", name: "Big Pickle", isCustom: false, capabilities: null },
+        ];
+        const primaryProvider: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: opencode1,
+            driver: ProviderDriverKind.make("opencode"),
+          }),
+          models: [
+            ...machineModels,
+            { slug: rootOnlyModel, name: "Root Only", isCustom: false, capabilities: null },
+          ],
+          usageLimits: {
+            checkedAt: "2026-09-13T00:00:00.000Z",
+            windows: [
+              {
+                id: "5h",
+                kind: "session",
+                label: "5h",
+                usedPercent: 100,
+              },
+            ],
+          },
+        };
+        const rootOnlyBackup: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: opencode2,
+            driver: ProviderDriverKind.make("opencode"),
+          }),
+          models: machineModels,
+          workspaceSnapshots: [
+            {
+              cwd: workspaceRoot,
+              checkedAt: "2026-09-13T00:00:00.000Z",
+              slashCommands: [],
+              skills: [],
+              models: [
+                ...machineModels,
+                { slug: rootOnlyModel, name: "Root Only", isCustom: false, capabilities: null },
+              ],
+            },
+          ],
+        };
+        const thirdBackup: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: opencode3,
+            driver: ProviderDriverKind.make("opencode"),
+          }),
+          models: [
+            ...machineModels,
+            { slug: rootOnlyModel, name: "Root Only", isCustom: false, capabilities: null },
+          ],
+        };
+        const providersList = [primaryProvider, rootOnlyBackup, thirdBackup];
+        const commands: Array<unknown> = [];
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId,
+          providerInstanceId: opencode2,
+          model: rootOnlyModel,
+          status: "running",
+          result: null,
+        };
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            getThreadRecords: (threadId) => {
+              if (threadId !== parentThreadId) return Effect.succeed(childProjection);
+              const projection = parentProjection(commands.length > 0 ? [task] : []);
+              return Effect.succeed({
+                ...projection,
+                thread: { ...projection.thread, worktreePath: worktreeRoot },
+              });
+            },
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return {
+                  sequence: 1,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            providerInstances: {
+              [opencode1]: {
+                driver: ProviderDriverKind.make("opencode"),
+                enabled: true,
+                config: {},
+              },
+              [opencode2]: {
+                driver: ProviderDriverKind.make("opencode"),
+                enabled: true,
+                config: {},
+              },
+              [opencode3]: {
+                driver: ProviderDriverKind.make("opencode"),
+                enabled: true,
+                config: {},
+              },
+            },
+            prismRoles: {
+              reviewer: { models: [{ instanceId: opencode1, model: rootOnlyModel }] },
+            },
+            prismInstanceFallbacks: { [opencode1]: [opencode2, opencode3] },
+          }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed(providersList),
+            refreshInstance: () => Effect.succeed(providersList),
+            refreshWorkspaceSnapshot: () => Effect.succeed(providersList),
+          }),
+          adapterRegistryLayer([opencode1, opencode2, opencode3]),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () => Effect.succeedSome({ id: projectId, workspaceRoot } as never),
+            workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
+          }),
+          Layer.mock(GitVcsDriver.GitVcsDriver)({
+            listWorktreePaths: () => Effect.succeed([workspaceRoot, worktreeRoot]),
+            resolveCommit: () =>
+              Effect.succeed({ commitSha: "abc1234", branch: "feat/wt" } as never),
+          }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+            isNonGitProject: () => Effect.succeed(false),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(scope, {
+            task: "Review the change.",
+            prismRole: "reviewer",
+            workspaceStrategy: { type: "root" },
+            mode: "async",
+            clientRequestId: "explicit-root-from-worktree",
+          });
+          assert.deepEqual((commands[0] as { modelSelection: unknown }).modelSelection, {
+            instanceId: opencode2,
+            model: rootOnlyModel,
+          });
+
+          // When isolation: "worktree" is also set, dispatch creates the worktree from the parent's
+          // checkout (/work/uni-feature), so routing must NOT use the root-only catalog on opencode2.
+          yield* service.delegateTask(scope, {
+            task: "Review in isolated worktree.",
+            prismRole: "reviewer",
+            isolation: "worktree",
+            workspaceStrategy: { type: "root" },
+            mode: "async",
+            clientRequestId: "isolation-worktree-overrides-root-strategy",
+          });
+          assert.deepEqual((commands[1] as { modelSelection: unknown }).modelSelection, {
+            instanceId: opencode3,
+            model: rootOnlyModel,
+          });
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(
+              Layer.provide(Database.layerMemory),
+              Layer.provide(Layer.mock(BareLaunch.BareLaunch)({})),
+              Layer.provide(dependencies),
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "scans a cold workspace on a backup with an empty machine catalog during local delegation",
+    () =>
+      Effect.gen(function* () {
+        const opencode1 = ProviderInstanceId.make("opencode");
+        const opencode2 = ProviderInstanceId.make("opencode-2");
+        const opencode3 = ProviderInstanceId.make("opencode-3");
+        const folderModel = "local/folder-model";
+        const workspaceRoot = "/work/cold-repo";
+        const exhaustedPrimary: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: opencode1,
+            driver: ProviderDriverKind.make("opencode"),
+          }),
+          models: [{ slug: folderModel, name: "Folder Model", isCustom: true, capabilities: null }],
+          usageLimits: {
+            checkedAt: "2026-09-13T00:00:00.000Z",
+            windows: [{ id: "5h", kind: "session", label: "5h", usedPercent: 100 }],
+          },
+        };
+        const coldEmptyBackup: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: opencode2,
+            driver: ProviderDriverKind.make("opencode"),
+          }),
+          models: [],
+        };
+        const warmGlobalBackup: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: opencode3,
+            driver: ProviderDriverKind.make("opencode"),
+          }),
+          models: [{ slug: folderModel, name: "Folder Model", isCustom: true, capabilities: null }],
+        };
+        const runCase = (
+          outcome: "exact" | "missing" | "aliasOnly" | "warmExact" | "removedWorktreeScanCwd",
+        ) => {
+          let scanCount = 0;
+          let observedScanCwd: string | undefined;
+          const logicalCwd =
+            outcome === "removedWorktreeScanCwd" ? "/work/removed-wt" : workspaceRoot;
+          const warmBackup = {
+            ...coldEmptyBackup,
+            workspaceSnapshots: [
+              {
+                cwd: logicalCwd,
+                checkedAt: "2026-10-08T00:00:00Z",
+                slashCommands: [],
+                skills: [],
+                models: [
+                  { slug: folderModel, name: "Warm Folder", isCustom: true, capabilities: null },
+                ],
+              },
+            ],
+          };
+          let currentProviders = [
+            exhaustedPrimary,
+            outcome === "warmExact" ? warmBackup : coldEmptyBackup,
+            warmGlobalBackup,
+          ];
+          const commands: Array<unknown> = [];
+          const task = {
+            id: taskId,
+            threadId: parentThreadId,
+            origin: "app_owned",
+            childThreadId,
+            providerInstanceId: opencode2,
+            model: folderModel,
+            status: "running",
+            result: null,
+          };
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              getThreadRecords: (threadId) => {
+                if (threadId !== parentThreadId) return Effect.succeed(childProjection);
+                const projection = parentProjection(commands.length > 0 ? [task] : []);
+                return Effect.succeed(
+                  outcome === "removedWorktreeScanCwd"
+                    ? {
+                        ...projection,
+                        thread: { ...projection.thread, worktreePath: logicalCwd },
+                      }
+                    : projection,
+                );
+              },
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  commands.push(command);
+                  return {
+                    sequence: 1,
+                    storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                  } as never;
+                }),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [opencode1]: {
+                  driver: ProviderDriverKind.make("opencode"),
+                  enabled: true,
+                  config: {},
+                },
+                [opencode2]: {
+                  driver: ProviderDriverKind.make("opencode"),
+                  enabled: true,
+                  config: {},
+                },
+                [opencode3]: {
+                  driver: ProviderDriverKind.make("opencode"),
+                  enabled: true,
+                  config: {},
+                },
+              },
+              prismRoles: {
+                reviewer: { models: [{ instanceId: opencode1, model: folderModel }] },
+              },
+              prismInstanceFallbacks: { [opencode1]: [opencode2, opencode3] },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.sync(() => currentProviders),
+              refreshInstance: () => Effect.sync(() => currentProviders),
+              refreshWorkspaceSnapshot: ({ instanceId: targetId, cwd, scanCwd }) =>
+                Effect.sync(() => {
+                  if (targetId === opencode2 && cwd === logicalCwd) {
+                    scanCount += 1;
+                    observedScanCwd = scanCwd;
+                    const foundByPhysicalScan =
+                      outcome === "exact" ||
+                      (outcome === "removedWorktreeScanCwd" && scanCwd === workspaceRoot);
+                    const models = foundByPhysicalScan
+                      ? [
+                          {
+                            slug: folderModel,
+                            name: "Scanned Folder",
+                            isCustom: true,
+                            capabilities: null,
+                          },
+                        ]
+                      : outcome === "aliasOnly"
+                        ? [
+                            {
+                              slug: "local/other-model",
+                              name: "Aliased Model",
+                              isCustom: true,
+                              aliases: [folderModel],
+                              capabilities: null,
+                            },
+                          ]
+                        : [];
+                    currentProviders = [
+                      exhaustedPrimary,
+                      {
+                        ...coldEmptyBackup,
+                        workspaceSnapshots: [
+                          {
+                            cwd: logicalCwd,
+                            checkedAt: "2026-10-08T00:00:00Z",
+                            slashCommands: [],
+                            skills: [],
+                            models,
+                          },
+                        ],
+                      },
+                      warmGlobalBackup,
+                    ];
+                  }
+                  return currentProviders;
+                }),
+            }),
+            adapterRegistryLayer([opencode1, opencode2, opencode3]),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedSome({ id: projectId, workspaceRoot } as never),
+              workspaceScanDirectory: (cwd) =>
+                Effect.succeed(cwd === "/work/removed-wt" ? workspaceRoot : cwd),
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+          return Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* service.delegateTask(scope, {
+              task: "Review the cold workspace.",
+              prismRole: "reviewer",
+              mode: "async",
+              clientRequestId: `cold-empty-backup-${outcome}`,
+            });
+            return {
+              modelSelection: (commands[0] as { modelSelection: unknown }).modelSelection,
+              scanCount,
+              observedScanCwd,
+            };
+          }).pipe(
+            Effect.provide(
+              OrchestratorMcpService.layer.pipe(
+                Layer.provide(Database.layerMemory),
+                Layer.provide(Layer.mock(BareLaunch.BareLaunch)({})),
+                Layer.provide(dependencies),
+              ),
+            ),
+          );
+        };
+        assert.deepEqual(yield* runCase("exact"), {
+          modelSelection: { instanceId: opencode2, model: folderModel },
+          scanCount: 1,
+          observedScanCwd: workspaceRoot,
+        });
+        assert.deepEqual(yield* runCase("missing"), {
+          modelSelection: { instanceId: opencode3, model: folderModel },
+          scanCount: 1,
+          observedScanCwd: workspaceRoot,
+        });
+        assert.deepEqual(yield* runCase("aliasOnly"), {
+          modelSelection: { instanceId: opencode3, model: folderModel },
+          scanCount: 1,
+          observedScanCwd: workspaceRoot,
+        });
+        assert.deepEqual(yield* runCase("warmExact"), {
+          modelSelection: { instanceId: opencode2, model: folderModel },
+          scanCount: 0,
+          observedScanCwd: undefined,
+        });
+        assert.deepEqual(yield* runCase("removedWorktreeScanCwd"), {
+          modelSelection: { instanceId: opencode2, model: folderModel },
+          scanCount: 1,
+          observedScanCwd: workspaceRoot,
+        });
+      }),
+  );
+
   // docs/user/multi-repo-projects.md: each repository branches from the thread's base branch.
   it.effect(
     "starts a worktree child of a multi-repository project from the parent task folder's branch",

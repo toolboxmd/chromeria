@@ -8,10 +8,15 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  addPrismInstanceFallback,
+  buildInstanceFallbackRows,
+  movePrismInstanceFallback,
   movePrismPreference,
+  planPrismInstanceFallbacksPatch,
   planPrismRolePatch,
   planPrismRolesReset,
   prismWriteObserved,
+  removePrismInstanceFallback,
   syncPrismDraft,
 } from "./PrismSettings.logic";
 import { resolveSettingsScope } from "./settingsScope";
@@ -344,6 +349,121 @@ describe("syncPrismDraft", () => {
     ).toEqual([
       { ...first, effort: "high", entryId: 1 },
       { ...first, effort: "low", entryId: 0 },
+    ]);
+  });
+});
+
+describe("prism instance fallbacks", () => {
+  const claude1 = ProviderInstanceId.make("claudeAgent");
+  const claude2 = ProviderInstanceId.make("claude-2");
+  const claude3 = ProviderInstanceId.make("claude-3");
+  const codex = ProviderInstanceId.make("codex");
+  const stale = ProviderInstanceId.make("claude-removed");
+
+  it("adds, reorders, and removes fallback instances without self or duplicates", () => {
+    const afterAdd = addPrismInstanceFallback(
+      addPrismInstanceFallback(addPrismInstanceFallback([], claude1, claude1), claude1, claude2),
+      claude1,
+      claude3,
+    );
+    expect(afterAdd).toEqual([claude2, claude3]);
+    expect(addPrismInstanceFallback(afterAdd, claude1, claude2)).toEqual([claude2, claude3]);
+
+    const moved = movePrismInstanceFallback(afterAdd, 1, -1);
+    expect(moved).toEqual([claude3, claude2]);
+    expect(movePrismInstanceFallback(moved, 0, -1)).toBe(moved);
+
+    expect(removePrismInstanceFallback(moved, 0)).toEqual([claude2]);
+    expect(removePrismInstanceFallback([claude2], 0)).toEqual([]);
+  });
+
+  it("shows drivers with 2+ enabled instances and always retains existing configured entries", () => {
+    const entries = [
+      { instanceId: claude1, driverKind: "claudeAgent", displayName: "Claude 1", enabled: true },
+      { instanceId: claude2, driverKind: "claudeAgent", displayName: "Claude 2", enabled: false },
+      { instanceId: codex, driverKind: "codex", displayName: "Codex", enabled: true },
+    ];
+    const rows = buildInstanceFallbackRows(entries, {
+      [claude1]: [claude2],
+      [stale]: [claude1],
+    });
+    expect(rows.map((row) => row.instanceId)).toEqual([claude1, stale]);
+    expect(rows[0]?.availableTargets).toEqual([]);
+    expect(rows[1]?.entry).toBeUndefined();
+
+    const twoEnabled = buildInstanceFallbackRows(
+      [
+        entries[0]!,
+        { ...entries[1]!, enabled: true },
+        { instanceId: claude3, driverKind: "claudeAgent", displayName: "Claude 3", enabled: true },
+        entries[2]!,
+      ],
+      { [claude1]: [claude2] },
+    );
+    expect(twoEnabled.map((row) => row.instanceId)).toEqual([claude1, claude2, claude3]);
+    expect(twoEnabled[0]?.availableTargets.map((t) => t.instanceId)).toEqual([claude3]);
+  });
+
+  it("patches, clears empty arrays, and observes prismInstanceFallbacks saves", () => {
+    const envs = [environment("one")];
+    const scope = resolveSettingsScope({}, [], envs);
+    const addPlan = planPrismInstanceFallbacksPatch(scope, envs, claude1, [claude2, claude3]);
+    const addedSettings = applyServerSettingsPatch(
+      envs[0]!.serverConfig.settings,
+      addPlan.serverWrites[0]!.patch,
+    );
+    expect(addedSettings.prismInstanceFallbacks).toEqual({ [claude1]: [claude2, claude3] });
+
+    const addedEnv = {
+      ...envs[0]!,
+      serverConfig: { ...envs[0]!.serverConfig, settings: addedSettings },
+    };
+    expect(
+      prismWriteObserved(addPlan, envs, {
+        kind: "instanceFallbacks",
+        instanceId: claude1,
+        fallbacks: [claude2, claude3],
+      }),
+    ).toBe(false);
+    expect(
+      prismWriteObserved(addPlan, [addedEnv], {
+        kind: "instanceFallbacks",
+        instanceId: claude1,
+        fallbacks: [claude2, claude3],
+      }),
+    ).toBe(true);
+
+    const clearPlan = planPrismInstanceFallbacksPatch(scope, [addedEnv], claude1, []);
+    const clearedSettings = applyServerSettingsPatch(
+      addedSettings,
+      clearPlan.serverWrites[0]!.patch,
+    );
+    expect(clearedSettings.prismInstanceFallbacks).toEqual({});
+    expect(Object.hasOwn(clearedSettings.prismInstanceFallbacks, claude1)).toBe(false);
+    const clearedEnv = {
+      ...addedEnv,
+      serverConfig: { ...addedEnv.serverConfig, settings: clearedSettings },
+    };
+    expect(
+      prismWriteObserved(clearPlan, [clearedEnv], {
+        kind: "instanceFallbacks",
+        instanceId: claude1,
+        fallbacks: [],
+      }),
+    ).toBe(true);
+  });
+
+  it("refuses multi-environment All environments writes for instance fallbacks", () => {
+    const envs = [environment("one"), environment("two")];
+    const allScope = resolveSettingsScope({}, [], envs);
+    const blocked = planPrismInstanceFallbacksPatch(allScope, envs, claude1, [claude2]);
+    expect(blocked.serverWrites).toEqual([]);
+    expect(blocked.unavailableReason).toBeDefined();
+
+    const singleScope = resolveSettingsScope({ machine: envs[0]!.environmentId }, [], envs);
+    const allowed = planPrismInstanceFallbacksPatch(singleScope, envs, claude1, [claude2]);
+    expect(allowed.serverWrites.map((write) => write.environmentId)).toEqual([
+      envs[0]!.environmentId,
     ]);
   });
 });
