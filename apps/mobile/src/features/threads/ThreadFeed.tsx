@@ -16,7 +16,10 @@ import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { Sheet } from "../../components/ui/Sheet";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListSection } from "../../components/ui/ListSection";
-import { collectMobileAssistantTextSelectors } from "../../lib/assistantCitationSelection";
+import {
+  citationText,
+  collectMobileAssistantTextSelectors,
+} from "../../lib/assistantCitationSelection";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { ASSISTANT_CITATION_MAX_TEXT_LENGTH, type AssistantCitation } from "@t3tools/contracts";
@@ -89,7 +92,7 @@ import {
   type ChatImageAttachment,
   type EnvironmentId,
   isThreadMoveMessage,
-  type MessageId,
+  MessageId,
   type OrchestrationV2ProjectedTurnItem,
   type RunId,
   type ScheduledTaskId,
@@ -403,6 +406,8 @@ import {
 import { useMessageTimeFormatter } from "./useMessageTimeFormatter";
 import { perfProbe, type PerfProbe } from "../development/perf-probe-hooks";
 import { PromachosBubbles, PromachosChatContext } from "../promachos/PromachosBubbles";
+import { PromachosReplyContext } from "../promachos/PromachosReplyContext";
+import { promachosReplyCitation } from "../promachos/promachosReply";
 import {
   PromachosTimestampReveal,
   PromachosTimestampRow,
@@ -1507,6 +1512,20 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
       ...selector,
     });
   };
+  // Fork: a right swipe on a Promachos bubble replies to it (toolboxmd/chromeria#1206).
+  const replyTo = use(PromachosReplyContext);
+  const { citationSource } = props;
+  const replyToBubble =
+    replyTo && citationSource
+      ? (markdown: string, path: string) => {
+          const citation = promachosReplyCitation(
+            { environmentId: props.environmentId, ...citationSource },
+            citationText(markdown),
+            (quote) => collectMobileAssistantTextSelectors(liveMarkdown, path, quote)[0]?.selector,
+          );
+          if (citation) replyTo(citation);
+        }
+      : undefined;
   const models = useModelMentions(props.environmentId, props.markdown);
   const threadIcons = useThreadChipIcons(props.environmentId, liveMarkdown);
   const withGallery = useFilePreviewGallery();
@@ -1565,6 +1584,7 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
             : undefined
         }
         promachosBubbles={promachosBubbles}
+        onReplyToBubble={replyToBubble}
       />
       {quoteChoices.length > 0 && props.onCiteAssistantText ? (
         <Sheet title={gt`Choose quote source`} onClose={() => setQuoteSelection(null)}>
@@ -1608,6 +1628,7 @@ function AssistantMarkdownBlocks(props: {
     | { readonly id: string; readonly markdown: string; readonly readable: boolean }
     | undefined;
   readonly promachosBubbles?: boolean;
+  readonly onReplyToBubble?: ((markdown: string, path: string) => void) | undefined;
 }) {
   const m = useMessages();
   const { blocks, definitions } = useMemo(() => {
@@ -1657,17 +1678,17 @@ function AssistantMarkdownBlocks(props: {
         );
       }
       if (segment.markdown.trim().length === 0) return null;
+      const displayed = (markdown: string) =>
+        renderCodexInlineDirectivesAsMarkdown(withReferenceDefinitions(markdown, definitions));
+      const path = `${props.citationPath ?? ""}${blockIndex}:${segmentIndex}`;
       const renderText = (markdown: string, key?: string) => {
         const markdownProps = {
-          markdown: renderCodexInlineDirectivesAsMarkdown(
-            withReferenceDefinitions(markdown, definitions),
-          ),
+          markdown: displayed(markdown),
           skills: props.skills,
           models: props.models,
           textStyle: props.markdownStyles.nativeTextStyle,
           onCiteText: props.onCiteText
-            ? (text: string) =>
-                props.onCiteText?.(text, `${props.citationPath ?? ""}${blockIndex}:${segmentIndex}`)
+            ? (text: string) => props.onCiteText?.(text, path)
             : undefined,
           ...props.linkHandlers,
           renderImage: props.renderImage,
@@ -1683,6 +1704,11 @@ function AssistantMarkdownBlocks(props: {
           key={`markdown:${offset}`}
           markdown={segment.markdown}
           renderText={renderText}
+          onReply={
+            props.onReplyToBubble
+              ? (markdown) => props.onReplyToBubble?.(displayed(markdown), path)
+              : undefined
+          }
         />
       ) : (
         renderText(segment.markdown, `markdown:${offset}`)
@@ -2446,6 +2472,8 @@ function renderFeedEntryRow(
             renderImage={props.renderMarkdownImage}
             skills={props.skills}
             promachosReply
+            // Fork: a sent message has no message id, so a reply cites its feed row, as on web.
+            citationSource={{ threadId: props.threadId, messageId: MessageId.make(entry.id) }}
           />
         </MarkdownImageAvailableWidthContext>
       </View>

@@ -40,7 +40,7 @@ function renderedText(node: MarkdownNode, restoreMath: (value: string) => string
   return node.type === "break" ? "\n" : "";
 }
 
-function citationText(markdown: string): string {
+export function citationText(markdown: string): string {
   const formulas = markdownMathRanges(markdown);
   let marker = "\ue000t3math";
   while (markdown.includes(marker)) marker += "_";

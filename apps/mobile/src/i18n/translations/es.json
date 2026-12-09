@@ -14468,5 +14468,7 @@
   "93ff7b4cde035335": "Modo Wight esperando en este hilo",
   "1d659db6a6efa72d": "Modo Wight activado",
   "ffa91e60b329298a": "En reposo: desactivado",
-  "dc47ce120d6d222b": "Promachos"
+  "dc47ce120d6d222b": "Promachos",
+  "e40f8ce5655dca01": ["Respondiendo a: ", ["quote"]],
+  "10f20fe7ed18a8e2": "Cancelar respuesta"
 }

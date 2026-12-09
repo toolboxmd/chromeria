@@ -1,10 +1,14 @@
 import { Platform } from "react-native";
-import { useState } from "react";
+import { use, useState } from "react";
 import { useGT } from "gt-react-native";
 import type { AssistantCitation } from "@t3tools/contracts";
 import { parseAssistantCitationHref } from "@t3tools/shared/assistantCitations";
 import { AssistantCitationSheet } from "../components/AssistantCitationSheet";
+import { PromachosQuoteThreadContext } from "../features/promachos/PromachosReplyContext";
+import { promachosQuoteJumps } from "../features/promachos/promachosReply";
+import { requestThreadMessageJump } from "../features/threads/threadMessageJump";
 import { copyTextWithHaptic } from "../lib/copyTextWithHaptic";
+import { scopedThreadKey } from "../lib/scopedEntities";
 import type { SelectableMarkdownTextProps } from "./SelectableMarkdownText.types";
 
 import { MobileEnrichedMarkdownText } from "./EnrichedMarkdownText";
@@ -25,6 +29,8 @@ export type {
 export function SelectableMarkdownText(props: SelectableMarkdownTextProps) {
   const [citation, setCitation] = useState<AssistantCitation | null>(null);
   const gt = useGT();
+  // Fork: a quote of the thread on screen scrolls to its message (toolboxmd/chromeria#1206).
+  const openThread = use(PromachosQuoteThreadContext);
   const hasCitations = props.markdown.includes("t3-citation:");
   const theme = useUniwindTheme();
   const selectionColor = themeColorWithAlpha(theme["--color-focus"], 0.32);
@@ -42,8 +48,13 @@ export function SelectableMarkdownText(props: SelectableMarkdownTextProps) {
           hasCitations
             ? (href) => {
                 const quote = parseAssistantCitationHref(href);
-                if (quote) setCitation(quote);
-                else props.onLinkPress?.(href);
+                if (!quote) props.onLinkPress?.(href);
+                else if (promachosQuoteJumps(quote, openThread))
+                  requestThreadMessageJump(
+                    scopedThreadKey(quote.environmentId, quote.threadId),
+                    quote.messageId,
+                  );
+                else setCitation(quote);
               }
             : props.onLinkPress
         }

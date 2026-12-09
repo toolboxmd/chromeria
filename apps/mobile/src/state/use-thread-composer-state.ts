@@ -90,6 +90,11 @@ import { appAtomRegistry } from "./atom-registry";
 import { pendingThreadCreationMessage } from "./pending-thread-creation";
 import type { SideChatMessage } from "../features/threads/useStartSideChat";
 import {
+  pendingPromachosReply,
+  promachosReplyMessageText,
+  setPromachosReply,
+} from "../features/promachos/promachosReply";
+import {
   composerAttachmentUploadBlockReason,
   composerAttachmentUploadsAtom,
   uploadComposerAttachmentShared,
@@ -663,7 +668,10 @@ export function useThreadComposerState(input: {
     const draft = getComposerDraftSnapshot(threadKey);
     if (appAtomRegistry.get(composerContextImportsAtom)[threadKey]) return null;
     const thread = selectedThreadShell;
-    const text = trimMessageText(draft.text);
+    // Fork: a reply to a Promachos bubble sends its quote above the text (toolboxmd/chromeria#1206).
+    const body = trimMessageText(draft.text);
+    const reply = pendingPromachosReply(threadKey);
+    const text = promachosReplyMessageText(reply, body);
     const attachments = draft.attachments;
     if (
       composerAttachmentUploadBlockReason({
@@ -875,6 +883,7 @@ export function useThreadComposerState(input: {
         return null;
       if (response === "responded") {
         clearComposerDraftContent(threadKey);
+        setPromachosReply(threadKey, null);
         return null;
       }
     }
@@ -947,6 +956,7 @@ export function useThreadComposerState(input: {
       createdAt: metadata.createdAt,
     });
     clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
+    setPromachosReply(threadKey, null);
     if (freshContext) setFreshSessionPending(threadKey, false);
     enqueuePromise.then(
       () => {
@@ -956,10 +966,11 @@ export function useThreadComposerState(input: {
       (error: unknown) => {
         // Restore with uncapped append; capped merge could drop attachments added during the failed write.
         void mergeComposerDraftContent(threadKey, {
-          text,
+          text: body,
           context: draft.context,
           attachments: [],
         });
+        setPromachosReply(threadKey, pendingPromachosReply(threadKey) ?? reply);
         appendComposerDraftAttachments(threadKey, attachments, { restore: true });
         if (freshContext) setFreshSessionPending(threadKey, true);
         setThreadComposerError(

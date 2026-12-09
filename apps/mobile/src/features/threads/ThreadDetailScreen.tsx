@@ -193,6 +193,7 @@ import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import {
   finishThreadMessageJump,
+  requestThreadMessageJump,
   pendingThreadMessageJump,
   subscribeThreadMessageJump,
 } from "./threadMessageJump";
@@ -268,6 +269,12 @@ import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input"
 import { McpServerIconsProvider } from "./McpServerIconsContext";
 import { PromachosChatScope } from "../promachos/PromachosChatScope";
 import { PromachosChatContext } from "../promachos/PromachosBubbles";
+import { PromachosReplyPill } from "../promachos/PromachosReplyPill";
+import {
+  promachosReplyMessageText,
+  setPromachosReply,
+  usePromachosReply,
+} from "../promachos/promachosReply";
 import { usePromachosChatModels } from "../promachos/promachosHome";
 
 export interface ThreadDetailScreenProps {
@@ -1731,6 +1738,23 @@ function ThreadDetailBody(
     composerEditorRef.current?.focus();
   };
 
+  // Fork: a right swipe on a Promachos bubble replies to it; the quote waits in a pill above
+  // the composer rather than in the text box (toolboxmd/chromeria#1206).
+  const replyCitation = usePromachosReply(selectedThreadKey);
+  const handleReplyToBubble = (citation: AssistantCitation) => {
+    if (!canCiteAssistantText || props.composerDraftKey === null) return;
+    const draft = getComposerDraftSnapshot(props.composerDraftKey).text;
+    if (!assistantCitationDraftWithinLimit(promachosReplyMessageText(citation, draft))) {
+      Dialog.alert(
+        gt`Could not add quote`,
+        gt`This quote would make the message too long to send. Shorten the draft or select less text.`,
+      );
+      return;
+    }
+    setPromachosReply(selectedThreadKey, citation);
+    composerEditorRef.current?.focus();
+  };
+
   const handleUseArtifactTemplate = (template: CodexArtifactTemplate) => {
     const draftMessage =
       props.composerDraftKey === null ? "" : getComposerDraftSnapshot(props.composerDraftKey).text;
@@ -1899,6 +1923,7 @@ function ThreadDetailBody(
                     environmentId={props.environmentId}
                     projectId={props.selectedThread.projectId}
                     threadId={props.selectedThread.id}
+                    onReplyToBubble={canCiteAssistantText ? handleReplyToBubble : null}
                   >
                     <ThreadFeed
                       toolCallVisibility={toolCallVisibility}
@@ -2102,6 +2127,21 @@ function ThreadDetailBody(
                     keyboardShouldPersistTaps="handled"
                     nestedScrollEnabled
                   >
+                    {replyCitation !== null ? (
+                      <Animated.View
+                        className="shrink-0"
+                        entering={FadeInDown.duration(180)}
+                        exiting={FadeOut.duration(120)}
+                      >
+                        <PromachosReplyPill
+                          reply={replyCitation}
+                          onPress={() =>
+                            requestThreadMessageJump(selectedThreadKey, replyCitation.messageId)
+                          }
+                          onDismiss={() => setPromachosReply(selectedThreadKey, null)}
+                        />
+                      </Animated.View>
+                    ) : null}
                     {props.queuedRunEdit !== null ? (
                       <Animated.View
                         className="shrink-0"

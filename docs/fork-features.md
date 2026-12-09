@@ -1875,6 +1875,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/native/useEnrichedLinkVariants.ts",
     "apps/mobile/src/native/EnrichedMarkdownText.tsx",
     "apps/mobile/src/native/SelectableMarkdownText.types.ts",
+    "apps/mobile/src/native/SelectableMarkdownText.tsx",
+    "apps/mobile/src/lib/assistantCitationSelection.ts",
     "apps/mobile/src/features/settings/components/settings-page-targets.ts",
     "apps/mobile/src/features/settings/components/SettingsRow.tsx",
     "apps/mobile/src/features/settings/settings-search.ts",
@@ -1883,6 +1885,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
   "sharedFiles": [
     "apps/mobile/src/features/threads/ThreadFeed.tsx",
     "apps/mobile/src/features/threads/ThreadDetailScreen.tsx",
+    "apps/mobile/src/state/use-thread-composer-state.ts",
+    "packages/client-runtime/src/work-log/threadFeed.test.ts",
     "apps/mobile/src/features/threads/new-task-flow-provider.tsx",
     "apps/mobile/src/lib/projectThreadStartTurn.ts",
     "apps/mobile/src/persistence/mobile-preferences.ts",
