@@ -4581,8 +4581,11 @@ sources and reasons.
 ```json
 {
   "id": "dictation-startup",
-  "purpose": "Start dictation without opening an output device or waiting for microphone discovery, reuse the suspended audio context between recordings, and keep an auto-mode tap recording when startup outlasts it. Related upstream PRs: pingdotgg/t3code#37690 and pingdotgg/t3code#42088.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/1142"],
+  "purpose": "Start dictation without opening an output device or waiting for microphone discovery, reuse the suspended audio context between recordings, keep an auto-mode tap recording when startup outlasts it, and preserve active dictation recordings across remote reconnects or stream drops. Related upstream PRs: pingdotgg/t3code#37690, pingdotgg/t3code#42088, and pingdotgg/t3code#51388.",
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/1142",
+    "https://github.com/toolboxmd/chromeria/issues/1212"
+  ],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/1144"],
   "newFiles": ["apps/web/src/speech/browserMicrophones.test.ts"],
   "upstreamFiles": [
@@ -4592,14 +4595,18 @@ sources and reasons.
     "apps/web/src/speech/browserPcmCapture.browser.test.ts",
     "apps/web/src/speech/browserPcmCapture.ts",
     "apps/web/src/speech/browserVoiceInput.browser.test.ts",
+    "apps/web/src/speech/browserVoiceInput.ts",
     "apps/web/src/speech/pcmWorklet.test.ts",
     "apps/web/src/speech/pcmWorklet.ts",
     "apps/web/src/speech/useDictationShortcut.browser.test.tsx",
     "apps/web/src/speech/useDictationShortcut.ts",
     "apps/web/src/speech/useEnvironmentSpeechInput.browser.test.tsx",
-    "apps/web/src/speech/voiceInputSession.ts"
+    "apps/web/src/speech/useEnvironmentSpeechInput.ts",
+    "apps/web/src/speech/voiceInputSession.ts",
+    "packages/client-runtime/src/voice-input/controller.test.ts",
+    "packages/client-runtime/src/voice-input/controller.ts"
   ],
-  "sharedFiles": [],
+  "sharedFiles": ["apps/web/src/components/chat/ChatComposer.tsx"],
   "keywords": ["chooseRecordingMicrophone", "createBrowserPcmCapture", "useDictationShortcut"]
 }
 ```
