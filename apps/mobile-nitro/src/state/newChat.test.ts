@@ -9,7 +9,6 @@ const { enqueueNewChat } = vi.hoisted(() => ({
 }));
 
 vi.mock("../platform/native.ts", () => ({ randomUUID: () => "thread" }));
-vi.mock("../features/modelPicker/modelOptions.ts", () => ({}));
 vi.mock("../features/notifications/pushRegistration.ts", () => ({
   armLiveActivityForLocalWork: () => {},
 }));
@@ -34,6 +33,7 @@ vi.mock("./threads.ts", () => ({
 
 import {
   beginNewChatFromPullRequest,
+  defaultNewThreadModel,
   newChatDraftAtom,
   startNewChat,
   updateNewChat,
@@ -85,4 +85,77 @@ it("drops the pull request when the project cannot take a worktree", async () =>
   await send({ isGitRepo: false });
   expect(enqueueNewChat.mock.calls[0]?.[0]).toMatchObject({ workspaceMode: "local" });
   expect(enqueueNewChat.mock.calls[0]?.[0].pullRequestReference).toBeUndefined();
+});
+
+it("preserves a workspace-only project default and fails over through workspace-scoped backups", () => {
+  const baseProvider = {
+    driver: "claudeAgent",
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    availability: "available",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-12-09T00:00:00.000Z",
+    slashCommands: [],
+    skills: [],
+  };
+  const config = {
+    providers: [
+      {
+        ...baseProvider,
+        instanceId: "claude-1",
+        models: [{ slug: "machine-model", name: "Machine", isCustom: false, capabilities: null }],
+        workspaceSnapshots: [
+          {
+            cwd: "/repo/ws",
+            checkedAt: "2026-12-09T00:00:00.000Z",
+            slashCommands: [],
+            skills: [],
+            models: [{ slug: "ws-only", name: "WS Only", isCustom: true, capabilities: null }],
+          },
+        ],
+        usageLimits: {
+          checkedAt: "2026-12-09T00:00:00.000Z",
+          windows: [{ id: "5h", kind: "session", label: "5h", usedPercent: 100 }],
+        },
+      },
+      {
+        ...baseProvider,
+        instanceId: "claude-2",
+        models: [{ slug: "machine-model", name: "Machine", isCustom: false, capabilities: null }],
+        workspaceSnapshots: [
+          {
+            cwd: "/repo/ws",
+            checkedAt: "2026-12-09T00:00:00.000Z",
+            slashCommands: [],
+            skills: [],
+            models: [{ slug: "ws-only", name: "WS Only", isCustom: true, capabilities: null }],
+          },
+        ],
+      },
+    ],
+    settings: {
+      defaultModelSelection: { instanceId: "claude-1", model: "ws-only" },
+      fallbackModelSelection: null,
+      providerInstances: {
+        "claude-1": { driver: "claudeAgent", enabled: true, config: {} },
+        "claude-2": { driver: "claudeAgent", enabled: true, config: {} },
+      },
+      projectSettingsOverrides: {},
+      prismInstanceFallbacks: { "claude-1": ["claude-2"] },
+      customModels: {},
+    },
+  } as never;
+  const project = {
+    id: ProjectId.make("project"),
+    title: "Project",
+    workspaceRoot: "/repo/ws",
+    scripts: [],
+  } as never;
+
+  expect(defaultNewThreadModel(config, project)).toEqual({
+    instanceId: "claude-2",
+    model: "ws-only",
+  });
 });

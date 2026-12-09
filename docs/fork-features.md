@@ -1398,6 +1398,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/provider-cursor/src/server/adapter.network-recovery.test.ts",
     "apps/server/src/prism/PrismService.test.ts",
     "apps/server/src/prism/PrismService.ts",
+    "apps/server/src/workflows/WorkflowAgentThreads.test.ts",
     "apps/server/src/prism/Recovery.integration.test.ts",
     "apps/server/src/prism/RecoveryCoordinator.test.ts",
     "apps/server/src/prism/RecoveryCoordinator.ts",
@@ -1438,8 +1439,10 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/shared/src/usageLimits.ts",
     "packages/shared/src/usageLimits.test.ts",
     "apps/web/src/hooks/useHandleNewThread.ts",
+    "apps/web/src/hooks/useHandleNewThread.test.ts",
     "apps/web/src/lib/seedDraftModelSelection.ts",
-    "apps/mobile-nitro/src/state/newChat.ts"
+    "apps/mobile-nitro/src/state/newChat.ts",
+    "apps/mobile-nitro/src/state/newChat.test.ts"
   ],
   "sharedFiles": [
     "apps/server/src/mcp/toolkits/project/handlers.test.ts",

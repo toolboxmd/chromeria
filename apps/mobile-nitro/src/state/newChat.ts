@@ -148,10 +148,23 @@ export function defaultNewThreadModel(
   project: EnvironmentProject | null,
 ): ModelSelection | null {
   const settings = projectSettingsOf(config, project);
-  const options = buildModelOptions(config, null, project?.id ?? null);
+  const workspaceRoot = project?.workspaceRoot ?? null;
+  const effectiveConfig =
+    config === null || workspaceRoot === null
+      ? config
+      : {
+          ...config,
+          providers: config.providers.map((provider) => {
+            const models = provider.workspaceSnapshots?.find(
+              (snapshot) => snapshot.cwd === workspaceRoot,
+            )?.models;
+            return models === undefined ? provider : { ...provider, models };
+          }),
+        };
+  const options = buildModelOptions(effectiveConfig, null, project?.id ?? null);
   const projectDefault = settings.defaultModelSelection ?? null;
   const usableDefault =
-    projectDefault !== null && findModelOption(config, options, projectDefault) !== null
+    projectDefault !== null && findModelOption(effectiveConfig, options, projectDefault) !== null
       ? projectDefault
       : null;
   const defaultSelection =
@@ -166,7 +179,7 @@ export function defaultNewThreadModel(
     now: Date.now(),
     ...(config ? { settings: config.settings } : {}),
     projectId: project?.id ?? null,
-    workspaceRoot: project?.workspaceRoot ?? null,
+    workspaceRoot,
   }).selection;
 }
 
