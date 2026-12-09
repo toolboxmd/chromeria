@@ -2798,29 +2798,79 @@ describe("PrismService instance fallbacks", () => {
           model: "fable",
         });
 
-        // Case 10: cold workspace catalog on healthy backup B allows input.validate to scan
-        // workspaceRoot; B wins if scan finds exact "fable", C wins if scan does not.
+        // Case 10: cold workspace catalog on healthy backup B enters through the production
+        // validateLaunchSelection validator and triggers ProviderRegistry.refreshWorkspaceSnapshot:
+        // B wins when scan finds exact "fable", C wins on miss or alias-only match, and a warm
+        // exact B wins without triggering another scan.
         const coldBackup: ServerProvider = {
           ...p2,
           installed: true,
           status: "ready",
           auth: { status: "authenticated" },
         };
-        const runColdWorkspaceCase = (foundExact: boolean) => {
+        const launchableCustomBackup: ServerProvider = {
+          ...exactCustomBackup,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+        };
+        const runColdWorkspaceCase = (outcome: "exact" | "missing" | "aliasOnly" | "warmExact") => {
+          let scanCount = 0;
+          const warmBackup: ServerProvider = {
+            ...coldBackup,
+            workspaceSnapshots: [
+              {
+                cwd: "/repo/active",
+                checkedAt: "2026-11-26T00:00:00.000Z",
+                slashCommands: [],
+                skills: [],
+                models: [
+                  ...coldBackup.models,
+                  {
+                    slug: "fable",
+                    name: "Warm Fable",
+                    isCustom: true,
+                    capabilities: null,
+                  },
+                ],
+              },
+            ],
+          };
           let coldProviders: readonly ServerProvider[] = [
             workspacePrimary,
-            coldBackup,
-            exactCustomBackup,
+            outcome === "warmExact" ? warmBackup : coldBackup,
+            launchableCustomBackup,
           ];
-          return Effect.gen(function* () {
-            const service = yield* Prism.PrismService;
-            return yield* service.resolve({
-              projectId,
-              workspaceRoot: "/repo/active",
-              role: "worker",
-              lane: "ui",
-              validate: (selection) => {
-                if (selection.instanceId === claude2) {
+          const registryLayer = Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.sync(() => coldProviders),
+            refreshInstance: () => Effect.sync(() => coldProviders),
+            refreshWorkspaceSnapshot: ({ instanceId: targetId, cwd }) =>
+              Effect.sync(() => {
+                if (targetId === claude2 && cwd === "/repo/active") {
+                  scanCount += 1;
+                  const scannedModels =
+                    outcome === "exact"
+                      ? [
+                          ...coldBackup.models,
+                          {
+                            slug: "fable",
+                            name: "Scanned Fable",
+                            isCustom: true,
+                            capabilities: null,
+                          },
+                        ]
+                      : outcome === "aliasOnly"
+                        ? [
+                            ...coldBackup.models,
+                            {
+                              slug: "different-slug",
+                              name: "Aliased Model",
+                              isCustom: true,
+                              aliases: ["fable"],
+                              capabilities: null,
+                            },
+                          ]
+                        : coldBackup.models;
                   const scannedBackup: ServerProvider = {
                     ...coldBackup,
                     workspaceSnapshots: [
@@ -2829,34 +2879,38 @@ describe("PrismService instance fallbacks", () => {
                         checkedAt: "2026-11-26T00:00:00.000Z",
                         slashCommands: [],
                         skills: [],
-                        models: foundExact
-                          ? [
-                              ...coldBackup.models,
-                              {
-                                slug: "fable",
-                                name: "Scanned Fable",
-                                isCustom: true,
-                                capabilities: null,
-                              },
-                            ]
-                          : coldBackup.models,
+                        models: scannedModels,
                       },
                     ],
                   };
-                  coldProviders = [workspacePrimary, scannedBackup, exactCustomBackup];
+                  coldProviders = [workspacePrimary, scannedBackup, launchableCustomBackup];
                 }
-                return Effect.succeed(selection);
-              },
+                return coldProviders;
+              }),
+          });
+          const adaptersLayer = Layer.mock(Adapters.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([claude1, claude2, claude3]),
+          });
+          return Effect.gen(function* () {
+            const service = yield* Prism.PrismService;
+            const resolved = yield* service.resolve({
+              projectId,
+              workspaceRoot: "/repo/active",
+              role: "worker",
+              lane: "ui",
+              validate: (selection) =>
+                Prism.validateLaunchSelection(selection, undefined, "/repo/active").pipe(
+                  Effect.provide(Layer.mergeAll(adaptersLayer, registryLayer)),
+                ),
             });
+            return { modelSelection: resolved.modelSelection, scanCount };
           }).pipe(
             Effect.provide(
               Prism.layer.pipe(
                 Layer.provide(
                   Layer.mergeAll(
                     Database.layerMemory,
-                    Layer.mock(ProviderRegistry.ProviderRegistry)({
-                      getProviders: Effect.sync(() => coldProviders),
-                    }),
+                    registryLayer,
                     Settings.layerTest({
                       providerInstances: claudeProviderInstances,
                       prismRoles: {
@@ -2874,13 +2928,21 @@ describe("PrismService instance fallbacks", () => {
             ),
           );
         };
-        assert.deepStrictEqual((yield* runColdWorkspaceCase(true)).modelSelection, {
-          instanceId: claude2,
-          model: "fable",
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("exact"), {
+          modelSelection: { instanceId: claude2, model: "fable" },
+          scanCount: 1,
         });
-        assert.deepStrictEqual((yield* runColdWorkspaceCase(false)).modelSelection, {
-          instanceId: claude3,
-          model: "fable",
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("missing"), {
+          modelSelection: { instanceId: claude3, model: "fable" },
+          scanCount: 1,
+        });
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("aliasOnly"), {
+          modelSelection: { instanceId: claude3, model: "fable" },
+          scanCount: 1,
+        });
+        assert.deepStrictEqual(yield* runColdWorkspaceCase("warmExact"), {
+          modelSelection: { instanceId: claude2, model: "fable" },
+          scanCount: 0,
         });
       }),
   );

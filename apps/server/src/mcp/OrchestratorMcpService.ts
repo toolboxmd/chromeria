@@ -3124,7 +3124,6 @@ const make = Effect.gen(function* () {
             "parent_not_active",
             "Delegated tasks require an active run owned by this MCP provider session.",
           );
-        const providers = yield* loadProviders;
         const cwd = yield* parentWorkspaceCwd(parent);
         const targets = new Map<
           string,
@@ -3139,18 +3138,21 @@ const make = Effect.gen(function* () {
           inherited: parent.thread.modelSelection,
           count: run,
           validate: (selection) =>
-            resolveTargetRechecking({
-              parent,
-              projectId: undefined,
-              providers,
-              cwd,
-              target: {
-                providerInstanceId: selection.instanceId,
-                model: selection.model,
-                options: selection.options,
-              },
-              skipProjectEnablementFilter: false,
-            }).pipe(
+            loadProviders.pipe(
+              Effect.flatMap((currentProviders) =>
+                resolveTargetRechecking({
+                  parent,
+                  projectId: undefined,
+                  providers: currentProviders,
+                  cwd,
+                  target: {
+                    providerInstanceId: selection.instanceId,
+                    model: selection.model,
+                    options: selection.options,
+                  },
+                  skipProjectEnablementFilter: false,
+                }),
+              ),
               Effect.map((resolved) => {
                 targets.set(Prism.prismSelectionKey(resolved.modelSelection), resolved);
                 return resolved.modelSelection;
@@ -4379,19 +4381,22 @@ const make = Effect.gen(function* () {
         validate:
           explicitTarget === undefined
             ? (selection) =>
-                resolveTargetRechecking({
-                  parent,
-                  projectId: input.projectId,
-                  providers,
-                  cwd,
-                  target: {
-                    providerInstanceId: selection.instanceId,
-                    model: selection.model,
-                    options: selection.options,
-                  },
-                  skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
-                  skipAgentModeRefusal: isRetryOfAcceptedDelegation,
-                }).pipe(
+                loadProviders.pipe(
+                  Effect.flatMap((currentProviders) =>
+                    resolveTargetRechecking({
+                      parent,
+                      projectId: input.projectId,
+                      providers: currentProviders,
+                      cwd,
+                      target: {
+                        providerInstanceId: selection.instanceId,
+                        model: selection.model,
+                        options: selection.options,
+                      },
+                      skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
+                      skipAgentModeRefusal: isRetryOfAcceptedDelegation,
+                    }),
+                  ),
                   Effect.map((resolved) => {
                     runtimeTarget = resolved;
                     return resolved.modelSelection;

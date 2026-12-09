@@ -76,6 +76,28 @@ function withWorkspaceCatalog(
   return models === undefined ? provider : { ...provider, models };
 }
 
+function isColdWorkspaceCatalog(
+  provider: ServerProvider | undefined,
+  workspaceRoot: string | undefined,
+): workspaceRoot is string {
+  if (provider === undefined || workspaceRoot === undefined) return false;
+  const snapshot = provider.workspaceSnapshots?.find((entry) => entry.cwd === workspaceRoot);
+  return snapshot === undefined || snapshot.modelsPending === true;
+}
+
+function scanWorkspaceSnapshot(
+  registry: ProviderRegistry.ProviderRegistry["Service"],
+  instanceId: ProviderInstanceId,
+  cwd: string,
+): Effect.Effect<ReadonlyArray<ServerProvider> | undefined> {
+  if (typeof registry.refreshWorkspaceSnapshot !== "function") {
+    return Effect.undefined;
+  }
+  return Effect.suspend(() => registry.refreshWorkspaceSnapshot({ instanceId, cwd })).pipe(
+    Effect.catchCause(() => Effect.undefined),
+  );
+}
+
 function findProviderModel(
   provider: ServerProvider | undefined,
   model: string,
@@ -137,23 +159,35 @@ export const validateLaunchSelection = Effect.fn("Prism.validateLaunchSelection"
       });
   }
   const registry = yield* ProviderRegistry.ProviderRegistry;
-  let provider = (yield* registry.getProviders).find(
+  let rawProvider = (yield* registry.getProviders).find(
     (candidate) => candidate.instanceId === selection.instanceId,
   );
-  if (provider !== undefined) provider = withWorkspaceCatalog(provider, workspaceRoot);
+  let provider =
+    rawProvider === undefined ? undefined : withWorkspaceCatalog(rawProvider, workspaceRoot);
   // An unattended caller can retain a stale unavailable snapshot after a provider is repaired.
   if (!isProviderLaunchEligible(provider)) {
-    const refreshed = (yield* registry.refreshInstance(selection.instanceId)).find(
+    rawProvider = (yield* registry.refreshInstance(selection.instanceId)).find(
       (candidate) => candidate.instanceId === selection.instanceId,
     );
-    provider = refreshed === undefined ? undefined : withWorkspaceCatalog(refreshed, workspaceRoot);
+    provider =
+      rawProvider === undefined ? undefined : withWorkspaceCatalog(rawProvider, workspaceRoot);
   }
   if (!isProviderLaunchEligible(provider))
     return yield* new OrchestratorMcpFailure({
       code: "provider_unavailable",
       message: `Provider ${selection.instanceId} is unavailable for launch.`,
     });
-  const model = findProviderModel(provider, selection.model);
+  let model = findProviderModel(provider, selection.model);
+  if (!model && isColdWorkspaceCatalog(rawProvider, workspaceRoot)) {
+    const scanned = yield* scanWorkspaceSnapshot(registry, selection.instanceId, workspaceRoot);
+    if (scanned !== undefined) {
+      rawProvider =
+        scanned.find((candidate) => candidate.instanceId === selection.instanceId) ?? rawProvider;
+      provider =
+        rawProvider === undefined ? undefined : withWorkspaceCatalog(rawProvider, workspaceRoot);
+      model = findProviderModel(provider, selection.model);
+    }
+  }
   if (!model)
     return yield* new OrchestratorMcpFailure({
       code: "model_unavailable",
@@ -496,19 +530,22 @@ const make = Effect.gen(function* () {
             skip(attempt, "provider is unavailable");
             continue;
           }
-          const coldWorkspaceCatalog =
-            input.workspaceRoot !== undefined &&
-            input.validate !== undefined &&
-            provider.workspaceSnapshots?.some(
-              (snapshot) => snapshot.cwd === input.workspaceRoot,
-            ) !== true;
-          const model = findProviderModel(provider, attempt.model, { exactSlugOnly });
-          if (
-            !model &&
-            !rechecking &&
-            !coldWorkspaceCatalog &&
-            (preferences.length > 0 || provider.models.length > 0)
-          ) {
+          let model = findProviderModel(provider, attempt.model, { exactSlugOnly });
+          if (!model && !rechecking && isColdWorkspaceCatalog(rawProvider, input.workspaceRoot)) {
+            const scanned = yield* scanWorkspaceSnapshot(
+              registry,
+              attempt.instanceId,
+              input.workspaceRoot,
+            );
+            if (scanned !== undefined) {
+              rawProviders = scanned;
+              rawProvider =
+                rawProviders.find((p) => p.instanceId === attempt.instanceId) ?? rawProvider;
+              provider = projectProvider(rawProvider) ?? provider;
+              model = findProviderModel(provider, attempt.model, { exactSlugOnly });
+            }
+          }
+          if (!model && !rechecking && (preferences.length > 0 || provider.models.length > 0)) {
             skip(attempt, "model is not advertised by the provider");
             continue;
           }
