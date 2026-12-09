@@ -96,9 +96,7 @@ export function PromachosTabScreen() {
   const sidebarPicker = sidebarTabs === "picker" || (deviceType === "pad" && layout.usesSplitView);
   const edgeFadeSurface =
     Platform.OS === "android" ? "sheet-solid" : sidebarPicker ? "drawer" : "screen";
-  const showBottomFade =
-    bottomClearance > 0 &&
-    (Platform.OS === "ios" || (androidFloatingTabs && !layout.usesSplitView));
+  const showBottomFade = bottomClearance > 0 && (Platform.OS === "ios" || androidFloatingTabs);
   return (
     <View className="flex-1">
       <ScrollView
