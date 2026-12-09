@@ -1,0 +1,876 @@
+import {
+  MessageId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderThreadId,
+  RunId,
+  RunAttemptId,
+  NodeId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import { describe, expect, it } from "vite-plus/test";
+import { deriveTimelineEntriesFromVisibleTurnItems, type TimelineEntry } from "../../session-logic";
+import {
+  deriveMessagesTimelineRows,
+  type MessagesTimelineRow,
+} from "../chat/MessagesTimeline.logic";
+import {
+  PROMACHOS_NOTICE_ROW_PREFIX,
+  PROMACHOS_STATUS_ROW_ID,
+  PROMACHOS_TIME_ROW_PREFIX,
+  PROMACHOS_TYPING_ROW_ID,
+  promachosTimelineDisclosures,
+  promachosTimelineRows,
+} from "./promachosTimeline";
+
+const at = (n: number) => `2026-01-01T00:00:${String(n).padStart(2, "0")}Z`;
+function message(
+  id: string,
+  role: "user" | "assistant",
+  n: number,
+  runId: RunId | null = null,
+): TimelineEntry {
+  return {
+    id,
+    kind: "message",
+    createdAt: at(n),
+    message: {
+      id: MessageId.make(id),
+      role,
+      text: id,
+      runId,
+      createdAt: at(n),
+      updatedAt: at(n),
+      streaming: false,
+    },
+  };
+}
+function chat(input: Parameters<typeof deriveMessagesTimelineRows>[0]) {
+  const disclosures = promachosTimelineDisclosures(input);
+  return promachosTimelineRows(
+    deriveMessagesTimelineRows({
+      ...input,
+      expandedRunIds: disclosures.runs,
+      expandedAttemptIds: disclosures.attempts,
+      expandedWorkGroupIds: disclosures.workGroups,
+    }),
+  );
+}
+const base = {
+  latestRun: null,
+  isWorking: false,
+  turnDiffSummaries: [],
+  supportsConversationRollback: false,
+};
+describe("Promachos V2 timeline", () => {
+  it("keeps imported runless interim replies and native completed-run replies unfolded", () => {
+    const runId = RunId.make("native");
+    const timelineEntries = [
+      message("prompt", "user", 0),
+      message("interim", "assistant", 2),
+      {
+        id: "tool",
+        kind: "work" as const,
+        createdAt: at(3),
+        entry: {
+          id: "tool",
+          createdAt: at(3),
+          runId: null,
+          label: "Ran git",
+          tone: "tool" as const,
+        },
+      },
+      message("answer", "assistant", 4),
+      message("native-prompt", "user", 5, runId),
+      message("native-interim", "assistant", 6, runId),
+      message("native-answer", "assistant", 8, runId),
+    ];
+    const input = {
+      ...base,
+      timelineEntries,
+      latestRun: { runId, status: "completed" as const, startedAt: at(5), completedAt: at(8) },
+    };
+    const rows = chat(input);
+    expect(rows.filter((row) => row.kind === "message").map((row) => row.message.text)).toEqual([
+      "prompt",
+      "interim",
+      "answer",
+      "native-prompt",
+      "native-interim",
+      "native-answer",
+    ]);
+    expect(rows.some((row) => row.kind === "turn-fold" || row.kind === "work")).toBe(false);
+  });
+  it("preserves superseded attempt replies rather than silently dropping them", () => {
+    const runId = RunId.make("retry");
+    const old = {
+      id: RunAttemptId.make("old"),
+      runId,
+      attemptOrdinal: 1,
+      rootNodeId: NodeId.make("old-root"),
+      status: "superseded" as const,
+      completedAt: DateTime.makeUnsafe(at(2)),
+    };
+    const current = {
+      ...old,
+      id: RunAttemptId.make("current"),
+      attemptOrdinal: 2,
+      status: "running" as const,
+      completedAt: null,
+    };
+    const entries = [
+      { ...message("prompt", "user", 0, runId), attempt: old },
+      { ...message("old-reply", "assistant", 2, runId), attempt: old },
+      { ...message("steer", "user", 3, runId), attempt: current },
+      { ...message("current-reply", "assistant", 5, runId), attempt: current },
+    ];
+    const rows = chat({
+      ...base,
+      timelineEntries: entries,
+      latestRun: { runId, status: "running", startedAt: at(0), completedAt: null },
+    });
+    expect(rows.filter((row) => row.kind === "message").map((row) => row.message.text)).toContain(
+      "old-reply",
+    );
+    expect(rows.some((row) => row.kind === "attempt-fold")).toBe(false);
+  });
+  it.each(["provider_error", "usage_limit"] as const)(
+    "keeps real projected %s notices visible outside technical work",
+    (failureClass) => {
+      const now = DateTime.makeUnsafe(at(3));
+      const error = {
+        id: TurnItemId.make("error"),
+        threadId: ThreadId.make("chat"),
+        runId: RunId.make("failed"),
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "failed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "error",
+        failure: { class: failureClass, message: "Provider stopped", code: null, retryable: false },
+      } satisfies OrchestrationV2TurnItem;
+      const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: [
+          {
+            item: error,
+            position: 0,
+            visibility: "local",
+            sourceThreadId: error.threadId,
+            sourceItemId: error.id,
+          },
+        ],
+        optimisticMessages: [],
+      });
+      const rows = chat({ ...base, timelineEntries }).filter(
+        (row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX),
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        kind: "work",
+        groupedEntries: [{ projectedItem: { item: error } }],
+      });
+    },
+  );
+  it("preserves outputs while collapsing active technical work", () => {
+    const outputRows = [
+      { kind: "html-render", id: "html", createdAt: at(1) },
+      { kind: "mcp-app", id: "app", createdAt: at(2) },
+    ] as MessagesTimelineRow[];
+    const rows = promachosTimelineRows([
+      ...outputRows,
+      { kind: "thinking", id: "thought", createdAt: null, label: "Reading the manifest" },
+      { kind: "working", id: "work", createdAt: null },
+    ]);
+    expect(rows.map((row) => row.id)).toEqual([
+      `${PROMACHOS_TIME_ROW_PREFIX}html`,
+      "html",
+      "app",
+      PROMACHOS_STATUS_ROW_ID,
+    ]);
+    expect(rows.at(-1)).toMatchObject({ kind: "thinking", label: "Reading the manifest" });
+    expect(promachosTimelineRows(outputRows).map((row) => row.id)).toEqual([
+      `${PROMACHOS_TIME_ROW_PREFIX}html`,
+      "html",
+      "app",
+    ]);
+  });
+  it("holds his reply back while it is written, showing the typing status instead", () => {
+    const rows = promachosTimelineRows([
+      {
+        kind: "message",
+        id: "reply",
+        createdAt: at(1),
+        message: {
+          id: MessageId.make("reply"),
+          role: "assistant",
+          text: "Half a rep",
+          runId: null,
+          createdAt: at(1),
+          updatedAt: at(1),
+          streaming: true,
+        },
+        showAssistantMeta: false,
+        showAssistantCopyButton: false,
+        assistantCopyStreaming: true,
+      } as MessagesTimelineRow,
+    ]);
+    expect(rows.map((row) => row.id)).toEqual([PROMACHOS_TYPING_ROW_ID]);
+  });
+  it("starts a new group under a time line after an hour's pause", () => {
+    const row = (id: string, createdAt: string) =>
+      ({ kind: "html-render", id, createdAt }) as MessagesTimelineRow;
+    const rows = promachosTimelineRows([
+      row("a", "2026-01-01T08:00:00.000Z"),
+      row("b", "2026-01-01T08:30:00.000Z"),
+      row("c", "2026-01-01T10:00:00.000Z"),
+    ]);
+    expect(rows.map((entry) => entry.id)).toEqual([
+      `${PROMACHOS_TIME_ROW_PREFIX}a`,
+      "a",
+      "b",
+      `${PROMACHOS_TIME_ROW_PREFIX}c`,
+      "c",
+    ]);
+  });
+  it("shows a real projected system notice as one notice line", () => {
+    const now = DateTime.makeUnsafe(at(3));
+    const notice = {
+      id: TurnItemId.make("notice"),
+      threadId: ThreadId.make("chat"),
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: null,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      type: "system_notice",
+      message: "Updated 3 routines",
+    } satisfies OrchestrationV2TurnItem;
+    const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        {
+          item: notice,
+          position: 0,
+          visibility: "local",
+          sourceThreadId: notice.threadId,
+          sourceItemId: notice.id,
+        },
+      ],
+      optimisticMessages: [],
+    });
+    const rows = chat({ ...base, timelineEntries }).filter(
+      (row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX),
+    );
+    expect(rows).toEqual([
+      expect.objectContaining({
+        kind: "thinking",
+        label: expect.stringContaining("Updated 3 routines"),
+      }),
+    ]);
+  });
+
+  it("keeps interactive request cards, mcpSignIn notices, sent-message, and run_interrupt_result", () => {
+    const now = DateTime.makeUnsafe(at(5));
+    const projected = (item: OrchestrationV2TurnItem): OrchestrationV2ProjectedTurnItem => ({
+      item,
+      position: 0,
+      visibility: "local",
+      sourceThreadId: item.threadId,
+      sourceItemId: item.id,
+    });
+    const baseItem = {
+      threadId: ThreadId.make("chat"),
+      runId: RunId.make("run-1"),
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed" as const,
+      title: null,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+    };
+    const secretEvent: MessagesTimelineRow = {
+      kind: "event",
+      id: "secret-event",
+      createdAt: at(1),
+      projectedItem: projected({
+        ...baseItem,
+        id: TurnItemId.make("secret-1"),
+        type: "secret_request",
+        label: "API Key",
+        reason: "Deploy",
+        secretStatus: "pending",
+      }),
+    };
+    const feedbackEvent: MessagesTimelineRow = {
+      kind: "event",
+      id: "feedback-event",
+      createdAt: at(2),
+      projectedItem: projected({
+        ...baseItem,
+        id: TurnItemId.make("feedback-1"),
+        type: "feedback_request",
+        preview: {
+          kind: "bug",
+          subject: "Issue",
+          expected: "Works",
+          actual: "Broken",
+          workaround: "None",
+          trace: null,
+        },
+        feedbackStatus: "pending",
+      }),
+    };
+    const handoffEvent: MessagesTimelineRow = {
+      kind: "event",
+      id: "handoff-event",
+      createdAt: at(3),
+      projectedItem: projected({
+        ...baseItem,
+        id: TurnItemId.make("handoff-1"),
+        type: "handoff_request",
+        handoffStatus: "pending",
+      }),
+    };
+    const linkEvent: MessagesTimelineRow = {
+      kind: "event",
+      id: "link-event",
+      createdAt: at(4),
+      projectedItem: projected({
+        ...baseItem,
+        id: TurnItemId.make("link-1"),
+        type: "link_request",
+        reason: "Link host",
+        linkStatus: "pending",
+      }),
+    };
+    const mcpSignInEvent: MessagesTimelineRow = {
+      kind: "event",
+      id: "mcp-signin-event",
+      createdAt: at(5),
+      projectedItem: projected({
+        ...baseItem,
+        id: TurnItemId.make("signin-1"),
+        providerThreadId: ProviderThreadId.make("pt-1"),
+        type: "system_notice",
+        message: "Sign in to Linear",
+        mcpSignIn: { server: "linear" },
+      }),
+    };
+    const sentRow: MessagesTimelineRow = {
+      kind: "sent-message",
+      id: "sent-1",
+      createdAt: at(6),
+      text: "Here is an update",
+    };
+    const interruptRow: MessagesTimelineRow = {
+      kind: "event",
+      id: "interrupt-1",
+      createdAt: at(7),
+      projectedItem: projected({
+        ...baseItem,
+        id: TurnItemId.make("interrupt-item"),
+        type: "run_interrupt_result",
+        message: "Stopped",
+      }),
+    };
+
+    const rows = promachosTimelineRows([
+      secretEvent,
+      feedbackEvent,
+      handoffEvent,
+      linkEvent,
+      mcpSignInEvent,
+      sentRow,
+      interruptRow,
+    ]).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
+
+    expect(rows.map((row) => row.id)).toEqual([
+      "secret-event",
+      "feedback-event",
+      "handoff-event",
+      "link-event",
+      "mcp-signin-event",
+      "sent-1",
+      "interrupt-1",
+    ]);
+  });
+
+  it("keeps thread_created once without duplicating a resourceSummary event and its work entry", () => {
+    const now = DateTime.makeUnsafe(at(5));
+    const threadCreatedItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("tc-1"),
+      threadId: ThreadId.make("chat"),
+      runId: RunId.make("run-1"),
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: "Launched thread",
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      type: "thread_created",
+      targetThreadId: ThreadId.make("child-1"),
+      targetRunId: null,
+      targetProviderInstanceId: ProviderInstanceId.make("provider-1"),
+      targetModel: "gpt-5",
+    };
+    const projected: OrchestrationV2ProjectedTurnItem = {
+      item: threadCreatedItem,
+      position: 0,
+      visibility: "local",
+      sourceThreadId: threadCreatedItem.threadId,
+      sourceItemId: threadCreatedItem.id,
+    };
+    const summaryEvent: MessagesTimelineRow = {
+      kind: "event",
+      id: "tc-summary",
+      createdAt: at(5),
+      projectedItem: projected,
+      resourceSummary: true,
+    };
+    const duplicateWork: MessagesTimelineRow = {
+      kind: "work",
+      id: "tc-work",
+      createdAt: at(5),
+      isExpandedToolGroup: false,
+      groupedEntries: [
+        {
+          id: "tc-work-entry",
+          createdAt: at(5),
+          runId: RunId.make("run-1"),
+          label: "Launched thread",
+          tone: "info",
+          itemType: "thread_created",
+          projectedItem: projected,
+        },
+      ],
+    };
+
+    const deduped = promachosTimelineRows([duplicateWork, summaryEvent]).filter(
+      (row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX),
+    );
+    expect(deduped.map((row) => row.id)).toEqual(["tc-summary"]);
+
+    const workOnly = promachosTimelineRows([duplicateWork]).filter(
+      (row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX),
+    );
+    expect(workOnly.map((row) => row.id)).toEqual(["tc-work"]);
+  });
+
+  it("handles active, failed, and completed context-compaction rows", () => {
+    const completedRows = promachosTimelineRows([
+      {
+        kind: "context-compaction",
+        id: "compact-done",
+        createdAt: at(1),
+        label: "Context compacted",
+        title: "Context compacted after 1h idle",
+        compacted: true,
+        tokenCounts: null,
+        active: false,
+      },
+      {
+        kind: "context-compaction",
+        id: "compact-fail",
+        createdAt: at(2),
+        label: "Compaction failed",
+        tokenCounts: null,
+        active: false,
+        failed: true,
+        failure: "Timeout",
+      },
+      {
+        kind: "context-compaction",
+        id: "compact-live",
+        createdAt: at(3),
+        label: "Compacting context",
+        tokenCounts: null,
+        active: true,
+      },
+    ]).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
+
+    expect(completedRows).toEqual([
+      expect.objectContaining({
+        kind: "thinking",
+        id: `${PROMACHOS_NOTICE_ROW_PREFIX}compact-done`,
+        label: "Context compacted after 1h idle",
+      }),
+      expect.objectContaining({
+        kind: "context-compaction",
+        id: "compact-fail",
+        failed: true,
+      }),
+      expect.objectContaining({
+        kind: "thinking",
+        id: PROMACHOS_STATUS_ROW_ID,
+        label: "Compacting context",
+      }),
+    ]);
+  });
+
+  it("emits a notice for every member of a grouped subagent event", () => {
+    const now = DateTime.makeUnsafe(at(5));
+    const sub = (id: string, title: string): OrchestrationV2ProjectedTurnItem => ({
+      item: {
+        id: TurnItemId.make(id),
+        threadId: ThreadId.make("chat"),
+        runId: RunId.make("run-1"),
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "subagent",
+        subagentId: NodeId.make(id),
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId: ProviderInstanceId.make("provider-1"),
+        childThreadId: ThreadId.make(`child-${id}`),
+        prompt: "Do work",
+        result: null,
+      },
+      position: 0,
+      visibility: "local",
+      sourceThreadId: ThreadId.make("chat"),
+      sourceItemId: TurnItemId.make(id),
+    });
+    const first = sub("sub-1", "Drafter: fix build");
+    const second = sub("sub-2", "Drafter: run tests");
+    const rows = promachosTimelineRows([
+      {
+        kind: "event",
+        id: "sub-group",
+        createdAt: at(5),
+        projectedItem: first,
+        subagents: [first, second],
+      },
+    ]).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
+
+    expect(rows).toEqual([
+      expect.objectContaining({
+        kind: "thinking",
+        id: `${PROMACHOS_NOTICE_ROW_PREFIX}sub-1`,
+        label: "Drafter: fix build",
+      }),
+      expect.objectContaining({
+        kind: "thinking",
+        id: `${PROMACHOS_NOTICE_ROW_PREFIX}sub-2`,
+        label: "Drafter: run tests",
+      }),
+    ]);
+  });
+
+  it("preserves both errors and notices in order inside a mixed work row", () => {
+    const rows = promachosTimelineRows([
+      {
+        kind: "work",
+        id: "mixed-work",
+        createdAt: at(5),
+        isExpandedToolGroup: false,
+        groupedEntries: [
+          {
+            id: "err-1",
+            createdAt: at(5),
+            runId: RunId.make("run-1"),
+            label: "Provider error",
+            tone: "error",
+            itemType: "error",
+          },
+          {
+            id: "notice-1",
+            createdAt: at(6),
+            runId: RunId.make("run-1"),
+            label: "Switched provider",
+            tone: "info",
+            itemType: "handoff",
+          },
+        ],
+      },
+    ]).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
+
+    expect(rows).toEqual([
+      expect.objectContaining({
+        kind: "work",
+        id: "mixed-work",
+        groupedEntries: [expect.objectContaining({ id: "err-1" })],
+      }),
+      expect.objectContaining({
+        kind: "thinking",
+        id: `${PROMACHOS_NOTICE_ROW_PREFIX}notice-1`,
+        label: "Switched provider",
+      }),
+    ]);
+  });
+
+  it("resolves human-readable live work labels instead of raw MCP tool names", () => {
+    const entry = {
+      id: "live-secret",
+      createdAt: at(5),
+      runId: RunId.make("run-1"),
+      label: "mcp__t3-code__request_secret",
+      toolTitle: "mcp__t3-code__request_secret",
+      tone: "tool" as const,
+      itemType: "dynamic_tool" as const,
+      toolLifecycleStatus: "inProgress" as const,
+      structuredPayload: {
+        id: TurnItemId.make("dt-1"),
+        threadId: ThreadId.make("chat"),
+        runId: RunId.make("run-1"),
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "running" as const,
+        title: null,
+        startedAt: DateTime.makeUnsafe(at(5)),
+        completedAt: null,
+        updatedAt: DateTime.makeUnsafe(at(5)),
+        type: "dynamic_tool" as const,
+        toolName: "mcp__t3-code__request_secret",
+        input: { label: "API Key" },
+      },
+    };
+    const rows = promachosTimelineRows([
+      {
+        kind: "work-live",
+        id: "live-row",
+        createdAt: at(5),
+        entry,
+        groupedEntries: [entry],
+        groupId: "work-group:live-row",
+        expanded: false,
+        active: true,
+      },
+    ]);
+
+    expect(rows).toEqual([
+      expect.objectContaining({
+        kind: "thinking",
+        id: PROMACHOS_STATUS_ROW_ID,
+        label: "Asking for a secret",
+      }),
+    ]);
+  });
+
+  it("keeps thread_created visible through the real pipeline even when grouped with tool work and no final reply", () => {
+    const runId = RunId.make("run-tc");
+    const threadId = ThreadId.make("chat");
+    const t1 = DateTime.makeUnsafe(at(1));
+    const t2 = DateTime.makeUnsafe(at(2));
+    const t3 = DateTime.makeUnsafe(at(3));
+    const userItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("u-tc"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: null,
+      startedAt: t1,
+      completedAt: t1,
+      updatedAt: t1,
+      type: "user_message",
+      createdBy: "user",
+      creationSource: "web",
+      messageId: MessageId.make("msg-u-tc"),
+      inputIntent: "turn_start",
+      text: "Launch a thread",
+      attachments: [],
+    };
+    const toolItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("tool-tc"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      status: "completed",
+      title: null,
+      startedAt: t2,
+      completedAt: t2,
+      updatedAt: t2,
+      type: "dynamic_tool",
+      toolName: "mcp__t3-code__t3_thread_launch",
+      input: { title: "Child" },
+    };
+    const threadCreatedItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("created-tc"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 3,
+      status: "completed",
+      title: "Launched thread",
+      startedAt: t3,
+      completedAt: t3,
+      updatedAt: t3,
+      type: "thread_created",
+      targetThreadId: ThreadId.make("child-tc"),
+      targetRunId: null,
+      targetProviderInstanceId: ProviderInstanceId.make("provider-1"),
+      targetModel: "gpt-5",
+    };
+    const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [userItem, toolItem, threadCreatedItem].map((item, position) => ({
+        item,
+        position,
+        visibility: "local" as const,
+        sourceThreadId: item.threadId,
+        sourceItemId: item.id,
+      })),
+      optimisticMessages: [],
+    });
+    const rows = chat({
+      ...base,
+      timelineEntries,
+      latestRun: { runId, status: "interrupted", startedAt: at(1), completedAt: at(3) },
+    }).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
+
+    const keptCreated = rows.filter(
+      (row) =>
+        (row.kind === "event" && row.projectedItem.item.id === threadCreatedItem.id) ||
+        (row.kind === "work" &&
+          row.groupedEntries.some(
+            (entry) => entry.projectedItem?.item.id === threadCreatedItem.id,
+          )),
+    );
+    expect(keptCreated).toHaveLength(1);
+  });
+
+  it("keeps real projected mcpSignIn system_notice visible when grouped with tool work", () => {
+    const runId = RunId.make("run-mcp");
+    const threadId = ThreadId.make("chat");
+    const t1 = DateTime.makeUnsafe(at(1));
+    const t2 = DateTime.makeUnsafe(at(2));
+    const t3 = DateTime.makeUnsafe(at(3));
+    const userItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("u-mcp"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: null,
+      startedAt: t1,
+      completedAt: t1,
+      updatedAt: t1,
+      type: "user_message",
+      createdBy: "user",
+      creationSource: "web",
+      messageId: MessageId.make("msg-u-mcp"),
+      inputIntent: "turn_start",
+      text: "Connect Linear",
+      attachments: [],
+    };
+    const toolItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("tool-mcp"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      status: "completed",
+      title: null,
+      startedAt: t2,
+      completedAt: t2,
+      updatedAt: t2,
+      type: "dynamic_tool",
+      toolName: "mcp__linear__list_issues",
+      input: {},
+    };
+    const mcpSignInItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("signin-mcp"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: ProviderThreadId.make("pt-mcp"),
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 3,
+      status: "completed",
+      title: null,
+      startedAt: t3,
+      completedAt: t3,
+      updatedAt: t3,
+      type: "system_notice",
+      message: "Sign in to Linear",
+      mcpSignIn: { server: "linear" },
+    };
+    const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [userItem, toolItem, mcpSignInItem].map((item, position) => ({
+        item,
+        position,
+        visibility: "local" as const,
+        sourceThreadId: item.threadId,
+        sourceItemId: item.id,
+      })),
+      optimisticMessages: [],
+    });
+    const rows = chat({
+      ...base,
+      timelineEntries,
+      latestRun: { runId, status: "completed", startedAt: at(1), completedAt: at(3) },
+    }).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
+
+    expect(
+      rows.some(
+        (row) =>
+          row.kind === "work" &&
+          row.groupedEntries.some((entry) => entry.projectedItem?.item.id === mcpSignInItem.id),
+      ),
+    ).toBe(true);
+  });
+});

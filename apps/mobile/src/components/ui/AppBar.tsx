@@ -168,6 +168,9 @@ export function AppBar(props: AppBarProps) {
           headerSubtitleStyle: props.subtitleAccent
             ? { color: colors["--color-primary-text"], fontSize: 13 }
             : undefined,
+          ...(props.centerTitleContent && props.titleContent
+            ? { headerTitle: () => props.titleContent, headerTitleAlign: "center" as const }
+            : undefined),
           ...(props.matchSearchSurface
             ? { contentStyle: { backgroundColor: themeVariables["--color-sheet-solid"] } }
             : undefined),
