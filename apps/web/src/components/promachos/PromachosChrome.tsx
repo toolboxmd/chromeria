@@ -1,3 +1,4 @@
+import { cn } from "~/lib/utils";
 import { useAtomValue } from "@effect/atom-react";
 import {
   findPromachosNoticeSubagent,
@@ -159,13 +160,17 @@ function PromachosNoticeRowContent({
           className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full px-3 py-0.5 text-muted-foreground/85 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <PromachosNoticeIndicator tone={notice.tone} />
-          <span className="min-w-0 truncate">{notice.label}</span>
+          <span className={cn("min-w-0 truncate", notice.alert && "text-destructive")}>
+            {notice.label}
+          </span>
           <ChevronRightIcon aria-hidden="true" className="size-3 shrink-0 opacity-60" />
         </button>
       ) : (
         <div className="inline-flex min-w-0 max-w-full items-center gap-1.5 px-3 py-0.5">
           <PromachosNoticeIndicator tone={notice.tone} />
-          <span className="min-w-0 truncate">{notice.label}</span>
+          <span className={cn("min-w-0 truncate", notice.alert && "text-destructive")}>
+            {notice.label}
+          </span>
         </div>
       )}
     </div>

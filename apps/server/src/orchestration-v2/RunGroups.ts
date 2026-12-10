@@ -4,6 +4,7 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
+import { runGroupMembers } from "@t3tools/shared/runGroups";
 
 /**
  * Run groups: one Run N delegation starts several Colors of a
@@ -34,13 +35,6 @@ function isTerminal(status: OrchestrationV2Subagent["status"]) {
     status === "cancelled" ||
     status === "interrupted"
   );
-}
-
-export function runGroupMembers(
-  subagents: ReadonlyArray<OrchestrationV2Subagent>,
-  groupId: NodeId,
-): ReadonlyArray<OrchestrationV2Subagent> {
-  return subagents.filter((task) => task.origin === "app_owned" && task.runGroupId === groupId);
 }
 
 /**

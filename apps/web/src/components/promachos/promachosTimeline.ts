@@ -7,6 +7,7 @@ import {
   type PromachosNotice,
   type PromachosTurnItemDisposition,
 } from "@t3tools/client-runtime/promachos/items";
+import type { PromachosFailureNotice } from "@t3tools/client-runtime/promachos/jobs";
 
 import type { WorkLogEntry } from "../../session-logic";
 import {
@@ -23,7 +24,8 @@ type FoldInput = Pick<
 
 export interface PromachosTimelineOptions {
   readonly labelForLiveWork?: (entry: WorkLogEntry, active: boolean) => string;
-  readonly subagentFallbackLabel?: string;
+  /** Red lines for failed delegated tasks, placed at the time each failed. */
+  readonly failures?: ReadonlyArray<PromachosFailureNotice> | undefined;
 }
 
 /** The one status row while he works; its label names his latest live step. */
@@ -33,9 +35,10 @@ export const PROMACHOS_TYPING_ROW_ID = "promachos-typing";
 /** Centered gray lines: a time between groups, or something that happened without a message. */
 export const PROMACHOS_TIME_ROW_PREFIX = "promachos-time:";
 export const PROMACHOS_NOTICE_ROW_PREFIX = "promachos-notice:";
+const PROMACHOS_FAILURE_ROW_PREFIX = "failure:";
 
 // Fallback for legacy/synthetic work entries that carry no projected V2 item.
-const LEGACY_NOTICE_ITEM_TYPES = new Set(["handoff", "fork", "subagent", "notification"]);
+const LEGACY_NOTICE_ITEM_TYPES = new Set(["handoff", "fork"]);
 
 function workEntryPromachosDisposition(
   entry: WorkLogEntry,
@@ -79,9 +82,15 @@ export function promachosTimelineRows(
 
   const conversation: MessagesTimelineRow[] = [];
   let lastAtMs = Number.NEGATIVE_INFINITY;
+  const failures = options?.failures ?? [];
+  let nextFailure = 0;
   const push = (row: MessagesTimelineRow) => {
     const atMs = row.createdAt === null ? Number.NaN : Date.parse(row.createdAt);
     if (!Number.isNaN(atMs)) {
+      while (nextFailure < failures.length && Date.parse(failures[nextFailure]!.failedAt) <= atMs) {
+        pushFailure(failures[nextFailure]!);
+        nextFailure += 1;
+      }
       if (promachosStartsTimeGroup(lastAtMs, atMs)) {
         conversation.push({
           kind: "thinking",
@@ -93,6 +102,24 @@ export function promachosTimelineRows(
     }
     conversation.push(row);
   };
+  function pushFailure(failure: (typeof failures)[number]) {
+    const atMs = Date.parse(failure.failedAt);
+    if (promachosStartsTimeGroup(lastAtMs, atMs)) {
+      conversation.push({
+        kind: "thinking",
+        id: `${PROMACHOS_TIME_ROW_PREFIX}${PROMACHOS_FAILURE_ROW_PREFIX}${failure.key}`,
+        createdAt: failure.failedAt,
+      });
+    }
+    lastAtMs = atMs;
+    conversation.push({
+      kind: "thinking",
+      id: `${PROMACHOS_NOTICE_ROW_PREFIX}${PROMACHOS_FAILURE_ROW_PREFIX}${failure.key}`,
+      createdAt: failure.failedAt,
+      label: failure.notice.label,
+      promachosNotice: failure.notice,
+    });
+  }
 
   const pushWorkEntries = (
     base: {
@@ -127,14 +154,7 @@ export function promachosTimelineRows(
       } else if (disposition === "notice") {
         const notice: PromachosNotice | null =
           entry.projectedItem !== undefined
-            ? promachosNoticeForTurnItem(
-                entry.projectedItem.item,
-                entry.detail ??
-                  entry.label ??
-                  (entry.projectedItem.item.type === "subagent"
-                    ? (options?.subagentFallbackLabel ?? "Subagent")
-                    : undefined),
-              )
+            ? promachosNoticeForTurnItem(entry.projectedItem.item, entry.detail ?? entry.label)
             : (() => {
                 const label = cleanPromachosNoticeLabel(entry.detail ?? entry.label ?? "");
                 return label ? { label, tone: "neutral" as const } : null;
@@ -198,12 +218,7 @@ export function promachosTimelineRows(
         if (disposition === "notice") {
           const members = row.subagents ?? [row.projectedItem];
           for (const member of members) {
-            const notice = promachosNoticeForTurnItem(
-              member.item,
-              member.item.type === "subagent"
-                ? (options?.subagentFallbackLabel ?? "Subagent")
-                : undefined,
-            );
+            const notice = promachosNoticeForTurnItem(member.item);
             if (notice !== null) {
               const noticeId = row.subagents ? member.item.id : row.id;
               push({
@@ -273,6 +288,7 @@ export function promachosTimelineRows(
       }
     }
   }
+  for (; nextFailure < failures.length; nextFailure += 1) pushFailure(failures[nextFailure]!);
   if (!working && !typing) return conversation;
   return [
     ...conversation,

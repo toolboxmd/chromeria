@@ -3163,6 +3163,20 @@
   "19dd7c79d1e9f4bd": "Watching",
   "92e9afbfdc86045e": "This server's host blocks the sandbox its browser runs in. Run this once on the host, then try again:",
   "edb75d060a9d1e01": "This server's host is missing libraries its browser needs. Run this once on the host, then try again:",
+  "97f1b372c651e479": ["Pull request #", ["number"]],
+  "1c6435a435507886": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Working on ", ["count"], " thing"],
+        "other": ["Working on ", ["count"], " things"]
+      }
+    ]
+  ],
+  "93648cc5856da9f4": "needs you",
+  "16c033c5dacc151a": [["running"], " of ", ["total"], " running"],
+  "c330893fdf28e9a1": [["title"], " failed"],
   "ced6b5dc74e91b82": "Relay returned status for a different environment.",
   "283d4534fc9560c4": "Relay returned status for a different environment endpoint.",
   "5363258747067212": "Relay returned a descriptor for a different environment.",
@@ -11412,9 +11426,6 @@
       }
     ]
   ],
-  "167b72483c48fc40": "The file is unavailable.",
-  "e544353b2d8a5979": "Opening…",
-  "b7fc3c8b11777d62": ["Open ", ["name"]],
   "6c7a46304d5a10a9": ["Usage limit reached. Retry after ", ["resetTime"], "."],
   "1879b8ed43369156": "Usage limit reached.",
   "f6d3932712b66fe8": [["label"], ", tool call failed"],
@@ -11502,8 +11513,6 @@
       "c": "”"
     }
   ],
-  "cc58d74d2f63d6fc": "View device",
-  "f9e08a2beb1ea60a": "View browser",
   "91aadfc843c600de": "Verify Google account",
   "a2aaca7ff8310186": "Open chat",
   "3a02a2fef4bc8115": "Activity",
@@ -11533,6 +11542,11 @@
     }
   ],
   "e9b38212eb281365": "Compacting…",
+  "167b72483c48fc40": "The file is unavailable.",
+  "e544353b2d8a5979": "Opening…",
+  "b7fc3c8b11777d62": ["Open ", ["name"]],
+  "cc58d74d2f63d6fc": "View device",
+  "f9e08a2beb1ea60a": "View browser",
   "a78b9776c0784943": "Agent",
   "4a6f2a7f22f6edd4": "Effort",
   "2021121537d174f1": "Reasoning effort",

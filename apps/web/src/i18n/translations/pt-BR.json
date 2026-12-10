@@ -3215,6 +3215,20 @@
   "19dd7c79d1e9f4bd": "Assistindo",
   "92e9afbfdc86045e": "O host deste servidor bloqueia o sandbox em que o navegador roda. Execute isto uma vez no host e tente novamente:",
   "edb75d060a9d1e01": "Faltam no host deste servidor bibliotecas de que o navegador precisa. Execute isto uma vez no host e tente novamente:",
+  "97f1b372c651e479": ["PR #", ["number"]],
+  "1c6435a435507886": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Trabalhando em ", ["count"], " coisa"],
+        "other": ["Trabalhando em ", ["count"], " coisas"]
+      }
+    ]
+  ],
+  "93648cc5856da9f4": "precisa de você",
+  "16c033c5dacc151a": [["running"], " de ", ["total"], " em execução"],
+  "c330893fdf28e9a1": [["title"], " falhou"],
   "ced6b5dc74e91b82": "O relay retornou o status de outro ambiente.",
   "283d4534fc9560c4": "O relay retornou o status de outro endpoint de ambiente.",
   "5363258747067212": "O relay retornou um descritor de outro ambiente.",
@@ -11611,9 +11625,6 @@
       }
     ]
   ],
-  "167b72483c48fc40": "O arquivo não está disponível.",
-  "e544353b2d8a5979": "Abrindo…",
-  "b7fc3c8b11777d62": ["Abrir ", ["name"]],
   "6c7a46304d5a10a9": ["Limite de uso atingido. Tente novamente após ", ["resetTime"], "."],
   "1879b8ed43369156": "Limite de uso atingido.",
   "f6d3932712b66fe8": [["label"], ", falha na chamada de ferramenta"],
@@ -11701,8 +11712,6 @@
       "c": "”"
     }
   ],
-  "cc58d74d2f63d6fc": "Ver dispositivo",
-  "f9e08a2beb1ea60a": "Ver navegador",
   "91aadfc843c600de": "Verificar conta Google",
   "a2aaca7ff8310186": "Abrir chat",
   "3a02a2fef4bc8115": "Atividade",
@@ -11732,6 +11741,11 @@
     }
   ],
   "e9b38212eb281365": "Compactando…",
+  "167b72483c48fc40": "O arquivo não está disponível.",
+  "e544353b2d8a5979": "Abrindo…",
+  "b7fc3c8b11777d62": ["Abrir ", ["name"]],
+  "cc58d74d2f63d6fc": "Ver dispositivo",
+  "f9e08a2beb1ea60a": "Ver navegador",
   "a78b9776c0784943": "Agente",
   "4a6f2a7f22f6edd4": "Esforço",
   "2021121537d174f1": "Esforço de raciocínio",

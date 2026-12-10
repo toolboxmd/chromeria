@@ -3218,6 +3218,20 @@
   "19dd7c79d1e9f4bd": "Tittar",
   "92e9afbfdc86045e": "Värden för den här servern blockerar sandlådan som dess webbläsare körs i. Kör det här en gång på värden och försök sedan igen:",
   "edb75d060a9d1e01": "Värden för den här servern saknar bibliotek som dess webbläsare behöver. Kör det här en gång på värden och försök sedan igen:",
+  "97f1b372c651e479": ["PR #", ["number"]],
+  "1c6435a435507886": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Arbetar med ", ["count"], " sak"],
+        "other": ["Arbetar med ", ["count"], " saker"]
+      }
+    ]
+  ],
+  "93648cc5856da9f4": "behöver dig",
+  "16c033c5dacc151a": [["running"], " av ", ["total"], " körs"],
+  "c330893fdf28e9a1": [["title"], " misslyckades"],
   "ced6b5dc74e91b82": "Reläet returnerade status för en annan miljö.",
   "283d4534fc9560c4": "Reläet returnerade status för en annan miljöslutpunkt.",
   "5363258747067212": "Reläet returnerade en beskrivning för en annan miljö.",
@@ -11539,9 +11553,6 @@
       }
     ]
   ],
-  "167b72483c48fc40": "Filen är inte tillgänglig.",
-  "e544353b2d8a5979": "Öppnar…",
-  "b7fc3c8b11777d62": ["Öppna ", ["name"]],
   "6c7a46304d5a10a9": ["Användningsgränsen har nåtts. Försök igen efter ", ["resetTime"], "."],
   "1879b8ed43369156": "Användningsgränsen har nåtts.",
   "f6d3932712b66fe8": [["label"], ", verktygsanropet misslyckades"],
@@ -11629,8 +11640,6 @@
       "c": "”"
     }
   ],
-  "cc58d74d2f63d6fc": "Visa enhet",
-  "f9e08a2beb1ea60a": "Visa webbläsare",
   "91aadfc843c600de": "Verifiera Google-konto",
   "a2aaca7ff8310186": "Öppna chatt",
   "3a02a2fef4bc8115": "Aktivitet",
@@ -11660,6 +11669,11 @@
     }
   ],
   "e9b38212eb281365": "Komprimerar…",
+  "167b72483c48fc40": "Filen är inte tillgänglig.",
+  "e544353b2d8a5979": "Öppnar…",
+  "b7fc3c8b11777d62": ["Öppna ", ["name"]],
+  "cc58d74d2f63d6fc": "Visa enhet",
+  "f9e08a2beb1ea60a": "Visa webbläsare",
   "a78b9776c0784943": "Agent",
   "4a6f2a7f22f6edd4": "Ansträngning",
   "2021121537d174f1": "Resonemangsnivå",

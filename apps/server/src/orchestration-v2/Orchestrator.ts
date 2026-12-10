@@ -257,10 +257,10 @@ import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from 
 import {
   type RunGroupMember,
   runGroupMember,
-  runGroupMembers,
   runGroupWake,
   runGroupWakeDetail,
 } from "./RunGroups.ts";
+import { runGroupMembers } from "@t3tools/shared/runGroups";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { AgentBatchUnlinkState, selectedPrRemovalPlan } from "./selectedPrRemoval.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";

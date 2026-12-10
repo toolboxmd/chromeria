@@ -1569,7 +1569,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
   "newFiles": [
     "apps/server/src/mcp/RunGroups.integration.test.ts",
     "apps/server/src/orchestration-v2/RunGroups.test.ts",
-    "apps/server/src/orchestration-v2/RunGroups.ts"
+    "apps/server/src/orchestration-v2/RunGroups.ts",
+    "packages/shared/src/runGroups.ts"
   ],
   "upstreamFiles": [],
   "sharedFiles": [
@@ -1817,6 +1818,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/promachos/PromachosChat.tsx",
     "apps/web/src/components/promachos/PromachosChrome.tsx",
     "apps/web/src/components/promachos/PromachosDrafts.tsx",
+    "apps/web/src/components/promachos/PromachosLiveLine.tsx",
+    "apps/web/src/components/promachos/promachosLiveLine.browser.test.tsx",
     "apps/web/src/components/promachos/PromachosModeSwitch.tsx",
     "apps/web/src/components/promachos/PromachosNewHome.tsx",
     "apps/web/src/components/promachos/PromachosSearch.browser.test.tsx",

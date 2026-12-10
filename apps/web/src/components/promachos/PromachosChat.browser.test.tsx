@@ -116,20 +116,6 @@ it("reveals Reply and time beside his messages on hover without reserving vertic
         text: "All checks passed.",
         streaming: false,
       },
-      {
-        ...item,
-        id: TurnItemId.make("notif-1"),
-        ordinal: 4,
-        type: "notification" as const,
-        source: {
-          kind: "delegated_task" as const,
-          taskIds: [NodeId.make("task-1")],
-          childThreadId,
-        },
-        outcome: "completed" as const,
-        summary:
-          'Delegated task "Fix Promachos vertical spacing and very long delegated task title that must truncate inside the chat column" completed',
-      },
     ].map((turnItem, position) => ({
       item: turnItem,
       position,
@@ -146,6 +132,19 @@ it("reveals Reply and time beside his messages on hover without reserving vertic
   await using screen = await render(
     <MessagesTimeline
       presentation="promachos"
+      promachosFailures={[
+        {
+          key: "task-1:2026-03-17T19:12:28.000Z",
+          failedAt: "2026-03-17T19:12:28.000Z",
+          notice: {
+            label:
+              "Fix Promachos vertical spacing and very long delegated task title that must truncate inside the chat column failed",
+            tone: "failed",
+            alert: true,
+            target: { subagentId: NodeId.make("task-1"), threadId: childThreadId },
+          },
+        },
+      ]}
       timelineEntries={timelineEntries}
       onReplyToResponse={onReplyToResponse}
       isWorking={false}
@@ -246,7 +245,10 @@ it("reveals Reply and time beside his messages on hover without reserving vertic
   const noticeButton = page.elementLocator(noticeLine).getByRole("button");
   await expect.element(noticeButton).toBeVisible();
   expect(noticeButton.element().textContent).toContain("Fix Promachos vertical spacing");
-  expect(noticeButton.element().textContent).not.toContain('Delegated task "');
+  // The red failure line.
+  expect(noticeButton.element().querySelector(".text-destructive")?.textContent).toContain(
+    "Fix Promachos vertical spacing",
+  );
 
   const laneBox = noticeLine.closest<HTMLElement>(".chat-content-lane")!.getBoundingClientRect();
   const noticeBox = noticeButton.element().getBoundingClientRect();

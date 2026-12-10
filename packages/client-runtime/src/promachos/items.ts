@@ -10,7 +10,6 @@ import {
 import { statusLineFromToolItem, type StatusLineKind } from "@t3tools/shared/toolOutput";
 
 import { formatSubagentDisplayTitle } from "../state/subagentDisplay.ts";
-import { notificationChildThreadId, notificationSubagentId } from "../state/threadExecution.ts";
 import { subagentChildTarget } from "../state/threadRelationships.ts";
 
 export type PromachosTurnItemDisposition = "keep" | "notice" | "hide";
@@ -30,6 +29,8 @@ export interface PromachosNotice {
   readonly tone: PromachosNoticeTone;
   readonly target?: PromachosNoticeTarget | undefined;
   readonly voiceCallReceipt?: VoiceCallReceipt | undefined;
+  /** Red text: a failure nobody reported yet. */
+  readonly alert?: true | undefined;
 }
 
 /**
@@ -59,9 +60,11 @@ export function promachosTurnItemDisposition(
       return item.status === "failed" ? "keep" : "hide";
     case "handoff":
     case "fork":
+      return "notice";
+    // The live line shows running tasks and the red failure line failed ones; wakes stay quiet.
     case "subagent":
     case "notification":
-      return "notice";
+      return "hide";
     case "reasoning":
     case "todo_list":
     case "user_input_request":
@@ -118,58 +121,6 @@ export function promachosNoticeForTurnItem(
   fallbackLabel?: string,
 ): PromachosNotice | null {
   switch (item.type) {
-    case "notification": {
-      const label = cleanPromachosNoticeLabel(item.summary || fallbackLabel || "");
-      if (!label) return null;
-      const tone: PromachosNoticeTone =
-        item.outcome === "completed"
-          ? "completed"
-          : item.outcome === "failed"
-            ? "failed"
-            : item.outcome === "cancelled"
-              ? "warning"
-              : "neutral";
-      // Multi-task Run group / aggregate notices must not link to one arbitrary member.
-      if (item.source.kind === "delegated_task" && item.source.taskIds.length > 1) {
-        return { label, tone };
-      }
-      const childThreadId = notificationChildThreadId(item.source);
-      const subagentId = notificationSubagentId(item.source);
-      const taskIds =
-        item.source.kind === "delegated_task" && item.source.taskIds.length === 1
-          ? item.source.taskIds
-          : undefined;
-      const target: PromachosNoticeTarget | undefined =
-        childThreadId !== undefined || subagentId !== undefined || taskIds !== undefined
-          ? {
-              ...(childThreadId !== undefined ? { threadId: childThreadId } : {}),
-              ...(subagentId !== undefined ? { subagentId } : {}),
-              ...(taskIds !== undefined ? { taskIds } : {}),
-            }
-          : undefined;
-      return target === undefined ? { label, tone } : { label, tone, target };
-    }
-    case "subagent": {
-      const label = cleanPromachosNoticeLabel(item.title || fallbackLabel || "");
-      if (!label) return null;
-      const tone: PromachosNoticeTone =
-        item.status === "completed"
-          ? "completed"
-          : item.status === "failed"
-            ? "failed"
-            : item.status === "interrupted" || item.status === "cancelled"
-              ? "warning"
-              : item.status === "pending" || item.status === "running" || item.status === "waiting"
-                ? "running"
-                : "neutral";
-      const child = subagentChildTarget(item);
-      const target: PromachosNoticeTarget = {
-        ...(child !== null ? { threadId: child.threadId, environmentId: child.environmentId } : {}),
-        subagentId: item.subagentId,
-        ...(item.remoteChild !== undefined ? { remoteChild: item.remoteChild } : {}),
-      };
-      return { label, tone, target };
-    }
     case "system_notice": {
       if (item.voiceCallReceipt !== undefined) {
         const title = item.voiceCallReceipt.title.trim() || "Voice chat";
@@ -265,7 +216,7 @@ export function isPromachosNoticeEqual(
 ): boolean {
   if (a === b) return true;
   if (a === undefined || b === undefined) return false;
-  if (a.label !== b.label || a.tone !== b.tone) return false;
+  if (a.label !== b.label || a.tone !== b.tone || a.alert !== b.alert) return false;
   if (a.voiceCallReceipt !== b.voiceCallReceipt) {
     if (
       a.voiceCallReceipt === undefined ||

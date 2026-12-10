@@ -74,6 +74,7 @@ import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
 import { KeyboardController } from "react-native-keyboard-controller";
 import { useViewabilityAmount, type LegendListRef } from "@legendapp/list/react-native";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { promachosFailureNotices } from "@t3tools/client-runtime/promachos/jobs";
 import type { HandoffEndpoints } from "@t3tools/client-runtime/handoff";
 import {
   IDLE_COMPACTING_LABELS,
@@ -432,6 +433,7 @@ import {
   promachosRunIds,
   promachosWorkGroupIds,
 } from "../promachos/promachosFeed";
+import { usePromachosThreadStructure } from "../promachos/promachosThread";
 import { PromachosVoiceReceiptRow } from "../promachos/voice/PromachosVoiceReceiptRow";
 import {
   PromachosLine,
@@ -3468,6 +3470,7 @@ function useThreadFeedPresentation(
   const locale = useLocale();
   // Fork: a Promachos chat opens every turn, so his interim replies show as bubbles too.
   const promachos = use(PromachosChatContext);
+  const promachosThread = usePromachosThreadStructure(props.detailRef, promachos);
   const rows = foldKeepWarmPings(
     appendPendingThreadMessages(
       deriveThreadFeedPresentation(
@@ -3497,7 +3500,12 @@ function useThreadFeedPresentation(
     ),
     messages,
   );
-  return promachos ? promachosFeedRows(rows) : rows;
+  return promachos
+    ? promachosFeedRows(
+        rows,
+        promachosThread === null ? [] : promachosFailureNotices(promachosThread, messages),
+      )
+    : rows;
 }
 
 type DisclosureLayout = {

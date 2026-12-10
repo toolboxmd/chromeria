@@ -14,7 +14,7 @@ import {
 import * as Effect from "effect/Effect";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
-import { runGroupMembers } from "../orchestration-v2/RunGroups.ts";
+import { runGroupMembers } from "@t3tools/shared/runGroups";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
