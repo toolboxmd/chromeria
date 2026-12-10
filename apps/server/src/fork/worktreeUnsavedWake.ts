@@ -5,6 +5,7 @@ import {
   CommandId,
   MessageId,
   NodeId,
+  type OrchestrationV2ThreadShell,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
@@ -32,6 +33,7 @@ export const WorktreeUnsavedWakeRecord = Schema.Struct({
   wakeCount: Schema.Number,
   lastWakeAtMs: Schema.Number,
   escalatedAtMs: Schema.NullOr(Schema.Number),
+  cycle: Schema.Number.pipe(Schema.withDecodingDefault(Effect.succeed(1))),
 });
 export type WorktreeUnsavedWakeRecord = typeof WorktreeUnsavedWakeRecord.Type;
 
@@ -138,8 +140,8 @@ const computeUnsavedFilesFingerprint = Effect.fn("WorktreeUnsavedWake.fingerprin
       return;
     }
     count++;
-    const normalizedRel = rel.replaceAll("\\", "/").replace(/\/+$/, "");
-    const fullPath = root + "/" + normalizedRel;
+    const normalizedRel = rel.replace(/\/+$/, "");
+    const fullPath = `${root}/${normalizedRel}`;
     let stat: Awaited<ReturnType<typeof NodeFSP.lstat>>;
     try {
       stat = await NodeFSP.lstat(fullPath);
@@ -207,6 +209,10 @@ export interface HandleUnsavedWorktreeWakeInput {
   readonly paths: ReadonlyArray<string>;
   readonly targets: ReadonlyArray<FingerprintEntry>;
   readonly now: DateTime.Utc;
+  readonly verifyIdleForDispatch: Effect.Effect<Pick<
+    OrchestrationV2ThreadShell,
+    "latestRunId" | "updatedAt" | "providerInstanceId" | "settledOverride" | "settledAt"
+  > | null>;
   readonly engine: Orchestrator.OrchestratorV2["Service"];
   readonly eventSink: EventSink.EventSinkV2["Service"];
   readonly ids: IdAllocator.IdAllocatorV2["Service"];
@@ -232,6 +238,7 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
     paths,
     targets,
     now,
+    verifyIdleForDispatch,
     engine,
     eventSink,
     ids,
@@ -250,6 +257,7 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
       wakeCount: 0,
       lastWakeAtMs: nowMs,
       escalatedAtMs: null,
+      cycle: prior.cycle + 1,
     };
     return { outcome: "files_changed", dirty: true };
   }
@@ -262,7 +270,11 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
       return { outcome: "rate_limited", dirty: false };
     }
     if (prior.wakeCount >= UNSAVED_WAKE_MAX_ATTEMPTS) {
-      const key = `storage-cleanup-unsaved-escalate:${threadId}:${fp.fingerprint.slice(0, 12)}`;
+      const idleShell = yield* verifyIdleForDispatch;
+      if (idleShell === null) {
+        return { outcome: "dispatch_skipped", dirty: false };
+      }
+      const key = `storage-cleanup-unsaved-escalate:${threadId}:c${prior.cycle}:${fp.fingerprint.slice(0, 12)}`;
       const commandId = CommandId.make(key);
       const requestId = RuntimeRequestId.make(`request:${key}`);
       const nodeId = NodeId.make(`node:${key}`);
@@ -374,6 +386,17 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
       if (!written) {
         return { outcome: "dispatch_skipped", dirty: false };
       }
+      // Surface the pending user-input request in Active if the thread was settled.
+      if (idleShell.settledOverride === "settled" || idleShell.settledAt !== null) {
+        yield* engine
+          .dispatch({
+            type: "thread.unsettle",
+            commandId: CommandId.make(`unsettle:${key}`),
+            threadId,
+            reason: "user",
+          })
+          .pipe(Effect.ignore);
+      }
       state[worktreeKey] = {
         ...prior,
         escalatedAtMs: nowMs,
@@ -382,8 +405,13 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
     }
   }
 
+  const idleShell = yield* verifyIdleForDispatch;
+  if (idleShell === null) {
+    return { outcome: "dispatch_skipped", dirty: false };
+  }
+  const cycle = prior !== undefined && prior.threadId === threadId ? prior.cycle : 1;
   const nextWake = prior !== undefined && prior.threadId === threadId ? prior.wakeCount + 1 : 1;
-  const key = `storage-cleanup-unsaved-wake:${threadId}:${nextWake}:${fp.fingerprint.slice(0, 12)}`;
+  const key = `storage-cleanup-unsaved-wake:${threadId}:c${cycle}:${nextWake}:${fp.fingerprint.slice(0, 12)}`;
   const text = buildUnsavedWakeMessage(worktreePath, paths);
   const dispatched = yield* engine
     .dispatch({
@@ -394,6 +422,13 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
       text,
       attachments: [],
       dispatchMode: { type: "start_immediately" },
+      idleAdmission: {
+        mode: "storageCleanup",
+        latestRunId: idleShell.latestRunId,
+        updatedAt: DateTime.toEpochMillis(idleShell.updatedAt),
+        providerInstanceId: idleShell.providerInstanceId,
+        enabledAt: DateTime.formatIso(now),
+      },
       createdBy: "agent",
       creationSource: "server",
     })
@@ -416,6 +451,7 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
     wakeCount: nextWake,
     lastWakeAtMs: nowMs,
     escalatedAtMs: null,
+    cycle,
   };
   return { outcome: "woke", dirty: true };
 });

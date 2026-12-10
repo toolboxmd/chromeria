@@ -5056,7 +5056,7 @@ export type OrchestrationV2ServerCommand =
       readonly purposeDelegatedTaskId?: NodeId;
       /** Server-only idle-mode compare-and-start identity, absent from the wire schema. */
       readonly idleAdmission?: {
-        readonly mode: "wight" | "keepWarm";
+        readonly mode: "wight" | "keepWarm" | "storageCleanup";
         readonly latestRunId: RunId | null;
         readonly updatedAt: number;
         readonly providerInstanceId: ProviderInstanceId;

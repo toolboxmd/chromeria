@@ -3693,4 +3693,63 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
       }),
     ),
   );
+
+  it.effect(
+    "continues an age-triggered wake cycle in a local-only repo and unsettles a settled thread on escalation",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-06-10T12:00:00.000Z"));
+          const { service, fs, repo, worktree, setThreads, dispatchedCommands, writtenEvents } =
+            yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 8,
+            });
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n");
+          yield* fs.makeDirectory(`${worktree}/_work`, { recursive: true });
+          yield* fs.writeFileString(`${worktree}/_work/out.jsonl`, "row1\n");
+
+          // Sweep 1: age-eligible -> Wake #1
+          yield* service.runNow;
+          expect(dispatchedCommands).toHaveLength(1);
+
+          // Simulate Wake #1 refreshing thread activity and later settling the thread (now not age-due).
+          const recent = DateTime.makeUnsafe("2026-06-10T12:05:00.000Z");
+          setThreads([
+            shell({
+              branch: "feature",
+              worktreePath: worktree,
+              updatedAt: recent,
+              latestRunCompletedAt: recent,
+              settledOverride: "settled",
+              settledAt: recent,
+            }),
+          ]);
+
+          // Sweeps 2 & 3 (+24h each): continue wake cycle even while not age-due in a local-only repo.
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(
+            2,
+          );
+
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(
+            3,
+          );
+
+          // Sweep 4 (+24h): escalates to user_input and unsettles the settled thread.
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(
+            3,
+          );
+          expect(writtenEvents.some((event) => event.type === "runtime-request.updated")).toBe(
+            true,
+          );
+          expect(dispatchedCommands.some((cmd) => cmd.type === "thread.unsettle")).toBe(true);
+        }),
+      ),
+  );
 });

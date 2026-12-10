@@ -25,6 +25,9 @@ describe("regenerableIgnoredPaths", () => {
     // Directory-only built-in pattern must not exempt a regular file with the same name.
     expect(isRegenerableIgnoredPath("build")).toBe(false);
     expect(isRegenerableIgnoredPath("dist")).toBe(false);
+    // Literal backslash in a POSIX filename is not a directory separator.
+    expect(isRegenerableIgnoredPath("build\\notes.txt")).toBe(false);
+    expect(isRegenerableIgnoredPath("node_modules\\keep.txt")).toBe(false);
   });
 
   it("supports custom project patterns with anchoring, globs, and Windows separators", () => {

@@ -49,6 +49,7 @@ import * as ServerConfig from "./config.ts";
 import {
   compileRegenerablePatterns,
   formatIgnoredFilesReason,
+  inspectIgnoredDirectoryPruned,
   matchesCompiledRegenerablePath,
   mayContainRegenerableChild,
 } from "./fork/regenerableIgnoredPaths.ts";
@@ -1012,13 +1013,13 @@ const make = Effect.gen(function* () {
       maxOutputBytes: 64 * 1024,
       appendTruncationMarker: true,
     });
-    const statusDigest = NodeCrypto.createHash("sha256").update(status.stdout).digest("hex");
+    const statusHash = NodeCrypto.createHash("sha256").update(status.stdout);
     if (status.stdoutTruncated) {
       return {
         reason: "local changes exceed the inspection limit",
         paths: [] as ReadonlyArray<string>,
         complete: false,
-        statusDigest,
+        statusDigest: statusHash.digest("hex"),
       };
     }
     const records = status.stdout.split("\0").filter(Boolean);
@@ -1030,7 +1031,23 @@ const make = Effect.gen(function* () {
       uncommittedPaths.push(filePath);
       if (/^[RC]|^.[RC]/.test(record)) i++;
     }
+    if (uncommittedPaths.length > 0) {
+      // Include staged index blob hashes so partial-staging edits (`MM`) change the fingerprint.
+      const staged = yield* git
+        .execute({
+          operation: "StorageCleanup.stagedChanges",
+          cwd,
+          args: ["diff", "--cached", "--raw", "-z"],
+          maxOutputBytes: 64 * 1024,
+          appendTruncationMarker: true,
+        })
+        .pipe(Effect.orElseSucceed(() => ({ stdout: "", stdoutTruncated: false })));
+      statusHash.update("\0staged\0").update(staged.stdout);
+    }
+    const statusDigest = statusHash.digest("hex");
     const hidden = yield* hiddenTrackedChange(cwd);
+    const hiddenPathMatch = hidden?.match(/^has hidden tracked changes \((.+)\)$/);
+    const hiddenPaths = hiddenPathMatch?.[1] ? [hiddenPathMatch[1]] : [];
     const ignoredPaths: string[] = [];
     let complete = true;
     if (rules.worktreeKeepWhen === "any-local-files") {
@@ -1058,36 +1075,12 @@ const make = Effect.gen(function* () {
           if (entry === "") continue;
           if (matchesCompiledRegenerablePath(entry, patterns)) continue;
           if (entry.endsWith("/") && mayContainRegenerableChild(entry, patterns)) {
-            const nested = yield* git.execute({
-              operation: "StorageCleanup.ignoredFiles",
-              cwd,
-              args: ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", entry],
-              maxOutputBytes: 64 * 1024,
-              appendTruncationMarker: true,
-            });
-            if (nested.stdoutTruncated) {
-              complete = false;
-              if (!seenIgnored.has(entry)) {
-                seenIgnored.add(entry);
-                ignoredPaths.push(entry);
-              }
-            } else {
-              const allChildren = nested.stdout.split("\0").filter(Boolean);
-              const nonRegenerableChildren = allChildren.filter(
-                (child) => !matchesCompiledRegenerablePath(child, patterns),
-              );
-              if (nonRegenerableChildren.length === 0) {
-                continue;
-              }
-              const toReport =
-                nonRegenerableChildren.length === allChildren.length
-                  ? [entry]
-                  : nonRegenerableChildren;
-              for (const item of toReport) {
-                if (!seenIgnored.has(item)) {
-                  seenIgnored.add(item);
-                  ignoredPaths.push(item);
-                }
+            const pruned = yield* inspectIgnoredDirectoryPruned(cwd, entry, patterns);
+            if (!pruned.complete) complete = false;
+            for (const item of pruned.paths) {
+              if (!seenIgnored.has(item)) {
+                seenIgnored.add(item);
+                ignoredPaths.push(item);
               }
             }
             continue;
@@ -1112,7 +1105,7 @@ const make = Effect.gen(function* () {
             : formatIgnoredFilesReason(ignoredPaths);
     return {
       reason,
-      paths: [...uncommittedPaths, ...ignoredPaths],
+      paths: [...uncommittedPaths, ...hiddenPaths, ...ignoredPaths],
       complete,
       statusDigest,
     };
@@ -1663,7 +1656,8 @@ const make = Effect.gen(function* () {
         LIMIT 1
       `.pipe(
         NodeSqliteClient.readOnly,
-        Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly present: number }>),
+        // Fail closed so a SQL error never causes a wake on a potentially running thread.
+        Effect.orElseSucceed(() => [{ present: 1 }] as ReadonlyArray<{ readonly present: number }>),
       );
       return rows.length > 0;
     });
@@ -1682,20 +1676,23 @@ const make = Effect.gen(function* () {
         return;
       }
       if (!input.complete || input.paths.length === 0) return;
-      const blocked = yield* input.checkBlocked;
-      if (blocked !== null) return;
-      const latest = yield* projections
-        .getThreadShell(input.thread.id)
-        .pipe(Effect.orElseSucceed(() => null));
-      if (
-        latest === null ||
-        latest.archivedAt !== null ||
-        latest.pendingRuntimeRequest !== null ||
-        !storageCleanupThreadIdle(latest, now, serverSettings) ||
-        (yield* hasLiveRuns(input.thread.id))
-      ) {
-        return;
-      }
+      const verifyIdleForDispatch = Effect.gen(function* () {
+        const blocked = yield* input.checkBlocked;
+        if (blocked !== null) return null;
+        const latest = yield* projections
+          .getThreadShell(input.thread.id)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (
+          latest === null ||
+          latest.archivedAt !== null ||
+          latest.pendingRuntimeRequest !== null ||
+          !storageCleanupThreadIdle(latest, now, serverSettings) ||
+          (yield* hasLiveRuns(input.thread.id))
+        ) {
+          return null;
+        }
+        return latest;
+      });
       const result = yield* handleUnsavedWorktreeWake({
         state: wakeState,
         worktreeKey: input.worktreeKey,
@@ -1704,6 +1701,7 @@ const make = Effect.gen(function* () {
         paths: input.paths,
         targets: input.targets,
         now: DateTime.makeUnsafe(now),
+        verifyIdleForDispatch,
         engine,
         eventSink,
         ids,
@@ -2149,10 +2147,82 @@ const make = Effect.gen(function* () {
           return keep("repository or branch changed");
         });
         if (changed !== false && !detached) return yield* keepChanged;
+        const continueUnsavedWakeIfActive = Effect.gen(function* () {
+          if (!continuingUnsavedWake) return;
+          if (taskFolder !== null) {
+            const multiple = taskFolder.repositories.length > 1;
+            const targets: FingerprintEntry[] = [];
+            const aggregatedPaths: string[] = [];
+            let allComplete = true;
+            for (const checkout of taskFolder.repositories) {
+              if (!(yield* fs.exists(checkout.worktreePath))) continue;
+              const nestedCheckouts = new Set(
+                taskFolder.repositories
+                  .filter((nested) => inside(checkout.worktreePath, nested.worktreePath))
+                  .map((nested) =>
+                    path
+                      .relative(checkout.worktreePath, nested.worktreePath)
+                      .split(path.sep)
+                      .join("/"),
+                  ),
+              );
+              const changes = yield* inspectLocalChanges(
+                checkout.worktreePath,
+                settings,
+                nestedCheckouts,
+              );
+              if (changes === null) continue;
+              if (!changes.complete) allComplete = false;
+              targets.push({
+                worktreePath: checkout.worktreePath,
+                paths: changes.paths,
+                statusDigest: changes.statusDigest,
+              });
+              const relCheckout = multiple
+                ? path.relative(taskFolder.root, checkout.worktreePath).split(path.sep).join("/")
+                : "";
+              for (const item of changes.paths) {
+                aggregatedPaths.push(relCheckout ? `${relCheckout}/${item}` : item);
+              }
+            }
+            if (targets.length === 0) {
+              clearWake(worktreeKey);
+            } else {
+              yield* maybeWakeForUnsaved({
+                worktreeKey,
+                worktreePath,
+                thread,
+                deleted,
+                checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
+                targets,
+                paths: aggregatedPaths,
+                complete: allComplete,
+              });
+            }
+            return;
+          }
+          const changes = yield* inspectLocalChanges(worktreePath, settings);
+          if (changes === null) {
+            clearWake(worktreeKey);
+          } else {
+            yield* maybeWakeForUnsaved({
+              worktreeKey,
+              worktreePath,
+              thread,
+              deleted,
+              checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
+              targets: [{ worktreePath, paths: changes.paths, statusDigest: changes.statusDigest }],
+              paths: changes.paths,
+              complete: changes.complete,
+            });
+          }
+        });
         const keepNotDue = (reason: string) =>
-          detached ? keepChanged : Effect.sync(() => keep(reason));
+          detached
+            ? keepChanged
+            : continueUnsavedWakeIfActive.pipe(Effect.andThen(Effect.sync(() => keep(reason))));
         const head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
-        if (!eligible) {
+        if (!eligible && (unchangedApplies || settings.worktreeOnMerge)) {
           const repositoryCwd = path.resolve(project.workspaceRoot);
           const remotes = yield* git.execute({
             operation: "StorageCleanup.listRemotes",
@@ -2357,25 +2427,6 @@ const make = Effect.gen(function* () {
             );
         }
         if (!eligible) {
-          if (continuingUnsavedWake && taskFolder === null) {
-            const changes = yield* inspectLocalChanges(worktreePath, settings);
-            if (changes === null) {
-              clearWake(worktreeKey);
-            } else {
-              yield* maybeWakeForUnsaved({
-                worktreeKey,
-                worktreePath,
-                thread,
-                deleted,
-                checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
-                targets: [
-                  { worktreePath, paths: changes.paths, statusDigest: changes.statusDigest },
-                ],
-                paths: changes.paths,
-                complete: changes.complete,
-              });
-            }
-          }
           return yield* keepNotDue(notDueReason);
         }
         const mergedHead = detached ? head.commitSha : undefined;

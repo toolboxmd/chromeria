@@ -15,7 +15,10 @@ export class AdmissionHooks extends Context.Reference<{
   readonly permits: (command: IdleCommand) => Effect.Effect<boolean>;
 }>("t3/wight/AdmissionHooks", {
   defaultValue: () => ({
-    permits: (command) => Effect.succeed(command.idleAdmission === undefined),
+    permits: (command) =>
+      Effect.succeed(
+        command.idleAdmission === undefined || command.idleAdmission.mode === "storageCleanup",
+      ),
   }),
 }) {}
 
@@ -28,7 +31,7 @@ export const layer = Layer.effect(
       permits: Effect.fn("IdleMode.permits")(
         function* (command: IdleCommand) {
           const admission = command.idleAdmission;
-          if (admission === undefined) return true;
+          if (admission === undefined || admission.mode === "storageCleanup") return true;
           const current = yield* settings.getSettings;
           const active = current.threadIdleModes[command.threadId];
           const provider = (yield* registry.getProviders).find(

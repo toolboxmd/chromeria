@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFSP from "node:fs/promises";
+import * as Effect from "effect/Effect";
+
 /**
  * Built-in git-ignored paths that are regenerable build/dependency outputs and
  * therefore safe for worktree cleanup to remove under `any-local-files`.
@@ -58,7 +62,8 @@ function globToRegexSource(glob: string): string {
 }
 
 function normalizeEntry(entry: string): string {
-  return entry.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+  // Git always emits POSIX `/` separators; backslashes in entries are literal filename characters.
+  return entry.replace(/^(?:\.\/)+/, "");
 }
 
 function compileOne(rawPattern: string): CompiledPattern | null {
@@ -131,6 +136,79 @@ export function mayContainRegenerableChild(
   }
   return false;
 }
+
+const MAX_PRUNED_WALK_ENTRIES = 5_000;
+const MAX_PRUNED_WALK_DEPTH = 16;
+
+/**
+ * Walks an ignored directory while pruning regenerable subtrees immediately so
+ * huge caches (like nested `node_modules/`) do not overflow inspection limits.
+ */
+export const inspectIgnoredDirectoryPruned = Effect.fn(
+  "RegenerableIgnoredPaths.inspectIgnoredDirectoryPruned",
+)(function* (worktreePath: string, dirEntry: string, patterns: ReadonlyArray<CompiledPattern>) {
+  const normalizedDir = normalizeEntry(dirEntry);
+  const nonRegenerable: string[] = [];
+  let sawRegenerable = false;
+  let visited = 0;
+  let complete = true;
+
+  const walk = async (relDir: string, depth: number): Promise<void> => {
+    if (!complete) return;
+    if (depth > MAX_PRUNED_WALK_DEPTH || visited >= MAX_PRUNED_WALK_ENTRIES) {
+      complete = false;
+      return;
+    }
+    const fullDir = `${worktreePath}/${relDir.replace(/\/+$/, "")}`;
+    let dirents: Array<import("node:fs").Dirent>;
+    try {
+      dirents = await NodeFSP.readdir(fullDir, { withFileTypes: true });
+    } catch {
+      complete = false;
+      return;
+    }
+    dirents.sort((a, b) => a.name.localeCompare(b.name));
+    for (const dirent of dirents) {
+      if (!complete) return;
+      visited++;
+      if (visited > MAX_PRUNED_WALK_ENTRIES) {
+        complete = false;
+        return;
+      }
+      const childRel = dirent.isDirectory()
+        ? `${relDir}${dirent.name}/`
+        : `${relDir}${dirent.name}`;
+      if (matchesCompiledRegenerablePath(childRel, patterns)) {
+        sawRegenerable = true;
+        continue;
+      }
+      if (dirent.isDirectory()) {
+        await walk(childRel, depth + 1);
+      } else {
+        nonRegenerable.push(childRel);
+      }
+    }
+  };
+
+  yield* Effect.tryPromise({
+    try: () => walk(normalizedDir, 0),
+    catch: () => {
+      complete = false;
+    },
+  }).pipe(Effect.ignore);
+
+  if (nonRegenerable.length === 0 && complete) {
+    return { paths: [] as ReadonlyArray<string>, complete: true };
+  }
+  // Keep the collapsed directory name when nothing inside was regenerable.
+  if (!sawRegenerable) {
+    return { paths: [normalizedDir] as ReadonlyArray<string>, complete };
+  }
+  return {
+    paths: (nonRegenerable.length > 0 ? nonRegenerable : [normalizedDir]) as ReadonlyArray<string>,
+    complete,
+  };
+});
 
 export function formatIgnoredFilesReason(paths: ReadonlyArray<string>): string {
   const first = paths[0] ?? "unknown";
