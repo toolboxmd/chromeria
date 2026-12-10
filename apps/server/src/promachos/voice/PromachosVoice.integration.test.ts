@@ -4978,6 +4978,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         // 13. Round 9 #3: outage speech (freshContextOrdinal: null) on a thread with NO manual
         // /clear (minOrdinal === 0) MUST still be included in forProvider.
         let failNoClearOutage = false;
+        let failNoClearCheckpoint = false;
         const hNoClearOutage = yield* makeHarness({
           wrapVoiceStore: (base) => ({
             ...base,
@@ -4991,6 +4992,17 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
                 );
               }
               return base.getThreadContextPosition(tid, maxOrdinal);
+            },
+            checkpointEntries: (input) => {
+              if (failNoClearCheckpoint) {
+                return Effect.fail(
+                  new PromachosVoiceStore.PromachosVoiceStoreError({
+                    operation: "checkpointEntries",
+                    cause: new Error("SQLITE_BUSY: no-clear checkpoint outage"),
+                  }),
+                );
+              }
+              return base.checkpointEntries(input);
             },
           }),
         });
@@ -5013,7 +5025,9 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         yield* Deferred.await(connNoClearOutage.setupDeferred);
         yield* takeMatchingFrame(clientNoClearOutage.jsonFrames, (frame) => frame.type === "ready");
 
+        // Outcome A: position read fails + checkpoint succeeds -> reports saved without confirmation.
         failNoClearOutage = true;
+        failNoClearCheckpoint = false;
         yield* connNoClearOutage.sendJson({
           serverContent: {
             inputTranscription: { text: "OUTAGE_SPEECH_NO_CLEAR", finished: true },
@@ -5036,7 +5050,48 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
               frame.text.includes("OUTAGE_SPEECH_NO_CLEAR"),
           ),
         );
+        const savedOutageErr = noClearOutageFrames.find(
+          (frame) => frame.type === "error" && frame.code === "transcript_persistence_failed",
+        );
+        assert.equal(
+          savedOutageErr?.message,
+          "Transcript entry saved without context boundary confirmation.",
+        );
+
+        // Outcome B: position read fails + checkpoint fails -> reports pending in memory, never saved.
+        failNoClearCheckpoint = true;
+        yield* connNoClearOutage.sendJson({
+          serverContent: {
+            inputTranscription: { text: "OUTAGE_SPEECH_PENDING_IN_MEMORY", finished: true },
+          },
+        });
+        const pendingOutageFrames: Array<Record<string, unknown>> = [];
+        for (;;) {
+          const frame = yield* Queue.take(clientNoClearOutage.jsonFrames);
+          pendingOutageFrames.push(frame);
+          if (frame.type === "error" && frame.code === "transcript_persistence_failed") {
+            break;
+          }
+        }
+        assert.isFalse(
+          pendingOutageFrames.some(
+            (frame) =>
+              frame.type === "transcript" &&
+              frame.final === true &&
+              typeof frame.text === "string" &&
+              frame.text.includes("OUTAGE_SPEECH_PENDING_IN_MEMORY"),
+          ),
+        );
+        const pendingOutageErr = pendingOutageFrames.find(
+          (frame) => frame.type === "error" && frame.code === "transcript_persistence_failed",
+        );
+        assert.equal(
+          pendingOutageErr?.message,
+          "Transcript entry could not be persisted yet; still pending in memory.",
+        );
+
         failNoClearOutage = false;
+        failNoClearCheckpoint = false;
         yield* clientNoClearOutage.sendJson({ type: "hangup" });
         yield* Deferred.await(clientNoClearOutage.closed);
 
@@ -5047,9 +5102,11 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
             callId: startNoClearOutage.callId,
           },
         );
-        assert.equal(noClearOutageTranscript.entries.length, 1);
+        assert.equal(noClearOutageTranscript.entries.length, 2);
         assert.equal(noClearOutageTranscript.entries[0]!.text, "OUTAGE_SPEECH_NO_CLEAR");
         assert.isNull(noClearOutageTranscript.entries[0]!.freshContextOrdinal);
+        assert.equal(noClearOutageTranscript.entries[1]!.text, "OUTAGE_SPEECH_PENDING_IN_MEMORY");
+        assert.isNull(noClearOutageTranscript.entries[1]!.freshContextOrdinal);
 
         const noClearOutageProviderCtx = yield* PromachosVoiceStore.forProvider(
           Option.some(hNoClearOutage.voiceStore),
@@ -5061,6 +5118,10 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         );
         assert.deepEqual(noClearOutageProviderCtx.callIds, [startNoClearOutage.callId]);
         assert.include(noClearOutageProviderCtx.entries[0]!.text, "OUTAGE_SPEECH_NO_CLEAR");
+        assert.include(
+          noClearOutageProviderCtx.entries[0]!.text,
+          "OUTAGE_SPEECH_PENDING_IN_MEMORY",
+        );
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });

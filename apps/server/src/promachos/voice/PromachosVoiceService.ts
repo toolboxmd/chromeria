@@ -1271,12 +1271,13 @@ const make = Effect.gen(function* () {
             timestamp: nowIso,
             freshContextOrdinal: null,
           });
-          yield* checkpoint(true);
+          const persisted = yield* checkpoint(true);
           yield* sendFrame({
             type: "error",
             code: "transcript_persistence_failed",
-            message:
-              "Could not resolve thread context position for voice transcript utterance; saved to transcript without context boundary confirmation.",
+            message: persisted
+              ? "Transcript entry saved without context boundary confirmation."
+              : "Transcript entry could not be persisted yet; still pending in memory.",
             fatal: false,
           });
         });
