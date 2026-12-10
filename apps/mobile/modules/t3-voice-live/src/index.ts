@@ -1,0 +1,73 @@
+import { requireOptionalNativeModule } from "expo";
+
+export interface T3VoiceLiveSubscription {
+  remove(): void;
+}
+
+export interface T3VoiceLiveStartOptions {
+  readonly inputSampleRate?: number;
+  readonly outputSampleRate?: number;
+  readonly playbackRate?: number;
+  readonly muted?: boolean;
+}
+
+export interface T3VoiceLiveStartResult {
+  readonly aecEnabled: boolean;
+  readonly inputSampleRate: number;
+  readonly outputSampleRate: number;
+}
+
+export interface T3VoiceLiveAudioChunkEvent {
+  readonly pcmBase64: string;
+  readonly rms: number;
+}
+
+export interface T3VoiceLiveMeterEvent {
+  readonly inputLevel: number;
+  readonly outputLevel: number;
+}
+
+export interface T3VoiceLiveRouteChangeEvent {
+  readonly reason: string;
+}
+
+export interface T3VoiceLiveInterruptionEvent {
+  readonly kind: "began" | "ended";
+  readonly shouldResume: boolean;
+}
+
+export interface T3VoiceLiveErrorEvent {
+  readonly code: string;
+  readonly message: string;
+}
+
+export interface T3VoiceLiveEventMap {
+  onAudioChunk: (event: T3VoiceLiveAudioChunkEvent) => void;
+  onMeter: (event: T3VoiceLiveMeterEvent) => void;
+  onRouteChange: (event: T3VoiceLiveRouteChangeEvent) => void;
+  onInterruption: (event: T3VoiceLiveInterruptionEvent) => void;
+  onError: (event: T3VoiceLiveErrorEvent) => void;
+}
+
+export interface T3VoiceLiveNativeModule {
+  start(options?: T3VoiceLiveStartOptions): Promise<T3VoiceLiveStartResult>;
+  stop(): Promise<void>;
+  enqueuePlayback(pcmBase64: string): void;
+  flushPlayback(): void;
+  setPlaybackRate(rate: number): void;
+  setMuted(muted: boolean): void;
+  addListener<K extends keyof T3VoiceLiveEventMap>(
+    eventName: K,
+    listener: T3VoiceLiveEventMap[K],
+  ): T3VoiceLiveSubscription;
+}
+
+const nativeModule = requireOptionalNativeModule<T3VoiceLiveNativeModule>("T3VoiceLive");
+
+export function isT3VoiceLiveAvailable(): boolean {
+  return nativeModule !== null;
+}
+
+export function getT3VoiceLiveModule(): T3VoiceLiveNativeModule | null {
+  return nativeModule;
+}

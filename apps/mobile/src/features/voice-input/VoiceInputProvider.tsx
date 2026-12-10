@@ -32,7 +32,10 @@ import { makePermissionStatusAtom } from "../../lib/permissionStatusAtom";
 import {
   acquireAudioSession,
   activateAudioSession,
+  isAudioSessionOwner,
+  isNativeDuplexAudioActive,
   releaseAudioSession,
+  subscribeAudioSessionOwner,
 } from "../../lib/audioSession";
 
 // The native constructor expects platform-flattened options, as built by useAudioRecorder.
@@ -129,6 +132,9 @@ export const voiceInputAtom = Atom.make((get) => {
     requestPermission: permission.requestPermission,
     configureRecording: async () => {
       const token = acquireAudioSession("recording");
+      if (!isAudioSessionOwner(token)) {
+        throw new Error("Microphone is currently in use by an active voice call.");
+      }
       audioToken = token;
       try {
         const current = registry.get(mobilePreferencesAtom);
@@ -144,8 +150,14 @@ export const voiceInputAtom = Atom.make((get) => {
           : null;
         const builtInMicFirst =
           Platform.OS === "ios" && recordingMicrophoneOrder?.[0]?.kind === "builtIn";
-        await activateAudioSession(token, { allowBluetoothRecording: !builtInMicFirst });
+        const activated = await activateAudioSession(token, {
+          allowBluetoothRecording: !builtInMicFirst,
+        });
+        if (!activated) {
+          throw new Error("Microphone is currently in use by an active voice call.");
+        }
       } catch (error) {
+        audioToken = null;
         await releaseAudioSession(token).catch(() => {});
         throw error;
       }
@@ -177,9 +189,14 @@ export function useGlobalVoiceInput() {
   const { session, audioLevels } = useAtomValue(voiceInputAtom);
   const isTranscriberAvailable = useAtomValue(voiceInputAvailableAtom);
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
+  const isVoiceCallActive = useSyncExternalStore(
+    subscribeAudioSessionOwner,
+    isNativeDuplexAudioActive,
+  );
   return {
     ...snapshot,
     isAvailable: isTranscriberAvailable || getNativeShowcaseScene() !== null,
+    isBlockedByVoiceCall: isVoiceCallActive,
     audioLevels,
     isBusy: voiceInputBlocksSubmission(snapshot.state),
     session,

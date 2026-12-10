@@ -4691,28 +4691,48 @@ sources and reasons.
 ```json
 {
   "id": "promachos-voice",
-  "purpose": "Add real-time Gemini Live voice calls in Promachos threads with single-use WS token auth, fork-owned SQLite transcript storage, lightweight system_notice call receipts, non-blocking thread tools, and cross-provider appContext continuity.",
+  "purpose": "Add real-time Gemini Live voice calls in Promachos threads with single-use WS token auth, fork-owned SQLite transcript storage, lightweight system_notice call receipts, non-blocking thread tools, cross-provider appContext continuity, and native duplex AEC audio + floating call UI on mobile.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/900",
     "https://github.com/toolboxmd/chromeria/issues/1224",
-    "https://github.com/toolboxmd/chromeria/issues/1225"
+    "https://github.com/toolboxmd/chromeria/issues/1225",
+    "https://github.com/toolboxmd/chromeria/issues/1226"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/compare/main...feat/1224-server-gemini-live-voice",
-    "https://github.com/toolboxmd/chromeria/compare/main...feat/1225-web-promachos-voice-call"
+    "https://github.com/toolboxmd/chromeria/compare/main...feat/1225-web-promachos-voice-call",
+    "https://github.com/toolboxmd/chromeria/compare/main...feat/1226-mobile-promachos-voice"
   ],
   "newFiles": [
+    "apps/mobile/modules/t3-voice-live/android/build.gradle",
+    "apps/mobile/modules/t3-voice-live/android/src/main/AndroidManifest.xml",
+    "apps/mobile/modules/t3-voice-live/android/src/main/java/expo/modules/t3voicelive/T3VoiceLiveModule.kt",
+    "apps/mobile/modules/t3-voice-live/expo-module.config.json",
+    "apps/mobile/modules/t3-voice-live/ios/T3VoiceLive.podspec",
+    "apps/mobile/modules/t3-voice-live/ios/T3VoiceLiveModule.swift",
+    "apps/mobile/modules/t3-voice-live/src/index.ts",
+    "apps/mobile/src/features/settings/PromachosVoiceSection.tsx",
+    "apps/mobile/src/lib/audioSession.test.ts",
     "apps/server/src/promachos/voice/*",
     "apps/web/src/components/promachos/voice/*",
     "apps/web/src/components/settings/PromachosVoiceSettingsSection.tsx",
     "packages/contracts/src/promachosVoice.ts"
   ],
   "upstreamFiles": [
+    "apps/mobile/src/App.tsx",
+    "apps/mobile/src/features/settings/SettingsVoiceRouteScreen.tsx",
+    "apps/mobile/src/features/voice-input/VoiceInputProvider.tsx",
+    "apps/mobile/src/features/voice-input/useVoiceInputController.ts",
+    "apps/mobile/src/lib/audioSession.ts",
     "apps/server/src/sourceControl/sourceControlHostSecrets.test.ts",
     "apps/web/src/components/settings/SecretsSettings.logic.ts",
     "apps/web/src/components/settings/VoiceSettingsPanel.tsx"
   ],
   "sharedFiles": [
+    "apps/mobile/src/features/promachos/promachosFeed.test.ts",
+    "apps/mobile/src/features/promachos/promachosFeed.ts",
+    "apps/mobile/src/features/threads/ThreadComposer.tsx",
+    "apps/mobile/src/features/threads/ThreadFeed.tsx",
     "apps/server/src/auth/RpcAuthorization.ts",
     "apps/server/src/forkWsRpc.ts",
     "apps/server/src/http/ResourceWebSocketServer.ts",
@@ -4756,7 +4776,10 @@ sources and reasons.
     "voiceCallReceipt",
     "fork_promachos_voice_calls",
     "promachos-voice",
-    "1224"
+    "t3-voice-live",
+    "nativeDuplex",
+    "1224",
+    "1226"
   ]
 }
 ```

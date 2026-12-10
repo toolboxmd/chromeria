@@ -1,0 +1,486 @@
+import type {
+  EnvironmentId,
+  PromachosStartVoiceCallInput,
+  PromachosStartVoiceCallResult,
+  PromachosVoiceCallId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+
+import type {
+  T3VoiceLiveEventMap,
+  T3VoiceLiveNativeModule,
+} from "../../../../modules/t3-voice-live/src";
+import { uint8ArrayToBase64 } from "./pcmBase64";
+import {
+  PromachosVoiceCallController,
+  type PromachosVoiceAudioSessionHandle,
+  type PromachosVoiceSocketLike,
+} from "./promachosVoiceCallController";
+
+const ENV_ID = "env-1" as EnvironmentId;
+const THREAD_ID = "thread-1" as ThreadId;
+const CALL_ID_1 = "call-1" as PromachosVoiceCallId;
+const CALL_ID_2 = "call-2" as PromachosVoiceCallId;
+
+function createFakeNativeModule() {
+  const listeners = new Map<string, Set<(event: unknown) => void>>();
+  const mod: T3VoiceLiveNativeModule & {
+    emit<K extends keyof T3VoiceLiveEventMap>(
+      name: K,
+      payload: Parameters<T3VoiceLiveEventMap[K]>[0],
+    ): void;
+  } = {
+    start: vi.fn(async () => ({
+      aecEnabled: true,
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+    })),
+    stop: vi.fn(async () => {}),
+    enqueuePlayback: vi.fn(),
+    flushPlayback: vi.fn(),
+    setPlaybackRate: vi.fn(),
+    setMuted: vi.fn(),
+    addListener: vi.fn((eventName, listener) => {
+      let set = listeners.get(eventName);
+      if (!set) {
+        set = new Set();
+        listeners.set(eventName, set);
+      }
+      set.add(listener as (event: unknown) => void);
+      return {
+        remove: () => {
+          set?.delete(listener as (event: unknown) => void);
+        },
+      };
+    }),
+    emit(name, payload) {
+      for (const listener of listeners.get(name) ?? []) {
+        listener(payload);
+      }
+    },
+  };
+  return mod;
+}
+
+function createFakeSocket(): PromachosVoiceSocketLike & {
+  sent: Array<string | ArrayBuffer | Uint8Array>;
+  open(): void;
+  receiveJson(frame: unknown): void;
+  receiveBinary(bytes: Uint8Array): void;
+  triggerClose(code?: number, reason?: string): void;
+} {
+  let readyState = 0;
+  const sent: Array<string | ArrayBuffer | Uint8Array> = [];
+  const socket: PromachosVoiceSocketLike & {
+    sent: Array<string | ArrayBuffer | Uint8Array>;
+    open(): void;
+    receiveJson(frame: unknown): void;
+    receiveBinary(bytes: Uint8Array): void;
+    triggerClose(code?: number, reason?: string): void;
+  } = {
+    get readyState() {
+      return readyState;
+    },
+    binaryType: "arraybuffer",
+    onopen: null,
+    onmessage: null,
+    onerror: null,
+    onclose: null,
+    sent,
+    send(data) {
+      sent.push(data);
+    },
+    close(code = 1000, reason = "") {
+      readyState = 3;
+      socket.onclose?.({ code, reason });
+    },
+    open() {
+      readyState = 1;
+      socket.onopen?.({});
+    },
+    receiveJson(frame) {
+      socket.onmessage?.({ data: JSON.stringify(frame) });
+    },
+    receiveBinary(bytes) {
+      socket.onmessage?.({
+        data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+      });
+    },
+    triggerClose(code = 1006, reason = "") {
+      readyState = 3;
+      socket.onclose?.({ code, reason });
+    },
+  };
+  return socket;
+}
+
+function makeStartResult(
+  overrides: Partial<PromachosStartVoiceCallResult> = {},
+): PromachosStartVoiceCallResult {
+  return {
+    callId: CALL_ID_1,
+    threadId: THREAD_ID,
+    wsPath: "/ws/promachos-voice",
+    token: "tok-1",
+    expiresAt: "2026-12-10T06:30:00.000Z",
+    model: "gemini-4-live",
+    voice: "Puck",
+    speed: 1.0,
+    language: "auto",
+    inputSampleRate: 16_000,
+    outputSampleRate: 24_000,
+    ...overrides,
+  };
+}
+
+function createHarness(overrides?: {
+  requestMicrophonePermission?: () => Promise<boolean>;
+  startVoiceCallRpc?: (
+    environmentId: EnvironmentId,
+    input: PromachosStartVoiceCallInput,
+  ) => Promise<PromachosStartVoiceCallResult>;
+}) {
+  const order: string[] = [];
+  const native = createFakeNativeModule();
+  const sockets: Array<ReturnType<typeof createFakeSocket>> = [];
+  const audioHandles: Array<
+    PromachosVoiceAudioSessionHandle & {
+      acquire: ReturnType<typeof vi.fn>;
+      activate: ReturnType<typeof vi.fn>;
+      release: ReturnType<typeof vi.fn>;
+    }
+  > = [];
+
+  const controller = new PromachosVoiceCallController({
+    requestMicrophonePermission:
+      overrides?.requestMicrophonePermission ??
+      (async () => {
+        order.push("mic_permission");
+        return true;
+      }),
+    acquireNativeDuplexSession: () => {
+      const handle = {
+        acquire: vi.fn(() => {
+          order.push("audio_acquire");
+          return true;
+        }),
+        activate: vi.fn(async () => {
+          order.push("audio_activate");
+          return true;
+        }),
+        release: vi.fn(async () => {
+          order.push("audio_release");
+        }),
+      };
+      audioHandles.push(handle);
+      return handle;
+    },
+    getNativeModule: () => native,
+    startVoiceCallRpc:
+      overrides?.startVoiceCallRpc ??
+      (async (_envId, input) => {
+        order.push("start_rpc");
+        return makeStartResult({
+          voice: input.voice ?? "Puck",
+          speed: input.speed ?? 1.0,
+          language: input.language ?? "auto",
+        });
+      }),
+    resolveWsBaseUrl: () => "wss://host.example.test",
+    createWebSocket: () => {
+      const ws = createFakeSocket();
+      sockets.push(ws);
+      return ws;
+    },
+    now: () => 1_700_000_000_000,
+  });
+
+  return { controller, native, sockets, audioHandles, order };
+}
+
+describe("PromachosVoiceCallController", () => {
+  it("acquires mic permission and nativeDuplex BEFORE startVoiceCall RPC, streams PCM, and flushes playback on barge_in", async () => {
+    const { controller, native, sockets, order } = createHarness();
+
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    expect(order.slice(0, 4)).toEqual([
+      "mic_permission",
+      "audio_acquire",
+      "audio_activate",
+      "start_rpc",
+    ]);
+
+    const ws = sockets[0]!;
+    ws.open();
+    ws.receiveJson({
+      type: "ready",
+      callId: CALL_ID_1,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T06:20:00.000Z",
+    });
+
+    expect(controller.getSnapshot().phase).toBe("listening");
+    expect(controller.getSnapshot().activeServerVoice).toBe("Puck");
+    expect(controller.getSnapshot().activeServerLanguage).toBe("auto");
+
+    // Native mic chunk -> binary WS frame
+    const micBytes = new Uint8Array([1, 2, 3, 4]);
+    native.emit("onAudioChunk", { pcmBase64: uint8ArrayToBase64(micBytes), rms: 0.4 });
+    expect(ws.sent[0]).toEqual(micBytes);
+
+    // Server binary audio -> native enqueuePlayback
+    const serverBytes = new Uint8Array([10, 20, 30, 40]);
+    ws.receiveBinary(serverBytes);
+    expect(native.enqueuePlayback).toHaveBeenCalledWith(uint8ArrayToBase64(serverBytes));
+
+    // Barge-in playback flush -> immediate native flushPlayback
+    ws.receiveJson({ type: "playback_flush", reason: "barge_in" });
+    expect(native.flushPlayback).toHaveBeenCalledTimes(1);
+
+    await controller.endCall();
+    expect(controller.getSnapshot().phase).toBe("idle");
+    expect(controller.getSnapshot().activeServerVoice).toBeNull();
+    expect(controller.getSnapshot().activeServerLanguage).toBeNull();
+    expect(native.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles FIFO overlapping settings without letting older settings_applied revert newer local speed", async () => {
+    const { controller, native, sockets } = createHarness();
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    const ws = sockets[0]!;
+    ws.open();
+    ws.receiveJson({
+      type: "ready",
+      callId: CALL_ID_1,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T06:20:00.000Z",
+    });
+
+    // User changes speed to 1.25 then quickly to 1.75 before first ack arrives.
+    controller.updateSettings({ speed: 1.25 });
+    controller.updateSettings({ speed: 1.75 });
+    expect(controller.getSnapshot().speed).toBe(1.75);
+    expect(native.setPlaybackRate).toHaveBeenLastCalledWith(1.75);
+
+    // First settings_applied arrives with 1.25 -> must NOT revert speed to 1.25.
+    ws.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.25,
+      language: "auto",
+      appliedImmediately: true,
+    });
+    expect(controller.getSnapshot().speed).toBe(1.75);
+    expect(native.setPlaybackRate).toHaveBeenLastCalledWith(1.75);
+
+    // Second settings_applied arrives with 1.75 -> stays 1.75.
+    ws.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.75,
+      language: "auto",
+      appliedImmediately: true,
+    });
+    expect(controller.getSnapshot().speed).toBe(1.75);
+  });
+
+  it("preserves newer local speed selection even when startVoiceCall RPC resolves late", async () => {
+    let resolveRpc!: (value: PromachosStartVoiceCallResult) => void;
+    const rpcPromise = new Promise<PromachosStartVoiceCallResult>((resolve) => {
+      resolveRpc = resolve;
+    });
+    const { controller, native } = createHarness({
+      startVoiceCallRpc: () => rpcPromise,
+    });
+
+    const startPromise = controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // User changes speed to 1.5 while startVoiceCall RPC is still in flight.
+    controller.updateSettings({ speed: 1.5 });
+    expect(controller.getSnapshot().speed).toBe(1.5);
+
+    // Late RPC resolves with old default speed 1.0 -> must keep 1.5!
+    resolveRpc(makeStartResult({ speed: 1.0 }));
+    await startPromise;
+
+    expect(controller.getSnapshot().speed).toBe(1.5);
+    expect(native.start).toHaveBeenCalledWith(expect.objectContaining({ playbackRate: 1.5 }));
+  });
+
+  it("cancels deferred voice/language on reselecting active server value and preserves overrides across pre-ready disconnects", async () => {
+    const rpcInputs: PromachosStartVoiceCallInput[] = [];
+    const { controller, sockets } = createHarness({
+      startVoiceCallRpc: async (_envId, input) => {
+        rpcInputs.push(input);
+        return makeStartResult({
+          callId: rpcInputs.length === 1 ? CALL_ID_1 : CALL_ID_2,
+          voice: input.voice ?? "Puck",
+          language: input.language ?? "auto",
+        });
+      },
+    });
+
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    const ws1 = sockets[0]!;
+    ws1.open();
+    ws1.receiveJson({
+      type: "ready",
+      callId: CALL_ID_1,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T06:20:00.000Z",
+    });
+
+    // Request voice change -> deferred by server
+    controller.updateSettings({ voice: "Kore" });
+    ws1.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: false,
+      note: "Applies on next call",
+    });
+    expect(controller.getSnapshot().voice).toBe("Kore");
+    expect(controller.getSnapshot().nextCallOverrides).toEqual({ voice: "Kore" });
+    expect(controller.getSnapshot().deferredSettingsNotice).toBe("Applies on next call");
+
+    // Reselecting active server voice ("Puck") cancels nextCallOverrides and clears notice.
+    controller.updateSettings({ voice: "Puck" });
+    expect(controller.getSnapshot().voice).toBe("Puck");
+    expect(controller.getSnapshot().nextCallOverrides).toEqual({});
+    expect(controller.getSnapshot().deferredSettingsNotice).toBeNull();
+
+    // Now queue a voice change and disconnect mid-queue -> preserved in nextCallOverrides!
+    controller.updateSettings({ voice: "Fenrir" });
+    ws1.triggerClose(1006, "dropped");
+    await Promise.resolve();
+    expect(controller.getSnapshot().nextCallOverrides).toEqual({ voice: "Fenrir" });
+
+    // Redial disconnects BEFORE ready -> nextCallOverrides still preserved!
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    expect(rpcInputs[1]?.voice).toBe("Fenrir");
+    const ws2 = sockets[1]!;
+    ws2.triggerClose(1006, "failed before ready");
+    await Promise.resolve();
+    expect(controller.getSnapshot().nextCallOverrides).toEqual({ voice: "Fenrir" });
+
+    // Third call reaches ready with Fenrir -> nextCallOverrides cleared!
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    const ws3 = sockets[2]!;
+    ws3.open();
+    ws3.receiveJson({
+      type: "ready",
+      callId: CALL_ID_2,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Fenrir",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T06:21:00.000Z",
+    });
+    expect(controller.getSnapshot().nextCallOverrides).toEqual({});
+    expect(controller.getSnapshot().activeServerVoice).toBe("Fenrir");
+  });
+
+  it("isolates stale startVoiceCall RPC resolutions so they never tear down a replacement call", async () => {
+    let resolveFirst!: (value: PromachosStartVoiceCallResult) => void;
+    let callCount = 0;
+    const { controller, audioHandles, sockets } = createHarness({
+      startVoiceCallRpc: () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise<PromachosStartVoiceCallResult>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return Promise.resolve(makeStartResult({ callId: CALL_ID_2 }));
+      },
+    });
+
+    const firstStart = controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // User hangs up call 1 and starts call 2 before call 1's RPC returns.
+    await controller.endCall();
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    const ws2 = sockets[0]!;
+    ws2.open();
+    ws2.receiveJson({
+      type: "ready",
+      callId: CALL_ID_2,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T06:20:00.000Z",
+    });
+
+    // Now stale call 1 RPC resolves -> must NOT tear down call 2!
+    resolveFirst(makeStartResult({ callId: CALL_ID_1 }));
+    await firstStart;
+
+    expect(controller.getSnapshot().phase).toBe("listening");
+    expect(controller.getSnapshot().callId).toBe(CALL_ID_2);
+    expect(audioHandles[0]!.release).toHaveBeenCalled();
+    expect(audioHandles[1]!.release).not.toHaveBeenCalled();
+  });
+
+  it("surfaces busy, mic denial, and transcript_persistence_failed in a persistent dismissible error banner", async () => {
+    const busyHarness = createHarness({
+      startVoiceCallRpc: async () => {
+        throw { code: "busy", detail: "Another voice call is already active." };
+      },
+    });
+    await busyHarness.controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    expect(busyHarness.controller.getSnapshot().errorBanner).toEqual({
+      code: "busy",
+      message: "Another voice call is already active.",
+    });
+    busyHarness.controller.dismissErrorBanner();
+    expect(busyHarness.controller.getSnapshot().errorBanner).toBeNull();
+
+    const activeHarness = createHarness();
+    await activeHarness.controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    const ws = activeHarness.sockets[0]!;
+    ws.open();
+    ws.receiveJson({
+      type: "error",
+      code: "transcript_persistence_failed",
+      message: "Could not save voice transcript.",
+      fatal: false,
+    });
+    expect(activeHarness.controller.getSnapshot().errorBanner).toEqual({
+      code: "transcript_persistence_failed",
+      message: "Could not save voice transcript.",
+    });
+  });
+});

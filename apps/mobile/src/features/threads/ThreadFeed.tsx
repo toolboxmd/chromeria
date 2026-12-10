@@ -426,10 +426,13 @@ import {
   PROMACHOS_STATUS_ROW_ID,
   PROMACHOS_TIME_ROW_PREFIX,
   PROMACHOS_TYPING_ROW_ID,
+  PROMACHOS_VOICE_RECEIPT_ROW_PREFIX,
+  getPromachosVoiceCallReceipt,
   promachosFeedRows,
   promachosRunIds,
   promachosWorkGroupIds,
 } from "../promachos/promachosFeed";
+import { PromachosVoiceReceiptRow } from "../promachos/voice/PromachosVoiceReceiptRow";
 import {
   PromachosLine,
   PromachosNoticeLine,
@@ -2446,6 +2449,19 @@ function renderFeedEntryRow(
 
   if (entry.type === "keep-warm") {
     return <PromachosLine kind="notice" label={entry.label} />;
+  }
+
+  if (entry.type === "thinking" && entry.id.startsWith(PROMACHOS_VOICE_RECEIPT_ROW_PREFIX)) {
+    const receipt = getPromachosVoiceCallReceipt(entry);
+    if (receipt !== undefined) {
+      return (
+        <PromachosVoiceReceiptRow
+          receipt={receipt}
+          environmentId={props.environmentId}
+          threadId={props.threadId}
+        />
+      );
+    }
   }
 
   if (entry.type === "thinking" && entry.id.startsWith(PROMACHOS_NOTICE_ROW_PREFIX)) {
