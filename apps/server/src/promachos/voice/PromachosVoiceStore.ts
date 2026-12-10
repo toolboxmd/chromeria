@@ -16,6 +16,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -235,6 +236,9 @@ export const forProvider = Effect.fn("PromachosVoiceStore.forProvider")(function
   },
 ): Effect.fn.Return<PromachosVoiceUnseenContext> {
   if (Option.isNone(voiceStore)) return { callIds: [], entries: [] };
+  // Recover any non-live ended/orphaned calls for this thread (e.g., after a temporary SQLite
+  // busy error cleared) so the very first subsequent text turn receives the spoken transcript.
+  yield* voiceStore.value.recoverBeforeProviderRead(input.threadId).pipe(Effect.ignore);
   return yield* voiceStore.value
     .listUnseenForProvider(input)
     .pipe(
@@ -286,6 +290,7 @@ export class PromachosVoiceStore extends Context.Service<
       readonly entries: ReadonlyArray<PromachosVoiceTranscriptEntry>;
       readonly voice?: string;
       readonly language?: string;
+      readonly afterRunOrdinal?: number;
     }) => Effect.Effect<void, PromachosVoiceStoreError>;
     /** Persists ended transcript state while receipt emission is still pending retry. */
     readonly markReceiptPending: (input: {
@@ -330,6 +335,10 @@ export class PromachosVoiceStore extends Context.Service<
       readonly providerThreadId: ProviderThreadId;
       readonly nativeThreadId?: string | null | undefined;
     }) => Effect.Effect<void, PromachosVoiceStoreError>;
+    readonly registerPendingReceiptRecoverer: (
+      recoverer: ((threadId: ThreadId) => Effect.Effect<number>) | null,
+    ) => Effect.Effect<void>;
+    readonly recoverBeforeProviderRead: (threadId: ThreadId) => Effect.Effect<void>;
   }
 >()("t3/promachos/voice/PromachosVoiceStore") {}
 
@@ -337,6 +346,9 @@ export const layer = Layer.effect(
   PromachosVoiceStore,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const pendingRecovererRef = yield* Ref.make<
+      ((threadId: ThreadId) => Effect.Effect<number>) | null
+    >(null);
     yield* ensurePromachosVoiceSchema.pipe(
       Effect.mapError(
         (cause) => new PromachosVoiceStoreError({ operation: "ensureSchema", cause }),
@@ -415,6 +427,7 @@ export const layer = Layer.effect(
           entries_json = ${entriesJson},
           voice = COALESCE(${input.voice ?? null}, voice),
           language = COALESCE(${input.language ?? null}, language),
+          after_run_ordinal = COALESCE(${input.afterRunOrdinal ?? null}, after_run_ordinal),
           updated_at = ${updatedAt}
         WHERE call_id = ${input.callId} AND status = 'active'
       `.pipe(Effect.mapError(fail("checkpointEntries")));
@@ -873,6 +886,16 @@ export const layer = Layer.effect(
       }
     });
 
+    const registerPendingReceiptRecoverer: PromachosVoiceStore["Service"]["registerPendingReceiptRecoverer"] =
+      (recoverer) => Ref.set(pendingRecovererRef, recoverer);
+
+    const recoverBeforeProviderRead: PromachosVoiceStore["Service"]["recoverBeforeProviderRead"] =
+      Effect.fn("PromachosVoiceStore.recoverBeforeProviderRead")(function* (threadId) {
+        const recoverer = yield* Ref.get(pendingRecovererRef);
+        if (recoverer === null) return;
+        yield* recoverer(threadId).pipe(Effect.asVoid, Effect.ignore);
+      });
+
     return PromachosVoiceStore.of({
       createCall,
       markCallReady,
@@ -883,6 +906,8 @@ export const layer = Layer.effect(
       listPendingReceipts,
       listUnseenForProvider,
       markDelivered,
+      registerPendingReceiptRecoverer,
+      recoverBeforeProviderRead,
     });
   }),
 );

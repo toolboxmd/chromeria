@@ -3439,4 +3439,339 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         yield* Deferred.await(clientC2.closed);
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
+
+  it.live(
+    "protects newly admitted live calls from paused recovery queries, auto-recovers busy-failed calls on the first provider turn, and preserves post-clear checkpointed speech across restart",
+    () =>
+      Effect.gen(function* () {
+        // 1. Paused getVoiceCallTranscript recovery query MUST NOT finalize a live call admitted
+        // while the query was in flight; the live call keeps running and saves its speech.
+        const queryEntered = yield* Deferred.make<void>();
+        const queryRelease = yield* Deferred.make<void>();
+        let pauseNextPendingList = false;
+        const hRace = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            listPendingReceipts: (query) =>
+              pauseNextPendingList
+                ? Effect.gen(function* () {
+                    pauseNextPendingList = false;
+                    yield* Deferred.succeed(queryEntered, undefined);
+                    yield* Deferred.await(queryRelease);
+                    return yield* base.listPendingReceipts(query);
+                  })
+                : base.listPendingReceipts(query),
+          }),
+        });
+        const sessionRace = yield* hRace.issueAuthSession(AuthStandardClientScopes, "race-read");
+        const threadRace = ThreadId.make("thread-paused-recovery-race");
+        yield* hRace.createThread({ threadId: threadRace, prismRole: "promachos" });
+
+        const oldCallId = PromachosVoiceCallId.make("voice:old-finalized-race");
+        yield* hRace.voiceStore.createCall({
+          callId: oldCallId,
+          threadId: threadRace,
+          model: DEFAULT_PROMACHOS_VOICE_MODEL,
+          voice: DEFAULT_PROMACHOS_VOICE_NAME,
+          language: DEFAULT_PROMACHOS_VOICE_LANGUAGE,
+          startedAt: IsoDateTime.make("2026-12-09T20:00:00.000Z"),
+          afterRunOrdinal: 0,
+        });
+        yield* hRace.voiceStore.finalizeCall({
+          callId: oldCallId,
+          title: "Old call",
+          endedAt: IsoDateTime.make("2026-12-09T20:00:30.000Z"),
+          durationSeconds: 30,
+          endReason: "hangup",
+          afterRunOrdinal: 0,
+          receiptTurnItemId: TurnItemId.make(`voice-call:${oldCallId}`),
+          entries: [
+            {
+              id: "old-e1",
+              speaker: "user",
+              text: "Earlier call text",
+              timestamp: IsoDateTime.make("2026-12-09T20:00:10.000Z"),
+            },
+          ],
+        });
+
+        // Start reading the old transcript (sampling activeSlot === null), then pause inside DB query.
+        pauseNextPendingList = true;
+        const readOldFiber = yield* Effect.forkChild(
+          hRace.voice.getVoiceCallTranscript(sessionRace, {
+            threadId: threadRace,
+            callId: oldCallId,
+          }),
+        );
+        yield* Deferred.await(queryEntered);
+
+        // Admit a brand-new live call on the same thread and wait until ready!
+        const startLive = yield* hRace.voice.startVoiceCall(sessionRace, { threadId: threadRace });
+        const clientLive = yield* connectClientVoiceWs(
+          `${hRace.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startLive.token)}`,
+        );
+        const connLive = yield* hRace.fakeGemini.nextConnection;
+        yield* Deferred.await(connLive.setupDeferred);
+        yield* takeMatchingFrame(clientLive.jsonFrames, (frame) => frame.type === "ready");
+
+        // Release the paused recovery query and let getVoiceCallTranscript complete.
+        yield* Deferred.succeed(queryRelease, undefined);
+        const oldTranscript = yield* Fiber.join(readOldFiber);
+        assert.equal(oldTranscript.callId, oldCallId);
+
+        // Live call MUST STILL be active (not prematurely finalized by the stale recovery query)!
+        const midCallRow = yield* hRace.voiceStore.getCall(threadRace, startLive.callId);
+        assert.isTrue(Option.isSome(midCallRow));
+        if (Option.isSome(midCallRow)) {
+          assert.equal(midCallRow.value.status, "active");
+        }
+
+        // Speak on the live call and hang up normally -> utterance MUST survive!
+        yield* connLive.sendJson({
+          serverContent: {
+            inputTranscription: {
+              text: "Live utterance LIVE_CALL_SURVIVED_CONCURRENT_RECOVERY.",
+              finished: true,
+            },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientLive.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === true,
+        );
+        yield* clientLive.sendJson({ type: "hangup" });
+        const endedLive = yield* takeMatchingFrame(
+          clientLive.jsonFrames,
+          (frame) => frame.type === "ended",
+        );
+        assert.isDefined(endedLive.receiptTurnItemId);
+        yield* Deferred.await(clientLive.closed);
+
+        const liveTranscript = yield* hRace.voice.getVoiceCallTranscript(sessionRace, {
+          threadId: threadRace,
+          callId: startLive.callId,
+        });
+        assert.equal(liveTranscript.status, "finalized");
+        assert.equal(liveTranscript.entries.length, 1);
+        assert.include(liveTranscript.entries[0]!.text, "LIVE_CALL_SURVIVED_CONCURRENT_RECOVERY");
+
+        // 2. Temporary SQLite busy failing markReceiptPending on hangup -> once busy clears,
+        // the VERY FIRST provider context read (forProvider) recovers the call automatically
+        // BEFORE any getVoiceCallTranscript call or server restart!
+        let busyWindow = true;
+        const hAuto = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            markReceiptPending: (input) =>
+              busyWindow
+                ? Effect.fail(
+                    new PromachosVoiceStore.PromachosVoiceStoreError({
+                      operation: "markReceiptPending",
+                      cause: new Error("SQLITE_BUSY: database is locked"),
+                    }),
+                  )
+                : base.markReceiptPending(input),
+          }),
+        });
+        const sessionAuto = yield* hAuto.issueAuthSession(AuthStandardClientScopes, "auto-turn");
+        const threadAuto = ThreadId.make("thread-busy-first-text-turn");
+        yield* hAuto.createThread({ threadId: threadAuto, prismRole: "promachos" });
+
+        const startAuto = yield* hAuto.voice.startVoiceCall(sessionAuto, { threadId: threadAuto });
+        const clientAuto = yield* connectClientVoiceWs(
+          `${hAuto.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startAuto.token)}`,
+        );
+        const connAuto = yield* hAuto.fakeGemini.nextConnection;
+        yield* Deferred.await(connAuto.setupDeferred);
+        yield* takeMatchingFrame(clientAuto.jsonFrames, (frame) => frame.type === "ready");
+        yield* connAuto.sendJson({
+          serverContent: {
+            inputTranscription: {
+              text: "Secret code is BUSY_RECOVERED_ON_FIRST_TEXT_TURN.",
+              finished: true,
+            },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientAuto.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === true,
+        );
+        yield* clientAuto.sendJson({ type: "hangup" });
+        const endedAuto = yield* takeMatchingFrame(
+          clientAuto.jsonFrames,
+          (frame) => frame.type === "ended",
+        );
+        assert.isUndefined(endedAuto.receiptTurnItemId);
+        yield* Deferred.await(clientAuto.closed);
+
+        // Storage recovers; immediately invoke production forProvider WITHOUT getVoiceCallTranscript or restart!
+        busyWindow = false;
+        const firstTextTurnContext = yield* PromachosVoiceStore.forProvider(
+          Option.some(hAuto.voiceStore),
+          {
+            threadId: threadAuto,
+            providerThreadId: ProviderThreadId.make("pt-first-turn-after-busy"),
+            nativeThreadId: "native-first-turn-after-busy",
+          },
+        );
+        assert.deepEqual(firstTextTurnContext.callIds, [startAuto.callId]);
+        assert.include(firstTextTurnContext.entries[0]!.text, "BUSY_RECOVERED_ON_FIRST_TEXT_TURN");
+        const autoReceipts = (yield* hAuto.projections.getThreadRecords(threadAuto, [
+          "turnItems",
+        ])).turnItems.filter(
+          (item) => item.type === "system_notice" && item.voiceCallReceipt !== undefined,
+        );
+        assert.equal(autoReceipts.length, 1);
+
+        // 3. Post-clear checkpointed speech survives server restart during title generation,
+        // while a call completed before the manual /clear boundary stays excluded.
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-voice-post-clear-crash-" });
+        const dbPath = pathSvc.join(tmpDir, "voice-post-clear.sqlite");
+        const threadClear = ThreadId.make("thread-post-clear-restart");
+        const titleEntered = yield* Deferred.make<void>();
+        const titleHold = yield* Deferred.make<void>();
+        let preClearCallId: PromachosVoiceCallId;
+        let postClearCallId: PromachosVoiceCallId;
+
+        const scope1 = yield* Scope.make();
+        {
+          const h1 = yield* makeHarness({
+            databasePath: dbPath,
+            configOverrides: {
+              titleGenerator: () =>
+                Deferred.succeed(titleEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(titleHold)),
+                  Effect.as("Never finishes"),
+                ),
+            },
+          }).pipe(Scope.provide(scope1));
+          const s1 = yield* h1.issueAuthSession(AuthStandardClientScopes, "post-clear");
+          yield* h1.createThread({ threadId: threadClear, prismRole: "promachos" });
+
+          // Seed a finalized call from BEFORE the manual /clear boundary (afterRunOrdinal = 0).
+          preClearCallId = PromachosVoiceCallId.make("voice:pre-clear-excluded");
+          yield* h1.voiceStore.createCall({
+            callId: preClearCallId,
+            threadId: threadClear,
+            model: DEFAULT_PROMACHOS_VOICE_MODEL,
+            voice: DEFAULT_PROMACHOS_VOICE_NAME,
+            language: DEFAULT_PROMACHOS_VOICE_LANGUAGE,
+            startedAt: IsoDateTime.make("2026-12-09T20:10:00.000Z"),
+            afterRunOrdinal: 0,
+          });
+          yield* h1.voiceStore.finalizeCall({
+            callId: preClearCallId,
+            title: "Before clear",
+            endedAt: IsoDateTime.make("2026-12-09T20:10:30.000Z"),
+            durationSeconds: 30,
+            endReason: "hangup",
+            afterRunOrdinal: 0,
+            receiptTurnItemId: TurnItemId.make(`voice-call:${preClearCallId}`),
+            entries: [
+              {
+                id: "pre-clear-e1",
+                speaker: "user",
+                text: "PRE_CLEAR_SPEECH_MUST_BE_EXCLUDED",
+                timestamp: IsoDateTime.make("2026-12-09T20:10:15.000Z"),
+              },
+            ],
+          });
+
+          // Admit Call B at ordinal 0 (BEFORE /clear runs!).
+          const startB = yield* h1.voice.startVoiceCall(s1, { threadId: threadClear });
+          postClearCallId = startB.callId;
+          const clientB = yield* connectClientVoiceWs(
+            `${h1.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startB.token)}`,
+          ).pipe(Scope.provide(scope1));
+          const connB = yield* h1.fakeGemini.nextConnection;
+          yield* Deferred.await(connB.setupDeferred);
+          yield* takeMatchingFrame(clientB.jsonFrames, (frame) => frame.type === "ready");
+
+          // Manual /clear (freshContext: true) run completes at ordinal 1 WHILE Call B is open!
+          const nowUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 20, 12, 0));
+          const clearRunId = RunId.make("run-manual-clear-1");
+          yield* h1.eventSink.write({
+            events: [
+              {
+                id: yield* h1.ids.allocate.event({
+                  threadId: threadClear,
+                  commandId: CommandId.make("post-clear:run1"),
+                }),
+                type: "run.created",
+                threadId: threadClear,
+                runId: clearRunId,
+                occurredAt: nowUtc,
+                payload: {
+                  id: clearRunId,
+                  threadId: threadClear,
+                  ordinal: 1,
+                  status: "completed",
+                  userMessageId: MessageId.make("msg-manual-clear-1"),
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("codex"),
+                    model: "gpt-5.4",
+                  },
+                  providerInstanceId: ProviderInstanceId.make("codex"),
+                  providerThreadId: ProviderThreadId.make("pt-clear-1"),
+                  rootNodeId: NodeId.make("node-clear-1"),
+                  activeAttemptId: null,
+                  requestedAt: nowUtc,
+                  startedAt: nowUtc,
+                  completedAt: nowUtc,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                  freshContext: true,
+                },
+              },
+            ],
+          });
+
+          // User now speaks AFTER the manual /clear boundary -> checkpoint updates after_run_ordinal!
+          yield* connB.sendJson({
+            serverContent: {
+              inputTranscription: {
+                text: "After clear: POST_CLEAR_SPEECH_SURVIVES_RESTART.",
+                finished: true,
+              },
+            },
+          });
+          yield* takeMatchingFrame(
+            clientB.jsonFrames,
+            (frame) => frame.type === "transcript" && frame.final === true,
+          );
+
+          // Hang up -> block inside title generation -> crash/close server scope!
+          yield* clientB.sendJson({ type: "hangup" });
+          yield* Deferred.await(titleEntered);
+          yield* Scope.close(scope1, Exit.void);
+        }
+
+        // Reopen SQLite in fresh server scope -> startup recovery recovers Call B with ordinal 1!
+        const scope2 = yield* Scope.make();
+        {
+          const h2 = yield* makeHarness({
+            databasePath: dbPath,
+            seedProjects: false,
+          }).pipe(Scope.provide(scope2));
+
+          const unseenAfterRestart = yield* PromachosVoiceStore.forProvider(
+            Option.some(h2.voiceStore),
+            {
+              threadId: threadClear,
+              providerThreadId: ProviderThreadId.make("pt-after-clear-restart"),
+              nativeThreadId: "native-after-clear-restart",
+            },
+          );
+          assert.deepEqual(unseenAfterRestart.callIds, [postClearCallId]);
+          assert.include(unseenAfterRestart.entries[0]!.text, "POST_CLEAR_SPEECH_SURVIVES_RESTART");
+          assert.notInclude(
+            unseenAfterRestart.entries.map((entry) => entry.text).join("\n"),
+            "PRE_CLEAR_SPEECH_MUST_BE_EXCLUDED",
+          );
+          yield* Scope.close(scope2, Exit.void);
+        }
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
 });

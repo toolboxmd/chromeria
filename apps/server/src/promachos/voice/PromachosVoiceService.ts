@@ -232,6 +232,9 @@ const make = Effect.gen(function* () {
   const providersOpt = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
 
   const activeSlot = yield* Ref.make<ActiveVoiceSlot | null>(null);
+  // Tracks every callId admitted in this process from slot reservation through final slot release
+  // so concurrent recovery queries can never finalize a live call admitted while the query ran.
+  const liveCallIds = new Set<PromachosVoiceCallId>();
   const receiptRecoverySemaphore = yield* Semaphore.make(1);
   const threadSendSemaphores = new Map<ThreadId, Semaphore.Semaphore>();
   const getThreadSendSemaphore = (threadId: ThreadId): Semaphore.Semaphore => {
@@ -243,12 +246,26 @@ const make = Effect.gen(function* () {
     return sem;
   };
 
+  const activeSlotCallId = (slot: ActiveVoiceSlot | null): PromachosVoiceCallId | undefined =>
+    slot === null ? undefined : slot.status === "reserving" ? slot.callId : slot.binding.callId;
+
+  const isCallLive = (callId: PromachosVoiceCallId) =>
+    Ref.get(activeSlot).pipe(
+      Effect.map((slot) => liveCallIds.has(callId) || activeSlotCallId(slot) === callId),
+    );
+
   const releaseSlotIfOwned = (callId: PromachosVoiceCallId) =>
     Ref.update(activeSlot, (current) => {
       if (current === null) return null;
       const ownerCallId = current.status === "reserving" ? current.callId : current.binding.callId;
       return ownerCallId === callId ? null : current;
-    });
+    }).pipe(
+      Effect.andThen(
+        Effect.sync(() => {
+          liveCallIds.delete(callId);
+        }),
+      ),
+    );
 
   const resolveGeminiApiKey = Effect.fn("PromachosVoice.resolveGeminiApiKey")(function* () {
     const settings = yield* serverSettings.getSettings.pipe(
@@ -627,12 +644,7 @@ const make = Effect.gen(function* () {
   const recoverPendingReceipts: PromachosVoiceService["Service"]["recoverPendingReceipts"] =
     Effect.fn("PromachosVoiceService.recoverPendingReceipts")(function* (threadId) {
       const currentSlot = yield* Ref.get(activeSlot);
-      const excludeCallId =
-        currentSlot === null
-          ? undefined
-          : currentSlot.status === "reserving"
-            ? currentSlot.callId
-            : currentSlot.binding.callId;
+      const excludeCallId = activeSlotCallId(currentSlot);
       const pending = yield* store
         .listPendingReceipts({
           threadId,
@@ -647,6 +659,11 @@ const make = Effect.gen(function* () {
       let recovered = 0;
       for (const call of pending) {
         if (call.status === "active") {
+          // Re-check liveness AFTER the async DB query so a call admitted while the query was
+          // paused or in flight is never mistaken for a crashed orphan.
+          if (yield* isCallLive(call.callId)) {
+            continue;
+          }
           // Orphaned active row from a prior process crash or failed markReceiptPending.
           if (!call.becameReady && call.entries.length === 0) {
             yield* store
@@ -673,6 +690,9 @@ const make = Effect.gen(function* () {
                   0,
                   Math.round((Date.parse(call.endedAt) - Date.parse(call.startedAt)) / 1000),
                 );
+          if (yield* isCallLive(call.callId)) {
+            continue;
+          }
           const markPendingOnce = store.markReceiptPending({
             callId: call.callId,
             title: recoveredTitle,
@@ -713,7 +733,16 @@ const make = Effect.gen(function* () {
       return recovered;
     });
 
-  // Recover any calls left in receipt_pending across a prior crash or transient event write failure.
+  // Register per-thread recovery with PromachosVoiceStore so the very first subsequent text turn
+  // recovers any ended call left pending/active after a temporary SQLite busy window.
+  yield* Effect.acquireRelease(
+    store.registerPendingReceiptRecoverer((threadId) =>
+      recoverPendingReceipts(threadId).pipe(Effect.orElseSucceed(() => 0)),
+    ),
+    () => store.registerPendingReceiptRecoverer(null),
+  );
+
+  // Recover any calls left in receipt_pending or active across a prior process crash.
   yield* recoverPendingReceipts().pipe(Effect.ignore);
 
   const resolveFirstTurnKitForThread = Effect.fn("PromachosVoice.resolveFirstTurnKitForThread")(
@@ -771,7 +800,7 @@ const make = Effect.gen(function* () {
     const nowMs = yield* Clock.currentTimeMillis;
 
     type ReserveOutcome =
-      | { readonly reserved: true }
+      | { readonly reserved: true; readonly evictedCallId: PromachosVoiceCallId | null }
       | {
           readonly reserved: false;
           readonly activeCallId: PromachosVoiceCallId;
@@ -793,8 +822,9 @@ const make = Effect.gen(function* () {
             current,
           ];
         }
+        const evictedCallId = current !== null ? current.binding.callId : null;
         return [
-          { reserved: true },
+          { reserved: true, evictedCallId },
           {
             status: "reserving",
             callId,
@@ -815,6 +845,11 @@ const make = Effect.gen(function* () {
           : { activeThreadId: reserveOutcome.activeThreadId }),
       });
     }
+
+    if (reserveOutcome.evictedCallId !== null) {
+      liveCallIds.delete(reserveOutcome.evictedCallId);
+    }
+    liveCallIds.add(callId);
 
     return yield* Effect.gen(function* () {
       let threadId: ThreadId;
@@ -1009,6 +1044,7 @@ const make = Effect.gen(function* () {
         const startedAtMs = yield* Clock.currentTimeMillis;
         const startedAt = formatIsoFromMs(startedAtMs);
         const initialAfterRunOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
+        let lastSpeechAfterRunOrdinal = initialAfterRunOrdinal;
         const initialEventCursor = yield* eventStore
           .latestSequence({ threadId: binding.threadId })
           .pipe(Effect.orElseSucceed(() => 0));
@@ -1103,13 +1139,20 @@ const make = Effect.gen(function* () {
         >();
         const cancelledToolIds = new Set<string>();
 
-        const checkpoint = Effect.fnUntraced(function* () {
+        const checkpoint = Effect.fnUntraced(function* (updateRunOrdinal = false) {
+          if (updateRunOrdinal) {
+            const currentOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
+            if (currentOrdinal > lastSpeechAfterRunOrdinal) {
+              lastSpeechAfterRunOrdinal = currentOrdinal;
+            }
+          }
           yield* store
             .checkpointEntries({
               callId: binding.callId,
               entries,
               voice: currentVoice,
               language: currentLanguage,
+              ...(updateRunOrdinal ? { afterRunOrdinal: lastSpeechAfterRunOrdinal } : {}),
             })
             .pipe(Effect.ignore);
         });
@@ -1128,6 +1171,9 @@ const make = Effect.gen(function* () {
             text,
             timestamp: nowIso,
           });
+          // Checkpoint utterance + current started run ordinal BEFORE acknowledging final: true
+          // so any acknowledged utterance (and its post-clear boundary ordinal) survives crashes.
+          yield* checkpoint(true);
           yield* sendFrame({
             type: "transcript",
             speaker,
@@ -1136,7 +1182,6 @@ const make = Effect.gen(function* () {
             entryId,
             timestamp: nowIso,
           });
-          yield* checkpoint();
         });
 
         const closeCurrentUpstream = Effect.fnUntraced(function* () {
@@ -1722,7 +1767,7 @@ const make = Effect.gen(function* () {
           const endedAtMs = yield* Clock.currentTimeMillis;
           const endedAt = formatIsoFromMs(endedAtMs);
           const durationSeconds = Math.max(0, Math.round((endedAtMs - startedAtMs) / 1000));
-          const afterRunOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
+          const afterRunOrdinal = lastSpeechAfterRunOrdinal;
 
           // Do not generate a title or emit a 0s chat receipt when the call never became ready
           // and captured zero transcript entries.
