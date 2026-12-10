@@ -60,6 +60,7 @@ import type {
   RunAttemptId,
   ScheduledTaskId,
   TurnItemId,
+  VoiceCallReceipt,
 } from "@t3tools/contracts";
 import {
   idleCompactionOf,
@@ -284,6 +285,8 @@ type ThreadFeedEntryContent =
       readonly label?: string;
       /** Structured Promachos inline notice metadata (tone + optional child thread target). */
       readonly promachosNotice?: import("../promachos/items.ts").PromachosNotice;
+      /** Completed Promachos voice call receipt metadata for clickable receipt rows. */
+      readonly voiceCallReceipt?: VoiceCallReceipt;
       /** Shown instead of "Thinking" while the provider has not started a turn. */
       readonly providerStartingLabel?: string;
       /** The starting provider's driver, whose logo replaces the thinking icon. */

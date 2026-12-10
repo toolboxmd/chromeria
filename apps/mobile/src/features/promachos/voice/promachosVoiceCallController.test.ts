@@ -747,6 +747,29 @@ describe("PromachosVoiceCallController", () => {
       code: "capture_read_failed",
       message: "Mic failed on start",
     });
+
+    // Non-fatal aec_unavailable warning surfaces in errorBanner without tearing down the active call.
+    const aecHarness = createHarness();
+    aecHarness.native.start = vi.fn(async () => {
+      aecHarness.native.emit("onError", {
+        code: "aec_unavailable",
+        message: "Hardware echo cancellation unavailable: unsupported device",
+      });
+      return {
+        aecEnabled: false,
+        aecError: "unsupported device",
+        inputSampleRate: 16_000,
+        outputSampleRate: 24_000,
+      };
+    });
+    await aecHarness.controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    expect(aecHarness.controller.getSnapshot().phase).toBe("connecting");
+    expect(aecHarness.controller.getSnapshot().aecEnabled).toBe(false);
+    expect(aecHarness.controller.getSnapshot().errorBanner).toEqual({
+      code: "aec_unavailable",
+      message: "Hardware echo cancellation unavailable: unsupported device",
+    });
+    await aecHarness.controller.endCall();
   });
 
   it("never lets a retiring call's late transcript_persistence_failed overwrite a newer call's error banner", async () => {

@@ -14323,6 +14323,7 @@
   "7777229329a92acb": "Mute microphone",
   "c6a74ecafe09ae0e": "Voice call settings",
   "4c3eae2b3ccbd8c0": "End voice call",
+  "1be0fdaa51ac2aff": [["phase"], ", ", ["duration"]],
   "94261e1d654b1b98": "Expand voice call",
   "610faa5a33d608d7": "Voice chat",
   "0098bbfe48d8b5b0": "Close transcript",

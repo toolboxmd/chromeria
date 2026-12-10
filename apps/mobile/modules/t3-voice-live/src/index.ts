@@ -13,6 +13,7 @@ export interface T3VoiceLiveStartOptions {
 
 export interface T3VoiceLiveStartResult {
   readonly aecEnabled: boolean;
+  readonly aecError?: string | null;
   readonly inputSampleRate: number;
   readonly outputSampleRate: number;
 }

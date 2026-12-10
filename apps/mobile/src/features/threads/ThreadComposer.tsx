@@ -1573,7 +1573,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   <ComposerActionButton
                     size={usesLargeControls ? "large" : "regular"}
                     accessibilityLabel={promachosVoiceButtonLabel}
-                    icon="speaker.wave.2"
+                    icon="waveform"
                     variant="neutral"
                     disabled={promachosVoiceButton.disabled}
                     onPress={handleStartPromachosVoiceCall}
