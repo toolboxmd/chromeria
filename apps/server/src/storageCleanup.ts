@@ -1333,23 +1333,15 @@ const make = Effect.gen(function* () {
             if (!populatedPaths.has(pathKey(submodule)) && (yield* fs.exists(submodule))) {
               const modulesBase = parentGitDir !== null ? path.join(parentGitDir, "modules") : null;
               const subName = submoduleNamesByPath.get(relEntry);
-              const candidateDirs =
-                modulesBase !== null
-                  ? [
-                      ...(subName !== undefined && subName !== relEntry
-                        ? [path.resolve(modulesBase, subName)]
-                        : []),
-                      path.resolve(modulesBase, relEntry),
-                    ]
-                  : [];
-              let storedGitDir: string | null = null;
-              for (const candidate of candidateDirs) {
-                if (modulesBase === null || !inside(modulesBase, candidate)) continue;
-                if (yield* fs.exists(path.join(candidate, "HEAD"))) {
-                  storedGitDir = candidate;
-                  break;
-                }
-              }
+              const candidate =
+                modulesBase !== null ? path.resolve(modulesBase, subName ?? relEntry) : null;
+              const storedGitDir =
+                modulesBase !== null &&
+                candidate !== null &&
+                inside(modulesBase, candidate) &&
+                (yield* fs.exists(path.join(candidate, "HEAD")))
+                  ? candidate
+                  : null;
               unchecked.push({
                 subRoot: submodule,
                 target: submodule,
