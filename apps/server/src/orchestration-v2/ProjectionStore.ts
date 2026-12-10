@@ -1305,8 +1305,8 @@ function preserveCompletionDelivery(
     ...(next.completionDelivery === undefined && current?.completionDelivery !== undefined
       ? { completionDelivery: current.completionDelivery }
       : {}),
-    ...(next.latestOutcome === undefined && current?.latestOutcome !== undefined
-      ? { latestOutcome: current.latestOutcome }
+    ...(next.failures === undefined && current?.failures !== undefined
+      ? { failures: current.failures }
       : {}),
   };
 }

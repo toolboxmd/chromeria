@@ -7,8 +7,8 @@ one status line under your message names what he is doing, then turns into
 the time after an hour's pause or when a new day starts, and marks a handoff or
 a fork. Tasks starting and finishing and pull request checks stay out of the chat:
 while anything runs, one line at the end reads "Working on N things" with each job's
-latest update, and disappears when the work is done. A task that fails leaves a red
-line where it failed until the Promachos reports the failure. On web and
+latest update, and disappears when the work is done. A task or command that fails stays
+as a red line where it failed until the Promachos reports the failure. On web and
 desktop, point at one of his messages to see its time and a Reply button beside it.
 Questions and approvals appear as cards in the chat. The conversation list shows
 the start of each conversation's newest message, or what he is doing while he works

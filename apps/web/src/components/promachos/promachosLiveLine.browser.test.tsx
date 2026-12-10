@@ -1,7 +1,7 @@
 import "~/index.css";
 
 import { type LegendListRef } from "@legendapp/list/react";
-import { promachosFailureNotices, promachosJobs } from "@t3tools/client-runtime/promachos/jobs";
+import { promachosFailures, promachosJobs } from "@t3tools/client-runtime/promachos/jobs";
 import {
   MessageId,
   NodeId,
@@ -228,7 +228,7 @@ it("shows a quiet Promachos chat with status lines, a red failure line and the n
   await using screen = await render(
     <MessagesTimeline
       presentation="promachos"
-      promachosFailures={promachosFailureNotices(projection)}
+      promachosFailures={promachosFailures(projection)}
       {...timelineProps(timelineEntries)}
     />,
     { container: promachosContainer },
@@ -246,7 +246,8 @@ it("shows a quiet Promachos chat with status lines, a red failure line and the n
     { tone: "completed", text: "Round 1 reviews are in", red: false },
     { tone: "neutral", text: "PR 42 needs the wording fix", red: false },
     { tone: "running", text: "Round 2 reviews started", red: false },
-    { tone: "failed", text: "Fix the flaky test failed", red: true },
+    // The failed task's own row stays, red, until the Promachos reports it.
+    { tone: "failed", text: "Fix the flaky test", red: true },
   ]);
   for (const hidden of [
     "Run group finished",
@@ -264,7 +265,6 @@ it("shows a quiet Promachos chat with status lines, a red failure line and the n
   });
   await vi.waitFor(() => expect(codeContainer.textContent).toContain("Release token"));
   expect(codeContainer.querySelectorAll("[data-promachos-notice-line]")).toHaveLength(0);
-  expect(codeContainer.textContent).not.toContain("Fix the flaky test failed");
 });
 
 it("shows the live line in the background-work slot under a needs-you line and hides it at zero", async () => {

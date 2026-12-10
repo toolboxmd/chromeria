@@ -26,6 +26,8 @@ export interface PromachosTimelineOptions {
   readonly labelForLiveWork?: (entry: WorkLogEntry, active: boolean) => string;
   /** Red lines for failed delegated tasks, placed at the time each failed. */
   readonly failures?: ReadonlyArray<PromachosFailureNotice> | undefined;
+  /** Failed rows the Promachos reported since, which leave the chat. */
+  readonly reportedFailureItemIds?: ReadonlySet<string> | undefined;
 }
 
 /** The one status row while he works; its label names his latest live step. */
@@ -83,6 +85,8 @@ export function promachosTimelineRows(
   const conversation: MessagesTimelineRow[] = [];
   let lastAtMs = Number.NEGATIVE_INFINITY;
   const failures = options?.failures ?? [];
+  const reported = options?.reportedFailureItemIds;
+  const notReported = (itemId: string) => reported === undefined || !reported.has(itemId);
   let nextFailure = 0;
   const push = (row: MessagesTimelineRow) => {
     const atMs = row.createdAt === null ? Number.NaN : Date.parse(row.createdAt);
@@ -154,7 +158,9 @@ export function promachosTimelineRows(
       } else if (disposition === "notice") {
         const notice: PromachosNotice | null =
           entry.projectedItem !== undefined
-            ? promachosNoticeForTurnItem(entry.projectedItem.item, entry.detail ?? entry.label)
+            ? notReported(String(entry.projectedItem.item.id))
+              ? promachosNoticeForTurnItem(entry.projectedItem.item, entry.detail ?? entry.label)
+              : null
             : (() => {
                 const label = cleanPromachosNoticeLabel(entry.detail ?? entry.label ?? "");
                 return label ? { label, tone: "neutral" as const } : null;
@@ -218,7 +224,9 @@ export function promachosTimelineRows(
         if (disposition === "notice") {
           const members = row.subagents ?? [row.projectedItem];
           for (const member of members) {
-            const notice = promachosNoticeForTurnItem(member.item);
+            const notice = notReported(String(member.item.id))
+              ? promachosNoticeForTurnItem(member.item)
+              : null;
             if (notice !== null) {
               const noticeId = row.subagents ? member.item.id : row.id;
               push({

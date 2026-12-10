@@ -3,6 +3,7 @@ import {
   promachosJobLabel,
   promachosJobsTitle,
   type PromachosJob,
+  type PromachosJobTask,
 } from "@t3tools/client-runtime/promachos/jobs";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
@@ -34,17 +35,19 @@ type OpenThread = (
 /** Opens one delegated task the way its other rows do: directly, as a linked read or the source viewer. */
 function PromachosJobTaskButton(props: {
   readonly parentRef: ScopedThreadRef;
-  readonly taskId: string;
+  readonly task: PromachosJobTask;
+  readonly label: string;
   readonly onOpenThread: OpenThread;
   readonly onOpened: () => void;
 }) {
   const agent = useAtomValue(
     environmentThreadDetails.threadAtom(props.parentRef),
-    (thread) => thread?.projection.subagents.find((task) => task.id === props.taskId) ?? null,
+    (thread) => thread?.projection.subagents.find((task) => task.id === props.task.id) ?? null,
   );
-  const navigation = useSubagentOpen(props.parentRef, agent, props.onOpenThread);
+  // A provider's own subagent has no record here; its child thread still opens it.
+  const navigation = useSubagentOpen(props.parentRef, agent, props.onOpenThread, props.task.child);
   const trigger = useSideThreadTrigger();
-  if (!navigation.canOpen || agent === null) return null;
+  if (!navigation.canOpen) return null;
   return (
     <>
       <Button
@@ -58,7 +61,7 @@ function PromachosJobTaskButton(props: {
           { panel: navigation.readOnly },
         )}
       >
-        {agent.model ?? agent.title ?? props.taskId}
+        {agent?.model ?? agent?.title ?? props.label}
       </Button>
       {navigation.viewer}
     </>
@@ -93,13 +96,14 @@ function PromachosJobsDetails(props: {
                 <p className={job.needsUser ? "font-medium text-warning-foreground" : undefined}>
                   {promachosJobLabel(job, resolve)}
                 </p>
-                {job.taskIds.length === 0 ? null : (
+                {job.tasks.length === 0 ? null : (
                   <div className="flex flex-wrap gap-2">
-                    {job.taskIds.map((taskId) => (
+                    {job.tasks.map((task) => (
                       <PromachosJobTaskButton
-                        key={taskId}
+                        key={task.id}
                         parentRef={props.parentRef}
-                        taskId={taskId}
+                        task={task}
+                        label={job.title}
                         onOpenThread={props.onOpenThread}
                         onOpened={() => setOpen(false)}
                       />

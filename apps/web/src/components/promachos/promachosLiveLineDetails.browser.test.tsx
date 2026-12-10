@@ -71,7 +71,7 @@ const jobs: ReadonlyArray<PromachosJob> = [
     statusLine: null,
     needsUser: true,
     stopTaskIds: ["sign-in"],
-    taskIds: [],
+    tasks: [],
   },
   {
     id: "group-1",
@@ -81,7 +81,25 @@ const jobs: ReadonlyArray<PromachosJob> = [
     statusLine: null,
     needsUser: false,
     stopTaskIds: ["m1", "m2"],
-    taskIds: ["m1", "m2"],
+    tasks: [
+      { id: "m1", child: null },
+      { id: "m2", child: null },
+    ],
+  },
+  {
+    // A provider's own subagent: no record here, only its child thread.
+    id: "native-task",
+    kind: "task",
+    title: "Explore the repo",
+    statusLine: null,
+    needsUser: false,
+    stopTaskIds: ["native-task"],
+    tasks: [
+      {
+        id: "native-task",
+        child: { threadId: ThreadId.make("child-native"), environmentId: null },
+      },
+    ],
   },
 ];
 
@@ -106,7 +124,7 @@ it("shows one job collapsed, lists every job on Details, and opens each task the
     { router: "/test/parent" },
   );
 
-  const line = screen.getByText(/^Working on 2 things/);
+  const line = screen.getByText(/^Working on 3 things/);
   await expect.element(line).toBeVisible();
   // Collapsed: the job that needs the user leads; the long Run group waits behind Details.
   expect(line.element().textContent).toContain("Sign in to Linear: needs you");
@@ -121,9 +139,13 @@ it("shows one job collapsed, lists every job on Details, and opens each task the
   expect(onOpenThread).toHaveBeenCalledWith(ThreadId.make("child-m1"));
 
   await screen.getByRole("button", { name: "Details" }).click();
+  await screen.getByRole("dialog").getByRole("button", { name: "Explore the repo" }).click();
+  expect(onOpenThread).toHaveBeenLastCalledWith(ThreadId.make("child-native"));
+
+  await screen.getByRole("button", { name: "Details" }).click();
   await screen.getByRole("dialog").getByRole("button", { name: "grok-remote" }).click();
   // A remote child in an environment this client is not connected to opens as a linked read.
-  expect(onOpenThread).toHaveBeenCalledOnce();
+  expect(onOpenThread).toHaveBeenCalledTimes(2);
   await vi.waitFor(() =>
     expect(
       selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, parentRef).surfaces,

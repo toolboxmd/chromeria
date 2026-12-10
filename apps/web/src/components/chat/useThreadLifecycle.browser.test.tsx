@@ -356,7 +356,7 @@ it("puts the Promachos live line in the background-work slot while a child's que
           statusLine: null,
           needsUser: false,
           stopTaskIds: ["m1", "m2"],
-          taskIds: ["m1", "m2", "m3"],
+          tasks: [],
         },
       ]}
     />,

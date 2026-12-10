@@ -13,8 +13,10 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
+import { promachosTurnItemDisposition } from "./items.ts";
 import {
   promachosFailureLines,
+  promachosFailures,
   promachosJobItems,
   promachosJobLabel,
   promachosJobs,
@@ -163,7 +165,10 @@ describe("promachosJobs", () => {
         members: { running: 2, total: 3 },
         statusLine: expect.objectContaining({ text: "One reviewer done" }),
         stopTaskIds: ["m1", "m3"],
-        taskIds: ["m1", "m2", "m3"],
+        tasks: ["m1", "m2", "m3"].map((id) => ({
+          id,
+          child: { threadId: ThreadId.make(`child-${id}`), environmentId: null },
+        })),
       }),
     ]);
     expect(promachosJobLabel(jobs[0]!)).toBe("Task m1: One reviewer done");
@@ -182,7 +187,9 @@ describe("promachosJobs", () => {
         id: "solo",
         kind: "task",
         stopTaskIds: ["solo"],
-        taskIds: ["solo"],
+        tasks: [
+          { id: "solo", child: { threadId: ThreadId.make("child-solo"), environmentId: null } },
+        ],
       }),
     ]);
   });
@@ -266,6 +273,36 @@ describe("promachosJobs", () => {
     expect(jobs.map((job) => job.title)).toEqual(["pnpm dev", "pnpm watch", "long_poll"]);
   });
 
+  it("keeps a provider's own running subagent openable in its child thread", () => {
+    // Claude reports its own subagent with a task id and child thread, and no record here.
+    const native = {
+      ...itemBase,
+      id: TurnItemId.make("native-item"),
+      status: "running",
+      completedAt: null,
+      updatedAt: at(1),
+      type: "subagent",
+      subagentId: NodeId.make("native-task"),
+      origin: "provider_native",
+      providerInstanceId: ProviderInstanceId.make("claude"),
+      childThreadId: ThreadId.make("child-native"),
+      title: "Explore the repo",
+      prompt: "Explore",
+      result: null,
+    } as OrchestrationV2TurnItem;
+    const jobs = promachosJobs(source({ turnItems: [native] }));
+    expect(jobs).toEqual([
+      expect.objectContaining({
+        id: "native-task",
+        kind: "task",
+        tasks: [{ id: "native-task", child: { threadId: "child-native", environmentId: null } }],
+      }),
+    ]);
+    expect(promachosJobItems(jobs, []).map((item) => [item.kind, item.childThreadId])).toEqual([
+      ["subagent", "child-native"],
+    ]);
+  });
+
   it("trims a provider task's whitespace-only description", () => {
     const jobs = promachosJobs(
       source({
@@ -333,7 +370,7 @@ describe("promachosJobItems", () => {
 });
 
 describe("promachosFailureLines", () => {
-  it("shows a failed task with no wake and no report", () => {
+  it("shows a failed task with no failed row and no report", () => {
     expect(promachosFailureLines(source({ subagents: [task("t1", "failed")] }))).toEqual([
       expect.objectContaining({
         key: "t1:2026-12-10T10:05:00.000Z",
@@ -341,37 +378,6 @@ describe("promachosFailureLines", () => {
         title: "Task t1",
         open: { threadId: ThreadId.make("child-t1"), environmentId: null },
       }),
-    ]);
-  });
-
-  it("shows a provider's own failed subagent and a failed row a fork inherited without a record", () => {
-    const failedRow = (id: string): OrchestrationV2TurnItem =>
-      ({
-        ...itemBase,
-        id: TurnItemId.make(`row-${id}`),
-        status: "failed",
-        completedAt: at(7),
-        updatedAt: at(7),
-        type: "subagent",
-        subagentId: NodeId.make(id),
-        origin: "app_owned",
-        providerInstanceId: ProviderInstanceId.make("codex"),
-        childThreadId: ThreadId.make(`child-${id}`),
-        title: `Task ${id}`,
-        prompt: "Inherited",
-        result: null,
-      }) as OrchestrationV2TurnItem;
-    const lines = promachosFailureLines({
-      ...source({
-        subagents: [task("native", "failed", { origin: "provider_native" })],
-        // Its record exists, so the record speaks for it.
-        turnItems: [failedRow("native")],
-      }),
-      visibleTurnItems: [{ item: failedRow("inherited") }],
-    } as unknown as Parameters<typeof promachosFailureLines>[0]);
-    expect(lines.map((line) => [line.key, line.open?.threadId])).toEqual([
-      ["native:2026-12-10T10:05:00.000Z", "child-native"],
-      ["inherited:2026-12-10T10:07:00.000Z", "child-inherited"],
     ]);
   });
 
@@ -437,10 +443,9 @@ describe("promachosFailureLines", () => {
     ).toEqual(["t1", "m1"]);
   });
 
-  it("shows a follow-up's failure after a success, and after a reported failure, as the producer records it", () => {
-    const followUp = (minute: number) => ({
-      runId: RunId.make(`follow-up-${minute}`),
-      status: "failed" as const,
+  it("keeps every recorded failure until reported, through follow-ups and later successes", () => {
+    const failure = (minute: number) => ({
+      runId: RunId.make(`run-${minute}`),
       completedAt: `2026-12-10T10:${String(minute).padStart(2, "0")}:00.000Z`,
     });
     const report = statusLine("r1", 6, {
@@ -448,23 +453,138 @@ describe("promachosFailureLines", () => {
       text: "t1 failed",
       job: { kind: "delegated_task", id: "t1" },
     });
-    const keys = (subagent: OrchestrationV2Subagent) =>
-      promachosFailureLines(source({ subagents: [subagent], turnItems: [report] })).map(
-        (line) => line.key,
-      );
-    // The task completed at :05; its follow-up failed at :09.
-    expect(keys(task("t1", "completed", { latestOutcome: followUp(9) }))).toEqual([
+    const keys = (subagent: OrchestrationV2Subagent, turnItems = [report]) =>
+      promachosFailureLines(source({ subagents: [subagent], turnItems })).map((line) => line.key);
+    // Completed at :05, its follow-up failed at :09.
+    expect(keys(task("t1", "completed", { failures: [failure(9)] }))).toEqual([
       "t1:2026-12-10T10:09:00.000Z",
     ]);
-    // The task failed at :05 and was reported at :06; its follow-up failed again at :09.
-    expect(keys(task("t1", "failed", { latestOutcome: followUp(9) }))).toEqual([
+    // Failed at :05, reported at :06, failed again at :09.
+    expect(keys(task("t1", "failed", { failures: [failure(5), failure(9)] }))).toEqual([
       "t1:2026-12-10T10:09:00.000Z",
     ]);
-    // A first failure the producer also recorded as latestOutcome is one line.
+    // A follow-up failed at :09 and a later one succeeded: nothing reported the failure.
     expect(
-      promachosFailureLines(
-        source({ subagents: [task("t1", "failed", { latestOutcome: followUp(5) })] }),
-      ).map((line) => line.key),
-    ).toEqual(["t1:2026-12-10T10:05:00.000Z"]);
+      keys(task("t1", "completed", { failures: [failure(9)], followUpResult: "fixed" }), []),
+    ).toEqual(["t1:2026-12-10T10:09:00.000Z"]);
+  });
+
+  it("reads a remote follow-up's failure from a record written before failures existed", () => {
+    const remoteChild = {
+      environmentId: "cavallo",
+      threadId: ThreadId.make("remote-child"),
+      label: "cavallo",
+      originalResult: { runId: "remote-1", eventId: "e1", sequence: 1, status: "completed" },
+      latestResult: {
+        environmentId: "cavallo",
+        threadId: ThreadId.make("remote-child"),
+        runId: "remote-2",
+        eventId: "e2",
+        sequence: 2,
+        status: "failed",
+        text: "Boom",
+        truncated: false,
+      },
+    };
+    const lines = promachosFailureLines(
+      source({
+        subagents: [task("t1", "completed", { childThreadId: null, remoteChild } as never)],
+      }),
+    );
+    expect(lines.map((line) => [line.key, line.failedAt])).toEqual([
+      ["t1:e2", "2026-12-10T10:05:00.000Z"],
+    ]);
+  });
+});
+
+describe("promachosFailures", () => {
+  const row = (id: string, minute: number, fields: object): OrchestrationV2TurnItem =>
+    ({
+      ...itemBase,
+      id: TurnItemId.make(id),
+      status: "completed",
+      completedAt: at(minute),
+      updatedAt: at(minute),
+      ...fields,
+    }) as OrchestrationV2TurnItem;
+  const failedTaskRow = (id: string, minute: number) =>
+    row(`row-${id}`, minute, {
+      status: "failed",
+      type: "subagent",
+      subagentId: NodeId.make(id),
+      origin: "app_owned",
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      childThreadId: ThreadId.make(`child-${id}`),
+      title: `Task ${id}`,
+      prompt: "Task",
+      result: null,
+    });
+
+  it("keeps a failed command, wake or task row as the red line and adds none beside it", () => {
+    // Codex reports a nonzero exit as a failed command.
+    const command = row("cmd", 3, {
+      status: "failed",
+      type: "command_execution",
+      input: "pnpm test",
+    });
+    const wake = row("wake", 4, {
+      type: "notification",
+      source: { kind: "delegated_task", taskIds: [NodeId.make("t1")] },
+      outcome: "failed",
+      summary: 'Delegated task "Task t1" failed',
+    });
+    const done = row("done", 4, {
+      type: "notification",
+      source: { kind: "monitor" },
+      outcome: "completed",
+      summary: "Checks passed",
+    });
+    expect([command, wake, done, failedTaskRow("t2", 5)].map(promachosTurnItemDisposition)).toEqual(
+      ["notice", "notice", "hide", "notice"],
+    );
+    const failures = promachosFailures(
+      source({
+        // t2's row is stamped a minute before its record's failure; it still shows it.
+        subagents: [task("t1", "failed", { completedAt: at(3) }), task("t2", "failed")],
+        turnItems: [command, wake, done, failedTaskRow("t2", 4)],
+      }),
+    );
+    expect(failures.lines).toEqual([]);
+    expect([...failures.reportedItemIds]).toEqual([]);
+    // A follow-up failure after the task's own failed row is shown by its failed wake, or by a
+    // line of its own when no wake followed.
+    const followUp = (turnItems: ReadonlyArray<OrchestrationV2TurnItem>) =>
+      promachosFailures(
+        source({
+          subagents: [
+            task("t1", "failed", {
+              failures: [{ runId: RunId.make("r9"), completedAt: "2026-12-10T10:09:00.000Z" }],
+            }),
+          ],
+          turnItems: [failedTaskRow("t1", 5), ...turnItems],
+        }),
+      ).lines.map((line) => line.key);
+    expect(followUp([])).toEqual(["t1:2026-12-10T10:09:00.000Z"]);
+    expect(followUp([{ ...wake, completedAt: at(9), updatedAt: at(9) } as never])).toEqual([]);
+  });
+
+  it("hides a failed row once reported, also when a fork inherited both the row and the report", () => {
+    const report = statusLine("r1", 8, {
+      kind: "failed",
+      text: "t1 failed",
+      job: { kind: "delegated_task", id: "t1" },
+    });
+    const own = promachosFailures(
+      source({ subagents: [task("t1", "failed")], turnItems: [failedTaskRow("t1", 5), report] }),
+    );
+    expect([...own.reportedItemIds]).toEqual(["row-t1"]);
+    expect(own.lines).toEqual([]);
+    // The fork has no record and no turn items of its own; it shows its source's rows.
+    const fork = promachosFailures({
+      ...source({}),
+      visibleTurnItems: [{ item: failedTaskRow("t1", 5) }, { item: report }],
+    } as unknown as Parameters<typeof promachosFailures>[0]);
+    expect([...fork.reportedItemIds]).toEqual(["row-t1"]);
+    expect(fork.lines).toEqual([]);
   });
 });

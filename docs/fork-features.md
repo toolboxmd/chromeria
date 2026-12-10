@@ -1813,6 +1813,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/promachos/PromachosLaunch.tests.ts",
     "apps/server/src/promachos/PromachosRpc.ts",
     "apps/server/src/promachos/statusLines.test.ts",
+    "apps/server/src/promachos/taskFailures.test.ts",
+    "apps/server/src/promachos/taskFailures.ts",
     "apps/server/src/promachos/statusLines.ts",
     "apps/web/src/components/promachos/PromachosChat.browser.test.tsx",
     "apps/web/src/components/promachos/PromachosChat.tsx",

@@ -1367,13 +1367,12 @@ export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChi
  */
 const DedupedBodyMarker = Schema.optionalKey(Schema.Literal(true));
 
-/** Fork (promachos-mode): how the task's newest run ended, first result or follow-up. */
-export const OrchestrationV2SubagentOutcome = Schema.Struct({
+/** Fork (promachos-mode): one failed run of a task, its first result or a follow-up. */
+export const OrchestrationV2SubagentFailure = Schema.Struct({
   runId: RunId,
-  status: Schema.Literals(["completed", "failed", "cancelled", "interrupted"]),
   completedAt: IsoDateTime,
 });
-export type OrchestrationV2SubagentOutcome = typeof OrchestrationV2SubagentOutcome.Type;
+export type OrchestrationV2SubagentFailure = typeof OrchestrationV2SubagentFailure.Type;
 
 export const OrchestrationV2Subagent = Schema.Struct({
   nativeSegments: Schema.optional(Schema.Array(NativeExecutionSegment)),
@@ -1384,10 +1383,10 @@ export const OrchestrationV2Subagent = Schema.Struct({
   /** Fork: the latest follow-up run's own result; `result` stays the task's first one. */
   followUpResult: Schema.optional(Schema.String),
   /**
-   * Fork (promachos-mode): the newest run's outcome. `status` and `completedAt` stay the
+   * Fork (promachos-mode): every failed run, appended. `status` and `completedAt` stay the
    * first result's, so a follow-up's failure is only visible here.
    */
-  latestOutcome: Schema.optional(OrchestrationV2SubagentOutcome),
+  failures: Schema.optional(Schema.Array(OrchestrationV2SubagentFailure)),
   id: NodeId,
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),

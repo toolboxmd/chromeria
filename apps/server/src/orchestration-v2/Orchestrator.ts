@@ -105,7 +105,6 @@ import {
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2Subagent,
-  type OrchestrationV2SubagentOutcome,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   latestProviderTurnForAttempt,
@@ -262,6 +261,7 @@ import {
   runGroupWakeDetail,
 } from "./RunGroups.ts";
 import { runGroupMembers } from "@t3tools/shared/runGroups";
+import { withTaskFailure } from "../promachos/taskFailures.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { AgentBatchUnlinkState, selectedPrRemovalPlan } from "./selectedPrRemoval.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -1310,7 +1310,7 @@ const remoteStopAdvances = (prior: RemoteStop, next: RemoteStop, snapshot: Remot
 
 function delegatedTaskTerminalStatus(
   status: OrchestrationV2Run["status"],
-): OrchestrationV2SubagentOutcome["status"] | null {
+): OrchestrationV2Subagent["status"] | null {
   switch (status) {
     case "completed":
     case "failed":
@@ -13546,13 +13546,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : {}),
       ...(observation?.result === undefined
         ? {}
-        : {
-            latestOutcome: {
-              runId: observation.result.runId,
-              status: observation.result.status,
-              completedAt: DateTime.formatIso(now),
-            },
-          }),
+        : withTaskFailure(task, {
+            runId: observation.result.runId,
+            status: observation.result.status,
+            completedAt: DateTime.formatIso(now),
+          })),
       ...(observation?.result !== undefined
         ? {
             completionSource: {
@@ -20033,11 +20031,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : {
               completionSource: { runId: childRun.id, purpose: executionPurposeOf(childRun) },
               ...(followUp ? { followUpResult: result.text } : {}),
-              latestOutcome: {
+              ...withTaskFailure(task, {
                 runId: childRun.id,
                 status: terminalStatus,
                 completedAt: DateTime.formatIso(now),
-              },
+              }),
             }),
         updatedAt: now,
         // The cancelling parent gets no wake, and the task records the run it settled from.

@@ -15,7 +15,7 @@ import { mFallback, msg, plural, part, type M } from "gt-i18n";
 
 import type { ThreadStructure, ThreadStructureTurnItem } from "../state/models.ts";
 import type { PendingBackgroundWorkItem } from "../state/threadExecution.ts";
-import type { PromachosNotice } from "./items.ts";
+import { isPromachosFailedRow, type PromachosNotice } from "./items.ts";
 import { formatSubagentDisplayTitle } from "../state/subagentDisplay.ts";
 import { subagentChildTarget, type SubagentChildTarget } from "../state/threadRelationships.ts";
 
@@ -43,8 +43,14 @@ export interface PromachosJob {
   readonly needsUser: boolean;
   /** The pending task ids Stop ends for this job. */
   readonly stopTaskIds: ReadonlyArray<string>;
-  /** The delegated tasks a person can open: the task, or every Run group member. */
-  readonly taskIds: ReadonlyArray<string>;
+  /** The tasks a person can open: the task, or every Run group member, with its child thread. */
+  readonly tasks: ReadonlyArray<PromachosJobTask>;
+}
+
+export interface PromachosJobTask {
+  readonly id: string;
+  /** Where the task runs, for a task with no record here, such as a provider's own subagent. */
+  readonly child: SubagentChildTarget | null;
 }
 
 const LIVE_RUN_STATUSES = new Set(["preparing", "starting", "running"]);
@@ -135,7 +141,10 @@ export function promachosJobs(
         ),
         needsUser: false,
         stopTaskIds: running.map((member) => String(member.id)),
-        taskIds: members.map((member) => String(member.id)),
+        tasks: members.map((member) => ({
+          id: String(member.id),
+          child: subagentChildTarget(member),
+        })),
       });
       continue;
     }
@@ -147,21 +156,26 @@ export function promachosJobs(
       statusLine: newestStatusLine(posted, new Set([String(task.id)])),
       needsUser: false,
       stopTaskIds: [String(task.id)],
-      taskIds: [String(task.id)],
+      tasks: [{ id: String(task.id), child: subagentChildTarget(task) }],
     });
   }
 
-  const pushBackground = (taskId: string, title: string, needsUser: boolean) => {
+  const pushBackground = (
+    taskId: string,
+    title: string,
+    needsUser: boolean,
+    child?: SubagentChildTarget | null,
+  ) => {
     if (claimed.has(taskId)) return;
     claimed.add(taskId);
     jobs.push({
       id: taskId,
-      kind: "background",
-      title,
+      kind: child === undefined ? "background" : "task",
+      title: child === undefined ? title : formatSubagentDisplayTitle(title),
       statusLine: null,
       needsUser,
       stopTaskIds: [taskId],
-      taskIds: [],
+      tasks: child === undefined ? [] : [{ id: taskId, child }],
     });
   };
 
@@ -179,6 +193,11 @@ export function promachosJobs(
         task.taskId,
         task.description?.trim() || task.command?.trim() || task.kind,
         task.needsUserAction === true,
+        task.kind !== "subagent"
+          ? undefined
+          : task.childThreadId === undefined
+            ? null
+            : { threadId: task.childThreadId, environmentId: task.childEnvironmentId ?? null },
       );
     }
   }
@@ -200,9 +219,17 @@ export function promachosJobs(
         ? item.input.trim()
         : item.type === "dynamic_tool"
           ? item.toolName
-          : "") ||
+          : item.type === "subagent"
+            ? item.prompt.trim()
+            : "") ||
       item.type;
-    pushBackground(taskId, title, false);
+    // A provider's own subagent keeps its child thread, so it opens as its task row does.
+    pushBackground(
+      taskId,
+      title,
+      false,
+      item.type === "subagent" ? subagentChildTarget(item) : undefined,
+    );
   }
 
   for (const link of source.thread.pullRequests ?? []) {
@@ -214,7 +241,7 @@ export function promachosJobs(
       statusLine: newestStatusLine(posted, new Set([link.url])),
       needsUser: false,
       stopTaskIds: [pullRequestWatchTaskId(link)],
-      taskIds: [],
+      tasks: [],
     });
   }
   // Work only a person can finish leads, so a collapsed line never hides it.
@@ -239,7 +266,7 @@ export function promachosJobItems(
 ): ReadonlyArray<PendingBackgroundWorkItem> {
   return jobs.flatMap((job): ReadonlyArray<PendingBackgroundWorkItem> => {
     const label = promachosJobLabel(job, resolve);
-    if (job.taskIds.length === 0) {
+    if (job.tasks.length === 0) {
       return [
         {
           taskId: job.id,
@@ -250,16 +277,15 @@ export function promachosJobItems(
         },
       ];
     }
-    return job.taskIds.map((taskId) => {
-      const task = subagents.find((candidate) => candidate.id === taskId);
-      const remoteThreadId = task?.childThreadId == null ? task?.remoteChild?.threadId : undefined;
+    return job.tasks.map(({ id, child }) => {
+      const task = subagents.find((candidate) => candidate.id === id);
+      const target = task === undefined ? child : (subagentChildTarget(task) ?? child);
       return {
-        taskId,
+        taskId: id,
         kind: "subagent",
-        label: job.taskIds.length === 1 ? label : `${label} · ${task?.model ?? taskId}`,
-        childThreadId: task?.childThreadId ?? remoteThreadId,
-        childEnvironmentId:
-          remoteThreadId === undefined ? undefined : task?.remoteChild?.environmentId,
+        label: job.tasks.length === 1 ? label : `${label} · ${task?.model ?? id}`,
+        childThreadId: target?.threadId,
+        childEnvironmentId: target?.environmentId ?? undefined,
       };
     });
   });
@@ -304,32 +330,111 @@ export interface PromachosFailureLine {
 }
 
 type FailureSource = Pick<ThreadStructure, "turnItems" | "subagents"> &
-  Partial<Pick<ThreadStructure, "visibleTurnItems">>;
+  Partial<Pick<ThreadStructure, "visibleTurnItems">> & {
+    readonly thread?: Pick<ThreadStructure["thread"], "pullRequests">;
+  };
+
+type FailureTask = Pick<
+  OrchestrationV2Subagent,
+  "title" | "prompt" | "childThreadId" | "remoteChild" | "runGroupId"
+> & { readonly id: string };
+
+/** The thread's own and inherited items once each: forks show their source's rows too. */
+function shownItems(source: FailureSource): ReadonlyArray<ThreadStructureTurnItem> {
+  const byId = new Map<string, ThreadStructureTurnItem>();
+  for (const item of source.turnItems) byId.set(String(item.id), item);
+  for (const visible of source.visibleTurnItems ?? []) {
+    if (!byId.has(String(visible.item.id))) byId.set(String(visible.item.id), visible.item);
+  }
+  return [...byId.values()];
+}
+
+interface FailedRow {
+  readonly itemId: string;
+  readonly type: ThreadStructureTurnItem["type"];
+  readonly atMs: number;
+  /** The jobs a status line names to report it: tasks, their Run groups, a pull request URL. */
+  readonly jobIds: ReadonlySet<string>;
+}
+
+function failedRows(source: FailureSource, items: ReadonlyArray<ThreadStructureTurnItem>) {
+  const groupOf = new Map(
+    source.subagents.flatMap((task) =>
+      task.runGroupId === undefined ? [] : [[String(task.id), task.runGroupId] as const],
+    ),
+  );
+  const withGroups = (taskIds: ReadonlyArray<string>) =>
+    new Set(taskIds.flatMap((id) => [id, ...(groupOf.has(id) ? [groupOf.get(id)!] : [])]));
+  const rows: FailedRow[] = [];
+  for (const item of items) {
+    if (!isPromachosFailedRow(item)) continue;
+    const atMs = epochMillis(item.completedAt ?? item.startedAt);
+    let jobIds: ReadonlySet<string> = new Set();
+    if (item.type === "subagent") jobIds = withGroups([String(item.subagentId)]);
+    if (item.type === "notification" && item.source.kind === "delegated_task") {
+      jobIds = withGroups(item.source.taskIds.map(String));
+    }
+    if (item.type === "notification" && item.source.kind === "monitor") {
+      const stamp = item.source.pullRequest;
+      const link = (source.thread?.pullRequests ?? []).find(
+        (candidate) =>
+          stamp !== undefined &&
+          candidate.host === stamp.host &&
+          candidate.repository === stamp.repository &&
+          candidate.number === stamp.number,
+      );
+      if (link !== undefined) jobIds = new Set([link.url]);
+    }
+    rows.push({ itemId: String(item.id), type: item.type, atMs, jobIds });
+  }
+  return rows;
+}
 
 /**
- * A red line per task failure: the recorded one, a follow-up's (`latestOutcome`), and failed rows
- * with no record here, such as a fork's inherited rows. Only a later `failed` or `needs_you`
- * status line naming the task or its Run group clears it; replies do not.
+ * Failures in a Promachos chat. A failed task, wake or command row stays as its own red line;
+ * `reportedItemIds` lists the rows a later `failed` or `needs_you` status line naming their job
+ * has reported, which hide. A task failure with no failed row, such as a follow-up recorded only
+ * in `failures`, gets a red line of its own in `lines`. Replies report nothing.
  */
-export function promachosFailureLines(source: FailureSource): ReadonlyArray<PromachosFailureLine> {
-  const reports = postedStatusLines(source.turnItems).filter(
+export interface PromachosFailureView {
+  readonly lines: ReadonlyArray<PromachosFailureNotice>;
+  readonly reportedItemIds: ReadonlySet<string>;
+}
+
+export function promachosFailures(
+  source: FailureSource,
+  resolve: M = mFallback,
+): PromachosFailureView {
+  const items = shownItems(source);
+  const reports = postedStatusLines(items).filter(
     (entry) =>
       entry.line.job !== undefined &&
       (entry.line.kind === "failed" || entry.line.kind === "needs_you"),
   );
+  const reported = (jobIds: ReadonlySet<string>, atMs: number) =>
+    reports.some((entry) => entry.atMs > atMs && jobIds.has(entry.line.job!.id));
+  const rows = failedRows(source, items);
+  return {
+    lines: failureNotices(failureLines(source, rows, reported), resolve),
+    reportedItemIds: new Set(
+      rows.filter((row) => reported(row.jobIds, row.atMs)).map((row) => row.itemId),
+    ),
+  };
+}
+
+// A wake is stamped a moment after the failure it reports, never much before.
+const ROW_CLOCK_SLACK_MS = 1_000;
+
+function failureLines(
+  source: FailureSource,
+  rows: ReadonlyArray<FailedRow>,
+  reported: (jobIds: ReadonlySet<string>, atMs: number) => boolean,
+): ReadonlyArray<PromachosFailureLine> {
   const lines = new Map<string, PromachosFailureLine>();
-  const add = (
-    task: Pick<
-      OrchestrationV2Subagent,
-      "title" | "prompt" | "childThreadId" | "remoteChild" | "runGroupId"
-    > & { readonly id: string },
-    failedAt: string,
-  ) => {
-    const key = `${task.id}:${failedAt}`;
-    if (lines.has(key)) return;
-    const failedAtMs = Date.parse(failedAt);
+  const add = (task: FailureTask, key: string, failedAt: string, shown: boolean) => {
+    if (shown || lines.has(key)) return;
     const named = new Set([task.id, ...(task.runGroupId ? [task.runGroupId] : [])]);
-    if (reports.some((entry) => entry.atMs > failedAtMs && named.has(entry.line.job!.id))) return;
+    if (reported(named, Date.parse(failedAt))) return;
     lines.set(key, {
       key,
       taskId: task.id,
@@ -340,28 +445,59 @@ export function promachosFailureLines(source: FailureSource): ReadonlyArray<Prom
       remoteChild: task.remoteChild,
     });
   };
-  const recorded = new Set<string>();
-  for (const task of source.subagents) {
-    const id = String(task.id);
-    recorded.add(id);
-    if (task.status === "failed" && task.completedAt !== null) {
-      add({ ...task, id }, DateTime.formatIso(task.completedAt));
+  for (const record of source.subagents) {
+    const task = { ...record, id: String(record.id) };
+    const naming = rows.filter((row) => row.jobIds.has(task.id));
+    // The task's failed row shows its recorded failure; a failed wake after it shows a follow-up's.
+    const wakeShows = (failedAt: string) =>
+      naming.some(
+        (row) =>
+          row.type === "notification" && row.atMs >= Date.parse(failedAt) - ROW_CLOCK_SLACK_MS,
+      );
+    const first =
+      record.status === "failed" && record.completedAt !== null
+        ? DateTime.formatIso(record.completedAt)
+        : null;
+    if (first !== null) add(task, `${task.id}:${first}`, first, naming.length > 0);
+    for (const failure of record.failures ?? []) {
+      if (failure.completedAt === first) continue;
+      add(
+        task,
+        `${task.id}:${failure.completedAt}`,
+        failure.completedAt,
+        wakeShows(failure.completedAt),
+      );
     }
-    if (task.latestOutcome?.status === "failed")
-      add({ ...task, id }, task.latestOutcome.completedAt);
-  }
-  const items = [
-    ...source.turnItems,
-    ...(source.visibleTurnItems ?? []).map((visible) => visible.item),
-  ];
-  for (const item of items) {
-    if (item.type !== "subagent" || item.status !== "failed" || item.completedAt === null) continue;
-    const id = String(item.subagentId);
-    if (recorded.has(id)) continue;
-    add({ ...item, id, runGroupId: undefined }, DateTime.formatIso(item.completedAt));
+    // Records from before `failures` keep only the newest remote result.
+    const latest = record.remoteChild?.latestResult;
+    if (
+      record.failures === undefined &&
+      latest?.status === "failed" &&
+      latest.runId !== record.remoteChild?.originalResult?.runId
+    ) {
+      add(
+        task,
+        `${task.id}:${latest.eventId}`,
+        DateTime.formatIso(record.updatedAt),
+        naming.some((row) => row.type === "notification"),
+      );
+    }
   }
   return [...lines.values()].sort(
     (left, right) => Date.parse(left.failedAt) - Date.parse(right.failedAt),
+  );
+}
+
+/** The derived red lines alone, for callers and tests that need no row bookkeeping. */
+export function promachosFailureLines(source: FailureSource): ReadonlyArray<PromachosFailureLine> {
+  const items = shownItems(source);
+  const reports = postedStatusLines(items).filter(
+    (entry) =>
+      entry.line.job !== undefined &&
+      (entry.line.kind === "failed" || entry.line.kind === "needs_you"),
+  );
+  return failureLines(source, failedRows(source, items), (jobIds, atMs) =>
+    reports.some((entry) => entry.atMs > atMs && jobIds.has(entry.line.job!.id)),
   );
 }
 
@@ -376,12 +512,11 @@ export interface PromachosFailureNotice {
   readonly notice: PromachosNotice;
 }
 
-/** The red failure lines as chat notices that open the failed task. */
-export function promachosFailureNotices(
-  source: FailureSource,
-  resolve: M = mFallback,
+function failureNotices(
+  lines: ReadonlyArray<PromachosFailureLine>,
+  resolve: M,
 ): ReadonlyArray<PromachosFailureNotice> {
-  return promachosFailureLines(source).map((line) => ({
+  return lines.map((line) => ({
     key: line.key,
     failedAt: line.failedAt,
     notice: {

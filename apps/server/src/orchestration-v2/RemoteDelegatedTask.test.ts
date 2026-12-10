@@ -892,12 +892,11 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
           assert.equal(task.remoteChild?.originalResult?.runId, "remote-original");
           assert.equal(task.remoteChild?.originalResult?.eventId, "remote-terminal-1");
           assert.equal(task.remoteChild?.latestResult?.text, `Result ${n}`);
-          // The task keeps its first status; a follow-up's failure shows in latestOutcome.
+          // The task keeps its first status; a follow-up's failure is recorded in failures.
           assert.equal(task.status, "completed");
-          assert.equal(task.latestOutcome?.status, n === 3 ? "failed" : "completed");
-          assert.equal(
-            task.latestOutcome?.runId,
-            n === 1 ? "remote-original" : `remote-followup-${n}`,
+          assert.deepEqual(
+            task.failures?.map((failure) => failure.runId),
+            n === 3 ? ["remote-followup-3"] : undefined,
           );
           assert.equal(
             task.completionSource?.runId,
@@ -941,7 +940,10 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
           (task) => task.id === taskId,
         )!;
         assert.equal(monitor.remoteChild?.latestResult?.runId, "remote-followup-3");
-        assert.equal(monitor.latestOutcome?.status, "failed");
+        assert.deepEqual(
+          monitor.failures?.map((failure) => failure.runId),
+          ["remote-followup-3"],
+        );
         assert.equal(monitor.result, "Result 1");
         assert.equal((yield* Ref.get(offers)).length, 3);
         yield* orchestrator.dispatch({

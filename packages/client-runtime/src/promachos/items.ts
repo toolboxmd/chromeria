@@ -10,6 +10,7 @@ import {
 import { statusLineFromToolItem, type StatusLineKind } from "@t3tools/shared/toolOutput";
 
 import { formatSubagentDisplayTitle } from "../state/subagentDisplay.ts";
+import { notificationChildThreadId, notificationSubagentId } from "../state/threadExecution.ts";
 import { subagentChildTarget } from "../state/threadRelationships.ts";
 
 export type PromachosTurnItemDisposition = "keep" | "notice" | "hide";
@@ -61,15 +62,15 @@ export function promachosTurnItemDisposition(
     case "handoff":
     case "fork":
       return "notice";
-    // The live line shows running tasks and the red failure line failed ones; wakes stay quiet.
+    // The live line shows running work; only a failure stays in the chat, as its red line.
     case "subagent":
     case "notification":
-      return "hide";
+    case "command_execution":
+      return isPromachosFailedRow(item) ? "notice" : "hide";
     case "reasoning":
     case "todo_list":
     case "user_input_request":
     case "file_change":
-    case "command_execution":
     case "file_search":
     case "web_search":
     case "approval_request":
@@ -84,6 +85,21 @@ export function promachosTurnItemDisposition(
       const exhaustive: never = item;
       return exhaustive;
     }
+  }
+}
+
+/** A task, wake or command that failed: Promachos mode keeps it as a red line until reported. */
+export function isPromachosFailedRow(
+  item: Pick<OrchestrationV2TurnItem, "type" | "status"> & { readonly outcome?: unknown },
+): boolean {
+  switch (item.type) {
+    case "subagent":
+    case "command_execution":
+      return item.status === "failed";
+    case "notification":
+      return item.outcome === "failed";
+    default:
+      return false;
   }
 }
 
@@ -121,6 +137,49 @@ export function promachosNoticeForTurnItem(
   fallbackLabel?: string,
 ): PromachosNotice | null {
   switch (item.type) {
+    case "notification": {
+      if (item.outcome !== "failed") return null;
+      const label = cleanPromachosNoticeLabel(item.summary || fallbackLabel || "");
+      if (!label) return null;
+      // Multi-task Run group / aggregate notices must not link to one arbitrary member.
+      if (item.source.kind === "delegated_task" && item.source.taskIds.length > 1) {
+        return { label, tone: "failed", alert: true };
+      }
+      const childThreadId = notificationChildThreadId(item.source);
+      const subagentId = notificationSubagentId(item.source);
+      const taskIds =
+        item.source.kind === "delegated_task" && item.source.taskIds.length === 1
+          ? item.source.taskIds
+          : undefined;
+      const target: PromachosNoticeTarget | undefined =
+        childThreadId !== undefined || subagentId !== undefined || taskIds !== undefined
+          ? {
+              ...(childThreadId !== undefined ? { threadId: childThreadId } : {}),
+              ...(subagentId !== undefined ? { subagentId } : {}),
+              ...(taskIds !== undefined ? { taskIds } : {}),
+            }
+          : undefined;
+      return target === undefined
+        ? { label, tone: "failed", alert: true }
+        : { label, tone: "failed", alert: true, target };
+    }
+    case "subagent": {
+      if (item.status !== "failed") return null;
+      const label = cleanPromachosNoticeLabel(item.title || item.prompt || fallbackLabel || "");
+      if (!label) return null;
+      const child = subagentChildTarget(item);
+      const target: PromachosNoticeTarget = {
+        ...(child !== null ? { threadId: child.threadId, environmentId: child.environmentId } : {}),
+        subagentId: item.subagentId,
+        ...(item.remoteChild !== undefined ? { remoteChild: item.remoteChild } : {}),
+      };
+      return { label, tone: "failed", alert: true, target };
+    }
+    case "command_execution": {
+      if (item.status !== "failed") return null;
+      const label = cleanPromachosNoticeLabel(item.title || item.input || fallbackLabel || "");
+      return label ? { label, tone: "failed", alert: true } : null;
+    }
     case "system_notice": {
       if (item.voiceCallReceipt !== undefined) {
         const title = item.voiceCallReceipt.title.trim() || "Voice chat";
