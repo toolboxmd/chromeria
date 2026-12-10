@@ -50,6 +50,7 @@ import * as Option from "effect/Option";
 import {
   HttpClient,
   HttpClientRequest,
+  HttpClientResponse,
   HttpMethod,
   HttpRouter,
   HttpServerRequest,
@@ -539,6 +540,10 @@ export const layerApi = HttpApiBuilder.group(
 );
 
 const decodeDeviceIdOption = Schema.decodeUnknownOption(DeviceId);
+const ServeEmuDevicesResponse = Schema.Struct({
+  ok: Schema.Boolean,
+  defaultSerial: Schema.NullOr(DeviceId),
+});
 
 const ALLOWED_PATHS: ReadonlyArray<RegExp> = [
   /^\/api\/devices$/,
@@ -1196,12 +1201,30 @@ const handler = Effect.gen(function* () {
   if (peerTicket !== undefined) upstreamSearch.set("viewerTicket", peerTicket);
   const search = upstreamSearch.size > 0 ? `?${upstreamSearch.toString()}` : "";
   const screenshotDevice = upstreamSearch.get("device");
+  const isServeEmuDeviceRoute =
+    peerTicket === undefined &&
+    hubPath.startsWith("/vendor/serve-emu/") &&
+    hubPath !== "/vendor/serve-emu/api/devices";
+  const parsedAndroidMirrorDevice =
+    isServeEmuDeviceRoute && screenshotDevice !== null
+      ? decodeDeviceIdOption(screenshotDevice)
+      : undefined;
+  if (parsedAndroidMirrorDevice !== undefined && Option.isNone(parsedAndroidMirrorDevice)) {
+    return HttpServerResponse.text("Invalid device selector", { status: 400 });
+  }
+  const androidMirrorDevice =
+    parsedAndroidMirrorDevice !== undefined && Option.isSome(parsedAndroidMirrorDevice)
+      ? parsedAndroidMirrorDevice.value
+      : undefined;
   if (
     peerTicket === undefined &&
     screenshotDevice &&
     ["/vendor/serve-sim/api/screenshot", "/vendor/serve-emu/api/screenshot"].includes(hubPath)
   ) {
-    const { png } = yield* devices.screenshot({ hostId: ready.hostId, deviceId: screenshotDevice });
+    const { png } = yield* devices.screenshot({
+      hostId: ready.hostId,
+      deviceId: androidMirrorDevice ?? screenshotDevice,
+    });
     return HttpServerResponse.uint8Array(png, {
       contentType: "image/png",
       headers: { "cache-control": "no-store, no-transform" },
@@ -1219,21 +1242,6 @@ const handler = Effect.gen(function* () {
   const upstreamHeaders =
     routed?.headers ??
     (ready.hub.token === undefined ? undefined : { authorization: `Bearer ${ready.hub.token}` });
-  const isServeEmuDeviceRoute =
-    peerTicket === undefined &&
-    hubPath.startsWith("/vendor/serve-emu/") &&
-    hubPath !== "/vendor/serve-emu/api/devices";
-  const parsedAndroidMirrorDevice =
-    isServeEmuDeviceRoute && screenshotDevice !== null
-      ? decodeDeviceIdOption(screenshotDevice)
-      : undefined;
-  if (parsedAndroidMirrorDevice !== undefined && Option.isNone(parsedAndroidMirrorDevice)) {
-    return HttpServerResponse.text("Invalid device selector", { status: 400 });
-  }
-  const androidMirrorDevice =
-    parsedAndroidMirrorDevice !== undefined && Option.isSome(parsedAndroidMirrorDevice)
-      ? parsedAndroidMirrorDevice.value
-      : undefined;
   const hasStreamTracker =
     Object.hasOwn(devices, "trackAndroidMirrorStream") &&
     typeof devices.trackAndroidMirrorStream === "function";
@@ -1242,13 +1250,50 @@ const handler = Effect.gen(function* () {
     typeof devices.trackAndroidMirrorActivity === "function";
   if (upgrade) {
     if (isServeEmuDeviceRoute && hubPath === "/vendor/serve-emu/ws" && hasStreamTracker) {
+      let wsDevice = androidMirrorDevice;
+      let wsUpstreamUrl = upstreamUrl;
+      if (wsDevice === undefined) {
+        // Resolve serve-emu's default serial without starting capture and pin it onto the WS URL
+        // so retirement tracks the exact device this socket streams without disconnecting others.
+        const httpClientOpt = yield* Effect.serviceOption(HttpClient.HttpClient);
+        if (Option.isNone(httpClientOpt)) {
+          return HttpServerResponse.text("Device selector is required", { status: 400 });
+        }
+        const devicesReq = HttpClientRequest.get(
+          `${ready.hub.origin}/vendor/serve-emu/api/devices`,
+        ).pipe(upstreamHeaders ? HttpClientRequest.setHeaders(upstreamHeaders) : (req) => req);
+        const resolved = yield* HttpClient.withScope(httpClientOpt.value)
+          .execute(devicesReq)
+          .pipe(
+            Effect.flatMap((res) =>
+              res.status >= 200 && res.status < 300
+                ? HttpClientResponse.schemaBodyJson(ServeEmuDevicesResponse)(res).pipe(
+                    Effect.option,
+                  )
+                : Effect.succeedNone,
+            ),
+            Effect.timeoutOption("5 seconds"),
+            Effect.option,
+          );
+        const devicesPayload = Option.flatten(Option.flatten(resolved));
+        if (Option.isNone(devicesPayload)) {
+          return HttpServerResponse.text("Device selector is required", { status: 400 });
+        }
+        if (devicesPayload.value.defaultSerial === null) {
+          return HttpServerResponse.text("No booted Android device found", { status: 503 });
+        }
+        wsDevice = devicesPayload.value.defaultSerial;
+        const pinnedSearch = new URLSearchParams(upstreamSearch);
+        pinnedSearch.set("device", wsDevice);
+        wsUpstreamUrl = `${ready.hub.origin}${hubPath}?${pinnedSearch.toString()}`;
+      }
       return yield* devices.trackAndroidMirrorStream!(
         ready.hostId,
-        androidMirrorDevice,
+        wsDevice,
         ({ sessionEnded, trackHandshake, confirmStartup }) =>
           proxyWebSocket(
             request,
-            upstreamUrl.replace(/^http/, "ws"),
+            wsUpstreamUrl.replace(/^http/, "ws"),
             routed?.protocols,
             upstreamHeaders,
             recheck,

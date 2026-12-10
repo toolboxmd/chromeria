@@ -3184,6 +3184,7 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
                   Effect.sync(() => {
                     tracked.push({ hostId, deviceId });
                   }).pipe(Effect.andThen(effect)),
+                screenshot: () => Effect.die("Unexpected screenshot call for invalid selector"),
               }),
             ),
             Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, client)),
@@ -3239,6 +3240,13 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
               ),
             );
             expect(overlongRes.status).toBe(400);
+            const overlongScreenshotRes = await handler(
+              new Request(
+                `http://proxy.test/api/device-hub/vendor/serve-emu/api/screenshot?device=${"a".repeat(257)}`,
+                { method: "POST" },
+              ),
+            );
+            expect(overlongScreenshotRes.status).toBe(400);
           }),
           Effect.promise(dispose),
         );
@@ -3304,7 +3312,7 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         expect(mirrorState.hostProcesses.has(91)).toBe(false);
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
 
-        // Clean expiry when no delayed mirror ever spawns: clears after the 120s cold-start window.
+        // Clean expiry when no delayed mirror ever spawns: clears after the 180s cold-start window.
         const thread2 = ThreadId.make("thread-unconfirmed-ws-expiry");
         yield* service.open(
           {
@@ -3325,7 +3333,13 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         yield* service.closeIdleAgentSessions(thread2, Effect.succeed(true));
         yield* Fiber.join(streamFiber2);
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
-        for (const delay of ["5 seconds", "15 seconds", "30 seconds", "60 seconds"] as const) {
+        for (const delay of [
+          "5 seconds",
+          "15 seconds",
+          "30 seconds",
+          "60 seconds",
+          "60 seconds",
+        ] as const) {
           yield* TestClock.adjust(delay);
           expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([]);
           expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
@@ -3335,7 +3349,7 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
 
         // Interrupted device-scoped HTTP request while session is open still keeps deferred cleanup
-        // even if the session retires 61s later (within serve-emu's 120s cold-start budget).
+        // even if the session retires 125s later (within serve-emu's 180s worst-case pre-spawn budget).
         const thread3 = ThreadId.make("thread-interrupted-http-device");
         yield* service.open(
           {
@@ -3356,7 +3370,7 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         );
         yield* Deferred.await(httpStarted);
         yield* Fiber.interrupt(httpFiber);
-        yield* TestClock.adjust("61 seconds");
+        yield* TestClock.adjust("125 seconds");
         const retiredAfterHttp = yield* service.closeIdleAgentSessions(
           thread3,
           Effect.succeed(true),
@@ -3413,10 +3427,48 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         expect(mirrorState.hostProcesses.has(96)).toBe(false);
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
 
-        // Two open Android devices + selectorless WS: retiring Device A ends the selectorless WS
-        // even while Device B stays open, and cleans up Device A's late mirror without touching B.
+        // Two open Android devices + selectorless WS through DeviceHubProxy:
+        // Proxy resolves serve-emu's defaultSerial (Device B) and pins ?device=B on the upstream WS.
+        // Retiring Device A stops A's mirror while Device B's live viewer keeps receiving frames;
+        // retiring Device B then closes the viewer and stops B's mirror.
+        const wsHub = yield* Effect.acquireRelease(
+          Effect.sync(() => new NodeWS.WebSocketServer({ host: "127.0.0.1", port: 0 })),
+          (server) =>
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  for (const client of server.clients) client.terminate();
+                  server.close(() => resolve());
+                }),
+            ),
+        );
+        if (!wsHub.address()) {
+          yield* Effect.promise(
+            () => new Promise<void>((resolve) => wsHub.once("listening", resolve)),
+          );
+        }
+        const wsHubAddress = wsHub.address();
+        if (typeof wsHubAddress !== "object" || !wsHubAddress) throw new Error("Missing hub port");
+        const hubOrigin = `http://127.0.0.1:${wsHubAddress.port}`;
+        let pinnedUpstreamDevice: string | null = null;
+        let hubServerSocket: NodeWS.WebSocket | undefined;
+        const hubSocketReady = Promise.withResolvers<void>();
+        const hubSocketClosed = Promise.withResolvers<void>();
+        wsHub.on("connection", (socket, req) => {
+          pinnedUpstreamDevice = new URL(req.url ?? "/", hubOrigin).searchParams.get("device");
+          hubServerSocket = socket;
+          socket.once("close", hubSocketClosed.resolve);
+          socket.send(Uint8Array.of(0x11));
+          hubSocketReady.resolve();
+        });
+
         const twoDeviceHost = makeFakeAndroidHost({
+          hubOrigin,
           hostProcesses: [
+            [
+              98,
+              `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-98989898.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=98989898`,
+            ],
             [
               99,
               `adb -s ${OTHER_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-99999999.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=99999999`,
@@ -3468,31 +3520,86 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
           },
           { openedByAgent: true },
         );
-        const selectorlessWsReady = yield* Deferred.make<void>();
-        const selectorlessWsFiber = yield* Effect.forkChild(
-          twoDeviceService.trackAndroidMirrorStream!(
-            LOCAL_DEVICE_HOST_ID,
-            undefined,
-            ({ sessionEnded }) =>
-              Deferred.succeed(selectorlessWsReady, undefined).pipe(Effect.andThen(sessionEnded)),
+        const defaultSerialClient = HttpClient.make((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({ ok: true, defaultSerial: OTHER_SERIAL }),
+            ),
           ),
         );
-        yield* Deferred.await(selectorlessWsReady);
+        const proxyServices = yield* Layer.build(
+          HttpRouter.serve(
+            DeviceHubProxy.layer.pipe(
+              Layer.provide(Layer.succeed(HttpClient.HttpClient, defaultSerialClient)),
+            ),
+            { disableListenLog: true },
+          ).pipe(
+            Layer.provideMerge(NodeHttpServer.layerTest),
+            Layer.provide(
+              Layer.mock(SessionStore.SessionStore, {
+                cookieName: "test",
+                legacyCookieName: undefined,
+                awaitInvalidation: () => Effect.never,
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
+                authenticateWebSocketUpgrade: () =>
+                  Effect.succeed({
+                    sessionId: AuthSessionId.make("test"),
+                    subject: "test",
+                    method: "bearer-access-token",
+                    scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                  }),
+              } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]),
+            ),
+            Layer.provide(Layer.succeed(DeviceService.DeviceService, twoDeviceService)),
+          ),
+        );
+        const proxyWsOrigin = HttpServer.formatAddress(
+          Context.get(proxyServices, HttpServer.HttpServer).address,
+        ).replace(/^http/, "ws");
+        const receivedFrames: number[][] = [];
+        const firstViewerFrame = Promise.withResolvers<void>();
+        const secondViewerFrame = Promise.withResolvers<void>();
+        const viewerClosed = Promise.withResolvers<void>();
+        const viewer = yield* Effect.acquireRelease(
+          Effect.sync(
+            () =>
+              new WebSocket(`${proxyWsOrigin}/api/device-hub/vendor/serve-emu/ws?wsTicket=test`),
+          ),
+          (socket) => Effect.sync(() => socket.close()),
+        );
+        viewer.binaryType = "arraybuffer";
+        viewer.addEventListener(
+          "error",
+          () => firstViewerFrame.reject(new Error("Selectorless WebSocket upgrade failed")),
+          { once: true },
+        );
+        viewer.addEventListener("close", () => viewerClosed.resolve(), { once: true });
+        viewer.addEventListener("message", ({ data }) => {
+          receivedFrames.push(Array.from(new Uint8Array(data as ArrayBuffer)));
+          if (receivedFrames.length === 1) firstViewerFrame.resolve();
+          else if (receivedFrames.length === 2) secondViewerFrame.resolve();
+        });
+        yield* Effect.promise(() =>
+          Promise.all([hubSocketReady.promise, firstViewerFrame.promise]),
+        );
+        expect(pinnedUpstreamDevice).toBe(OTHER_SERIAL);
+
+        // Retiring Device A stops A's mirror while Device B's viewer stays open and receives frames.
         yield* twoDeviceService.closeIdleAgentSessions(threadA, Effect.succeed(true));
-        yield* Fiber.join(selectorlessWsFiber);
-        expect(yield* twoDeviceService.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(
-          true,
-        );
-        twoDeviceHost.mirrorState.hostProcesses.set(
-          98,
-          `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-98989898.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=98989898`,
-        );
-        yield* TestClock.adjust("5 seconds");
-        expect(yield* twoDeviceService.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([
-          { hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL, hostPids: [98], devicePids: [] },
-        ]);
         expect(twoDeviceHost.mirrorState.hostProcesses.has(98)).toBe(false);
         expect(twoDeviceHost.mirrorState.hostProcesses.has(99)).toBe(true);
+        hubServerSocket!.send(Uint8Array.of(0x22));
+        yield* Effect.promise(() => secondViewerFrame.promise);
+        expect(receivedFrames).toEqual([[0x11], [0x22]]);
+
+        // Retiring Device B closes B's viewer and stops B's mirror.
+        yield* twoDeviceService.closeIdleAgentSessions(threadB, Effect.succeed(true));
+        yield* Effect.promise(() => Promise.all([viewerClosed.promise, hubSocketClosed.promise]));
+        expect(twoDeviceHost.mirrorState.hostProcesses.has(99)).toBe(false);
 
         // Settled bogus/historical device selectors are pruned and never re-scanned on later
         // selectorless requests.

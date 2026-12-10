@@ -39,6 +39,7 @@ const QUIET_HOST_RETRY_DELAYS = [
   Duration.seconds(30),
   Duration.seconds(60),
   Duration.seconds(60),
+  Duration.seconds(60),
 ] as const;
 
 export class DeviceMirrorLifecycleReactor extends Context.Service<
@@ -192,23 +193,32 @@ const make = Effect.gen(function* () {
       threadLock.withLock(threadId, effect);
     const deviceStates = yield* devices.subscribe;
     const scheduledHostRetries = new Set<DeviceHostId>();
+    const hostRetryEpoch = new Map<DeviceHostId, number>();
 
     // Bounded backoff ensures transient failures recover on quiet hosts without polling forever.
     const scheduleHostRetry = Effect.fnUntraced(function* (hostId: DeviceHostId) {
-      if (scheduledHostRetries.has(hostId)) return;
       if (!(yield* devices.hasPendingAndroidMirrorCleanup(hostId))) return;
+      hostRetryEpoch.set(hostId, (hostRetryEpoch.get(hostId) ?? 0) + 1);
+      if (scheduledHostRetries.has(hostId)) return;
       scheduledHostRetries.add(hostId);
       yield* forkParked(
         Effect.gen(function* () {
-          for (const delay of QUIET_HOST_RETRY_DELAYS) {
-            yield* Effect.sleep(delay);
-            if (!(yield* devices.hasPendingAndroidMirrorCleanup(hostId))) return;
-            const current = yield* devices.state;
-            if (!current.hosts.some((host) => host.id === hostId)) return;
-            const hostStatus = current.hostStatuses[hostId]?.status;
-            if (hostStatus !== undefined && hostStatus !== "ready") return;
-            yield* processHost(current, hostId, runForThreadSync);
-            if (!(yield* devices.hasPendingAndroidMirrorCleanup(hostId))) return;
+          let epoch = hostRetryEpoch.get(hostId) ?? 0;
+          while (true) {
+            for (const delay of QUIET_HOST_RETRY_DELAYS) {
+              yield* Effect.sleep(delay);
+              if (!(yield* devices.hasPendingAndroidMirrorCleanup(hostId))) return;
+              const current = yield* devices.state;
+              if (!current.hosts.some((host) => host.id === hostId)) return;
+              const hostStatus = current.hostStatuses[hostId]?.status;
+              if (hostStatus !== undefined && hostStatus !== "ready") return;
+              yield* processHost(current, hostId, runForThreadSync);
+              if (!(yield* devices.hasPendingAndroidMirrorCleanup(hostId))) return;
+            }
+            // If another cleanup was queued while this schedule ran, run one fresh bounded pass.
+            const latestEpoch = hostRetryEpoch.get(hostId) ?? 0;
+            if (latestEpoch === epoch) return;
+            epoch = latestEpoch;
           }
         }).pipe(
           Effect.catchCause((cause) =>

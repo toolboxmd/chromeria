@@ -331,7 +331,7 @@ export class DeviceService extends Context.Service<
     /** Tracks a proxied Android stream, tearing it down if its sessions retire and stopping any leftover mirror on exit. */
     readonly trackAndroidMirrorStream?: <A, E, R>(
       hostId: DeviceHostId,
-      deviceId: DeviceId | undefined,
+      deviceId: DeviceId,
       run: (controls: {
         readonly sessionEnded: Effect.Effect<void>;
         readonly trackHandshake: <B, E2, R2>(
@@ -531,8 +531,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       readonly host: DeviceHost.DeviceHost["Service"];
     }
   >();
-  // serve-emu allows 30s each for locate/fingerprint/push plus copy/forward before scrcpy spawns.
-  const ANDROID_STARTUP_CONFIRM_WINDOW_MS = 120_000;
+  // serve-emu allows up to 30s locate + 30s hash + 45s JAR prep + 35s forward retries + discovery.
+  const ANDROID_STARTUP_CONFIRM_WINDOW_MS = 180_000;
   interface AndroidMirrorActivityTracker {
     inFlight: number;
     completions: number;
@@ -2590,39 +2590,28 @@ try {
       });
     }
     const matchesSession = (session: DeviceSession) =>
-      session.hostId === hostId &&
-      (deviceId !== undefined ? session.deviceId === deviceId : session.platform === "android");
-    const initialSessions = (yield* SynchronizedRef.get(stateRef)).state.sessions;
-    const initialDeviceIds =
-      deviceId !== undefined
-        ? initialSessions.some(matchesSession)
-          ? [deviceId]
-          : []
-        : [...new Set(initialSessions.filter(matchesSession).map((session) => session.deviceId))];
-    // For a selectorless WS, any initially-open Android device retiring may be the one serve-emu selected.
-    const anyInitialDeviceEnded = (sessions: ReadonlyArray<DeviceSession>) =>
-      initialDeviceIds.some(
-        (id) => !sessions.some((session) => session.hostId === hostId && session.deviceId === id),
-      );
-    const sessionEnded: Effect.Effect<void> =
-      initialDeviceIds.length === 0
-        ? Effect.never
-        : Effect.scoped(
-            Effect.gen(function* () {
-              const subscription = yield* PubSub.subscribe(statePubSub);
-              const checkGone = () =>
-                SynchronizedRef.get(stateRef).pipe(
-                  Effect.map(({ state }) => anyInitialDeviceEnded(state.sessions)),
-                );
-              if (yield* checkGone()) return;
-              while (true) {
-                const next = yield* PubSub.take(subscription);
-                if (anyInitialDeviceEnded(next.sessions)) {
-                  return;
-                }
+      session.hostId === hostId && session.deviceId === deviceId;
+    const hadSessionAtStart = (yield* SynchronizedRef.get(stateRef)).state.sessions.some(
+      matchesSession,
+    );
+    const sessionEnded: Effect.Effect<void> = !hadSessionAtStart
+      ? Effect.never
+      : Effect.scoped(
+          Effect.gen(function* () {
+            const subscription = yield* PubSub.subscribe(statePubSub);
+            const checkGone = () =>
+              SynchronizedRef.get(stateRef).pipe(
+                Effect.map(({ state }) => !state.sessions.some(matchesSession)),
+              );
+            if (yield* checkGone()) return;
+            while (true) {
+              const next = yield* PubSub.take(subscription);
+              if (!next.sessions.some(matchesSession)) {
+                return;
               }
-            }),
-          );
+            }
+          }),
+        );
     let startupConfirmed = false;
     return yield* Effect.acquireUseRelease(
       Effect.void,
@@ -2642,15 +2631,11 @@ try {
             const deadline = (yield* Clock.currentTimeMillis) + ANDROID_STARTUP_CONFIRM_WINDOW_MS;
             markUnconfirmedAndroidStartup(host, deviceId, deadline);
           }
-          if (deviceId !== undefined) {
-            const { state } = yield* SynchronizedRef.get(stateRef);
-            const stillOpen = state.sessions.some(matchesSession);
-            if (!stillOpen) {
-              yield* cleanupUnusedAndroidMirrorOnHost(host, hostId, deviceId);
-            }
-            return;
+          const { state } = yield* SynchronizedRef.get(stateRef);
+          const stillOpen = state.sessions.some(matchesSession);
+          if (!stillOpen) {
+            yield* cleanupUnusedAndroidMirrorOnHost(host, hostId, deviceId);
           }
-          yield* cleanupUnusedAndroidMirrorsOnHost(host, hostId);
         }).pipe(Effect.ignore),
     );
   });
