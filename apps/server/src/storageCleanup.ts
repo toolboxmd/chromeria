@@ -1013,6 +1013,8 @@ const make = Effect.gen(function* () {
     rules: WorktreeCleanupRules,
     /** Paths of checkouts inspected on their own; a gitlink there may differ only on disk. */
     nestedCheckouts: ReadonlySet<string> = new Set(),
+    /** Relative prefix from the worktree root when inspecting a submodule, so anchored patterns stay root-relative. */
+    pathPrefix = "",
   ) {
     const status = yield* git.execute({
       operation: "StorageCleanup.localChanges",
@@ -1088,11 +1090,14 @@ const make = Effect.gen(function* () {
       } else {
         const patterns = compileRegenerablePatterns(rules.regenerableIgnoredPaths);
         const seenIgnored = new Set<string>();
+        const matchEntry = (entry: string) =>
+          pathPrefix !== "" ? `${pathPrefix}/${entry}` : entry;
         for (const entry of ignored.stdout.split("\0")) {
           if (entry === "") continue;
-          if (matchesCompiledRegenerablePath(entry, patterns)) continue;
-          if (entry.endsWith("/") && mayContainRegenerableChild(entry, patterns)) {
-            const pruned = yield* inspectIgnoredDirectoryPruned(cwd, entry, patterns);
+          const matchPath = matchEntry(entry);
+          if (matchesCompiledRegenerablePath(matchPath, patterns)) continue;
+          if (entry.endsWith("/") && mayContainRegenerableChild(matchPath, patterns)) {
+            const pruned = yield* inspectIgnoredDirectoryPruned(cwd, entry, patterns, pathPrefix);
             if (!pruned.complete) complete = false;
             for (const item of pruned.paths) {
               if (!seenIgnored.has(item)) {
@@ -1112,7 +1117,8 @@ const make = Effect.gen(function* () {
     if (uncommittedPaths.length === 0 && hidden === null && ignoredPaths.length === 0 && complete) {
       return null;
     }
-    const reason =
+    const ignoredReason = ignoredPaths.length > 0 ? formatIgnoredFilesReason(ignoredPaths) : null;
+    const baseReason =
       uncommittedPaths.length > 0
         ? `has uncommitted changes (${uncommittedPaths.length} ${uncommittedPaths.length === 1 ? "file" : "files"})`
         : hidden !== null
@@ -1120,6 +1126,10 @@ const make = Effect.gen(function* () {
           : !complete
             ? "ignored files exceed the inspection limit"
             : formatIgnoredFilesReason(ignoredPaths);
+    const reason =
+      (uncommittedPaths.length > 0 || hidden !== null) && ignoredReason !== null
+        ? `${baseReason} and ${ignoredReason.replace(/^has /, "")}`
+        : baseReason;
     return {
       reason,
       paths: [...uncommittedPaths, ...hiddenPaths, ...ignoredPaths],
@@ -1233,11 +1243,11 @@ const make = Effect.gen(function* () {
       let firstSubReason: string | null = null;
       const subDigest = NodeCrypto.createHash("sha256");
       for (const submodule of paths) {
-        const changes = yield* inspectLocalChanges(submodule, rules);
+        const relSub = path.relative(rootForRel, submodule).split(path.sep).join("/");
+        const changes = yield* inspectLocalChanges(submodule, rules, undefined, relSub);
         if (changes !== null) {
           if (firstSubReason === null) firstSubReason = `submodule ${changes.reason}`;
           if (!changes.complete) subComplete = false;
-          const relSub = path.relative(rootForRel, submodule).split(path.sep).join("/");
           subDigest.update(`${relSub}\0${changes.statusDigest}\0`);
           for (const item of changes.paths) {
             subPaths.push(relSub ? `${relSub}/${item}` : item);
@@ -1280,6 +1290,7 @@ const make = Effect.gen(function* () {
             return { force: false, reason: "submodule inspection exceeded the limit" };
           const { subRoot, target } = unchecked.pop()!;
           const relInSub = path.relative(subRoot, target).split(path.sep).join("/");
+          const relFromRoot = path.relative(root, target).split(path.sep).join("/");
           const isDir =
             (yield* fs.realPath(target)) === path.resolve(target) &&
             (yield* fs.stat(target)).type === "Directory";
@@ -1287,19 +1298,18 @@ const make = Effect.gen(function* () {
             if (
               compiledRegenerable !== null &&
               relInSub !== "" &&
-              matchesCompiledRegenerablePath(relInSub, compiledRegenerable)
+              matchesCompiledRegenerablePath(relFromRoot, compiledRegenerable)
             ) {
               continue;
             }
             foundDeinitFile = true;
-            const relFile = path.relative(root, target).split(path.sep).join("/");
-            if (relFile) deinitPaths.push(relFile);
+            if (relFromRoot) deinitPaths.push(relFromRoot);
             continue;
           }
           if (relInSub !== "") {
             if (
               compiledRegenerable !== null
-                ? matchesCompiledRegenerablePath(`${relInSub}/`, compiledRegenerable)
+                ? matchesCompiledRegenerablePath(`${relFromRoot}/`, compiledRegenerable)
                 : path.basename(target) === "node_modules"
             ) {
               continue;

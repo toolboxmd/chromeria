@@ -932,9 +932,9 @@ it.live.each(["repository", "uppercase", "bare"] as const)(
     ),
 );
 
-const submoduleCleanupFixture = () =>
+const submoduleCleanupFixture = (storageCleanup?: Parameters<typeof cleanupFixture>[0]) =>
   Effect.gen(function* () {
-    const fixture = yield* cleanupFixture();
+    const fixture = yield* cleanupFixture(storageCleanup);
     const { command, repo, worktree } = fixture;
     const submodule = `${worktree}/module`;
     const child = `${submodule}/child`;
@@ -3670,6 +3670,21 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         yield* fs.writeFileString(`${worktree}/_work/out.jsonl`, "row1\nrow2-still-writing\n");
         yield* service.runNow;
         expect(dispatchedCommands).toHaveLength(1);
+
+        // Same-size overwrite with preserved mtime must also be detected as a file change.
+        const sameSizeFile = `${worktree}/_work/out.jsonl`;
+        yield* fs.writeFileString(sameSizeFile, "1111");
+        const fixedTime = DateTime.toDate(DateTime.makeUnsafe("2026-06-10T12:00:00.000Z"));
+        yield* fs.utimes(sameSizeFile, fixedTime, fixedTime);
+        yield* TestClock.adjust("24 hours");
+        yield* service.runNow;
+        // Now overwrite with same size and restore the exact same mtime.
+        const wakesBefore = dispatchedCommands.length;
+        yield* fs.writeFileString(sameSizeFile, "2222");
+        yield* fs.utimes(sameSizeFile, fixedTime, fixedTime);
+        yield* TestClock.adjust("24 hours");
+        yield* service.runNow;
+        expect(dispatchedCommands).toHaveLength(wakesBefore);
       }),
     ),
   );
@@ -3964,6 +3979,46 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           if (deepWake?.type === "message.dispatch") {
             expect(deepWake.text).toContain("module/tracked.txt");
           }
+        }),
+      ),
+  );
+
+  it.live(
+    "keeps anchored project regenerable patterns root-relative for submodules and names ignored files alongside tracked edits",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, repo, worktree, submodule, command } =
+            yield* submoduleCleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 8,
+              worktreeOnDelete: true,
+              regenerableIgnoredPaths: ["/generated/"],
+            });
+          // Put an ignored file inside module/generated/; anchored /generated/ must NOT match it.
+          const subExclude = (yield* command(submodule, [
+            "rev-parse",
+            "--git-path",
+            "info/exclude",
+          ])).stdout.trim();
+          yield* fs.writeFileString(subExclude, "generated/\n");
+          yield* fs.makeDirectory(`${submodule}/generated`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/generated/result.txt`, "keep me\n");
+
+          const subReport = yield* service.runNow;
+          expect(subReport.entries.find((entry) => entry.path === worktree)).toMatchObject({
+            outcome: "kept",
+          });
+          expect(yield* fs.readFileString(`${submodule}/generated/result.txt`)).toBe("keep me\n");
+
+          // When both a tracked edit and an ignored .env exist, the report reason still names .env.
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, ".env\n");
+          yield* fs.writeFileString(`${worktree}/tracked.txt`, "edited\n");
+          yield* fs.writeFileString(`${worktree}/.env`, "secret=1\n");
+          const combinedReport = yield* service.runNow;
+          const combinedEntry = combinedReport.entries.find((entry) => entry.path === worktree);
+          expect(combinedEntry?.outcome).toBe("kept");
+          expect(combinedEntry?.reason).toContain(".env");
         }),
       ),
   );
