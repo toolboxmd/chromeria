@@ -12,7 +12,7 @@ import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as Cause from "effect/Cause";
 import { msg, T, useGT } from "gt-react-native";
-import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import * as Haptics from "expo-haptics";
 import { Accelerometer } from "expo-sensors";
 import { AppState, Pressable, View } from "react-native";
@@ -121,12 +121,18 @@ function QualifiedDevicePreviewScreen({
     <View className="flex-1 bg-sheet">
       {/* The route hides the native header and status bar, so the bar clears the Dynamic Island itself. */}
       <View className="px-3 pb-2" style={{ paddingTop: Math.max(insets.top, 12) }}>
-        <DeviceBar
-          title={resource.platform === "ios" ? gt`iOS device` : gt`Android device`}
-          onClose={onClose}
-          homeDisabled={!inputConnected}
-          onHome={() => streamRef.current?.home()}
-        />
+        <GlassSurface className="flex-row items-center gap-1 p-1">
+          <SheetCloseButton accessibilityLabel={gt`Close device preview`} onClose={onClose} />
+          <AppText numberOfLines={1} className="flex-1 text-center font-t3-medium text-base">
+            {resource.platform === "ios" ? gt`iOS device` : gt`Android device`}
+          </AppText>
+          <ControlPill
+            accessibilityLabel={gt({ context: "device home button" })`Home`}
+            icon="house"
+            disabled={!inputConnected}
+            onPress={() => streamRef.current?.home()}
+          />
+        </GlassSurface>
       </View>
       {focused && foreground ? (
         <OpenDevicePreview
@@ -399,14 +405,19 @@ export function DevicePreviewScreen({
             />
           ) : null}
           <View className="px-3" style={{ paddingTop: Math.max(insets.top, 12) }}>
-            <DeviceBar
-              title={preview?.name ?? gt({ context: "screen title" })`Devices`}
-              onClose={onClose}
-              homeDisabled={!inputConnected}
-              onHome={pressHome}
-            >
+            <GlassSurface className="flex-row items-center gap-1 p-1">
+              <SheetCloseButton accessibilityLabel={gt`Close device preview`} onClose={onClose} />
+              <AppText numberOfLines={1} className="flex-1 text-center font-t3-medium text-base">
+                {preview?.name ?? gt({ context: "screen title" })`Devices`}
+              </AppText>
+              <ControlPill
+                accessibilityLabel={gt({ context: "device home button" })`Home`}
+                icon="house"
+                disabled={!inputConnected}
+                onPress={pressHome}
+              />
               <DeviceOptionsMenu items={menuItems} />
-            </DeviceBar>
+            </GlassSurface>
           </View>
         </Animated.View>
       ) : (
@@ -429,37 +440,6 @@ export function DevicePreviewScreen({
         </View>
       )}
     </View>
-  );
-}
-
-function DeviceBar({
-  title,
-  onClose,
-  homeDisabled,
-  onHome,
-  children,
-}: {
-  readonly title: string;
-  readonly onClose: () => void;
-  readonly homeDisabled: boolean;
-  readonly onHome: () => void;
-  readonly children?: ReactNode;
-}) {
-  const gt = useGT();
-  return (
-    <GlassSurface className="flex-row items-center gap-1 p-1">
-      <SheetCloseButton accessibilityLabel={gt`Close device preview`} onClose={onClose} />
-      <AppText numberOfLines={1} className="flex-1 text-center font-t3-medium text-base">
-        {title}
-      </AppText>
-      <ControlPill
-        accessibilityLabel={gt({ context: "device home button" })`Home`}
-        icon="house"
-        disabled={homeDisabled}
-        onPress={onHome}
-      />
-      {children}
-    </GlassSurface>
   );
 }
 
