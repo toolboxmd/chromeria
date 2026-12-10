@@ -3068,4 +3068,375 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         yield* Deferred.await(clientK2.closed);
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
+
+  it.live(
+    "recovers orphaned active calls on restart during title generation and after transient markReceiptPending SQLite busy, delivering speech to provider continuity",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-voice-orphan-active-" });
+        const dbPath = pathSvc.join(tmpDir, "voice-orphan.sqlite");
+        const threadId = ThreadId.make("thread-orphan-title-crash");
+
+        // (a) Simulate process crash while title generation is in flight: call stays `active`
+        // with became_ready = 1 and checkpointed spoken entries.
+        const titleEntered = yield* Deferred.make<void>();
+        const titleHold = yield* Deferred.make<void>();
+        const scope1 = yield* Scope.make();
+        let crashedCallId: PromachosVoiceCallId;
+        let neverReadyCallId: PromachosVoiceCallId;
+        {
+          const h1 = yield* makeHarness({
+            databasePath: dbPath,
+            configOverrides: {
+              titleGenerator: () =>
+                Deferred.succeed(titleEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(titleHold)),
+                  Effect.as("Should never finish"),
+                ),
+            },
+          }).pipe(Scope.provide(scope1));
+          const session1 = yield* h1.issueAuthSession(AuthStandardClientScopes, "orphan-crash");
+          yield* h1.createThread({ threadId, prismRole: "promachos" });
+
+          // Also seed an orphaned active row that NEVER became ready and has zero entries.
+          neverReadyCallId = PromachosVoiceCallId.make("voice:never-ready-orphan");
+          yield* h1.voiceStore.createCall({
+            callId: neverReadyCallId,
+            threadId,
+            model: DEFAULT_PROMACHOS_VOICE_MODEL,
+            voice: DEFAULT_PROMACHOS_VOICE_NAME,
+            language: DEFAULT_PROMACHOS_VOICE_LANGUAGE,
+            startedAt: IsoDateTime.make("2026-12-09T19:00:00.000Z"),
+            afterRunOrdinal: 0,
+          });
+
+          const start1 = yield* h1.voice.startVoiceCall(session1, { threadId });
+          crashedCallId = start1.callId;
+          const client1 = yield* connectClientVoiceWs(
+            `${h1.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(start1.token)}`,
+          ).pipe(Scope.provide(scope1));
+          const conn1 = yield* h1.fakeGemini.nextConnection;
+          yield* Deferred.await(conn1.setupDeferred);
+          yield* takeMatchingFrame(client1.jsonFrames, (frame) => frame.type === "ready");
+
+          yield* conn1.sendJson({
+            serverContent: {
+              inputTranscription: {
+                text: "Remember release token ORPHAN_TITLE_CRASH_FACT.",
+                finished: true,
+              },
+            },
+          });
+          yield* takeMatchingFrame(
+            client1.jsonFrames,
+            (frame) => frame.type === "transcript" && frame.final === true,
+          );
+
+          // Trigger hangup and wait until finalizeOnce blocks inside title generation.
+          yield* client1.sendJson({ type: "hangup" });
+          yield* Deferred.await(titleEntered);
+
+          // Abruptly close server scope while title generation is still blocked.
+          yield* Scope.close(scope1, Exit.void);
+        }
+
+        // Reopen SQLite in a fresh server scope: startup recovery MUST finalize the orphaned
+        // active call with one visible receipt AND expose its speech to provider continuity,
+        // while closing the never-ready 0-entry orphan WITHOUT emitting a 0s receipt.
+        const scope2 = yield* Scope.make();
+        {
+          const h2 = yield* makeHarness({
+            databasePath: dbPath,
+            seedProjects: false,
+          }).pipe(Scope.provide(scope2));
+
+          const receipts = (yield* h2.projections.getThreadRecords(threadId, [
+            "turnItems",
+          ])).turnItems.filter(
+            (item) => item.type === "system_notice" && item.voiceCallReceipt !== undefined,
+          );
+          assert.equal(receipts.length, 1);
+          if (receipts[0]?.type === "system_notice") {
+            assert.equal(receipts[0].voiceCallReceipt?.callId, crashedCallId);
+            assert.equal(receipts[0].voiceCallReceipt?.entryCount, 1);
+          }
+
+          const neverReadyRow = yield* h2.voiceStore.getCall(threadId, neverReadyCallId);
+          assert.isTrue(Option.isSome(neverReadyRow));
+          if (Option.isSome(neverReadyRow)) {
+            assert.equal(neverReadyRow.value.status, "finalized");
+          }
+
+          const unseen = yield* PromachosVoiceStore.forProvider(Option.some(h2.voiceStore), {
+            threadId,
+            providerThreadId: ProviderThreadId.make("pt-after-orphan-restart"),
+            nativeThreadId: "native-after-orphan-restart",
+          });
+          assert.deepEqual(unseen.callIds, [crashedCallId]);
+          assert.include(unseen.entries[0]!.text, "ORPHAN_TITLE_CRASH_FACT");
+
+          // Second recovery pass is idempotent.
+          yield* h2.voice.recoverPendingReceipts(threadId);
+          const receiptsAfterSecond = (yield* h2.projections.getThreadRecords(threadId, [
+            "turnItems",
+          ])).turnItems.filter(
+            (item) => item.type === "system_notice" && item.voiceCallReceipt !== undefined,
+          );
+          assert.equal(receiptsAfterSecond.length, 1);
+          yield* Scope.close(scope2, Exit.void);
+        }
+
+        // (b) Simulated SQLite busy error failing markReceiptPending during finalizeOnce:
+        // once busy clears, recovery emits exactly one receipt AND delivers speech to forProvider.
+        let simulateSqliteBusy = true;
+        const hBusy = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            markReceiptPending: (input) =>
+              simulateSqliteBusy
+                ? Effect.fail(
+                    new PromachosVoiceStore.PromachosVoiceStoreError({
+                      operation: "markReceiptPending",
+                      cause: new Error("SQLITE_BUSY: database is locked"),
+                    }),
+                  )
+                : base.markReceiptPending(input),
+          }),
+        });
+        const sessionBusy = yield* hBusy.issueAuthSession(AuthStandardClientScopes, "busy-recover");
+        const threadBusy = ThreadId.make("thread-mark-pending-busy-recover");
+        yield* hBusy.createThread({ threadId: threadBusy, prismRole: "promachos" });
+
+        const startBusy = yield* hBusy.voice.startVoiceCall(sessionBusy, { threadId: threadBusy });
+        const clientBusy = yield* connectClientVoiceWs(
+          `${hBusy.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startBusy.token)}`,
+        );
+        const connBusy = yield* hBusy.fakeGemini.nextConnection;
+        yield* Deferred.await(connBusy.setupDeferred);
+        yield* takeMatchingFrame(clientBusy.jsonFrames, (frame) => frame.type === "ready");
+
+        yield* connBusy.sendJson({
+          serverContent: {
+            inputTranscription: {
+              text: "Database failover key is SQLITE_BUSY_RECOVERED_FACT.",
+              finished: true,
+            },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientBusy.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === true,
+        );
+
+        yield* clientBusy.sendJson({ type: "hangup" });
+        const endedBusy = yield* takeMatchingFrame(
+          clientBusy.jsonFrames,
+          (frame) => frame.type === "ended",
+        );
+        assert.isUndefined(endedBusy.receiptTurnItemId);
+        yield* Deferred.await(clientBusy.closed);
+
+        // Clear simulated busy lock and trigger production recovery via getVoiceCallTranscript.
+        simulateSqliteBusy = false;
+        const recoveredTranscript = yield* hBusy.voice.getVoiceCallTranscript(sessionBusy, {
+          threadId: threadBusy,
+          callId: startBusy.callId,
+        });
+        assert.equal(recoveredTranscript.status, "finalized");
+        assert.equal(recoveredTranscript.entries.length, 1);
+
+        const busyReceipts = (yield* hBusy.projections.getThreadRecords(threadBusy, [
+          "turnItems",
+        ])).turnItems.filter(
+          (item) => item.type === "system_notice" && item.voiceCallReceipt !== undefined,
+        );
+        assert.equal(busyReceipts.length, 1);
+
+        const unseenBusy = yield* PromachosVoiceStore.forProvider(Option.some(hBusy.voiceStore), {
+          threadId: threadBusy,
+          providerThreadId: ProviderThreadId.make("pt-after-busy-recover"),
+          nativeThreadId: "native-after-busy-recover",
+        });
+        assert.deepEqual(unseenBusy.callIds, [startBusy.callId]);
+        assert.include(unseenBusy.entries[0]!.text, "SQLITE_BUSY_RECOVERED_FACT");
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "forwards intervening conn0 speech via clientContent before next audio on no-handle GoAway reconnect and deduplicates Prism kit across concurrent functionCalls",
+    () =>
+      Effect.gen(function* () {
+        // 1. Hold conn1 setupComplete while a final spoken correction arrives on conn0;
+        // once conn1 is released, conn1 MUST receive clientContent(turnComplete: false)
+        // carrying that correction BEFORE the next client audio packet.
+        const conn1Hold = createAsyncGate();
+        const hGap = yield* makeHarness({
+          holdSetupCompleteOnConnection: (connectionIndex) =>
+            connectionIndex === 1 ? conn1Hold : null,
+        });
+        const sessionGap = yield* hGap.issueAuthSession(AuthStandardClientScopes, "goaway-gap");
+        const threadGap = ThreadId.make("thread-goaway-intervening-speech");
+        yield* hGap.createThread({ threadId: threadGap, prismRole: "promachos" });
+
+        const startGap = yield* hGap.voice.startVoiceCall(sessionGap, { threadId: threadGap });
+        const clientGap = yield* connectClientVoiceWs(
+          `${hGap.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startGap.token)}`,
+        );
+        const conn0 = yield* hGap.fakeGemini.nextConnection;
+        yield* Deferred.await(conn0.setupDeferred);
+        yield* takeMatchingFrame(clientGap.jsonFrames, (frame) => frame.type === "ready");
+
+        yield* conn0.sendJson({
+          serverContent: {
+            inputTranscription: { text: "Initial plan: use MySQL.", finished: true },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientGap.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === true,
+        );
+
+        // Trigger GoAway with NO resumption handle.
+        yield* conn0.sendJson({ goAway: { timeLeft: "5s" } });
+        yield* takeMatchingFrame(
+          clientGap.jsonFrames,
+          (frame) => frame.type === "state" && frame.state === "reconnecting",
+        );
+
+        // conn1 connects and sends setup (captured BEFORE the correction), then pauses before setupComplete.
+        const conn1 = yield* hGap.fakeGemini.nextConnection;
+        const conn1Setup = (yield* Deferred.await(conn1.setupDeferred)).setup as {
+          systemInstruction: { parts: Array<{ text: string }> };
+        };
+        assert.include(conn1Setup.systemInstruction.parts[0]!.text, "Initial plan: use MySQL.");
+        assert.notInclude(
+          conn1Setup.systemInstruction.parts[0]!.text,
+          "Correction: use PostgreSQL instead.",
+        );
+
+        // Final spoken correction arrives on conn0 WHILE conn1 is still handshaking!
+        yield* conn0.sendJson({
+          serverContent: {
+            inputTranscription: {
+              text: "Correction: use PostgreSQL instead.",
+              finished: true,
+            },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientGap.jsonFrames,
+          (frame) =>
+            frame.type === "transcript" &&
+            frame.final === true &&
+            typeof frame.text === "string" &&
+            frame.text.includes("PostgreSQL"),
+        );
+
+        // Release conn1 setupComplete -> server drains/closes conn0, replays correction via
+        // clientContent (turnComplete: false) on conn1, then installs conn1 and emits listening.
+        conn1Hold.release();
+        const resumedState = yield* takeMatchingFrame(
+          clientGap.jsonFrames,
+          (frame) => frame.type === "state" && frame.state === "listening",
+        );
+        assert.include(resumedState.detail ?? "", "restored spoken transcript context");
+        yield* Deferred.await(conn0.closed);
+
+        // Send next audio frame from client and assert conn1 receives clientContent BEFORE audio!
+        yield* clientGap.sendBinary(new Uint8Array([10, 20, 30, 40]));
+        const firstConn1Msg = yield* takeMatchingInboxMessage(conn1.messages, () => true);
+        const secondConn1Msg = yield* takeMatchingInboxMessage(conn1.messages, () => true);
+
+        assert.isTrue("clientContent" in firstConn1Msg);
+        const clientContent = firstConn1Msg.clientContent as {
+          turnComplete: boolean;
+          turns: Array<{ role: string; parts: Array<{ text: string }> }>;
+        };
+        assert.equal(clientContent.turnComplete, false);
+        assert.equal(clientContent.turns.length, 1);
+        assert.equal(clientContent.turns[0]!.role, "user");
+        assert.include(
+          clientContent.turns[0]!.parts[0]!.text,
+          "Correction: use PostgreSQL instead.",
+        );
+
+        assert.isTrue("realtimeInput" in secondConn1Msg);
+
+        yield* clientGap.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientGap.closed);
+
+        // 2. Concurrent send_message calls in a single functionCalls array must attach the
+        // Promachos first-turn Prism kit to ONLY ONE accepted user message.
+        const hConcurrent = yield* makeHarness({
+          prismService: {
+            resolve: () =>
+              Effect.succeed({
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.4-promachos-batch",
+                },
+                kitText: "PROMACHOS_BATCH_KIT_ONCE",
+              } as never),
+          } as unknown as Prism.PrismService["Service"],
+          providerRegistry: {} as ProviderRegistry.ProviderRegistry["Service"],
+        });
+        const sessionC = yield* hConcurrent.issueAuthSession(
+          AuthStandardClientScopes,
+          "concurrent-kit",
+        );
+
+        // Call 1: materialize draft and hang up with 0 runs.
+        const callC1 = yield* hConcurrent.voice.startVoiceCall(sessionC, {
+          materializeDraft: {
+            commandId: CommandId.make("draft-concurrent-kit"),
+            title: "Concurrent kit thread",
+          },
+        });
+        const clientC1 = yield* connectClientVoiceWs(
+          `${hConcurrent.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(callC1.token)}`,
+        );
+        const connC1 = yield* hConcurrent.fakeGemini.nextConnection;
+        yield* Deferred.await(connC1.setupDeferred);
+        yield* takeMatchingFrame(clientC1.jsonFrames, (frame) => frame.type === "ready");
+        yield* clientC1.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientC1.closed);
+
+        // Call 2: send TWO send_message calls inside ONE functionCalls array.
+        const callC2 = yield* hConcurrent.voice.startVoiceCall(sessionC, {
+          threadId: callC1.threadId,
+        });
+        const clientC2 = yield* connectClientVoiceWs(
+          `${hConcurrent.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(callC2.token)}`,
+        );
+        const connC2 = yield* hConcurrent.fakeGemini.nextConnection;
+        yield* Deferred.await(connC2.setupDeferred);
+        yield* takeMatchingFrame(clientC2.jsonFrames, (frame) => frame.type === "ready");
+
+        yield* connC2.sendJson({
+          toolCall: {
+            functionCalls: [
+              { id: "tc-batch-1", name: "send_message", args: { text: "Concurrent first task." } },
+              { id: "tc-batch-2", name: "send_message", args: { text: "Concurrent second task." } },
+            ],
+          },
+        });
+        yield* takeMatchingInboxMessage(connC2.messages, (msg) => "toolResponse" in msg);
+        yield* takeMatchingInboxMessage(connC2.messages, (msg) => "toolResponse" in msg);
+
+        const batchRecords = yield* hConcurrent.projections.getThreadRecords(callC1.threadId, [
+          "messages",
+        ]);
+        const batchUsers = batchRecords.messages.filter((msg) => msg.role === "user");
+        assert.equal(batchUsers.length, 2);
+        const messagesWithKit = batchUsers.filter((msg) =>
+          msg.text.includes("PROMACHOS_BATCH_KIT_ONCE"),
+        );
+        assert.equal(messagesWithKit.length, 1);
+
+        yield* clientC2.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientC2.closed);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
 });

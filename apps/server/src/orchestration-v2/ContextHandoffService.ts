@@ -2,6 +2,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import {
   type OrchestrationV2AppThread,
   OrchestrationV2ContextHandoff,
+  type OrchestrationV2HistoricalMessage,
   type OrchestrationV2TurnItem,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
@@ -25,6 +26,7 @@ import {
   handoffByteCap,
   handoffCoverage,
   historicalMessage,
+  historyResponseItems,
   limitCommandOutput,
   renderHistory,
   selectHistory,
@@ -521,67 +523,104 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           coveredRunOrdinals: input.coveredRunOrdinals,
           items: input.deltaItems,
         });
-        const baseMessages = input.deltaItems.flatMap((item) => {
-          const message = historicalMessage(limitCommandOutput(item));
-          return message === null ? [] : [message];
-        });
-        const voiceForkMessages: Array<{
-          readonly role: "user";
-          readonly text: string;
-          readonly threadId: ThreadId;
-          readonly runId: RunId | null;
-          readonly itemId: OrchestrationV2TurnItem["id"];
-          readonly providerThreadId: ProviderThreadId | null;
-          readonly status: OrchestrationV2TurnItem["status"];
-          readonly kind: "user_message";
-        }> = [];
-        if (Option.isSome(promachosVoiceStore) && input.sourceThreadId !== input.targetThreadId) {
-          // Walk newest-first against the combined history budget and stop fetching voice call
-          // transcripts as soon as the budget is spent.
+        const baseByIndex: Array<OrchestrationV2HistoricalMessage | null> = input.deltaItems.map(
+          (item) => historicalMessage(limitCommandOutput(item)),
+        );
+        const expandedVoiceByIndex = new Map<number, OrchestrationV2HistoricalMessage>();
+        const hasExpandableVoiceReceipts =
+          Option.isSome(promachosVoiceStore) &&
+          input.sourceThreadId !== input.targetThreadId &&
+          input.deltaItems.some(
+            (item) =>
+              item.type === "system_notice" &&
+              item.voiceCallReceipt !== undefined &&
+              item.voiceCallReceipt.entryCount > 0,
+          );
+        if (hasExpandableVoiceReceipts && Option.isSome(promachosVoiceStore)) {
+          // Match handoffBudget.selectHistory selectability & priority rules while walking
+          // newest-first: skip oversized items that selectHistory cannot select (without charging
+          // them against the transcript budget), skip known-empty receipts (entryCount === 0),
+          // and stop fetching voice transcripts once the remaining budget can no longer fit any.
+          const conversationKinds = new Set([
+            "user_message",
+            "assistant_message",
+            "proposed_plan",
+            "error",
+          ]);
+          const messageSelectionCost = (message: OrchestrationV2HistoricalMessage): number => {
+            const responseCost =
+              Buffer.byteLength(JSON.stringify(historyResponseItems([message], "")[1])) + 1;
+            const renderedCost =
+              Buffer.byteLength(JSON.stringify(renderHistory([message], "").slice(2))) + 4;
+            return Math.max(responseCost, renderedCost);
+          };
+          const VOICE_ENVELOPE_RESERVE_BYTES = 256;
           let remainingBytes = historyBudget;
+          let chargedLatestNonConversation = false;
           for (let index = input.deltaItems.length - 1; index >= 0; index -= 1) {
-            if (remainingBytes <= 0) break;
+            if (remainingBytes <= VOICE_ENVELOPE_RESERVE_BYTES) break;
             const item = input.deltaItems[index]!;
             if (item.type === "system_notice" && item.voiceCallReceipt !== undefined) {
-              if (voiceForkMessages.length > 0 && remainingBytes < 128) break;
+              if (item.voiceCallReceipt.entryCount === 0) continue;
               const found = yield* promachosVoiceStore.value
                 .getCall(input.sourceThreadId, item.voiceCallReceipt.callId)
                 .pipe(Effect.orElseSucceed(() => Option.none()));
-              if (Option.isNone(found)) continue;
+              if (Option.isNone(found) || found.value.entries.length === 0) continue;
+              const textBudget = Math.min(remainingBytes - VOICE_ENVELOPE_RESERVE_BYTES, 8 * 1024);
               const text = PromachosVoiceStore.formatVoiceCallTranscriptForContext({
                 title: found.value.title,
                 startedAt: found.value.startedAt,
                 durationSeconds: found.value.durationSeconds,
                 entries: found.value.entries,
-                maxBytes: Math.min(remainingBytes, 8 * 1024),
+                maxBytes: textBudget,
               });
               if (text.length === 0) continue;
-              const cost = Buffer.byteLength(text, "utf8");
-              if (cost > remainingBytes && voiceForkMessages.length > 0) break;
-              remainingBytes = Math.max(0, remainingBytes - cost);
-              voiceForkMessages.unshift({
-                role: "user" as const,
+              const voiceMessage: OrchestrationV2HistoricalMessage = {
+                role: "user",
                 text,
                 threadId: item.threadId,
                 runId: item.runId,
                 itemId: item.id,
                 providerThreadId: item.providerThreadId,
                 status: item.status,
-                kind: "user_message" as const,
-              });
+                kind: "user_message",
+              };
+              const cost = messageSelectionCost(voiceMessage);
+              if (voiceMessage.text.length > remainingBytes || cost > remainingBytes) {
+                continue;
+              }
+              remainingBytes -= cost;
+              expandedVoiceByIndex.set(index, voiceMessage);
             } else {
-              const message = historicalMessage(limitCommandOutput(item));
-              if (message !== null) {
-                remainingBytes = Math.max(
-                  0,
-                  remainingBytes - Buffer.byteLength(message.text, "utf8"),
-                );
+              const message = baseByIndex[index];
+              if (message === null || message === undefined) continue;
+              const isConversation = conversationKinds.has(message.kind);
+              if (!isConversation && chargedLatestNonConversation) continue;
+              if (message.text.length > remainingBytes) continue;
+              const cost = messageSelectionCost(message);
+              if (cost > remainingBytes) continue;
+              remainingBytes -= cost;
+              if (!isConversation) {
+                chargedLatestNonConversation = true;
               }
             }
           }
         }
+        // Preserve exact chronological source order across ordinary messages and expanded voice calls.
+        const combinedMessages: Array<OrchestrationV2HistoricalMessage> = [];
+        for (let index = 0; index < input.deltaItems.length; index += 1) {
+          const expanded = expandedVoiceByIndex.get(index);
+          if (expanded !== undefined) {
+            combinedMessages.push(expanded);
+          } else {
+            const base = baseByIndex[index];
+            if (base !== null && base !== undefined) {
+              combinedMessages.push(base);
+            }
+          }
+        }
         const selected = selectHistory({
-          messages: [...baseMessages, ...voiceForkMessages],
+          messages: combinedMessages,
           coverage,
           budget: historyBudget,
         });

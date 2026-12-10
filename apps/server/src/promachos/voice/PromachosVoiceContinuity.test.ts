@@ -1927,4 +1927,298 @@ describe("Promachos voice cross-provider appContext continuity (#1224)", () => {
         }).pipe(Effect.provide(layerAll));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "preserves chronological source order in fork handoff, does not charge skipped oversized messages against voice budget, and skips getCall for entryCount=0 receipts",
+    () =>
+      Effect.gen(function* () {
+        let getCallCount = 0;
+        const layerDb = SqlitePersistence.layerMemory;
+        const layerBaseVoice = PromachosVoiceStore.layer.pipe(Layer.provide(layerDb));
+        const layerCountingVoice = Layer.effect(
+          PromachosVoiceStore.PromachosVoiceStore,
+          Effect.map(PromachosVoiceStore.PromachosVoiceStore, (base) => ({
+            ...base,
+            getCall: (threadId, callId) => {
+              getCallCount += 1;
+              return base.getCall(threadId, callId);
+            },
+          })),
+        ).pipe(Layer.provide(layerBaseVoice));
+        const layerProjectionStore = ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provide(layerDb),
+        );
+        const layerHandoff = ContextHandoffService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(IdAllocator.layer, layerProjectionStore, layerCountingVoice),
+          ),
+        );
+        const layerAll = Layer.mergeAll(
+          layerDb,
+          layerProjectionStore,
+          layerCountingVoice,
+          layerHandoff,
+          IdAllocator.layer,
+        ).pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(NodeCrypto.layer, NodeCrypto.layerDigest, NodeServices.layer),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const voiceStore = yield* PromachosVoiceStore.PromachosVoiceStore;
+          const handoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
+          const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+          const ids = yield* IdAllocator.IdAllocatorV2;
+          const now = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 19, 0, 0));
+          const sourceThreadId = ThreadId.make("thread-fork-order-source");
+          const targetThreadId = ThreadId.make("thread-fork-order-target");
+
+          yield* projectionStore.apply({
+            id: yield* ids.allocate.event({
+              threadId: sourceThreadId,
+              commandId: CommandId.make("cont:fork-order-source"),
+            }),
+            type: "thread.created",
+            threadId: sourceThreadId,
+            occurredAt: now,
+            payload: makeAppThread(sourceThreadId, now),
+          });
+          yield* projectionStore.apply({
+            id: yield* ids.allocate.event({
+              threadId: targetThreadId,
+              commandId: CommandId.make("cont:fork-order-target"),
+            }),
+            type: "thread.created",
+            threadId: targetThreadId,
+            occurredAt: now,
+            payload: makeAppThread(targetThreadId, now),
+          });
+
+          const seedVoiceCall = (id: string, spokenText: string, minute: number) =>
+            Effect.gen(function* () {
+              const callId = PromachosVoiceCallId.make(id);
+              const startedAt = IsoDateTime.make(
+                `2026-12-09T19:${String(minute).padStart(2, "0")}:00.000Z`,
+              );
+              const endedAt = IsoDateTime.make(
+                `2026-12-09T19:${String(minute).padStart(2, "0")}:30.000Z`,
+              );
+              yield* voiceStore.createCall({
+                callId,
+                threadId: sourceThreadId,
+                model: "gemini-4-live",
+                voice: "Puck",
+                language: "auto",
+                startedAt,
+                afterRunOrdinal: 0,
+              });
+              yield* voiceStore.finalizeCall({
+                callId,
+                title: `Call ${id}`,
+                endedAt,
+                durationSeconds: 30,
+                endReason: "hangup",
+                afterRunOrdinal: 0,
+                receiptTurnItemId: TurnItemId.make(`voice-call:${id}`),
+                entries: [
+                  {
+                    id: `entry-${id}`,
+                    speaker: "user",
+                    text: spokenText,
+                    timestamp: startedAt,
+                  },
+                ],
+              });
+              return {
+                id: TurnItemId.make(`voice-call:${id}`),
+                threadId: sourceThreadId,
+                runId: null,
+                nodeId: null,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: minute,
+                status: "completed" as const,
+                title: `Call ${id}`,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                type: "system_notice" as const,
+                message: `Call ${id} · 00:30`,
+                voiceCallReceipt: {
+                  callId,
+                  title: `Call ${id}`,
+                  durationSeconds: 30,
+                  startedAt,
+                  endedAt,
+                  entryCount: 1,
+                },
+              };
+            });
+
+          // (a) Chronological source order: voice receipt BEFORE later assistant correction must
+          // stay BEFORE the assistant correction in the selected handoff history.
+          const voiceBeforeCorrection = yield* seedVoiceCall(
+            "voice:order-1",
+            "Spoken request: target staging cluster.",
+            1,
+          );
+          const laterAssistantCorrection = {
+            id: TurnItemId.make("assistant-correction-after-voice"),
+            threadId: sourceThreadId,
+            runId: RunId.make("run-order-1"),
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "completed" as const,
+            title: "Assistant reply",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "assistant_message" as const,
+            messageId: MessageId.make("msg-assistant-correction-after-voice"),
+            streaming: false,
+            text: "Correction after voice call: use production cluster instead.",
+          };
+
+          const orderHandoff = yield* handoffService.prepareForkDelta({
+            sourceThreadId,
+            targetThreadId,
+            targetRunId: RunId.make("run-fork-order-1"),
+            transferId: ContextTransferId.make("transfer-fork-order-1"),
+            fromProviderThreadIds: [ProviderThreadId.make("pt-order-src")],
+            toProviderThreadId: ProviderThreadId.make("pt-order-dst"),
+            fromProviderInstanceId: ProviderInstanceId.make("codex"),
+            toProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+            coveredRunOrdinals: { from: 1, to: 1 },
+            deltaItems: [voiceBeforeCorrection, laterAssistantCorrection],
+            createdAt: now,
+          });
+          const orderMessages = orderHandoff.history?.messages ?? [];
+          const voiceIdx = orderMessages.findIndex((msg) =>
+            msg.text.includes("target staging cluster"),
+          );
+          const assistantIdx = orderMessages.findIndex((msg) =>
+            msg.text.includes("Correction after voice call: use production cluster"),
+          );
+          assert.isAtLeast(voiceIdx, 0);
+          assert.isAtLeast(assistantIdx, 0);
+          assert.isBelow(voiceIdx, assistantIdx);
+
+          // (b) Oversized latest assistant message (256 KiB, skipped by selectHistory) MUST NOT
+          // consume the pre-pass budget and block older spoken facts from being read & included.
+          const olderSpokenReceipt = yield* seedVoiceCall(
+            "voice:oversized-guard",
+            "Older spoken fact: ALPHA_BRAVO_OVERSIZED_SURVIVES.",
+            5,
+          );
+          const hugeAssistantItem = {
+            id: TurnItemId.make("assistant-huge-256k"),
+            threadId: sourceThreadId,
+            runId: RunId.make("run-order-2"),
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 6,
+            status: "completed" as const,
+            title: "Huge reply",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "assistant_message" as const,
+            messageId: MessageId.make("msg-assistant-huge-256k"),
+            streaming: false,
+            text: "X".repeat(256 * 1024),
+          };
+          getCallCount = 0;
+          const oversizedHandoff = yield* handoffService.prepareForkDelta({
+            sourceThreadId,
+            targetThreadId,
+            targetRunId: RunId.make("run-fork-oversized-1"),
+            transferId: ContextTransferId.make("transfer-fork-oversized-1"),
+            fromProviderThreadIds: [ProviderThreadId.make("pt-over-src")],
+            toProviderThreadId: ProviderThreadId.make("pt-over-dst"),
+            fromProviderInstanceId: ProviderInstanceId.make("codex"),
+            toProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+            coveredRunOrdinals: { from: 1, to: 2 },
+            deltaItems: [olderSpokenReceipt, hugeAssistantItem],
+            createdAt: now,
+          });
+          assert.equal(getCallCount, 1);
+          assert.isTrue(
+            oversizedHandoff.history?.messages.some((msg) =>
+              msg.text.includes("ALPHA_BRAVO_OVERSIZED_SURVIVES"),
+            ) ?? false,
+          );
+
+          // (c) 29 newer known-empty receipts (entryCount: 0) MUST skip getCall entirely so
+          // 1 older spoken call is retained with getCallCount === 1.
+          const olderGemReceipt = yield* seedVoiceCall(
+            "voice:older-gem",
+            "Older spoken gem: OMEGA_EMPTY_SKIP_77.",
+            10,
+          );
+          const emptyReceipts = Array.from({ length: 29 }, (_, idx) => {
+            const callId = PromachosVoiceCallId.make(`voice:empty-${idx + 1}`);
+            const ts = IsoDateTime.make(
+              `2026-12-09T19:${String(11 + idx).padStart(2, "0")}:00.000Z`,
+            );
+            return {
+              id: TurnItemId.make(`voice-call:empty-${idx + 1}`),
+              threadId: sourceThreadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 11 + idx,
+              status: "completed" as const,
+              title: `Empty call ${idx + 1}`,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "system_notice" as const,
+              message: `Empty call ${idx + 1} · 00:05`,
+              voiceCallReceipt: {
+                callId,
+                title: `Empty call ${idx + 1}`,
+                durationSeconds: 5,
+                startedAt: ts,
+                endedAt: ts,
+                entryCount: 0,
+              },
+            };
+          });
+          getCallCount = 0;
+          const emptySkipHandoff = yield* handoffService.prepareForkDelta({
+            sourceThreadId,
+            targetThreadId,
+            targetRunId: RunId.make("run-fork-empty-skip-1"),
+            transferId: ContextTransferId.make("transfer-fork-empty-skip-1"),
+            fromProviderThreadIds: [ProviderThreadId.make("pt-empty-src")],
+            toProviderThreadId: ProviderThreadId.make("pt-empty-dst"),
+            fromProviderInstanceId: ProviderInstanceId.make("codex"),
+            toProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+            coveredRunOrdinals: { from: 1, to: 3 },
+            deltaItems: [olderGemReceipt, ...emptyReceipts],
+            createdAt: now,
+          });
+          assert.equal(getCallCount, 1);
+          assert.isTrue(
+            emptySkipHandoff.history?.messages.some((msg) =>
+              msg.text.includes("OMEGA_EMPTY_SKIP_77"),
+            ) ?? false,
+          );
+        }).pipe(Effect.provide(layerAll));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });

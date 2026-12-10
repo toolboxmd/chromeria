@@ -233,6 +233,15 @@ const make = Effect.gen(function* () {
 
   const activeSlot = yield* Ref.make<ActiveVoiceSlot | null>(null);
   const receiptRecoverySemaphore = yield* Semaphore.make(1);
+  const threadSendSemaphores = new Map<ThreadId, Semaphore.Semaphore>();
+  const getThreadSendSemaphore = (threadId: ThreadId): Semaphore.Semaphore => {
+    let sem = threadSendSemaphores.get(threadId);
+    if (sem === undefined) {
+      sem = Semaphore.makeUnsafe(1);
+      threadSendSemaphores.set(threadId, sem);
+    }
+    return sem;
+  };
 
   const releaseSlotIfOwned = (callId: PromachosVoiceCallId) =>
     Ref.update(activeSlot, (current) => {
@@ -617,8 +626,19 @@ const make = Effect.gen(function* () {
 
   const recoverPendingReceipts: PromachosVoiceService["Service"]["recoverPendingReceipts"] =
     Effect.fn("PromachosVoiceService.recoverPendingReceipts")(function* (threadId) {
+      const currentSlot = yield* Ref.get(activeSlot);
+      const excludeCallId =
+        currentSlot === null
+          ? undefined
+          : currentSlot.status === "reserving"
+            ? currentSlot.callId
+            : currentSlot.binding.callId;
       const pending = yield* store
-        .listPendingReceipts(threadId)
+        .listPendingReceipts({
+          threadId,
+          includeOrphanedActive: true,
+          excludeCallId,
+        })
         .pipe(
           Effect.orElseSucceed(
             () => [] as ReadonlyArray<PromachosVoiceStore.PromachosVoicePendingReceipt>,
@@ -626,6 +646,65 @@ const make = Effect.gen(function* () {
         );
       let recovered = 0;
       for (const call of pending) {
+        if (call.status === "active") {
+          // Orphaned active row from a prior process crash or failed markReceiptPending.
+          if (!call.becameReady && call.entries.length === 0) {
+            yield* store
+              .finalizeCall({
+                callId: call.callId,
+                title: call.title.trim() || FALLBACK_CALL_TITLE,
+                endedAt: call.endedAt,
+                durationSeconds: call.durationSeconds,
+                endReason: call.endReason,
+                afterRunOrdinal: call.afterRunOrdinal,
+                receiptTurnItemId: null,
+                entries: call.entries,
+                voice: call.voice,
+                language: call.language,
+              })
+              .pipe(Effect.ignore);
+            continue;
+          }
+          const recoveredTitle = call.title.trim() || FALLBACK_CALL_TITLE;
+          const computedDuration =
+            call.durationSeconds > 0
+              ? call.durationSeconds
+              : Math.max(
+                  0,
+                  Math.round((Date.parse(call.endedAt) - Date.parse(call.startedAt)) / 1000),
+                );
+          const markPendingOnce = store.markReceiptPending({
+            callId: call.callId,
+            title: recoveredTitle,
+            endedAt: call.endedAt,
+            durationSeconds: computedDuration,
+            endReason: call.endReason,
+            afterRunOrdinal: call.afterRunOrdinal,
+            entries: call.entries,
+            voice: call.voice,
+            language: call.language,
+          });
+          const markResult = yield* markPendingOnce.pipe(
+            Effect.catch(() => markPendingOnce),
+            Effect.result,
+          );
+          if (markResult._tag === "Failure") {
+            yield* Effect.logWarning(
+              "Failed to transition orphaned active voice call to receipt_pending.",
+              { callId: call.callId, threadId: call.threadId, cause: markResult.failure },
+            );
+            continue;
+          }
+          const receiptId = yield* emitReceiptAndFinalize({
+            ...call,
+            title: recoveredTitle,
+            durationSeconds: computedDuration,
+          });
+          if (receiptId !== undefined) {
+            recovered += 1;
+          }
+          continue;
+        }
         const receiptId = yield* emitReceiptAndFinalize(call);
         if (receiptId !== undefined) {
           recovered += 1;
@@ -1092,7 +1171,7 @@ const make = Effect.gen(function* () {
               toolName: call.name,
               status: "started",
             });
-            const outcome = yield* executePromachosVoiceToolCall({
+            const runToolEffect = executePromachosVoiceToolCall({
               threadId: binding.threadId,
               sessionScopes: binding.scopes,
               initialKitText: binding.kitText,
@@ -1102,6 +1181,12 @@ const make = Effect.gen(function* () {
               Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
               Effect.provideService(SecureRandom.SecureRandom, random),
             );
+            // Serialize send_message per thread so concurrent functionCalls in one batch cannot
+            // both observe runs.length === 0 and duplicate the Promachos first-turn Prism kit.
+            const outcome =
+              call.name === "send_message"
+                ? yield* getThreadSendSemaphore(binding.threadId).withPermits(1)(runToolEffect)
+                : yield* runToolEffect;
             if (cancelledToolIds.has(call.id)) {
               return;
             }
@@ -1341,10 +1426,16 @@ const make = Effect.gen(function* () {
           readonly language: string;
           readonly handle: string | null;
           readonly carryCallEntries?: boolean;
-        }) {
+        }): Effect.fn.Return<
+          { readonly attached: boolean; readonly contextRestored: boolean },
+          GeminiLiveConnectionError
+        > {
           if ((yield* Ref.get(upstreamSlot)).state === "closed") {
-            return false;
+            return { attached: false, contextRestored: false };
           }
+          const snapshotFinalizedCount = entries.length;
+          const snapshotPendingUser = pendingUserText.trim();
+          const snapshotPendingAssistant = pendingAssistantText.trim();
           const currentCallEntries = params.carryCallEntries
             ? yield* snapshotCallEntriesForReconnect()
             : undefined;
@@ -1369,6 +1460,102 @@ const make = Effect.gen(function* () {
             ),
           );
 
+          type InstallOutcome =
+            | { readonly installed: false; readonly prev: null }
+            | { readonly installed: true; readonly prev: ActiveUpstream | null };
+
+          let contextRestored = true;
+          if (params.carryCallEntries) {
+            // Detach outgoing conn0 BEFORE installing conn1 so no further speech arrives on conn0
+            // and no client audio overtakes intervening context replay on conn1.
+            type DetachOutcome =
+              | { readonly closed: true; readonly prev: null }
+              | { readonly closed: false; readonly prev: ActiveUpstream | null };
+            const detached = yield* Ref.modify(
+              upstreamSlot,
+              (slot): readonly [DetachOutcome, UpstreamSlot] => {
+                if (slot.state === "closed") {
+                  return [{ closed: true, prev: null }, slot];
+                }
+                return [
+                  { closed: false, prev: slot.active },
+                  { state: "open", active: null },
+                ];
+              },
+            );
+            if (detached.closed) {
+              retiringConnections.add(conn);
+              yield* conn.close.pipe(Effect.ignore);
+              yield* Scope.close(connScope, Exit.void).pipe(Effect.ignore);
+              return { attached: false, contextRestored: false };
+            }
+            if (detached.prev !== null) {
+              retiringConnections.add(detached.prev.conn);
+              yield* detached.prev.conn.close.pipe(Effect.ignore);
+              yield* Fiber.interrupt(detached.prev.readerFiber).pipe(Effect.ignore);
+              const remainingEvents = yield* Queue.clear(detached.prev.conn.events).pipe(
+                Effect.orElseSucceed(() => [] as ReadonlyArray<GeminiLiveEvent>),
+              );
+              for (const ev of remainingEvents) {
+                if (ev.type === "input_transcription" && ev.text.length > 0) {
+                  pendingUserText += ev.text;
+                } else if (ev.type === "output_transcription" && ev.text.length > 0) {
+                  pendingAssistantText += ev.text;
+                }
+              }
+              yield* Scope.close(detached.prev.scope, Exit.void).pipe(Effect.ignore);
+            }
+            yield* flushSpeakerBuffer("user");
+            yield* flushSpeakerBuffer("assistant");
+
+            let skippedSnapshotUser = false;
+            let skippedSnapshotAssistant = false;
+            const intervening = entries.slice(snapshotFinalizedCount).filter((entry) => {
+              if (
+                !skippedSnapshotUser &&
+                entry.speaker === "user" &&
+                snapshotPendingUser.length > 0 &&
+                entry.text === snapshotPendingUser
+              ) {
+                skippedSnapshotUser = true;
+                return false;
+              }
+              if (
+                !skippedSnapshotAssistant &&
+                entry.speaker === "assistant" &&
+                snapshotPendingAssistant.length > 0 &&
+                entry.text === snapshotPendingAssistant
+              ) {
+                skippedSnapshotAssistant = true;
+                return false;
+              }
+              return true;
+            });
+
+            if (intervening.length > 0) {
+              const forwardResult = yield* conn
+                .sendClientContentTurns(
+                  intervening.map((entry) => ({
+                    role: entry.speaker === "user" ? ("user" as const) : ("model" as const),
+                    text: entry.text,
+                  })),
+                  { turnComplete: false },
+                )
+                .pipe(Effect.result);
+              if (forwardResult._tag === "Failure") {
+                contextRestored = false;
+                yield* Effect.logWarning(
+                  "Failed to forward intervening speech turns to replacement Gemini Live session.",
+                  {
+                    callId: binding.callId,
+                    threadId: binding.threadId,
+                    cause: forwardResult.failure,
+                  },
+                );
+              }
+            }
+          }
+
           const readerFiber = yield* Effect.forever(
             Queue.take(conn.events).pipe(Effect.flatMap((event) => handleGeminiEvent(event, conn))),
           ).pipe(Effect.ignore, Effect.forkIn(callScope));
@@ -1379,12 +1566,8 @@ const make = Effect.gen(function* () {
             readerFiber,
           };
 
-          type InstallOutcome =
-            | { readonly installed: false; readonly prev: null }
-            | { readonly installed: true; readonly prev: ActiveUpstream | null };
-
           // Atomically install only while upstreamSlot is still open; if teardown closed the
-          // slot while this handshake was in flight, immediately close the replacement socket.
+          // slot while this handshake or drain was in flight, immediately close the replacement.
           const installOutcome = yield* Ref.modify(
             upstreamSlot,
             (slot): readonly [InstallOutcome, UpstreamSlot] => {
@@ -1403,7 +1586,7 @@ const make = Effect.gen(function* () {
             yield* Fiber.interrupt(readerFiber).pipe(Effect.ignore);
             yield* conn.close.pipe(Effect.ignore);
             yield* Scope.close(connScope, Exit.void).pipe(Effect.ignore);
-            return false;
+            return { attached: false, contextRestored: false };
           }
 
           unexpectedResumeAttempted = false;
@@ -1413,7 +1596,7 @@ const make = Effect.gen(function* () {
             yield* installOutcome.prev.conn.close.pipe(Effect.ignore);
             yield* Scope.close(installOutcome.prev.scope, Exit.void).pipe(Effect.ignore);
           }
-          return true;
+          return { attached: true, contextRestored };
         });
 
         const reconnectUpstream = Effect.fnUntraced(function* (params: {
@@ -1451,7 +1634,7 @@ const make = Effect.gen(function* () {
               }).pipe(Effect.result);
 
               if (attempt._tag === "Success") {
-                if (!attempt.success) return false;
+                if (!attempt.success.attached) return false;
                 currentVoice = params.nextVoice;
                 currentLanguage = params.nextLanguage;
                 yield* sendFrame({
@@ -1459,8 +1642,9 @@ const make = Effect.gen(function* () {
                   state: "listening",
                   ...(withoutHandle
                     ? {
-                        detail:
-                          "Reconnected without session handle; restored spoken transcript context.",
+                        detail: attempt.success.contextRestored
+                          ? "Reconnected without session handle; restored spoken transcript context."
+                          : "Reconnected without session handle; some recent speech could not be replayed.",
                       }
                     : {}),
                 });
@@ -1578,19 +1762,21 @@ const make = Effect.gen(function* () {
 
           // Persist ended transcript as receipt_pending BEFORE writing the chat receipt event so
           // a failed event write or restart preserves the transcript for production recovery.
-          const pendingPersistResult = yield* store
-            .markReceiptPending({
-              callId: binding.callId,
-              title,
-              endedAt,
-              durationSeconds,
-              endReason: reason,
-              afterRunOrdinal,
-              entries,
-              voice: currentVoice,
-              language: currentLanguage,
-            })
-            .pipe(Effect.result);
+          const markPendingOnce = store.markReceiptPending({
+            callId: binding.callId,
+            title,
+            endedAt,
+            durationSeconds,
+            endReason: reason,
+            afterRunOrdinal,
+            entries,
+            voice: currentVoice,
+            language: currentLanguage,
+          });
+          const pendingPersistResult = yield* markPendingOnce.pipe(
+            Effect.catch(() => markPendingOnce),
+            Effect.result,
+          );
 
           if (pendingPersistResult._tag === "Failure") {
             yield* Effect.logWarning("Failed to persist Promachos voice receipt_pending state.", {
@@ -1682,6 +1868,7 @@ const make = Effect.gen(function* () {
         }
 
         becameReady = true;
+        yield* store.markCallReady(binding.callId).pipe(Effect.ignore);
         yield* sendFrame({
           type: "ready",
           callId: binding.callId,

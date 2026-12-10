@@ -43,6 +43,8 @@ export interface PromachosVoiceUnseenContext {
 export interface PromachosVoicePendingReceipt {
   readonly callId: PromachosVoiceCallId;
   readonly threadId: ThreadId;
+  readonly status: "active" | "receipt_pending";
+  readonly becameReady: boolean;
   readonly title: string;
   readonly model: string;
   readonly voice: string;
@@ -53,6 +55,12 @@ export interface PromachosVoicePendingReceipt {
   readonly endReason: PromachosVoiceCallEndReason;
   readonly afterRunOrdinal: number;
   readonly entries: ReadonlyArray<PromachosVoiceTranscriptEntry>;
+}
+
+export interface PromachosVoicePendingReceiptQuery {
+  readonly threadId?: ThreadId | undefined;
+  readonly includeOrphanedActive?: boolean | undefined;
+  readonly excludeCallId?: PromachosVoiceCallId | undefined;
 }
 
 const decodeEntries = Schema.decodeUnknownEffect(
@@ -79,6 +87,7 @@ interface VoiceCallRow {
   readonly after_run_ordinal: number;
   readonly receipt_turn_item_id: string | null;
   readonly entries_json: string;
+  readonly became_ready?: number | null;
   readonly updated_at: string;
 }
 
@@ -104,9 +113,19 @@ export const ensurePromachosVoiceSchema = Effect.gen(function* () {
       after_run_ordinal INTEGER NOT NULL DEFAULT 0,
       receipt_turn_item_id TEXT,
       entries_json TEXT NOT NULL DEFAULT '[]',
+      became_ready INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL
     )
   `;
+  const columns = yield* sql<{ readonly name: string }>`
+    PRAGMA table_info(fork_promachos_voice_calls)
+  `;
+  if (!columns.some((col) => col.name === "became_ready")) {
+    yield* sql`
+      ALTER TABLE fork_promachos_voice_calls
+      ADD COLUMN became_ready INTEGER NOT NULL DEFAULT 0
+    `;
+  }
   yield* sql`
     CREATE INDEX IF NOT EXISTS fork_promachos_voice_calls_thread_idx
       ON fork_promachos_voice_calls (thread_id, started_at)
@@ -259,6 +278,9 @@ export class PromachosVoiceStore extends Context.Service<
       readonly startedAt: IsoDateTime;
       readonly afterRunOrdinal: number;
     }) => Effect.Effect<void, PromachosVoiceStoreError>;
+    readonly markCallReady: (
+      callId: PromachosVoiceCallId,
+    ) => Effect.Effect<void, PromachosVoiceStoreError>;
     readonly checkpointEntries: (input: {
       readonly callId: PromachosVoiceCallId;
       readonly entries: ReadonlyArray<PromachosVoiceTranscriptEntry>;
@@ -295,7 +317,7 @@ export class PromachosVoiceStore extends Context.Service<
       callId: PromachosVoiceCallId,
     ) => Effect.Effect<Option.Option<PromachosVoiceCallTranscript>, PromachosVoiceStoreError>;
     readonly listPendingReceipts: (
-      threadId?: ThreadId,
+      query?: ThreadId | PromachosVoicePendingReceiptQuery,
     ) => Effect.Effect<ReadonlyArray<PromachosVoicePendingReceipt>, PromachosVoiceStoreError>;
     readonly listUnseenForProvider: (input: {
       readonly threadId: ThreadId;
@@ -345,6 +367,7 @@ export const layer = Layer.effect(
           after_run_ordinal,
           receipt_turn_item_id,
           entries_json,
+          became_ready,
           updated_at
         )
         VALUES (
@@ -362,9 +385,21 @@ export const layer = Layer.effect(
           ${input.afterRunOrdinal},
           ${null},
           ${"[]"},
+          ${0},
           ${updatedAt}
         )
       `.pipe(Effect.mapError(fail("createCall")));
+    });
+
+    const markCallReady: PromachosVoiceStore["Service"]["markCallReady"] = Effect.fn(
+      "PromachosVoiceStore.markCallReady",
+    )(function* (callId) {
+      const updatedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+        UPDATE fork_promachos_voice_calls
+        SET became_ready = 1, updated_at = ${updatedAt}
+        WHERE call_id = ${callId} AND status = 'active'
+      `.pipe(Effect.mapError(fail("markCallReady")));
     });
 
     const checkpointEntries: PromachosVoiceStore["Service"]["checkpointEntries"] = Effect.fn(
@@ -484,53 +519,112 @@ export const layer = Layer.effect(
 
     const listPendingReceipts: PromachosVoiceStore["Service"]["listPendingReceipts"] = Effect.fn(
       "PromachosVoiceStore.listPendingReceipts",
-    )(function* (threadId) {
+    )(function* (query) {
+      const options: PromachosVoicePendingReceiptQuery =
+        query === undefined ? {} : typeof query === "string" ? { threadId: query } : query;
+      const includeActive = options.includeOrphanedActive === true;
+      const excludeCallId = options.excludeCallId ?? "";
       const rows: ReadonlyArray<VoiceCallRow> =
-        threadId === undefined
-          ? yield* sql<VoiceCallRow>`
-              SELECT
-                call_id,
-                thread_id,
-                status,
-                title,
-                model,
-                voice,
-                language,
-                started_at,
-                ended_at,
-                duration_seconds,
-                end_reason,
-                after_run_ordinal,
-                receipt_turn_item_id,
-                entries_json,
-                updated_at
-              FROM fork_promachos_voice_calls
-              WHERE status = 'receipt_pending'
-              ORDER BY started_at ASC, call_id ASC
-              LIMIT 100
-            `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listPendingReceipts")))
-          : yield* sql<VoiceCallRow>`
-              SELECT
-                call_id,
-                thread_id,
-                status,
-                title,
-                model,
-                voice,
-                language,
-                started_at,
-                ended_at,
-                duration_seconds,
-                end_reason,
-                after_run_ordinal,
-                receipt_turn_item_id,
-                entries_json,
-                updated_at
-              FROM fork_promachos_voice_calls
-              WHERE status = 'receipt_pending' AND thread_id = ${threadId}
-              ORDER BY started_at ASC, call_id ASC
-              LIMIT 100
-            `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listPendingReceipts")));
+        options.threadId === undefined
+          ? includeActive
+            ? yield* sql<VoiceCallRow>`
+                SELECT
+                  call_id,
+                  thread_id,
+                  status,
+                  title,
+                  model,
+                  voice,
+                  language,
+                  started_at,
+                  ended_at,
+                  duration_seconds,
+                  end_reason,
+                  after_run_ordinal,
+                  receipt_turn_item_id,
+                  entries_json,
+                  became_ready,
+                  updated_at
+                FROM fork_promachos_voice_calls
+                WHERE status = 'receipt_pending'
+                  OR (status = 'active' AND call_id <> ${excludeCallId})
+                ORDER BY started_at ASC, call_id ASC
+                LIMIT 100
+              `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listPendingReceipts")))
+            : yield* sql<VoiceCallRow>`
+                SELECT
+                  call_id,
+                  thread_id,
+                  status,
+                  title,
+                  model,
+                  voice,
+                  language,
+                  started_at,
+                  ended_at,
+                  duration_seconds,
+                  end_reason,
+                  after_run_ordinal,
+                  receipt_turn_item_id,
+                  entries_json,
+                  became_ready,
+                  updated_at
+                FROM fork_promachos_voice_calls
+                WHERE status = 'receipt_pending'
+                ORDER BY started_at ASC, call_id ASC
+                LIMIT 100
+              `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listPendingReceipts")))
+          : includeActive
+            ? yield* sql<VoiceCallRow>`
+                SELECT
+                  call_id,
+                  thread_id,
+                  status,
+                  title,
+                  model,
+                  voice,
+                  language,
+                  started_at,
+                  ended_at,
+                  duration_seconds,
+                  end_reason,
+                  after_run_ordinal,
+                  receipt_turn_item_id,
+                  entries_json,
+                  became_ready,
+                  updated_at
+                FROM fork_promachos_voice_calls
+                WHERE thread_id = ${options.threadId}
+                  AND (
+                    status = 'receipt_pending'
+                    OR (status = 'active' AND call_id <> ${excludeCallId})
+                  )
+                ORDER BY started_at ASC, call_id ASC
+                LIMIT 100
+              `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listPendingReceipts")))
+            : yield* sql<VoiceCallRow>`
+                SELECT
+                  call_id,
+                  thread_id,
+                  status,
+                  title,
+                  model,
+                  voice,
+                  language,
+                  started_at,
+                  ended_at,
+                  duration_seconds,
+                  end_reason,
+                  after_run_ordinal,
+                  receipt_turn_item_id,
+                  entries_json,
+                  became_ready,
+                  updated_at
+                FROM fork_promachos_voice_calls
+                WHERE status = 'receipt_pending' AND thread_id = ${options.threadId}
+                ORDER BY started_at ASC, call_id ASC
+                LIMIT 100
+              `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listPendingReceipts")));
 
       const pending: PromachosVoicePendingReceipt[] = [];
       for (const row of rows) {
@@ -541,6 +635,8 @@ export const layer = Layer.effect(
         pending.push({
           callId: PromachosVoiceCallId.make(row.call_id),
           threadId: row.thread_id as ThreadId,
+          status: row.status === "active" ? "active" : "receipt_pending",
+          becameReady: Number(row.became_ready ?? 0) === 1,
           title: row.title,
           model: row.model,
           voice: row.voice,
@@ -779,6 +875,7 @@ export const layer = Layer.effect(
 
     return PromachosVoiceStore.of({
       createCall,
+      markCallReady,
       checkpointEntries,
       markReceiptPending,
       finalizeCall,

@@ -62,6 +62,10 @@ export interface GeminiLiveConnection {
   readonly events: Queue.Dequeue<GeminiLiveEvent>;
   readonly sendAudioPcm16: (pcm16k: Uint8Array) => Effect.Effect<void, GeminiLiveConnectionError>;
   readonly sendClientText: (text: string) => Effect.Effect<void, GeminiLiveConnectionError>;
+  readonly sendClientContentTurns: (
+    turns: ReadonlyArray<{ readonly role: "user" | "model"; readonly text: string }>,
+    options?: { readonly turnComplete?: boolean },
+  ) => Effect.Effect<void, GeminiLiveConnectionError>;
   readonly sendToolResponses: (
     responses: ReadonlyArray<{
       readonly id: string;
@@ -403,6 +407,18 @@ export const connectGeminiLive = Effect.fn("GeminiLiveClient.connect")(
             turnComplete: true,
           },
         }),
+      sendClientContentTurns: (turns, sendOptions) =>
+        turns.length === 0
+          ? Effect.void
+          : sendJson({
+              clientContent: {
+                turns: turns.map((turn) => ({
+                  role: turn.role,
+                  parts: [{ text: turn.text }],
+                })),
+                turnComplete: sendOptions?.turnComplete ?? false,
+              },
+            }),
       sendToolResponses: (responses) =>
         sendJson({
           toolResponse: {
