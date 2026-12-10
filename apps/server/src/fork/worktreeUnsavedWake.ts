@@ -275,6 +275,30 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
         return { outcome: "dispatch_skipped", dirty: false };
       }
       const key = `storage-cleanup-unsaved-escalate:${threadId}:c${prior.cycle}:${fp.fingerprint.slice(0, 12)}`;
+      // Surface the escalation in Active before recording the pending user-input request so a
+      // failed unsettle leaves the cycle retryable on the next sweep.
+      if (idleShell.settledOverride === "settled" || idleShell.settledAt !== null) {
+        const unsettled = yield* engine
+          .dispatch({
+            type: "thread.unsettle",
+            commandId: CommandId.make(`unsettle:${key}`),
+            threadId,
+            reason: "user",
+          })
+          .pipe(
+            Effect.as(true),
+            Effect.catch((error) =>
+              Effect.logWarning("storage cleanup could not unsettle thread for escalation", {
+                threadId,
+                worktreePath,
+                error,
+              }).pipe(Effect.as(false)),
+            ),
+          );
+        if (!unsettled) {
+          return { outcome: "dispatch_skipped", dirty: false };
+        }
+      }
       const commandId = CommandId.make(key);
       const requestId = RuntimeRequestId.make(`request:${key}`);
       const nodeId = NodeId.make(`node:${key}`);
@@ -385,17 +409,6 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
       );
       if (!written) {
         return { outcome: "dispatch_skipped", dirty: false };
-      }
-      // Surface the pending user-input request in Active if the thread was settled.
-      if (idleShell.settledOverride === "settled" || idleShell.settledAt !== null) {
-        yield* engine
-          .dispatch({
-            type: "thread.unsettle",
-            commandId: CommandId.make(`unsettle:${key}`),
-            threadId,
-            reason: "user",
-          })
-          .pipe(Effect.ignore);
       }
       state[worktreeKey] = {
         ...prior,

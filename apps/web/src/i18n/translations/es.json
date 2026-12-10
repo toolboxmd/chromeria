@@ -21534,7 +21534,7 @@
   "3d0e295b86d9e213": "Quita los worktrees este número de días después de que se resuelva su hilo. Pon 0 días para quitarlos en la siguiente limpieza. Se conservan las ramas y el historial de los hilos.",
   "4b1741f3c194a123": "Eliminar los worktrees sin cambios",
   "c05ccb338ab7c6a5": "Quita los worktrees sin commits más allá de la rama predeterminada.",
-  "51ff4073b9342446": "Includes ignored files, except regenerable caches and build outputs.",
+  "51ff4073b9342446": "Incluye archivos ignorados, excepto cachés regenerables y salidas de compilación.",
   "57b6da999c6ba69d": "Elimina los archivos sin seguimiento e ignorados, incluido .env.",
   "1076a32182269155": "Conserva las ediciones y los archivos sin seguimiento. Elimina los archivos ignorados, incluido .env.",
   "574584b1cd0a6a88": "Conservar los worktrees con cambios locales",

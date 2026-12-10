@@ -925,12 +925,22 @@ const make = Effect.gen(function* () {
           }),
       },
     });
-    if (overflow) return "hidden tracked files exceed the inspection limit";
+    if (overflow)
+      return {
+        reason: "hidden tracked files exceed the inspection limit",
+        paths: [] as ReadonlyArray<string>,
+        complete: false,
+      };
     const reason = (file: string) => `has uncommitted changes hidden from git status (${file})`;
     // Quoted names (control characters, quotes, backslashes) and names that are not valid UTF-8
     // decode to text that is not the path on disk.
     const unreadable = flagged.find(({ file }) => file.startsWith('"') || file.includes("\uFFFD"));
-    if (unreadable !== undefined) return reason(unreadable.file);
+    if (unreadable !== undefined)
+      return {
+        reason: reason(unreadable.file),
+        paths: [] as ReadonlyArray<string>,
+        complete: false,
+      };
     const onDisk = yield* Effect.forEach(
       flagged,
       (entry) => {
@@ -952,15 +962,16 @@ const make = Effect.gen(function* () {
     const files: Array<{ readonly id: string; readonly file: string }> = [];
     // Without core.symlinks a tracked link is a regular file holding its target, compared unfiltered.
     const linkFiles: typeof files = [];
+    const changedHidden: string[] = [];
     for (const entry of onDisk) {
       if (entry === null) continue;
       if (entry.type === "File") (entry.mode === "120000" ? linkFiles : files).push(entry);
-      else if (!("target" in entry) || entry.mode !== "120000") return reason(entry.file);
+      else if (!("target" in entry) || entry.mode !== "120000") changedHidden.push(entry.file);
       // Hashing a link's path would hash the file it points to.
       else if (
         (yield* inspect(["hash-object", "--stdin"], entry.target)).stdout.trim() !== entry.id
       )
-        return reason(entry.file);
+        changedHidden.push(entry.file);
     }
     const hashPaths = (entries: ReadonlyArray<{ readonly file: string }>, flags: string[]) =>
       entries.length === 0
@@ -971,10 +982,15 @@ const make = Effect.gen(function* () {
           ).pipe(Effect.map((result) => result.stdout.split("\n")));
     const worktreeIds = yield* hashPaths(files, []);
     const linkIds = yield* hashPaths(linkFiles, ["--no-filters"]);
-    const changed =
-      files.find(({ id }, i) => worktreeIds[i] !== id) ??
-      linkFiles.find(({ id }, i) => linkIds[i] !== id);
-    return changed === undefined ? null : reason(changed.file);
+    for (let i = 0; i < files.length; i++) {
+      if (worktreeIds[i] !== files[i]!.id) changedHidden.push(files[i]!.file);
+    }
+    for (let i = 0; i < linkFiles.length; i++) {
+      if (linkIds[i] !== linkFiles[i]!.id) changedHidden.push(linkFiles[i]!.file);
+    }
+    return changedHidden.length === 0
+      ? null
+      : { reason: reason(changedHidden[0]!), paths: changedHidden, complete: true };
   });
 
   // A worktree can outlive its project moving to another clone. Git removes a
@@ -1031,6 +1047,7 @@ const make = Effect.gen(function* () {
       uncommittedPaths.push(filePath);
       if (/^[RC]|^.[RC]/.test(record)) i++;
     }
+    let complete = true;
     if (uncommittedPaths.length > 0) {
       // Include staged index blob hashes so partial-staging edits (`MM`) change the fingerprint.
       const staged = yield* git
@@ -1041,15 +1058,15 @@ const make = Effect.gen(function* () {
           maxOutputBytes: 64 * 1024,
           appendTruncationMarker: true,
         })
-        .pipe(Effect.orElseSucceed(() => ({ stdout: "", stdoutTruncated: false })));
+        .pipe(Effect.orElseSucceed(() => ({ stdout: "", stdoutTruncated: true })));
+      if (staged.stdoutTruncated) complete = false;
       statusHash.update("\0staged\0").update(staged.stdout);
     }
     const statusDigest = statusHash.digest("hex");
     const hidden = yield* hiddenTrackedChange(cwd);
-    const hiddenPathMatch = hidden?.match(/^has hidden tracked changes \((.+)\)$/);
-    const hiddenPaths = hiddenPathMatch?.[1] ? [hiddenPathMatch[1]] : [];
+    if (hidden !== null && !hidden.complete) complete = false;
+    const hiddenPaths = hidden?.paths ?? [];
     const ignoredPaths: string[] = [];
-    let complete = true;
     if (rules.worktreeKeepWhen === "any-local-files") {
       const ignored = yield* git.execute({
         operation: "StorageCleanup.ignoredFiles",
@@ -1099,7 +1116,7 @@ const make = Effect.gen(function* () {
       uncommittedPaths.length > 0
         ? `has uncommitted changes (${uncommittedPaths.length} ${uncommittedPaths.length === 1 ? "file" : "files"})`
         : hidden !== null
-          ? hidden
+          ? hidden.reason
           : !complete
             ? "ignored files exceed the inspection limit"
             : formatIgnoredFilesReason(ignoredPaths);
@@ -1242,7 +1259,6 @@ const make = Effect.gen(function* () {
               unchecked.push(submodule);
           }
         }
-        const regenerablePatterns = compileRegenerablePatterns(rules.regenerableIgnoredPaths);
         let inspected = unchecked.length;
         while (unchecked.length > 0) {
           if (inspected > 10_000)
@@ -1253,8 +1269,7 @@ const make = Effect.gen(function* () {
             (yield* fs.stat(target)).type !== "Directory"
           )
             return { force: false, reason: "submodule has local files" };
-          const relTarget = path.relative(root, target).split(path.sep).join("/");
-          if (matchesCompiledRegenerablePath(`${relTarget}/`, regenerablePatterns)) continue;
+          if (path.basename(target) === "node_modules") continue;
           const names = yield* fs.readDirectory(target);
           inspected += names.length;
           for (const name of names) unchecked.push(path.join(target, name));
@@ -2129,35 +2144,24 @@ const make = Effect.gen(function* () {
             }),
           );
         });
-        if (taskFolder !== null && eligible) return yield* removeTaskFolder(taskFolder, null);
-        // The merge and unchanged rules read the thread's branch in the project checkout.
-        if (taskFolder !== null && !taskFolder.projectIsWorktree) return keep(notDueReason);
-        // Only the task folder's root was checked above; its checkout may already be gone.
-        if (taskFolder !== null && !(yield* fs.exists(worktreePath))) return;
-        const pathReason = yield* worktreePathReason(worktreePath);
-        if (pathReason !== null) return keep(pathReason);
-        if (yield* containsProjectRoot(worktreePaths, [project, ...snapshot.projects]))
-          return keep("contains a project checkout");
-        const changed = yield* branchChanged(worktreePath, thread.branch);
-        // Only the merge rule can show that a detached commit on no branch survives removal.
-        const detached = changed === "detached" && !eligible && settings.worktreeOnMerge;
-        const keepChanged = Effect.gen(function* () {
-          // A deleted owner cannot follow, so its remaining subagents stay on its branch.
-          if (!deleted) yield* followBranch(worktreePath);
-          return keep("repository or branch changed");
-        });
-        if (changed !== false && !detached) return yield* keepChanged;
         const continueUnsavedWakeIfActive = Effect.gen(function* () {
           if (!continuingUnsavedWake) return;
           if (taskFolder !== null) {
-            const multiple = taskFolder.repositories.length > 1;
+            const checkouts = [
+              ...taskFolder.repositories,
+              ...(taskFolder.projectIsWorktree &&
+              !taskFolder.repositories.some((repo) => repo.worktreePath === taskFolder.projectPath)
+                ? [{ worktreePath: taskFolder.projectPath, repositoryPath: taskFolder.projectRoot }]
+                : []),
+            ];
+            const multiple = checkouts.length > 1;
             const targets: FingerprintEntry[] = [];
             const aggregatedPaths: string[] = [];
             let allComplete = true;
-            for (const checkout of taskFolder.repositories) {
+            for (const checkout of checkouts) {
               if (!(yield* fs.exists(checkout.worktreePath))) continue;
               const nestedCheckouts = new Set(
-                taskFolder.repositories
+                checkouts
                   .filter((nested) => inside(checkout.worktreePath, nested.worktreePath))
                   .map((nested) =>
                     path
@@ -2217,6 +2221,27 @@ const make = Effect.gen(function* () {
             });
           }
         });
+        if (taskFolder !== null && eligible) return yield* removeTaskFolder(taskFolder, null);
+        // The merge and unchanged rules read the thread's branch in the project checkout.
+        if (taskFolder !== null && !taskFolder.projectIsWorktree) {
+          yield* continueUnsavedWakeIfActive;
+          return keep(notDueReason);
+        }
+        // Only the task folder's root was checked above; its checkout may already be gone.
+        if (taskFolder !== null && !(yield* fs.exists(worktreePath))) return;
+        const pathReason = yield* worktreePathReason(worktreePath);
+        if (pathReason !== null) return keep(pathReason);
+        if (yield* containsProjectRoot(worktreePaths, [project, ...snapshot.projects]))
+          return keep("contains a project checkout");
+        const changed = yield* branchChanged(worktreePath, thread.branch);
+        // Only the merge rule can show that a detached commit on no branch survives removal.
+        const detached = changed === "detached" && !eligible && settings.worktreeOnMerge;
+        const keepChanged = Effect.gen(function* () {
+          // A deleted owner cannot follow, so its remaining subagents stay on its branch.
+          if (!deleted) yield* followBranch(worktreePath);
+          return keep("repository or branch changed");
+        });
+        if (changed !== false && !detached) return yield* keepChanged;
         const keepNotDue = (reason: string) =>
           detached
             ? keepChanged

@@ -4848,6 +4848,7 @@ sources and reasons.
     "apps/server/src/storageCleanup.test.ts",
     "apps/server/src/storageCleanup.ts",
     "apps/server/src/wight/AdmissionHooks.ts",
+    "apps/server/src/wight/admission.ts",
     "docs/user/project-settings.md",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/settings.test.ts",

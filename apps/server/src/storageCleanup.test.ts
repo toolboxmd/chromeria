@@ -3752,4 +3752,26 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         }),
       ),
   );
+
+  it.live("wakes the owning thread when a worktree is kept solely for a hidden tracked edit", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree, command, dispatchedCommands } = yield* mergedWorktreeFixture;
+        yield* command(worktree, ["update-index", "--assume-unchanged", "tracked.txt"]);
+        yield* fs.writeFileString(`${worktree}/tracked.txt`, "hidden local edit\n");
+
+        const report = yield* service.runNow;
+        expect(report.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Has uncommitted changes hidden from git status (tracked.txt)",
+        });
+        expect(dispatchedCommands).toHaveLength(1);
+        const wake = dispatchedCommands[0];
+        expect(wake?.type).toBe("message.dispatch");
+        if (wake?.type === "message.dispatch") {
+          expect(wake.text).toContain("tracked.txt");
+        }
+      }),
+    ),
+  );
 });
