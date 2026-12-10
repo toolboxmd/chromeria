@@ -147,13 +147,13 @@ export function useOpenChangeRequestLink(
         if (resolvedPanelRef === PULL_REQUESTS_PANEL_REF) {
           void navigate({
             to: "/pull-requests",
-            search: (previous) => ({
+            search: ({ view: _view, issue: _issue, ...previous }) => ({
               ...previous,
               involvement: previous.involvement ?? "all",
               state: previous.state ?? "all",
               ...pullRequestsSearch,
             }),
-            replace: true,
+            replace: !("view" in router.state.location.search),
           });
         }
         return true;
