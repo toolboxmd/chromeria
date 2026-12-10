@@ -4252,7 +4252,7 @@ sources and reasons.
 ```json
 {
   "id": "steered-wake-recovery",
-  "purpose": "A notification wake (delegated-task question, command notice, mailbox delivery) steered into a running turn keeps the provider's unread status, so a restart before the provider reads it requeues it in its place like a steered user message (a mailbox wake only while it holds its reservation; an accepted one a restart cut is settled, and the local standalone results it carried that the parent has not read and nothing replaced return as fresh results once the restart continuation has taken its place, which each task's delivered state names), and Stop drops it without a resend notice. A steer of any kind whose steer effect never ran before the process ended is marked unread at reconciliation and requeued the same way. Drop when upstream tracks unread steers for notification items and unsent steers.",
+  "purpose": "A notification wake (delegated-task question, command notice, mailbox delivery) steered into a running turn keeps the provider's unread status, so a restart before the provider reads it requeues it in its place like a steered user message (a mailbox wake only while it holds its reservation), and Stop drops it without a resend notice. One owner settles each unread mailbox wake: a restart cut's accepted wake returns, once the restart continuation has taken its place, the local standalone results it carried that the parent has not read and nothing replaced, as fresh results (returnCutRunWakeResults); a wake still pending at turn end that the cohort had accepted returns the same owed results inside upstream's reopenUnreadDelegatedSteers (returnUnreadWakeResults), which each task's delivered state names; a reserved wake is requeued (requeueUnreadSteers). A steer of any kind whose steer effect never ran before the process ended is marked unread at reconciliation and requeued the same way. Drop when upstream requeues unread notification steers across restarts, returns only a dropped wake's owed results, and tracks unsent steers.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/875",
     "https://github.com/toolboxmd/chromeria/issues/880",
@@ -4260,7 +4260,7 @@ sources and reasons.
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/879"],
   "newFiles": [],
-  "upstreamFiles": ["apps/server/src/orchestration-v2/ProviderEventIngestor.ts"],
+  "upstreamFiles": [],
   "sharedFiles": [
     "apps/server/src/orchestration-v2/EffectOutbox.ts",
     "apps/server/src/orchestration-v2/Orchestrator.ts",
@@ -4274,7 +4274,8 @@ sources and reasons.
     "requeueUnreadSteers",
     "unread-steers",
     "unsentSteers",
-    "returnUnreadWakeResults"
+    "returnUnreadWakeResults",
+    "returnCutRunWakeResults"
   ]
 }
 ```
