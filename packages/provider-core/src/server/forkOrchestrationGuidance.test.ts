@@ -37,11 +37,11 @@ describe("fork orchestration guidance", () => {
   });
 
   it("documents the browser authentication order and scopes web_read login limits", () => {
-    expect(T3_CODE_BROWSER_TOOL_INSTRUCTIONS).toContain("existing CLI or API login or token");
+    expect(T3_CODE_BROWSER_TOOL_INSTRUCTIONS).toContain("existing CLI or API login/token");
     expect(T3_CODE_BROWSER_TOOL_INSTRUCTIONS).toContain("preview_import_login");
     expect(T3_CODE_BROWSER_TOOL_INSTRUCTIONS).toContain("preview_fill_credential");
     expect(T3_CODE_BROWSER_TOOL_INSTRUCTIONS).toContain(
-      "Ask the user to sign in only when access is genuinely unavailable",
+      "Ask the user to sign in only when access is unavailable",
     );
     expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).toContain("`web_read` never runs automated login");
     expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).toContain("`preview_fill_credential`");
