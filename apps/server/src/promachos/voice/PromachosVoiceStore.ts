@@ -64,6 +64,11 @@ export interface PromachosVoicePendingReceiptQuery {
   readonly excludeCallId?: PromachosVoiceCallId | undefined;
 }
 
+export interface PromachosVoiceThreadContextPosition {
+  readonly startedOrdinal: number;
+  readonly freshContextBoundaryOrdinal: number;
+}
+
 const decodeEntries = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Array(PromachosVoiceTranscriptEntry)),
 );
@@ -356,6 +361,10 @@ export class PromachosVoiceStore extends Context.Service<
     readonly listPendingReceipts: (
       query?: ThreadId | PromachosVoicePendingReceiptQuery,
     ) => Effect.Effect<ReadonlyArray<PromachosVoicePendingReceipt>, PromachosVoiceStoreError>;
+    readonly getThreadContextPosition: (
+      threadId: ThreadId,
+      maxOrdinal?: number,
+    ) => Effect.Effect<PromachosVoiceThreadContextPosition, PromachosVoiceStoreError>;
     readonly getFreshContextBoundaryOrdinal: (
       threadId: ThreadId,
       maxOrdinal?: number,
@@ -702,18 +711,60 @@ export const layer = Layer.effect(
       return pending;
     });
 
-    const getFreshContextBoundaryOrdinal: PromachosVoiceStore["Service"]["getFreshContextBoundaryOrdinal"] =
-      Effect.fn("PromachosVoiceStore.getFreshContextBoundaryOrdinal")(
-        function* (threadId, maxOrdinal) {
-          // Mirrors McpAppModelContext's /clear (freshContext) boundary query with split lookups:
-          // older SQLite (Node 22 ships 3.51.0) rejects outer columns in a subquery's ORDER BY.
-          const maxOrdinalParam = maxOrdinal ?? null;
-          const boundaryRows = yield* sql<{ readonly min_ordinal: number }>`
-          SELECT COALESCE(MAX(b.ordinal), 0) AS min_ordinal
+    const getThreadContextPosition: PromachosVoiceStore["Service"]["getThreadContextPosition"] =
+      Effect.fn("PromachosVoiceStore.getThreadContextPosition")(function* (threadId, maxOrdinal) {
+        // Reads both startedOrdinal and freshContextBoundaryOrdinal from one atomic SQLite
+        // snapshot so a concurrent manual /clear can never produce startedOrdinal < boundary.
+        // Mirrors McpAppModelContext's /clear (freshContext) boundary query with split lookups:
+        // older SQLite (Node 22 ships 3.51.0) rejects outer columns in a subquery's ORDER BY.
+        const maxOrdinalParam = maxOrdinal ?? null;
+        const rows = yield* sql<{
+          readonly started_ordinal: number;
+          readonly fresh_context_boundary_ordinal: number;
+        }>`
+          SELECT
+            COALESCE(MAX(b.ordinal), 0) AS started_ordinal,
+            COALESCE(
+              MAX(
+                CASE
+                  WHEN json_extract(b.payload_json, '$.freshContext') = 1
+                    AND (
+                      CASE
+                        WHEN EXISTS (
+                          SELECT 1
+                          FROM orchestration_v2_projection_turn_items AS own
+                          WHERE own.thread_id = b.thread_id
+                            AND own.type = 'user_message'
+                            AND own.run_id = b.run_id
+                        )
+                        THEN (
+                          SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
+                          FROM orchestration_v2_projection_turn_items AS ti
+                          WHERE ti.thread_id = b.thread_id
+                            AND ti.type = 'user_message'
+                            AND ti.run_id = b.run_id
+                          ORDER BY ti.ordinal
+                          LIMIT 1
+                        )
+                        ELSE (
+                          SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
+                          FROM orchestration_v2_projection_turn_items AS ti
+                          WHERE ti.thread_id = b.thread_id
+                            AND ti.type = 'user_message'
+                            AND json_extract(ti.payload_json, '$.messageId') = json_extract(b.payload_json, '$.userMessageId')
+                          ORDER BY ti.ordinal
+                          LIMIT 1
+                        )
+                      END
+                    ) IS NULL
+                  THEN b.ordinal
+                END
+              ),
+              0
+            ) AS fresh_context_boundary_ordinal
           FROM orchestration_v2_projection_runs AS b
           WHERE b.thread_id = ${threadId}
             AND (${maxOrdinalParam} IS NULL OR b.ordinal <= ${maxOrdinalParam})
-            AND json_extract(b.payload_json, '$.freshContext') = 1
             AND b.status <> 'queued'
             AND b.status <> 'rolled_back'
             AND NOT (
@@ -721,37 +772,22 @@ export const layer = Layer.effect(
               AND json_extract(b.payload_json, '$.startedAt') IS NULL
               AND json_extract(b.payload_json, '$.restartContinuationOfRunId') IS NULL
             )
-            AND (
-              CASE
-                WHEN EXISTS (
-                  SELECT 1
-                  FROM orchestration_v2_projection_turn_items AS own
-                  WHERE own.thread_id = b.thread_id
-                    AND own.type = 'user_message'
-                    AND own.run_id = b.run_id
-                )
-                THEN (
-                  SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
-                  FROM orchestration_v2_projection_turn_items AS ti
-                  WHERE ti.thread_id = b.thread_id
-                    AND ti.type = 'user_message'
-                    AND ti.run_id = b.run_id
-                  ORDER BY ti.ordinal
-                  LIMIT 1
-                )
-                ELSE (
-                  SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
-                  FROM orchestration_v2_projection_turn_items AS ti
-                  WHERE ti.thread_id = b.thread_id
-                    AND ti.type = 'user_message'
-                    AND json_extract(ti.payload_json, '$.messageId') = json_extract(b.payload_json, '$.userMessageId')
-                  ORDER BY ti.ordinal
-                  LIMIT 1
-                )
-              END
-            ) IS NULL
-        `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listUnseenForProvider.boundary")));
-          return boundaryRows[0]?.min_ordinal ?? 0;
+        `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("getThreadContextPosition")));
+        const rawStarted = Number(rows[0]?.started_ordinal ?? 0);
+        const rawBoundary = Number(rows[0]?.fresh_context_boundary_ordinal ?? 0);
+        const freshContextBoundaryOrdinal = Math.max(0, Math.floor(rawBoundary));
+        const startedOrdinal = Math.max(freshContextBoundaryOrdinal, Math.floor(rawStarted));
+        return {
+          startedOrdinal,
+          freshContextBoundaryOrdinal,
+        };
+      });
+
+    const getFreshContextBoundaryOrdinal: PromachosVoiceStore["Service"]["getFreshContextBoundaryOrdinal"] =
+      Effect.fn("PromachosVoiceStore.getFreshContextBoundaryOrdinal")(
+        function* (threadId, maxOrdinal) {
+          const position = yield* getThreadContextPosition(threadId, maxOrdinal);
+          return position.freshContextBoundaryOrdinal;
         },
       );
 
@@ -964,6 +1000,7 @@ export const layer = Layer.effect(
       finalizeCall,
       getCall,
       listPendingReceipts,
+      getThreadContextPosition,
       getFreshContextBoundaryOrdinal,
       listUnseenForProvider,
       markDelivered,

@@ -4182,6 +4182,502 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         });
         assert.deepEqual(wsProviderCtx.callIds, [startWs.callId]);
         assert.include(wsProviderCtx.entries[0]!.text, "POST_CLEAR_FINAL_FACT");
+
+        // 8. Round 8 #1a: a single transient SQLITE_BUSY error on the post-clear final chunk's
+        // context-position lookup must never fall back to 0 or leak PENDING_BEFORE_CLEAR; retry
+        // succeeds and delivers POST_CLEAR_FINAL_FACT to forProvider with a neutral header.
+        let transientBusyRemaining = 0;
+        const hBusyOnce = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            getThreadContextPosition: (tid, maxOrdinal) => {
+              if (transientBusyRemaining > 0) {
+                transientBusyRemaining -= 1;
+                return Effect.fail(
+                  new PromachosVoiceStore.PromachosVoiceStoreError({
+                    operation: "getThreadContextPosition",
+                    cause: new Error("SQLITE_BUSY: transient boundary lookup error"),
+                  }),
+                );
+              }
+              return base.getThreadContextPosition(tid, maxOrdinal);
+            },
+          }),
+        });
+        const sBusyOnce = yield* hBusyOnce.issueAuthSession(AuthStandardClientScopes, "busy-once");
+        const threadBusyOnce = ThreadId.make("thread-boundary-busy-once");
+        yield* hBusyOnce.createThread({ threadId: threadBusyOnce, prismRole: "promachos" });
+        const startBusyOnce = yield* hBusyOnce.voice.startVoiceCall(sBusyOnce, {
+          threadId: threadBusyOnce,
+        });
+        const clientBusyOnce = yield* connectClientVoiceWs(
+          `${hBusyOnce.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startBusyOnce.token)}`,
+        );
+        const connBusyOnce = yield* hBusyOnce.fakeGemini.nextConnection;
+        yield* Deferred.await(connBusyOnce.setupDeferred);
+        yield* takeMatchingFrame(clientBusyOnce.jsonFrames, (frame) => frame.type === "ready");
+
+        yield* connBusyOnce.sendJson({
+          serverContent: {
+            inputTranscription: { text: "PENDING_BEFORE_CLEAR", finished: false },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientBusyOnce.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === false,
+        );
+
+        const busyOnceClearUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 20, 35, 0));
+        const busyOnceClearRunId = RunId.make("run-busy-once-clear-1");
+        yield* hBusyOnce.eventSink.write({
+          events: [
+            {
+              id: yield* hBusyOnce.ids.allocate.event({
+                threadId: threadBusyOnce,
+                commandId: CommandId.make("busy-once-clear:run1"),
+              }),
+              type: "run.created",
+              threadId: threadBusyOnce,
+              runId: busyOnceClearRunId,
+              occurredAt: busyOnceClearUtc,
+              payload: {
+                id: busyOnceClearRunId,
+                threadId: threadBusyOnce,
+                ordinal: 1,
+                status: "completed",
+                userMessageId: MessageId.make("msg-busy-once-clear-1"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.4",
+                },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ProviderThreadId.make("pt-busy-once-clear-1"),
+                rootNodeId: NodeId.make("node-busy-once-clear-1"),
+                activeAttemptId: null,
+                requestedAt: busyOnceClearUtc,
+                startedAt: busyOnceClearUtc,
+                completedAt: busyOnceClearUtc,
+                checkpointId: null,
+                contextHandoffId: null,
+                freshContext: true,
+              },
+            },
+          ],
+        });
+
+        transientBusyRemaining = 1;
+        yield* connBusyOnce.sendJson({
+          serverContent: {
+            inputTranscription: { text: "POST_CLEAR_FINAL_FACT", finished: true },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientBusyOnce.jsonFrames,
+          (frame) =>
+            frame.type === "transcript" &&
+            frame.final === true &&
+            frame.text === "POST_CLEAR_FINAL_FACT",
+        );
+        yield* clientBusyOnce.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientBusyOnce.closed);
+
+        const busyOnceProviderCtx = yield* PromachosVoiceStore.forProvider(
+          Option.some(hBusyOnce.voiceStore),
+          {
+            threadId: threadBusyOnce,
+            providerThreadId: ProviderThreadId.make("pt-after-busy-once"),
+            nativeThreadId: "native-after-busy-once",
+          },
+        );
+        assert.deepEqual(busyOnceProviderCtx.callIds, [startBusyOnce.callId]);
+        assert.include(busyOnceProviderCtx.entries[0]!.text, 'Voice call "Voice chat"');
+        assert.include(busyOnceProviderCtx.entries[0]!.text, "POST_CLEAR_FINAL_FACT");
+        assert.notInclude(busyOnceProviderCtx.entries[0]!.text, "PENDING_BEFORE_CLEAR");
+
+        // 9. Round 8 #1b: when SQLITE_BUSY persists across the entire post-clear final chunk,
+        // the server isolates PENDING_BEFORE_CLEAR at ordinal 0, emits transcript_persistence_failed
+        // instead of a bogus final: true for POST_CLEAR_RECOVERED_FACT, and resolves the post-clear
+        // fact once storage recovers before/at finalization.
+        let failPositionGate = false;
+        const hBusySustained = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            getThreadContextPosition: (tid, maxOrdinal) => {
+              if (failPositionGate) {
+                return Effect.fail(
+                  new PromachosVoiceStore.PromachosVoiceStoreError({
+                    operation: "getThreadContextPosition",
+                    cause: new Error("SQLITE_BUSY: sustained boundary lookup error"),
+                  }),
+                );
+              }
+              return base.getThreadContextPosition(tid, maxOrdinal);
+            },
+          }),
+        });
+        const sBusySustained = yield* hBusySustained.issueAuthSession(
+          AuthStandardClientScopes,
+          "busy-sustained",
+        );
+        const threadBusySustained = ThreadId.make("thread-boundary-busy-sustained");
+        yield* hBusySustained.createThread({
+          threadId: threadBusySustained,
+          prismRole: "promachos",
+        });
+        const startBusySustained = yield* hBusySustained.voice.startVoiceCall(sBusySustained, {
+          threadId: threadBusySustained,
+        });
+        const clientBusySustained = yield* connectClientVoiceWs(
+          `${hBusySustained.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startBusySustained.token)}`,
+        );
+        const connBusySustained = yield* hBusySustained.fakeGemini.nextConnection;
+        yield* Deferred.await(connBusySustained.setupDeferred);
+        yield* takeMatchingFrame(clientBusySustained.jsonFrames, (frame) => frame.type === "ready");
+
+        yield* connBusySustained.sendJson({
+          serverContent: {
+            inputTranscription: { text: "PENDING_BEFORE_CLEAR_SUSTAINED", finished: false },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientBusySustained.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === false,
+        );
+
+        const busySustainedClearUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 20, 40, 0));
+        const busySustainedClearRunId = RunId.make("run-busy-sustained-clear-1");
+        yield* hBusySustained.eventSink.write({
+          events: [
+            {
+              id: yield* hBusySustained.ids.allocate.event({
+                threadId: threadBusySustained,
+                commandId: CommandId.make("busy-sustained-clear:run1"),
+              }),
+              type: "run.created",
+              threadId: threadBusySustained,
+              runId: busySustainedClearRunId,
+              occurredAt: busySustainedClearUtc,
+              payload: {
+                id: busySustainedClearRunId,
+                threadId: threadBusySustained,
+                ordinal: 1,
+                status: "completed",
+                userMessageId: MessageId.make("msg-busy-sustained-clear-1"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.4",
+                },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ProviderThreadId.make("pt-busy-sustained-clear-1"),
+                rootNodeId: NodeId.make("node-busy-sustained-clear-1"),
+                activeAttemptId: null,
+                requestedAt: busySustainedClearUtc,
+                startedAt: busySustainedClearUtc,
+                completedAt: busySustainedClearUtc,
+                checkpointId: null,
+                contextHandoffId: null,
+                freshContext: true,
+              },
+            },
+          ],
+        });
+
+        failPositionGate = true;
+        yield* connBusySustained.sendJson({
+          serverContent: {
+            inputTranscription: { text: "POST_CLEAR_RECOVERED_FACT", finished: true },
+          },
+        });
+        const seenFramesDuringBusy: Array<Record<string, unknown>> = [];
+        for (;;) {
+          const frame = yield* Queue.take(clientBusySustained.jsonFrames);
+          seenFramesDuringBusy.push(frame);
+          if (frame.type === "error" && frame.code === "transcript_persistence_failed") {
+            break;
+          }
+        }
+        assert.isFalse(
+          seenFramesDuringBusy.some(
+            (frame) =>
+              frame.type === "transcript" &&
+              frame.final === true &&
+              typeof frame.text === "string" &&
+              frame.text.includes("POST_CLEAR_RECOVERED_FACT"),
+          ),
+        );
+
+        failPositionGate = false;
+        yield* clientBusySustained.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientBusySustained.closed);
+
+        const busySustainedTranscript = yield* hBusySustained.voice.getVoiceCallTranscript(
+          sBusySustained,
+          {
+            threadId: threadBusySustained,
+            callId: startBusySustained.callId,
+          },
+        );
+        assert.equal(busySustainedTranscript.entries.length, 2);
+        assert.equal(busySustainedTranscript.entries[0]!.text, "PENDING_BEFORE_CLEAR_SUSTAINED");
+        assert.equal(busySustainedTranscript.entries[1]!.text, "POST_CLEAR_RECOVERED_FACT");
+
+        const busySustainedProviderCtx = yield* PromachosVoiceStore.forProvider(
+          Option.some(hBusySustained.voiceStore),
+          {
+            threadId: threadBusySustained,
+            providerThreadId: ProviderThreadId.make("pt-after-busy-sustained"),
+            nativeThreadId: "native-after-busy-sustained",
+          },
+        );
+        assert.deepEqual(busySustainedProviderCtx.callIds, [startBusySustained.callId]);
+        assert.include(busySustainedProviderCtx.entries[0]!.text, 'Voice call "Voice chat"');
+        assert.include(busySustainedProviderCtx.entries[0]!.text, "POST_CLEAR_RECOVERED_FACT");
+        assert.notInclude(
+          busySustainedProviderCtx.entries[0]!.text,
+          "PENDING_BEFORE_CLEAR_SUSTAINED",
+        );
+
+        // 10. Round 8 #2: concurrent manual /clear interleaving during the first meaningful
+        // partial's atomic context-position lookup can never latch an impossible (0, 1) pair:
+        // (a) paused before SQLite read -> reads (1, 1) consistently and delivers post-clear words;
+        // (b) paused after SQLite read returns (0, 0) -> splits cleanly on the post-clear final chunk.
+        const beforeQueryEntered = yield* Deferred.make<void>();
+        const beforeQueryRelease = yield* Deferred.make<void>();
+        let beforeQueryCalls = 0;
+        const hInterleaveBefore = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            getThreadContextPosition: (tid, maxOrdinal) =>
+              Effect.gen(function* () {
+                beforeQueryCalls += 1;
+                if (beforeQueryCalls === 2) {
+                  yield* Deferred.succeed(beforeQueryEntered, undefined);
+                  yield* Deferred.await(beforeQueryRelease);
+                }
+                return yield* base.getThreadContextPosition(tid, maxOrdinal);
+              }),
+          }),
+        });
+        const sInterleaveBefore = yield* hInterleaveBefore.issueAuthSession(
+          AuthStandardClientScopes,
+          "interleave-before",
+        );
+        const threadInterleaveBefore = ThreadId.make("thread-interleave-clear-before");
+        yield* hInterleaveBefore.createThread({
+          threadId: threadInterleaveBefore,
+          prismRole: "promachos",
+        });
+        const startInterleaveBefore = yield* hInterleaveBefore.voice.startVoiceCall(
+          sInterleaveBefore,
+          { threadId: threadInterleaveBefore },
+        );
+        const clientInterleaveBefore = yield* connectClientVoiceWs(
+          `${hInterleaveBefore.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startInterleaveBefore.token)}`,
+        );
+        const connInterleaveBefore = yield* hInterleaveBefore.fakeGemini.nextConnection;
+        yield* Deferred.await(connInterleaveBefore.setupDeferred);
+        yield* takeMatchingFrame(
+          clientInterleaveBefore.jsonFrames,
+          (frame) => frame.type === "ready",
+        );
+
+        yield* connInterleaveBefore.sendJson({
+          serverContent: {
+            inputTranscription: { text: "PARTIAL_INTERLEAVED ", finished: false },
+          },
+        });
+        yield* Deferred.await(beforeQueryEntered);
+
+        const interleaveBeforeUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 20, 45, 0));
+        const interleaveBeforeRunId = RunId.make("run-interleave-before-1");
+        yield* hInterleaveBefore.eventSink.write({
+          events: [
+            {
+              id: yield* hInterleaveBefore.ids.allocate.event({
+                threadId: threadInterleaveBefore,
+                commandId: CommandId.make("interleave-before:run1"),
+              }),
+              type: "run.created",
+              threadId: threadInterleaveBefore,
+              runId: interleaveBeforeRunId,
+              occurredAt: interleaveBeforeUtc,
+              payload: {
+                id: interleaveBeforeRunId,
+                threadId: threadInterleaveBefore,
+                ordinal: 1,
+                status: "completed",
+                userMessageId: MessageId.make("msg-interleave-before-1"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.4",
+                },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ProviderThreadId.make("pt-interleave-before-1"),
+                rootNodeId: NodeId.make("node-interleave-before-1"),
+                activeAttemptId: null,
+                requestedAt: interleaveBeforeUtc,
+                startedAt: interleaveBeforeUtc,
+                completedAt: interleaveBeforeUtc,
+                checkpointId: null,
+                contextHandoffId: null,
+                freshContext: true,
+              },
+            },
+          ],
+        });
+        yield* Deferred.succeed(beforeQueryRelease, undefined);
+        yield* takeMatchingFrame(
+          clientInterleaveBefore.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === false,
+        );
+
+        yield* connInterleaveBefore.sendJson({
+          serverContent: {
+            inputTranscription: { text: "POST_CLEAR_INTERLEAVED_FINAL", finished: true },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientInterleaveBefore.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === true,
+        );
+        yield* clientInterleaveBefore.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientInterleaveBefore.closed);
+
+        const interleaveBeforeProviderCtx = yield* PromachosVoiceStore.forProvider(
+          Option.some(hInterleaveBefore.voiceStore),
+          {
+            threadId: threadInterleaveBefore,
+            providerThreadId: ProviderThreadId.make("pt-after-interleave-before"),
+            nativeThreadId: "native-after-interleave-before",
+          },
+        );
+        assert.deepEqual(interleaveBeforeProviderCtx.callIds, [startInterleaveBefore.callId]);
+        assert.include(
+          interleaveBeforeProviderCtx.entries[0]!.text,
+          "POST_CLEAR_INTERLEAVED_FINAL",
+        );
+
+        const afterQueryEntered = yield* Deferred.make<void>();
+        const afterQueryRelease = yield* Deferred.make<void>();
+        let afterQueryCalls = 0;
+        const hInterleaveAfter = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            getThreadContextPosition: (tid, maxOrdinal) =>
+              Effect.gen(function* () {
+                afterQueryCalls += 1;
+                const pos = yield* base.getThreadContextPosition(tid, maxOrdinal);
+                if (afterQueryCalls === 2) {
+                  yield* Deferred.succeed(afterQueryEntered, undefined);
+                  yield* Deferred.await(afterQueryRelease);
+                }
+                return pos;
+              }),
+          }),
+        });
+        const sInterleaveAfter = yield* hInterleaveAfter.issueAuthSession(
+          AuthStandardClientScopes,
+          "interleave-after",
+        );
+        const threadInterleaveAfter = ThreadId.make("thread-interleave-clear-after");
+        yield* hInterleaveAfter.createThread({
+          threadId: threadInterleaveAfter,
+          prismRole: "promachos",
+        });
+        const startInterleaveAfter = yield* hInterleaveAfter.voice.startVoiceCall(
+          sInterleaveAfter,
+          { threadId: threadInterleaveAfter },
+        );
+        const clientInterleaveAfter = yield* connectClientVoiceWs(
+          `${hInterleaveAfter.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startInterleaveAfter.token)}`,
+        );
+        const connInterleaveAfter = yield* hInterleaveAfter.fakeGemini.nextConnection;
+        yield* Deferred.await(connInterleaveAfter.setupDeferred);
+        yield* takeMatchingFrame(
+          clientInterleaveAfter.jsonFrames,
+          (frame) => frame.type === "ready",
+        );
+
+        yield* connInterleaveAfter.sendJson({
+          serverContent: {
+            inputTranscription: { text: "PRE_CLEAR_SNAPSHOT_PREFIX", finished: false },
+          },
+        });
+        yield* Deferred.await(afterQueryEntered);
+
+        const interleaveAfterUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 20, 50, 0));
+        const interleaveAfterRunId = RunId.make("run-interleave-after-1");
+        yield* hInterleaveAfter.eventSink.write({
+          events: [
+            {
+              id: yield* hInterleaveAfter.ids.allocate.event({
+                threadId: threadInterleaveAfter,
+                commandId: CommandId.make("interleave-after:run1"),
+              }),
+              type: "run.created",
+              threadId: threadInterleaveAfter,
+              runId: interleaveAfterRunId,
+              occurredAt: interleaveAfterUtc,
+              payload: {
+                id: interleaveAfterRunId,
+                threadId: threadInterleaveAfter,
+                ordinal: 1,
+                status: "completed",
+                userMessageId: MessageId.make("msg-interleave-after-1"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.4",
+                },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ProviderThreadId.make("pt-interleave-after-1"),
+                rootNodeId: NodeId.make("node-interleave-after-1"),
+                activeAttemptId: null,
+                requestedAt: interleaveAfterUtc,
+                startedAt: interleaveAfterUtc,
+                completedAt: interleaveAfterUtc,
+                checkpointId: null,
+                contextHandoffId: null,
+                freshContext: true,
+              },
+            },
+          ],
+        });
+        yield* Deferred.succeed(afterQueryRelease, undefined);
+        yield* takeMatchingFrame(
+          clientInterleaveAfter.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === false,
+        );
+
+        yield* connInterleaveAfter.sendJson({
+          serverContent: {
+            inputTranscription: { text: "POST_CLEAR_AFTER_SNAPSHOT_FACT", finished: true },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientInterleaveAfter.jsonFrames,
+          (frame) =>
+            frame.type === "transcript" &&
+            frame.final === true &&
+            frame.text === "POST_CLEAR_AFTER_SNAPSHOT_FACT",
+        );
+        yield* clientInterleaveAfter.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientInterleaveAfter.closed);
+
+        const interleaveAfterProviderCtx = yield* PromachosVoiceStore.forProvider(
+          Option.some(hInterleaveAfter.voiceStore),
+          {
+            threadId: threadInterleaveAfter,
+            providerThreadId: ProviderThreadId.make("pt-after-interleave-after"),
+            nativeThreadId: "native-after-interleave-after",
+          },
+        );
+        assert.deepEqual(interleaveAfterProviderCtx.callIds, [startInterleaveAfter.callId]);
+        assert.include(interleaveAfterProviderCtx.entries[0]!.text, 'Voice call "Voice chat"');
+        assert.include(
+          interleaveAfterProviderCtx.entries[0]!.text,
+          "POST_CLEAR_AFTER_SNAPSHOT_FACT",
+        );
+        assert.notInclude(interleaveAfterProviderCtx.entries[0]!.text, "PRE_CLEAR_SNAPSHOT_PREFIX");
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });

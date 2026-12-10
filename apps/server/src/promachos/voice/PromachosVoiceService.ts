@@ -306,23 +306,6 @@ const make = Effect.gen(function* () {
     return { settings, apiKey: Redacted.make(rawKey) };
   });
 
-  const maxRunOrdinalForThread = (threadId: ThreadId) =>
-    projections.getThreadRecords(threadId, ["runs"]).pipe(
-      Effect.map((records) =>
-        records.runs.reduce(
-          (max, run) =>
-            run.status !== "rolled_back" &&
-            run.status !== "queued" &&
-            !cancelledBeforeStart(run) &&
-            run.ordinal > max
-              ? run.ordinal
-              : max,
-          0,
-        ),
-      ),
-      Effect.orElseSucceed(() => 0),
-    );
-
   const latestActiveOrCompletedRun = (threadId: ThreadId) =>
     projections.getThreadRecords(threadId, ["runs"]).pipe(
       Effect.map((records) =>
@@ -1044,8 +1027,6 @@ const make = Effect.gen(function* () {
 
         const startedAtMs = yield* Clock.currentTimeMillis;
         const startedAt = formatIsoFromMs(startedAtMs);
-        const initialAfterRunOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
-        let lastSpeechAfterRunOrdinal = initialAfterRunOrdinal;
         const initialEventCursor = yield* eventStore
           .latestSequence({ threadId: binding.threadId })
           .pipe(Effect.orElseSucceed(() => 0));
@@ -1074,6 +1055,44 @@ const make = Effect.gen(function* () {
                 : Effect.void,
             ),
           );
+
+        const readThreadContextPositionOnce = () =>
+          store.getThreadContextPosition(binding.threadId).pipe(
+            Effect.map((position) => {
+              const freshContextBoundaryOrdinal = Math.max(
+                0,
+                Math.floor(position.freshContextBoundaryOrdinal),
+              );
+              const startedOrdinal = Math.max(
+                freshContextBoundaryOrdinal,
+                Math.floor(position.startedOrdinal),
+              );
+              return {
+                startedOrdinal,
+                freshContextBoundaryOrdinal,
+              } satisfies PromachosVoiceStore.PromachosVoiceThreadContextPosition;
+            }),
+          );
+
+        const readThreadContextPosition = () =>
+          readThreadContextPositionOnce().pipe(
+            Effect.catch(() => readThreadContextPositionOnce()),
+            Effect.result,
+          );
+
+        const initialPositionResult = yield* readThreadContextPosition();
+        if (initialPositionResult._tag === "Failure") {
+          yield* sendFrame({
+            type: "error",
+            code: "store_error",
+            message: "Could not initialize voice call storage.",
+            fatal: true,
+          });
+          yield* closeClientTransport(1011, "Voice call storage error");
+          return;
+        }
+        const initialAfterRunOrdinal = initialPositionResult.success.startedOrdinal;
+        let lastSpeechAfterRunOrdinal = initialAfterRunOrdinal;
 
         const createResult = yield* store
           .createCall({
@@ -1109,6 +1128,7 @@ const make = Effect.gen(function* () {
         let unexpectedResumeAttempted = false;
 
         const entries: PromachosVoiceTranscriptEntry[] = [];
+        const unresolvedEntryIds = new Set<string>();
         const speakerBuffers: Record<
           "user" | "assistant",
           { text: string; ordinal: number | null; freshContextBoundary: number | null }
@@ -1145,9 +1165,55 @@ const make = Effect.gen(function* () {
         >();
         const cancelledToolIds = new Set<string>();
 
+        const resolveUnresolvedEntriesWithPosition = (
+          position: PromachosVoiceStore.PromachosVoiceThreadContextPosition,
+        ) => {
+          if (unresolvedEntryIds.size === 0) return;
+          const resolvedOrdinal = NonNegativeInt.make(position.startedOrdinal);
+          for (let i = 0; i < entries.length; i += 1) {
+            const entry = entries[i]!;
+            if (unresolvedEntryIds.has(entry.id)) {
+              entries[i] = {
+                ...entry,
+                freshContextOrdinal: resolvedOrdinal,
+              };
+            }
+          }
+          if (position.startedOrdinal > lastSpeechAfterRunOrdinal) {
+            lastSpeechAfterRunOrdinal = position.startedOrdinal;
+          }
+          unresolvedEntryIds.clear();
+        };
+
+        const ensureUnresolvedEntriesResolved = Effect.fnUntraced(
+          function* (): Effect.fn.Return<boolean> {
+            if (unresolvedEntryIds.size === 0) return true;
+            const positionResult = yield* readThreadContextPosition();
+            if (positionResult._tag === "Failure") {
+              yield* Effect.logWarning(
+                "Failed to resolve thread context position for deferred Promachos voice transcript entries.",
+                {
+                  callId: binding.callId,
+                  threadId: binding.threadId,
+                  cause: positionResult.failure,
+                },
+              );
+              return false;
+            }
+            resolveUnresolvedEntriesWithPosition(positionResult.success);
+            return true;
+          },
+        );
+
         const checkpoint = Effect.fnUntraced(function* (
           includeRunOrdinal = false,
         ): Effect.fn.Return<boolean> {
+          if (unresolvedEntryIds.size > 0) {
+            const resolved = yield* ensureUnresolvedEntriesResolved();
+            if (!resolved) {
+              return false;
+            }
+          }
           const writeOnce = () =>
             store.checkpointEntries({
               callId: binding.callId,
@@ -1183,13 +1249,38 @@ const make = Effect.gen(function* () {
           buffer.freshContextBoundary = null;
           if (text.length === 0) return;
           const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
-          const entryOrdinal =
-            explicitOrdinal ?? bufferedOrdinal ?? (yield* maxRunOrdinalForThread(binding.threadId));
-          if (entryOrdinal > lastSpeechAfterRunOrdinal) {
-            lastSpeechAfterRunOrdinal = entryOrdinal;
+          let entryOrdinal: number | null = explicitOrdinal ?? bufferedOrdinal;
+          if (entryOrdinal === null) {
+            const positionResult = yield* readThreadContextPosition();
+            if (positionResult._tag === "Success") {
+              entryOrdinal = positionResult.success.startedOrdinal;
+              resolveUnresolvedEntriesWithPosition(positionResult.success);
+            }
           }
           entrySeq += 1;
           const entryId = `${binding.callId}:e${entrySeq}`;
+          if (entryOrdinal === null) {
+            // Never coerce a failed context-position lookup to 0 and never falsely acknowledge
+            // final: true; keep the entry in memory so it resolves once storage recovers.
+            entries.push({
+              id: entryId,
+              speaker,
+              text,
+              timestamp: nowIso,
+            });
+            unresolvedEntryIds.add(entryId);
+            yield* sendFrame({
+              type: "error",
+              code: "transcript_persistence_failed",
+              message:
+                "Could not resolve thread context position for voice transcript utterance; will retry on the next update or call end.",
+              fatal: false,
+            });
+            return;
+          }
+          if (entryOrdinal > lastSpeechAfterRunOrdinal) {
+            lastSpeechAfterRunOrdinal = entryOrdinal;
+          }
           entries.push({
             id: entryId,
             speaker,
@@ -1229,16 +1320,44 @@ const make = Effect.gen(function* () {
         ) {
           if (text.length === 0) return;
           const buffer = speakerBuffers[speaker];
-          const currentOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
-          const currentBoundary = yield* store
-            .getFreshContextBoundaryOrdinal(binding.threadId)
-            .pipe(Effect.orElseSucceed(() => 0));
+          const positionResult = yield* readThreadContextPosition();
+          if (positionResult._tag === "Failure") {
+            yield* Effect.logWarning(
+              "Failed to read thread context position for Promachos voice transcript chunk.",
+              {
+                callId: binding.callId,
+                threadId: binding.threadId,
+                cause: positionResult.failure,
+              },
+            );
+            // Never coerce a failed context-position read to 0 and never merge an unknown-position
+            // chunk into a buffer whose context position is already known.
+            if (buffer.text.trim().length > 0 && buffer.freshContextBoundary !== null) {
+              yield* flushSpeakerBuffer(speaker, buffer.ordinal ?? buffer.freshContextBoundary);
+            }
+            buffer.text += text;
+            if (emitPartial) {
+              const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
+              yield* sendFrame({
+                type: "transcript",
+                speaker,
+                text: buffer.text.trim(),
+                final: false,
+                timestamp: nowIso,
+              });
+            }
+            return;
+          }
+
+          const position = positionResult.success;
+          resolveUnresolvedEntriesWithPosition(position);
+
           // Split ONLY when a manual /clear boundary advanced while non-whitespace text was
           // buffered (never on ordinary freshContext: false runs).
           if (
             buffer.text.trim().length > 0 &&
             buffer.freshContextBoundary !== null &&
-            currentBoundary > buffer.freshContextBoundary
+            position.freshContextBoundaryOrdinal > buffer.freshContextBoundary
           ) {
             yield* flushSpeakerBuffer(speaker, buffer.ordinal ?? buffer.freshContextBoundary);
           }
@@ -1246,8 +1365,8 @@ const make = Effect.gen(function* () {
           // Only latch ordinal & boundary once non-whitespace text enters the buffer so a
           // leading whitespace-only partial never pins post-clear speech to a pre-clear ordinal.
           if (buffer.ordinal === null && buffer.text.trim().length > 0) {
-            buffer.ordinal = currentOrdinal;
-            buffer.freshContextBoundary = currentBoundary;
+            buffer.ordinal = position.startedOrdinal;
+            buffer.freshContextBoundary = position.freshContextBoundaryOrdinal;
           }
           if (emitPartial) {
             const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
@@ -1813,6 +1932,7 @@ const make = Effect.gen(function* () {
 
           yield* flushSpeakerBuffer("user");
           yield* flushSpeakerBuffer("assistant");
+          yield* ensureUnresolvedEntriesResolved();
 
           yield* sendFrame({ type: "playback_flush", reason: "ended" });
 
