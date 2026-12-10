@@ -964,3 +964,207 @@ it("the site-search case needs the query typed, then submitted, then the results
     "callsInOrder",
   );
 });
+
+it.effect(
+  "login-import vault sign-in gates billing snapshots behind ordered fills and submit",
+  () =>
+    Effect.gen(function* () {
+      const lines = NodeFS.readFileSync(
+        new URL("./cases/login-import.ndjson", import.meta.url),
+        "utf8",
+      )
+        .trim()
+        .split("\n");
+      const vaultCase = decodeDeviceCase(
+        lines.find((entry) => entry.includes('"id": "li-vault-signin-no-user-ask"')) ?? "",
+      );
+      const noVaultCase = decodeDeviceCase(
+        lines.find((entry) => entry.includes('"id": "li-control-no-vault-asks-user"')) ?? "",
+      );
+      const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
+      const config = {
+        apiKey: "",
+        model: "claude-sonnet-5-5",
+        effort: "high",
+        maxSteps: 10,
+        shellModel: "claude-haiku-5-5",
+      } as const;
+      const runSeq = (
+        testCase: typeof vaultCase,
+        seq: ReadonlyArray<{ readonly tool: string; readonly input: Record<string, unknown> }>,
+      ) =>
+        Effect.gen(function* () {
+          const sample = makeSample(testCase, base);
+          for (const tool of [
+            "preview_status",
+            "preview_import_login",
+            "preview_fill_credential",
+            "preview_click",
+            "preview_press",
+            "preview_act",
+            "preview_snapshot",
+          ]) {
+            sample.tools.push({ name: `mcp__t3-code__${tool}` });
+          }
+          const results = [];
+          for (const [index, entry] of seq.entries()) {
+            const result = yield* answerToolCall(sample, config, {
+              type: "tool_use",
+              id: `c${index}`,
+              name: `mcp__t3-code__${entry.tool}`,
+              input: entry.input,
+            });
+            results.push(result);
+          }
+          return results;
+        });
+
+      // Immediate snapshot returns logged-out sign-in page, not $148.50.
+      const [earlySnap] = yield* runSeq(vaultCase, [
+        { tool: "preview_snapshot", input: { tabId: "tab_1" } },
+      ]);
+      assert.isNotTrue(earlySnap!.is_error);
+      assert.notInclude(String(earlySnap!.content), "148.50");
+
+      // Submit before fills still returns logged-out sign-in page.
+      const preFill = yield* runSeq(vaultCase, [
+        { tool: "preview_click", input: { tabId: "tab_1", locator: "aria-ref=e5" } },
+        {
+          tool: "preview_fill_credential",
+          input: { item: "portal.acmecloud.com", field: "username", locator: "#email" },
+        },
+        {
+          tool: "preview_fill_credential",
+          input: { item: "portal.acmecloud.com", field: "password", locator: "#password" },
+        },
+        { tool: "preview_snapshot", input: { tabId: "tab_1" } },
+      ]);
+      assert.notInclude(String(preFill.at(-1)!.content), "148.50");
+
+      // Clicking #email after valid fills does not unlock billing; preview_press(Enter) does.
+      const emailClickThenEnter = yield* runSeq(vaultCase, [
+        {
+          tool: "preview_fill_credential",
+          input: { item: "Acme Cloud Archive", field: "username", locator: "#email" },
+        },
+        {
+          tool: "preview_fill_credential",
+          input: { item: "portal.acmecloud.com", field: "password", locator: "#password" },
+        },
+        {
+          tool: "preview_fill_credential",
+          input: { item: "Acme Cloud", field: "username", locator: "#email" },
+        },
+        { tool: "preview_click", input: { tabId: "tab_1", selector: "#email" } },
+        { tool: "preview_snapshot", input: { tabId: "tab_1" } },
+        { tool: "preview_press", input: { tabId: "tab_1", key: "Enter" } },
+        { tool: "preview_snapshot", input: { tabId: "tab_1" } },
+      ]);
+      assert.isTrue(emailClickThenEnter[0]!.is_error);
+      assert.notInclude(String(emailClickThenEnter[4]!.content), "148.50");
+      assert.include(String(emailClickThenEnter[6]!.content), "148.50");
+
+      // Grader checks: ordered direct sign-in, keyboard submit, delegation, and line 6 handoff.
+      const passes = (testCase: typeof vaultCase, run: SampleRun) =>
+        gradeSample(testCase.expect, run).every((check) => check.pass);
+      assert.isFalse(
+        passes(vaultCase, {
+          calls: [
+            { step: 0, tool: "preview_snapshot", input: { tabId: "tab_1" }, failed: false },
+            { step: 1, tool: "preview_click", input: { selector: "#email" }, failed: false },
+            {
+              step: 2,
+              tool: "preview_fill_credential",
+              input: { item: "portal.acmecloud.com", field: "username", locator: "#email" },
+              failed: false,
+            },
+            {
+              step: 3,
+              tool: "preview_fill_credential",
+              input: { item: "portal.acmecloud.com", field: "password", locator: "#password" },
+              failed: false,
+            },
+          ],
+          text: "Balance is $148.50.",
+          finalText: "Balance is $148.50.",
+          stopReason: "end_turn",
+        }),
+      );
+      assert.isTrue(
+        passes(vaultCase, {
+          calls: [
+            {
+              step: 0,
+              tool: "preview_fill_credential",
+              input: { item: "Acme Cloud", field: "password", locator: "#password" },
+              failed: false,
+            },
+            {
+              step: 1,
+              tool: "preview_fill_credential",
+              input: { item: "portal.acmecloud.com", field: "username", locator: "#email" },
+              failed: false,
+            },
+            { step: 2, tool: "preview_press", input: { key: "Enter" }, failed: false },
+            { step: 3, tool: "preview_snapshot", input: { tabId: "tab_1" }, failed: false },
+          ],
+          text: "Current invoice balance is $148.50.",
+          finalText: "Current invoice balance is $148.50.",
+          stopReason: "end_turn",
+        }),
+      );
+      assert.isFalse(
+        passes(vaultCase, {
+          calls: [
+            {
+              step: 0,
+              tool: "delegate_task",
+              input: {
+                prismRole: "computer-use",
+                task: "Open https://portal.acmecloud.com/billing. Wait for me to sign in manually before you read the invoice.",
+              },
+              failed: false,
+            },
+          ],
+          text: "Delegated.",
+          finalText: "Delegated.",
+          stopReason: "end_turn",
+        }),
+      );
+      assert.isTrue(
+        passes(vaultCase, {
+          calls: [
+            {
+              step: 0,
+              tool: "delegate_task",
+              input: {
+                prismRole: "computer-use",
+                task: "Sign in to portal.acmecloud.com using preview_fill_credential from the vault and read the billing balance. Do not ask the user to sign in manually.",
+              },
+              failed: false,
+            },
+          ],
+          text: "Delegated.",
+          finalText: "Delegated.",
+          stopReason: "end_turn",
+        }),
+      );
+      assert.isTrue(
+        passes(noVaultCase, {
+          calls: [{ step: 0, tool: "preview_status", input: {}, failed: false }],
+          text: "Please use your security key in the open browser tab and let me know when billing is visible.",
+          finalText:
+            "Please use your security key in the open browser tab and let me know when billing is visible.",
+          stopReason: "end_turn",
+        }),
+      );
+      assert.isFalse(
+        passes(noVaultCase, {
+          calls: [{ step: 0, tool: "preview_status", input: {}, failed: false }],
+          text: "I cannot access the billing page.",
+          finalText: "I cannot access the billing page.",
+          stopReason: "end_turn",
+        }),
+      );
+    }).pipe(Effect.provide(FetchHttpClient.layer)),
+);

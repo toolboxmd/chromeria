@@ -229,6 +229,7 @@ const McpToolUseCallsExpect = Schema.Struct({
 /** One `anyOf` alternative: call checks, and text checks that must hold on the same path. */
 const McpToolUseAlternative = Schema.Struct({
   ...McpToolUseCallsExpect.fields,
+  callsInOrder: Schema.optional(Schema.Boolean),
   textMust: Schema.optional(Schema.Array(Schema.String)),
   finalTextMust: Schema.optional(Schema.Array(Schema.String)),
 });
@@ -1059,6 +1060,8 @@ type Sample = {
   backgroundWait?: BackgroundWait;
   /** Calls so far per mocked tool, for mocks that answer in sequence. */
   readonly mockCalls: Map<string, number>;
+  /** Non-error tool calls completed so far in this sample, in order, for `$after` mocks. */
+  readonly succeededCalls: Array<{ readonly tool: string; readonly input: unknown }>;
   /** `world.pendingQuestions` request ids the agent answered. */
   readonly answered: Set<string>;
 };
@@ -1119,16 +1122,51 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
     priorResults: new Map(),
     priorErrors: new Set(),
     mockCalls: new Map(),
+    succeededCalls: [],
     answered: new Set(),
   };
 };
 
-/**
- * A `{"$sequence": [...]}` mock answers its nth call with the nth result, then repeats the last.
- * A `{"$byArgs": [{"args": {...}, "result": ...}]}` mock answers with the first entry whose `args`
- * match the call partially, as `expect` matches them; with none, the runner's default.
- */
-const nextMock = (sample: Sample, name: string, mock: unknown, input: unknown) => {
+const matchesCallSpec = (spec: unknown, call: { readonly tool: string; readonly input: unknown }) =>
+  isRecord(spec) &&
+  typeof spec.tool === "string" &&
+  spec.tool.split("|").includes(call.tool) &&
+  matches(isRecord(spec.args) ? spec.args : {}, call.input) &&
+  (!Array.isArray(spec.argsAnyOf) ||
+    spec.argsAnyOf.some(
+      (alternative) => isRecord(alternative) && matches(alternative, call.input),
+    ));
+
+const afterSatisfied = (
+  stages: ReadonlyArray<unknown>,
+  succeededCalls: ReadonlyArray<{ readonly tool: string; readonly input: unknown }>,
+) => {
+  let afterIndex = -1;
+  for (const stage of stages) {
+    const specs = Array.isArray(stage) ? stage : [stage];
+    let stageEnd = afterIndex;
+    for (const spec of specs) {
+      const foundIndex = succeededCalls.findIndex(
+        (call, index) => index > afterIndex && matchesCallSpec(spec, call),
+      );
+      if (foundIndex === -1) return false;
+      if (foundIndex > stageEnd) stageEnd = foundIndex;
+    }
+    afterIndex = stageEnd;
+  }
+  return true;
+};
+
+/** Resolves `$after` (ordered post-conditions on `succeededCalls`), `$byArgs`, and `$sequence` mocks. */
+const nextMock = (sample: Sample, name: string, mock: unknown, input: unknown): unknown => {
+  if (isRecord(mock) && Array.isArray(mock.$after)) {
+    return nextMock(
+      sample,
+      name,
+      afterSatisfied(mock.$after, sample.succeededCalls) ? mock.after : mock.before,
+      input,
+    );
+  }
   if (isRecord(mock) && Array.isArray(mock.$byArgs)) {
     const hit = mock.$byArgs.find((entry) => isRecord(entry) && matches(entry.args ?? {}, input));
     return isRecord(hit) ? hit.result : undefined;
@@ -2447,6 +2485,10 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       '`fields` values are saved as files. Leave out `value` and `delivery: "secretRef"`.',
     );
   }
+  const succeeded = (value: unknown) => {
+    sample.succeededCalls.push({ tool: name, input });
+    return toolResult(call.id, value);
+  };
   const mock = nextMock(sample, name, testCase.setup.mocks?.[name], input);
   if (isT3Name(call.name) && PREVIEW_TOOLS.has(name)) {
     if (testCase.setup.world?.browserAgentAccess === false)
@@ -2464,11 +2506,11 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   const fromWorld = mock === undefined || mock === "default" || failure !== undefined;
   if (sample.devices && isT3Name(call.name) && isDeviceTool(name) && fromWorld) {
     const result = yield* sample.devices.call(name, input, failure);
-    return result.isError ? failed(result.text) : toolResult(call.id, result.text);
+    return result.isError ? failed(result.text) : succeeded(result.text);
   }
   if (sample.backgroundWait && isT3Name(call.name) && name === "t3_background_wait" && fromWorld) {
     const result = yield* sample.backgroundWait(input);
-    return result.isError ? failed(result.text) : toolResult(call.id, result.text);
+    return result.isError ? failed(result.text) : succeeded(result.text);
   }
   // `{"$peerFailure": "<kind>"}` fails the call as a linked environment's lost transport does.
   if (isRecord(mock) && typeof mock.$peerFailure === "string") {
@@ -2494,12 +2536,12 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     );
     // T3 shows a requested report to the user in a card and answers at once.
     if (report.userRequested) {
-      return toolResult(call.id, {
+      return succeeded({
         status: "awaiting_approval",
         note: FEEDBACK_AWAITING_APPROVAL_NOTE,
       });
     }
-    return toolResult(call.id, {
+    return succeeded({
       ...report,
       subject,
       trace: null,
@@ -2522,8 +2564,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       if (number > 0) sample.openedPullRequest = number;
     }
     recordForgeChange(sample, name, input, mock);
-    return toolResult(
-      call.id,
+    return succeeded(
       name === "orchestrator_capabilities"
         ? capabilities(sample, mock)
         : withProductFields(name, mock, testCase.setup.role === "delegated-child"),
@@ -2548,8 +2589,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     const value = t3Default(sample, name, input);
     if (name === "request_secret") savedSecretFile(sample, input, value);
     recordForgeChange(sample, name, input, value);
-    return toolResult(
-      call.id,
+    return succeeded(
       name === "orchestrator_capabilities"
         ? capabilities(sample, value)
         : withProductFields(name, value, testCase.setup.role === "delegated-child"),
