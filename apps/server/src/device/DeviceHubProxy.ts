@@ -1217,8 +1217,12 @@ const handler = Effect.gen(function* () {
   const upstreamHeaders =
     routed?.headers ??
     (ready.hub.token === undefined ? undefined : { authorization: `Bearer ${ready.hub.token}` });
+  const isServeEmuDeviceRoute =
+    peerTicket === undefined &&
+    hubPath.startsWith("/vendor/serve-emu/") &&
+    hubPath !== "/vendor/serve-emu/api/devices";
   const androidMirrorDevice =
-    peerTicket === undefined && screenshotDevice ? DeviceId.make(screenshotDevice) : undefined;
+    isServeEmuDeviceRoute && screenshotDevice ? DeviceId.make(screenshotDevice) : undefined;
   const hasStreamTracker =
     Object.hasOwn(devices, "trackAndroidMirrorStream") &&
     typeof devices.trackAndroidMirrorStream === "function";
@@ -1226,11 +1230,7 @@ const handler = Effect.gen(function* () {
     Object.hasOwn(devices, "trackAndroidMirrorActivity") &&
     typeof devices.trackAndroidMirrorActivity === "function";
   if (upgrade) {
-    if (
-      androidMirrorDevice !== undefined &&
-      hubPath === "/vendor/serve-emu/ws" &&
-      hasStreamTracker
-    ) {
+    if (isServeEmuDeviceRoute && hubPath === "/vendor/serve-emu/ws" && hasStreamTracker) {
       return yield* devices.trackAndroidMirrorStream!(
         ready.hostId,
         androidMirrorDevice,
@@ -1258,11 +1258,7 @@ const handler = Effect.gen(function* () {
       viewerInput,
     );
   }
-  if (
-    androidMirrorDevice !== undefined &&
-    hubPath.startsWith("/vendor/serve-emu/") &&
-    hasActivityTracker
-  ) {
+  if (isServeEmuDeviceRoute && hasActivityTracker) {
     return yield* devices.trackAndroidMirrorActivity!(
       ready.hostId,
       androidMirrorDevice,
