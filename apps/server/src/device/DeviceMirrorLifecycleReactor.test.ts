@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -527,6 +528,62 @@ describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
           // Without any further host event, the reactor receives close()'s publication and retries.
           yield* Deferred.await(mirrorStopped);
           yield* devices.close({ threadId: ThreadId.make("thread-drain-quiet-retry") });
+          expect(hostProcesses.size).toBe(0);
+          expect(deviceProcesses.size).toBe(0);
+        }),
+      ),
+  );
+
+  it.effect(
+    "retries on a bounded backoff schedule when both explicit close and its immediate retry fail on a quiet host",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const threadA = ThreadId.make("thread-quiet-host-backoff");
+          const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+            [threadA, McpToolAccessTestkit.liveThreadShell(threadA)],
+          ]);
+          let psAttempts = 0;
+          const secondAttemptFailed = yield* Deferred.make<void>();
+          const mirrorStopped = yield* Deferred.make<void>();
+          const { devices, reactor, hostProcesses, deviceProcesses } = yield* makeHarness(shells, {
+            failPs: () => {
+              psAttempts++;
+              if (psAttempts === 2) {
+                Deferred.doneUnsafe(secondAttemptFailed, Effect.void);
+              }
+              return psAttempts <= 2;
+            },
+            onMirrorStopped: () => {
+              Deferred.doneUnsafe(mirrorStopped, Effect.void);
+            },
+          });
+
+          yield* reactor.start();
+          yield* devices.open(
+            {
+              threadId: threadA,
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: TV_SERIAL,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          );
+
+          // Both call #1 (inside close) and call #2 (immediate retry from close's publication) fail.
+          yield* devices.close({
+            threadId: threadA,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+          });
+          yield* Deferred.await(secondAttemptFailed);
+          expect(hostProcesses.size).toBe(1);
+          expect(deviceProcesses.size).toBe(1);
+
+          // Advance the virtual clock to the first bounded backoff step with zero external events.
+          yield* TestClock.adjust("5 seconds");
+          yield* Deferred.await(mirrorStopped);
+          yield* devices.close({ threadId: ThreadId.make("thread-drain-backoff-retry") });
           expect(hostProcesses.size).toBe(0);
           expect(deviceProcesses.size).toBe(0);
         }),

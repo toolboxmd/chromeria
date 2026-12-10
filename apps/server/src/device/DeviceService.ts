@@ -318,6 +318,8 @@ export class DeviceService extends Context.Service<
     readonly retryPendingAndroidMirrors: (
       hostId?: DeviceHostId,
     ) => Effect.Effect<ReadonlyArray<DeviceMirrorStopResult>>;
+    /** Whether `hostId` still has pending explicit-close or deferred idle mirror cleanups. */
+    readonly hasPendingAndroidMirrorCleanup: (hostId: DeviceHostId) => Effect.Effect<boolean>;
     readonly shutdown: (input: DeviceShutdownInput) => Effect.Effect<void, DeviceError>;
     readonly detail: (input: DeviceDetailInput) => Effect.Effect<DeviceDetail, DeviceError>;
     readonly action: (input: DeviceActionInput) => Effect.Effect<DeviceDetail, DeviceError>;
@@ -483,6 +485,23 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     {
       readonly hostId: DeviceHostId;
       readonly deviceId: DeviceId;
+      readonly host: DeviceHost.DeviceHost["Service"];
+    }
+  >();
+  // Preserves observed scids across retries until device-side termination is confirmed.
+  const unconfirmedMirrorScids = new Map<
+    string,
+    {
+      readonly hostId: DeviceHostId;
+      readonly host: DeviceHost.DeviceHost["Service"];
+      readonly scids: Set<string>;
+    }
+  >();
+  const deferredIdleCleanups = new Map<
+    string,
+    {
+      readonly threadId: ThreadId;
+      readonly hostId: DeviceHostId;
       readonly host: DeviceHost.DeviceHost["Service"];
     }
   >();
@@ -1429,8 +1448,12 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                   // Reopening by the booted id keeps the id the device was first opened as.
                   const openedAs = session.openedAs ?? replaced?.openedAs;
                   const published = openedAs === undefined ? session : { ...session, openedAs };
-                  pendingMirrorRetries.delete(`${published.hostId}\u0000${published.deviceId}`);
-                  if (openedByAgent) agentOwnedSessions.add(published);
+                  const mirrorKey = `${published.hostId}\u0000${published.deviceId}`;
+                  pendingMirrorRetries.delete(mirrorKey);
+                  unconfirmedMirrorScids.delete(mirrorKey);
+                  const keepsUserOwnership =
+                    replaced !== undefined && !agentOwnedSessions.has(replaced);
+                  if (openedByAgent && !keepsUserOwnership) agentOwnedSessions.add(published);
                   if (Option.isSome(caller) && request !== undefined)
                     commandOwners.set(published, {
                       namespace: requestNamespace(caller.value),
@@ -1573,11 +1596,26 @@ try {
     ) {
       return { result: undefined, verified: false };
     }
+    const mirrorKey = `${hostId}\u0000${deviceId}`;
+    const savedScids = unconfirmedMirrorScids.get(mirrorKey);
+    const knownScids =
+      savedScids !== undefined && savedScids.host === host ? savedScids.scids : undefined;
+    if (savedScids !== undefined && savedScids.host !== host) {
+      unconfirmedMirrorScids.delete(mirrorKey);
+    }
     const stopped = yield* stopAndroidMirror(run, deviceId, {
       ...(hostId === LOCAL_DEVICE_HOST_ID ? { hostPlatform } : {}),
       ...(ownerHubPort === undefined ? {} : { ownerHubPort }),
       ...(ownerHubPid === undefined ? {} : { ownerHubPid }),
+      ...(knownScids !== undefined && knownScids.size > 0 ? { knownScids } : {}),
     });
+    if (stopped.verified) {
+      unconfirmedMirrorScids.delete(mirrorKey);
+    } else if (stopped.unconfirmedScids !== undefined && stopped.unconfirmedScids.length > 0) {
+      const merged = new Set(knownScids ?? []);
+      for (const scid of stopped.unconfirmedScids) merged.add(scid);
+      unconfirmedMirrorScids.set(mirrorKey, { hostId, host, scids: merged });
+    }
     const result =
       stopped.hostPids.length === 0 && stopped.devicePids.length === 0
         ? undefined
@@ -1607,11 +1645,13 @@ try {
         )
       ) {
         pendingMirrorRetries.delete(key);
+        unconfirmedMirrorScids.delete(key);
         continue;
       }
       const host = hosts.get(candidate.hostId);
       if (!host) {
         pendingMirrorRetries.delete(key);
+        unconfirmedMirrorScids.delete(key);
         continue;
       }
       const { result, verified } = yield* stopMirrorForHostDevice(
@@ -1651,6 +1691,7 @@ try {
             for (const [key, entry] of entries) {
               if (hosts.get(entry.hostId) !== entry.host) {
                 pendingMirrorRetries.delete(key);
+                unconfirmedMirrorScids.delete(key);
                 continue;
               }
               if (
@@ -1660,6 +1701,7 @@ try {
                 )
               ) {
                 pendingMirrorRetries.delete(key);
+                unconfirmedMirrorScids.delete(key);
                 continue;
               }
               const { result, verified } = yield* stopMirrorForHostDevice(
@@ -1668,6 +1710,7 @@ try {
               );
               if (verified) {
                 pendingMirrorRetries.delete(key);
+                unconfirmedMirrorScids.delete(key);
               }
               if (result !== undefined) stopped.push(result);
             }
@@ -1675,6 +1718,40 @@ try {
           }),
         ),
       );
+    });
+
+  const hasPendingAndroidMirrorCleanup: DeviceService["Service"]["hasPendingAndroidMirrorCleanup"] =
+    Effect.fn("DeviceService.hasPendingAndroidMirrorCleanup")(function* (hostId) {
+      const host = hosts.get(hostId);
+      if (!host) return false;
+      for (const [key, entry] of pendingMirrorRetries) {
+        if (entry.hostId !== hostId) continue;
+        if (entry.host !== host) {
+          pendingMirrorRetries.delete(key);
+          unconfirmedMirrorScids.delete(key);
+          continue;
+        }
+        return true;
+      }
+      const { state } = yield* SynchronizedRef.get(stateRef);
+      for (const [key, entry] of deferredIdleCleanups) {
+        if (entry.hostId !== hostId) continue;
+        if (
+          entry.host !== host ||
+          !state.sessions.some(
+            (session) =>
+              session.threadId === entry.threadId &&
+              session.hostId === hostId &&
+              session.platform === "android" &&
+              agentOwnedSessions.has(session),
+          )
+        ) {
+          deferredIdleCleanups.delete(key);
+          continue;
+        }
+        return true;
+      }
+      return false;
     });
 
   const close: DeviceService["Service"]["close"] = Effect.fn("DeviceService.close")(function* (
@@ -1710,11 +1787,11 @@ try {
             return idle;
           });
           for (const candidate of sessionsOpenedBy(otherScope, input.deviceId)) {
-            if (!input.shutdown) {
-              if (candidate.platform !== "android") continue;
-              const host = hosts.get(candidate.hostId);
-              if (host && (yield* isUpstreamHost(host, yield* host.current))) continue;
-            } else {
+            // Cross-thread idle cleanup never touches non-Android devices or billed cloud leases.
+            if (candidate.platform !== "android") continue;
+            const host = hosts.get(candidate.hostId);
+            if (host && (yield* isUpstreamHost(host, yield* host.current))) continue;
+            if (input.shutdown) {
               // Cross-thread shutdown must never power off a device held by a user-opened or active session.
               const otherHolders = state.sessions.filter(
                 (session) =>
@@ -1820,6 +1897,7 @@ try {
         for (const target of shutdownTargets) {
           yield* shutdownDevice(target.ready, target.session.deviceId, target.session.platform);
           pendingMirrorRetries.delete(target.key);
+          unconfirmedMirrorScids.delete(target.key);
         }
         yield* publish((current) => ({
           ...current,
@@ -1890,6 +1968,7 @@ try {
             { readonly result: DeviceMirrorStopResult | undefined; readonly verified: boolean }
           >();
           const retired: Array<DeviceSession> = [];
+          const deferredHosts = new Set<DeviceHostId>();
           const stoppedMirrors: Array<DeviceMirrorStopResult> = [];
           for (const session of candidates) {
             const host = hosts.get(session.hostId);
@@ -1913,7 +1992,13 @@ try {
                 if (outcome.result !== undefined) stoppedMirrors.push(outcome.result);
               }
               if (!outcome.verified) {
-                // Retain the session so reconnect or a later lifecycle event retries mirror cleanup.
+                // Retain the session so reconnect or bounded quiet-host retries complete cleanup.
+                deferredHosts.add(session.hostId);
+                deferredIdleCleanups.set(`${threadId}\u0000${session.hostId}`, {
+                  threadId,
+                  hostId: session.hostId,
+                  host,
+                });
                 yield* Effect.logWarning(
                   "Deferring retirement of idle agent session after unverified mirror cleanup",
                   { threadId, hostId: session.hostId, deviceId: session.deviceId },
@@ -1942,6 +2027,11 @@ try {
               Effect.catch(() => forgetCommandSession(session)),
             );
             retired.push(session);
+          }
+          for (const session of retired) {
+            if (!deferredHosts.has(session.hostId)) {
+              deferredIdleCleanups.delete(`${threadId}\u0000${session.hostId}`);
+            }
           }
           if (retired.length === 0) {
             return { closedSessions: [], stoppedMirrors };
@@ -1977,7 +2067,9 @@ try {
       }));
       const ready = yield* readiness(host.id);
       yield* shutdownDevice(ready, input.deviceId, input.platform);
-      pendingMirrorRetries.delete(`${host.id}\u0000${input.deviceId}`);
+      const shutdownKey = `${host.id}\u0000${input.deviceId}`;
+      pendingMirrorRetries.delete(shutdownKey);
+      unconfirmedMirrorScids.delete(shutdownKey);
       yield* refreshAfterShutdown(ready);
     },
     commandLock.withPermit,
@@ -3058,6 +3150,7 @@ try {
       close,
       closeIdleAgentSessions,
       retryPendingAndroidMirrors,
+      hasPendingAndroidMirrorCleanup,
       shutdown,
       detail,
       action,
@@ -3091,6 +3184,16 @@ try {
       for (const [key, entry] of pendingMirrorRetries) {
         if (!unchanged(entry.hostId) || hosts.get(entry.hostId) !== entry.host) {
           pendingMirrorRetries.delete(key);
+        }
+      }
+      for (const [key, entry] of unconfirmedMirrorScids) {
+        if (!unchanged(entry.hostId) || hosts.get(entry.hostId) !== entry.host) {
+          unconfirmedMirrorScids.delete(key);
+        }
+      }
+      for (const [key, entry] of deferredIdleCleanups) {
+        if (!unchanged(entry.hostId) || hosts.get(entry.hostId) !== entry.host) {
+          deferredIdleCleanups.delete(key);
         }
       }
       yield* Effect.forEach(

@@ -430,7 +430,12 @@ describe("stopAndroidMirror", () => {
           });
 
         const summary = yield* stopAndroidMirror(run, TV_SERIAL);
-        expect(summary).toEqual({ hostPids: [], devicePids: [], verified: false });
+        expect(summary).toEqual({
+          hostPids: [],
+          devicePids: [],
+          verified: false,
+          unconfirmedScids: ["1d08dd3d"],
+        });
       }),
   );
 
@@ -607,6 +612,21 @@ describe("stopAndroidMirror", () => {
               cmd: `"C:\\Program Files\\Android\\platform-tools\\adb.exe" -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-5e5e5e5e.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=5e5e5e5e max_fps=60`,
             },
           ],
+          [
+            // Live non-node parent process (e.g. pwsh.exe) present in full Win32_Process snapshot.
+            3000,
+            {
+              ppid: 1,
+              cmd: "pwsh.exe",
+            },
+          ],
+          [
+            4401,
+            {
+              ppid: 3000,
+              cmd: `"C:\\Program Files\\Android\\platform-tools\\adb.exe" -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-6f6f6f6f.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=6f6f6f6f max_fps=60`,
+            },
+          ],
         ]);
         const deviceProcs = new Map<number, string>([
           [
@@ -620,6 +640,10 @@ describe("stopAndroidMirror", () => {
           [
             8203,
             "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-5e5e5e5e.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=5e5e5e5e max_fps=60",
+          ],
+          [
+            8204,
+            "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-6f6f6f6f.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=6f6f6f6f max_fps=60",
           ],
         ]);
         const commands: Array<{ command: string; args: ReadonlyArray<string> }> = [];
@@ -675,9 +699,11 @@ describe("stopAndroidMirror", () => {
         expect(winProcs.has(4101)).toBe(false);
         expect(winProcs.has(4301)).toBe(false);
         expect(winProcs.has(4201)).toBe(true);
+        expect(winProcs.has(4401)).toBe(true);
         expect(deviceProcs.has(8201)).toBe(false);
         expect(deviceProcs.has(8203)).toBe(false);
         expect(deviceProcs.has(8202)).toBe(true);
+        expect(deviceProcs.has(8204)).toBe(true);
         expect(commands.some((entry) => entry.command === "ps")).toBe(false);
         expect(commands.some((entry) => entry.command === "kill")).toBe(false);
       }),
@@ -1009,6 +1035,21 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
 
         const autoClose = yield* service.closeIdleAgentSessions(threadId, Effect.succeed(true));
         expect(autoClose).toEqual({ closedSessions: [], stoppedMirrors: [] });
+        expect(yield* service.sessionsForThread(threadId)).toHaveLength(1);
+
+        // A different thread calling close({ shutdown: true }) must never shut down an idle thread's billed lease.
+        const otherThread = ThreadId.make("thread-other-eas-closer");
+        const crossThreadShutdown = yield* service.close(
+          {
+            threadId: otherThread,
+            hostId: easHostId,
+            deviceId: TV_SERIAL,
+            shutdown: true,
+          },
+          { isSessionIdle: () => Effect.succeed(true) },
+        );
+        expect(crossThreadShutdown).toEqual({ closedSessions: [], stoppedMirrors: [] });
+        expect(mirrorState.shutdowns).toEqual([]);
         expect(yield* service.sessionsForThread(threadId)).toHaveLength(1);
 
         const explicitShutdown = yield* service.close({
@@ -1361,6 +1402,25 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         expect(mirrorState.shutdowns).toEqual([]);
         expect(yield* service.sessionsForThread(userThread)).toHaveLength(1);
         expect(mirrorState.hostProcesses.has(5701)).toBe(true);
+
+        // If an agent reopens a device that the user already opened in the same thread's panel,
+        // the session keeps user ownership and idle run-end cleanup must not close it.
+        yield* service.open(
+          {
+            threadId: userThread,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+        const afterAgentReopen = yield* service.closeIdleAgentSessions(
+          userThread,
+          Effect.succeed(true),
+        );
+        expect(afterAgentReopen).toEqual({ closedSessions: [], stoppedMirrors: [] });
+        expect(yield* service.sessionsForThread(userThread)).toHaveLength(1);
+        expect(mirrorState.hostProcesses.has(5701)).toBe(true);
       }),
   );
 
@@ -1464,6 +1524,99 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
             devicePids: [],
           },
         ]);
+        expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "preserves forward and known scid when host adb exits before device inspection times out, so retry kills the surviving device server",
+    () =>
+      Effect.gen(function* () {
+        let deviceShellFails = true;
+        const {
+          host,
+          ready: baseReady,
+          mirrorState,
+        } = makeFakeAndroidHost({
+          hostProcesses: [
+            [
+              5815,
+              `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d`,
+            ],
+          ],
+          deviceProcesses: [
+            [
+              TV_SERIAL,
+              [
+                [
+                  8888,
+                  "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d",
+                ],
+              ],
+            ],
+          ],
+          forwards: [`${TV_SERIAL} tcp:27299 localabstract:scrcpy_1d08dd3d`],
+        });
+        const wrappedReady: DeviceHost.DeviceHostReady = {
+          ...baseReady,
+          run: (command, args, options) =>
+            deviceShellFails && command === "adb" && args[2] === "shell"
+              ? Effect.succeed({ code: 124, stdout: "", stderr: "adb shell timed out" })
+              : baseReady.run(command, args, options),
+        };
+        const wrappedHost: DeviceHost.DeviceHost["Service"] = {
+          ...host,
+          ensureReady: () => Effect.succeed(wrappedReady),
+          ensureAgentReady: () => Effect.succeed({ ...wrappedReady, agentDevice: null }),
+          current: Effect.succeed(wrappedReady),
+        };
+
+        const settingsLayer = yield* makeSettingsLayer;
+        const service = yield* DeviceService.makeWithHosts(
+          new Map([[wrappedHost.id, wrappedHost]]),
+        ).pipe(Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)));
+
+        const threadId = ThreadId.make("thread-device-timeout-retry");
+        yield* service.open(
+          { threadId, hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL, platform: "android" },
+          { openedByAgent: true },
+        );
+
+        // Attempt 1 kills host adb (5815) while device shell times out: forward stays intact and retry is queued.
+        const firstClose = yield* service.close({
+          threadId,
+          hostId: LOCAL_DEVICE_HOST_ID,
+          deviceId: TV_SERIAL,
+        });
+        expect(firstClose.stoppedMirrors).toEqual([
+          {
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            hostPids: [5815],
+            devicePids: [],
+          },
+        ]);
+        expect(mirrorState.hostProcesses.has(5815)).toBe(false);
+        expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.has(8888)).toBe(true);
+        expect(mirrorState.forwards).toEqual([
+          `${TV_SERIAL} tcp:27299 localabstract:scrcpy_1d08dd3d`,
+        ]);
+
+        // Even if the forward also disappears externally before retry, the remembered scid still
+        // forces a device scan and stops the surviving com.genymobile.scrcpy.Server process.
+        mirrorState.forwards.length = 0;
+        deviceShellFails = false;
+        const retried = yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID);
+        expect(retried).toEqual([
+          {
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            hostPids: [],
+            devicePids: [8888],
+          },
+        ]);
+        expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.has(8888)).toBe(false);
+        expect(mirrorState.removedJars).toEqual(["/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar"]);
         expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([]);
       }),
   );

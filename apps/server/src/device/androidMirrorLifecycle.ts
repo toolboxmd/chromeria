@@ -15,7 +15,7 @@ const SCID_TOKEN = /^scid=([0-9a-fA-F]{1,16})$/;
 const FORWARD_LINE = /^(\S+)\s+(tcp:\d+)\s+localabstract:scrcpy_([0-9a-fA-F]{1,16})$/;
 const HUB_PROCESS_MARKER = /(?:^|[\\/])expo-device-hub(?:[\\/]|$)/;
 const WINDOWS_LIST_PROCESSES_SCRIPT =
-  "Get-CimInstance Win32_Process -Filter \"Name='adb.exe' OR Name='node.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }";
+  "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $(if ($_.Name -eq 'adb.exe' -or $_.Name -eq 'node.exe') { $_.CommandLine } else { $_.Name })\" }";
 
 // Inspects /proc directly so older and newer Android shells return full cmdlines without ps truncation,
 // and emits the serve-emu CLASSPATH from /proc/<pid>/environ so standalone scrcpy sessions are skipped.
@@ -31,6 +31,7 @@ interface AndroidMirrorStopSummary {
   readonly hostPids: ReadonlyArray<number>;
   readonly devicePids: ReadonlyArray<number>;
   readonly verified: boolean;
+  readonly unconfirmedScids?: ReadonlyArray<string>;
 }
 
 interface HostMirrorFilterOptions {
@@ -40,6 +41,7 @@ interface HostMirrorFilterOptions {
 
 interface StopAndroidMirrorOptions extends HostMirrorFilterOptions {
   readonly hostPlatform?: NodeJS.Platform;
+  readonly knownScids?: ReadonlySet<string>;
 }
 
 interface HostProcessInspection {
@@ -414,12 +416,30 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
   // Without a successful host inspection we cannot tell our hub's on-device mirror from another
   // environment's live hub, so refuse to signal any on-device process and defer for retry.
   if (!initialHost.ok) {
-    return { hostPids: [], devicePids: [], verified: false };
+    const carried =
+      options?.knownScids === undefined
+        ? []
+        : [...options.knownScids].map((scid) => scid.toLowerCase());
+    return {
+      hostPids: [],
+      devicePids: [],
+      verified: false,
+      ...(carried.length > 0 ? { unconfirmedScids: carried } : {}),
+    };
   }
 
   const ownedHostScids = new Set<string>();
   const scids = new Set<string>();
   const excludedScids = new Set<string>(initialHost.inspection.excludedScids);
+  if (options?.knownScids !== undefined) {
+    for (const scid of options.knownScids) {
+      const normalized = scid.toLowerCase();
+      if (!excludedScids.has(normalized)) {
+        ownedHostScids.add(normalized);
+        scids.add(normalized);
+      }
+    }
+  }
   const initialHostProcesses = initialHost.inspection.owned;
   for (const proc of initialHostProcesses) {
     if (proc.scid !== undefined) {
@@ -441,7 +461,11 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
     }
   }
 
-  if (initialHostProcesses.length === 0 && hostForwardScids.size === 0) {
+  if (
+    initialHostProcesses.length === 0 &&
+    hostForwardScids.size === 0 &&
+    ownedHostScids.size === 0
+  ) {
     return {
       hostPids: [],
       devicePids: [],
@@ -456,10 +480,32 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
   }
 
   if (initialHostProcesses.length === 0 && initialDeviceProcesses.length === 0) {
+    const verified = hostVerified && forwardsVerified && initialDevice.ok;
+    const unconfirmedScids =
+      !initialDevice.ok && scids.size > 0
+        ? [...scids].filter((scid) => !excludedScids.has(scid))
+        : [];
+    if (initialDevice.ok && (options?.knownScids?.size ?? 0) > 0 && scids.size > 0) {
+      const listedForwards = yield* run("adb", ["-s", serial, "forward", "--list"], {
+        timeoutMs: COMMAND_TIMEOUT_MS,
+      });
+      if (listedForwards.code === 0) {
+        for (const spec of parseScrcpyForwardPorts(listedForwards.stdout, serial, scids)) {
+          yield* run("adb", ["-s", serial, "forward", "--remove", spec], {
+            timeoutMs: COMMAND_TIMEOUT_MS,
+          });
+        }
+      }
+      const workingJars = [...scids].map((scid) => `/data/local/tmp/serve-emu-scrcpy-${scid}.jar`);
+      yield* run("adb", ["-s", serial, "shell", "rm", "-f", ...workingJars], {
+        timeoutMs: COMMAND_TIMEOUT_MS,
+      });
+    }
     return {
       hostPids: [],
       devicePids: [],
-      verified: hostVerified && forwardsVerified && initialDevice.ok,
+      verified,
+      ...(unconfirmedScids.length > 0 ? { unconfirmedScids } : {}),
     };
   }
 
@@ -563,8 +609,16 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
 
   const hostPids = initialHostPids.filter((pid) => !unconfirmedHostPids.has(pid));
   const devicePids = [...observedDevicePids].filter((pid) => !unconfirmedDevicePids.has(pid));
+  const deviceFullyVerified = deviceVerified && unconfirmedDevicePids.size === 0;
 
-  if ((hostPids.length > 0 || devicePids.length > 0) && scids.size > 0) {
+  // Only remove forwards and working jars once device-side termination is confirmed, so a retry
+  // after a device inspection timeout never loses ownership evidence while scrcpy.Server is alive.
+  if (
+    deviceFullyVerified &&
+    unconfirmedHostPids.size === 0 &&
+    (hostPids.length > 0 || devicePids.length > 0 || (options?.knownScids?.size ?? 0) > 0) &&
+    scids.size > 0
+  ) {
     const listedForwards = yield* run("adb", ["-s", serial, "forward", "--list"], {
       timeoutMs: COMMAND_TIMEOUT_MS,
     });
@@ -581,15 +635,18 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
     });
   }
 
+  const verified =
+    hostVerified && forwardsVerified && deviceFullyVerified && unconfirmedHostPids.size === 0;
+  const unconfirmedScids =
+    !deviceFullyVerified && scids.size > 0
+      ? [...scids].filter((scid) => !excludedScids.has(scid))
+      : [];
+
   return {
     hostPids,
     devicePids,
-    verified:
-      hostVerified &&
-      forwardsVerified &&
-      deviceVerified &&
-      unconfirmedHostPids.size === 0 &&
-      unconfirmedDevicePids.size === 0,
+    verified,
+    ...(unconfirmedScids.length > 0 ? { unconfirmedScids } : {}),
   };
 });
 
