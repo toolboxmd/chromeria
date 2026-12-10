@@ -93,6 +93,7 @@ const order = [
   "usage-limits-state",
   "promachos-voice",
   "device-mirror-lifecycle",
+  "worktree-unsaved-cleanup",
   "fork-maintenance",
 ];
 

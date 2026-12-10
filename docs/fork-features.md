@@ -4824,3 +4824,41 @@ sources and reasons.
   ]
 }
 ```
+
+```json
+{
+  "id": "worktree-unsaved-cleanup",
+  "purpose": "Keep worktrees during storage cleanup whenever git-ignored files exist outside the built-in or project-configured regenerable list (making any-local-files the default), and wake the owning thread up to three times daily before escalating to user input.",
+  "issues": ["https://github.com/toolboxmd/chromeria/issues/1246"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1247"],
+  "newFiles": [
+    "apps/server/src/fork/regenerableIgnoredPaths.test.ts",
+    "apps/server/src/fork/regenerableIgnoredPaths.ts",
+    "apps/server/src/fork/worktreeUnsavedWake.ts"
+  ],
+  "upstreamFiles": [
+    "apps/web/src/components/settings/StorageSettings.browser.test.tsx",
+    "apps/web/src/components/settings/StorageSettings.tsx",
+    "apps/web/src/components/settings/scopedSettings.test.ts",
+    "apps/web/src/components/settings/scopedSettings.ts",
+    "packages/shared/src/serverSettings.test.ts"
+  ],
+  "sharedFiles": [
+    "apps/server/src/server.ts",
+    "apps/server/src/storageCleanup.test.ts",
+    "apps/server/src/storageCleanup.ts",
+    "packages/contracts/src/settings.test.ts",
+    "packages/contracts/src/settings.ts",
+    "packages/shared/src/projectSettings.test.ts",
+    "packages/shared/src/projectSettings.ts",
+    "packages/shared/src/serverSettings.ts"
+  ],
+  "keywords": [
+    "regenerableIgnoredPaths",
+    "BUILTIN_REGENERABLE_IGNORED_PATHS",
+    "handleUnsavedWorktreeWake",
+    "storage-cleanup-unsaved-wakes.json",
+    "1246"
+  ]
+}
+```

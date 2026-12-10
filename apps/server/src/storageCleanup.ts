@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import {
   CheckpointScopeId,
@@ -8,6 +9,7 @@ import {
   StorageCleanupReportEntry,
   trimAsciiWhitespace,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -44,7 +46,21 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import { parse as parseYaml } from "yaml";
 
 import * as ServerConfig from "./config.ts";
+import {
+  compileRegenerablePatterns,
+  formatIgnoredFilesReason,
+  matchesCompiledRegenerablePath,
+  mayContainRegenerableChild,
+} from "./fork/regenerableIgnoredPaths.ts";
 import { stackedPullRequestMerged } from "./fork/stackedMergeCleanup.ts";
+import {
+  type FingerprintEntry,
+  handleUnsavedWorktreeWake,
+  readUnsavedWakeState,
+  unsavedWakesFilePath,
+  writeUnsavedWakeState,
+} from "./fork/worktreeUnsavedWake.ts";
+import * as EventSink from "./orchestration-v2/EventSink.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
@@ -337,6 +353,8 @@ const make = Effect.gen(function* () {
   const settingsService = yield* Settings.ServerSettingsService;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const engine = yield* Orchestrator.OrchestratorV2;
+  const eventSink = yield* EventSink.EventSinkV2;
+  const ids = yield* IdAllocator.IdAllocatorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const sql = yield* SqlClient.SqlClient;
@@ -973,7 +991,7 @@ const make = Effect.gen(function* () {
     return path.basename(resolved) === ".git" ? path.dirname(resolved) : resolved;
   });
 
-  const localChangesReason = Effect.fn("StorageCleanup.localChangesReason")(function* (
+  const inspectLocalChanges = Effect.fn("StorageCleanup.inspectLocalChanges")(function* (
     cwd: string,
     rules: WorktreeCleanupRules,
     /** Paths of checkouts inspected on their own; a gitlink there may differ only on disk. */
@@ -994,31 +1012,120 @@ const make = Effect.gen(function* () {
       maxOutputBytes: 64 * 1024,
       appendTruncationMarker: true,
     });
-    if (status.stdoutTruncated) return "local changes exceed the inspection limit";
+    const statusDigest = NodeCrypto.createHash("sha256").update(status.stdout).digest("hex");
+    if (status.stdoutTruncated) {
+      return {
+        reason: "local changes exceed the inspection limit",
+        paths: [] as ReadonlyArray<string>,
+        complete: false,
+        statusDigest,
+      };
+    }
     const records = status.stdout.split("\0").filter(Boolean);
-    let count = 0;
+    const uncommittedPaths: string[] = [];
     for (let i = 0; i < records.length; i++) {
       const record = records[i]!;
-      if (record[0] === " " && nestedCheckouts.has(record.slice(3))) continue;
-      count++;
+      const filePath = record.slice(3);
+      if (record[0] === " " && nestedCheckouts.has(filePath)) continue;
+      uncommittedPaths.push(filePath);
       if (/^[RC]|^.[RC]/.test(record)) i++;
     }
-    if (count > 0) return `has uncommitted changes (${count} ${count === 1 ? "file" : "files"})`;
     const hidden = yield* hiddenTrackedChange(cwd);
-    if (hidden !== null) return hidden;
-    if (rules.worktreeKeepWhen !== "any-local-files") return null;
-    const ignored = yield* git.execute({
-      operation: "StorageCleanup.ignoredFiles",
-      cwd,
-      args: ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
-      maxOutputBytes: 64 * 1024,
-      appendTruncationMarker: true,
-    });
-    if (ignored.stdoutTruncated) return "ignored files exceed the inspection limit";
-    const file = ignored.stdout
-      .split("\0")
-      .find((entry) => entry !== "" && !/(^|\/)node_modules\/$/.test(entry));
-    return file === undefined ? null : `has ignored files (${file})`;
+    const ignoredPaths: string[] = [];
+    let complete = true;
+    if (rules.worktreeKeepWhen === "any-local-files") {
+      const ignored = yield* git.execute({
+        operation: "StorageCleanup.ignoredFiles",
+        cwd,
+        args: [
+          "ls-files",
+          "--others",
+          "--ignored",
+          "--exclude-standard",
+          "--directory",
+          "--no-empty-directory",
+          "-z",
+        ],
+        maxOutputBytes: 64 * 1024,
+        appendTruncationMarker: true,
+      });
+      if (ignored.stdoutTruncated) {
+        complete = false;
+      } else {
+        const patterns = compileRegenerablePatterns(rules.regenerableIgnoredPaths);
+        const seenIgnored = new Set<string>();
+        for (const entry of ignored.stdout.split("\0")) {
+          if (entry === "") continue;
+          if (matchesCompiledRegenerablePath(entry, patterns)) continue;
+          if (entry.endsWith("/") && mayContainRegenerableChild(entry, patterns)) {
+            const nested = yield* git.execute({
+              operation: "StorageCleanup.ignoredFiles",
+              cwd,
+              args: ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", entry],
+              maxOutputBytes: 64 * 1024,
+              appendTruncationMarker: true,
+            });
+            if (nested.stdoutTruncated) {
+              complete = false;
+              if (!seenIgnored.has(entry)) {
+                seenIgnored.add(entry);
+                ignoredPaths.push(entry);
+              }
+            } else {
+              const allChildren = nested.stdout.split("\0").filter(Boolean);
+              const nonRegenerableChildren = allChildren.filter(
+                (child) => !matchesCompiledRegenerablePath(child, patterns),
+              );
+              if (nonRegenerableChildren.length === 0) {
+                continue;
+              }
+              const toReport =
+                nonRegenerableChildren.length === allChildren.length
+                  ? [entry]
+                  : nonRegenerableChildren;
+              for (const item of toReport) {
+                if (!seenIgnored.has(item)) {
+                  seenIgnored.add(item);
+                  ignoredPaths.push(item);
+                }
+              }
+            }
+            continue;
+          }
+          if (!seenIgnored.has(entry)) {
+            seenIgnored.add(entry);
+            ignoredPaths.push(entry);
+          }
+        }
+      }
+    }
+    if (uncommittedPaths.length === 0 && hidden === null && ignoredPaths.length === 0 && complete) {
+      return null;
+    }
+    const reason =
+      uncommittedPaths.length > 0
+        ? `has uncommitted changes (${uncommittedPaths.length} ${uncommittedPaths.length === 1 ? "file" : "files"})`
+        : hidden !== null
+          ? hidden
+          : !complete
+            ? "ignored files exceed the inspection limit"
+            : formatIgnoredFilesReason(ignoredPaths);
+    return {
+      reason,
+      paths: [...uncommittedPaths, ...ignoredPaths],
+      complete,
+      statusDigest,
+    };
+  });
+
+  const localChangesReason = Effect.fn("StorageCleanup.localChangesReason")(function* (
+    cwd: string,
+    rules: WorktreeCleanupRules,
+    /** Paths of checkouts inspected on their own; a gitlink there may differ only on disk. */
+    nestedCheckouts: ReadonlySet<string> = new Set(),
+  ) {
+    const result = yield* inspectLocalChanges(cwd, rules, nestedCheckouts);
+    return result?.reason ?? null;
   });
 
   // Git removes a worktree whose nested checkout's gitlink is gone only with force. Force only
@@ -1142,6 +1249,7 @@ const make = Effect.gen(function* () {
               unchecked.push(submodule);
           }
         }
+        const regenerablePatterns = compileRegenerablePatterns(rules.regenerableIgnoredPaths);
         let inspected = unchecked.length;
         while (unchecked.length > 0) {
           if (inspected > 10_000)
@@ -1152,7 +1260,8 @@ const make = Effect.gen(function* () {
             (yield* fs.stat(target)).type !== "Directory"
           )
             return { force: false, reason: "submodule has local files" };
-          if (path.basename(target) === "node_modules") continue;
+          const relTarget = path.relative(root, target).split(path.sep).join("/");
+          if (matchesCompiledRegenerablePath(`${relTarget}/`, regenerablePatterns)) continue;
           const names = yield* fs.readDirectory(target);
           inspected += names.length;
           for (const name of names) unchecked.push(path.join(target, name));
@@ -1398,39 +1507,52 @@ const make = Effect.gen(function* () {
         nestedCheckouts: ReadonlySet<string> = new Set(),
         mergedHead?: string,
       ) {
-        const reason =
-          (yield* worktreePathReason(checkoutPath)) ??
-          ((yield* branchChanged(checkoutPath, undefined, mergedHead))
-            ? "repository or branch changed"
-            : null) ??
-          (yield* localChangesReason(checkoutPath, rules, nestedCheckouts)) ??
-          (yield* unshippedReason);
-        if (reason !== null) return { keep: reason, force: false, bytes: null };
+        const pathReason = yield* worktreePathReason(checkoutPath);
+        if (pathReason !== null)
+          return { keep: pathReason, force: false, bytes: null, unsaved: null };
+        if (yield* branchChanged(checkoutPath, undefined, mergedHead))
+          return { keep: "repository or branch changed", force: false, bytes: null, unsaved: null };
+        const localChanges = yield* inspectLocalChanges(checkoutPath, rules, nestedCheckouts);
+        if (localChanges !== null)
+          return { keep: localChanges.reason, force: false, bytes: null, unsaved: localChanges };
+        const unshipped = yield* unshippedReason;
+        if (unshipped !== null)
+          return { keep: unshipped, force: false, bytes: null, unsaved: null };
         const { bytes, reason: measureReason } = yield* measureWorktreeBounded(
           checkoutPath,
           true,
           phase === "teardown" ? nestedCheckouts : undefined,
         );
-        if (measureReason !== null) return { keep: measureReason, force: false, bytes };
+        if (measureReason !== null)
+          return { keep: measureReason, force: false, bytes, unsaved: null };
         // Measuring takes time, and what follows deletes ignored files under these rules.
         if (yield* settingsChanged)
-          return { keep: "settings changed since check", force: false, bytes };
+          return { keep: "settings changed since check", force: false, bytes, unsaved: null };
         // Before anything is deleted: a submodule may be the reason this checkout stays whole.
         const submodules = yield* submoduleRemoval(checkoutPath, rules);
         if (submodules.reason !== null)
-          return { keep: submodules.reason, force: submodules.force, bytes };
+          return { keep: submodules.reason, force: submodules.force, bytes, unsaved: null };
         const force =
           submodules.force || (yield* nestedGitlinksOnly(checkoutPath, nestedCheckouts));
         if (phase === "remove" && rules.worktreeKeepWhen === "tracked-changes" && !force)
           yield* cleanupGit(checkoutPath, ["clean", "-ffdx"], "git clean");
+        const finalLocalChanges = force
+          ? yield* inspectLocalChanges(checkoutPath, rules, nestedCheckouts)
+          : null;
         return {
-          keep: force ? yield* localChangesReason(checkoutPath, rules, nestedCheckouts) : null,
+          keep: finalLocalChanges?.reason ?? null,
           force,
           bytes,
+          unsaved: finalLocalChanges,
         };
       },
       Effect.catch((error) =>
-        Effect.succeed({ keep: cleanupFailureReason(error), force: false, bytes: null }),
+        Effect.succeed({
+          keep: cleanupFailureReason(error),
+          force: false,
+          bytes: null,
+          unsaved: null,
+        }),
       ),
     );
     // Threads may store one checkout through different symlinked spellings; compare real paths.
@@ -1524,6 +1646,71 @@ const make = Effect.gen(function* () {
       ),
       ...deletedThreads.filter((_thread, index) => !groups.has(deletedKeys[index]!)),
     ];
+    const wakesPath = unsavedWakesFilePath(path, config.stateDir);
+    const wakeState = yield* readUnsavedWakeState(fs, wakesPath);
+    let wakeStateDirty = false;
+    const clearWake = (key: string) => {
+      if (key in wakeState) {
+        delete wakeState[key];
+        wakeStateDirty = true;
+      }
+    };
+    const hasLiveRuns = Effect.fnUntraced(function* (threadId: ThreadId) {
+      const rows = yield* sql<{ readonly present: number }>`
+        SELECT 1 AS "present" FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${threadId}
+          AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+        LIMIT 1
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly present: number }>),
+      );
+      return rows.length > 0;
+    });
+    const maybeWakeForUnsaved = Effect.fnUntraced(function* (input: {
+      readonly worktreeKey: string;
+      readonly worktreePath: string;
+      readonly thread: Pick<OrchestrationV2ThreadShell, "id" | "archivedAt">;
+      readonly deleted: boolean;
+      readonly checkBlocked: Effect.Effect<string | null>;
+      readonly targets: ReadonlyArray<FingerprintEntry>;
+      readonly paths: ReadonlyArray<string>;
+      readonly complete: boolean;
+    }) {
+      if (input.deleted || input.thread.archivedAt !== null) {
+        clearWake(input.worktreeKey);
+        return;
+      }
+      if (!input.complete || input.paths.length === 0) return;
+      const blocked = yield* input.checkBlocked;
+      if (blocked !== null) return;
+      const latest = yield* projections
+        .getThreadShell(input.thread.id)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (
+        latest === null ||
+        latest.archivedAt !== null ||
+        latest.pendingRuntimeRequest !== null ||
+        !storageCleanupThreadIdle(latest, now, serverSettings) ||
+        (yield* hasLiveRuns(input.thread.id))
+      ) {
+        return;
+      }
+      const result = yield* handleUnsavedWorktreeWake({
+        state: wakeState,
+        worktreeKey: input.worktreeKey,
+        worktreePath: input.worktreePath,
+        threadId: input.thread.id,
+        paths: input.paths,
+        targets: input.targets,
+        now: DateTime.makeUnsafe(now),
+        engine,
+        eventSink,
+        ids,
+      });
+      if (result.dirty) wakeStateDirty = true;
+    });
+
     for (const thread of candidates) {
       const settings = resolveWorktreeCleanup(serverSettings, thread.projectId);
       if (!worktreeCleanupEnabled(settings) || isWslSharePath(thread.worktreePath!)) continue;
@@ -1587,7 +1774,10 @@ const make = Effect.gen(function* () {
           Effect.filter(keys, (key) =>
             key === worktreeKey ? Effect.succeed(false) : occupies(guardedPaths, key),
           ).pipe(Effect.map((nested) => nested.length));
-        if (!exists) return;
+        if (!exists) {
+          clearWake(worktreeKey);
+          return;
+        }
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
         const elsewhere = yield* threadsElsewhereInFolder(liveKeys);
         if (elsewhere > 0 || (members.length > 1 && worktreeOwner(members) === undefined))
@@ -1653,8 +1843,15 @@ const make = Effect.gen(function* () {
               ? notDueReason
               : "no rules apply",
           );
+        const continuingUnsavedWake =
+          !deleted &&
+          !scratch &&
+          thread.archivedAt === null &&
+          wakeState[worktreeKey]?.threadId === thread.id &&
+          wakeState[worktreeKey]?.escalatedAtMs === null;
         // Only Git-based rules can make a not-yet-due worktree eligible, so skip Git otherwise.
-        if (!eligible && !unchangedApplies && !settings.worktreeOnMerge) return keep(notDueReason);
+        if (!eligible && !unchangedApplies && !settings.worktreeOnMerge && !continuingUnsavedWake)
+          return keep(notDueReason);
         // Re-read this path's threads and sessions so new activity cancels removal; full per-worktree snapshots take seconds.
         const blockedSinceCheck = Effect.fnUntraced(function* () {
           const latestProjects = yield* projectStore.listShells();
@@ -1759,7 +1956,10 @@ const make = Effect.gen(function* () {
             currentSettings.snoozeLimitedThreads !== serverSettings.snoozeLimitedThreads ||
             Object.keys(settings).some(
               (key) =>
-                current[key as keyof typeof settings] !== settings[key as keyof typeof settings],
+                !Equal.equals(
+                  current[key as keyof typeof settings],
+                  settings[key as keyof typeof settings],
+                ),
             )
           );
         });
@@ -1815,6 +2015,14 @@ const make = Effect.gen(function* () {
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
               const checkoutBytes = new Map<string, number | null>();
               const adminDirs = new Map<string, string>();
+              const unsavedByCheckout = new Map<
+                string,
+                {
+                  readonly paths: ReadonlyArray<string>;
+                  readonly complete: boolean;
+                  readonly statusDigest: string;
+                }
+              >();
               // Each checkout passes the checks a single worktree does, or it stays.
               const result = yield* taskFolders.remove({
                 root: taskFolder.root,
@@ -1848,8 +2056,15 @@ const make = Effect.gen(function* () {
                         checkout.worktreePath === taskFolder.projectPath ? mergedHead : undefined,
                       ),
                     ),
-                    Effect.tap(({ bytes }) =>
-                      Effect.sync(() => checkoutBytes.set(checkout.worktreePath, bytes)),
+                    Effect.tap(({ bytes, unsaved }) =>
+                      Effect.sync(() => {
+                        checkoutBytes.set(checkout.worktreePath, bytes);
+                        if (unsaved !== null) {
+                          unsavedByCheckout.set(checkout.worktreePath, unsaved);
+                        } else {
+                          unsavedByCheckout.delete(checkout.worktreePath);
+                        }
+                      }),
                     ),
                     Effect.provideService(FileSystem.FileSystem, fs),
                     Effect.provideService(Path.Path, path),
@@ -1872,6 +2087,38 @@ const make = Effect.gen(function* () {
                 const adminDir = adminDirs.get(keptCheckout.path);
                 if (adminDir !== undefined)
                   yield* noteLeftover(adminDir, { ...entry, path: keptCheckout.path });
+              }
+              if (result.kept.length === 0) {
+                clearWake(worktreeKey);
+              } else if (unsavedByCheckout.size > 0) {
+                const multiple = taskFolder.repositories.length > 1;
+                const targets: FingerprintEntry[] = [];
+                const aggregatedPaths: string[] = [];
+                let allComplete = true;
+                for (const [checkoutPath, unsaved] of unsavedByCheckout) {
+                  if (!unsaved.complete) allComplete = false;
+                  targets.push({
+                    worktreePath: checkoutPath,
+                    paths: unsaved.paths,
+                    statusDigest: unsaved.statusDigest,
+                  });
+                  const relCheckout = multiple
+                    ? path.relative(taskFolder.root, checkoutPath).split(path.sep).join("/")
+                    : "";
+                  for (const item of unsaved.paths) {
+                    aggregatedPaths.push(relCheckout ? `${relCheckout}/${item}` : item);
+                  }
+                }
+                yield* maybeWakeForUnsaved({
+                  worktreeKey,
+                  worktreePath,
+                  thread,
+                  deleted,
+                  checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
+                  targets,
+                  paths: aggregatedPaths,
+                  complete: allComplete,
+                });
               }
               if (result.kept.length > 0 && deleted && settings.worktreeOnDelete)
                 kept.push(worktreePath);
@@ -2109,13 +2356,46 @@ const make = Effect.gen(function* () {
               integrated ? notDueReason : "has commits beyond the project branch",
             );
         }
-        if (!eligible) return yield* keepNotDue(notDueReason);
+        if (!eligible) {
+          if (continuingUnsavedWake && taskFolder === null) {
+            const changes = yield* inspectLocalChanges(worktreePath, settings);
+            if (changes === null) {
+              clearWake(worktreeKey);
+            } else {
+              yield* maybeWakeForUnsaved({
+                worktreeKey,
+                worktreePath,
+                thread,
+                deleted,
+                checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
+                targets: [
+                  { worktreePath, paths: changes.paths, statusDigest: changes.statusDigest },
+                ],
+                paths: changes.paths,
+                complete: changes.complete,
+              });
+            }
+          }
+          return yield* keepNotDue(notDueReason);
+        }
         const mergedHead = detached ? head.commitSha : undefined;
         if (taskFolder !== null)
           return yield* removeTaskFolder(taskFolder, head.commitSha, mergedHead);
         // A full status walks the whole checkout, so only a removable worktree pays for it.
-        const changes = yield* localChangesReason(worktreePath, settings);
-        if (changes !== null) return keep(changes);
+        const changes = yield* inspectLocalChanges(worktreePath, settings);
+        if (changes !== null) {
+          yield* maybeWakeForUnsaved({
+            worktreeKey,
+            worktreePath,
+            thread,
+            deleted,
+            checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
+            targets: [{ worktreePath, paths: changes.paths, statusDigest: changes.statusDigest }],
+            paths: changes.paths,
+            complete: changes.complete,
+          });
+          return keep(changes.reason);
+        }
         const blocked = yield* blockedSinceCheck();
         if (blocked !== null) return keep(blocked);
         // Inspect before the lease; provider startup must not wait for directory traversal.
@@ -2136,14 +2416,50 @@ const make = Effect.gen(function* () {
               head.commitSha
             )
               return keep("commit changed since check");
-            const finalChanges = yield* localChangesReason(worktreePath, settings);
-            if (finalChanges !== null) return keep(finalChanges);
+            const finalChanges = yield* inspectLocalChanges(worktreePath, settings);
+            if (finalChanges !== null) {
+              yield* maybeWakeForUnsaved({
+                worktreeKey,
+                worktreePath,
+                thread,
+                deleted,
+                checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
+                targets: [
+                  {
+                    worktreePath,
+                    paths: finalChanges.paths,
+                    statusDigest: finalChanges.statusDigest,
+                  },
+                ],
+                paths: finalChanges.paths,
+                complete: finalChanges.complete,
+              });
+              return keep(finalChanges.reason);
+            }
             if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
             const submodules = yield* submoduleRemoval(worktreePath, settings);
             if (submodules.reason !== null) return keep(submodules.reason);
             if (submodules.force) {
-              const changes = yield* localChangesReason(worktreePath, settings);
-              if (changes !== null) return keep(changes);
+              const forcedChanges = yield* inspectLocalChanges(worktreePath, settings);
+              if (forcedChanges !== null) {
+                yield* maybeWakeForUnsaved({
+                  worktreeKey,
+                  worktreePath,
+                  thread,
+                  deleted,
+                  checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
+                  targets: [
+                    {
+                      worktreePath,
+                      paths: forcedChanges.paths,
+                      statusDigest: forcedChanges.statusDigest,
+                    },
+                  ],
+                  paths: forcedChanges.paths,
+                  complete: forcedChanges.complete,
+                });
+                return keep(forcedChanges.reason);
+              }
             }
             const repository = yield* worktreeRepository(worktreePath);
             // Forced removal already discards local files; do not widen its final-check window.
@@ -2159,6 +2475,7 @@ const make = Effect.gen(function* () {
               execute: git.execute,
               run: (args, cwd) => cleanupGit(cwd, [...args], "git worktree remove"),
             }).pipe(Effect.tapError(() => noteLeftover(adminDir, entry)));
+            clearWake(worktreeKey);
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
             yield* gitManager.invalidateStatus(project.workspaceRoot);
             // Preserve branch/path so ProviderTurnStartService can recreate the checkout on resume.
@@ -2179,6 +2496,18 @@ const make = Effect.gen(function* () {
               error,
             });
           }),
+        ),
+      );
+    }
+    for (const trackedKey of Object.keys(wakeState)) {
+      if (!(yield* fs.exists(trackedKey).pipe(Effect.orElseSucceed(() => true)))) {
+        clearWake(trackedKey);
+      }
+    }
+    if (wakeStateDirty) {
+      yield* writeUnsavedWakeState(fs, wakesPath, wakeState).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("storage cleanup could not save unsaved-file wake state", { error }),
         ),
       );
     }

@@ -1070,3 +1070,8 @@ apps/mobile/src/features/settings/SettingsVoiceRouteScreen.tsx
 apps/mobile/src/features/voice-input/VoiceInputProvider.tsx
 apps/mobile/src/features/voice-input/useVoiceInputController.ts
 apps/mobile/src/lib/audioSession.ts
+apps/web/src/components/settings/StorageSettings.browser.test.tsx
+apps/web/src/components/settings/StorageSettings.tsx
+apps/web/src/components/settings/scopedSettings.test.ts
+apps/web/src/components/settings/scopedSettings.ts
+packages/shared/src/serverSettings.test.ts
