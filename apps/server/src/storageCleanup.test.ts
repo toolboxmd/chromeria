@@ -4399,13 +4399,48 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
   );
 
   it.live(
-    "keeps a task-folder checkout when a non-regenerable ignored file is written during measurement",
+    "keeps task-folder checkouts when non-regenerable ignored files are written during measurement or right before deletion",
     () =>
       runCleanupTest(
         Effect.gen(function* () {
           const baseFs = yield* FileSystem.FileSystem;
           let measuredCheckout: string | undefined;
+          let projectCheckoutPath: string | undefined;
+          let projectAdminModules: string | undefined;
+          let projectModulesChecks = 0;
           let injected = false;
+          let injectedBeforeDelete = false;
+          const hookedFs: FileSystem.FileSystem = {
+            ...baseFs,
+            readDirectory: (directory, options) =>
+              Effect.gen(function* () {
+                if (!injected && measuredCheckout !== undefined && directory === measuredCheckout) {
+                  injected = true;
+                  yield* baseFs.makeDirectory(`${measuredCheckout}/_work`, { recursive: true });
+                  yield* baseFs.writeFileString(
+                    `${measuredCheckout}/_work/results.jsonl`,
+                    '{"ok":true}\n',
+                  );
+                }
+                return yield* baseFs.readDirectory(directory, options);
+              }),
+            exists: (filePath) =>
+              Effect.gen(function* () {
+                if (
+                  projectAdminModules !== undefined &&
+                  projectCheckoutPath !== undefined &&
+                  filePath === projectAdminModules
+                ) {
+                  projectModulesChecks += 1;
+                  // 1st check is submoduleRemoval; 2nd is inside removeLinkedWorktree.
+                  if (!injectedBeforeDelete && projectModulesChecks === 2) {
+                    injectedBeforeDelete = true;
+                    yield* baseFs.writeFileString(`${projectCheckoutPath}/.env.late`, "LATE=1\n");
+                  }
+                }
+                return yield* baseFs.exists(filePath);
+              }),
+          };
           const { service, fs, repo, command, setTaskFolders, setThreads, dispatchedCommands } =
             yield* cleanupFixture({
               ...DEFAULT_SERVER_SETTINGS.storageCleanup,
@@ -4414,44 +4449,46 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
               worktreeOnDelete: true,
               worktreeAfterDays: 1,
               worktreeSettledAfterDays: null,
-            }).pipe(
-              Effect.provideService(FileSystem.FileSystem, {
-                ...baseFs,
-                readDirectory: (directory, options) =>
-                  Effect.gen(function* () {
-                    if (
-                      !injected &&
-                      measuredCheckout !== undefined &&
-                      directory === measuredCheckout
-                    ) {
-                      injected = true;
-                      yield* baseFs.makeDirectory(`${measuredCheckout}/_work`, { recursive: true });
-                      yield* baseFs.writeFileString(
-                        `${measuredCheckout}/_work/results.jsonl`,
-                        '{"ok":true}\n',
-                      );
-                    }
-                    return yield* baseFs.readDirectory(directory, options);
-                  }),
-              }),
-            );
+            }).pipe(Effect.provideService(FileSystem.FileSystem, hookedFs));
 
-          const folder = `${repo}/dist/api`;
-          yield* fs.makeDirectory(folder, { recursive: true });
-          yield* command(folder, ["init", "-b", "main"]);
-          yield* command(folder, ["config", "user.email", "cleanup@example.test"]);
-          yield* command(folder, ["config", "user.name", "Cleanup test"]);
-          yield* fs.writeFileString(`${folder}/tracked.txt`, "original\n");
-          yield* fs.writeFileString(`${folder}/.git/info/exclude`, "_work/\n");
-          yield* command(folder, ["add", "."]);
-          yield* command(folder, ["commit", "-m", "initial"]);
+          const apiFolder = `${repo}/dist/api`;
+          yield* fs.makeDirectory(apiFolder, { recursive: true });
+          yield* command(apiFolder, ["init", "-b", "main"]);
+          yield* command(apiFolder, ["config", "user.email", "cleanup@example.test"]);
+          yield* command(apiFolder, ["config", "user.name", "Cleanup test"]);
+          yield* fs.writeFileString(`${apiFolder}/tracked.txt`, "original\n");
+          yield* fs.writeFileString(`${apiFolder}/.git/info/exclude`, "_work/\n");
+          yield* command(apiFolder, ["add", "."]);
+          yield* command(apiFolder, ["commit", "-m", "initial"]);
+
+          const webFolder = `${repo}/dist/web`;
+          yield* fs.makeDirectory(webFolder, { recursive: true });
+          yield* command(webFolder, ["init", "-b", "main"]);
+          yield* command(webFolder, ["config", "user.email", "cleanup@example.test"]);
+          yield* command(webFolder, ["config", "user.name", "Cleanup test"]);
+          yield* fs.writeFileString(`${webFolder}/tracked.txt`, "original\n");
+          yield* fs.writeFileString(`${webFolder}/.git/info/exclude`, ".env.late\n");
+          yield* command(webFolder, ["add", "."]);
+          yield* command(webFolder, ["commit", "-m", "initial"]);
 
           const context = yield* Layer.build(
             layerTaskFoldersWithGit({
               workspaceRoot: repo,
-              trackedFolders: [{ name: "api", path: folder }],
+              trackedFolders: [
+                { name: "api", path: apiFolder },
+                { name: "web", path: webFolder },
+              ],
               thread: null,
-            }).pipe(Layer.provide(NodeCrypto.layer)),
+            }).pipe(
+              Layer.provide(
+                Layer.fresh(GitVcsDriver.layer).pipe(
+                  Layer.provide(Layer.succeed(FileSystem.FileSystem, hookedFs)),
+                  Layer.provide(NodeServices.layer),
+                ),
+              ),
+              Layer.provide(NodeCrypto.layer),
+              Layer.provide(Layer.succeed(FileSystem.FileSystem, hookedFs)),
+            ),
           );
           const taskFolders = Context.get(context, TaskFolders.TaskFolders);
           const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
@@ -4462,8 +4499,17 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
             startFromOrigin: false,
             projectCommands: "permitted",
           });
-          const trackedCheckout = taskFolder.repositories[0]!.worktreePath;
+          const trackedCheckout = taskFolder.repositories.find(
+            (r) => r.name === "api",
+          )!.worktreePath;
+          const webCheckout = taskFolder.repositories.find((r) => r.name === "web")!.worktreePath;
           measuredCheckout = yield* fs.realPath(trackedCheckout);
+          projectCheckoutPath = webCheckout;
+          const webAdminDir = (yield* command(webCheckout, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
+          projectAdminModules = `${webAdminDir}/modules`;
 
           setTaskFolders(taskFolders);
           setThreads([
@@ -4479,31 +4525,43 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
 
           const report = yield* service.runNow;
           expect(injected).toBe(true);
-          const keptEntry = report.entries.find((entry) => entry.path === trackedCheckout);
-          expect(keptEntry?.outcome).toBe("kept");
-          expect(keptEntry?.reason).toContain("_work/");
+          expect(projectModulesChecks).toBeGreaterThanOrEqual(2);
+          expect(injectedBeforeDelete).toBe(true);
+          const keptTracked = report.entries.find((entry) => entry.path === trackedCheckout);
+          expect(keptTracked?.outcome).toBe("kept");
+          expect(keptTracked?.reason).toContain("_work/");
           expect(yield* fs.readFileString(`${trackedCheckout}/_work/results.jsonl`)).toBe(
             '{"ok":true}\n',
           );
+          const keptWeb = report.entries.find((entry) => entry.path === webCheckout);
+          expect(keptWeb?.outcome).toBe("kept");
+          expect(keptWeb?.reason).toContain(".env.late");
+          expect(yield* fs.readFileString(`${webCheckout}/.env.late`)).toBe("LATE=1\n");
           const wake = dispatchedCommands.find(
             (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
           );
           expect(wake?.type).toBe("message.dispatch");
           if (wake?.type === "message.dispatch") {
             expect(wake.text).toContain("_work/");
+            expect(wake.text).toContain(".env.late");
           }
         }),
       ),
   );
 
   it.live(
-    "keeps an ordinary worktree when a non-regenerable ignored file is written during submodule inspection",
+    "keeps an ordinary worktree when a non-regenerable ignored file is written during submodule inspection or right before deletion",
     () =>
       runCleanupTest(
         Effect.gen(function* () {
           const baseFs = yield* FileSystem.FileSystem;
           let targetWorktree: string | undefined;
-          let injected = false;
+          let secondWorktreePath: string | undefined;
+          let targetAdminModules: string | undefined;
+          let gitmodulesChecks = 0;
+          let modulesChecks = 0;
+          let injectedDuringSubmodule = false;
+          let injectedBeforeDelete = false;
           const { service, fs, repo, worktree, command, setThreads, dispatchedCommands } =
             yield* cleanupFixture({
               ...DEFAULT_SERVER_SETTINGS.storageCleanup,
@@ -4518,20 +4576,53 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
                 exists: (filePath) =>
                   Effect.gen(function* () {
                     if (
-                      !injected &&
                       targetWorktree !== undefined &&
                       filePath === `${targetWorktree}/.gitmodules`
                     ) {
-                      injected = true;
-                      yield* baseFs.writeFileString(`${targetWorktree}/.env`, "SECRET=1\n");
+                      gitmodulesChecks += 1;
+                      // 1st check is inside measureWorktree; 2nd check is inside submoduleRemoval.
+                      if (!injectedDuringSubmodule && gitmodulesChecks === 2) {
+                        injectedDuringSubmodule = true;
+                        yield* baseFs.writeFileString(`${targetWorktree}/.env`, "SECRET=1\n");
+                      }
+                    }
+                    if (
+                      targetAdminModules !== undefined &&
+                      secondWorktreePath !== undefined &&
+                      filePath === targetAdminModules
+                    ) {
+                      modulesChecks += 1;
+                      // 1st check is submoduleRemoval; 2nd is inside removeLinkedWorktree.
+                      if (!injectedBeforeDelete && modulesChecks === 2) {
+                        injectedBeforeDelete = true;
+                        yield* baseFs.writeFileString(
+                          `${secondWorktreePath}/.env.late`,
+                          "LATE=1\n",
+                        );
+                      }
                     }
                     return yield* baseFs.exists(filePath);
                   }),
               }),
             );
 
+          const secondWorktree = `${worktree}-before-delete`;
+          yield* command(repo, [
+            "worktree",
+            "add",
+            "-b",
+            "feature-before-delete",
+            secondWorktree,
+            "main",
+          ]);
+          const secondAdminDir = (yield* command(secondWorktree, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
           targetWorktree = worktree;
-          yield* fs.writeFileString(`${repo}/.git/info/exclude`, ".env\n");
+          secondWorktreePath = secondWorktree;
+          targetAdminModules = `${secondAdminDir}/modules`;
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, ".env\n.env.late\n");
           yield* command(repo, ["merge", "--ff-only", "feature"]);
           setThreads([
             shell({
@@ -4542,20 +4633,48 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
               latestRunCompletedAt: at(-2 * DAY_MS),
               updatedAt: at(-2 * DAY_MS),
             }),
+            shell({
+              id: ThreadId.make("thread-2"),
+              branch: "feature-before-delete",
+              worktreePath: secondWorktree,
+              status: "completed",
+              createdAt: at(-3 * DAY_MS),
+              latestRunCompletedAt: at(-2 * DAY_MS),
+              updatedAt: at(-2 * DAY_MS),
+            }),
           ]);
 
+          // Single sweep exercises both:
+          // - thread-1: .env written during submoduleRemoval (2nd .gitmodules check)
+          // - thread-2: .env.late written inside removeLinkedWorktree (2nd adminDir/modules check)
           const report = yield* service.runNow;
-          expect(injected).toBe(true);
-          const keptEntry = report.entries.find((entry) => entry.path === worktree);
-          expect(keptEntry?.outcome).toBe("kept");
-          expect(keptEntry?.reason).toContain(".env");
+          expect(gitmodulesChecks).toBeGreaterThanOrEqual(2);
+          expect(injectedDuringSubmodule).toBe(true);
+          expect(modulesChecks).toBeGreaterThanOrEqual(2);
+          expect(injectedBeforeDelete).toBe(true);
+
+          const keptFirst = report.entries.find((entry) => entry.path === worktree);
+          expect(keptFirst?.outcome).toBe("kept");
+          expect(keptFirst?.reason).toContain(".env");
           expect(yield* fs.readFileString(`${worktree}/.env`)).toBe("SECRET=1\n");
-          const wake = dispatchedCommands.find(
+          const firstWake = dispatchedCommands.find(
             (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
           );
-          expect(wake?.type).toBe("message.dispatch");
-          if (wake?.type === "message.dispatch") {
-            expect(wake.text).toContain(".env");
+          expect(firstWake?.type).toBe("message.dispatch");
+          if (firstWake?.type === "message.dispatch") {
+            expect(firstWake.text).toContain(".env");
+          }
+
+          const keptSecond = report.entries.find((entry) => entry.path === secondWorktree);
+          expect(keptSecond?.outcome).toBe("kept");
+          expect(keptSecond?.reason).toContain(".env.late");
+          expect(yield* fs.readFileString(`${secondWorktree}/.env.late`)).toBe("LATE=1\n");
+          const secondWake = dispatchedCommands.find(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-2",
+          );
+          expect(secondWake?.type).toBe("message.dispatch");
+          if (secondWake?.type === "message.dispatch") {
+            expect(secondWake.text).toContain(".env.late");
           }
         }),
       ),

@@ -2477,8 +2477,18 @@ const make = Effect.gen(function* () {
                 force: false,
                 forget: deleted,
                 projectCommands: TaskFolders.projectCommandsForLink(thread.linkOrigin),
-                inspect: (checkout, phase) =>
-                  worktreeAdminDir(checkout.worktreePath).pipe(
+                inspect: (checkout, phase) => {
+                  const nestedCheckouts = new Set(
+                    taskFolder.repositories
+                      .filter((nested) => inside(checkout.worktreePath, nested.worktreePath))
+                      .map((nested) =>
+                        path
+                          .relative(checkout.worktreePath, nested.worktreePath)
+                          .split(path.sep)
+                          .join("/"),
+                      ),
+                  );
+                  return worktreeAdminDir(checkout.worktreePath).pipe(
                     Effect.map((adminDir) => adminDirs.set(checkout.worktreePath, adminDir)),
                     Effect.ignore,
                     Effect.andThen(
@@ -2491,19 +2501,46 @@ const make = Effect.gen(function* () {
                           ? Effect.succeed(null)
                           : unshippedReason(taskFolder, checkout, projectHead),
                         // Removed before the checkout holding them, which then sees their gitlinks gone.
-                        new Set(
-                          taskFolder.repositories
-                            .filter((nested) => inside(checkout.worktreePath, nested.worktreePath))
-                            .map((nested) =>
-                              path
-                                .relative(checkout.worktreePath, nested.worktreePath)
-                                .split(path.sep)
-                                .join("/"),
-                            ),
-                        ),
+                        nestedCheckouts,
                         checkout.worktreePath === taskFolder.projectPath ? mergedHead : undefined,
                       ),
                     ),
+                    Effect.map((inspected) => ({
+                      ...inspected,
+                      ...(phase === "remove" && settings.worktreeKeepWhen === "any-local-files"
+                        ? {
+                            beforeDelete: inspectLocalChanges(
+                              checkout.worktreePath,
+                              settings,
+                              nestedCheckouts,
+                            ).pipe(
+                              Effect.mapError(
+                                (error) =>
+                                  new GitCommandError({
+                                    operation: "StorageCleanup.beforeDelete",
+                                    command: "git status",
+                                    cwd: checkout.worktreePath,
+                                    detail: cleanupFailureReason(error),
+                                  }),
+                              ),
+                              Effect.flatMap((lateChanges) => {
+                                if (lateChanges === null) return Effect.void;
+                                unsavedByCheckout.set(checkout.worktreePath, lateChanges);
+                                return Effect.fail(
+                                  new GitCommandError({
+                                    operation: "StorageCleanup.beforeDelete",
+                                    command: "git status",
+                                    cwd: checkout.worktreePath,
+                                    detail: lateChanges.reason,
+                                  }),
+                                );
+                              }),
+                              Effect.provideService(FileSystem.FileSystem, fs),
+                              Effect.provideService(Path.Path, path),
+                            ),
+                          }
+                        : {}),
+                    })),
                     Effect.tap(({ bytes, unsaved }) =>
                       Effect.sync(() => {
                         checkoutBytes.set(checkout.worktreePath, bytes);
@@ -2516,7 +2553,8 @@ const make = Effect.gen(function* () {
                     ),
                     Effect.provideService(FileSystem.FileSystem, fs),
                     Effect.provideService(Path.Path, path),
-                  ),
+                  );
+                },
               });
               for (const removedPath of result.removed)
                 entries.push({
@@ -3021,15 +3059,74 @@ const make = Effect.gen(function* () {
             if (settings.worktreeKeepWhen === "tracked-changes" && !submodules.force)
               yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
             const adminDir = yield* worktreeAdminDir(worktreePath);
-            yield* removeLinkedWorktree({
+            const beforeDeleteUnsaved: {
+              value: Effect.Success<ReturnType<typeof inspectLocalChanges>>;
+            } = { value: null };
+            const beforeDeleteKept = yield* removeLinkedWorktree({
               operation: "StorageCleanup.cleanupGit",
               cwd: repository,
               worktreePath,
               // Git requires force for submodules; recursive checks above cannot make removal atomic.
               force: submodules.force,
+              ...(settings.worktreeKeepWhen === "any-local-files"
+                ? {
+                    beforeDelete: inspectLocalChanges(worktreePath, settings).pipe(
+                      Effect.mapError(
+                        (error) =>
+                          new GitCommandError({
+                            operation: "StorageCleanup.beforeDelete",
+                            command: "git status",
+                            cwd: worktreePath,
+                            detail: cleanupFailureReason(error),
+                          }),
+                      ),
+                      Effect.flatMap((lateChanges) => {
+                        if (lateChanges === null) return Effect.void;
+                        beforeDeleteUnsaved.value = lateChanges;
+                        return Effect.fail(
+                          new GitCommandError({
+                            operation: "StorageCleanup.beforeDelete",
+                            command: "git status",
+                            cwd: worktreePath,
+                            detail: lateChanges.reason,
+                          }),
+                        );
+                      }),
+                      Effect.provideService(FileSystem.FileSystem, fs),
+                      Effect.provideService(Path.Path, path),
+                    ),
+                  }
+                : {}),
               execute: git.execute,
               run: (args, cwd) => cleanupGit(cwd, [...args], "git worktree remove"),
-            }).pipe(Effect.tapError(() => noteLeftover(adminDir, entry)));
+            }).pipe(
+              Effect.as(false),
+              Effect.catch((error) =>
+                beforeDeleteUnsaved.value !== null
+                  ? Effect.succeed(true)
+                  : noteLeftover(adminDir, entry).pipe(Effect.andThen(Effect.fail(error))),
+              ),
+            );
+            if (beforeDeleteKept && beforeDeleteUnsaved.value !== null) {
+              const unsaved = beforeDeleteUnsaved.value;
+              yield* maybeWakeForUnsaved({
+                worktreeKey,
+                worktreePath,
+                thread,
+                deleted,
+                checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
+                targets: [
+                  {
+                    worktreePath,
+                    paths: unsaved.paths,
+                    statusDigest: unsaved.statusDigest,
+                  },
+                ],
+                paths: unsaved.paths,
+                complete: unsaved.complete,
+              });
+              return keep(unsaved.reason);
+            }
             clearWake(worktreeKey);
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
             yield* gitManager.invalidateStatus(project.workspaceRoot);

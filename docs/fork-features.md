@@ -4837,6 +4837,11 @@ sources and reasons.
     "apps/server/src/fork/worktreeUnsavedWake.ts"
   ],
   "upstreamFiles": [
+    "apps/server/src/git/GitWorkflowService.ts",
+    "apps/server/src/vcs/GitVcsDriver.ts",
+    "apps/server/src/vcs/GitVcsDriverCore.ts",
+    "apps/server/src/vcs/worktreeRemoval.ts",
+    "apps/server/src/workspace/TaskFolders.ts",
     "apps/web/src/components/settings/StorageSettings.browser.test.tsx",
     "apps/web/src/components/settings/StorageSettings.tsx",
     "apps/web/src/components/settings/scopedSettings.test.ts",
