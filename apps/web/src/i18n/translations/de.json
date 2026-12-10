@@ -21616,7 +21616,7 @@
   "3d0e295b86d9e213": "Worktrees so viele Tage nach dem Erledigen ihres Threads entfernen. Bei 0 Tagen werden sie bei der nächsten Bereinigung entfernt. Branches und Thread-Verlauf bleiben erhalten.",
   "4b1741f3c194a123": "Unveränderte Worktrees löschen",
   "c05ccb338ab7c6a5": "Worktrees ohne Commits über den Standard-Branch hinaus entfernen.",
-  "3a8efe91af5691da": "Einschließlich ignorierter Dateien, außer node_modules.",
+  "51ff4073b9342446": "Schließt ignorierte Dateien ein, außer regenerierbaren Caches und Build-Ausgaben.",
   "57b6da999c6ba69d": "Löscht nicht versionierte und ignorierte Dateien, einschließlich .env.",
   "1076a32182269155": "Behält Bearbeitungen und nicht versionierte Dateien. Löscht ignorierte Dateien, einschließlich .env.",
   "574584b1cd0a6a88": "Worktrees mit lokalen Änderungen behalten",

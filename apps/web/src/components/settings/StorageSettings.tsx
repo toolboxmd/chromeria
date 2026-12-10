@@ -842,7 +842,7 @@ export function WorktreeCleanupSection() {
                   managedPaths={lockablePath("worktreeKeepWhen")}
                   description={
                     settings.worktreeKeepWhen === "any-local-files"
-                      ? gt`Includes ignored files, except node_modules.`
+                      ? gt`Includes ignored files, except regenerable caches and build outputs.`
                       : settings.worktreeKeepWhen === "tracked-changes"
                         ? gt`Deletes untracked and ignored files, including .env.`
                         : gt`Keeps edits and untracked files. Deletes ignored files, including .env.`

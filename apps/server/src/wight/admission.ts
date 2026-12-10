@@ -5,9 +5,22 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ForkCommitGuardRejected, type ForkCommitPlan } from "../childThreads/ForkCommitPlan.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import { wightIdle } from "./wightMode.ts";
+import { type WightThread, wightIdle } from "./wightMode.ts";
 
 const isGuardRejected = Schema.is(ForkCommitGuardRejected);
+
+const storageCleanupIdle = (thread: WightThread): boolean =>
+  thread.archivedAt === null &&
+  thread.deletedAt === null &&
+  thread.pendingRuntimeRequest === null &&
+  thread.activeRunId === null &&
+  !thread.hasPendingRuns &&
+  (thread.status === "idle" ||
+    thread.status === "completed" ||
+    thread.status === "interrupted" ||
+    thread.status === "failed" ||
+    thread.status === "cancelled" ||
+    thread.status === "rolled_back");
 
 export const readWightThread = Effect.fn("Wight.readThread")(function* (threadId: ThreadId) {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -35,11 +48,14 @@ export function idleAdmissionPlan(
     guards: [
       Effect.gen(function* () {
         const current = yield* readWightThread(threadId);
+        if (current === undefined)
+          return yield* new ForkCommitGuardRejected({ threadId, kind: "state_conflict" });
+        const idleOk =
+          expected.mode === "storageCleanup" ? storageCleanupIdle(current) : wightIdle(current);
         if (
           command.creationSource !== "server" ||
           command.dispatchMode?.type !== "start_immediately" ||
-          current === undefined ||
-          !wightIdle(current) ||
+          !idleOk ||
           current.latestRunId !== expected.latestRunId ||
           DateTime.toEpochMillis(current.updatedAt) !== expected.updatedAt ||
           current.providerInstanceId !== expected.providerInstanceId

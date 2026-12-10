@@ -90,7 +90,10 @@ apps/server/src/serverRuntimeStartup.ts
 apps/server/src/serverSettings.test.ts
 apps/server/src/serverSettings.ts
 apps/server/src/policy/managedSettings.ts
+apps/server/src/git/GitWorkflowService.ts
+apps/server/src/vcs/GitVcsDriver.ts
 apps/server/src/vcs/GitVcsDriverCore.test.ts
+apps/server/src/vcs/GitVcsDriverCore.ts
 apps/server/src/ws.ts
 apps/web/index.html
 apps/web/public/manifest.webmanifest
@@ -898,6 +901,7 @@ apps/server/src/workflows/WorkflowAgentLinks.ts
 apps/server/src/workflows/WorkflowAgentThreads.ts
 apps/server/src/vcs/VcsProcess.test.ts
 apps/server/src/vcs/VcsProcess.ts
+apps/server/src/vcs/worktreeRemoval.ts
 packages/provider-muse/src/server/adapter.test.ts
 apps/web/src/hooks/useThreadActionMenu.ts
 apps/web/src/components/Sidebar.browser.test.tsx
@@ -986,6 +990,7 @@ apps/server/src/provider/ProviderInstallationGate.test.ts
 apps/server/src/provider/ProviderInstallationGate.ts
 apps/server/src/provider/providerMaintenanceRunner.test.ts
 apps/server/src/provider/providerMaintenanceRunner.ts
+apps/server/src/workspace/TaskFolders.ts
 apps/server/src/workspace/restoreMissingWorktree.ts
 apps/server/src/workspace/workspaceLease.ts
 apps/web/src/components/chat/AssistantCitationChip.browser.test.tsx
@@ -1070,3 +1075,8 @@ apps/mobile/src/features/settings/SettingsVoiceRouteScreen.tsx
 apps/mobile/src/features/voice-input/VoiceInputProvider.tsx
 apps/mobile/src/features/voice-input/useVoiceInputController.ts
 apps/mobile/src/lib/audioSession.ts
+apps/web/src/components/settings/StorageSettings.browser.test.tsx
+apps/web/src/components/settings/StorageSettings.tsx
+apps/web/src/components/settings/scopedSettings.test.ts
+apps/web/src/components/settings/scopedSettings.ts
+packages/shared/src/serverSettings.test.ts

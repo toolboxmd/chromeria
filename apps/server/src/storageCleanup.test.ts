@@ -23,7 +23,9 @@ import {
   type TerminalSummary,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ServerConfig from "./config.ts";
+import * as EventSink from "./orchestration-v2/EventSink.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
@@ -353,6 +355,9 @@ const cleanupFixture = (
     let sessionLive = true;
     let sessionLiveChecks = 0;
     let onLiveCheck: Effect.Effect<void> = Effect.void;
+    const dispatchedCommands: Array<OrchestrationV2ServerCommand> = [];
+    const writtenEvents: Array<OrchestrationV2DomainEvent> = [];
+    let liveRunThreadIds: ReadonlyArray<string> = [];
     let outboxStatus: string | null = null;
     let scheduledThreadIds: string[] = [];
     let branchPullRequests: Record<string, GitManager.GitBranchPullRequest> = {};
@@ -477,7 +482,24 @@ const cleanupFixture = (
       } as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"]),
       Effect.provideService(Orchestrator.OrchestratorV2, {
         streamDomainEvents: Stream.suspend(() => events),
+        dispatch: (command: OrchestrationV2ServerCommand) =>
+          Effect.sync(() => {
+            dispatchedCommands.push(command);
+            return {
+              commandId: command.commandId,
+              sequence: dispatchedCommands.length,
+              replayed: false,
+            };
+          }),
       } as unknown as Orchestrator.OrchestratorV2["Service"]),
+      Effect.provideService(EventSink.EventSinkV2, {
+        write: (input: { readonly events: ReadonlyArray<OrchestrationV2DomainEvent> }) =>
+          Effect.sync(() => {
+            writtenEvents.push(...input.events);
+            return { committed: [] };
+          }),
+      } as unknown as EventSink.EventSinkV2["Service"]),
+      Effect.provide(IdAllocator.layer),
       Effect.provideService(
         SqlClient.SqlClient,
         sqlOverride ??
@@ -518,7 +540,11 @@ const cleanupFixture = (
                           ].map((worktreePath) => ({ worktreePath }))
                         : strings.join("").includes("scheduled_tasks")
                           ? scheduledThreadIds.map((threadId) => ({ threadId }))
-                          : [],
+                          : strings.join("").includes("orchestration_v2_projection_runs")
+                            ? liveRunThreadIds.length > 0
+                              ? [{ present: 1 }]
+                              : []
+                            : [],
             )) as unknown as SqlClient.SqlClient),
       ),
       Effect.provideService(GitManager.GitManager, {
@@ -552,6 +578,11 @@ const cleanupFixture = (
     );
     return {
       service: Context.get(context, StorageCleanup.StorageCleanup),
+      dispatchedCommands,
+      writtenEvents,
+      setLiveRunThreadIds: (next: ReadonlyArray<string>) => {
+        liveRunThreadIds = next;
+      },
       repo,
       setTaskFolders: (service: typeof taskFolders) => {
         taskFolders = service;
@@ -901,9 +932,9 @@ it.live.each(["repository", "uppercase", "bare"] as const)(
     ),
 );
 
-const submoduleCleanupFixture = () =>
+const submoduleCleanupFixture = (storageCleanup?: Parameters<typeof cleanupFixture>[0]) =>
   Effect.gen(function* () {
-    const fixture = yield* cleanupFixture();
+    const fixture = yield* cleanupFixture(storageCleanup);
     const { command, repo, worktree } = fixture;
     const submodule = `${worktree}/module`;
     const child = `${submodule}/child`;
@@ -3381,5 +3412,1585 @@ describe("stacked pull request merge cleanup", () => {
         expect(yield* fs.readFileString(`${worktree}/tracked.txt`)).toBe("unpushed work\n");
       }),
     ),
+  );
+});
+
+describe("unsaved ignored files and owning-thread wake (#1246)", () => {
+  const mergedWorktreeFixture = Effect.gen(function* () {
+    const fixture = yield* cleanupFixture({
+      ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+      worktreeOnMerge: true,
+    });
+    const { fs, repo, worktree, command, setBranchPullRequests } = fixture;
+    const remote = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-rem-" }),
+    );
+    yield* command(remote, ["init", "--bare", "-b", "main"]);
+    yield* command(repo, ["remote", "add", "origin", remote]);
+    yield* command(repo, ["push", "-u", "origin", "main"]);
+    yield* command(repo, ["remote", "set-head", "origin", "main"]);
+    yield* fs.writeFileString(`${worktree}/tracked.txt`, "merged change\n");
+    yield* command(worktree, ["commit", "-am", "merged change"]);
+    const headSha = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+    yield* command(repo, ["merge", "--ff-only", "feature"]);
+    yield* command(repo, ["push", "origin", "main"]);
+    setBranchPullRequests({
+      feature: {
+        number: 74,
+        title: "Merged PR",
+        url: "https://github.com/acme/repo/pull/74",
+        baseRef: "main",
+        headRef: "feature",
+        headSha,
+        state: "merged",
+        repositoryKey: null,
+        mergedAt: "2026-06-09T12:00:00.000Z",
+        updatedAt: "2026-06-09T12:00:00.000Z",
+      },
+    });
+    return fixture;
+  });
+
+  it.live(
+    "keeps a merged worktree with non-regenerable ignored files by default, names the path, and wakes the owner once with the three choices",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const {
+            service,
+            fs,
+            repo,
+            worktree,
+            command,
+            setBranchPullRequests,
+            dispatchedCommands,
+          } = yield* mergedWorktreeFixture;
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n");
+          yield* fs.makeDirectory(`${worktree}/sources/_work`, { recursive: true });
+          yield* fs.writeFileString(`${worktree}/sources/README.md`, "tracked\n");
+          yield* command(worktree, ["add", "sources/README.md"]);
+          yield* command(worktree, ["commit", "-m", "add sources readme"]);
+          const headSha = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          yield* command(repo, ["push", "origin", "main"]);
+          setBranchPullRequests({
+            feature: {
+              number: 74,
+              title: "Merged PR",
+              url: "https://github.com/acme/repo/pull/74",
+              baseRef: "main",
+              headRef: "feature",
+              headSha,
+              state: "merged",
+              repositoryKey: null,
+              mergedAt: "2026-06-09T12:00:00.000Z",
+              updatedAt: "2026-06-09T12:00:00.000Z",
+            },
+          });
+          yield* fs.writeFileString(`${worktree}/sources/_work/results.jsonl`, '{"ok":true}\n');
+
+          const report = yield* service.runNow;
+          expect(report.entries[0]).toMatchObject({
+            outcome: "kept",
+            reason: "Has ignored files (sources/_work/)",
+          });
+          expect(yield* fs.exists(`${worktree}/sources/_work/results.jsonl`)).toBe(true);
+          expect(dispatchedCommands).toHaveLength(1);
+          const wake = dispatchedCommands[0];
+          expect(wake?.type).toBe("message.dispatch");
+          if (wake?.type === "message.dispatch") {
+            expect(wake.threadId).toBe("thread-1");
+            expect(wake.dispatchMode).toEqual({ type: "start_immediately" });
+            expect(wake.text).toContain("sources/_work/");
+            expect(wake.text).toContain("Save them durably");
+            expect(wake.text).toContain("Resume and finish");
+            expect(wake.text).toContain("Delete them if they are disposable");
+          }
+        }),
+      ),
+  );
+
+  it.live(
+    "removes a merged worktree whose ignored files all match built-in regenerable patterns",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, repo, worktree, dispatchedCommands } = yield* mergedWorktreeFixture;
+          yield* fs.writeFileString(
+            `${repo}/.git/info/exclude`,
+            ".gradle/\nbuild/\n.next/\n.turbo/\n.cache/\n__pycache__/\n.venv/\ntarget/\ncoverage/\n.vite-hooks/\n.t3/\n",
+          );
+          for (const dir of [
+            "node_modules/pkg",
+            ".gradle/caches",
+            "apps/mobile/build",
+            "dist",
+            ".next/cache",
+            ".turbo",
+            ".cache",
+            "__pycache__",
+            ".venv/bin",
+            "target/debug",
+            "coverage",
+            ".vite-hooks/_",
+            ".t3/userdata",
+          ]) {
+            yield* fs.makeDirectory(`${worktree}/${dir}`, { recursive: true });
+            yield* fs.writeFileString(`${worktree}/${dir}/artifact`, "cached\n");
+          }
+
+          const report = yield* service.runNow;
+          expect(report.entries[0]).toMatchObject({
+            outcome: "removed",
+            reason: "Pull request was merged",
+          });
+          expect(yield* fs.exists(worktree)).toBe(false);
+          expect(dispatchedCommands).toHaveLength(0);
+        }),
+      ),
+  );
+
+  it.live("removes a merged worktree when a project setting adds a regenerable pattern", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, repo, worktree, setSettings, dispatchedCommands } =
+          yield* mergedWorktreeFixture;
+        yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n");
+        yield* fs.makeDirectory(`${worktree}/sources/_work`, { recursive: true });
+        yield* fs.writeFileString(`${worktree}/sources/_work/results.jsonl`, '{"ok":true}\n');
+        setSettings({
+          projectSettingsOverrides: {
+            [ProjectId.make("project-1")]: {
+              worktreeCleanup: {
+                mode: "custom",
+                rules: {
+                  ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+                  worktreeOnMerge: true,
+                  regenerableIgnoredPaths: ["_work/"],
+                },
+              },
+            },
+          },
+        });
+
+        const report = yield* service.runNow;
+        expect(report.entries[0]).toMatchObject({
+          outcome: "removed",
+          reason: "Pull request was merged",
+        });
+        expect(yield* fs.exists(worktree)).toBe(false);
+        expect(dispatchedCommands).toHaveLength(0);
+      }),
+    ),
+  );
+
+  it.effect(
+    "re-wakes at most daily while files are unchanged and escalates to user input after three wakes",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-06-10T12:00:00.000Z"));
+          const { service, fs, repo, worktree, dispatchedCommands, writtenEvents } =
+            yield* mergedWorktreeFixture;
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n");
+          yield* fs.makeDirectory(`${worktree}/_work`, { recursive: true });
+          yield* fs.writeFileString(`${worktree}/_work/out.jsonl`, "row1\n");
+
+          // Sweep 1: Wake #1
+          yield* service.runNow;
+          expect(dispatchedCommands).toHaveLength(1);
+          expect(writtenEvents).toHaveLength(0);
+
+          // Sweep 2 (12h later, unchanged): rate-limited, no second wake
+          yield* TestClock.adjust("12 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands).toHaveLength(1);
+
+          // Sweep 3 (+12h = 24h later, unchanged): Wake #2
+          yield* TestClock.adjust("12 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands).toHaveLength(2);
+
+          // Sweep 4 (+24h, unchanged): Wake #3
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands).toHaveLength(3);
+          expect(writtenEvents).toHaveLength(0);
+
+          // Sweep 5 (+24h, unchanged after 3 wakes): escalates to user input, no 4th wake
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands).toHaveLength(3);
+          const requestEvent = writtenEvents.find(
+            (event) => event.type === "runtime-request.updated",
+          );
+          const itemEvent = writtenEvents.find(
+            (event) =>
+              event.type === "turn-item.updated" && event.payload.type === "user_input_request",
+          );
+          expect(requestEvent?.type).toBe("runtime-request.updated");
+          if (requestEvent?.type === "runtime-request.updated") {
+            expect(requestEvent.payload.kind).toBe("user_input");
+            expect(requestEvent.payload.status).toBe("pending");
+            expect(requestEvent.payload.responseCapability).toEqual({ type: "message" });
+          }
+          expect(itemEvent?.type).toBe("turn-item.updated");
+          if (
+            itemEvent?.type === "turn-item.updated" &&
+            itemEvent.payload.type === "user_input_request"
+          ) {
+            expect(itemEvent.payload.questions[0]?.question).toContain("_work/");
+          }
+
+          // Sweep 6 (+24h, already escalated): no more wakes or duplicate escalations
+          const eventCountAfterEscalation = writtenEvents.length;
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands).toHaveLength(3);
+          expect(writtenEvents).toHaveLength(eventCountAfterEscalation);
+        }),
+      ),
+  );
+
+  it.effect("does not wake when kept files changed since the last wake", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-06-10T12:00:00.000Z"));
+        const { service, fs, repo, worktree, dispatchedCommands } = yield* mergedWorktreeFixture;
+        yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n");
+        yield* fs.makeDirectory(`${worktree}/_work`, { recursive: true });
+        yield* fs.writeFileString(`${worktree}/_work/out.jsonl`, "row1\n");
+
+        // Sweep 1: Wake #1
+        yield* service.runNow;
+        expect(dispatchedCommands).toHaveLength(1);
+
+        // Live job keeps writing to _work/out.jsonl before the next daily sweep.
+        yield* TestClock.adjust("24 hours");
+        yield* fs.writeFileString(`${worktree}/_work/out.jsonl`, "row1\nrow2-still-writing\n");
+        yield* service.runNow;
+        expect(dispatchedCommands).toHaveLength(1);
+
+        // Same-size overwrite with preserved mtime must also be detected as a file change.
+        const sameSizeFile = `${worktree}/_work/out.jsonl`;
+        yield* fs.writeFileString(sameSizeFile, "1111");
+        const fixedTime = DateTime.toDate(DateTime.makeUnsafe("2026-06-10T12:00:00.000Z"));
+        yield* fs.utimes(sameSizeFile, fixedTime, fixedTime);
+        yield* TestClock.adjust("24 hours");
+        yield* service.runNow;
+        // Now overwrite with same size and restore the exact same mtime.
+        const wakesBefore = dispatchedCommands.length;
+        yield* fs.writeFileString(sameSizeFile, "2222");
+        yield* fs.utimes(sameSizeFile, fixedTime, fixedTime);
+        yield* TestClock.adjust("24 hours");
+        yield* service.runNow;
+        expect(dispatchedCommands).toHaveLength(wakesBefore);
+
+        // Retargeting an ignored symlink with preserved mtime must also suppress a re-wake.
+        yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n.env\n");
+        const envLink = `${worktree}/.env`;
+        yield* fs.symlink("config-a", envLink);
+        yield* TestClock.adjust("24 hours");
+        yield* service.runNow;
+        const wakesBeforeRetarget = dispatchedCommands.length;
+        yield* fs.remove(envLink);
+        yield* fs.symlink("config-b", envLink);
+        yield* TestClock.adjust("24 hours");
+        yield* service.runNow;
+        expect(dispatchedCommands).toHaveLength(wakesBeforeRetarget);
+      }),
+    ),
+  );
+
+  it.live("does not wake a running thread or a thread with live runs", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, repo, worktree, setLiveRunThreadIds, dispatchedCommands } =
+          yield* mergedWorktreeFixture;
+        yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n");
+        yield* fs.makeDirectory(`${worktree}/_work`, { recursive: true });
+        yield* fs.writeFileString(`${worktree}/_work/out.jsonl`, "row1\n");
+        setLiveRunThreadIds(["thread-1"]);
+
+        const report = yield* service.runNow;
+        expect(report.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Has ignored files (_work/)",
+        });
+        expect(dispatchedCommands).toHaveLength(0);
+      }),
+    ),
+  );
+
+  it.effect(
+    "continues an age-triggered wake cycle in a local-only repo and unsettles a settled thread on escalation",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-06-10T12:00:00.000Z"));
+          const { service, fs, repo, worktree, setThreads, dispatchedCommands, writtenEvents } =
+            yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 8,
+            });
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n");
+          yield* fs.makeDirectory(`${worktree}/_work`, { recursive: true });
+          yield* fs.writeFileString(`${worktree}/_work/out.jsonl`, "row1\n");
+
+          // Sweep 1: age-eligible -> Wake #1
+          yield* service.runNow;
+          expect(dispatchedCommands).toHaveLength(1);
+
+          // Simulate Wake #1 refreshing thread activity and later settling the thread (now not age-due).
+          const recent = DateTime.makeUnsafe("2026-06-10T12:05:00.000Z");
+          setThreads([
+            shell({
+              branch: "feature",
+              worktreePath: worktree,
+              updatedAt: recent,
+              latestRunCompletedAt: recent,
+              settledOverride: "settled",
+              settledAt: recent,
+            }),
+          ]);
+
+          // Sweeps 2 & 3 (+24h each): continue wake cycle even while not age-due in a local-only repo.
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(
+            2,
+          );
+
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(
+            3,
+          );
+
+          // Sweep 4 (+24h): escalates to user_input and unsettles the settled thread.
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(
+            3,
+          );
+          expect(writtenEvents.some((event) => event.type === "runtime-request.updated")).toBe(
+            true,
+          );
+          expect(dispatchedCommands.some((cmd) => cmd.type === "thread.unsettle")).toBe(true);
+        }),
+      ),
+  );
+
+  it.live("wakes the owning thread when a worktree is kept solely for a hidden tracked edit", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree, command, dispatchedCommands } = yield* mergedWorktreeFixture;
+        yield* command(worktree, ["update-index", "--assume-unchanged", "tracked.txt"]);
+        yield* fs.writeFileString(`${worktree}/tracked.txt`, "hidden local edit\n");
+
+        const report = yield* service.runNow;
+        expect(report.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Has uncommitted changes hidden from git status (tracked.txt)",
+        });
+        expect(dispatchedCommands).toHaveLength(1);
+        const wake = dispatchedCommands[0];
+        expect(wake?.type).toBe("message.dispatch");
+        if (wake?.type === "message.dispatch") {
+          expect(wake.text).toContain("tracked.txt");
+        }
+      }),
+    ),
+  );
+
+  it.effect(
+    "aggregates unsaved files across multiple submodules and continues their wake cycle",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-07-10T12:00:00.000Z"));
+          const {
+            service,
+            fs,
+            worktree,
+            submodule,
+            child,
+            command,
+            setThreads,
+            dispatchedCommands,
+          } = yield* submoduleCleanupFixture();
+          // Ignored files inside submodules are invisible to the parent checkout's git status,
+          // so only submoduleRemoval detects them. Also verify parent + submodule unsaved files
+          // are merged into the same wake and fingerprint.
+          const subExclude = (yield* command(submodule, [
+            "rev-parse",
+            "--git-path",
+            "info/exclude",
+          ])).stdout.trim();
+          const childExclude = (yield* command(child, [
+            "rev-parse",
+            "--git-path",
+            "info/exclude",
+          ])).stdout.trim();
+          yield* fs.writeFileString(subExclude, "note1.txt\n");
+          yield* fs.writeFileString(childExclude, "note2.txt\n");
+          yield* fs.writeFileString(`${worktree}/.env`, "parent secret\n");
+          yield* fs.writeFileString(`${submodule}/note1.txt`, "draft 1\n");
+          yield* fs.writeFileString(`${child}/note2.txt`, "draft 2\n");
+
+          // Sweep 1: age-eligible -> Wake #1 lists parent + both submodules' unsaved files.
+          yield* service.runNow;
+          expect(dispatchedCommands).toHaveLength(1);
+          const wake1 = dispatchedCommands[0];
+          expect(wake1?.type).toBe("message.dispatch");
+          if (wake1?.type === "message.dispatch") {
+            expect(wake1.text).toContain(".env");
+            expect(wake1.text).toContain("module/note1.txt");
+            expect(wake1.text).toContain("module/child/note2.txt");
+          }
+
+          // Simulate Wake #1 refreshing thread activity so the worktree is no longer age-due.
+          const recent = DateTime.makeUnsafe("2026-07-10T12:05:00.000Z");
+          setThreads([
+            shell({
+              branch: "feature",
+              worktreePath: worktree,
+              updatedAt: recent,
+              latestRunCompletedAt: recent,
+            }),
+          ]);
+
+          // Sweep 2 (+24h): continues the wake cycle when parent + submodule files are unchanged.
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(
+            2,
+          );
+
+          // Editing the 2nd submodule's file (with parent .env unchanged) changes the fingerprint
+          // and suppresses Wake #3.
+          yield* fs.writeFileString(`${child}/note2.txt`, "draft 2 updated\n");
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(
+            2,
+          );
+        }),
+      ),
+  );
+
+  it.live(
+    "protects local files in uninitialized gitlinks (with or without .gitmodules), names them in the report, wakes past deep node_modules, and removes deinitialized regenerable output",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const {
+            service,
+            fs,
+            repo,
+            worktree,
+            submodule,
+            child,
+            command,
+            setThreads,
+            dispatchedCommands,
+          } = yield* submoduleCleanupFixture();
+          // Deinitialize nested child with dist/ git-ignored and leave only dist/output inside it.
+          const childGitDir = (yield* command(child, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
+          yield* fs.writeFileString(`${childGitDir}/info/exclude`, "dist/\n");
+          yield* command(submodule, ["submodule", "deinit", "child"]);
+          yield* fs.makeDirectory(`${child}/dist`, { recursive: true });
+          yield* fs.writeFileString(`${child}/dist/output`, "built artifact\n");
+
+          // Create a worktree with a deinitialized submodule containing an UNTRACKED build/design.md
+          // (not git-ignored); cleanup must keep it even though build/ is in the regenerable list.
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          const deinitUntrackedWorktree = `${worktree}-deinit-untracked`;
+          yield* command(repo, [
+            "worktree",
+            "add",
+            "-b",
+            "deinit-untracked",
+            deinitUntrackedWorktree,
+            "main",
+          ]);
+          yield* command(deinitUntrackedWorktree, [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "module",
+          ]);
+          yield* command(deinitUntrackedWorktree, ["submodule", "deinit", "module"]);
+          yield* fs.makeDirectory(`${deinitUntrackedWorktree}/module/build`, { recursive: true });
+          yield* fs.writeFileString(
+            `${deinitUntrackedWorktree}/module/build/design.md`,
+            "untracked design\n",
+          );
+
+          // Create a second worktree whose submodule has never been initialized (with .gitmodules).
+          const uninitWorktree = `${worktree}-uninit`;
+          yield* command(repo, ["worktree", "add", "-b", "uninit-sub", uninitWorktree, "main"]);
+          yield* fs.writeFileString(`${uninitWorktree}/module/.env`, "only copy\n");
+
+          // Create a third worktree with a gitlink in the index but NO .gitmodules and NO .git/modules.
+          const orphanGitlinkWorktree = `${worktree}-gitlink`;
+          yield* command(repo, [
+            "worktree",
+            "add",
+            "-b",
+            "orphan-gitlink",
+            orphanGitlinkWorktree,
+            "main",
+          ]);
+          yield* command(orphanGitlinkWorktree, ["rm", ".gitmodules"]);
+          yield* command(orphanGitlinkWorktree, ["commit", "-m", "drop gitmodules"]);
+          yield* command(repo, ["merge", "--ff-only", "orphan-gitlink"]);
+          yield* fs.writeFileString(`${orphanGitlinkWorktree}/module/.env`, "gitlink secret\n");
+
+          // Create a fourth worktree with a tracked edit in an initialized submodule plus a 17-level
+          // ignored node_modules tree inside that submodule; wake must still fire (not incomplete).
+          const deepSubWorktree = `${worktree}-deep-sub`;
+          yield* command(repo, ["worktree", "add", "-b", "deep-sub", deepSubWorktree, "feature"]);
+          yield* command(deepSubWorktree, [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "module",
+          ]);
+          const deepExclude = (yield* command(`${deepSubWorktree}/module`, [
+            "rev-parse",
+            "--git-path",
+            "info/exclude",
+          ])).stdout.trim();
+          yield* fs.writeFileString(deepExclude, "node_modules/\n");
+          const deepDir = `${deepSubWorktree}/module/node_modules/${Array.from({ length: 17 }, (_, i) => `d${i}`).join("/")}`;
+          yield* fs.makeDirectory(deepDir, { recursive: true });
+          yield* fs.writeFileString(`${deepDir}/pkg.json`, "{}\n");
+          yield* fs.writeFileString(`${deepSubWorktree}/module/tracked.txt`, "edited source\n");
+
+          setThreads([
+            shell({ branch: "feature", worktreePath: worktree }),
+            shell({
+              id: ThreadId.make("t-deinit-untracked"),
+              branch: "deinit-untracked",
+              worktreePath: deinitUntrackedWorktree,
+            }),
+            shell({
+              id: ThreadId.make("t-uninit"),
+              branch: "uninit-sub",
+              worktreePath: uninitWorktree,
+            }),
+            shell({
+              id: ThreadId.make("t-gitlink"),
+              branch: "orphan-gitlink",
+              worktreePath: orphanGitlinkWorktree,
+            }),
+            shell({
+              id: ThreadId.make("t-deep-sub"),
+              branch: "deep-sub",
+              worktreePath: deepSubWorktree,
+            }),
+          ]);
+
+          const report = yield* service.runNow;
+          // Worktree with only git-ignored regenerable dist/output inside deinitialized submodule is removed.
+          expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+            outcome: "removed",
+          });
+          // Worktree with untracked build/design.md inside deinitialized submodule is kept intact.
+          expect(
+            report.entries.find((entry) => entry.path === deinitUntrackedWorktree),
+          ).toMatchObject({
+            outcome: "kept",
+            reason: "Submodule has local files (module/build/design.md)",
+          });
+          expect(
+            yield* fs.readFileString(`${deinitUntrackedWorktree}/module/build/design.md`),
+          ).toBe("untracked design\n");
+          // Worktree with local file inside never-initialized submodule is kept and names the path.
+          expect(report.entries.find((entry) => entry.path === uninitWorktree)).toMatchObject({
+            outcome: "kept",
+            reason: "Submodule has local files (module/.env)",
+          });
+          expect(yield* fs.readFileString(`${uninitWorktree}/module/.env`)).toBe("only copy\n");
+          // Worktree with gitlink but no .gitmodules is also kept and names the path.
+          expect(
+            report.entries.find((entry) => entry.path === orphanGitlinkWorktree),
+          ).toMatchObject({
+            outcome: "kept",
+            reason: "Submodule has local files (module/.env)",
+          });
+          expect(yield* fs.readFileString(`${orphanGitlinkWorktree}/module/.env`)).toBe(
+            "gitlink secret\n",
+          );
+          // Deep ignored node_modules inside edited submodule does not suppress the wake.
+          const deepWake = dispatchedCommands.find(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "t-deep-sub",
+          );
+          expect(deepWake?.type).toBe("message.dispatch");
+          if (deepWake?.type === "message.dispatch") {
+            expect(deepWake.text).toContain("module/tracked.txt");
+          }
+        }),
+      ),
+  );
+
+  it.live(
+    "keeps anchored project regenerable patterns root-relative for submodules and names ignored files alongside tracked edits",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, repo, worktree, submodule, command } =
+            yield* submoduleCleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 8,
+              worktreeOnDelete: true,
+              regenerableIgnoredPaths: ["/generated/"],
+            });
+          // Put an ignored file inside module/generated/; anchored /generated/ must NOT match it.
+          const subExclude = (yield* command(submodule, [
+            "rev-parse",
+            "--git-path",
+            "info/exclude",
+          ])).stdout.trim();
+          yield* fs.writeFileString(subExclude, "generated/\n");
+          yield* fs.makeDirectory(`${submodule}/generated`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/generated/result.txt`, "keep me\n");
+
+          const subReport = yield* service.runNow;
+          expect(subReport.entries.find((entry) => entry.path === worktree)).toMatchObject({
+            outcome: "kept",
+          });
+          expect(yield* fs.readFileString(`${submodule}/generated/result.txt`)).toBe("keep me\n");
+
+          // When both a tracked edit and an ignored .env exist, the report reason still names .env.
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, ".env\n");
+          yield* fs.writeFileString(`${worktree}/tracked.txt`, "edited\n");
+          yield* fs.writeFileString(`${worktree}/.env`, "secret=1\n");
+          const combinedReport = yield* service.runNow;
+          const combinedEntry = combinedReport.entries.find((entry) => entry.path === worktree);
+          expect(combinedEntry?.outcome).toBe("kept");
+          expect(combinedEntry?.reason).toContain(".env");
+          expect(combinedEntry?.reason).toContain("module/generated/");
+        }),
+      ),
+  );
+
+  it.effect(
+    "respects .gitignore precedence and tracked files in deinitialized submodules, and still sends Wake #1 for deeply nested ignored drafts",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-07-10T12:00:00.000Z"));
+          const {
+            service,
+            fs,
+            repo,
+            worktree,
+            submodule,
+            command,
+            setThreads,
+            dispatchedCommands,
+          } = yield* submoduleCleanupFixture();
+
+          // 1) Committed .gitignore has !build/ while info/exclude has build/ (precedence test),
+          //    and build/tracked-design.md is force-tracked in HEAD (tracked-path test).
+          yield* fs.writeFileString(`${submodule}/.gitignore`, "!build/\n");
+          yield* fs.makeDirectory(`${submodule}/build`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/build/tracked-design.md`, "committed v1\n");
+          yield* command(submodule, ["add", "-f", ".gitignore", "build/tracked-design.md"]);
+          yield* command(submodule, ["commit", "-m", "add gitignore and tracked build file"]);
+          yield* command(submodule, ["push", "origin", "HEAD:submodule-r9"]);
+          yield* command(worktree, ["commit", "-am", "bump submodule"]);
+          const subGitDir = (yield* command(submodule, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
+          yield* fs.writeFileString(`${subGitDir}/info/exclude`, "build/\n");
+          yield* command(worktree, ["submodule", "deinit", "module"]);
+          yield* fs.makeDirectory(`${submodule}/build`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/build/design.md`, "untracked draft\n");
+          yield* fs.writeFileString(`${submodule}/build/tracked-design.md`, "local rewrite\n");
+
+          // 2) Second worktree with an ignored _work/ draft nested 18 levels deep.
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          const deepDraftWorktree = `${worktree}-deep-draft`;
+          yield* command(repo, ["worktree", "add", "-b", "deep-draft", deepDraftWorktree, "main"]);
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n");
+          const deepDir = `${deepDraftWorktree}/_work/${Array.from({ length: 18 }, (_, i) => `d${i}`).join("/")}`;
+          yield* fs.makeDirectory(deepDir, { recursive: true });
+          yield* fs.writeFileString(`${deepDir}/draft.md`, "deep draft\n");
+
+          setThreads([
+            shell({ branch: "feature", worktreePath: worktree }),
+            shell({
+              id: ThreadId.make("t-deep-draft"),
+              branch: "deep-draft",
+              worktreePath: deepDraftWorktree,
+            }),
+          ]);
+
+          const report = yield* service.runNow;
+          expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+            outcome: "kept",
+          });
+          expect(yield* fs.readFileString(`${submodule}/build/design.md`)).toBe(
+            "untracked draft\n",
+          );
+          expect(yield* fs.readFileString(`${submodule}/build/tracked-design.md`)).toBe(
+            "local rewrite\n",
+          );
+
+          // Owner of the 18-level-deep _work/ draft still receives Wake #1 naming _work/.
+          const deepWakes = () =>
+            dispatchedCommands.filter(
+              (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "t-deep-draft",
+            );
+          expect(deepWakes()).toHaveLength(1);
+          const firstDeepWake = deepWakes()[0];
+          if (firstDeepWake?.type === "message.dispatch") {
+            expect(firstDeepWake.text).toContain("_work/");
+          }
+
+          // Subsequent sweep after 24h does not blindly re-wake while inspection is incomplete.
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(deepWakes()).toHaveLength(1);
+        }),
+      ),
+  );
+
+  it.live(
+    "fails closed on symlink .gitignore in deinitialized submodules and still wakes on truncated ignored-file listings",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const {
+            service,
+            fs,
+            repo,
+            worktree,
+            submodule,
+            command,
+            setThreads,
+            dispatchedCommands,
+          } = yield* submoduleCleanupFixture();
+
+          // 1) Committed .gitignore is a symlink pointing to "build"; must NOT treat "build" as
+          //    an ignore rule and must keep untracked module/build/design.md.
+          yield* fs.remove(`${submodule}/.gitignore`);
+          yield* fs.symlink("build", `${submodule}/.gitignore`);
+          yield* command(submodule, ["add", ".gitignore"]);
+          yield* command(submodule, ["commit", "-m", "symlink gitignore"]);
+          yield* command(submodule, ["push", "origin", "HEAD:submodule-symlink"]);
+          yield* command(worktree, ["commit", "-am", "bump symlink submodule"]);
+          yield* command(worktree, ["submodule", "deinit", "module"]);
+          yield* fs.makeDirectory(`${submodule}/build`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/build/design.md`, "preserve me\n");
+
+          // 2) Second worktree with > 64 KiB of ignored build/ dirs plus zz_drafts/result.md;
+          //    must remove regenerable-only builds and still find & wake for zz_drafts/.
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          const hugeIgnoredWorktree = `${worktree}-huge-ignored`;
+          yield* command(repo, [
+            "worktree",
+            "add",
+            "-b",
+            "huge-ignored",
+            hugeIgnoredWorktree,
+            "main",
+          ]);
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "build/\nzz_drafts/\n");
+          const pad = "x".repeat(120);
+          for (let i = 0; i < 600; i++) {
+            const dir = `${hugeIgnoredWorktree}/${pad}-${i}/build`;
+            yield* fs.makeDirectory(dir, { recursive: true });
+            yield* fs.writeFileString(`${dir}/out.js`, "ok\n");
+          }
+          yield* fs.makeDirectory(`${hugeIgnoredWorktree}/zz_drafts`, { recursive: true });
+          yield* fs.writeFileString(`${hugeIgnoredWorktree}/zz_drafts/result.md`, "draft\n");
+
+          setThreads([
+            shell({ branch: "feature", worktreePath: worktree }),
+            shell({
+              id: ThreadId.make("t-huge-ignored"),
+              branch: "huge-ignored",
+              worktreePath: hugeIgnoredWorktree,
+            }),
+          ]);
+
+          const report = yield* service.runNow;
+          expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+            outcome: "kept",
+          });
+          expect(yield* fs.readFileString(`${submodule}/build/design.md`)).toBe("preserve me\n");
+
+          const hugeEntry = report.entries.find((entry) => entry.path === hugeIgnoredWorktree);
+          expect(hugeEntry?.outcome).toBe("kept");
+          expect(hugeEntry?.reason).toContain("zz_drafts/");
+          const hugeWakes = dispatchedCommands.filter(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "t-huge-ignored",
+          );
+          expect(hugeWakes).toHaveLength(1);
+        }),
+      ),
+  );
+
+  it.live(
+    "uses parent gitlink SHA over stale stored HEAD, checks tracked paths case-insensitively, and wakes on truncated git status",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const {
+            service,
+            fs,
+            repo,
+            worktree,
+            submodule,
+            command,
+            setThreads,
+            dispatchedCommands,
+          } = yield* submoduleCleanupFixture();
+
+          // 1) Parent gitlink points to commit B (still ignores build/ while tracking Build/design.md
+          //    and composed-Unicode build/café.md, and stops ignoring dist/), while stored submodule
+          //    HEAD is rolled back to A (ignored both).
+          yield* fs.writeFileString(`${submodule}/.gitignore`, "build/\ndist/\n");
+          yield* command(submodule, ["add", "-f", ".gitignore"]);
+          yield* command(submodule, ["commit", "-m", "A ignores build and dist"]);
+          const commitA = (yield* command(submodule, ["rev-parse", "HEAD"])).stdout.trim();
+
+          const composedCafe = "Build/caf\u00e9.md";
+          const decomposedCafe = "build/cafe\u0301.md";
+          const upperSigma = "Build/\u03a3.md";
+          const finalSigma = "build/\u03c2.md";
+          yield* fs.writeFileString(`${submodule}/.gitignore`, "build/\n");
+          yield* fs.makeDirectory(`${submodule}/Build`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/Build/design.md`, "tracked v1\n");
+          yield* fs.writeFileString(`${submodule}/${composedCafe}`, "tracked cafe v1\n");
+          yield* fs.writeFileString(`${submodule}/${upperSigma}`, "tracked sigma v1\n");
+          yield* command(submodule, [
+            "add",
+            "-f",
+            ".gitignore",
+            "Build/design.md",
+            composedCafe,
+            upperSigma,
+          ]);
+          yield* command(submodule, [
+            "commit",
+            "-m",
+            "B stops ignoring dist and tracks Build/design.md, café.md, and Σ.md",
+          ]);
+          yield* command(submodule, ["push", "origin", "HEAD:submodule-gitlink-ahead"]);
+          yield* command(worktree, ["commit", "-am", "record B"]);
+          yield* command(submodule, ["checkout", "--detach", commitA]);
+          yield* command(worktree, ["submodule", "deinit", "-f", "module"]);
+          yield* fs.makeDirectory(`${submodule}/build`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/build/design.md`, "local rewrite\n");
+          yield* fs.writeFileString(`${submodule}/${decomposedCafe}`, "local cafe rewrite\n");
+          yield* fs.writeFileString(`${submodule}/${finalSigma}`, "local sigma rewrite\n");
+          yield* fs.makeDirectory(`${submodule}/dist`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/dist/untracked.txt`, "not ignored in B\n");
+
+          // 2) Second worktree with > 64 KiB of untracked files so git status truncates, plus
+          //    an ignored _work/design.md; must still name _work/ and send Wake #1.
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          const hugeStatusWorktree = `${worktree}-huge-status`;
+          yield* command(repo, [
+            "worktree",
+            "add",
+            "-b",
+            "huge-status",
+            hugeStatusWorktree,
+            "main",
+          ]);
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n");
+          const pad = "u".repeat(120);
+          for (let i = 0; i < 600; i++) {
+            yield* fs.writeFileString(`${hugeStatusWorktree}/${pad}-${i}.txt`, "untracked\n");
+          }
+          yield* fs.makeDirectory(`${hugeStatusWorktree}/_work`, { recursive: true });
+          yield* fs.writeFileString(`${hugeStatusWorktree}/_work/design.md`, "draft\n");
+
+          setThreads([
+            shell({ branch: "feature", worktreePath: worktree }),
+            shell({
+              id: ThreadId.make("t-huge-status"),
+              branch: "huge-status",
+              worktreePath: hugeStatusWorktree,
+            }),
+          ]);
+
+          const sigmaAliasedOnHost = yield* fs.exists(`${submodule}/${upperSigma}`);
+          const report = yield* service.runNow;
+          const worktreeEntry = report.entries.find((entry) => entry.path === worktree);
+          expect(worktreeEntry?.outcome).toBe("kept");
+          expect(yield* fs.readFileString(`${submodule}/build/design.md`)).toBe("local rewrite\n");
+          expect(yield* fs.readFileString(`${submodule}/${decomposedCafe}`)).toBe(
+            "local cafe rewrite\n",
+          );
+          const worktreeWake = dispatchedCommands.find(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
+          );
+          expect(worktreeWake?.type).toBe("message.dispatch");
+          if (worktreeWake?.type === "message.dispatch") {
+            expect(worktreeWake.text).toContain("module/build/design.md");
+            expect(worktreeWake.text.normalize("NFC")).toContain("module/build/caf\u00e9.md");
+            expect(worktreeWake.text).toContain("module/dist/untracked.txt");
+            if (sigmaAliasedOnHost) {
+              expect(worktreeWake.text).toContain(`module/${finalSigma}`);
+            }
+          }
+
+          const hugeStatusEntry = report.entries.find((entry) => entry.path === hugeStatusWorktree);
+          expect(hugeStatusEntry?.outcome).toBe("kept");
+          expect(hugeStatusEntry?.reason).toContain("_work/");
+          const hugeStatusWakes = dispatchedCommands.filter(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "t-huge-status",
+          );
+          expect(hugeStatusWakes).toHaveLength(1);
+        }),
+      ),
+  );
+
+  it.live(
+    "does not apply an outer deinitialized submodule's ignore rules inside a deinitialized nested child submodule",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, worktree, submodule, child, command, setThreads } =
+            yield* submoduleCleanupFixture();
+          // Outer module ignores build/, while nested child tracks build/design.md.
+          yield* fs.makeDirectory(`${child}/build`, { recursive: true });
+          yield* fs.writeFileString(`${child}/build/design.md`, "child tracked v1\n");
+          yield* command(child, ["add", "-f", "build/design.md"]);
+          yield* command(child, ["commit", "-m", "track build/design.md"]);
+          yield* command(child, ["push", "origin", "HEAD:child-tracked-build"]);
+          yield* fs.writeFileString(`${submodule}/.gitignore`, "build/\n");
+          yield* command(submodule, ["add", "-f", ".gitignore", "child"]);
+          yield* command(submodule, ["commit", "-m", "outer ignores build and bumps child"]);
+          yield* command(submodule, ["push", "origin", "HEAD:outer-ignores-build"]);
+          yield* command(worktree, ["commit", "-am", "bump outer"]);
+
+          // Deinitialize BOTH child and outer module, then recreate module/child/build/design.md.
+          yield* command(submodule, ["submodule", "deinit", "-f", "child"]);
+          yield* command(worktree, ["submodule", "deinit", "-f", "module"]);
+          yield* fs.makeDirectory(`${child}/build`, { recursive: true });
+          yield* fs.writeFileString(`${child}/build/design.md`, "child local rewrite\n");
+
+          setThreads([shell({ branch: "feature", worktreePath: worktree })]);
+          const report = yield* service.runNow;
+          const entry = report.entries.find((e) => e.path === worktree);
+          expect(entry?.outcome).toBe("kept");
+          expect(entry?.reason).toContain("module/child/build/design.md");
+          expect(yield* fs.readFileString(`${child}/build/design.md`)).toBe(
+            "child local rewrite\n",
+          );
+        }),
+      ),
+  );
+
+  it.live(
+    "keeps task-folder checkouts when non-regenerable ignored files are written during measurement or right before deletion",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          let measuredCheckout: string | undefined;
+          let projectCheckoutPath: string | undefined;
+          let projectAdminModules: string | undefined;
+          let projectModulesChecks = 0;
+          let injected = false;
+          let injectedBeforeDelete = false;
+          const hookedFs: FileSystem.FileSystem = {
+            ...baseFs,
+            readDirectory: (directory, options) =>
+              Effect.gen(function* () {
+                if (!injected && measuredCheckout !== undefined && directory === measuredCheckout) {
+                  injected = true;
+                  yield* baseFs.makeDirectory(`${measuredCheckout}/_work`, { recursive: true });
+                  yield* baseFs.writeFileString(
+                    `${measuredCheckout}/_work/results.jsonl`,
+                    '{"ok":true}\n',
+                  );
+                }
+                return yield* baseFs.readDirectory(directory, options);
+              }),
+            exists: (filePath) =>
+              Effect.gen(function* () {
+                if (
+                  projectAdminModules !== undefined &&
+                  projectCheckoutPath !== undefined &&
+                  filePath === projectAdminModules
+                ) {
+                  projectModulesChecks += 1;
+                  // 1st check is submoduleRemoval; 2nd is inside removeLinkedWorktree.
+                  if (!injectedBeforeDelete && projectModulesChecks === 2) {
+                    injectedBeforeDelete = true;
+                    yield* baseFs.writeFileString(`${projectCheckoutPath}/.env.late`, "LATE=1\n");
+                  }
+                }
+                return yield* baseFs.exists(filePath);
+              }),
+          };
+          const { service, fs, repo, command, setTaskFolders, setThreads, dispatchedCommands } =
+            yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeKeepWhen: "any-local-files",
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeAfterDays: 1,
+              worktreeSettledAfterDays: null,
+            }).pipe(Effect.provideService(FileSystem.FileSystem, hookedFs));
+
+          const apiFolder = `${repo}/dist/api`;
+          yield* fs.makeDirectory(apiFolder, { recursive: true });
+          yield* command(apiFolder, ["init", "-b", "main"]);
+          yield* command(apiFolder, ["config", "user.email", "cleanup@example.test"]);
+          yield* command(apiFolder, ["config", "user.name", "Cleanup test"]);
+          yield* fs.writeFileString(`${apiFolder}/tracked.txt`, "original\n");
+          yield* fs.writeFileString(`${apiFolder}/.git/info/exclude`, "_work/\n");
+          yield* command(apiFolder, ["add", "."]);
+          yield* command(apiFolder, ["commit", "-m", "initial"]);
+
+          const webFolder = `${repo}/dist/web`;
+          yield* fs.makeDirectory(webFolder, { recursive: true });
+          yield* command(webFolder, ["init", "-b", "main"]);
+          yield* command(webFolder, ["config", "user.email", "cleanup@example.test"]);
+          yield* command(webFolder, ["config", "user.name", "Cleanup test"]);
+          yield* fs.writeFileString(`${webFolder}/tracked.txt`, "original\n");
+          yield* fs.writeFileString(`${webFolder}/.git/info/exclude`, ".env.late\n");
+          yield* command(webFolder, ["add", "."]);
+          yield* command(webFolder, ["commit", "-m", "initial"]);
+
+          const context = yield* Layer.build(
+            layerTaskFoldersWithGit({
+              workspaceRoot: repo,
+              trackedFolders: [
+                { name: "api", path: apiFolder },
+                { name: "web", path: webFolder },
+              ],
+              thread: null,
+            }).pipe(
+              Layer.provide(
+                Layer.fresh(GitVcsDriver.layer).pipe(
+                  Layer.provide(Layer.succeed(FileSystem.FileSystem, hookedFs)),
+                  Layer.provide(NodeServices.layer),
+                ),
+              ),
+              Layer.provide(NodeCrypto.layer),
+              Layer.provide(Layer.succeed(FileSystem.FileSystem, hookedFs)),
+            ),
+          );
+          const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+          const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+          const { taskFolder } = yield* taskFolders.create({
+            plan: plan!,
+            branch: "task-mid-measure",
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+          });
+          const trackedCheckout = taskFolder.repositories.find(
+            (r) => r.name === "api",
+          )!.worktreePath;
+          const webCheckout = taskFolder.repositories.find((r) => r.name === "web")!.worktreePath;
+          measuredCheckout = yield* fs.realPath(trackedCheckout);
+          projectCheckoutPath = webCheckout;
+          const webAdminDir = (yield* command(webCheckout, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
+          projectAdminModules = `${webAdminDir}/modules`;
+
+          setTaskFolders(taskFolders);
+          setThreads([
+            shell({
+              branch: "task-mid-measure",
+              worktreePath: taskFolder.projectPath,
+              status: "completed",
+              createdAt: at(-3 * DAY_MS),
+              latestRunCompletedAt: at(-2 * DAY_MS),
+              updatedAt: at(-2 * DAY_MS),
+            }),
+          ]);
+
+          const report = yield* service.runNow;
+          expect(injected).toBe(true);
+          expect(projectModulesChecks).toBeGreaterThanOrEqual(2);
+          expect(injectedBeforeDelete).toBe(true);
+          const keptTracked = report.entries.find((entry) => entry.path === trackedCheckout);
+          expect(keptTracked?.outcome).toBe("kept");
+          expect(keptTracked?.reason).toContain("_work/");
+          expect(yield* fs.readFileString(`${trackedCheckout}/_work/results.jsonl`)).toBe(
+            '{"ok":true}\n',
+          );
+          const keptWeb = report.entries.find((entry) => entry.path === webCheckout);
+          expect(keptWeb?.outcome).toBe("kept");
+          expect(keptWeb?.reason).toContain(".env.late");
+          expect(yield* fs.readFileString(`${webCheckout}/.env.late`)).toBe("LATE=1\n");
+          const wake = dispatchedCommands.find(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
+          );
+          expect(wake?.type).toBe("message.dispatch");
+          if (wake?.type === "message.dispatch") {
+            expect(wake.text).toContain("_work/");
+            expect(wake.text).toContain(".env.late");
+          }
+        }),
+      ),
+  );
+
+  it.live(
+    "keeps an ordinary worktree when a non-regenerable ignored file is written during submodule inspection or right before deletion",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          let targetWorktree: string | undefined;
+          let secondWorktreePath: string | undefined;
+          let targetAdminModules: string | undefined;
+          let gitmodulesChecks = 0;
+          let modulesChecks = 0;
+          let injectedDuringSubmodule = false;
+          let injectedBeforeDelete = false;
+          const { service, fs, repo, worktree, command, setThreads, dispatchedCommands } =
+            yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeKeepWhen: "any-local-files",
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeAfterDays: 1,
+              worktreeSettledAfterDays: null,
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...baseFs,
+                exists: (filePath) =>
+                  Effect.gen(function* () {
+                    if (
+                      targetWorktree !== undefined &&
+                      filePath === `${targetWorktree}/.gitmodules`
+                    ) {
+                      gitmodulesChecks += 1;
+                      // 1st check is inside measureWorktree; 2nd check is inside submoduleRemoval.
+                      if (!injectedDuringSubmodule && gitmodulesChecks === 2) {
+                        injectedDuringSubmodule = true;
+                        yield* baseFs.writeFileString(`${targetWorktree}/.env`, "SECRET=1\n");
+                      }
+                    }
+                    if (
+                      targetAdminModules !== undefined &&
+                      secondWorktreePath !== undefined &&
+                      filePath === targetAdminModules
+                    ) {
+                      modulesChecks += 1;
+                      // 1st check is submoduleRemoval; 2nd is inside removeLinkedWorktree.
+                      if (!injectedBeforeDelete && modulesChecks === 2) {
+                        injectedBeforeDelete = true;
+                        yield* baseFs.writeFileString(
+                          `${secondWorktreePath}/.env.late`,
+                          "LATE=1\n",
+                        );
+                      }
+                    }
+                    return yield* baseFs.exists(filePath);
+                  }),
+              }),
+            );
+
+          const secondWorktree = `${worktree}-before-delete`;
+          yield* command(repo, [
+            "worktree",
+            "add",
+            "-b",
+            "feature-before-delete",
+            secondWorktree,
+            "main",
+          ]);
+          const secondAdminDir = (yield* command(secondWorktree, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
+          targetWorktree = worktree;
+          secondWorktreePath = secondWorktree;
+          targetAdminModules = `${secondAdminDir}/modules`;
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, ".env\n.env.late\n");
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          setThreads([
+            shell({
+              branch: "feature",
+              worktreePath: worktree,
+              status: "completed",
+              createdAt: at(-3 * DAY_MS),
+              latestRunCompletedAt: at(-2 * DAY_MS),
+              updatedAt: at(-2 * DAY_MS),
+            }),
+            shell({
+              id: ThreadId.make("thread-2"),
+              branch: "feature-before-delete",
+              worktreePath: secondWorktree,
+              status: "completed",
+              createdAt: at(-3 * DAY_MS),
+              latestRunCompletedAt: at(-2 * DAY_MS),
+              updatedAt: at(-2 * DAY_MS),
+            }),
+          ]);
+
+          // Single sweep exercises both:
+          // - thread-1: .env written during submoduleRemoval (2nd .gitmodules check)
+          // - thread-2: .env.late written inside removeLinkedWorktree (2nd adminDir/modules check)
+          const report = yield* service.runNow;
+          expect(gitmodulesChecks).toBeGreaterThanOrEqual(2);
+          expect(injectedDuringSubmodule).toBe(true);
+          expect(modulesChecks).toBeGreaterThanOrEqual(2);
+          expect(injectedBeforeDelete).toBe(true);
+
+          const keptFirst = report.entries.find((entry) => entry.path === worktree);
+          expect(keptFirst?.outcome).toBe("kept");
+          expect(keptFirst?.reason).toContain(".env");
+          expect(yield* fs.readFileString(`${worktree}/.env`)).toBe("SECRET=1\n");
+          const firstWake = dispatchedCommands.find(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
+          );
+          expect(firstWake?.type).toBe("message.dispatch");
+          if (firstWake?.type === "message.dispatch") {
+            expect(firstWake.text).toContain(".env");
+          }
+
+          const keptSecond = report.entries.find((entry) => entry.path === secondWorktree);
+          expect(keptSecond?.outcome).toBe("kept");
+          expect(keptSecond?.reason).toContain(".env.late");
+          expect(yield* fs.readFileString(`${secondWorktree}/.env.late`)).toBe("LATE=1\n");
+          const secondWake = dispatchedCommands.find(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-2",
+          );
+          expect(secondWake?.type).toBe("message.dispatch");
+          if (secondWake?.type === "message.dispatch") {
+            expect(secondWake.text).toContain(".env.late");
+          }
+        }),
+      ),
+  );
+
+  it.live(
+    "ignores core.worktree redirection, catches late submodule writes in beforeDelete, and never wipes late root files on rmdir",
+    () =>
+      Effect.gen(function* () {
+        // 1) core.worktree pointing to another clean directory must not hide .env in the worktree.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const decoy = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+              prefix: "cleanup-decoy-",
+            });
+            const {
+              service,
+              fs,
+              repo,
+              worktree,
+              command,
+              setSettings,
+              setThreads,
+              dispatchedCommands,
+            } = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeKeepWhen: "any-local-files",
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeAfterDays: 1,
+              worktreeSettledAfterDays: null,
+            });
+            yield* fs.writeFileString(`${repo}/.git/info/exclude`, ".env\n");
+            yield* fs.writeFileString(`${worktree}/.env`, "CORE_WORKTREE_SECRET=1\n");
+            yield* command(repo, ["merge", "--ff-only", "feature"]);
+            yield* command(repo, ["config", "extensions.worktreeConfig", "true"]);
+            yield* command(worktree, ["config", "--worktree", "core.worktree", decoy]);
+            setThreads([
+              shell({
+                branch: "feature",
+                worktreePath: worktree,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const report = yield* service.runNow;
+            const entry = report.entries.find((e) => e.path === worktree);
+            expect(entry?.outcome).toBe("kept");
+            expect(entry?.reason).toContain(".env");
+            expect(yield* fs.readFileString(`${worktree}/.env`)).toBe("CORE_WORKTREE_SECRET=1\n");
+            const wake = dispatchedCommands.find(
+              (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
+            );
+            expect(wake?.type).toBe("message.dispatch");
+
+            // Also verify tracked-changes mode binds git clean to the worktree and never wipes decoy.
+            yield* fs.writeFileString(`${decoy}/unrelated.txt`, "keep me\n");
+            setSettings({
+              storageCleanup: {
+                ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+                worktreeKeepWhen: "tracked-changes",
+                worktreeOnMerge: true,
+                worktreeOnDelete: true,
+                worktreeAfterDays: 1,
+                worktreeSettledAfterDays: null,
+              },
+            });
+            const cleaned = yield* service.runNow;
+            expect(cleaned.entries.find((e) => e.path === worktree)?.outcome).toBe("removed");
+            expect(yield* fs.readFileString(`${decoy}/unrelated.txt`)).toBe("keep me\n");
+          }),
+        );
+
+        // 2) Populated submodule file written after first submoduleRemoval and before beforeDelete.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const baseFs = yield* FileSystem.FileSystem;
+            let subPath: string | undefined;
+            let worktreeLockFile: string | undefined;
+            let injectedSub = false;
+            const hookedFs: FileSystem.FileSystem = {
+              ...baseFs,
+              stat: (filePath) =>
+                Effect.gen(function* () {
+                  if (
+                    !injectedSub &&
+                    subPath !== undefined &&
+                    worktreeLockFile !== undefined &&
+                    filePath === worktreeLockFile
+                  ) {
+                    // Runs inside removeLinkedWorktree (after first submoduleRemoval, before beforeDelete).
+                    injectedSub = true;
+                    yield* baseFs.writeFileString(`${subPath}/.env`, "SUB_LATE=1\n");
+                  }
+                  return yield* baseFs.stat(filePath);
+                }),
+            };
+            const { service, fs, worktree, submodule, command, setThreads, dispatchedCommands } =
+              yield* submoduleCleanupFixture().pipe(
+                Effect.provideService(FileSystem.FileSystem, hookedFs),
+              );
+            const subGitDir = (yield* command(submodule, [
+              "rev-parse",
+              "--absolute-git-dir",
+            ])).stdout.trim();
+            const worktreeAdminDir = (yield* command(worktree, [
+              "rev-parse",
+              "--absolute-git-dir",
+            ])).stdout.trim();
+            yield* fs.writeFileString(`${subGitDir}/info/exclude`, ".env\n");
+            subPath = submodule;
+            worktreeLockFile = `${worktreeAdminDir}/locked`;
+            setThreads([
+              shell({
+                branch: "feature",
+                worktreePath: worktree,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const report = yield* service.runNow;
+            expect(injectedSub).toBe(true);
+            const entry = report.entries.find((e) => e.path === worktree);
+            expect(entry?.outcome).toBe("kept");
+            expect(entry?.reason).toContain(".env");
+            expect(yield* fs.readFileString(`${submodule}/.env`)).toBe("SUB_LATE=1\n");
+            const wake = dispatchedCommands.find(
+              (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
+            );
+            expect(wake?.type).toBe("message.dispatch");
+            if (wake?.type === "message.dispatch") {
+              expect(wake.text).toContain("module/.env");
+            }
+          }),
+        );
+
+        // 3) Root file written after removeLinkedWorktree enumerates entries, right before .git removal.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const baseFs = yield* FileSystem.FileSystem;
+            let targetWorktree: string | undefined;
+            let targetGitFile: string | undefined;
+            let injectedBeforeGitRemove = false;
+            const hookedFs: FileSystem.FileSystem = {
+              ...baseFs,
+              remove: (filePath, options) =>
+                Effect.gen(function* () {
+                  if (
+                    !injectedBeforeGitRemove &&
+                    targetWorktree !== undefined &&
+                    targetGitFile !== undefined &&
+                    filePath === targetGitFile
+                  ) {
+                    injectedBeforeGitRemove = true;
+                    yield* baseFs.writeFileString(`${targetWorktree}/.env`, "RACE_ROOT=1\n");
+                  }
+                  return yield* baseFs.remove(filePath, options);
+                }),
+            };
+            const { service, fs, repo, worktree, command, setThreads } = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeKeepWhen: "any-local-files",
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeAfterDays: 1,
+              worktreeSettledAfterDays: null,
+            }).pipe(Effect.provideService(FileSystem.FileSystem, hookedFs));
+            yield* fs.writeFileString(`${repo}/.git/info/exclude`, ".env\n");
+            yield* command(repo, ["merge", "--ff-only", "feature"]);
+            targetWorktree = worktree;
+            targetGitFile = `${worktree}/.git`;
+            setThreads([
+              shell({
+                branch: "feature",
+                worktreePath: worktree,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const report = yield* service.runNow;
+            expect(injectedBeforeGitRemove).toBe(true);
+            const entry = report.entries.find((e) => e.path === worktree);
+            expect(entry?.outcome).not.toBe("removed");
+            expect(yield* fs.readFileString(`${worktree}/.env`)).toBe("RACE_ROOT=1\n");
+            expect(yield* fs.exists(`${worktree}/.git`)).toBe(true);
+          }),
+        );
+
+        // 4) Deinitialized submodule whose name ("engine") differs from its path ("vendor/lib")
+        //    with only ignored build/ output must resolve modules/engine and be removed.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const { service, fs, repo, worktree, command, setThreads, dispatchedCommands } =
+              yield* cleanupFixture({
+                ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+                worktreeKeepWhen: "any-local-files",
+                worktreeOnMerge: true,
+                worktreeOnDelete: true,
+                worktreeAfterDays: 1,
+                worktreeSettledAfterDays: null,
+              });
+            const subOrigin = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-sub-named-" });
+            yield* command(subOrigin, ["init", "-b", "main"]);
+            yield* command(subOrigin, ["config", "user.email", "cleanup@example.test"]);
+            yield* command(subOrigin, ["config", "user.name", "Cleanup test"]);
+            yield* fs.writeFileString(`${subOrigin}/.gitignore`, "build/\n");
+            yield* fs.writeFileString(`${subOrigin}/lib.txt`, "v1\n");
+            yield* command(subOrigin, ["add", "."]);
+            yield* command(subOrigin, ["commit", "-m", "initial"]);
+
+            yield* command(worktree, [
+              "-c",
+              "protocol.file.allow=always",
+              "submodule",
+              "add",
+              "--name",
+              "engine",
+              subOrigin,
+              "vendor/lib",
+            ]);
+            yield* command(worktree, ["commit", "-am", "add named submodule"]);
+            yield* command(repo, ["merge", "--ff-only", "feature"]);
+            yield* command(worktree, ["submodule", "deinit", "-f", "vendor/lib"]);
+            yield* fs.makeDirectory(`${worktree}/vendor/lib/build`, { recursive: true });
+            yield* fs.writeFileString(`${worktree}/vendor/lib/build/out.js`, "compiled\n");
+
+            setThreads([
+              shell({
+                branch: "feature",
+                worktreePath: worktree,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const report = yield* service.runNow;
+            expect(report.entries.find((e) => e.path === worktree)?.outcome).toBe("removed");
+            expect(yield* fs.exists(worktree)).toBe(false);
+            expect(dispatchedCommands).toHaveLength(0);
+          }),
+        );
+
+        // 5) When .gitmodules renames a deinitialized submodule and modules/<newName> is absent,
+        //    do not fall back to a stale modules/<path> repo's info/exclude rules.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const { service, fs, repo, worktree, command, setThreads } = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeKeepWhen: "any-local-files",
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeAfterDays: 1,
+              worktreeSettledAfterDays: null,
+            });
+            const subOrigin = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-sub-stale-" });
+            yield* command(subOrigin, ["init", "-b", "main"]);
+            yield* command(subOrigin, ["config", "user.email", "cleanup@example.test"]);
+            yield* command(subOrigin, ["config", "user.name", "Cleanup test"]);
+            yield* fs.writeFileString(`${subOrigin}/lib.txt`, "v1\n");
+            yield* command(subOrigin, ["add", "."]);
+            yield* command(subOrigin, ["commit", "-m", "initial"]);
+
+            yield* command(worktree, [
+              "-c",
+              "protocol.file.allow=always",
+              "submodule",
+              "add",
+              subOrigin,
+              "vendor/lib",
+            ]);
+            const adminDir = (yield* command(worktree, [
+              "rev-parse",
+              "--absolute-git-dir",
+            ])).stdout.trim();
+            yield* fs.writeFileString(`${adminDir}/modules/vendor/lib/info/exclude`, "build/\n");
+            yield* command(worktree, ["commit", "-am", "add submodule"]);
+            yield* command(worktree, ["submodule", "deinit", "-f", "vendor/lib"]);
+            // Rename submodule in .gitmodules without moving modules/vendor/lib -> modules/engine.
+            yield* fs.writeFileString(
+              `${worktree}/.gitmodules`,
+              `[submodule "engine"]\n\tpath = vendor/lib\n\turl = ${subOrigin}\n`,
+            );
+            yield* command(worktree, ["commit", "-am", "rename submodule in .gitmodules"]);
+            yield* command(repo, ["merge", "--ff-only", "feature"]);
+            yield* fs.makeDirectory(`${worktree}/vendor/lib/build`, { recursive: true });
+            yield* fs.writeFileString(`${worktree}/vendor/lib/build/out.js`, "not ignored\n");
+
+            setThreads([
+              shell({
+                branch: "feature",
+                worktreePath: worktree,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const report = yield* service.runNow;
+            expect(report.entries.find((e) => e.path === worktree)?.outcome).toBe("kept");
+            expect(yield* fs.readFileString(`${worktree}/vendor/lib/build/out.js`)).toBe(
+              "not ignored\n",
+            );
+          }),
+        );
+      }),
   );
 });

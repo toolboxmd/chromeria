@@ -342,6 +342,11 @@ export function planScopedSettingsPatch(
                           mode: "custom",
                           rules: {
                             ...resolveWorktreeCleanup(settings, projectId),
+                            // Persist only project-specific additions; machine patterns union at read time.
+                            regenerableIgnoredPaths:
+                              current.worktreeCleanup?.mode === "custom"
+                                ? current.worktreeCleanup.rules.regenerableIgnoredPaths
+                                : [],
                             ...serverPatch.worktreeCleanup.rules,
                           },
                         }
