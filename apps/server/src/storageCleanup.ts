@@ -1174,10 +1174,12 @@ const make = Effect.gen(function* () {
       const admin = yield* inspect(["rev-parse", "--absolute-git-dir"]);
       if (admin.stdoutTruncated || admin.stderrTruncated)
         return { force: false, reason: "submodule inspection exceeded the limit" };
-      const modules = path.join(admin.stdout.replace(/\n$/, ""), "modules");
+      const adminDir = admin.stdout.replace(/\n$/, "");
+      const modules = path.join(adminDir, "modules");
       const stored = yield* fs.exists(modules);
       const hasGitmodules = yield* fs.exists(path.join(cwd, ".gitmodules"));
       let paths: string[] = [];
+      const repoGitDirs = new Map<string, string>();
       if (stored || hasGitmodules) {
         const populated = yield* inspect([
           "submodule",
@@ -1194,7 +1196,9 @@ const make = Effect.gen(function* () {
           const directory = yield* inspect(["-C", submodule, "rev-parse", "--absolute-git-dir"]);
           if (directory.stdoutTruncated || directory.stderrTruncated)
             return { force: false, reason: "submodule inspection exceeded the limit" };
-          pending.push(directory.stdout.replace(/\n$/, ""));
+          const subGitDir = directory.stdout.replace(/\n$/, "");
+          repoGitDirs.set(submodule, subGitDir);
+          pending.push(subGitDir);
         }
         const visited = new Set<string>();
         while (pending.length > 0) {
@@ -1257,9 +1261,14 @@ const make = Effect.gen(function* () {
       const force = stored || paths.length > 0;
       if (rules.worktreeKeepWhen !== "tracked-changes") {
         const root = rootForRel;
+        repoGitDirs.set(root, adminDir);
         // Git status and foreach omit files inside uninitialized or deinitialized gitlink directories.
         const populatedPaths = new Set(paths.map(pathKey));
-        const unchecked: Array<{ subRoot: string; target: string }> = [];
+        const unchecked: Array<{
+          subRoot: string;
+          target: string;
+          storedGitDir: string | null;
+        }> = [];
         for (const repository of [root, ...paths]) {
           const index = yield* inspect(
             ["-C", repository, "ls-files", "--stage", "-z"],
@@ -1267,6 +1276,7 @@ const make = Effect.gen(function* () {
           );
           if (index.stdoutTruncated || index.stderrTruncated)
             return { force: false, reason: "submodule inspection exceeded the limit" };
+          const parentGitDir = repoGitDirs.get(repository) ?? null;
           for (const entry of index.stdout.split("\0")) {
             if (!entry.startsWith("160000 ")) continue;
             const relEntry = entry.slice(entry.indexOf("\t") + 1);
@@ -1274,8 +1284,15 @@ const make = Effect.gen(function* () {
             const submodule = path.resolve(repository, relEntry);
             if (!inside(root, submodule))
               return { force: false, reason: "submodules could not be inspected" };
-            if (!populatedPaths.has(pathKey(submodule)) && (yield* fs.exists(submodule)))
-              unchecked.push({ subRoot: submodule, target: submodule });
+            if (!populatedPaths.has(pathKey(submodule)) && (yield* fs.exists(submodule))) {
+              const candidateGitDir =
+                parentGitDir !== null ? path.join(parentGitDir, "modules", relEntry) : null;
+              const storedGitDir =
+                candidateGitDir !== null && (yield* fs.exists(path.join(candidateGitDir, "HEAD")))
+                  ? candidateGitDir
+                  : null;
+              unchecked.push({ subRoot: submodule, target: submodule, storedGitDir });
+            }
           }
         }
         const compiledRegenerable =
@@ -1285,40 +1302,102 @@ const make = Effect.gen(function* () {
         let inspected = unchecked.length;
         const deinitPaths: string[] = [];
         let foundDeinitFile = false;
-        while (unchecked.length > 0) {
-          if (inspected > 10_000)
-            return { force: false, reason: "submodule inspection exceeded the limit" };
-          const { subRoot, target } = unchecked.pop()!;
-          const relInSub = path.relative(subRoot, target).split(path.sep).join("/");
-          const relFromRoot = path.relative(root, target).split(path.sep).join("/");
-          const isDir =
-            (yield* fs.realPath(target)) === path.resolve(target) &&
-            (yield* fs.stat(target)).type === "Directory";
-          if (!isDir) {
-            if (
-              compiledRegenerable !== null &&
-              relInSub !== "" &&
-              matchesCompiledRegenerablePath(relFromRoot, compiledRegenerable)
+        const limitExceeded = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const excludesFiles = new Map<string, string | null>();
+            const isIgnoredInStoredSubmodule = Effect.fnUntraced(function* (
+              storedGitDir: string | null,
+              subRoot: string,
+              relInSub: string,
             ) {
-              continue;
+              if (storedGitDir === null) return false;
+              let excludesFile = excludesFiles.get(storedGitDir);
+              if (excludesFile === undefined) {
+                const headIgnore = yield* git
+                  .execute({
+                    operation: "StorageCleanup.submoduleHeadGitignore",
+                    cwd: subRoot,
+                    args: ["--git-dir", storedGitDir, "show", "HEAD:.gitignore"],
+                    allowNonZeroExit: true,
+                    maxOutputBytes: 256 * 1024,
+                  })
+                  .pipe(
+                    Effect.orElseSucceed(() => ({
+                      exitCode: 1,
+                      stdout: "",
+                      stdoutTruncated: true,
+                    })),
+                  );
+                if (headIgnore.exitCode === 0 && !headIgnore.stdoutTruncated) {
+                  const tempFile = yield* fs.makeTempFileScoped({ prefix: "cleanup-sm-ignore-" });
+                  yield* fs.writeFileString(tempFile, headIgnore.stdout);
+                  excludesFile = tempFile;
+                } else {
+                  excludesFile = null;
+                }
+                excludesFiles.set(storedGitDir, excludesFile);
+              }
+              const check = yield* git
+                .execute({
+                  operation: "StorageCleanup.submoduleCheckIgnore",
+                  cwd: subRoot,
+                  args: [
+                    ...(excludesFile !== null ? ["-c", `core.excludesFile=${excludesFile}`] : []),
+                    "--git-dir",
+                    storedGitDir,
+                    "--work-tree",
+                    subRoot,
+                    "check-ignore",
+                    "--no-index",
+                    "--",
+                    relInSub,
+                  ],
+                  allowNonZeroExit: true,
+                })
+                .pipe(Effect.orElseSucceed(() => ({ exitCode: 1 })));
+              return check.exitCode === 0;
+            });
+            while (unchecked.length > 0) {
+              if (inspected > 10_000) return true;
+              const { subRoot, target, storedGitDir } = unchecked.pop()!;
+              const relInSub = path.relative(subRoot, target).split(path.sep).join("/");
+              const relFromRoot = path.relative(root, target).split(path.sep).join("/");
+              const isDir =
+                (yield* fs.realPath(target)) === path.resolve(target) &&
+                (yield* fs.stat(target)).type === "Directory";
+              if (!isDir) {
+                if (
+                  compiledRegenerable !== null &&
+                  relInSub !== "" &&
+                  matchesCompiledRegenerablePath(relFromRoot, compiledRegenerable) &&
+                  (yield* isIgnoredInStoredSubmodule(storedGitDir, subRoot, relInSub))
+                ) {
+                  continue;
+                }
+                foundDeinitFile = true;
+                if (relFromRoot) deinitPaths.push(relFromRoot);
+                continue;
+              }
+              if (relInSub !== "") {
+                if (
+                  compiledRegenerable !== null
+                    ? matchesCompiledRegenerablePath(`${relFromRoot}/`, compiledRegenerable) &&
+                      (yield* isIgnoredInStoredSubmodule(storedGitDir, subRoot, `${relInSub}/`))
+                    : path.basename(target) === "node_modules"
+                ) {
+                  continue;
+                }
+              }
+              const names = yield* fs.readDirectory(target);
+              inspected += names.length;
+              for (const name of names)
+                unchecked.push({ subRoot, target: path.join(target, name), storedGitDir });
             }
-            foundDeinitFile = true;
-            if (relFromRoot) deinitPaths.push(relFromRoot);
-            continue;
-          }
-          if (relInSub !== "") {
-            if (
-              compiledRegenerable !== null
-                ? matchesCompiledRegenerablePath(`${relFromRoot}/`, compiledRegenerable)
-                : path.basename(target) === "node_modules"
-            ) {
-              continue;
-            }
-          }
-          const names = yield* fs.readDirectory(target);
-          inspected += names.length;
-          for (const name of names) unchecked.push({ subRoot, target: path.join(target, name) });
-        }
+            return false;
+          }),
+        );
+        if (limitExceeded)
+          return { force: false, reason: "submodule inspection exceeded the limit" };
         if (foundDeinitFile) {
           deinitPaths.sort();
           if (firstSubReason === null) {
@@ -1359,6 +1438,7 @@ const make = Effect.gen(function* () {
     checkoutPath: string,
     rules: WorktreeCleanupRules,
     parent: {
+      readonly reason: string;
       readonly paths: readonly string[];
       readonly complete: boolean;
       readonly statusDigest: string;
@@ -1378,7 +1458,14 @@ const make = Effect.gen(function* () {
       .update("\0")
       .update(submodules.unsaved.statusDigest)
       .digest("hex");
+    const extraSubPaths = subPaths.filter((item) => !parent.paths.includes(item));
+    const shownSub = extraSubPaths.slice(0, 3);
+    const reason =
+      shownSub.length > 0
+        ? `${parent.reason} and submodule files (${shownSub.join(", ")}${extraSubPaths.length > shownSub.length ? `, +${extraSubPaths.length - shownSub.length} more` : ""})`
+        : parent.reason;
     return {
+      reason,
       paths: mergedPaths,
       complete: parent.complete && submodules.unsaved.complete,
       statusDigest: mergedDigest,
@@ -1633,7 +1720,7 @@ const make = Effect.gen(function* () {
             localChanges,
             nestedCheckouts,
           );
-          return { keep: localChanges.reason, force: false, bytes: null, unsaved: merged };
+          return { keep: merged.reason, force: false, bytes: null, unsaved: merged };
         }
         const unshipped = yield* unshippedReason;
         if (unshipped !== null)
@@ -2612,7 +2699,7 @@ const make = Effect.gen(function* () {
             paths: merged.paths,
             complete: merged.complete,
           });
-          return keep(changes.reason);
+          return keep(merged.reason);
         }
         const blocked = yield* blockedSinceCheck();
         if (blocked !== null) return keep(blocked);
@@ -2653,7 +2740,7 @@ const make = Effect.gen(function* () {
                 paths: merged.paths,
                 complete: merged.complete,
               });
-              return keep(finalChanges.reason);
+              return keep(merged.reason);
             }
             if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
             const submodules = yield* submoduleRemoval(worktreePath, settings);

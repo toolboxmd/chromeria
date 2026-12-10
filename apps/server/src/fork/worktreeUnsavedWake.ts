@@ -165,7 +165,14 @@ const computeUnsavedFilesFingerprint = Effect.fn("WorktreeUnsavedWake.fingerprin
     }
     if (stat.isSymbolicLink()) {
       count++;
-      hash.update(`symlink\0${normalizedRel}\0${stat.mtimeMs}\n`);
+      let linkTarget: string;
+      try {
+        linkTarget = await NodeFSP.readlink(fullPath);
+      } catch {
+        complete = false;
+        return;
+      }
+      hash.update(`symlink\0${normalizedRel}\0${linkTarget}\0${stat.mtimeMs}\0${stat.ctimeMs}\n`);
       return;
     }
     if (stat.isDirectory()) {

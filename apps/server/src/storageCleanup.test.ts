@@ -3685,6 +3685,19 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         yield* TestClock.adjust("24 hours");
         yield* service.runNow;
         expect(dispatchedCommands).toHaveLength(wakesBefore);
+
+        // Retargeting an ignored symlink with preserved mtime must also suppress a re-wake.
+        yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n.env\n");
+        const envLink = `${worktree}/.env`;
+        yield* fs.symlink("config-a", envLink);
+        yield* TestClock.adjust("24 hours");
+        yield* service.runNow;
+        const wakesBeforeRetarget = dispatchedCommands.length;
+        yield* fs.remove(envLink);
+        yield* fs.symlink("config-b", envLink);
+        yield* TestClock.adjust("24 hours");
+        yield* service.runNow;
+        expect(dispatchedCommands).toHaveLength(wakesBeforeRetarget);
       }),
     ),
   );
@@ -3882,13 +3895,44 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
             setThreads,
             dispatchedCommands,
           } = yield* submoduleCleanupFixture();
-          // Deinitialize nested child and leave only regenerable dist/output inside it.
+          // Deinitialize nested child with dist/ git-ignored and leave only dist/output inside it.
+          const childGitDir = (yield* command(child, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
+          yield* fs.writeFileString(`${childGitDir}/info/exclude`, "dist/\n");
           yield* command(submodule, ["submodule", "deinit", "child"]);
           yield* fs.makeDirectory(`${child}/dist`, { recursive: true });
           yield* fs.writeFileString(`${child}/dist/output`, "built artifact\n");
 
-          // Create a second worktree whose submodule has never been initialized (with .gitmodules).
+          // Create a worktree with a deinitialized submodule containing an UNTRACKED build/design.md
+          // (not git-ignored); cleanup must keep it even though build/ is in the regenerable list.
           yield* command(repo, ["merge", "--ff-only", "feature"]);
+          const deinitUntrackedWorktree = `${worktree}-deinit-untracked`;
+          yield* command(repo, [
+            "worktree",
+            "add",
+            "-b",
+            "deinit-untracked",
+            deinitUntrackedWorktree,
+            "main",
+          ]);
+          yield* command(deinitUntrackedWorktree, [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "module",
+          ]);
+          yield* command(deinitUntrackedWorktree, ["submodule", "deinit", "module"]);
+          yield* fs.makeDirectory(`${deinitUntrackedWorktree}/module/build`, { recursive: true });
+          yield* fs.writeFileString(
+            `${deinitUntrackedWorktree}/module/build/design.md`,
+            "untracked design\n",
+          );
+
+          // Create a second worktree whose submodule has never been initialized (with .gitmodules).
           const uninitWorktree = `${worktree}-uninit`;
           yield* command(repo, ["worktree", "add", "-b", "uninit-sub", uninitWorktree, "main"]);
           yield* fs.writeFileString(`${uninitWorktree}/module/.env`, "only copy\n");
@@ -3934,6 +3978,11 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           setThreads([
             shell({ branch: "feature", worktreePath: worktree }),
             shell({
+              id: ThreadId.make("t-deinit-untracked"),
+              branch: "deinit-untracked",
+              worktreePath: deinitUntrackedWorktree,
+            }),
+            shell({
               id: ThreadId.make("t-uninit"),
               branch: "uninit-sub",
               worktreePath: uninitWorktree,
@@ -3951,10 +4000,20 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           ]);
 
           const report = yield* service.runNow;
-          // Worktree with only regenerable dist/output inside deinitialized submodule is removed.
+          // Worktree with only git-ignored regenerable dist/output inside deinitialized submodule is removed.
           expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
             outcome: "removed",
           });
+          // Worktree with untracked build/design.md inside deinitialized submodule is kept intact.
+          expect(
+            report.entries.find((entry) => entry.path === deinitUntrackedWorktree),
+          ).toMatchObject({
+            outcome: "kept",
+            reason: "Submodule has local files (module/build/design.md)",
+          });
+          expect(
+            yield* fs.readFileString(`${deinitUntrackedWorktree}/module/build/design.md`),
+          ).toBe("untracked design\n");
           // Worktree with local file inside never-initialized submodule is kept and names the path.
           expect(report.entries.find((entry) => entry.path === uninitWorktree)).toMatchObject({
             outcome: "kept",
@@ -4019,6 +4078,7 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           const combinedEntry = combinedReport.entries.find((entry) => entry.path === worktree);
           expect(combinedEntry?.outcome).toBe("kept");
           expect(combinedEntry?.reason).toContain(".env");
+          expect(combinedEntry?.reason).toContain("module/generated/");
         }),
       ),
   );
