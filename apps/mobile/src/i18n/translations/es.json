@@ -7927,6 +7927,8 @@
   "93648cc5856da9f4": "te necesita",
   "16c033c5dacc151a": [["running"], " de ", ["total"], " en curso"],
   "c330893fdf28e9a1": [["title"], " falló"],
+  "edb3fca751c4b0dc": [["title"], " falló, +", ["count"], " más"],
+  "15745f6405c0a72f": [["title"], ", +", ["count"], " más"],
   "ced6b5dc74e91b82": "El relay devolvió el estado de otro entorno.",
   "283d4534fc9560c4": "El relay devolvió el estado de otro endpoint de entorno.",
   "5363258747067212": "El relay devolvió un descriptor de otro entorno.",

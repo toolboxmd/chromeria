@@ -3229,6 +3229,8 @@
   "93648cc5856da9f4": "precisa de você",
   "16c033c5dacc151a": [["running"], " de ", ["total"], " em execução"],
   "c330893fdf28e9a1": [["title"], " falhou"],
+  "edb3fca751c4b0dc": [["title"], " falhou, +", ["count"], " mais"],
+  "15745f6405c0a72f": [["title"], ", +", ["count"], " mais"],
   "ced6b5dc74e91b82": "O relay retornou o status de outro ambiente.",
   "283d4534fc9560c4": "O relay retornou o status de outro endpoint de ambiente.",
   "5363258747067212": "O relay retornou um descritor de outro ambiente.",

@@ -132,22 +132,19 @@ it("reveals Reply and time beside his messages on hover without reserving vertic
   await using screen = await render(
     <MessagesTimeline
       presentation="promachos"
-      promachosFailures={{
-        reportedItemIds: new Set(),
-        lines: [
-          {
-            key: "task-1:2026-03-17T19:12:28.000Z",
-            failedAt: "2026-03-17T19:12:28.000Z",
-            notice: {
-              label:
-                "Fix Promachos vertical spacing and very long delegated task title that must truncate inside the chat column failed",
-              tone: "failed",
-              alert: true,
-              target: { subagentId: NodeId.make("task-1"), threadId: childThreadId },
-            },
+      promachosFailures={[
+        {
+          key: "task-1:2026-03-17T19:12:28.000Z",
+          failedAt: "2026-03-17T19:12:28.000Z",
+          notice: {
+            label:
+              "Fix Promachos vertical spacing and very long delegated task title that must truncate inside the chat column failed",
+            tone: "failed",
+            alert: true,
+            target: { subagentId: NodeId.make("task-1"), threadId: childThreadId },
           },
-        ],
-      }}
+        },
+      ]}
       timelineEntries={timelineEntries}
       onReplyToResponse={onReplyToResponse}
       isWorking={false}

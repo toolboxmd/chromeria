@@ -1,7 +1,7 @@
 import "~/index.css";
 
 import { type LegendListRef } from "@legendapp/list/react";
-import { promachosFailures, promachosJobs } from "@t3tools/client-runtime/promachos/jobs";
+import { promachosFailureNotices, promachosJobs } from "@t3tools/client-runtime/promachos/jobs";
 import {
   MessageId,
   NodeId,
@@ -228,7 +228,7 @@ it("shows a quiet Promachos chat with status lines, a red failure line and the n
   await using screen = await render(
     <MessagesTimeline
       presentation="promachos"
-      promachosFailures={promachosFailures(projection)}
+      promachosFailures={promachosFailureNotices(projection)}
       {...timelineProps(timelineEntries)}
     />,
     { container: promachosContainer },
@@ -246,8 +246,7 @@ it("shows a quiet Promachos chat with status lines, a red failure line and the n
     { tone: "completed", text: "Round 1 reviews are in", red: false },
     { tone: "neutral", text: "PR 42 needs the wording fix", red: false },
     { tone: "running", text: "Round 2 reviews started", red: false },
-    // The failed task's own row stays, red, until the Promachos reports it.
-    { tone: "failed", text: "Fix the flaky test", red: true },
+    { tone: "failed", text: "Fix the flaky test failed", red: true },
   ]);
   for (const hidden of [
     "Run group finished",

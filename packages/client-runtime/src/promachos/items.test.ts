@@ -275,6 +275,37 @@ describe("promachosTurnItemDisposition", () => {
   });
 });
 
+describe("question wakes in Promachos mode", () => {
+  // A remote child's user_input with responseType "message" reaches the parent only as this wake.
+  const wake = (fields: object): OrchestrationV2TurnItem =>
+    ({
+      ...base,
+      type: "notification",
+      source: { kind: "delegated_task", taskIds: [NodeId.make("task-1")] },
+      outcome: "updated",
+      summary: "Remote delegated task has a question",
+      ...fields,
+    }) as OrchestrationV2TurnItem;
+
+  it("keeps a question or approval wake visible, also from before `request` existed, and hides other wakes", () => {
+    const question = wake({ request: "question" });
+    expect(promachosTurnItemDisposition(question)).toBe("notice");
+    expect(promachosNoticeForTurnItem(question)).toEqual({
+      label: "Remote delegated task has a question",
+      tone: "warning",
+      target: { subagentId: NodeId.make("task-1") },
+    });
+    expect(promachosTurnItemDisposition(wake({}))).toBe("notice");
+    expect(
+      promachosTurnItemDisposition(wake({ summary: 'Delegated task "Fix CI" has a question' })),
+    ).toBe("notice");
+    expect(promachosTurnItemDisposition(wake({ summary: "Delegated task progress" }))).toBe("hide");
+    expect(
+      promachosTurnItemDisposition(wake({ outcome: "failed", summary: "Delegated task failed" })),
+    ).toBe("hide");
+  });
+});
+
 describe("promachosNoticeForTurnItem", () => {
   it("strips noisy delegated-task quotes and resolves a task target to its child thread", () => {
     expect(cleanPromachosNoticeLabel('Delegated task "Fix Promachos spacing" completed')).toBe(

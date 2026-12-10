@@ -57,8 +57,6 @@ function isStandaloneCardActivity(activity: ThreadFeedActivity): boolean {
 export function promachosFeedRows(
   rows: ReadonlyArray<ThreadFeedEntry>,
   failures: ReadonlyArray<PromachosFailureNotice> = [],
-  /** Failed rows the Promachos reported since, which leave the chat. */
-  reportedFailureItemIds: ReadonlySet<string> = new Set(),
 ): ThreadFeedEntry[] {
   const conversation: ThreadFeedEntry[] = [];
   let status: StatusRow | null = null;
@@ -123,9 +121,10 @@ export function promachosFeedRows(
           if (disposition === "keep") {
             push(row);
           } else if (disposition === "notice") {
-            const notice = reportedFailureItemIds.has(String(only.projectedItem.item.id))
-              ? null
-              : promachosNoticeForTurnItem(only.projectedItem.item, only.summary || undefined);
+            const notice = promachosNoticeForTurnItem(
+              only.projectedItem.item,
+              only.summary || undefined,
+            );
             if (notice !== null) {
               push(lineRow(row, PROMACHOS_NOTICE_ROW_PREFIX, notice.label, only.id, notice));
             }
@@ -165,12 +164,10 @@ export function promachosFeedRows(
               keptBatch.push(activity);
             }
           } else if (disposition === "notice") {
-            const notice = reportedFailureItemIds.has(String(activity.projectedItem.item.id))
-              ? null
-              : promachosNoticeForTurnItem(
-                  activity.projectedItem.item,
-                  activity.summary || undefined,
-                );
+            const notice = promachosNoticeForTurnItem(
+              activity.projectedItem.item,
+              activity.summary || undefined,
+            );
             if (notice !== null) {
               flushKept();
               push(lineRow(row, PROMACHOS_NOTICE_ROW_PREFIX, notice.label, activity.id, notice));

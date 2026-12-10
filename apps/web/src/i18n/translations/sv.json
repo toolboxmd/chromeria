@@ -3232,6 +3232,8 @@
   "93648cc5856da9f4": "behöver dig",
   "16c033c5dacc151a": [["running"], " av ", ["total"], " körs"],
   "c330893fdf28e9a1": [["title"], " misslyckades"],
+  "edb3fca751c4b0dc": [["title"], " misslyckades, +", ["count"], " till"],
+  "15745f6405c0a72f": [["title"], ", +", ["count"], " till"],
   "ced6b5dc74e91b82": "Reläet returnerade status för en annan miljö.",
   "283d4534fc9560c4": "Reläet returnerade status för en annan miljöslutpunkt.",
   "5363258747067212": "Reläet returnerade en beskrivning för en annan miljö.",

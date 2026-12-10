@@ -74,7 +74,7 @@ import { KeyboardAwareLegendList } from "@legendapp/list/keyboard";
 import { KeyboardController } from "react-native-keyboard-controller";
 import { useViewabilityAmount, type LegendListRef } from "@legendapp/list/react-native";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { promachosFailures } from "@t3tools/client-runtime/promachos/jobs";
+import { promachosFailureNotices } from "@t3tools/client-runtime/promachos/jobs";
 import type { HandoffEndpoints } from "@t3tools/client-runtime/handoff";
 import {
   IDLE_COMPACTING_LABELS,
@@ -3500,8 +3500,12 @@ function useThreadFeedPresentation(
     ),
     messages,
   );
-  const failures = promachosThread === null ? null : promachosFailures(promachosThread, messages);
-  return promachos ? promachosFeedRows(rows, failures?.lines, failures?.reportedItemIds) : rows;
+  return promachos
+    ? promachosFeedRows(
+        rows,
+        promachosThread === null ? [] : promachosFailureNotices(promachosThread, messages),
+      )
+    : rows;
 }
 
 type DisclosureLayout = {

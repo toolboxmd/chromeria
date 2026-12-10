@@ -83,6 +83,7 @@ export const reconcileDelegatedTaskQuestion = Effect.fnUntraced(function* <E>(
       text: `${situation} Read it with t3_pending_request_read using threadId ${task.childThreadId} and requestId ${request.id}. Answer it with t3_pending_request_respond when the answer follows from the task or the user's instructions; otherwise ask the user, then answer it. If it is no longer pending, it was answered or dismissed.`,
       notification: {
         source: { kind: "delegated_task", taskIds: [task.id], childThreadId: task.childThreadId },
+        request: "question",
         outcome: "updated",
         summary: `Delegated task${label === undefined ? "" : ` "${label}"`} has a question`,
       },
@@ -184,6 +185,7 @@ export const reconcileRemoteDelegatedTaskQuestions = Effect.fnUntraced(function*
       text: `Delegated task "${reportLabel(task.title?.trim() || task.prompt) ?? task.id}" (${task.id}), child ${request.threadId}, has a pending ${request.kind === "user_input" ? "question" : "approval"} in ${remote.label}.${request.detail === undefined ? "" : ` Request: ${request.detail}`} Use t3_pending_request_read with threadId ${task.threadId}, requestId ${request.requestId}, requestTarget ${targetText}, requestRoute ${routeText}. Answer with t3_pending_request_respond using the same qualified target and route, expectedRevision from the read, and one stable clientRequestId for that answer. It may already have been answered or dismissed.`,
       notification: {
         source: { kind: "delegated_task", taskIds: [task.id] },
+        request: request.kind === "user_input" ? "question" : "approval",
         outcome: "updated",
         summary:
           request.kind === "user_input"

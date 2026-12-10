@@ -49,7 +49,7 @@ import {
 } from "./promachos/PromachosChat";
 import { usePromachosPresentation } from "./promachos/promachosMode";
 import { promachosPicksModel } from "@t3tools/client-runtime/promachos/start";
-import { promachosFailures, promachosJobs } from "@t3tools/client-runtime/promachos/jobs";
+import { promachosFailureNotices, promachosJobs } from "@t3tools/client-runtime/promachos/jobs";
 import { ThreadFind, ThreadFindCanvas } from "./chat/ThreadFindProvider";
 import { closeThreadFind, openThreadFind, useThreadFindOpen } from "./chat/threadFindStore";
 import { THREAD_FIND_BAR_RESERVED_HEIGHT } from "./chat/ThreadFindBar";
@@ -4152,7 +4152,7 @@ export default function ChatView(props: ChatViewProps) {
                         presentation: "promachos" as const,
                         onInlineCardHost: promachosCardHost.timelineHostRef,
                         promachosFailures: serverProjection
-                          ? promachosFailures(serverProjection, messages)
+                          ? promachosFailureNotices(serverProjection, messages)
                           : undefined,
                       }
                     : {})}

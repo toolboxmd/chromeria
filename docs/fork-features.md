@@ -1847,6 +1847,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "docs/user/promachos-mode.md",
     "evals/mcp-tool-use/cases/promachos-status-lines.ndjson",
     "packages/client-runtime/src/promachos/*",
+    "packages/shared/src/promachosFailures.ts",
     "packages/contracts/src/promachosHome.ts"
   ],
   "upstreamFiles": [

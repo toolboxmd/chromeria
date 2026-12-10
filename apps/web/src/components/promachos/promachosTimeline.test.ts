@@ -26,6 +26,7 @@ import {
   promachosTimelineDisclosures,
   promachosTimelineRows,
 } from "./promachosTimeline";
+import { promachosFailureNotices } from "@t3tools/client-runtime/promachos/jobs";
 
 const at = (n: number) => `2026-01-01T00:00:${String(n).padStart(2, "0")}Z`;
 function message(
@@ -607,6 +608,76 @@ describe("Promachos V2 timeline", () => {
       "reply",
     ]);
     expect(rows[0]).toMatchObject({ kind: "thinking", promachosNotice: failure.notice });
+  });
+
+  it("shows a red line for a failed second member of a folded Run group row", () => {
+    const now = DateTime.makeUnsafe(at(5));
+    const member = (
+      id: string,
+      status: "completed" | "failed",
+    ): OrchestrationV2ProjectedTurnItem => ({
+      item: {
+        id: TurnItemId.make(`row-${id}`),
+        threadId: ThreadId.make("chat"),
+        runId: RunId.make("run-1"),
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status,
+        title: `Reviewer ${id}`,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "subagent",
+        subagentId: NodeId.make(id),
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("provider-1"),
+        childThreadId: ThreadId.make(`child-${id}`),
+        prompt: "Review",
+        result: null,
+        ...(status === "failed"
+          ? {
+              failures: [
+                { runId: RunId.make(`run-${id}`), completedAt: at(5).replace("Z", ".000Z") },
+              ],
+            }
+          : {}),
+      },
+      position: 0,
+      visibility: "local",
+      sourceThreadId: ThreadId.make("chat"),
+      sourceItemId: TurnItemId.make(`row-${id}`),
+    });
+    const first = member("m1", "completed");
+    const second = member("m2", "failed");
+    // A fork has no records of its own: the red line comes from the rows it shows.
+    const failures = promachosFailureNotices({
+      subagents: [],
+      turnItems: [first.item, second.item],
+    } as unknown as Parameters<typeof promachosFailureNotices>[0]);
+    const rows = promachosTimelineRows(
+      [
+        {
+          kind: "event",
+          id: "group",
+          createdAt: at(5),
+          projectedItem: first,
+          subagents: [first, second],
+        },
+      ],
+      { failures },
+    ).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
+    expect(rows).toEqual([
+      expect.objectContaining({
+        kind: "thinking",
+        label: "Reviewer m2 failed",
+        promachosNotice: expect.objectContaining({ tone: "failed", alert: true }),
+      }),
+    ]);
   });
 
   it("preserves errors and handoff notices in order inside a mixed work row, while hiding wakes, system_notice and compaction", () => {

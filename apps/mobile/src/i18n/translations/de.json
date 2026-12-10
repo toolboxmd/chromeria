@@ -7911,6 +7911,8 @@
   "93648cc5856da9f4": "braucht dich",
   "16c033c5dacc151a": [["running"], " von ", ["total"], " laufen"],
   "c330893fdf28e9a1": [["title"], " fehlgeschlagen"],
+  "edb3fca751c4b0dc": [["title"], " fehlgeschlagen, +", ["count"], " weitere"],
+  "15745f6405c0a72f": [["title"], ", +", ["count"], " weitere"],
   "ced6b5dc74e91b82": "Das Relay hat den Status einer anderen Umgebung zurückgegeben.",
   "283d4534fc9560c4": "Das Relay hat den Status eines anderen Umgebungsendpunkts zurückgegeben.",
   "5363258747067212": "Das Relay hat einen Deskriptor für eine andere Umgebung zurückgegeben.",

@@ -1367,10 +1367,14 @@ export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChi
  */
 const DedupedBodyMarker = Schema.optionalKey(Schema.Literal(true));
 
-/** Fork (promachos-mode): one failed run of a task, its first result or a follow-up. */
+/**
+ * Fork (promachos-mode): one failed run of a task, its first result or a follow-up. It names its
+ * Run group itself, so a fork that shows only the task's row still knows the group.
+ */
 export const OrchestrationV2SubagentFailure = Schema.Struct({
   runId: RunId,
   completedAt: IsoDateTime,
+  runGroupId: Schema.optional(NodeId),
 });
 export type OrchestrationV2SubagentFailure = typeof OrchestrationV2SubagentFailure.Type;
 
@@ -1922,6 +1926,8 @@ export type OrchestrationV2NotificationSource = typeof OrchestrationV2Notificati
 
 export const OrchestrationV2Notification = Schema.Struct({
   source: OrchestrationV2NotificationSource,
+  /** Fork (promachos-mode): the wake carries a child's question or approval for the user. */
+  request: Schema.optional(Schema.Literals(["question", "approval"])),
   sourceRunId: Schema.optional(RunId),
   outcome: OrchestrationV2NotificationOutcome,
   summary: TrimmedNonEmptyString,
@@ -2616,6 +2622,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     prompt: Schema.String,
     progress: Schema.optional(Schema.String),
     result: Schema.NullOr(Schema.String),
+    /** Fork (promachos-mode): the task's failures, as on its subagent record. */
+    failures: Schema.optional(Schema.Array(OrchestrationV2SubagentFailure)),
     /** Omitted on the wire by body deduplication or `compactItemBodies`; restore from subagent `subagentId` or fetch via `getTurnItem`. */
     promptOmitted: DedupedBodyMarker,
     resultOmitted: DedupedBodyMarker,
@@ -3702,6 +3710,8 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     prompt: Schema.String,
     progress: Schema.optional(Schema.String),
     result: Schema.NullOr(Schema.String),
+    /** Fork (promachos-mode): the task's failures, as on its subagent record. */
+    failures: Schema.optional(Schema.Array(OrchestrationV2SubagentFailure)),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,

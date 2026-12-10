@@ -580,6 +580,8 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
         assert.include(notices[0]!.text, "choose-build");
         assert.include(notices[0]!.text, "requestTarget");
         assert.notProperty(notices[0]!.notification!.source, "childThreadId");
+        // Promachos mode keeps a wake that carries a question for the user.
+        assert.equal(notices[0]!.notification!.request, "question");
         assert.equal(noticed.subagents[0]!.childThreadId, null);
         assert.equal(yield* engine.getThreadShell(remoteChild.threadId), null);
         yield* observe(11, [{ ...request, revision: 11 }]);
@@ -610,6 +612,7 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
           (message) => message.text.includes("approve-build"),
         );
         assert.lengthOf(approvals, 1);
+        assert.equal(approvals[0]!.notification!.request, "approval");
         assert.include(approvals[0]!.text, "approval");
         const legacy = {
           ...request,
@@ -898,6 +901,11 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
             task.failures?.map((failure) => failure.runId),
             n === 3 ? ["remote-followup-3"] : undefined,
           );
+          // The task's row carries the same record, so a fork that shows only the row keeps it.
+          const row = (yield* orchestrator.getThreadProjection(parent.threadId)).turnItems.find(
+            (item) => item.type === "subagent" && item.subagentId === taskId,
+          );
+          assert.deepEqual(row?.type === "subagent" ? row.failures : undefined, task.failures);
           assert.equal(
             task.completionSource?.runId,
             n === 1 ? "remote-original" : `remote-followup-${n}`,

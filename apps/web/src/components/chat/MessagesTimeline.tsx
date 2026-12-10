@@ -29,7 +29,7 @@ import {
   promachosTimelineRows,
   resolvePromachosTimelineDisclosures,
 } from "../promachos/promachosTimeline";
-import type { PromachosFailureView } from "@t3tools/client-runtime/promachos/jobs";
+import type { PromachosFailureNotice } from "@t3tools/client-runtime/promachos/jobs";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext } from "./markdownFindContext";
 import { ChatCanvasTimelineContext } from "./ChatCanvasContext";
@@ -273,7 +273,7 @@ interface MessagesTimelineProps {
   presentation?: "standard" | "promachos";
   onInlineCardHost?: (element: HTMLDivElement | null) => void;
   /** Fork (promachos-mode): red lines for failed delegated tasks. */
-  promachosFailures?: PromachosFailureView | undefined;
+  promachosFailures?: ReadonlyArray<PromachosFailureNotice> | undefined;
   citationRequest?: AssistantCitationRequest | null;
   citationHistory?: CitedHistory;
   onCiteAssistantText?: (
@@ -791,8 +791,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     ? promachosTimelineRows(projectedRows, {
         labelForLiveWork: (entry, active) =>
           liveWorkEntryLabel(entry, workspaceRoot, active, m, windowsHost),
-        failures: promachosFailures?.lines,
-        reportedFailureItemIds: promachosFailures?.reportedItemIds,
+        failures: promachosFailures,
       })
     : projectedRows;
   const rows = useStableRows(rawRows, listIdentityKey);

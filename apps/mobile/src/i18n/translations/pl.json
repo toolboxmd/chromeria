@@ -8653,6 +8653,8 @@
   "93648cc5856da9f4": "czeka na ciebie",
   "16c033c5dacc151a": [["running"], " z ", ["total"], " w toku"],
   "c330893fdf28e9a1": [["title"], ": niepowodzenie"],
+  "edb3fca751c4b0dc": [["title"], ": niepowodzenie, +", ["count"], " więcej"],
+  "15745f6405c0a72f": [["title"], ", +", ["count"], " więcej"],
   "ced6b5dc74e91b82": "Relay zwrócił status innego środowiska.",
   "283d4534fc9560c4": "Relay zwrócił status innego punktu końcowego środowiska.",
   "5363258747067212": "Relay zwrócił deskryptor innego środowiska.",

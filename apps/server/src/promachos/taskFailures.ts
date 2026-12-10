@@ -1,23 +1,73 @@
-import type { OrchestrationV2Subagent, RunId } from "@t3tools/contracts";
+import type {
+  OrchestrationV2Subagent,
+  OrchestrationV2SubagentFailure,
+  RunId,
+} from "@t3tools/contracts";
+import { isFailureReported, type FailureReport } from "@t3tools/shared/promachosFailures";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 
-// Bounds the record on a task that fails again and again; older ones were long since reported.
-const MAX_RECORDED_FAILURES = 20;
+/** Reported failures beyond this many leave the record; unreported ones never do. */
+const KEPT_FAILURES = 20;
+
+type FailureTask = Pick<
+  OrchestrationV2Subagent,
+  "id" | "failures" | "runGroupId" | "remoteChild" | "updatedAt"
+>;
 
 /**
- * Fork (promachos-mode): the task's failures with this run's added when it failed. Append-only,
- * so a later success or failure never erases one the user has not seen reported yet.
+ * A remote task recorded before `failures` existed keeps its failed follow-up only in
+ * `remoteChild.latestResult`, which the next result overwrites; record it first.
  */
-export function withTaskFailure(
-  task: Pick<OrchestrationV2Subagent, "failures">,
-  run: { readonly runId: RunId; readonly status: string; readonly completedAt: string },
-): Pick<OrchestrationV2Subagent, "failures"> {
-  const failures = task.failures ?? [];
-  if (run.status !== "failed" || failures.some((failure) => failure.runId === run.runId)) {
-    return failures.length === 0 ? {} : { failures };
+function withLegacyRemoteFailure(task: FailureTask): ReadonlyArray<OrchestrationV2SubagentFailure> {
+  if (task.failures !== undefined) return task.failures;
+  const latest = task.remoteChild?.latestResult;
+  if (latest?.status !== "failed" || latest.runId === task.remoteChild?.originalResult?.runId) {
+    return [];
   }
-  return {
-    failures: [...failures, { runId: run.runId, completedAt: run.completedAt }].slice(
-      -MAX_RECORDED_FAILURES,
-    ),
-  };
+  return [
+    {
+      runId: latest.runId,
+      completedAt: DateTime.formatIso(task.updatedAt),
+      ...(task.runGroupId === undefined ? {} : { runGroupId: task.runGroupId }),
+    },
+  ];
 }
+
+/**
+ * Fork (promachos-mode): the task's failures with this run's appended when it failed. A later
+ * success or failure never erases one; past the bound only failures a status line already
+ * reported leave, oldest first, and `loadReports` runs only then.
+ */
+export const recordTaskFailure = Effect.fnUntraced(function* <E, R>(
+  task: FailureTask,
+  /** The run that just ended, or null for an update without a result. */
+  run: { readonly runId: RunId; readonly status: string; readonly completedAt: string } | null,
+  loadReports: Effect.Effect<ReadonlyArray<FailureReport>, E, R>,
+) {
+  const prior = withLegacyRemoteFailure(task);
+  let failures =
+    run === null || run.status !== "failed" || prior.some((failure) => failure.runId === run.runId)
+      ? prior
+      : [
+          ...prior,
+          {
+            runId: run.runId,
+            completedAt: run.completedAt,
+            ...(task.runGroupId === undefined ? {} : { runGroupId: task.runGroupId }),
+          },
+        ];
+  if (failures.length > KEPT_FAILURES) {
+    const reports = yield* loadReports;
+    const jobIds = [String(task.id), ...(task.runGroupId === undefined ? [] : [task.runGroupId])];
+    let excess = failures.length - KEPT_FAILURES;
+    failures = failures.filter((failure) => {
+      if (excess === 0) return true;
+      if (!isFailureReported({ jobIds, atMs: Date.parse(failure.completedAt) }, reports))
+        return true;
+      excess -= 1;
+      return false;
+    });
+  }
+  return failures.length === 0 ? {} : { failures };
+});

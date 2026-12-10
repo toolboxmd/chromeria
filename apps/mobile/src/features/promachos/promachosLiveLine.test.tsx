@@ -1,4 +1,4 @@
-import { promachosFailures, promachosJobs } from "@t3tools/client-runtime/promachos/jobs";
+import { promachosFailureNotices, promachosJobs } from "@t3tools/client-runtime/promachos/jobs";
 import {
   buildThreadFeed,
   deriveThreadFeedPresentation,
@@ -261,8 +261,7 @@ describe("mobile Promachos live line and failure lines", () => {
     );
     const rows = promachosFeedRows(
       deriveThreadFeedPresentation(feed, null, promachosRunIds(feed), promachosWorkGroupIds(feed)),
-      promachosFailures(projection).lines,
-      promachosFailures(projection).reportedItemIds,
+      promachosFailureNotices(projection),
     );
     const notices = rows.flatMap((row) =>
       row.type === "thinking" && row.id.startsWith(PROMACHOS_NOTICE_ROW_PREFIX)
@@ -272,7 +271,7 @@ describe("mobile Promachos live line and failure lines", () => {
     expect(notices.map((notice) => [notice.label, notice.alert === true])).toEqual([
       ["Round 1 reviews are in", false],
       ["Round 2 reviews started", false],
-      ["Fix the flaky test", true],
+      ["Fix the flaky test failed", true],
     ]);
     expect(
       rows.some(
@@ -291,7 +290,7 @@ describe("mobile Promachos live line and failure lines", () => {
         />,
       );
       const label = failure.host.querySelector("[data-lines='1']");
-      expect(label?.textContent).toBe("Fix the flaky test");
+      expect(label?.textContent).toBe("Fix the flaky test failed");
       expect(label?.className).toContain("text-danger-foreground");
     }
 

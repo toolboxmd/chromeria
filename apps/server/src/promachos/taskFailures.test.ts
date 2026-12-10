@@ -1,22 +1,100 @@
-import { RunId } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { assert, it } from "@effect/vitest";
+import { EnvironmentId, EventId, NodeId, RunId, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 
-import { withTaskFailure } from "./taskFailures.ts";
+import { recordTaskFailure } from "./taskFailures.ts";
 
-const run = (id: string, status: string) => ({
+const minute = (n: number) => `2026-12-10T10:${String(n).padStart(2, "0")}:00.000Z`;
+const run = (id: string, status: string, n = 1) => ({
   runId: RunId.make(id),
   status,
-  completedAt: `2026-12-10T10:00:0${id.length % 10}.000Z`,
+  completedAt: minute(n),
 });
+const task = (fields: object = {}) => ({
+  id: NodeId.make("t1"),
+  updatedAt: DateTime.makeUnsafe(minute(3)),
+  ...fields,
+});
+const noReports = Effect.succeed([]);
+const runIds = (record: { readonly failures?: ReadonlyArray<{ readonly runId: string }> }) =>
+  record.failures?.map((failure) => failure.runId);
 
-describe("withTaskFailure", () => {
-  it("keeps every failure through later successes, repeats and follow-up failures", () => {
-    const first = withTaskFailure({}, run("r1", "failed"));
+it.effect("keeps every failure through later successes and repeats", () =>
+  Effect.gen(function* () {
+    const first = yield* recordTaskFailure(task(), run("r1", "failed"), noReports);
     // A later success must not erase the failure nobody has reported yet.
-    const afterSuccess = withTaskFailure(first, run("r2", "completed"));
-    const repeated = withTaskFailure(afterSuccess, run("r1", "failed"));
-    const again = withTaskFailure(repeated, run("r3", "failed"));
-    expect(again.failures?.map((failure) => failure.runId)).toEqual(["r1", "r3"]);
-    expect(withTaskFailure({}, run("r4", "interrupted"))).toEqual({});
-  });
-});
+    const afterSuccess = yield* recordTaskFailure(task(first), run("r2", "completed"), noReports);
+    const repeated = yield* recordTaskFailure(task(afterSuccess), run("r1", "failed"), noReports);
+    assert.deepEqual(runIds(repeated), ["r1"]);
+    assert.deepEqual(yield* recordTaskFailure(task(), run("r3", "interrupted"), noReports), {});
+  }),
+);
+
+it.effect("records a pre-upgrade remote failure before a later success overwrites it", () =>
+  Effect.gen(function* () {
+    const legacy = task({
+      runGroupId: NodeId.make("g1"),
+      remoteChild: {
+        environmentId: EnvironmentId.make("cavallo"),
+        label: "cavallo",
+        originalResult: {
+          runId: RunId.make("remote-1"),
+          eventId: EventId.make("e1"),
+          sequence: 1,
+          status: "completed",
+        },
+        latestResult: {
+          environmentId: EnvironmentId.make("cavallo"),
+          threadId: ThreadId.make("remote-child"),
+          runId: RunId.make("remote-2"),
+          eventId: EventId.make("e2"),
+          sequence: 2,
+          status: "failed",
+          text: "Boom",
+          truncated: false,
+        },
+      },
+    });
+    const recorded = yield* recordTaskFailure(legacy, run("remote-3", "completed", 5), noReports);
+    assert.deepEqual(recorded.failures, [
+      { runId: RunId.make("remote-2"), completedAt: minute(3), runGroupId: NodeId.make("g1") },
+    ]);
+  }),
+);
+
+it.effect(
+  "past the bound drops only reported failures, oldest first, and never an unreported one",
+  () =>
+    Effect.gen(function* () {
+      const failures = Array.from({ length: 20 }, (_, n) => ({
+        runId: RunId.make(`r${n}`),
+        completedAt: minute(n),
+      }));
+      let loads = 0;
+      const reports = (atMinute: number) =>
+        Effect.sync(() => {
+          loads += 1;
+          return [{ jobId: "t1", atMs: Date.parse(minute(atMinute)) }];
+        });
+      // 21 unreported: all stay.
+      const unreported = yield* recordTaskFailure(
+        task({ failures }),
+        run("r20", "failed", 20),
+        reports(-1),
+      );
+      assert.equal(unreported.failures?.length, 21);
+      // Reported through :01: r0 and r1 were reported; only r0 leaves to get back to 20.
+      const trimmed = yield* recordTaskFailure(
+        task({ failures: unreported.failures }),
+        run("r21", "failed", 21),
+        reports(2),
+      );
+      assert.deepEqual(runIds(trimmed)?.slice(0, 2), ["r2", "r3"]);
+      assert.equal(trimmed.failures?.length, 20);
+      // Below the bound nothing is read.
+      const before = loads;
+      yield* recordTaskFailure(task(), run("x", "failed"), reports(2));
+      assert.equal(loads, before);
+    }),
+);
