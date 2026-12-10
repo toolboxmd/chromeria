@@ -70,6 +70,7 @@ import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -280,6 +281,7 @@ export class DeviceService extends Context.Service<
       readonly threadId: ThreadId;
       readonly hostId: DeviceHostId;
       readonly deviceId: DeviceId;
+      readonly toolSessionId?: string | undefined;
       readonly targetArgs: ReadonlyArray<string>;
     }) => Effect.Effect<Option.Option<string>, DeviceError>;
     readonly state: Effect.Effect<DeviceServiceState>;
@@ -468,6 +470,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const commandOwners = new Map<DeviceSession, { namespace: string; generation: string }>();
   const commandCaptures = new Map<string, { directory: string; outputPath: string }>();
   const agentOwnedSessions = new WeakSet<DeviceSession>();
+  const sshHubPids = new WeakMap<DeviceHost.DeviceHostReady, number | undefined>();
   const inFlightAgentOpensByThread = new Map<ThreadId, number>();
   const trackAgentOpen = <A, E, R>(
     threadId: ThreadId,
@@ -1458,32 +1461,91 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     return summary.kind === "eas" || summary.kind === "simlock";
   });
 
+  const parseOriginPort = (origin: string): number | undefined => {
+    try {
+      const port = Number(new URL(origin).port);
+      return Number.isSafeInteger(port) && port > 0 && port <= 65535 ? port : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const resolveSshOwnerHubPid = Effect.fn("DeviceService.resolveSshOwnerHubPid")(function* (
+    hostId: DeviceHostId,
+    ready: DeviceHost.DeviceHostReady,
+  ): Effect.fn.Return<number | undefined> {
+    if (sshHubPids.has(ready)) return sshHubPids.get(ready);
+    if (Option.isNone(commandConfig) || Option.isNone(commandFs)) {
+      return undefined;
+    }
+    const environmentId = yield* commandFs.value
+      .readFileString(commandConfig.value.environmentIdPath)
+      .pipe(Effect.orElseSucceed(() => commandConfig.value.stateDir));
+    const owner = (yield* digest
+      .digest(
+        Digest.sha256,
+        new TextEncoder().encode(`${environmentId}\0${commandConfig.value.stateDir}\0${hostId}`),
+      )
+      .pipe(Effect.map(Hex.encode), Effect.orDie)).slice(0, 24);
+    const probe = yield* ready
+      .run(
+        ready.nodePath,
+        [
+          "-e",
+          `const fs = require("node:fs"), os = require("node:os"), path = require("node:path");
+try {
+  const data = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".t3-device-host", "hosts", process.argv[1], "hub.json"), "utf8"));
+  if (Number.isSafeInteger(data.pid) && data.pid > 0) process.stdout.write(String(data.pid));
+} catch {}`,
+          owner,
+        ],
+        { timeoutMs: 3_000 },
+      )
+      .pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "", code: 1 })));
+    const parsed = probe.code === 0 ? Number(probe.stdout.trim()) : Number.NaN;
+    const pid = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+    sshHubPids.set(ready, pid);
+    return pid;
+  });
+
   const stopMirrorForHostDevice = Effect.fn("DeviceService.stopMirrorForHostDevice")(function* (
     hostId: DeviceHostId,
     deviceId: DeviceId,
-  ): Effect.fn.Return<DeviceMirrorStopResult | undefined> {
+  ): Effect.fn.Return<{
+    readonly result: DeviceMirrorStopResult | undefined;
+    readonly verified: boolean;
+  }> {
     const host = hosts.get(hostId);
-    if (!host) return undefined;
+    if (!host) return { result: undefined, verified: true };
     const ready = yield* host.current;
-    if (yield* isUpstreamHost(host, ready)) return undefined;
+    if (yield* isUpstreamHost(host, ready)) return { result: undefined, verified: true };
     const run =
       ready?.run ??
       (hostId === LOCAL_DEVICE_HOST_ID && Option.isSome(commandRunner)
         ? makeLocalMirrorRunner(commandRunner.value, hostPlatform, hostEnvironment)
         : undefined);
-    if (!run) return undefined;
-    const stopped = yield* stopAndroidMirror(
-      run,
-      deviceId,
-      hostId === LOCAL_DEVICE_HOST_ID ? { hostPlatform } : undefined,
-    );
-    if (stopped.hostPids.length === 0 && stopped.devicePids.length === 0) return undefined;
-    return {
-      hostId,
-      deviceId,
-      hostPids: [...stopped.hostPids],
-      devicePids: [...stopped.devicePids],
-    };
+    if (!run) return { result: undefined, verified: false };
+    const ownerHubPort =
+      hostId === LOCAL_DEVICE_HOST_ID && ready ? parseOriginPort(ready.hub.origin) : undefined;
+    const ownerHubPid =
+      hostId !== LOCAL_DEVICE_HOST_ID && ready
+        ? yield* resolveSshOwnerHubPid(hostId, ready)
+        : undefined;
+    const stopped = yield* stopAndroidMirror(run, deviceId, {
+      ...(hostId === LOCAL_DEVICE_HOST_ID ? { hostPlatform } : {}),
+      ...(ownerHubPort === undefined ? {} : { ownerHubPort }),
+      ...(ownerHubPid === undefined ? {} : { ownerHubPid }),
+    });
+    const result =
+      stopped.hostPids.length === 0 && stopped.devicePids.length === 0
+        ? undefined
+        : {
+            hostId,
+            deviceId,
+            hostPids: [...stopped.hostPids],
+            devicePids: [...stopped.devicePids],
+          };
+    return { result, verified: stopped.verified };
   });
 
   const stopUnusedAndroidMirrors = Effect.fn("DeviceService.stopUnusedAndroidMirrors")(function* (
@@ -1504,8 +1566,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       ) {
         continue;
       }
-      const stopped = yield* stopMirrorForHostDevice(candidate.hostId, candidate.deviceId);
-      if (stopped !== undefined) results.push(stopped);
+      const { result } = yield* stopMirrorForHostDevice(candidate.hostId, candidate.deviceId);
+      if (result !== undefined) results.push(result);
     }
     return results;
   });
@@ -1534,13 +1596,37 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               agentOwnedSessions.has(session) &&
               (input.hostId === undefined || session.hostId === input.hostId),
           );
+          const idleCache = new Map<DeviceSession, boolean>();
+          const checkIdle = Effect.fnUntraced(function* (session: DeviceSession) {
+            const cached = idleCache.get(session);
+            if (cached !== undefined) return cached;
+            const idle = yield* options.isSessionIdle!(session);
+            idleCache.set(session, idle);
+            return idle;
+          });
           for (const candidate of sessionsOpenedBy(otherScope, input.deviceId)) {
             if (!input.shutdown) {
               if (candidate.platform !== "android") continue;
               const host = hosts.get(candidate.hostId);
               if (host && (yield* isUpstreamHost(host, yield* host.current))) continue;
+            } else {
+              // Cross-thread shutdown must never power off a device held by a user-opened or active session.
+              const otherHolders = state.sessions.filter(
+                (session) =>
+                  session.hostId === candidate.hostId &&
+                  session.deviceId === candidate.deviceId &&
+                  !ownClosing.includes(session),
+              );
+              let blocked = false;
+              for (const holder of otherHolders) {
+                if (!agentOwnedSessions.has(holder) || !(yield* checkIdle(holder))) {
+                  blocked = true;
+                  break;
+                }
+              }
+              if (blocked) continue;
             }
-            if (yield* options.isSessionIdle(candidate)) {
+            if (yield* checkIdle(candidate)) {
               idleOtherClosing.push(candidate);
             }
           }
@@ -1576,7 +1662,11 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         yield* Effect.forEach(ending, retireCommandSession, { discard: true });
         if (input.shutdown) yield* releaseLaunchers(ending);
         if (input.shutdown) {
+          const shutDownKeys = new Set<string>();
           for (const session of closing) {
+            const key = `${session.hostId}\u0000${session.deviceId}`;
+            if (shutDownKeys.has(key)) continue;
+            shutDownKeys.add(key);
             const ready = yield* currentReadiness(session.hostId);
             if (!ready)
               return yield* new DeviceHostUnavailableError({
@@ -1621,7 +1711,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         return {
           closing,
           result: {
-            closedSessions: closing.map((session) => ({
+            closedSessions: ending.map((session) => ({
               hostId: session.hostId,
               deviceId: session.deviceId,
               platform: session.platform,
@@ -1675,7 +1765,15 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           if (!(yield* isIdle)) {
             return { closedSessions: [], stoppedMirrors: [] };
           }
+          const remainingOtherSessions = state.sessions.filter(
+            (session) => !candidates.includes(session),
+          );
+          const mirrorOutcomes = new Map<
+            string,
+            { readonly result: DeviceMirrorStopResult | undefined; readonly verified: boolean }
+          >();
           const retired: Array<DeviceSession> = [];
+          const stoppedMirrors: Array<DeviceMirrorStopResult> = [];
           for (const session of candidates) {
             const host = hosts.get(session.hostId);
             if (!host) {
@@ -1686,6 +1784,26 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             // Never automatically detach billed cloud/pool leases without an explicit shutdown.
             if (yield* isUpstreamHost(host, ready)) continue;
             if (!ready && (yield* host.summary).kind === "ssh") continue;
+            const heldByAnotherSession = remainingOtherSessions.some(
+              (other) => other.hostId === session.hostId && other.deviceId === session.deviceId,
+            );
+            if (!heldByAnotherSession) {
+              const key = `${session.hostId}\u0000${session.deviceId}`;
+              let outcome = mirrorOutcomes.get(key);
+              if (outcome === undefined) {
+                outcome = yield* stopMirrorForHostDevice(session.hostId, session.deviceId);
+                mirrorOutcomes.set(key, outcome);
+                if (outcome.result !== undefined) stoppedMirrors.push(outcome.result);
+              }
+              if (!outcome.verified) {
+                // Retain the session so reconnect or a later lifecycle event retries mirror cleanup.
+                yield* Effect.logWarning(
+                  "Deferring retirement of idle agent session after unverified mirror cleanup",
+                  { threadId, hostId: session.hostId, deviceId: session.deviceId },
+                );
+                continue;
+              }
+            }
             if (ready?.releaseAgentSession) {
               const name = yield* agentDeviceSession(
                 session.threadId,
@@ -1709,18 +1827,12 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             retired.push(session);
           }
           if (retired.length === 0) {
-            return { closedSessions: [], stoppedMirrors: [] };
+            return { closedSessions: [], stoppedMirrors };
           }
-          const next = yield* publish((current) => ({
+          yield* publish((current) => ({
             ...current,
             sessions: current.sessions.filter((session) => !retired.includes(session)),
           }));
-          const stoppedMirrors = yield* stopUnusedAndroidMirrors(
-            retired
-              .filter((session) => session.platform === "android")
-              .map((session) => ({ hostId: session.hostId, deviceId: session.deviceId })),
-            next.sessions,
-          );
           return {
             closedSessions: retired.map((session) => ({
               hostId: session.hostId,
@@ -2800,7 +2912,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               (live) =>
                 live.threadId === target.threadId &&
                 live.hostId === target.hostId &&
-                live.deviceId === target.deviceId,
+                live.deviceId === target.deviceId &&
+                (target.toolSessionId === undefined || live.toolSessionId === target.toolSessionId),
             );
             if (!liveSession) return Option.none();
             const launcher = yield* launchers.bind({ session, targetArgs });

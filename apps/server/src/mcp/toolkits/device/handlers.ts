@@ -488,7 +488,13 @@ const handlers = {
                 : agentDeviceTargetArgs({ ...device, id: agent.agentDeviceId })),
               ...agent.args,
             ];
-            const launcher = yield* devices.agentLauncher({ ...opened, targetArgs });
+            const launcher = yield* devices.agentLauncher({
+              ...opened,
+              ...(session.toolSessionId === undefined
+                ? {}
+                : { toolSessionId: session.toolSessionId }),
+              targetArgs,
+            });
             if (Option.isNone(launcher)) {
               return yield* new DeviceToolUnavailableError({
                 reason:
@@ -607,21 +613,17 @@ const handlers = {
                     mapLocateErrors,
                   ),
               )?.hostId;
-        if (
-          Option.isNone(open) &&
-          deviceId !== undefined &&
-          requestedHostId === undefined &&
-          locatedHostId === undefined
-        ) {
-          const matchingSessionHosts = [
-            ...new Set(
-              deviceState.sessions
-                .filter((session) => session.deviceId === deviceId || session.openedAs === deviceId)
-                .map((session) => session.hostId),
-            ),
-          ];
-          if (matchingSessionHosts.length > 1) {
-            const namedHosts = matchingSessionHosts.map((id) => ({
+        let resolvedUnopenedHostId: DeviceHostId | undefined = requestedHostId;
+        if (Option.isNone(open) && deviceId !== undefined && requestedHostId === undefined) {
+          const candidateHosts = new Set<DeviceHostId>();
+          if (locatedHostId !== undefined) candidateHosts.add(locatedHostId);
+          for (const session of deviceState.sessions) {
+            if (session.deviceId === deviceId || session.openedAs === deviceId) {
+              candidateHosts.add(session.hostId);
+            }
+          }
+          if (candidateHosts.size > 1) {
+            const namedHosts = [...candidateHosts].map((id) => ({
               id,
               label: deviceState.hosts.find((host) => host.id === id)?.label,
             }));
@@ -629,8 +631,11 @@ const handlers = {
               reason: `Device ${deviceId} is on more than one host: ${namedHosts.map(hostName).join(", ")}. Pass hostId.`,
             });
           }
+          if (candidateHosts.size === 1) {
+            resolvedUnopenedHostId = [...candidateHosts][0];
+          }
         }
-        const hostId = Option.isSome(open) ? open.value.hostId : (requestedHostId ?? locatedHostId);
+        const hostId = Option.isSome(open) ? open.value.hostId : resolvedUnopenedHostId;
         const isSessionIdle = (session: { readonly threadId: ThreadId }) =>
           threads.getThreadShell(session.threadId).pipe(
             Effect.option,

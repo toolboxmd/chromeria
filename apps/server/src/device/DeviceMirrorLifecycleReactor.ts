@@ -1,5 +1,6 @@
 import {
   isOrchestrationV2WorkActive,
+  type DeviceServiceState,
   type OrchestrationV2DomainEvent,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -12,6 +13,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
@@ -33,6 +35,7 @@ export class DeviceMirrorLifecycleReactor extends Context.Service<
   {
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
     readonly handle: (event: OrchestrationV2DomainEvent) => Effect.Effect<void>;
+    readonly handleDeviceState: (state: DeviceServiceState) => Effect.Effect<void>;
   }
 >()("t3/device/DeviceMirrorLifecycleReactor") {}
 
@@ -84,11 +87,8 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  // Runs for every domain event; returns before any DB lookup unless the thread holds agent sessions.
-  const handle: DeviceMirrorLifecycleReactor["Service"]["handle"] = Effect.fnUntraced(
-    function* (event) {
-      const threadId = targetThreadForEvent(event);
-      if (threadId === null) return;
+  const retireIdleThread = Effect.fnUntraced(
+    function* (threadId: ThreadId) {
       const result = yield* devices.closeIdleAgentSessions(threadId, isThreadIdle(threadId));
       if (result.closedSessions.length > 0 || result.stoppedMirrors.length > 0) {
         yield* Effect.logInfo("Retired idle agent device sessions after run/thread ended", {
@@ -98,21 +98,47 @@ const make = Effect.gen(function* () {
         });
       }
     },
-    (effect, event) =>
+    (effect, threadId) =>
       effect.pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("retiring idle agent device sessions failed", {
-            threadId: event.threadId,
+            threadId,
             cause,
           }),
         ),
       ),
   );
 
+  // Runs for every domain event; returns before any DB lookup unless the thread holds agent sessions.
+  const handle: DeviceMirrorLifecycleReactor["Service"]["handle"] = Effect.fnUntraced(
+    function* (event) {
+      const threadId = targetThreadForEvent(event);
+      if (threadId === null) return;
+      yield* retireIdleThread(threadId);
+    },
+  );
+
+  // Retries cleanup for idle threads whose Android session remained pending during an SSH
+  // disconnect or transient inspection failure once the host reports ready again.
+  const handleDeviceState: DeviceMirrorLifecycleReactor["Service"]["handleDeviceState"] =
+    Effect.fnUntraced(function* (state) {
+      const candidateThreads = new Set<ThreadId>();
+      for (const session of state.sessions) {
+        if (session.platform !== "android") continue;
+        const hostStatus = state.hostStatuses[session.hostId]?.status;
+        if (hostStatus !== undefined && hostStatus !== "ready") continue;
+        candidateThreads.add(session.threadId);
+      }
+      for (const threadId of candidateThreads) {
+        yield* retireIdleThread(threadId);
+      }
+    });
+
   const start: DeviceMirrorLifecycleReactor["Service"]["start"] = Effect.fn(
     "DeviceMirrorLifecycleReactor.start",
   )(function* () {
     const threadReactions = yield* KeyedLock.makeRunner<ThreadId>();
+    const deviceStates = yield* devices.subscribe;
     yield* forkParked(
       Stream.runForEach(engine.streamDomainEvents, (event) => {
         const threadId = targetThreadForEvent(event);
@@ -123,9 +149,33 @@ const make = Effect.gen(function* () {
         ),
       ),
     );
+    yield* forkParked(
+      Effect.forever(
+        PubSub.take(deviceStates).pipe(
+          Effect.flatMap((state) => {
+            const candidateThreads = new Set<ThreadId>();
+            for (const session of state.sessions) {
+              if (session.platform !== "android") continue;
+              const hostStatus = state.hostStatuses[session.hostId]?.status;
+              if (hostStatus !== undefined && hostStatus !== "ready") continue;
+              candidateThreads.add(session.threadId);
+            }
+            return Effect.forEach(
+              candidateThreads,
+              (threadId) => threadReactions.run(threadId, retireIdleThread(threadId)),
+              { discard: true },
+            );
+          }),
+        ),
+      ).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("device mirror lifecycle state subscription failed", { cause }),
+        ),
+      ),
+    );
   });
 
-  return DeviceMirrorLifecycleReactor.of({ start, handle });
+  return DeviceMirrorLifecycleReactor.of({ start, handle, handleDeviceState });
 });
 
 export const layer = Layer.effect(DeviceMirrorLifecycleReactor, make);

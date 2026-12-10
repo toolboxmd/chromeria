@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  DeviceHostId,
   DeviceId,
   EventId,
   LOCAL_DEVICE_HOST_ID,
@@ -89,7 +90,14 @@ const makeTerminalTurnItemEvent = (threadId: ThreadId): OrchestrationV2DomainEve
 
 const makeHarness = Effect.fn("makeHarness")(function* (
   shells: Map<ThreadId, OrchestrationV2ThreadShell | null>,
+  options?: {
+    readonly hostId?: DeviceHostId;
+    readonly hostKind?: "local" | "ssh";
+    readonly isConnected?: () => boolean;
+  },
 ) {
+  const hostId = options?.hostId ?? LOCAL_DEVICE_HOST_ID;
+  const hostKind = options?.hostKind ?? "local";
   const hostProcesses = new Map<number, string>([
     [
       7101,
@@ -163,12 +171,12 @@ const makeHarness = Effect.fn("makeHarness")(function* (
   };
 
   const host: DeviceHost.DeviceHost["Service"] = {
-    id: LOCAL_DEVICE_HOST_ID,
-    label: "This machine",
+    id: hostId,
+    label: hostKind === "ssh" ? "Remote SSH" : "This machine",
     summary: Effect.succeed({
-      id: LOCAL_DEVICE_HOST_ID,
-      kind: "local",
-      label: "This machine",
+      id: hostId,
+      kind: hostKind,
+      label: hostKind === "ssh" ? "Remote SSH" : "This machine",
       platforms: [{ platform: "android", available: true }],
       hubInstalled: true,
       agentDeviceInstalled: true,
@@ -176,7 +184,7 @@ const makeHarness = Effect.fn("makeHarness")(function* (
     platformAvailability: () => Effect.succeed({ platform: "android", available: true }),
     ensureReady: () => Effect.succeed(ready),
     ensureAgentReady: () => Effect.succeed({ ...ready, agentDevice: null }),
-    current: Effect.succeed(ready),
+    current: Effect.sync(() => (options?.isConnected?.() === false ? null : ready)),
     stopAgent: Effect.void,
     stop: Effect.void,
   };
@@ -403,6 +411,55 @@ describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
         yield* reactor.handle(makeRunEndedEvent(threadB, "completed"));
 
         expect(yield* devices.sessionsForThread(threadB)).toEqual([]);
+        expect(hostProcesses.size).toBe(0);
+        expect(deviceProcesses.size).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "retries idle SSH mirror cleanup once the host reconnects after a transient disconnect",
+    () =>
+      Effect.gen(function* () {
+        const sshHostId = DeviceHostId.make("ssh:remote-host");
+        const threadA = ThreadId.make("thread-ssh-reconnect");
+        let connected = true;
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+          [threadA, idleShell(threadA)],
+        ]);
+        const { devices, reactor, hostProcesses, deviceProcesses } = yield* makeHarness(shells, {
+          hostId: sshHostId,
+          hostKind: "ssh",
+          isConnected: () => connected,
+        });
+
+        yield* devices.open(
+          {
+            threadId: threadA,
+            hostId: sshHostId,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+
+        // Run ends while SSH host is temporarily disconnected.
+        connected = false;
+        yield* reactor.handle(makeRunEndedEvent(threadA, "completed"));
+        expect(yield* devices.sessionsForThread(threadA)).toHaveLength(1);
+        expect(hostProcesses.size).toBe(1);
+
+        // SSH reconnects and device state publishes ready again.
+        connected = true;
+        const state = yield* devices.state;
+        yield* reactor.handleDeviceState({
+          ...state,
+          hostStatuses: {
+            ...state.hostStatuses,
+            [sshHostId]: { status: "ready" },
+          },
+        });
+
+        expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
         expect(hostProcesses.size).toBe(0);
         expect(deviceProcesses.size).toBe(0);
       }),
