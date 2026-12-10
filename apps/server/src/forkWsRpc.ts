@@ -4,6 +4,7 @@ import {
   PreviewViewerClientRpcGroup,
   FeatureMapRpcs,
   PromachosHomeRpcGroup,
+  PromachosVoiceRpcGroup,
   IssueLinksRpcGroup,
   ScheduledTaskRunsRpcGroup,
   SpectrumRpcGroup,
@@ -15,6 +16,7 @@ import { RpcInstrumentation } from "./observability/RpcInstrumentation.ts";
 export const group = RpcGroup.make(...IssueRpcs, ...FeatureMapRpcs)
   .merge(
     PromachosHomeRpcGroup,
+    PromachosVoiceRpcGroup,
     IssueLinksRpcGroup,
     ScheduledTaskRunsRpcGroup,
     SpectrumRpcGroup,

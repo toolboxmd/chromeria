@@ -11,6 +11,7 @@ import {
   backfillScheduledTasks,
   scheduledTasksBackfillId,
 } from "../scheduledTaskChecks/v1Import.ts";
+import { ensurePromachosVoiceSchema } from "../promachos/voice/PromachosVoiceStore.ts";
 import { ensureSpectrumSchema } from "../spectrum/store.ts";
 
 export interface ForkV1Backfill {
@@ -43,6 +44,7 @@ export class ForkV1BackfillError extends Schema.TaggedError<ForkV1BackfillError>
  */
 export const forkV1Backfills: ReadonlyArray<ForkV1Backfill> = [
   { id: "spectrum-schema", run: ensureSpectrumSchema },
+  { id: "promachos-voice-schema", run: ensurePromachosVoiceSchema },
   {
     id: "thread-people",
     run: backfillThreadPeople.pipe(

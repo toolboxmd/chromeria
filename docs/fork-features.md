@@ -4685,3 +4685,48 @@ sources and reasons.
   ]
 }
 ```
+
+## promachos-voice
+
+```json
+{
+  "id": "promachos-voice",
+  "purpose": "Add real-time Gemini Live voice calls in Promachos threads with single-use WS token auth, fork-owned SQLite transcript storage, lightweight system_notice call receipts, non-blocking thread tools, and cross-provider appContext continuity.",
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/900",
+    "https://github.com/toolboxmd/chromeria/issues/1224"
+  ],
+  "prs": [
+    "https://github.com/toolboxmd/chromeria/compare/main...feat/1224-server-gemini-live-voice"
+  ],
+  "newFiles": ["apps/server/src/promachos/voice/*", "packages/contracts/src/promachosVoice.ts"],
+  "upstreamFiles": ["apps/server/src/sourceControl/sourceControlHostSecrets.test.ts"],
+  "sharedFiles": [
+    "apps/server/src/auth/RpcAuthorization.ts",
+    "apps/server/src/forkWsRpc.ts",
+    "apps/server/src/http/ResourceWebSocketServer.ts",
+    "apps/server/src/observability/RpcInstrumentation.ts",
+    "apps/server/src/orchestration-v2/ContextHandoffService.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnControlService.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
+    "apps/server/src/orchestration-v2/RunExecutionService.ts",
+    "apps/server/src/orchestration-v2/runtimeLayer.ts",
+    "apps/server/src/persistence/forkV1Backfills.ts",
+    "apps/server/src/server.ts",
+    "apps/server/src/serverSettings.test.ts",
+    "apps/server/src/ws.ts",
+    "packages/contracts/src/clientRpcPermissions.ts",
+    "packages/contracts/src/index.ts",
+    "packages/contracts/src/orchestrationV2.ts",
+    "packages/contracts/src/rpc.ts",
+    "packages/contracts/src/settings.ts"
+  ],
+  "keywords": [
+    "promachosVoice",
+    "voiceCallReceipt",
+    "fork_promachos_voice_calls",
+    "promachos-voice",
+    "1224"
+  ]
+}
+```

@@ -63,6 +63,7 @@ import * as ContextmdServing from "../contextmd/ContextmdServing.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
+import * as PromachosVoiceStore from "../promachos/voice/PromachosVoiceStore.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
 import {
@@ -466,6 +467,9 @@ export const layer: Layer.Layer<
     const worktreeRestore = yield* ThreadWorktreeRestore;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const contextmdServing = yield* ContextmdServing.ContextmdServing;
+    const promachosVoiceStore = yield* Effect.serviceOption(
+      PromachosVoiceStore.PromachosVoiceStore,
+    );
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -3174,7 +3178,30 @@ export const layer: Layer.Layer<
             deliveredItemIds: freshContext.deliveredItemIds,
             retryHandoff: yield* prepareRetryHandoff(freshContext),
           };
-          yield* startWithHandoffs({ ...turnInput, providerThread: recoveredThread });
+          const isSlashCommand = turnInput.message.text.trim().startsWith("/");
+          const recoveredVoiceContext =
+            projection.thread.bare !== undefined || isSlashCommand
+              ? { callIds: [], entries: [] }
+              : yield* PromachosVoiceStore.forProvider(promachosVoiceStore, {
+                  threadId: projection.thread.id,
+                  providerThreadId: recoveredThread.id,
+                  nativeThreadId: recoveredThread.nativeThreadRef?.nativeId,
+                });
+          const { appContext: previousAppContext, ...turnInputWithoutAppContext } = turnInput;
+          const nonVoiceAppContext = (previousAppContext ?? []).filter(
+            (entry) => !entry.key.startsWith("promachos_voice_"),
+          );
+          const recoveredAppContext = [...nonVoiceAppContext, ...recoveredVoiceContext.entries];
+          yield* startWithHandoffs({
+            ...turnInputWithoutAppContext,
+            providerThread: recoveredThread,
+            ...(recoveredAppContext.length === 0 ? {} : { appContext: recoveredAppContext }),
+          });
+          yield* PromachosVoiceStore.markDeliveredForProvider(promachosVoiceStore, {
+            callIds: recoveredVoiceContext.callIds,
+            providerThreadId: recoveredThread.id,
+            nativeThreadId: recoveredThread.nativeThreadRef?.nativeId,
+          });
           return recoveredThread;
         },
         Effect.mapError((cause) =>

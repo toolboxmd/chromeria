@@ -3,8 +3,11 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { assert, it } from "@effect/vitest";
 import {
   ContextTransferId,
+  IsoDateTime,
   MessageId,
+  NonNegativeInt,
   ProjectId,
+  PromachosVoiceCallId,
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
@@ -17,7 +20,15 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import * as PromachosVoiceStore from "../promachos/voice/PromachosVoiceStore.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
+import {
+  DEFAULT_HANDOFF_TOKEN_CAP,
+  handoffByteCap,
+  handoffCoverage,
+  historicalMessage,
+  selectHistory,
+} from "@t3tools/provider-core/server/handoffBudget";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
 
@@ -483,4 +494,454 @@ it.effect("portable fork history stops at /clear (freshContext) and drops ancest
     );
     assert.deepEqual(texts, ["after clear"]);
   }),
+);
+
+it.effect(
+  "fork delta retains older spoken voice facts when the latest assistant reply is 62,360 chars (latest-user priority), near-cap (63,600 chars), or oversized (262,144 chars)",
+  () =>
+    Effect.gen(function* () {
+      const sourceThreadId = ThreadId.make("thread:fork-voice-near-cap-source");
+      const targetThreadId = ThreadId.make("thread:fork-voice-near-cap-target");
+      const callId = PromachosVoiceCallId.make("voice:near-cap-survivor");
+      const now = DateTime.makeUnsafe("2026-12-09T20:00:00.000Z");
+      const startedAt = IsoDateTime.make("2026-12-09T19:59:00.000Z");
+      const endedAt = IsoDateTime.make("2026-12-09T19:59:30.000Z");
+      let getCallCount = 0;
+
+      const voiceStoreMock = Layer.mock(PromachosVoiceStore.PromachosVoiceStore)({
+        getFreshContextBoundaryOrdinal: () => Effect.succeed(0),
+        getCall: (threadId, requestedCallId) => {
+          getCallCount += 1;
+          if (threadId === sourceThreadId && requestedCallId === callId) {
+            return Effect.succeedSome({
+              callId,
+              threadId: sourceThreadId,
+              title: "Near-cap call",
+              status: "finalized" as const,
+              startedAt,
+              endedAt,
+              durationSeconds: NonNegativeInt.make(30),
+              model: "gemini-4-live",
+              voice: "Puck",
+              language: "auto",
+              endReason: "hangup" as const,
+              entries: [
+                {
+                  id: "e-near-cap-1",
+                  speaker: "user" as const,
+                  text: "OLDER_SPOKEN_FACT_SURVIVES_NEAR_CAP",
+                  timestamp: startedAt,
+                },
+              ],
+            });
+          }
+          return Effect.succeedNone;
+        },
+      });
+
+      const layerWithVoice = ContextHandoffService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThread: (id) => Effect.succeed(idleThreadProjection(liveThreadShell(id)).thread),
+            }),
+            voiceStoreMock,
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+        const voiceReceiptItem: OrchestrationV2TurnItem = {
+          id: TurnItemId.make(`voice-call:${callId}`),
+          threadId: sourceThreadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: "Near-cap call",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "system_notice",
+          message: "Near-cap call · 00:30",
+          voiceCallReceipt: {
+            callId,
+            title: "Near-cap call",
+            durationSeconds: NonNegativeInt.make(30),
+            startedAt,
+            endedAt,
+            entryCount: NonNegativeInt.make(1),
+          },
+        };
+
+        for (const replySize of [62_360, 63_600, 262_144] as const) {
+          getCallCount = 0;
+          const unselectableAssistantItem: OrchestrationV2TurnItem = {
+            id: TurnItemId.make(`assistant-reply-${replySize}`),
+            threadId: sourceThreadId,
+            runId: RunId.make(`run-${replySize}`),
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "assistant_message",
+            messageId: MessageId.make(`msg-${replySize}`),
+            streaming: false,
+            text: "A".repeat(replySize),
+          };
+          const deltaItems: ReadonlyArray<OrchestrationV2TurnItem> = [
+            voiceReceiptItem,
+            unselectableAssistantItem,
+          ];
+          const handoff = yield* service.prepareForkDelta({
+            sourceThreadId,
+            targetThreadId,
+            targetRunId: RunId.make(`run-fork-${replySize}`),
+            transferId: ContextTransferId.make(`transfer-${replySize}`),
+            fromProviderThreadIds: [ProviderThreadId.make("pt-src")],
+            toProviderThreadId: ProviderThreadId.make("pt-dst"),
+            fromProviderInstanceId: ProviderInstanceId.make("codex"),
+            toProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+            coveredRunOrdinals: { from: 1, to: 2 },
+            deltaItems,
+            createdAt: now,
+          });
+          assert.equal(getCallCount, 1);
+          assert.isTrue(
+            handoff.history?.messages.some((message) =>
+              message.text.includes("OLDER_SPOKEN_FACT_SURVIVES_NEAR_CAP"),
+            ) ?? false,
+          );
+          // Compare directly against selectHistory on the expanded messages for parity.
+          const expandedVoiceMsg = handoff.history?.messages.find(
+            (message) => message.itemId === voiceReceiptItem.id,
+          );
+          assert.isTrue(expandedVoiceMsg !== undefined);
+          if (expandedVoiceMsg !== undefined) {
+            const directSelected = selectHistory({
+              messages: [expandedVoiceMsg, historicalMessage(unselectableAssistantItem)!],
+              coverage: handoffCoverage({
+                threadId: sourceThreadId,
+                coveredRunOrdinals: { from: 1, to: 2 },
+                items: deltaItems,
+              }),
+              budget: handoffByteCap(DEFAULT_HANDOFF_TOKEN_CAP),
+            });
+            assert.deepEqual(
+              handoff.history?.messages.map((message) => message.itemId),
+              directSelected.messages.map((message) => message.itemId),
+            );
+          }
+          if (replySize >= 63_600) {
+            assert.isFalse(
+              handoff.history?.messages.some(
+                (message) => message.itemId === unselectableAssistantItem.id,
+              ) ?? false,
+            );
+          }
+        }
+      }).pipe(Effect.provide(layerWithVoice));
+    }),
+);
+
+it.effect(
+  "fork delta filters spanning voice call entries by fresh-context boundary and uses neutral header when any entry is excluded",
+  () =>
+    Effect.gen(function* () {
+      const sourceThreadId = ThreadId.make("thread:fork-voice-clear-source");
+      const targetThreadId = ThreadId.make("thread:fork-voice-clear-target");
+      const spanningCallId = PromachosVoiceCallId.make("voice:spanning-clear-call");
+      const preOnlyCallId = PromachosVoiceCallId.make("voice:pre-clear-only-call");
+      const clearRunId = RunId.make("run-clear-ordinal-4");
+      const now = DateTime.makeUnsafe("2026-12-09T21:00:00.000Z");
+      const startedAt = IsoDateTime.make("2026-12-09T20:58:00.000Z");
+      const endedAt = IsoDateTime.make("2026-12-09T20:59:30.000Z");
+
+      const voiceStoreMock = Layer.mock(PromachosVoiceStore.PromachosVoiceStore)({
+        getFreshContextBoundaryOrdinal: (_threadId, _maxOrdinal) => Effect.succeed(4),
+        getCall: (threadId, requestedCallId) => {
+          if (threadId === sourceThreadId && requestedCallId === spanningCallId) {
+            return Effect.succeedSome({
+              callId: spanningCallId,
+              threadId: sourceThreadId,
+              title: "PRE_CLEAR_TITLE_SECRET_MARKER",
+              status: "finalized" as const,
+              startedAt,
+              endedAt,
+              durationSeconds: NonNegativeInt.make(90),
+              model: "gemini-4-live",
+              voice: "Puck",
+              language: "auto",
+              endReason: "hangup" as const,
+              freshContextOrdinal: NonNegativeInt.make(4),
+              entries: [
+                {
+                  id: "e-ord-3",
+                  speaker: "user" as const,
+                  text: "ORDINAL_3_PRE_CLEAR_SECRET",
+                  timestamp: startedAt,
+                  freshContextOrdinal: NonNegativeInt.make(3),
+                },
+                {
+                  id: "e-ord-null",
+                  speaker: "user" as const,
+                  text: "OUTAGE_UNKNOWN_BOUNDARY_SECRET",
+                  timestamp: startedAt,
+                  freshContextOrdinal: null,
+                },
+                {
+                  id: "e-ord-4",
+                  speaker: "user" as const,
+                  text: "ORDINAL_4_POST_CLEAR_FACT",
+                  timestamp: endedAt,
+                  freshContextOrdinal: NonNegativeInt.make(4),
+                },
+              ],
+            });
+          }
+          if (threadId === sourceThreadId && requestedCallId === preOnlyCallId) {
+            return Effect.succeedSome({
+              callId: preOnlyCallId,
+              threadId: sourceThreadId,
+              title: "PRE_ONLY_TITLE_SECRET",
+              status: "finalized" as const,
+              startedAt,
+              endedAt,
+              durationSeconds: NonNegativeInt.make(20),
+              model: "gemini-4-live",
+              voice: "Puck",
+              language: "auto",
+              endReason: "hangup" as const,
+              freshContextOrdinal: NonNegativeInt.make(3),
+              entries: [
+                {
+                  id: "e-pre-only",
+                  speaker: "user" as const,
+                  text: "PRE_ONLY_SECRET_OMITTED",
+                  timestamp: startedAt,
+                  freshContextOrdinal: NonNegativeInt.make(3),
+                },
+              ],
+            });
+          }
+          return Effect.succeedNone;
+        },
+      });
+
+      const layerWithVoice = ContextHandoffService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThread: (id) => Effect.succeed(idleThreadProjection(liveThreadShell(id)).thread),
+            }),
+            voiceStoreMock,
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+        const preOnlyReceipt: OrchestrationV2TurnItem = {
+          id: TurnItemId.make(`voice-call:${preOnlyCallId}`),
+          threadId: sourceThreadId,
+          runId: clearRunId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: "PRE_ONLY_TITLE_SECRET",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "system_notice",
+          message: "PRE_ONLY_TITLE_SECRET · 00:20",
+          voiceCallReceipt: {
+            callId: preOnlyCallId,
+            title: "PRE_ONLY_TITLE_SECRET",
+            durationSeconds: NonNegativeInt.make(20),
+            startedAt,
+            endedAt,
+            entryCount: NonNegativeInt.make(1),
+          },
+        };
+        const spanningReceipt: OrchestrationV2TurnItem = {
+          id: TurnItemId.make(`voice-call:${spanningCallId}`),
+          threadId: sourceThreadId,
+          runId: clearRunId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 2,
+          status: "completed",
+          title: "PRE_CLEAR_TITLE_SECRET_MARKER",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "system_notice",
+          message: "PRE_CLEAR_TITLE_SECRET_MARKER · 01:30",
+          voiceCallReceipt: {
+            callId: spanningCallId,
+            title: "PRE_CLEAR_TITLE_SECRET_MARKER",
+            durationSeconds: NonNegativeInt.make(90),
+            startedAt,
+            endedAt,
+            entryCount: NonNegativeInt.make(2),
+          },
+        };
+
+        const handoff = yield* service.prepareForkDelta({
+          sourceThreadId,
+          targetThreadId,
+          targetRunId: RunId.make("run-fork-clear-1"),
+          transferId: ContextTransferId.make("transfer-fork-clear-1"),
+          fromProviderThreadIds: [ProviderThreadId.make("pt-clear-src")],
+          toProviderThreadId: ProviderThreadId.make("pt-clear-dst"),
+          fromProviderInstanceId: ProviderInstanceId.make("codex"),
+          toProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+          coveredRunOrdinals: { from: 4, to: 4 },
+          deltaItems: [preOnlyReceipt, spanningReceipt],
+          createdAt: now,
+        });
+
+        const selectedMessages = handoff.history?.messages ?? [];
+        assert.equal(selectedMessages.length, 1);
+        assert.equal(selectedMessages[0]!.itemId, spanningReceipt.id);
+        assert.include(selectedMessages[0]!.text, "ORDINAL_4_POST_CLEAR_FACT");
+        assert.include(selectedMessages[0]!.text, "Voice chat");
+        assert.notInclude(selectedMessages[0]!.text, "ORDINAL_3_PRE_CLEAR_SECRET");
+        assert.notInclude(selectedMessages[0]!.text, "OUTAGE_UNKNOWN_BOUNDARY_SECRET");
+        assert.notInclude(selectedMessages[0]!.text, "PRE_CLEAR_TITLE_SECRET_MARKER");
+        assert.notInclude(selectedMessages[0]!.text, "PRE_ONLY_SECRET_OMITTED");
+      }).pipe(Effect.provide(layerWithVoice));
+    }),
+);
+
+it.effect(
+  "fork delta fails closed and omits voice receipts when getFreshContextBoundaryOrdinal fails",
+  () =>
+    Effect.gen(function* () {
+      const sourceThreadId = ThreadId.make("thread:fork-voice-boundary-fail-source");
+      const targetThreadId = ThreadId.make("thread:fork-voice-boundary-fail-target");
+      const clearedCallId = PromachosVoiceCallId.make("voice:cleared-call-must-not-leak");
+      const now = DateTime.makeUnsafe("2026-12-09T21:10:00.000Z");
+      const startedAt = IsoDateTime.make("2026-12-09T21:08:00.000Z");
+      const endedAt = IsoDateTime.make("2026-12-09T21:09:00.000Z");
+      let getCallCount = 0;
+
+      const failingBoundaryStore = Layer.mock(PromachosVoiceStore.PromachosVoiceStore)({
+        getFreshContextBoundaryOrdinal: () =>
+          Effect.fail(
+            new PromachosVoiceStore.PromachosVoiceStoreError({
+              operation: "listUnseenForProvider.boundary",
+              cause: new Error("SQLITE_BUSY: cannot query fresh-context boundary"),
+            }),
+          ),
+        getCall: () => {
+          getCallCount += 1;
+          return Effect.succeedSome({
+            callId: clearedCallId,
+            threadId: sourceThreadId,
+            title: "CLEARED_TITLE_MUST_NOT_LEAK",
+            status: "finalized" as const,
+            startedAt,
+            endedAt,
+            durationSeconds: NonNegativeInt.make(60),
+            model: "gemini-4-live",
+            voice: "Puck",
+            language: "auto",
+            endReason: "hangup" as const,
+            freshContextOrdinal: NonNegativeInt.make(1),
+            entries: [
+              {
+                id: "e-cleared-1",
+                speaker: "user" as const,
+                text: "CLEARED_SPEECH_MUST_NOT_LEAK",
+                timestamp: startedAt,
+                freshContextOrdinal: NonNegativeInt.make(1),
+              },
+            ],
+          });
+        },
+      });
+
+      const layerFailingBoundary = ContextHandoffService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThread: (id) => Effect.succeed(idleThreadProjection(liveThreadShell(id)).thread),
+            }),
+            failingBoundaryStore,
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+        const clearedReceipt: OrchestrationV2TurnItem = {
+          id: TurnItemId.make(`voice-call:${clearedCallId}`),
+          threadId: sourceThreadId,
+          runId: RunId.make("run-2"),
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: "CLEARED_TITLE_MUST_NOT_LEAK",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "system_notice",
+          message: "CLEARED_TITLE_MUST_NOT_LEAK · 01:00",
+          voiceCallReceipt: {
+            callId: clearedCallId,
+            title: "CLEARED_TITLE_MUST_NOT_LEAK",
+            durationSeconds: NonNegativeInt.make(60),
+            startedAt,
+            endedAt,
+            entryCount: NonNegativeInt.make(1),
+          },
+        };
+
+        const handoff = yield* service.prepareForkDelta({
+          sourceThreadId,
+          targetThreadId,
+          targetRunId: RunId.make("run-fork-fail-closed-1"),
+          transferId: ContextTransferId.make("transfer-fork-fail-closed-1"),
+          fromProviderThreadIds: [ProviderThreadId.make("pt-fail-src")],
+          toProviderThreadId: ProviderThreadId.make("pt-fail-dst"),
+          fromProviderInstanceId: ProviderInstanceId.make("codex"),
+          toProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+          coveredRunOrdinals: { from: 1, to: 2 },
+          deltaItems: [clearedReceipt],
+          createdAt: now,
+        });
+
+        assert.equal(getCallCount, 0);
+        const text = (handoff.history?.messages ?? []).map((msg) => msg.text).join("\n");
+        assert.notInclude(text, "CLEARED_SPEECH_MUST_NOT_LEAK");
+        assert.notInclude(text, "CLEARED_TITLE_MUST_NOT_LEAK");
+      }).pipe(Effect.provide(layerFailingBoundary));
+    }),
 );

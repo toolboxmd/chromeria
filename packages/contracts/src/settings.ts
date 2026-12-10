@@ -1,3 +1,8 @@
+import {
+  DEFAULT_PROMACHOS_VOICE_SETTINGS,
+  PromachosVoiceSettings,
+  PromachosVoiceSettingsPatch,
+} from "./promachosVoice.ts";
 import { ReadAloudPreference, ReadAloudSettings } from "./readAloud.ts";
 import {
   ProjectSpectrumSettings,
@@ -1472,6 +1477,7 @@ export const CloudSpeechCredentials = Schema.Struct({
   xai: CloudSpeechCredential,
   openrouter: CloudSpeechCredential,
   elevenlabs: CloudSpeechCredential,
+  gemini: CloudSpeechCredential,
 });
 
 export const ServerSettings = Schema.Struct({
@@ -1541,7 +1547,7 @@ export const ServerSettings = Schema.Struct({
   enablePreviewTunnel: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   cloudSpeechCredentials: CloudSpeechCredentials.pipe(
     Schema.withDecodingDefault(
-      Effect.succeed({ openai: "", xai: "", openrouter: "", elevenlabs: "" }),
+      Effect.succeed({ openai: "", xai: "", openrouter: "", elevenlabs: "", gemini: "" }),
     ),
   ),
   speechModelId: Schema.String.pipe(
@@ -1658,6 +1664,10 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Fork: which of this machine's projects is the Promachos home. Every client reads it from here. */
   promachosHome: Schema.NullOr(ProjectId).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+  /** Fork: default Gemini Live model, voice, playback speed, and language for Promachos voice calls. */
+  promachosVoice: PromachosVoiceSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_PROMACHOS_VOICE_SETTINGS)),
+  ),
   /** Beta: Claude and Codex predict the next prompt after completed turns. Codex follows a change at once; open Claude threads after they restart. */
   promptSuggestionsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Beta: agents reach HTTP MCP servers T3 signed in to through T3, which adds the sign-in. */
@@ -2318,6 +2328,7 @@ export const ServerSettingsPatch = Schema.Struct({
       xai: Schema.optionalKey(SettingsSecretValue),
       openrouter: Schema.optionalKey(SettingsSecretValue),
       elevenlabs: Schema.optionalKey(SettingsSecretValue),
+      gemini: Schema.optionalKey(SettingsSecretValue),
     }),
   ),
   speechModelId: Schema.optionalKey(Schema.String),
@@ -2386,6 +2397,7 @@ export const ServerSettingsPatch = Schema.Struct({
   // Applied under the settings service's write lock, only while `autoBalance` is unset.
   migrateAutoBalance: Schema.optionalKey(AutoBalanceSettings),
   promachosHome: Schema.optionalKey(Schema.NullOr(ProjectId)),
+  promachosVoice: Schema.optionalKey(PromachosVoiceSettingsPatch),
   promptSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),
   mcpGatewayEnabled: Schema.optionalKey(Schema.Boolean),
   dismissedMcpSignIns: Schema.optionalKey(Schema.Array(Schema.String)),

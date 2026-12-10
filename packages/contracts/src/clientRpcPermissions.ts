@@ -1,6 +1,7 @@
 import { DeviceViewerOpenInput } from "./device.ts";
 import { PreviewViewerOpenInput } from "./preview.ts";
 import { PROMACHOS_HOME_WS_METHODS } from "./promachosHome.ts";
+import { PROMACHOS_VOICE_WS_METHODS } from "./promachosVoice.ts";
 import * as Schema from "effect/Schema";
 import { GitPreparePullRequestThreadInput, GitRunStackedActionInput } from "./git.ts";
 import {
@@ -51,6 +52,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
   [PROMACHOS_HOME_WS_METHODS.create]: AuthOrchestrationOperateScope,
+  [PROMACHOS_VOICE_WS_METHODS.startVoiceCall]: AuthOrchestrationOperateScope,
+  [PROMACHOS_VOICE_WS_METHODS.getVoiceCallTranscript]: AuthOrchestrationReadScope,
   [WS_METHODS.pullRequestsRunAction]: AuthSourceControlWriteScope,
   [WS_METHODS.pullRequestsUpdate]: AuthSourceControlWriteScope,
   [WS_METHODS.pullRequestsComment]: AuthSourceControlWriteScope,

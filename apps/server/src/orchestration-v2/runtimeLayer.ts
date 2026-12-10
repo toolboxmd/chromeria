@@ -24,6 +24,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as PromachosVoiceStore from "../promachos/voice/PromachosVoiceStore.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as McpAppRequests from "../mcpApps/McpAppRequests.ts";
 import * as McpSignInNotices from "../mcp/McpSignInNotices.ts";
@@ -167,7 +168,9 @@ const layerCheckpointServiceProvided = CheckpointService.layer.pipe(
   Layer.provide(Layer.merge(IdAllocator.layer, layerWorkspaceFoldersProvided)),
 );
 const layerContextHandoffServiceProvided = ContextHandoffService.layer.pipe(
-  Layer.provide(Layer.merge(IdAllocator.layer, ProjectionStore.layer)),
+  Layer.provide(
+    Layer.mergeAll(IdAllocator.layer, ProjectionStore.layer, PromachosVoiceStore.layer),
+  ),
 );
 
 const layerProviderAdapterRegistryProvided =
@@ -209,6 +212,7 @@ const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       McpAppModelContext.layer,
+      PromachosVoiceStore.layer,
       PreviewAgentActivity.layer,
       layerCheckpointServiceProvided,
       layerEventSink,
@@ -226,6 +230,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
     Layer.mergeAll(
       layerBareLaunchProvided,
       layerContextHandoffServiceProvided,
+      PromachosVoiceStore.layer,
       layerEventSink,
       IdAllocator.layer,
       ProjectionStore.layer,
@@ -244,6 +249,7 @@ const layerProviderTurnControlServiceProvided = ProviderTurnControlService.layer
     Layer.mergeAll(
       layerEventSink,
       McpAppModelContext.layer,
+      PromachosVoiceStore.layer,
       ProjectionStore.layer,
       layerProviderSessionManagerProvided,
     ),

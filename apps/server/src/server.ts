@@ -75,6 +75,12 @@ import * as CloudSpeech from "./speech/CloudSpeech.ts";
 import { speechHttpApiLayer } from "./speech/http.ts";
 import * as OpenRouterSignIn from "./speech/OpenRouterSignIn.ts";
 import { speechStreamRouteLayer } from "./speech/stream.ts";
+import { promachosVoiceRouteLayer } from "./promachos/voice/PromachosVoiceRoute.ts";
+import * as PromachosVoiceConfig from "./promachos/voice/PromachosVoiceConfig.ts";
+import * as PromachosVoiceService from "./promachos/voice/PromachosVoiceService.ts";
+import * as PromachosVoiceStore from "./promachos/voice/PromachosVoiceStore.ts";
+import * as CommandReceiptStoreV2 from "./orchestration-v2/CommandReceiptStore.ts";
+import * as EventStoreV2 from "./orchestration-v2/EventStore.ts";
 import * as SpeechSynthesisStreams from "./speech/synthesisStreams.ts";
 import * as PullRequestProviderRegistry from "./pullRequest/PullRequestProviderRegistry.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
@@ -93,6 +99,7 @@ import * as ProviderUsageAnalytics from "./telemetry/ProviderUsageAnalytics.ts";
 import * as ModelManifest from "./provider/ModelManifest.ts";
 import * as ResetCreditCoordinator from "./provider/resetCreditCoordinator.ts";
 import * as ResetRedemptions from "./prism/ResetRedemptions.ts";
+import * as Prism from "./prism/PrismService.ts";
 import * as EventNdjsonLogger from "./provider/EventNdjsonLogger.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -1007,7 +1014,7 @@ const layerMakeRoutes = Layer.mergeAll(
     CookieMirrorRoute.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,
-    speechStreamRouteLayer,
+    Layer.merge(speechStreamRouteLayer, promachosVoiceRouteLayer),
     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
   ),
   McpGatewayHttp.layer.pipe(
@@ -1042,6 +1049,25 @@ const layerMakeRoutes = Layer.mergeAll(
   .pipe(
     Layer.provide(DeviceHubProxy.layerViewers),
     Layer.provide(ServerBrowserStream.layerViewers),
+    Layer.provide(
+      PromachosVoiceService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            PromachosVoiceStore.layer,
+            PromachosVoiceConfig.layer,
+            SecretResolver.layer,
+            ProjectionStoreV2.layer,
+            ProjectStore.layer,
+            RuntimeLayer.layerEventSink,
+            EventStoreV2.layerFromOrchestrationEventStore,
+            CommandReceiptStoreV2.layerFromApplicationReceipts,
+            IdAllocator.layer,
+            Prism.layer,
+            ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
+          ),
+        ),
+      ),
+    ),
     // Guides read through the same pull request service as every other surface.
     Layer.provide(
       PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
