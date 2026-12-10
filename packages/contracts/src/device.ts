@@ -1498,6 +1498,28 @@ export const DeviceToolCloseInput = Schema.Struct({
 });
 export type DeviceToolCloseInput = typeof DeviceToolCloseInput.Type;
 
+export const DeviceClosedSession = Schema.Struct({
+  hostId: DeviceHostId,
+  deviceId: DeviceId,
+  platform: DevicePlatform,
+  shutdown: Schema.Boolean,
+});
+export type DeviceClosedSession = typeof DeviceClosedSession.Type;
+
+export const DeviceMirrorStopResult = Schema.Struct({
+  hostId: DeviceHostId,
+  deviceId: DeviceId,
+  hostPids: Schema.Array(Schema.Int),
+  devicePids: Schema.Array(Schema.Int),
+});
+export type DeviceMirrorStopResult = typeof DeviceMirrorStopResult.Type;
+
+export const DeviceCloseResult = Schema.Struct({
+  closedSessions: Schema.Array(DeviceClosedSession),
+  stoppedMirrors: Schema.Array(DeviceMirrorStopResult),
+});
+export type DeviceCloseResult = typeof DeviceCloseResult.Type;
+
 export class DeviceToolUnavailableError extends Schema.TaggedError<DeviceToolUnavailableError>()(
   "DeviceToolUnavailableError",
   {

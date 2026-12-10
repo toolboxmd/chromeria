@@ -1,0 +1,337 @@
+import { describe, expect, it } from "@effect/vitest";
+import {
+  DeviceId,
+  EventId,
+  LOCAL_DEVICE_HOST_ID,
+  NodeId,
+  RunId,
+  ThreadId,
+  type DeviceSummary,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+
+import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as DeviceHost from "./DeviceHost.ts";
+import * as DeviceMirrorLifecycleReactor from "./DeviceMirrorLifecycleReactor.ts";
+import * as DeviceService from "./DeviceService.ts";
+
+const TV_SERIAL = DeviceId.make("192.168.1.50:5555");
+const NOW = DateTime.makeUnsafe("2026-12-10T01:00:00.000Z");
+
+const makeRunEndedEvent = (
+  threadId: ThreadId,
+  status: "completed" | "failed" | "cancelled" | "interrupted",
+): OrchestrationV2DomainEvent =>
+  ({
+    id: EventId.make(`event:run:${threadId}:${status}`),
+    type: "run.updated",
+    threadId,
+    runId: RunId.make(`run:${threadId}`),
+    occurredAt: NOW,
+    payload: {
+      id: RunId.make(`run:${threadId}`),
+      threadId,
+      status,
+      completedAt: NOW,
+    },
+  }) as unknown as OrchestrationV2DomainEvent;
+
+const makeSubagentCompletedEvent = (parentThreadId: ThreadId): OrchestrationV2DomainEvent =>
+  ({
+    id: EventId.make(`event:subagent:${parentThreadId}`),
+    type: "subagent.updated",
+    threadId: parentThreadId,
+    occurredAt: NOW,
+    payload: {
+      id: "subagent-1",
+      threadId: parentThreadId,
+      runId: RunId.make(`run:${parentThreadId}`),
+      nodeId: NodeId.make("node-1"),
+      status: "completed",
+    },
+  }) as unknown as OrchestrationV2DomainEvent;
+
+const makeHarness = Effect.fn("makeHarness")(function* (
+  shells: Map<ThreadId, OrchestrationV2ThreadShell | null>,
+) {
+  const hostProcesses = new Map<number, string>([
+    [
+      7101,
+      `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60`,
+    ],
+  ]);
+  const deviceProcesses = new Map<number, string>([
+    [9101, "app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60"],
+  ]);
+  const releasedSessions: Array<{ session: string; deviceId: string }> = [];
+
+  const tv: Omit<DeviceSummary, "hostId"> = {
+    id: TV_SERIAL,
+    name: "TCL Smart TV Pro",
+    platform: "android",
+    version: "Android 14",
+    booted: true,
+    physical: true,
+  };
+
+  const run: DeviceHost.DeviceHostReady["run"] = (command, args) =>
+    Effect.sync(() => {
+      if (command === "ps") {
+        const lines = [...hostProcesses.entries()].map(
+          ([pid, cmd]) => `${String(pid).padStart(5)} ${cmd}`,
+        );
+        return { code: 0, stdout: lines.join("\n"), stderr: "" };
+      }
+      if (command === "kill") {
+        for (const pid of args.filter((arg) => /^\d+$/.test(arg)).map(Number)) {
+          hostProcesses.delete(pid);
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (command === "adb" && args[0] === "-s" && args[2] === "shell") {
+        if (args[3] === "kill") {
+          for (const pid of args
+            .slice(4)
+            .filter((arg) => /^\d+$/.test(arg))
+            .map(Number)) {
+            deviceProcesses.delete(pid);
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (args[3] === "rm") return { code: 0, stdout: "", stderr: "" };
+        const lines = [...deviceProcesses.entries()].map(([pid, cmd]) => `${pid} ${cmd}`);
+        return { code: 0, stdout: lines.join("\n"), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    });
+
+  const ready: DeviceHost.DeviceHostReady = {
+    nodePath: process.execPath,
+    hub: { origin: "http://hub.test" },
+    releaseAgentSession: (session, deviceId) =>
+      Effect.sync(() => {
+        releasedSessions.push({ session, deviceId });
+      }),
+    devices: {
+      list: Effect.succeed({ devices: [tv], detail: undefined }),
+      boot: (device) => Effect.succeed(device.id),
+      attach: () => Effect.void,
+      shutdown: () => Effect.void,
+      screenshot: () => Effect.succeed(new Uint8Array()),
+    },
+    run,
+    helpers: { serveSimAxSettings: null, serveSimCli: null },
+  };
+
+  const host: DeviceHost.DeviceHost["Service"] = {
+    id: LOCAL_DEVICE_HOST_ID,
+    label: "This machine",
+    summary: Effect.succeed({
+      id: LOCAL_DEVICE_HOST_ID,
+      kind: "local",
+      label: "This machine",
+      platforms: [{ platform: "android", available: true }],
+      hubInstalled: true,
+      agentDeviceInstalled: true,
+    }),
+    platformAvailability: () => Effect.succeed({ platform: "android", available: true }),
+    ensureReady: () => Effect.succeed(ready),
+    ensureAgentReady: () => Effect.succeed({ ...ready, agentDevice: null }),
+    current: Effect.succeed(ready),
+    stopAgent: Effect.void,
+    stop: Effect.void,
+  };
+
+  const settingsLayer = ServerSettings.layerTest({
+    enableDeviceSupport: true,
+    enableAgentDeviceAccess: true,
+  });
+
+  const devices = yield* DeviceService.makeWithHosts(new Map([[host.id, host]])).pipe(
+    Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)),
+  );
+
+  const reactor = yield* DeviceMirrorLifecycleReactor.DeviceMirrorLifecycleReactor.pipe(
+    Effect.provide(
+      DeviceMirrorLifecycleReactor.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(DeviceService.DeviceService, devices),
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.empty,
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  return { devices, reactor, hostProcesses, deviceProcesses, releasedSessions };
+});
+
+const idleShell = (
+  threadId: ThreadId,
+  overrides: Partial<OrchestrationV2ThreadShell> = {},
+): OrchestrationV2ThreadShell => ({
+  ...McpToolAccessTestkit.liveThreadShell(threadId),
+  activeRunId: null,
+  activityRunStatus: null,
+  status: "completed",
+  pendingBackgroundTasks: [],
+  ...overrides,
+});
+
+describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
+  it.effect(
+    "closes an agent-opened device session and stops its scrcpy mirror when the opening run finishes",
+    () =>
+      Effect.gen(function* () {
+        const threadA = ThreadId.make("thread-velvet-worker");
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+          [threadA, idleShell(threadA)],
+        ]);
+        const { devices, reactor, hostProcesses, deviceProcesses, releasedSessions } =
+          yield* makeHarness(shells);
+
+        yield* devices.open(
+          {
+            threadId: threadA,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+
+        yield* reactor.handle(makeRunEndedEvent(threadA, "completed"));
+
+        expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
+        expect(releasedSessions).toHaveLength(1);
+        expect(hostProcesses.size).toBe(0);
+        expect(deviceProcesses.size).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "keeps the mirror alive while completion-holding background work is pending, then stops it once that work ends",
+    () =>
+      Effect.gen(function* () {
+        const threadA = ThreadId.make("thread-parent");
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+          [
+            threadA,
+            idleShell(threadA, {
+              pendingBackgroundTasks: [{ kind: "subagent" as const, taskId: "task-1" }],
+            }),
+          ],
+        ]);
+        const { devices, reactor, hostProcesses, deviceProcesses } = yield* makeHarness(shells);
+
+        yield* devices.open(
+          {
+            threadId: threadA,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+
+        yield* reactor.handle(makeRunEndedEvent(threadA, "completed"));
+        expect(yield* devices.sessionsForThread(threadA)).toHaveLength(1);
+        expect(hostProcesses.size).toBe(1);
+        expect(deviceProcesses.size).toBe(1);
+
+        shells.set(threadA, idleShell(threadA, { pendingBackgroundTasks: [] }));
+        yield* reactor.handle(makeSubagentCompletedEvent(threadA));
+
+        expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
+        expect(hostProcesses.size).toBe(0);
+        expect(deviceProcesses.size).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "does not close a user-opened Device Panel session when a run finishes in that thread",
+    () =>
+      Effect.gen(function* () {
+        const threadA = ThreadId.make("thread-user-panel");
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+          [threadA, idleShell(threadA)],
+        ]);
+        const { devices, reactor, hostProcesses, deviceProcesses } = yield* makeHarness(shells);
+
+        yield* devices.open({
+          threadId: threadA,
+          hostId: LOCAL_DEVICE_HOST_ID,
+          deviceId: TV_SERIAL,
+          platform: "android",
+        });
+
+        yield* reactor.handle(makeRunEndedEvent(threadA, "completed"));
+
+        expect(yield* devices.sessionsForThread(threadA)).toHaveLength(1);
+        expect(hostProcesses.size).toBe(1);
+        expect(deviceProcesses.size).toBe(1);
+      }),
+  );
+
+  it.effect(
+    "closes Thread A's session on run end without stopping the mirror while Thread B still holds the device",
+    () =>
+      Effect.gen(function* () {
+        const threadA = ThreadId.make("thread-a");
+        const threadB = ThreadId.make("thread-b");
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+          [threadA, idleShell(threadA)],
+          [threadB, McpToolAccessTestkit.liveThreadShell(threadB)],
+        ]);
+        const { devices, reactor, hostProcesses, deviceProcesses } = yield* makeHarness(shells);
+
+        yield* devices.open(
+          {
+            threadId: threadA,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+        yield* devices.open(
+          {
+            threadId: threadB,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+
+        yield* reactor.handle(makeRunEndedEvent(threadA, "failed"));
+
+        expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
+        expect(yield* devices.sessionsForThread(threadB)).toHaveLength(1);
+        expect(hostProcesses.size).toBe(1);
+        expect(deviceProcesses.size).toBe(1);
+
+        shells.set(threadB, idleShell(threadB));
+        yield* reactor.handle(makeRunEndedEvent(threadB, "completed"));
+
+        expect(yield* devices.sessionsForThread(threadB)).toEqual([]);
+        expect(hostProcesses.size).toBe(0);
+        expect(deviceProcesses.size).toBe(0);
+      }),
+  );
+});

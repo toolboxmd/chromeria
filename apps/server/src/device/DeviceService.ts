@@ -3,6 +3,8 @@ import {
   type DeviceActionInput,
   type DeviceViewerResource,
   type DeviceCloseInput,
+  type DeviceCloseResult,
+  type DeviceMirrorStopResult,
   type DeviceConfigureInput,
   type DeviceDetail,
   type DeviceDetailInput,
@@ -94,6 +96,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeExpoApi } from "./ExpoApi.ts";
 import * as Exit from "effect/Exit";
 import * as LocalDeviceHost from "./LocalDeviceHost.ts";
+import { makeLocalMirrorRunner, stopAndroidMirror } from "./androidMirrorLifecycle.ts";
 import * as AgentDeviceCommand from "./AgentDeviceCommand.ts";
 import {
   AGENT_DEVICE_VERSION,
@@ -290,9 +293,22 @@ export class DeviceService extends Context.Service<
     readonly retryHost: (hostId: DeviceHostId) => Effect.Effect<DeviceServiceState, DeviceError>;
     readonly open: (
       input: DeviceOpenInput,
-      context?: DeviceHost.DeviceOpenContext,
+      context?: DeviceHost.DeviceOpenContext & { readonly openedByAgent?: boolean },
     ) => Effect.Effect<DeviceSession, DeviceError>;
-    readonly close: (input: DeviceCloseInput) => Effect.Effect<void, DeviceError>;
+    readonly close: (
+      input: DeviceCloseInput,
+      options?: {
+        readonly isSessionIdle?: (session: DeviceSession) => Effect.Effect<boolean>;
+      },
+    ) => Effect.Effect<DeviceCloseResult, DeviceError>;
+    /**
+     * Retires agent-opened device sessions for `threadId` if `isIdle` holds under the lifecycle
+     * lock, releasing their claims and stopping unused Android mirrors.
+     */
+    readonly closeIdleAgentSessions: (
+      threadId: ThreadId,
+      isIdle: Effect.Effect<boolean>,
+    ) => Effect.Effect<DeviceCloseResult, DeviceError>;
     readonly shutdown: (input: DeviceShutdownInput) => Effect.Effect<void, DeviceError>;
     readonly detail: (input: DeviceDetailInput) => Effect.Effect<DeviceDetail, DeviceError>;
     readonly action: (input: DeviceActionInput) => Effect.Effect<DeviceDetail, DeviceError>;
@@ -439,6 +455,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const commandFs = yield* Effect.serviceOption(FileSystem.FileSystem);
   const commandPath = yield* Effect.serviceOption(Path.Path);
   const commandRunner = yield* Effect.serviceOption(ProcessRunner.ProcessRunner);
+  const hostPlatform = yield* HostProcess.Platform;
+  const hostEnvironment = yield* HostProcess.Environment;
   // Resource bindings, not authority: every command still checks present consent and its opening.
   const commandBindings = new Map<
     DeviceSession,
@@ -449,6 +467,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   // identity never substitutes for the shared owner's current authority checks.
   const commandOwners = new Map<DeviceSession, { namespace: string; generation: string }>();
   const commandCaptures = new Map<string, { directory: string; outputPath: string }>();
+  const agentOwnedSessions = new WeakSet<DeviceSession>();
   const lifecycleLock = yield* Semaphore.make(1);
   const readDeviceSettings = settings.getSettings.pipe(
     Effect.map((value) => ({
@@ -1338,12 +1357,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         yield* recheckAction;
         yield* Effect.forEach(previous, retireCommandSession, { discard: true });
         const caller = yield* Effect.serviceOption(Invocation.McpInvocationContext);
+        const openedByAgent = context?.openedByAgent === true || Option.isSome(caller);
         const request = yield* CurrentRequest;
-        if (Option.isSome(caller) && request !== undefined)
-          commandOwners.set(session, {
-            namespace: requestNamespace(caller.value),
-            generation: request.generation,
-          });
         yield* publish((current) => {
           const replaced = current.sessions.find(
             (existing) =>
@@ -1353,12 +1368,16 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           );
           // Reopening by the booted id keeps the id the device was first opened as.
           const openedAs = session.openedAs ?? replaced?.openedAs;
+          const published = openedAs === undefined ? session : { ...session, openedAs };
+          if (openedByAgent) agentOwnedSessions.add(published);
+          if (Option.isSome(caller) && request !== undefined)
+            commandOwners.set(published, {
+              namespace: requestNamespace(caller.value),
+              generation: request.generation,
+            });
           return {
             ...current,
-            sessions: [
-              ...current.sessions.filter((existing) => existing !== replaced),
-              openedAs === undefined ? session : { ...session, openedAs },
-            ],
+            sessions: [...current.sessions.filter((existing) => existing !== replaced), published],
           };
         });
       }),
@@ -1395,12 +1414,61 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     }));
   });
 
+  const stopMirrorForHostDevice = Effect.fn("DeviceService.stopMirrorForHostDevice")(function* (
+    hostId: DeviceHostId,
+    deviceId: DeviceId,
+  ): Effect.fn.Return<DeviceMirrorStopResult | undefined> {
+    const host = hosts.get(hostId);
+    if (!host) return undefined;
+    const ready = yield* host.current;
+    if (ready?.upstream !== undefined) return undefined;
+    const run =
+      ready?.run ??
+      (hostId === LOCAL_DEVICE_HOST_ID && Option.isSome(commandRunner)
+        ? makeLocalMirrorRunner(commandRunner.value, hostPlatform, hostEnvironment)
+        : undefined);
+    if (!run) return undefined;
+    const stopped = yield* stopAndroidMirror(run, deviceId);
+    if (stopped.hostPids.length === 0 && stopped.devicePids.length === 0) return undefined;
+    return {
+      hostId,
+      deviceId,
+      hostPids: [...stopped.hostPids],
+      devicePids: [...stopped.devicePids],
+    };
+  });
+
+  const stopUnusedAndroidMirrors = Effect.fn("DeviceService.stopUnusedAndroidMirrors")(function* (
+    candidates: ReadonlyArray<{ readonly hostId: DeviceHostId; readonly deviceId: DeviceId }>,
+    remainingSessions: ReadonlyArray<DeviceSession>,
+  ): Effect.fn.Return<ReadonlyArray<DeviceMirrorStopResult>> {
+    const seen = new Set<string>();
+    const results: Array<DeviceMirrorStopResult> = [];
+    for (const candidate of candidates) {
+      const key = `${candidate.hostId}\u0000${candidate.deviceId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (
+        remainingSessions.some(
+          (session) =>
+            session.hostId === candidate.hostId && session.deviceId === candidate.deviceId,
+        )
+      ) {
+        continue;
+      }
+      const stopped = yield* stopMirrorForHostDevice(candidate.hostId, candidate.deviceId);
+      if (stopped !== undefined) results.push(stopped);
+    }
+    return results;
+  });
+
   const close: DeviceService["Service"]["close"] = Effect.fn("DeviceService.close")(function* (
     input,
+    options,
   ) {
     yield* recheckAction;
     // Open publishes under the same lock; an old close must not release a reopened claim.
-    const closing = yield* lifecycleLock.withPermit(
+    const { closing, result } = yield* lifecycleLock.withPermit(
       Effect.gen(function* () {
         const { state } = yield* SynchronizedRef.get(stateRef);
         const inScope = state.sessions.filter(
@@ -1408,8 +1476,22 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             session.threadId === input.threadId &&
             (input.hostId === undefined || session.hostId === input.hostId),
         );
-        const closing =
+        const ownClosing =
           input.deviceId === undefined ? inScope : sessionsOpenedBy(inScope, input.deviceId);
+        const idleOtherClosing: Array<DeviceSession> = [];
+        if (input.deviceId !== undefined && options?.isSessionIdle !== undefined) {
+          const otherScope = state.sessions.filter(
+            (session) =>
+              session.threadId !== input.threadId &&
+              (input.hostId === undefined || session.hostId === input.hostId),
+          );
+          for (const candidate of sessionsOpenedBy(otherScope, input.deviceId)) {
+            if (yield* options.isSessionIdle(candidate)) {
+              idleOtherClosing.push(candidate);
+            }
+          }
+        }
+        const closing = [...ownClosing, ...idleOtherClosing];
         const ending = input.shutdown
           ? state.sessions.filter((session) =>
               closing.some(
@@ -1450,11 +1532,45 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             yield* shutdownDevice(ready, session.deviceId, session.platform);
           }
         }
-        yield* publish((current) => ({
+        const next = yield* publish((current) => ({
           ...current,
           sessions: current.sessions.filter((session) => !ending.includes(session)),
         }));
-        return closing;
+        const mirrorCandidates: Array<{
+          readonly hostId: DeviceHostId;
+          readonly deviceId: DeviceId;
+        }> = ending
+          .filter((session) => session.platform === "android")
+          .map((session) => ({ hostId: session.hostId, deviceId: session.deviceId }));
+        // A later run may close an orphaned Android mirror even when no session remains in memory.
+        if (input.deviceId !== undefined && closing.length === 0) {
+          const targetHostId =
+            input.hostId ??
+            state.devices.find((device) => device.id === input.deviceId)?.hostId ??
+            LOCAL_DEVICE_HOST_ID;
+          const knownDevice =
+            findDevice(state, targetHostId, input.deviceId) ??
+            findDeviceOrBootedAvd(state, targetHostId, input.deviceId, "android");
+          if (knownDevice === undefined || knownDevice.platform === "android") {
+            mirrorCandidates.push({
+              hostId: targetHostId,
+              deviceId: knownDevice?.id ?? input.deviceId,
+            });
+          }
+        }
+        const stoppedMirrors = yield* stopUnusedAndroidMirrors(mirrorCandidates, next.sessions);
+        return {
+          closing,
+          result: {
+            closedSessions: closing.map((session) => ({
+              hostId: session.hostId,
+              deviceId: session.deviceId,
+              platform: session.platform,
+              shutdown: input.shutdown === true,
+            })),
+            stoppedMirrors,
+          } satisfies DeviceCloseResult,
+        };
       }),
     );
     if (input.shutdown)
@@ -1466,7 +1582,90 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           ),
         { discard: true },
       );
+    return result;
   }, commandLock.withPermit);
+
+  const closeIdleAgentSessions: DeviceService["Service"]["closeIdleAgentSessions"] = Effect.fn(
+    "DeviceService.closeIdleAgentSessions",
+  )(function* (threadId, isIdle) {
+    const initial = (yield* SynchronizedRef.get(stateRef)).state;
+    if (
+      !initial.sessions.some(
+        (session) => session.threadId === threadId && agentOwnedSessions.has(session),
+      )
+    ) {
+      return { closedSessions: [], stoppedMirrors: [] };
+    }
+    return yield* commandLock.withPermit(
+      lifecycleLock.withPermit(
+        Effect.gen(function* () {
+          const { state } = yield* SynchronizedRef.get(stateRef);
+          const candidates = state.sessions.filter(
+            (session) => session.threadId === threadId && agentOwnedSessions.has(session),
+          );
+          if (candidates.length === 0) {
+            return { closedSessions: [], stoppedMirrors: [] };
+          }
+          if (!(yield* isIdle)) {
+            return { closedSessions: [], stoppedMirrors: [] };
+          }
+          const retired: Array<DeviceSession> = [];
+          for (const session of candidates) {
+            const host = hosts.get(session.hostId);
+            if (!host) {
+              retired.push(session);
+              continue;
+            }
+            const ready = yield* host.current;
+            if (!ready && (yield* host.summary).kind === "ssh") continue;
+            if (ready?.releaseAgentSession) {
+              const name = yield* agentDeviceSession(
+                session.threadId,
+                session.hostId,
+                session.deviceId,
+              ).pipe(Effect.provideService(Digest.Digest, digest));
+              yield* ready.releaseAgentSession(name, session.deviceId).pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning("Could not release agent-device session on run end", {
+                    threadId,
+                    hostId: session.hostId,
+                    deviceId: session.deviceId,
+                    cause,
+                  }),
+                ),
+              );
+            }
+            yield* retireCommandSession(session).pipe(
+              Effect.catch(() => forgetCommandSession(session)),
+            );
+            retired.push(session);
+          }
+          if (retired.length === 0) {
+            return { closedSessions: [], stoppedMirrors: [] };
+          }
+          const next = yield* publish((current) => ({
+            ...current,
+            sessions: current.sessions.filter((session) => !retired.includes(session)),
+          }));
+          const stoppedMirrors = yield* stopUnusedAndroidMirrors(
+            retired
+              .filter((session) => session.platform === "android")
+              .map((session) => ({ hostId: session.hostId, deviceId: session.deviceId })),
+            next.sessions,
+          );
+          return {
+            closedSessions: retired.map((session) => ({
+              hostId: session.hostId,
+              deviceId: session.deviceId,
+              platform: session.platform,
+              shutdown: false,
+            })),
+            stoppedMirrors,
+          };
+        }),
+      ),
+    );
+  });
 
   // Sessions retire before the power-off, while their agent-device sessions can still close the app;
   // agent-device keeps a claim whose app close fails.
@@ -1580,10 +1779,16 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           );
           yield* ready.releaseAgentSession(name, claim.deviceId);
         }
-        yield* publish((current) => ({
+        const next = yield* publish((current) => ({
           ...current,
           sessions: current.sessions.filter((session) => session !== claim),
         }));
+        if (claim.platform === "android") {
+          yield* stopUnusedAndroidMirrors(
+            [{ hostId: claim.hostId, deviceId: claim.deviceId }],
+            next.sessions,
+          );
+        }
         return true;
       }),
     );
@@ -2292,10 +2497,16 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                   }
                   if (command.type === "close") {
                     yield* forgetCommandSession(session);
-                    yield* publish((current) => ({
+                    const next = yield* publish((current) => ({
                       ...current,
                       sessions: current.sessions.filter((candidate) => candidate !== session),
                     }));
+                    if (session.platform === "android") {
+                      yield* stopUnusedAndroidMirrors(
+                        [{ hostId: session.hostId, deviceId: session.deviceId }],
+                        next.sessions,
+                      );
+                    }
                     return { type: "closed" as const, target: input.target };
                   }
                   if (command.type === "snapshot" && result !== undefined && "nodes" in result) {
@@ -2517,15 +2728,14 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         return yield* launcherLock.withPermit(
           Effect.gen(function* () {
             const { state } = yield* SynchronizedRef.get(stateRef);
-            if (
-              !state.sessions.some(
-                (live) =>
-                  live.threadId === target.threadId &&
-                  live.hostId === target.hostId &&
-                  live.deviceId === target.deviceId,
-              )
-            )
-              return Option.none();
+            const liveSession = state.sessions.find(
+              (live) =>
+                live.threadId === target.threadId &&
+                live.hostId === target.hostId &&
+                live.deviceId === target.deviceId,
+            );
+            if (!liveSession) return Option.none();
+            agentOwnedSessions.add(liveSession);
             const launcher = yield* launchers.bind({ session, targetArgs });
             boundLaunchers.set(session, launcher);
             return Option.some(launcher);
@@ -2538,6 +2748,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       list,
       open,
       close,
+      closeIdleAgentSessions,
       shutdown,
       detail,
       action,

@@ -92,6 +92,7 @@ const order = [
   "dictation-startup",
   "usage-limits-state",
   "promachos-voice",
+  "device-mirror-lifecycle",
   "fork-maintenance",
 ];
 

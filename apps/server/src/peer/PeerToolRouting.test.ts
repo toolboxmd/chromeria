@@ -442,7 +442,8 @@ const makeFixture = (realHtml = false) =>
             devices: [],
             sessions: [],
           } as never),
-          close: (input) => record("device-close", undefined, input),
+          close: (input) =>
+            record("device-close", { closedSessions: [], stoppedMirrors: [] }, input),
           sessionsForThread: (id) =>
             Effect.succeed(
               id === threadId
