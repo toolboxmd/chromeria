@@ -4767,6 +4767,30 @@ it.live(
           }>`SELECT thread_id FROM peer_record_targets WHERE record_id = ${creation3.envelope.recordId}`,
         ).toEqual([{ thread_id: sibling3 }]);
 
+        // OpenCode 2 projects the script and its returned text, not a nested launch tool item.
+        yield* aSql`DELETE FROM peer_record_targets WHERE record_id = ${creation1.envelope.recordId}`;
+        yield* aSql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'turn-item:dev-1217-sib-codex'`;
+        const executeOutput = JSON.stringify(launch1.structuredContent);
+        const insertExecute = (id: string, input: typeof sibling1Input) =>
+          insertTurnItem(id, parentRun1, 6, "completed", {
+            toolName: "execute",
+            input: { code: `return await tools.t3_thread_launch(${JSON.stringify(input)})` },
+            output: executeOutput,
+          });
+        yield* insertExecute("turn-item:dev-1217-execute-unrelated", {
+          ...sibling1Input,
+          title: "Different launch returning the same text",
+        });
+        expect(
+          (yield* a.authority.process(b.environmentId, generation, {
+            id: "dev-1217-execute-unrelated",
+            body: { type: "validate", envelope: creation1.envelope, supersededBy: send1Envelope },
+          })).result.ok,
+        ).toBe(false);
+        yield* insertExecute("turn-item:dev-1217-execute", sibling1Input);
+        const executeList = yield* nativeCall(b, sibling1, "device_list", {});
+        expect(executeList.isError, json(executeList.content)).not.toBe(true);
+
         // 2. Failed, errored, or tampered tool records MUST NOT authorize pre-upgrade binding.
         const failedCheckInput = {
           environmentId: b.environmentId,

@@ -93,6 +93,7 @@ import * as Invocation from "../mcp/McpInvocationContext.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import { extractJsonObject } from "@t3tools/shared/schemaJson";
 import { compactT3McpToolOutput } from "@t3tools/shared/toolOutput";
 import { requestNamespace, requestGeneration } from "../mcp/requestIdentity.ts";
 import { requestDigest, requestInputDigest } from "../mcp/McpRequestReceipts.ts";
@@ -248,6 +249,9 @@ const decodeLegacyLaunchItem = Schema.decodeUnknownOption(
       output: Schema.optional(Schema.Unknown),
     }),
   ),
+);
+const decodeExecuteLaunchInput = Schema.decodeUnknownOption(
+  Schema.fromJsonString(LegacyThreadLaunchParameters),
 );
 const T3_TOOL_CALL_PROXY_NAME =
   /^(?:@|mcp[-_]{1,2})?t3[-_ ]?code(?:[-_ ]?direct|-[a-z0-9-]+)?(?:__|[-_.:/ ])tool_call$/i;
@@ -1372,8 +1376,19 @@ const make = Effect.gen(function* () {
       const item = parsed.value;
       if (item.type !== "dynamic_tool" || item.status === "failed" || item.status === "cancelled")
         continue;
-      const rawInput = extractLegacyLaunchInput(item.toolName, item.input);
-      if (rawInput === undefined) continue;
+      const execute = item.toolName === "execute";
+      if (execute && (row.status !== "completed" || !hasReceipts || item.output == null)) continue;
+
+      // Code Mode stores script text, not the nested MCP arguments. A literal is only
+      // a candidate: require the exact forwarded digest and receipt before binding.
+      const decodedOption = execute
+        ? Predicate.isObject(item.input) && typeof item.input.code === "string"
+          ? decodeExecuteLaunchInput(extractJsonObject(item.input.code))
+          : Option.none()
+        : decodeLegacyLaunchParams(extractLegacyLaunchInput(item.toolName, item.input));
+      if (Option.isNone(decodedOption)) continue;
+      const decoded = decodedOption.value;
+      if (decoded.environmentId !== record.peer.environmentId) continue;
 
       let outputThreadId: string | undefined;
       if (item.output !== undefined && item.output !== null) {
@@ -1387,11 +1402,6 @@ const make = Effect.gen(function* () {
           continue;
         outputThreadId = compact.threadId;
       }
-
-      const decodedOption = decodeLegacyLaunchParams(rawInput);
-      if (Option.isNone(decodedOption)) continue;
-      const decoded = decodedOption.value;
-      if (decoded.environmentId !== record.peer.environmentId) continue;
 
       // Path 1: Record-specific cryptographic authentication via envelope.digest +
       // authenticated request/destination receipt (handles sibling launches, all adapters, lost replies).
@@ -1449,6 +1459,7 @@ const make = Effect.gen(function* () {
             continue;
           return yield* confirmRecoveredTarget(record.id, replacementTarget);
         }
+        if (execute) continue;
         // Source-owned attachments are rewritten from source attachment IDs to destination upload IDs
         // during forwarding, so envelope.digest reflects the transferred destination IDs while
         // mcp_request_receipts + mcp_request_destinations + attachment_transfers authenticate the call.
@@ -1472,6 +1483,7 @@ const make = Effect.gen(function* () {
         continue;
       }
 
+      if (execute) continue;
       // Path 2: Keyless or pre-receipt legacy fallback (completed non-error outputs only).
       if (
         row.status === "completed" &&
