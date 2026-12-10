@@ -104,6 +104,7 @@ function QualifiedDevicePreviewScreen({
   readonly onClose: () => void;
 }) {
   const gt = useGT();
+  const insets = useSafeAreaInsets();
   const focused = useIsFocused();
   const [foreground, setForeground] = useState(AppState.currentState !== "background");
   const [inputConnected, setInputConnected] = useState(false);
@@ -118,18 +119,20 @@ function QualifiedDevicePreviewScreen({
   const input = useCallback(async (connected: boolean) => setInputConnected(connected), []);
   return (
     <View className="flex-1 bg-sheet">
-      <View className="flex-row items-center justify-between px-4 py-3">
-        <Pressable accessibilityRole="button" onPress={onClose}>
-          <AppText>{gt`Close view`}</AppText>
-        </Pressable>
-        <AppText>{resource.platform === "ios" ? gt`iOS device` : gt`Android device`}</AppText>
-        <Pressable
-          accessibilityRole="button"
-          disabled={!inputConnected}
-          onPress={() => streamRef.current?.home()}
-        >
-          <AppText>{gt({ context: "device home button" })`Home`}</AppText>
-        </Pressable>
+      {/* The route hides the native header and status bar, so the bar clears the Dynamic Island itself. */}
+      <View className="px-3 pb-2" style={{ paddingTop: Math.max(insets.top, 12) }}>
+        <GlassSurface className="flex-row items-center gap-1 p-1">
+          <SheetCloseButton accessibilityLabel={gt`Close device preview`} onClose={onClose} />
+          <AppText numberOfLines={1} className="flex-1 text-center font-t3-medium text-base">
+            {resource.platform === "ios" ? gt`iOS device` : gt`Android device`}
+          </AppText>
+          <ControlPill
+            accessibilityLabel={gt({ context: "device home button" })`Home`}
+            icon="house"
+            disabled={!inputConnected}
+            onPress={() => streamRef.current?.home()}
+          />
+        </GlassSurface>
       </View>
       {focused && foreground ? (
         <OpenDevicePreview
