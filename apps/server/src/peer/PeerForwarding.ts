@@ -181,6 +181,11 @@ const decodeLaunchedChild = Schema.decodeUnknownEffect(
     runId: PeerReturnPair.fields.childRunId,
   }),
 );
+const decodeLaunchedTarget = Schema.decodeUnknownOption(
+  Schema.Struct({
+    threadId: ThreadId,
+  }),
+);
 const decodeAttachment = Schema.decodeUnknownEffect(ChatAttachment);
 const uploadParameters = Schema.Struct({
   upload: AttachmentCreateUploadUrlInput,
@@ -339,55 +344,87 @@ const make = Effect.gen(function* () {
       const encoded = yield* encode(params);
       let { environmentId: _target, ...args } = encoded;
       yield* assertWithinLinkAccess(environmentId, args.runtimeMode);
-      if (toolName === "t3_thread_send") {
-        if (args.delegatedContinuation !== undefined) {
+      let delegatedChildTask:
+        | {
+            readonly id: import("@t3tools/contracts").NodeId;
+            readonly status: string;
+            readonly launchStarted: boolean;
+            readonly linkIdentity: string | undefined;
+            readonly cancelIntent: boolean;
+            readonly stopRequested: boolean;
+          }
+        | undefined;
+      if (toolName === "t3_thread_send" || toolName === "t3_thread_send_attachments") {
+        if (toolName === "t3_thread_send" && args.delegatedContinuation !== undefined) {
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
             message:
               "Only the origin's recorded delegated launch can supply continuation evidence.",
           });
         }
-        if (
-          scope.thread !== undefined &&
-          (args.purposeIntent === undefined ||
-            (isPurposeIntent(args.purposeIntent) &&
-              args.purposeIntent.intent.type === "inherit")) &&
-          (args.mode === undefined || args.mode === "auto" || args.mode === "queue")
-        ) {
-          const parent = yield* threads
-            .getThreadRecords(scope.thread.threadId, ["subagents"])
-            .pipe(Effect.mapError(unavailable));
-          const matches = parent.subagents.filter(
-            (task) =>
-              task.origin === "app_owned" &&
-              task.remoteChild?.environmentId === environmentId &&
-              task.remoteChild.threadId === args.threadId,
-          );
-          if (matches.length > 1) {
-            return yield* new OrchestratorMcpFailure({
-              code: "invalid_request",
-              message: "The original remote delegated launch is ambiguous.",
-            });
-          }
-          const task = matches[0];
-          if (task !== undefined) {
-            const evidence = task.remoteChild?.launch?.delegatedFrom.purposeLaunch;
-            // Only a launch recorded before omission inherited lacks evidence.
-            // Its omitted follow-up stays warned legacy unscoped there.
-            if (evidence !== undefined || args.purposeIntent !== undefined) {
-              if (evidence === undefined || evidence.threadId !== scope.thread.threadId) {
-                return yield* new OrchestratorMcpFailure({
-                  code: "invalid_request",
-                  message:
-                    "The original remote delegated launch has no validated purpose evidence.",
-                });
+        const targetThreadId =
+          typeof args.threadId === "string"
+            ? args.threadId
+            : toolName === "t3_thread_send_attachments" && typeof args.contextThreadId === "string"
+              ? args.contextThreadId
+              : undefined;
+        if (scope.thread !== undefined && targetThreadId !== undefined) {
+          const needsPurpose =
+            toolName === "t3_thread_send" &&
+            (args.purposeIntent === undefined ||
+              (isPurposeIntent(args.purposeIntent) &&
+                args.purposeIntent.intent.type === "inherit")) &&
+            (args.mode === undefined || args.mode === "auto" || args.mode === "queue");
+          if (needsPurpose || (options?.pair === undefined && Option.isSome(authority))) {
+            const parent = yield* threads
+              .getThreadRecords(scope.thread.threadId, ["subagents"])
+              .pipe(Effect.mapError(unavailable));
+            const matches = parent.subagents.filter(
+              (task) =>
+                task.origin === "app_owned" &&
+                task.remoteChild?.environmentId === environmentId &&
+                task.remoteChild.threadId === targetThreadId,
+            );
+            if (needsPurpose && matches.length > 1) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: "The original remote delegated launch is ambiguous.",
+              });
+            }
+            const task = matches.length === 1 ? matches[0] : undefined;
+            if (task !== undefined) {
+              delegatedChildTask = {
+                id: task.id,
+                status: task.status,
+                launchStarted: task.remoteChild?.launchStarted === true,
+                linkIdentity: task.remoteChild?.launch?.linkIdentity,
+                cancelIntent: task.remoteChild?.cancelIntent !== undefined,
+                stopRequested:
+                  (task.remoteChild?.stop !== undefined &&
+                    task.remoteChild.stop.state !== "refused") ||
+                  ((task.remoteChild?.stopCount ?? 0) > 0 &&
+                    task.remoteChild?.stop?.state !== "refused"),
+              };
+              if (needsPurpose) {
+                const evidence = task.remoteChild?.launch?.delegatedFrom.purposeLaunch;
+                // Only a launch recorded before omission inherited lacks evidence.
+                // Its omitted follow-up stays warned legacy unscoped there.
+                if (evidence !== undefined || args.purposeIntent !== undefined) {
+                  if (evidence === undefined || evidence.threadId !== scope.thread.threadId) {
+                    return yield* new OrchestratorMcpFailure({
+                      code: "invalid_request",
+                      message:
+                        "The original remote delegated launch has no validated purpose evidence.",
+                    });
+                  }
+                  // The destination checks its authority against arguments in schema field
+                  // order, so the evidence is encoded with them rather than appended.
+                  ({ environmentId: _target, ...args } = yield* encode({
+                    ...(params as Record<string, unknown>),
+                    delegatedContinuation: evidence,
+                  }));
+                }
               }
-              // The destination checks its authority against arguments in schema field
-              // order, so the evidence is encoded with them rather than appended.
-              ({ environmentId: _target, ...args } = yield* encode({
-                ...(params as Record<string, unknown>),
-                delegatedContinuation: evidence,
-              }));
             }
           }
         }
@@ -1222,6 +1259,22 @@ const make = Effect.gen(function* () {
           code: "capability_denied",
           message: "The destination grant changed before dispatch.",
         });
+      // A parent continuing its own active delegated remote child stays bound to that job's pair
+      // so the follow-up outlives the parent's sending turn while still being revoked by Stop/cancel.
+      const pair =
+        options?.pair ??
+        (scope.thread !== undefined &&
+        scope.client === undefined &&
+        Option.isSome(link) &&
+        delegatedChildTask !== undefined &&
+        delegatedChildTask.launchStarted &&
+        !delegatedChildTask.cancelIntent &&
+        !delegatedChildTask.stopRequested &&
+        delegatedChildTask.status !== "cancelled" &&
+        delegatedChildTask.status !== "interrupted" &&
+        delegatedChildTask.linkIdentity === link.value.launchIdentity
+          ? { parentThreadId: scope.thread.threadId, taskId: delegatedChildTask.id }
+          : undefined);
       let envelope =
         Option.isSome(authority) && Option.isSome(link)
           ? yield* authority.value.prepare(
@@ -1231,7 +1284,7 @@ const make = Effect.gen(function* () {
               toolName,
               args,
               limits,
-              options?.pair,
+              pair,
               readOnly,
               (!readOnly && Option.isSome(requestOwner)) || stableReadIdentity,
             )
@@ -1368,6 +1421,11 @@ const make = Effect.gen(function* () {
           childThreadId: child.threadId,
           childRunId: child.runId,
         });
+      }
+      if (envelope !== undefined && toolName === "t3_thread_launch" && Option.isSome(authority)) {
+        const launched = decodeLaunchedTarget(result);
+        if (Option.isSome(launched))
+          yield* authority.value.bindTargetThread(envelope, launched.value.threadId);
       }
       return result;
     },

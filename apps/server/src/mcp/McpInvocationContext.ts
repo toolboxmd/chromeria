@@ -186,6 +186,11 @@ export interface McpInvocationScope {
   readonly legacyPeerCeiling?: import("@t3tools/contracts").PeerCeiling;
   /** Server-verified durable authority, absent for legacy and ordinary local callers. */
   readonly authority?: import("../peer/PeerAuthority.ts").Authority;
+  /**
+   * Server-verified active owner run id pinned for local device tool invocations
+   * on a peer-created thread. Never set from external headers or tool params.
+   */
+  readonly ownerDeviceRunId?: import("@t3tools/contracts").RunId;
   readonly environmentId: EnvironmentId;
   readonly capabilities: ReadonlySet<McpCapability>;
   readonly issuedAt: number;
