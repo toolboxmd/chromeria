@@ -222,4 +222,58 @@ describe("WsolaPlaybackEngine", () => {
     expect(remainingSeconds).toBeGreaterThan(0.42);
     expect(remainingSeconds).toBeLessThan(0.58);
   });
+
+  it.each([0.75, 1.5, 2.0])(
+    "drains end-of-turn residual tail cleanly at %sx without carrying audio into the next turn, while flush() discards it",
+    (speed) => {
+      const engine = new WsolaPlaybackEngine({
+        inputSampleRate: SAMPLE_RATE,
+        outputSampleRate: 48_000,
+        speed,
+      });
+
+      // Feed 1s of silence followed by a 20 ms (480-sample) positive marker.
+      const reply = new Float32Array(SAMPLE_RATE + 480);
+      reply.fill(0.5, SAMPLE_RATE);
+      engine.pushSamples(reply);
+      engine.drain();
+
+      const block = new Float32Array(128);
+      let markerEnergy = 0;
+      for (let guard = 0; guard < 20_000; guard++) {
+        engine.readOutput(block);
+        for (let i = 0; i < block.length; i++) {
+          if (block[i]! > 0.05) {
+            markerEnergy += block[i]!;
+          }
+        }
+        if (engine.bufferedInputSamples === 0 && block.every((v) => v === 0)) {
+          break;
+        }
+      }
+
+      // Marker must have played out and left zero residual input buffered.
+      expect(markerEnergy).toBeGreaterThan(10);
+      expect(engine.bufferedInputSamples).toBe(0);
+
+      // Next turn starting with silence must contain zero leftover marker energy.
+      engine.pushSamples(new Float32Array(SAMPLE_RATE / 4));
+      engine.drain();
+      let nextTurnMax = 0;
+      for (let guard = 0; guard < 500; guard++) {
+        engine.readOutput(block);
+        for (let i = 0; i < block.length; i++) {
+          nextTurnMax = Math.max(nextTurnMax, Math.abs(block[i]!));
+        }
+      }
+      expect(nextTurnMax).toBe(0);
+
+      // Contrast with barge-in flush(): discards queued marker immediately.
+      engine.pushSamples(reply);
+      engine.flush();
+      expect(engine.bufferedInputSamples).toBe(0);
+      expect(engine.readOutput(block)).toBe(0);
+      expect(block.every((v) => v === 0)).toBe(true);
+    },
+  );
 });

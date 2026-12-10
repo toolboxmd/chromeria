@@ -14,6 +14,7 @@ declare function registerProcessor(name: string, processor: typeof AudioWorkletP
 
 type WorkletInboundMessage =
   | { readonly type: "audio"; readonly pcm24k: ArrayBuffer }
+  | { readonly type: "drain" }
   | { readonly type: "flush" }
   | { readonly type: "set_speed"; readonly speed: number }
   | { readonly type: "set_muted"; readonly muted: boolean }
@@ -55,6 +56,9 @@ class PromachosVoiceDuplexProcessor extends AudioWorkletProcessor {
           if (!this.stopped) {
             this.playback.pushPcm16(new Uint8Array(data.pcm24k));
           }
+          break;
+        case "drain":
+          this.playback.drain();
           break;
         case "flush":
           this.playback.flush();

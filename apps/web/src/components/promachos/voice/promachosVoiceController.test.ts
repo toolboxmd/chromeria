@@ -48,6 +48,7 @@ function createFakeSocket() {
 
 function createFakeAudio() {
   const pushed: ArrayBuffer[] = [];
+  const drainPlayback = vi.fn();
   const flushPlayback = vi.fn();
   const setSpeed = vi.fn();
   const setMuted = vi.fn();
@@ -56,12 +57,13 @@ function createFakeAudio() {
     pushPlaybackPcm24k(buf) {
       pushed.push(buf);
     },
+    drainPlayback,
     flushPlayback,
     setSpeed,
     setMuted,
     dispose,
   };
-  return { session, pushed, flushPlayback, setSpeed, setMuted, dispose };
+  return { session, pushed, drainPlayback, flushPlayback, setSpeed, setMuted, dispose };
 }
 
 const ENV_ID = EnvironmentId.make("env-voice");
@@ -990,6 +992,27 @@ describe("PromachosVoiceController", () => {
         language: "auto",
       }),
     );
+    controller.hangup();
+  });
+
+  it("drains residual playback audio on normal state: listening transition without flushing barge-in", async () => {
+    const fakeSock = createFakeSocket();
+    const fakeAudio = createFakeAudio();
+
+    const controller = new PromachosVoiceController({
+      startRpc: vi.fn().mockResolvedValue(STARTED_RESULT),
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-drain",
+      createSocket: () => fakeSock.socket,
+      startAudio: async () => fakeAudio.session,
+    });
+
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    fakeSock.receiveJson({ type: "state", state: "speaking" });
+    expect(fakeAudio.drainPlayback).not.toHaveBeenCalled();
+
+    fakeSock.receiveJson({ type: "state", state: "listening" });
+    expect(fakeAudio.drainPlayback).toHaveBeenCalledTimes(1);
+    expect(fakeAudio.flushPlayback).not.toHaveBeenCalled();
     controller.hangup();
   });
 });

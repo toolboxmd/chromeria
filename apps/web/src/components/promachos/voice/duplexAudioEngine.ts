@@ -12,6 +12,7 @@ export interface PromachosDuplexAudioCallbacks {
 
 export interface PromachosDuplexAudioSession {
   readonly pushPlaybackPcm24k: (pcm24k: ArrayBuffer) => void;
+  readonly drainPlayback: () => void;
   readonly flushPlayback: () => void;
   readonly setSpeed: (speed: number) => void;
   readonly setMuted: (muted: boolean) => void;
@@ -193,6 +194,11 @@ export async function startPromachosDuplexAudio(
       pushPlaybackPcm24k(pcm24k) {
         if (disposed || !worklet) return;
         worklet.port.postMessage({ type: "audio", pcm24k }, [pcm24k]);
+      },
+      drainPlayback() {
+        if (disposed || !worklet) return;
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- AudioWorklet MessagePorts do not accept a target origin
+        worklet.port.postMessage({ type: "drain" });
       },
       flushPlayback() {
         if (disposed || !worklet) return;

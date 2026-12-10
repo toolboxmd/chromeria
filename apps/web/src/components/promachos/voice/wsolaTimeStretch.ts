@@ -70,6 +70,7 @@ export class WsolaPlaybackEngine {
   private overlapTail = new Float32Array(WSOLA_SYNTHESIS_HOP);
   private naturalContinuation = new Float32Array(WSOLA_SYNTHESIS_HOP);
   private hasPreviousFrame = false;
+  private draining = false;
 
   // Linear resampler state (24 kHz -> outputSampleRate)
   private resamplePos = 0;
@@ -107,6 +108,11 @@ export class WsolaPlaybackEngine {
     return this.inputLength - this.inputRead + (this.stretchedLength - this.stretchedRead);
   }
 
+  /** Signal normal end-of-turn so any residual tail shorter than a WSOLA window plays out cleanly. */
+  drain(): void {
+    this.draining = true;
+  }
+
   /** Immediately discard all queued and in-flight audio (zero trailing bleed on barge-in). */
   flush(): void {
     this.inputRead = 0;
@@ -116,6 +122,7 @@ export class WsolaPlaybackEngine {
     this.overlapTail.fill(0);
     this.naturalContinuation.fill(0);
     this.hasPreviousFrame = false;
+    this.draining = false;
     this.resamplePos = 0;
     this.prevSample = 0;
     this.hasPrevSample = false;
@@ -130,6 +137,7 @@ export class WsolaPlaybackEngine {
   /** Enqueue normalized Float32 24 kHz mono samples without eager stretching. */
   pushSamples(samples: Float32Array): void {
     if (samples.length === 0) return;
+    this.draining = false;
     this.compactInput();
     const unread = this.inputLength - this.inputRead;
     if (unread + samples.length > MAX_INPUT_BUFFER_SAMPLES) {
@@ -217,6 +225,15 @@ export class WsolaPlaybackEngine {
       output[i] = 0;
     }
     this.compactStretched();
+    if (
+      this.inputLength === this.inputRead &&
+      this.stretchedLength === this.stretchedRead &&
+      !this.hasPreviousFrame
+    ) {
+      this.resamplePos = 0;
+      this.prevSample = 0;
+      this.hasPrevSample = false;
+    }
     return Math.min(1, Math.sqrt(energy / output.length) * 3.5);
   }
 
@@ -227,10 +244,16 @@ export class WsolaPlaybackEngine {
       const deficit = targetSamples - (this.stretchedLength - this.stretchedRead);
       if (deficit <= 0) return;
       const unread = this.inputLength - this.inputRead;
-      if (unread <= 0) return;
+      if (unread <= 0) {
+        this.draining = false;
+        return;
+      }
       const count = Math.min(unread, deficit);
       this.appendStretched(this.inputQueue.subarray(this.inputRead, this.inputRead + count));
       this.consumeInput(count);
+      if (this.draining && this.inputLength - this.inputRead === 0) {
+        this.draining = false;
+      }
       return;
     }
 
@@ -298,6 +321,58 @@ export class WsolaPlaybackEngine {
 
       // Advance input strictly by analysisHop so long-term playback speed is exact (no drift).
       this.consumeInput(Math.min(analysisHop, unread));
+    }
+
+    // On end-of-turn drain, flush the residual input tail shorter than minRequired
+    // with zero-padded overlap-add frames so no speech carries into the next turn.
+    if (this.draining && this.stretchedLength - this.stretchedRead < targetSamples) {
+      while (
+        this.stretchedLength - this.stretchedRead < targetSamples &&
+        this.inputLength - this.inputRead > 0
+      ) {
+        const base = this.inputRead;
+        const curUnread = this.inputLength - base;
+        const frameBuf = new Float32Array(WSOLA_WINDOW_SIZE);
+        frameBuf.set(this.inputQueue.subarray(base, base + Math.min(curUnread, WSOLA_WINDOW_SIZE)));
+
+        if (!this.hasPreviousFrame) {
+          const emitLen = Math.min(WSOLA_SYNTHESIS_HOP, curUnread);
+          const firstHalf = new Float32Array(emitLen);
+          for (let i = 0; i < emitLen; i++) {
+            firstHalf[i] = frameBuf[i]!;
+          }
+          for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i++) {
+            this.overlapTail[i] =
+              frameBuf[i + WSOLA_SYNTHESIS_HOP]! * HANN_WINDOW[i + WSOLA_SYNTHESIS_HOP]!;
+            this.naturalContinuation[i] = frameBuf[i + WSOLA_SYNTHESIS_HOP]!;
+          }
+          this.appendStretched(firstHalf);
+          this.hasPreviousFrame = curUnread > WSOLA_SYNTHESIS_HOP;
+          this.consumeInput(Math.min(analysisHop, curUnread));
+          continue;
+        }
+
+        const outFrame = new Float32Array(WSOLA_SYNTHESIS_HOP);
+        for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i++) {
+          const fadedIn = frameBuf[i]! * HANN_WINDOW[i]!;
+          outFrame[i] = Math.max(-1, Math.min(1, this.overlapTail[i]! + fadedIn));
+          this.overlapTail[i] =
+            frameBuf[WSOLA_SYNTHESIS_HOP + i]! * HANN_WINDOW[WSOLA_SYNTHESIS_HOP + i]!;
+          this.naturalContinuation[i] = frameBuf[WSOLA_SYNTHESIS_HOP + i]!;
+        }
+        this.appendStretched(outFrame);
+        this.consumeInput(Math.min(analysisHop, curUnread));
+      }
+
+      if (this.inputLength - this.inputRead === 0) {
+        if (this.hasPreviousFrame) {
+          this.appendStretched(this.overlapTail.slice());
+          this.hasPreviousFrame = false;
+          this.overlapTail.fill(0);
+          this.naturalContinuation.fill(0);
+        }
+        this.draining = false;
+      }
     }
   }
 

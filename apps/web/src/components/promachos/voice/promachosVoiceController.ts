@@ -555,6 +555,9 @@ export class PromachosVoiceController {
         this.flushPendingSettings();
         break;
       case "state":
+        if (frame.state === "listening") {
+          this.audio?.drainPlayback();
+        }
         this.emit({
           phase: frame.state,
           ...(frame.detail !== undefined

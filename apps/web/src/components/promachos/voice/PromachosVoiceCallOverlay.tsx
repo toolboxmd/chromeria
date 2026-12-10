@@ -10,7 +10,7 @@ import {
   Settings2Icon,
   XIcon,
 } from "lucide-react";
-import { useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 
 import { useShownThreadRouteTarget } from "../../../hooks/useShownThreadRouteTarget";
 import { buildThreadRouteParams } from "../../../threadRoutes";
@@ -168,6 +168,14 @@ export function PromachosVoiceCallOverlay({
     controller.subscribe,
     controller.getSnapshot,
     controller.getSnapshot,
+  );
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- removes active window pointer drag listeners if the call bar unmounts mid-drag
+  useEffect(
+    () => () => {
+      dragCleanupRef.current?.();
+    },
+    [],
   );
   const active = call.phase !== "idle" && call.phase !== "ended";
 
@@ -560,6 +568,7 @@ export function PromachosVoiceCallOverlay({
           onClick={() => controller.setExpanded(true)}
           onPointerDown={(event) => {
             if (event.button !== 0) return;
+            dragCleanupRef.current?.();
             const startY = event.clientY;
             const pointerId = event.pointerId;
             const target = event.currentTarget;
@@ -571,7 +580,10 @@ export function PromachosVoiceCallOverlay({
             const cleanup = () => {
               window.removeEventListener("pointermove", onMove);
               window.removeEventListener("pointerup", onEnd);
-              window.removeEventListener("pointercancel", onEnd);
+              window.removeEventListener("pointercancel", onCancel);
+              if (dragCleanupRef.current === cleanup) {
+                dragCleanupRef.current = null;
+              }
               try {
                 if (target.hasPointerCapture?.(pointerId)) {
                   target.releasePointerCapture?.(pointerId);
@@ -594,9 +606,14 @@ export function PromachosVoiceCallOverlay({
               }
               cleanup();
             };
+            const onCancel = (cancelEvent: PointerEvent) => {
+              if (cancelEvent.pointerId !== pointerId) return;
+              cleanup();
+            };
+            dragCleanupRef.current = cleanup;
             window.addEventListener("pointermove", onMove);
             window.addEventListener("pointerup", onEnd);
-            window.addEventListener("pointercancel", onEnd);
+            window.addEventListener("pointercancel", onCancel);
           }}
           className="mt-1 flex h-3 w-12 cursor-grab touch-none items-center justify-center rounded-full hover:bg-accent/60 active:cursor-grabbing focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
