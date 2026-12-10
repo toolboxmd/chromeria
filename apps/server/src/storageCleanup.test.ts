@@ -4397,4 +4397,102 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         }),
       ),
   );
+
+  it.live(
+    "keeps a task-folder checkout when a non-regenerable ignored file is written during measurement",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          let measuredCheckout: string | undefined;
+          let injected = false;
+          const { service, fs, repo, command, setTaskFolders, setThreads, dispatchedCommands } =
+            yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeKeepWhen: "any-local-files",
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeAfterDays: 1,
+              worktreeSettledAfterDays: null,
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...baseFs,
+                readDirectory: (directory, options) =>
+                  Effect.gen(function* () {
+                    if (
+                      !injected &&
+                      measuredCheckout !== undefined &&
+                      directory === measuredCheckout
+                    ) {
+                      injected = true;
+                      yield* baseFs.makeDirectory(`${measuredCheckout}/_work`, { recursive: true });
+                      yield* baseFs.writeFileString(
+                        `${measuredCheckout}/_work/results.jsonl`,
+                        '{"ok":true}\n',
+                      );
+                    }
+                    return yield* baseFs.readDirectory(directory, options);
+                  }),
+              }),
+            );
+
+          const folder = `${repo}/dist/api`;
+          yield* fs.makeDirectory(folder, { recursive: true });
+          yield* command(folder, ["init", "-b", "main"]);
+          yield* command(folder, ["config", "user.email", "cleanup@example.test"]);
+          yield* command(folder, ["config", "user.name", "Cleanup test"]);
+          yield* fs.writeFileString(`${folder}/tracked.txt`, "original\n");
+          yield* fs.writeFileString(`${folder}/.git/info/exclude`, "_work/\n");
+          yield* command(folder, ["add", "."]);
+          yield* command(folder, ["commit", "-m", "initial"]);
+
+          const context = yield* Layer.build(
+            layerTaskFoldersWithGit({
+              workspaceRoot: repo,
+              trackedFolders: [{ name: "api", path: folder }],
+              thread: null,
+            }).pipe(Layer.provide(NodeCrypto.layer)),
+          );
+          const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+          const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+          const { taskFolder } = yield* taskFolders.create({
+            plan: plan!,
+            branch: "task-mid-measure",
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+          });
+          const trackedCheckout = taskFolder.repositories[0]!.worktreePath;
+          measuredCheckout = yield* fs.realPath(trackedCheckout);
+
+          setTaskFolders(taskFolders);
+          setThreads([
+            shell({
+              branch: "task-mid-measure",
+              worktreePath: taskFolder.projectPath,
+              status: "completed",
+              createdAt: at(-3 * DAY_MS),
+              latestRunCompletedAt: at(-2 * DAY_MS),
+              updatedAt: at(-2 * DAY_MS),
+            }),
+          ]);
+
+          const report = yield* service.runNow;
+          expect(injected).toBe(true);
+          const keptEntry = report.entries.find((entry) => entry.path === trackedCheckout);
+          expect(keptEntry?.outcome).toBe("kept");
+          expect(keptEntry?.reason).toContain("_work/");
+          expect(yield* fs.readFileString(`${trackedCheckout}/_work/results.jsonl`)).toBe(
+            '{"ok":true}\n',
+          );
+          const wake = dispatchedCommands.find(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
+          );
+          expect(wake?.type).toBe("message.dispatch");
+          if (wake?.type === "message.dispatch") {
+            expect(wake.text).toContain("_work/");
+          }
+        }),
+      ),
+  );
 });

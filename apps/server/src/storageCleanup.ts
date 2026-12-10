@@ -1975,9 +1975,10 @@ const make = Effect.gen(function* () {
           submodules.force || (yield* nestedGitlinksOnly(checkoutPath, nestedCheckouts));
         if (phase === "remove" && rules.worktreeKeepWhen === "tracked-changes" && !force)
           yield* cleanupGit(checkoutPath, ["clean", "-ffdx"], "git clean");
-        const finalLocalChanges = force
-          ? yield* inspectLocalChanges(checkoutPath, rules, nestedCheckouts)
-          : null;
+        const finalLocalChanges =
+          force || rules.worktreeKeepWhen === "any-local-files"
+            ? yield* inspectLocalChanges(checkoutPath, rules, nestedCheckouts)
+            : null;
         return {
           keep: finalLocalChanges?.reason ?? null,
           force,
