@@ -27,6 +27,7 @@ export const SEND_TO_USER_TOOL_NAME = "send_to_user";
 // 4,000 UTF-16 units stay inside MAX_PARSED_BYTES even as 3-byte characters.
 export const SEND_TO_USER_MAX_LENGTH = 4_000;
 export const SEND_TO_USER_STATUS_MAX_LENGTH = 140;
+export const SEND_TO_USER_STATUS_JOB_MAX_LENGTH = 2_048;
 
 export const SEND_TO_USER_STATUS_KINDS = [
   "started",
@@ -60,7 +61,6 @@ const MAX_PARSED_BYTES = 16_384;
 const MAX_METADATA_BYTES = 8_192;
 const MAX_RESOURCE_METADATA_BYTES = 16_384;
 const MAX_ID_LENGTH = 256;
-const MAX_URL_LENGTH = 2_048;
 const MAX_THREADS = 100;
 const MAX_PULL_REQUEST_ITEMS = 100;
 const MAX_RESOURCES = 32;
@@ -196,8 +196,11 @@ function isStatusLineJobKind(value: unknown): value is StatusLineJobKind {
 
 function readStatusLineJob(value: unknown): StatusLineJob | undefined {
   if (!Predicate.isObject(value) || !isStatusLineJobKind(value.kind)) return undefined;
-  const maxLength = value.kind === "pull_request" ? MAX_URL_LENGTH : MAX_ID_LENGTH;
-  if (typeof value.id !== "string" || value.id.length > maxLength || value.id.trim() === "") {
+  if (
+    typeof value.id !== "string" ||
+    value.id.length > SEND_TO_USER_STATUS_JOB_MAX_LENGTH ||
+    value.id.trim() === ""
+  ) {
     return undefined;
   }
   return { kind: value.kind, id: Array.from(value.id).join("") };
@@ -401,9 +404,10 @@ export function compactDynamicToolOutput(
       }
     }
   }
-  // `sentMessage` has its own SEND_TO_USER_MAX_LENGTH bound; the rest is metadata.
+  // `sentMessage` and `statusLine` carry their own length bounds; the rest is metadata.
   const oversized = () =>
-    encoder.encode(JSON.stringify({ ...output, sentMessage: undefined })).byteLength >
+    encoder.encode(JSON.stringify({ ...output, sentMessage: undefined, statusLine: undefined }))
+      .byteLength >
     (output.resources === undefined ? MAX_METADATA_BYTES : MAX_RESOURCE_METADATA_BYTES);
   if (oversized()) {
     delete output.threads;
@@ -593,10 +597,7 @@ export function statusLineFromToolItem(item: {
   readonly toolName: string | null | undefined;
   readonly output?: unknown;
 }): StatusLine | undefined {
-  if (
-    item.toolName !== OPENCODE_CODE_MODE_TOOL_NAME &&
-    resolveT3McpToolId(item.toolName) !== SEND_TO_USER_TOOL_NAME
-  ) {
+  if (resolveT3McpToolId(item.toolName) !== SEND_TO_USER_TOOL_NAME) {
     return undefined;
   }
   const output = compactDynamicToolOutput(item.output);

@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import {
+  CommandId,
   EnvironmentId,
   NodeId,
   ProjectId,
@@ -14,8 +15,10 @@ import {
 } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
+  compactT3McpToolOutput,
   SEND_TO_USER_MAX_LENGTH,
   SEND_TO_USER_STATUS_MAX_LENGTH,
+  statusLineFromToolItem,
 } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -35,6 +38,11 @@ const taskId = NodeId.make("task:worker-1");
 const otherThreadTaskId = NodeId.make("task:other-thread");
 const runGroupId = NodeId.make("group:review-1");
 const scheduledTaskId = ScheduledTaskId.make("sched:daily-report");
+const longScheduledTaskId = ScheduledTaskService.scheduledTaskIdForCommand(
+  CommandId.make(`schedule-task:${"k".repeat(234)}`),
+);
+const otherThreadScheduledTaskId = ScheduledTaskId.make("sched:other-thread");
+const otherProjectScheduledTaskId = ScheduledTaskId.make("sched:other-project");
 const linkedPrUrl = "https://github.com/toolboxmd/chromeria/pull/1259";
 const branchPrUrl = "https://github.com/toolboxmd/chromeria/pull/1265";
 const dismissedPrUrl = "https://github.com/toolboxmd/chromeria/pull/1200";
@@ -130,29 +138,49 @@ const subagents: ReadonlyArray<OrchestrationV2Subagent> = [
   makeSubagent(otherThreadTaskId, otherThreadId),
 ];
 
+const makeScheduledTask = (
+  id: ScheduledTaskId,
+  overrides: Partial<ScheduledTask> = {},
+): ScheduledTask => ({
+  id,
+  title: "Daily report",
+  projectId: ProjectId.make("project:mcp-test"),
+  threadId: null,
+  prompt: "Generate daily report",
+  schedule: { type: "fixed_time", timeOfDay: "08:00" },
+  workspaceStrategy: { type: "root" },
+  modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  createdBy: "agent",
+  creationSource: "web",
+  enabled: true,
+  createdAt: "2026-12-10T08:00:00.000Z",
+  updatedAt: "2026-12-10T08:00:00.000Z",
+  nextRunAt: null,
+  lastRunAt: null,
+  lastRunStatus: "never",
+  lastRunError: null,
+  runCount: 0,
+  ...overrides,
+});
+
 const scheduledTasks: ReadonlyArray<ScheduledTask> = [
-  {
-    id: scheduledTaskId,
-    title: "Daily report",
-    projectId: ProjectId.make("project:mcp-test"),
+  makeScheduledTask(scheduledTaskId),
+  makeScheduledTask(longScheduledTaskId, {
+    title: "Thread-bound check",
+    projectId: ProjectId.make("project:other"),
+    threadId,
+  }),
+  makeScheduledTask(otherThreadScheduledTaskId, {
+    title: "Another thread schedule",
+    threadId: otherThreadId,
+  }),
+  makeScheduledTask(otherProjectScheduledTaskId, {
+    title: "Another project schedule",
+    projectId: ProjectId.make("project:other"),
     threadId: null,
-    prompt: "Generate daily report",
-    schedule: { type: "fixed_time", timeOfDay: "08:00" },
-    workspaceStrategy: { type: "root" },
-    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
-    runtimeMode: "full-access",
-    interactionMode: "default",
-    createdBy: "agent",
-    creationSource: "web",
-    enabled: true,
-    createdAt: "2026-12-10T08:00:00.000Z",
-    updatedAt: "2026-12-10T08:00:00.000Z",
-    nextRunAt: null,
-    lastRunAt: null,
-    lastRunStatus: "never",
-    lastRunError: null,
-    runCount: 0,
-  },
+  }),
 ];
 
 const testLayer = McpHttpServer.layerMessageToolkit.pipe(
@@ -321,9 +349,40 @@ it.effect("resolves known job references at the boundary and rejects unknown job
       message: "Status line shown. Don't repeat it.",
     });
 
+    expect(longScheduledTaskId.length).toBeGreaterThan(256);
+    const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+    const longScheduledArgs = {
+      message: "New scheduled task: Thread-bound check",
+      status: { kind: "changed", job: longScheduledTaskId },
+    };
+    const longScheduled = yield* callSendToUser(longScheduledArgs);
+    expect(longScheduled.isError).not.toBe(true);
+    const expectedLongStatusLine = {
+      kind: "changed" as const,
+      text: "New scheduled task: Thread-bound check",
+      job: { kind: "scheduled_task" as const, id: longScheduledTaskId },
+    };
+    expect(longScheduled.structuredContent).toEqual({
+      statusLine: expectedLongStatusLine,
+      message: "Status line shown. Don't repeat it.",
+    });
+    const compacted = compactT3McpToolOutput(
+      "t3-code.send_to_user",
+      longScheduled.structuredContent,
+    );
+    expect(compacted).toEqual({ statusLine: expectedLongStatusLine });
+    expect(
+      statusLineFromToolItem({ toolName: "mcp__t3-code__send_to_user", output: compacted }),
+    ).toEqual(expectedLongStatusLine);
+    expect(yield* mcpSessions.takeToolResult(threadId, "send_to_user", longScheduledArgs)).toEqual({
+      statusLine: expectedLongStatusLine,
+    });
+
     for (const unknownJob of [
       "task:does-not-exist",
       otherThreadTaskId,
+      otherThreadScheduledTaskId,
+      otherProjectScheduledTaskId,
       dismissedPrUrl,
       "https://github.com/toolboxmd/chromeria/pull/9999",
     ]) {

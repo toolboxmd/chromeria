@@ -5319,6 +5319,23 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           occurredAt: now,
           payload: item,
         });
+      // Unrelated tools whose output merely contains a `statusLine` key stay deferred in work groups.
+      yield* writeSecondItem({
+        ...secondItem,
+        type: "dynamic_tool",
+        toolName: "execute",
+        input: {},
+        output: JSON.stringify({ statusLine: { kind: "done", text: "Spoofed" } }),
+      });
+      const spoofedWindow = yield* projectionStore.getThreadSnapshotWindow(threadId, {
+        rowLimit: sqlPageLimit,
+        userTurnLimit: 10,
+        deferWork: true,
+      });
+      assert.isDefined(
+        spoofedWindow.projection.visibleTurnItems.find((row) => row.item.ordinal === 2)?.item
+          .deferredWork,
+      );
       for (const inline of [
         { toolName: "t3-code.delegate_task" },
         { toolName: "mcp__t3_code__delegate_task" },
@@ -5328,14 +5345,20 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         { toolName: "mcp__t3-code__send_to_user" },
         {
           toolName: "mcp__t3-code__send_to_user",
+          output: {
+            statusLine: {
+              kind: "changed",
+              text: "Daily report schedule updated",
+              job: { kind: "scheduled_task", id: `scheduled-task:${"k".repeat(248)}` },
+            },
+          },
+        },
+        {
+          toolName: "t3-code.send_to_user",
           output: { statusLine: { kind: "done", text: "Shipped" } },
         },
         // OpenCode Code Mode reports a nested send_to_user call as one `execute` item.
         { toolName: "execute", output: JSON.stringify({ sentMessage: "Draft" }) },
-        {
-          toolName: "execute",
-          output: JSON.stringify({ statusLine: { kind: "done", text: "Shipped" } }),
-        },
       ]) {
         yield* writeSecondItem({
           ...secondItem,

@@ -1,6 +1,7 @@
 import { OrchestratorMcpFailure } from "@t3tools/contracts";
 import {
   SEND_TO_USER_MAX_LENGTH,
+  SEND_TO_USER_STATUS_JOB_MAX_LENGTH,
   SEND_TO_USER_STATUS_KINDS,
   SEND_TO_USER_TOOL_NAME,
   STATUS_LINE_JOB_KINDS,
@@ -13,13 +14,13 @@ import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskServ
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const SendToUserStatusInput = Schema.Struct({
-  kind: Schema.Literals(SEND_TO_USER_STATUS_KINDS).annotate({
-    description: "Milestone kind: started, needs_you, failed, done, or changed.",
-  }),
+  kind: Schema.Literals(SEND_TO_USER_STATUS_KINDS),
   job: Schema.optional(
-    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2_048)).annotate({
-      description:
-        "Optional delegated task id, Run group id, linked pull request URL, or scheduled task id.",
+    Schema.String.check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(SEND_TO_USER_STATUS_JOB_MAX_LENGTH),
+    ).annotate({
+      description: "Delegated task id, Run group id, linked PR URL, or scheduled task id.",
     }),
   ),
 });
@@ -39,15 +40,12 @@ const SendToUserStatusLine = Schema.Struct({
 // It affects only the caller's thread, so read-only sandboxes and plan mode may use it.
 const SendToUserTool = Tool.make(SEND_TO_USER_TOOL_NAME, {
   description:
-    "Show the user a Markdown message in this thread, exactly as written, before your turn ends. Use it for content the user must read in full mid-turn, such as a draft, a code block, or what a question you are about to ask refers to. Pass `status` to post one quiet status line (at most 140 characters) for a delegated job, pull request, or schedule/setting milestone instead of a message; never use it for routine coding steps. Don't repeat it in your reply.",
+    "Show the user a Markdown message in this thread, exactly as written, before your turn ends. Use it for content the user must read in full mid-turn, such as a draft, a code block, or what a question you are about to ask refers to. Pass `status` to post a quiet Promachos status line (max 140 chars) for a job, PR, or schedule/setting milestone; never for routine coding steps. Don't repeat it in your reply.",
   parameters: Schema.Struct({
     message: Schema.String.check(
       Schema.isMinLength(1),
       Schema.isMaxLength(SEND_TO_USER_MAX_LENGTH),
-    ).annotate({
-      description:
-        "Markdown shown verbatim (up to 4,000 chars), or one short plain-language line (up to 140 chars) when `status` is set.",
-    }),
+    ).annotate({ description: "Markdown, shown verbatim." }),
     status: Schema.optional(SendToUserStatusInput),
   }),
   success: Schema.Union([

@@ -5,6 +5,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import {
+  SEND_TO_USER_STATUS_JOB_MAX_LENGTH,
   SEND_TO_USER_STATUS_MAX_LENGTH,
   type StatusLine,
   type StatusLineJob,
@@ -110,7 +111,7 @@ const resolveStatusLineJob = Effect.fn("PromachosStatusLines.resolveJob")(functi
   );
   if (shell !== null) {
     const prUrl = matchThreadPullRequest(shell, trimmed);
-    if (prUrl !== undefined) {
+    if (prUrl !== undefined && prUrl.length <= SEND_TO_USER_STATUS_JOB_MAX_LENGTH) {
       return { kind: "pull_request", id: prUrl } satisfies StatusLineJob;
     }
   }
@@ -125,7 +126,13 @@ const resolveStatusLineJob = Effect.fn("PromachosStatusLines.resolveJob")(functi
         }),
     ),
   );
-  const matchedSchedule = listed.tasks.find((task) => task.id === trimmed);
+  const matchedSchedule = listed.tasks.find(
+    (task) =>
+      task.id === trimmed &&
+      task.id.length <= SEND_TO_USER_STATUS_JOB_MAX_LENGTH &&
+      (task.threadId === callerThreadId ||
+        (task.threadId === null && shell !== null && task.projectId === shell.projectId)),
+  );
   if (matchedSchedule !== undefined) {
     return { kind: "scheduled_task", id: matchedSchedule.id } satisfies StatusLineJob;
   }

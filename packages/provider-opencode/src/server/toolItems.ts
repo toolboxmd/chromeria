@@ -5,12 +5,12 @@ import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivity";
 import {
+  compactDynamicToolOutput,
   MAX_TOOL_OUTPUT_IMAGES,
   readStatusLine,
   readToolOutputImage,
   SEND_TO_USER_TOOL_NAME,
   sentMessageFromToolItem,
-  statusLineFromToolItem,
   type StatusLine,
   type ToolOutputImage,
 } from "@t3tools/shared/toolOutput";
@@ -313,7 +313,8 @@ export function stripOpenCodeReturnedSentMessage(
     return output;
   }
   const returnedMessage = sentMessageFromToolItem({ toolName, output });
-  const returnedStatus = statusLineFromToolItem({ toolName, output });
+  const returnedCompact = seenStatusLines.size > 0 ? compactDynamicToolOutput(output) : undefined;
+  const returnedStatus = returnedCompact?.isError ? undefined : returnedCompact?.statusLine;
   const matchesMessage = returnedMessage !== undefined && seenSentMessages.has(returnedMessage);
   const matchesStatus =
     returnedStatus !== undefined && seenStatusLines.has(statusLineDedupeKey(returnedStatus));
