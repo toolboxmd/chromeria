@@ -715,6 +715,7 @@ function ThreadDetailBody(
   };
   const windowHeight = useWindowDimensions().height;
   const navigationHeaderHeight = useBarOverlap();
+  const topFadeHiddenHeight = toolResources.length > 0 ? navigationHeaderHeight : 0;
   const [screenMetrics, setScreenMetrics] = useState<NativeLayoutMetrics | null>(null);
   const columnMetrics = useNativeColumnLayoutMetrics();
   const nativeMetrics = usesNativeWorkspaceColumns ? columnMetrics : screenMetrics;
@@ -2046,11 +2047,26 @@ function ThreadDetailBody(
               </ColumnWidth>
             </WorkspaceMutationIdProvider>
           </RenderErrorBoundary>
-          {promachosChat && Platform.OS === "ios" ? (
-            <PromachosScrollEdgeFade
-              edge="top"
-              height={navigationHeaderHeight > 0 ? navigationHeaderHeight + 36 : 0}
-            />
+          {/* The resources bar sits in flow under the header and pushes the feed below it, so
+            clip the fade to its tail there or it darkens the feed's first bubbles. */}
+          {promachosChat && Platform.OS === "ios" && navigationHeaderHeight > 0 ? (
+            <View
+              pointerEvents="none"
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                height: navigationHeaderHeight + 36 - topFadeHiddenHeight,
+                overflow: "hidden",
+              }}
+            >
+              <PromachosScrollEdgeFade
+                edge="top"
+                height={navigationHeaderHeight + 36}
+                offset={-topFadeHiddenHeight}
+              />
+            </View>
           ) : null}
         </View>
       ) : (
