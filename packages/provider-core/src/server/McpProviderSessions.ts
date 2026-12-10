@@ -4,6 +4,7 @@ import type { ProviderApprovalPushHooks, ProviderInstanceId, ThreadId } from "@t
 import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import { SEND_TO_USER_TOOL_NAME } from "@t3tools/shared/toolOutput";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -59,6 +60,7 @@ export interface KeptApprovalRequest extends T3ApprovalRequest {
 
 interface ToolResultState {
   readonly entries: ReadonlyMap<ThreadId, ReadonlyArray<KeptToolResult>>;
+  readonly sendToUserEntries: ReadonlyMap<ThreadId, ReadonlyArray<KeptToolResult>>;
   readonly epochs: ReadonlyMap<ThreadId, number>;
 }
 
@@ -251,9 +253,11 @@ const withinByteLimit = (kept: ReadonlyArray<KeptToolResult>): ReadonlyArray<Kep
 const clearThreadToolResults = (state: ToolResultState, threadId: ThreadId): ToolResultState => {
   const entries = new Map(state.entries);
   entries.delete(threadId);
+  const sendToUserEntries = new Map(state.sendToUserEntries);
+  sendToUserEntries.delete(threadId);
   const epochs = new Map(state.epochs);
   epochs.set(threadId, (state.epochs.get(threadId) ?? 0) + 1);
-  return { entries, epochs };
+  return { entries, sendToUserEntries, epochs };
 };
 
 const make = Effect.gen(function* () {
@@ -261,6 +265,7 @@ const make = Effect.gen(function* () {
   const htmlRenders = yield* Ref.make(new Map<ThreadId, ReadonlyArray<KeptHtmlRender>>());
   const toolResultState = yield* Ref.make<ToolResultState>({
     entries: new Map(),
+    sendToUserEntries: new Map(),
     epochs: new Map(),
   });
   const approvalRequests = yield* Ref.make(new Map<ThreadId, ReadonlyArray<KeptApprovalRequest>>());
@@ -395,6 +400,13 @@ const make = Effect.gen(function* () {
           if (expectedEpoch !== undefined && (state.epochs.get(threadId) ?? 0) !== expectedEpoch) {
             return state;
           }
+          if (canonicalTool === SEND_TO_USER_TOOL_NAME) {
+            // Keep every confirmed send_to_user result until consumed or turn end so unrelated
+            // tool volume or large outputs in one Code Mode execute cannot evict messages/statuses.
+            const sendToUserEntries = new Map(state.sendToUserEntries);
+            sendToUserEntries.set(threadId, [...(sendToUserEntries.get(threadId) ?? []), entry]);
+            return { ...state, sendToUserEntries };
+          }
           const entries = new Map(state.entries);
           entries.set(
             threadId,
@@ -410,19 +422,26 @@ const make = Effect.gen(function* () {
       function (threadId, toolName, input, reported) {
         const canonicalTool = resolveT3McpToolId(toolName) ?? toolName;
         return Ref.modify(toolResultState, (state) => {
-          const kept = state.entries.get(threadId) ?? [];
+          const isSendToUser = canonicalTool === SEND_TO_USER_TOOL_NAME;
+          const bucket = isSendToUser ? state.sendToUserEntries : state.entries;
+          const kept = bucket.get(threadId) ?? [];
           const index = matchingToolResultIndex(kept, canonicalTool, input, reported);
           if (index === -1) {
             return [undefined, state];
           }
           const rest = kept.filter((_, keptIndex) => keptIndex !== index);
-          const entries = new Map(state.entries);
+          const nextBucket = new Map(bucket);
           if (rest.length === 0) {
-            entries.delete(threadId);
+            nextBucket.delete(threadId);
           } else {
-            entries.set(threadId, rest);
+            nextBucket.set(threadId, rest);
           }
-          return [kept[index]!.output, { ...state, entries }];
+          return [
+            kept[index]!.output,
+            isSendToUser
+              ? { ...state, sendToUserEntries: nextBucket }
+              : { ...state, entries: nextBucket },
+          ];
         });
       },
     ),

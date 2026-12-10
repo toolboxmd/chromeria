@@ -27,7 +27,6 @@ export const SEND_TO_USER_TOOL_NAME = "send_to_user";
 // 4,000 UTF-16 units stay inside MAX_PARSED_BYTES even as 3-byte characters.
 export const SEND_TO_USER_MAX_LENGTH = 4_000;
 export const SEND_TO_USER_STATUS_MAX_LENGTH = 140;
-export const SEND_TO_USER_STATUS_JOB_MAX_LENGTH = 2_048;
 
 export const SEND_TO_USER_STATUS_KINDS = [
   "started",
@@ -196,11 +195,7 @@ function isStatusLineJobKind(value: unknown): value is StatusLineJobKind {
 
 function readStatusLineJob(value: unknown): StatusLineJob | undefined {
   if (!Predicate.isObject(value) || !isStatusLineJobKind(value.kind)) return undefined;
-  if (
-    typeof value.id !== "string" ||
-    value.id.length > SEND_TO_USER_STATUS_JOB_MAX_LENGTH ||
-    value.id.trim() === ""
-  ) {
+  if (typeof value.id !== "string" || value.id.trim() === "") {
     return undefined;
   }
   return { kind: value.kind, id: Array.from(value.id).join("") };
@@ -311,10 +306,12 @@ export function compactDynamicToolOutput(
   value: unknown,
   toolName?: string | null,
 ): CompactToolOutput | undefined {
-  const readsThread = resolveT3McpToolId(toolName) === "t3_thread_read";
+  const resolvedTool = resolveT3McpToolId(toolName);
+  const readsThread = resolvedTool === "t3_thread_read";
+  const isSendToUser = resolvedTool === SEND_TO_USER_TOOL_NAME;
   const budget: ResultReadBudget = {
-    // Thread-read pages can exceed the generic envelope budget before JSON escaping.
-    remainingBytes: readsThread ? 128 * 1024 : MAX_PARSED_BYTES,
+    // Thread-read pages and send_to_user status lines with long schedule ids can exceed the generic envelope budget.
+    remainingBytes: readsThread || isSendToUser ? 128 * 1024 : MAX_PARSED_BYTES,
     remainingNodes: MAX_ENVELOPE_NODES,
     exceeded: false,
   };
@@ -356,8 +353,10 @@ export function compactDynamicToolOutput(
     ) {
       output.sentMessage = data.sentMessage;
     }
-    const statusLine = readStatusLine(data.statusLine);
-    if (statusLine !== undefined) output.statusLine = statusLine;
+    if (toolName == null || isSendToUser) {
+      const statusLine = readStatusLine(data.statusLine);
+      if (statusLine !== undefined) output.statusLine = statusLine;
+    }
     const htmlRender = readHtmlRenderReference(data.htmlRender);
     if (htmlRender !== undefined) output.htmlRender = htmlRender;
     const mcpApp = readMcpAppReference(data[MCP_APP_OUTPUT_KEY]);
@@ -600,7 +599,7 @@ export function statusLineFromToolItem(item: {
   if (resolveT3McpToolId(item.toolName) !== SEND_TO_USER_TOOL_NAME) {
     return undefined;
   }
-  const output = compactDynamicToolOutput(item.output);
+  const output = compactDynamicToolOutput(item.output, SEND_TO_USER_TOOL_NAME);
   return output?.isError ? undefined : output?.statusLine;
 }
 

@@ -1,7 +1,6 @@
 import { OrchestratorMcpFailure } from "@t3tools/contracts";
 import {
   SEND_TO_USER_MAX_LENGTH,
-  SEND_TO_USER_STATUS_JOB_MAX_LENGTH,
   SEND_TO_USER_STATUS_KINDS,
   SEND_TO_USER_TOOL_NAME,
   STATUS_LINE_JOB_KINDS,
@@ -16,10 +15,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 const SendToUserStatusInput = Schema.Struct({
   kind: Schema.Literals(SEND_TO_USER_STATUS_KINDS),
   job: Schema.optional(
-    Schema.String.check(
-      Schema.isMinLength(1),
-      Schema.isMaxLength(SEND_TO_USER_STATUS_JOB_MAX_LENGTH),
-    ).annotate({
+    Schema.String.check(Schema.isMinLength(1)).annotate({
       description: "Delegated task id, Run group id, linked PR URL, or scheduled task id.",
     }),
   ),

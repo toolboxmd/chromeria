@@ -39,7 +39,9 @@ const otherThreadTaskId = NodeId.make("task:other-thread");
 const runGroupId = NodeId.make("group:review-1");
 const scheduledTaskId = ScheduledTaskId.make("sched:daily-report");
 const longScheduledTaskId = ScheduledTaskService.scheduledTaskIdForCommand(
-  CommandId.make(`schedule-task:${"k".repeat(234)}`),
+  CommandId.make(
+    `command:mcp:thread%3Aenv%3Astatus-lines:schedule-task:${encodeURIComponent("界".repeat(256))}`,
+  ),
 );
 const otherThreadScheduledTaskId = ScheduledTaskId.make("sched:other-thread");
 const otherProjectScheduledTaskId = ScheduledTaskId.make("sched:other-project");
@@ -349,7 +351,7 @@ it.effect("resolves known job references at the boundary and rejects unknown job
       message: "Status line shown. Don't repeat it.",
     });
 
-    expect(longScheduledTaskId.length).toBeGreaterThan(256);
+    expect(longScheduledTaskId.length).toBeGreaterThan(2_048);
     const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
     const longScheduledArgs = {
       message: "New scheduled task: Thread-bound check",
@@ -374,15 +376,36 @@ it.effect("resolves known job references at the boundary and rejects unknown job
     expect(
       statusLineFromToolItem({ toolName: "mcp__t3-code__send_to_user", output: compacted }),
     ).toEqual(expectedLongStatusLine);
+    expect(
+      statusLineFromToolItem({
+        toolName: "mcp__t3-code__send_to_user",
+        output: JSON.stringify(longScheduled.structuredContent),
+      }),
+    ).toEqual(expectedLongStatusLine);
     expect(yield* mcpSessions.takeToolResult(threadId, "send_to_user", longScheduledArgs)).toEqual({
       statusLine: expectedLongStatusLine,
     });
 
+    for (const accessibleScheduleId of [otherProjectScheduledTaskId, otherThreadScheduledTaskId]) {
+      const accepted = yield* callSendToUser({
+        message: "Updated existing schedule",
+        status: { kind: "changed", job: accessibleScheduleId },
+      });
+      expect(accepted.isError, accessibleScheduleId).not.toBe(true);
+      expect(accepted.structuredContent, accessibleScheduleId).toEqual({
+        statusLine: {
+          kind: "changed",
+          text: "Updated existing schedule",
+          job: { kind: "scheduled_task", id: accessibleScheduleId },
+        },
+        message: "Status line shown. Don't repeat it.",
+      });
+    }
+
     for (const unknownJob of [
       "task:does-not-exist",
+      "sched:does-not-exist",
       otherThreadTaskId,
-      otherThreadScheduledTaskId,
-      otherProjectScheduledTaskId,
       dismissedPrUrl,
       "https://github.com/toolboxmd/chromeria/pull/9999",
     ]) {

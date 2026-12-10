@@ -9,7 +9,6 @@ import {
   resourcesFromToolItem,
   mcpToolResultOutput,
   SEND_TO_USER_MAX_LENGTH,
-  SEND_TO_USER_STATUS_JOB_MAX_LENGTH,
   SEND_TO_USER_STATUS_MAX_LENGTH,
   sentMessageFromToolItem,
   statusLineFromToolItem,
@@ -444,15 +443,16 @@ describe("compactDynamicToolOutput", () => {
         id: `scheduled-task:${"a".repeat(248)}`,
       },
     };
-    const withMaxJobId = {
+    const withMultiByteScheduleId = {
       kind: "started" as const,
-      text: "Max-length job id",
+      text: "Multi-byte clientRequestId schedule",
       job: {
         kind: "scheduled_task" as const,
-        id: "s".repeat(SEND_TO_USER_STATUS_JOB_MAX_LENGTH),
+        id: `scheduled-task:command:mcp:thread%3Aenv%3Athread-1:schedule-task:${encodeURIComponent("界".repeat(256))}`,
       },
     };
-    for (const statusLine of [withJob, withoutJob, withLongScheduleId, withMaxJobId]) {
+    expect(withMultiByteScheduleId.job.id.length).toBeGreaterThan(2_048);
+    for (const statusLine of [withJob, withoutJob, withLongScheduleId, withMultiByteScheduleId]) {
       const json = JSON.stringify({ statusLine, message: "Status line shown." });
       expect(compactDynamicToolOutput([{ type: "text", text: json }])).toEqual({ statusLine });
       expect(
@@ -463,15 +463,16 @@ describe("compactDynamicToolOutput", () => {
         sentMessageFromToolItem({ toolName: "mcp__t3-code__send_to_user", output: json }),
       ).toBe(undefined);
     }
+    expect(compactDynamicToolOutput({ statusLine: withoutJob }, "t3_thread_read")).toBe(undefined);
     expect(
       compactT3McpToolOutput("t3-code.send_to_user", { statusLine: withJob, message: "ok" }),
     ).toEqual({ statusLine: withJob });
     expect(
       compactT3McpToolOutput("t3-code.send_to_user", {
-        statusLine: withLongScheduleId,
+        statusLine: withMultiByteScheduleId,
         message: "ok",
       }),
-    ).toEqual({ statusLine: withLongScheduleId });
+    ).toEqual({ statusLine: withMultiByteScheduleId });
     expect(
       statusLineFromToolItem({
         toolName: "other.send_to_user",
@@ -490,11 +491,6 @@ describe("compactDynamicToolOutput", () => {
       { kind: "shipped", text: "Invalid kind" },
       { kind: "done", text: "Bad job kind", job: { kind: "issue", id: "123" } },
       { kind: "done", text: "Blank job id", job: { kind: "delegated_task", id: "  " } },
-      {
-        kind: "done",
-        text: "Oversized job id",
-        job: { kind: "scheduled_task", id: "x".repeat(SEND_TO_USER_STATUS_JOB_MAX_LENGTH + 1) },
-      },
     ]) {
       expect(compactDynamicToolOutput({ statusLine: invalid }), JSON.stringify(invalid)).toBe(
         undefined,

@@ -313,7 +313,8 @@ export function stripOpenCodeReturnedSentMessage(
     return output;
   }
   const returnedMessage = sentMessageFromToolItem({ toolName, output });
-  const returnedCompact = seenStatusLines.size > 0 ? compactDynamicToolOutput(output) : undefined;
+  const returnedCompact =
+    seenStatusLines.size > 0 ? compactDynamicToolOutput(output, SEND_TO_USER_TOOL_NAME) : undefined;
   const returnedStatus = returnedCompact?.isError ? undefined : returnedCompact?.statusLine;
   const matchesMessage = returnedMessage !== undefined && seenSentMessages.has(returnedMessage);
   const matchesStatus =

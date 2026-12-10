@@ -4761,6 +4761,98 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       }).pipe(Effect.scoped),
   );
 
+  it.effect(
+    "keeps two nested send_to_user status lines in one Code Mode execute after 64+ unrelated MCP calls",
+    () =>
+      Effect.gen(function* () {
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+        const server = "t3-code-c26f2f1fb6fbbcc2";
+        const firstStatus = {
+          kind: "started" as const,
+          text: "Review started",
+          job: { kind: "delegated_task" as const, id: "task:review-1" },
+        };
+        const secondStatus = {
+          kind: "done" as const,
+          text: "Build is live in TestFlight 43",
+        };
+        const statusCalls = [
+          {
+            input: {
+              message: firstStatus.text,
+              status: { kind: firstStatus.kind, job: firstStatus.job.id },
+            },
+            output: { statusLine: firstStatus },
+          },
+          {
+            input: { message: secondStatus.text, status: { kind: secondStatus.kind } },
+            output: { statusLine: secondStatus },
+          },
+        ];
+        yield* Effect.forEach(statusCalls, ({ input, output }) =>
+          mcpSessions.recordToolResult(threadId, "send_to_user", input, output),
+        );
+        const unrelatedCalls = Array.from({ length: 70 }, (_, index) => ({
+          input: { threadId: `thread:other-${index}` },
+          output: { thread: { threadId: `thread:other-${index}`, title: `Thread ${index}` } },
+        }));
+        yield* Effect.forEach(unrelatedCalls, ({ input, output }) =>
+          mcpSessions.recordToolResult(threadId, "t3_thread_read", input, output),
+        );
+        const tool = {
+          sessionID: SESSION,
+          assistantMessageID: "msg_assistant",
+          id: "call-execute-status-lines-high-volume",
+        };
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.tool.input.started", { ...tool, name: "execute" }),
+          event("session.tool.called", { ...tool, input: { code: "<script>" }, executed: true }),
+          event(
+            "session.tool.success",
+            {
+              ...tool,
+              content: [{ type: "text", text: JSON.stringify({ checked: unrelatedCalls.length }) }],
+              metadata: {
+                toolCalls: [
+                  ...statusCalls.map(({ input }) => ({
+                    tool: `${server}.send_to_user`,
+                    status: "completed",
+                    input,
+                  })),
+                  ...unrelatedCalls.map(({ input }) => ({
+                    tool: `${server}.t3_thread_read`,
+                    status: "completed",
+                    input,
+                  })),
+                ],
+                truncated: false,
+              },
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const collected = Array.from(yield* Fiber.join(events));
+        const shown = collected.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool"
+            ? [statusLineFromToolItem(event.turnItem)].filter((line) => line !== undefined)
+            : [],
+        );
+        assert.deepEqual(shown, [firstStatus, secondStatus]);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("stores a shell command that exits non-zero as failed", () =>
     Effect.gen(function* () {
       const tool = { sessionID: SESSION, assistantMessageID: "msg_assistant", id: "call-exit" };
