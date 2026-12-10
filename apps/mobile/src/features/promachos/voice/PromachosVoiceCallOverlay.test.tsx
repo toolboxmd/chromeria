@@ -32,7 +32,9 @@ const { mocks } = vi.hoisted(() => ({
       errorBanner: null,
     } as PromachosVoiceCallSnapshot,
     canPersistSettings: true,
+    barInset: 91,
     updateSettings: vi.fn(),
+    fetchTranscript: vi.fn(),
     controller: {
       setViewMode: vi.fn(),
       dismissErrorBanner: vi.fn(),
@@ -49,15 +51,26 @@ vi.mock("react-native", () => {
     testID,
     style,
     className,
+    accessibilityViewIsModal,
+    importantForAccessibility,
+    "aria-hidden": ariaHidden,
   }: {
     children?: ReactNode;
     testID?: string;
     style?: Record<string, unknown>;
     className?: string;
+    accessibilityViewIsModal?: boolean;
+    importantForAccessibility?: string;
+    "aria-hidden"?: boolean;
   }) => (
     <div
       data-testid={testID}
       data-classname={className}
+      data-accessibility-view-is-modal={
+        accessibilityViewIsModal === undefined ? undefined : String(accessibilityViewIsModal)
+      }
+      data-important-for-accessibility={importantForAccessibility}
+      aria-hidden={ariaHidden}
       style={style as React.CSSProperties | undefined}
     >
       {children}
@@ -74,13 +87,21 @@ vi.mock("react-native", () => {
       onPress,
       accessibilityLabel,
       testID,
+      className,
     }: {
       children?: ReactNode;
       onPress?: () => void;
       accessibilityLabel?: string;
       testID?: string;
+      className?: string;
     }) => (
-      <button type="button" data-testid={testID} aria-label={accessibilityLabel} onClick={onPress}>
+      <button
+        type="button"
+        data-testid={testID}
+        data-classname={className}
+        aria-label={accessibilityLabel}
+        onClick={onPress}
+      >
         {children}
       </button>
     ),
@@ -109,7 +130,25 @@ vi.mock("../../../components/ui/AppSymbol", () => ({
 }));
 
 vi.mock("../../../components/ui/AppText", () => ({
-  AppText: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+  AppText: ({ children, className }: { children?: ReactNode; className?: string }) => (
+    <span data-classname={className}>{children}</span>
+  ),
+}));
+
+vi.mock("../../../components/ui/AppActivityIndicator", () => ({
+  AppActivityIndicator: () => <span data-testid="activity-indicator" />,
+}));
+
+vi.mock("../../../components/ui/Button", () => ({
+  Button: ({ label, onPress }: { label: string; onPress?: () => void }) => (
+    <button type="button" onClick={onPress}>
+      {label}
+    </button>
+  ),
+}));
+
+vi.mock("../../../components/ui/useBarInset", () => ({
+  useBarInset: () => mocks.barInset,
 }));
 
 vi.mock("../../../components/ui/GlassSurface", () => ({
@@ -202,6 +241,7 @@ vi.mock("../../../state/use-atom-command", () => ({
 }));
 
 vi.mock("./promachosVoiceClient", () => ({
+  fetchPromachosVoiceCallTranscript: (...args: unknown[]) => mocks.fetchTranscript(...args),
   usePromachosVoiceCall: () => ({
     snapshot: mocks.snapshot,
     isActive: mocks.snapshot.phase !== "idle",
@@ -210,6 +250,7 @@ vi.mock("./promachosVoiceClient", () => ({
 }));
 
 import { PromachosVoiceCallOverlay } from "./PromachosVoiceCallOverlay";
+import { PromachosVoiceTranscriptSheet } from "./PromachosVoiceTranscriptSheet";
 
 describe("PromachosVoiceCallOverlay", () => {
   let container: HTMLDivElement;
@@ -244,8 +285,10 @@ describe("PromachosVoiceCallOverlay", () => {
       errorBanner: null,
     };
     mocks.canPersistSettings = true;
+    mocks.barInset = 91;
     mocks.updateSettings.mockReset();
     mocks.updateSettings.mockResolvedValue(AsyncResult.success(undefined));
+    mocks.fetchTranscript.mockReset();
     mocks.controller.setViewMode.mockReset();
     mocks.controller.dismissErrorBanner.mockReset();
     mocks.controller.toggleMute.mockReset();
@@ -349,7 +392,7 @@ describe("PromachosVoiceCallOverlay", () => {
     expect(container.querySelector('[data-testid="voice-call-picker"]')).toBeNull();
   });
 
-  it("renders the floating island inside GlassSurface below the header using the waveform icon", async () => {
+  it("renders the floating island inside GlassSurface using useBarInset clearance, 44px controls, and waveform icon", async () => {
     mocks.snapshot = { ...mocks.snapshot, viewMode: "island" };
     await renderOverlay();
 
@@ -357,10 +400,126 @@ describe("PromachosVoiceCallOverlay", () => {
     expect(island).not.toBeNull();
     expect(island?.getAttribute("data-glass-surface")).toBe("true");
     expect(island?.getAttribute("data-fallback-classname")).toBe("bg-grouped-card");
-    // Positioned below safe area (47) + iOS header clearance (56) = 103px.
+    // Positioned below useBarInset() (91) + 12 = 103px.
     const wrapper = island?.parentElement;
     expect(wrapper?.style.paddingTop).toBe("103px");
     expect(container.querySelector('[data-symbol="waveform"]')).not.toBeNull();
     expect(container.querySelector('[data-symbol="speaker.wave.2"]')).toBeNull();
+
+    // Floating island action buttons use explicit 44px touch targets.
+    const settingsButton = container.querySelector<HTMLElement>(
+      'button[aria-label="Voice call settings"]',
+    );
+    const muteButton = container.querySelector<HTMLElement>('button[aria-label="Mute microphone"]');
+    const endButton = container.querySelector<HTMLElement>('button[aria-label="End voice call"]');
+    expect(settingsButton?.getAttribute("data-classname")).toContain("size-[44px]");
+    expect(muteButton?.getAttribute("data-classname")).toContain("size-[44px]");
+    expect(endButton?.getAttribute("data-classname")).toContain("size-[44px]");
+
+    // Scaled Android toolbar inset (e.g. 104px) shifts both the floating island and error-banner-only view.
+    mocks.barInset = 104;
+    await renderOverlay();
+    expect(
+      container.querySelector<HTMLElement>('[data-testid="voice-call-island"]')?.parentElement
+        ?.style.paddingTop,
+    ).toBe("116px");
+
+    mocks.snapshot = {
+      ...mocks.snapshot,
+      phase: "idle",
+      errorBanner: { code: "ws_closed", message: "Voice call disconnected." },
+    };
+    await renderOverlay();
+    const errorWrapper = container.firstElementChild as HTMLElement | null;
+    expect(errorWrapper?.style.paddingTop).toBe("116px");
+  });
+
+  it("isolates the in-modal picker from screen readers and restores underlying controls on close", async () => {
+    await renderOverlay();
+
+    const content = container.querySelector<HTMLElement>(
+      '[data-testid="voice-call-fullscreen-content"]',
+    );
+    expect(content?.getAttribute("data-important-for-accessibility")).toBe("auto");
+    expect(content?.getAttribute("aria-hidden")).toBe("false");
+
+    await act(async () => {
+      findButtonByText("Voice:Puck").click();
+    });
+
+    const picker = container.querySelector<HTMLElement>('[data-testid="voice-call-picker"]');
+    expect(picker?.getAttribute("data-accessibility-view-is-modal")).toBe("true");
+    expect(content?.getAttribute("data-important-for-accessibility")).toBe("no-hide-descendants");
+    expect(content?.getAttribute("aria-hidden")).toBe("true");
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Close Voice"]')?.click();
+    });
+
+    expect(container.querySelector('[data-testid="voice-call-picker"]')).toBeNull();
+    expect(content?.getAttribute("data-important-for-accessibility")).toBe("auto");
+    expect(content?.getAttribute("aria-hidden")).toBe("false");
+  });
+
+  it("renders PromachosVoiceTranscriptSheet with valid theme tokens (bg-screen, font-t3-bold, promachos bubble surfaces)", async () => {
+    mocks.fetchTranscript.mockResolvedValue({
+      callId: PromachosVoiceCallId.make("call-voice"),
+      threadId: ThreadId.make("thread-voice"),
+      title: "Morning sync",
+      model: "gemini-4-live",
+      voice: "Puck",
+      startedAt: "2026-12-10T06:00:00.000Z",
+      endedAt: "2026-12-10T06:02:15.000Z",
+      durationSeconds: 135,
+      entries: [
+        {
+          id: "e-1",
+          seq: 1,
+          speaker: "user",
+          text: "Hello Promachos",
+          createdAt: "2026-12-10T06:00:05.000Z",
+        },
+        {
+          id: "e-2",
+          seq: 2,
+          speaker: "assistant",
+          text: "Ready when you are.",
+          createdAt: "2026-12-10T06:00:08.000Z",
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(
+        <PromachosVoiceTranscriptSheet
+          visible
+          environmentId={EnvironmentId.make("env-voice")}
+          threadId={ThreadId.make("thread-voice")}
+          receipt={{
+            callId: PromachosVoiceCallId.make("call-voice"),
+            title: "Morning sync",
+            durationSeconds: 135,
+            startedAt: "2026-12-10T06:00:00.000Z",
+            endedAt: "2026-12-10T06:02:15.000Z",
+            entryCount: 2,
+          }}
+          onClose={() => {}}
+        />,
+      );
+    });
+
+    const sheet = container.querySelector<HTMLElement>('[data-testid="voice-transcript-sheet"]');
+    expect(sheet?.getAttribute("data-classname")).toContain("bg-screen");
+    expect(sheet?.getAttribute("data-classname")).not.toContain("bg-background");
+
+    const allClassNames = Array.from(container.querySelectorAll<HTMLElement>("[data-classname]"))
+      .map((node) => node.getAttribute("data-classname") ?? "")
+      .join(" ");
+    expect(allClassNames).not.toContain("bg-background");
+    expect(allClassNames).not.toContain("bg-surface");
+    expect(allClassNames).not.toContain("font-t3-semibold");
+    expect(allClassNames).toContain("font-t3-bold");
+    expect(allClassNames).toContain("bg-promachos-outbound");
+    expect(allClassNames).toContain("bg-promachos-inbound");
   });
 });

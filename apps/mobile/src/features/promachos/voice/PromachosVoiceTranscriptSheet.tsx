@@ -85,13 +85,14 @@ export function PromachosVoiceTranscriptSheet(props: {
       onRequestClose={props.onClose}
     >
       <View
-        className="flex-1 bg-background"
+        testID="voice-transcript-sheet"
+        className="flex-1 bg-screen"
         style={{ paddingTop: insets.top > 0 ? 12 : 16, paddingBottom: Math.max(insets.bottom, 16) }}
       >
         {/* Header: Title + duration + round X close button */}
         <View className="flex-row items-center gap-3 border-b border-border-subtle px-5 pb-3.5">
           <View className="min-w-0 flex-1">
-            <Text className="text-lg font-t3-semibold text-foreground" numberOfLines={1}>
+            <Text className="text-lg font-t3-bold text-foreground" numberOfLines={1}>
               {title}
             </Text>
             <Text className="font-mono text-xs text-foreground-muted">{duration}</Text>
@@ -100,7 +101,7 @@ export function PromachosVoiceTranscriptSheet(props: {
             accessibilityRole="button"
             accessibilityLabel={gt`Close transcript`}
             onPress={props.onClose}
-            className="size-9 shrink-0 items-center justify-center rounded-full bg-subtle active:opacity-70"
+            className="size-9 shrink-0 items-center justify-center rounded-full bg-grouped-card active:opacity-70"
           >
             <SymbolView
               name="xmark"
@@ -146,7 +147,7 @@ export function PromachosVoiceTranscriptSheet(props: {
                   <View
                     className={cn(
                       "rounded-2xl px-3.5 py-2.5",
-                      isUser ? "bg-promachos-outbound" : "bg-subtle",
+                      isUser ? "bg-promachos-outbound" : "bg-promachos-inbound",
                     )}
                   >
                     <Text
