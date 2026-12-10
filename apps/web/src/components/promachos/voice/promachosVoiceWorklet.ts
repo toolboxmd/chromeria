@@ -1,9 +1,9 @@
-import {
-  PROMACHOS_VOICE_INPUT_SAMPLE_RATE,
-  PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE,
-} from "@t3tools/contracts";
-
 import { PcmResampler } from "../../../speech/pcmResampler";
+import {
+  VOICE_CAPTURE_FRAME_SAMPLES,
+  VOICE_INPUT_SAMPLE_RATE,
+  VOICE_OUTPUT_SAMPLE_RATE,
+} from "./promachosVoiceDspConstants";
 import { float32ToPcm16, WsolaPlaybackEngine } from "./wsolaTimeStretch";
 
 declare const sampleRate: number;
@@ -11,9 +11,6 @@ declare class AudioWorkletProcessor {
   readonly port: MessagePort;
 }
 declare function registerProcessor(name: string, processor: typeof AudioWorkletProcessor): void;
-
-/** 20 ms at 16 kHz mono = 320 samples = 640 bytes PCM16 per uplink frame. */
-const CAPTURE_FRAME_SAMPLES = 320;
 
 type WorkletInboundMessage =
   | { readonly type: "audio"; readonly pcm24k: ArrayBuffer }
@@ -31,7 +28,7 @@ type WorkletInboundMessage =
 class PromachosVoiceDuplexProcessor extends AudioWorkletProcessor {
   private readonly resampler: PcmResampler | null;
   private readonly playback: WsolaPlaybackEngine;
-  private readonly captureFrame = new Float32Array(CAPTURE_FRAME_SAMPLES);
+  private readonly captureFrame = new Float32Array(VOICE_CAPTURE_FRAME_SAMPLES);
   private captureLength = 0;
   private muted = false;
   private stopped = false;
@@ -44,10 +41,9 @@ class PromachosVoiceDuplexProcessor extends AudioWorkletProcessor {
 
   constructor(options?: { readonly processorOptions?: { readonly speed?: number } }) {
     super();
-    this.resampler =
-      sampleRate >= PROMACHOS_VOICE_INPUT_SAMPLE_RATE ? new PcmResampler(sampleRate) : null;
+    this.resampler = sampleRate >= VOICE_INPUT_SAMPLE_RATE ? new PcmResampler(sampleRate) : null;
     this.playback = new WsolaPlaybackEngine({
-      inputSampleRate: PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE,
+      inputSampleRate: VOICE_OUTPUT_SAMPLE_RATE,
       outputSampleRate: sampleRate,
       speed: options?.processorOptions?.speed ?? 1.0,
     });
@@ -92,7 +88,7 @@ class PromachosVoiceDuplexProcessor extends AudioWorkletProcessor {
   private appendCaptured(samples: Float32Array): void {
     for (let i = 0; i < samples.length; i++) {
       this.captureFrame[this.captureLength++] = samples[i]!;
-      if (this.captureLength === CAPTURE_FRAME_SAMPLES) {
+      if (this.captureLength === VOICE_CAPTURE_FRAME_SAMPLES) {
         this.emitCaptureFrame();
       }
     }

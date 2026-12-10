@@ -68,7 +68,11 @@ export function PromachosComposerCallButton({
   const voiceDefaults = serverConfig?.settings?.promachosVoice ?? DEFAULT_PROMACHOS_VOICE_SETTINGS;
 
   const isActiveCall = callState.phase !== "idle" && callState.phase !== "ended";
-  const isThisThreadCall = isActiveCall && threadId !== null && callState.threadId === threadId;
+  const isThisThreadCall =
+    isActiveCall &&
+    threadId !== null &&
+    callState.threadId === threadId &&
+    callState.environmentId === environmentId;
 
   const disabledReason = isEnvironmentUnavailable
     ? gt`Connect to this environment to start a voice call.`
@@ -97,6 +101,7 @@ export function PromachosComposerCallButton({
     const deviceId =
       (preferredDevice?.kind === "device" ? preferredDevice.deviceId : voiceMicrophone) ||
       undefined;
+    const originatingPathname = typeof window !== "undefined" ? window.location.pathname : null;
 
     void controller
       .startCall({
@@ -119,6 +124,10 @@ export function PromachosComposerCallButton({
         speed: voiceDefaults.speed,
         language: voiceDefaults.language,
         deviceId,
+        shouldNavigateToMaterializedThread: () =>
+          originatingPathname === null ||
+          typeof window === "undefined" ||
+          window.location.pathname === originatingPathname,
         onMaterializedThread: (materializedThreadId) => {
           onOpenThread?.(materializedThreadId, environmentId);
         },

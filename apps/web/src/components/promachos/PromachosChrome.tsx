@@ -19,6 +19,7 @@ import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { environmentThreadDetails } from "../../state/threads";
 import { ActivityShimmerOverlay } from "../chat/TimelineRowParts";
 import { useSubagentOpen } from "../chat/useSubagentOpen";
+import { formatVoiceCallDuration } from "./voice/promachosVoiceRpc";
 import { PromachosVoiceTranscriptSheet } from "./voice/PromachosVoiceTranscriptSheet";
 
 /** The chat's centered name pill: the conversation's title. */
@@ -255,7 +256,10 @@ function PromachosVoiceReceiptNoticeLine({
   receipt: VoiceCallReceipt;
   parentRef: ScopedThreadRef;
 }) {
+  const gt = useGT();
   const [open, setOpen] = useState(false);
+  const receiptTitle = receipt.title.trim() || gt`Voice chat`;
+  const receiptLabel = `${receiptTitle} · ${formatVoiceCallDuration(receipt.durationSeconds)}`;
   return (
     <>
       <div
@@ -270,7 +274,7 @@ function PromachosVoiceReceiptNoticeLine({
           className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-0.5 text-muted-foreground/85 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <AudioLinesIcon aria-hidden="true" className="size-3 shrink-0 opacity-75" />
-          <span className="min-w-0 truncate">{notice.label}</span>
+          <span className="min-w-0 truncate">{receiptLabel}</span>
           <ChevronRightIcon aria-hidden="true" className="size-3 shrink-0 opacity-60" />
         </button>
       </div>

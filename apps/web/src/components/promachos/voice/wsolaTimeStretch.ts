@@ -1,4 +1,4 @@
-import { clampPromachosVoiceSpeed, PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE } from "@t3tools/contracts";
+import { clampVoiceSpeed, VOICE_OUTPUT_SAMPLE_RATE } from "./promachosVoiceDspConstants";
 
 /**
  * Window size at 24 kHz (20 ms). Long enough for speech pitch periods (80-300 Hz)
@@ -10,9 +10,9 @@ const WSOLA_SYNTHESIS_HOP = WSOLA_WINDOW_SIZE / 2;
 /** Cross-correlation search radius (±5 ms at 24 kHz). */
 const WSOLA_SEARCH_TOLERANCE = 120;
 /** Cap queued input to ~8 seconds of 24 kHz audio to bound memory on stalls. */
-const MAX_INPUT_BUFFER_SAMPLES = PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE * 8;
+const MAX_INPUT_BUFFER_SAMPLES = VOICE_OUTPUT_SAMPLE_RATE * 8;
 /** Cap stretched output queue to ~4 seconds of 24 kHz audio. */
-const MAX_OUTPUT_BUFFER_SAMPLES = PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE * 4;
+const MAX_OUTPUT_BUFFER_SAMPLES = VOICE_OUTPUT_SAMPLE_RATE * 4;
 
 /** Precomputed Hann window for 50% overlap-add (sums to 1.0 across adjacent hops). */
 function createHannWindow(size: number): Float32Array {
@@ -82,9 +82,9 @@ export class WsolaPlaybackEngine {
     readonly outputSampleRate?: number;
     readonly speed?: number;
   }) {
-    this.inputSampleRate = options?.inputSampleRate ?? PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE;
-    this.outputSampleRate = options?.outputSampleRate ?? PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE;
-    this.speed = clampPromachosVoiceSpeed(options?.speed ?? 1.0);
+    this.inputSampleRate = options?.inputSampleRate ?? VOICE_OUTPUT_SAMPLE_RATE;
+    this.outputSampleRate = options?.outputSampleRate ?? VOICE_OUTPUT_SAMPLE_RATE;
+    this.speed = clampVoiceSpeed(options?.speed ?? 1.0);
   }
 
   getSpeed(): number {
@@ -92,7 +92,7 @@ export class WsolaPlaybackEngine {
   }
 
   setSpeed(nextSpeed: number): void {
-    const clamped = clampPromachosVoiceSpeed(nextSpeed);
+    const clamped = clampVoiceSpeed(nextSpeed);
     if (Math.abs(clamped - this.speed) < 1e-4) return;
     this.speed = clamped;
     if (Math.abs(this.speed - 1.0) < 1e-4) {

@@ -1,7 +1,7 @@
-import { clampPromachosVoiceSpeed } from "@t3tools/contracts";
 import { msg } from "gt-react";
 
 import { m } from "../../../i18n/messages";
+import { clampVoiceSpeed } from "./promachosVoiceDspConstants";
 import workletUrl from "./promachosVoiceWorklet.ts?worker&url";
 
 export interface PromachosDuplexAudioCallbacks {
@@ -21,7 +21,18 @@ export interface PromachosDuplexAudioSession {
 export interface StartPromachosDuplexAudioOptions {
   readonly speed: number;
   readonly deviceId?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
   readonly callbacks: PromachosDuplexAudioCallbacks;
+}
+
+function stopAllTracks(media: MediaStream): void {
+  for (const track of media.getTracks()) {
+    try {
+      track.stop();
+    } catch {
+      // ignore track stop errors during teardown
+    }
+  }
 }
 
 async function openVoiceMicrophone(deviceId?: string): Promise<MediaStream> {
@@ -54,18 +65,34 @@ async function openVoiceMicrophone(deviceId?: string): Promise<MediaStream> {
 export async function startPromachosDuplexAudio(
   options: StartPromachosDuplexAudioOptions,
 ): Promise<PromachosDuplexAudioSession> {
+  if (options.signal?.aborted) {
+    throw new Error("Voice audio session was cancelled.");
+  }
+
   // Create and resume the dedicated output-capable AudioContext synchronously in the gesture.
   const audioContext = new AudioContext();
   const resumePromise = audioContext.resume();
 
   let stream: MediaStream | undefined;
+  let streamStopped = false;
   let source: MediaStreamAudioSourceNode | undefined;
   let worklet: AudioWorkletNode | undefined;
   let disposed = false;
 
+  const stopStreamOnce = (media: MediaStream) => {
+    if (streamStopped) return;
+    streamStopped = true;
+    stopAllTracks(media);
+  };
+
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    options.signal?.removeEventListener("abort", dispose);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pagehide", dispose);
+      window.removeEventListener("beforeunload", dispose);
+    }
     try {
       source?.disconnect();
     } catch {
@@ -82,25 +109,39 @@ export async function startPromachosDuplexAudio(
     }
     worklet = undefined;
     if (stream) {
-      for (const track of stream.getTracks()) {
-        track.stop();
-      }
+      stopStreamOnce(stream);
       stream = undefined;
     }
     void audioContext.close().catch(() => {});
   };
 
-  try {
-    const [media] = await Promise.all([
-      openVoiceMicrophone(options.deviceId),
-      audioContext.audioWorklet.addModule(workletUrl),
-      resumePromise,
-    ]);
-    if (disposed) {
-      for (const track of media.getTracks()) track.stop();
+  options.signal?.addEventListener("abort", dispose, { once: true });
+  if (typeof window !== "undefined") {
+    window.addEventListener("pagehide", dispose, { once: true });
+    window.addEventListener("beforeunload", dispose, { once: true });
+  }
+
+  // Track MediaStream ownership immediately upon acquisition so a failing addModule/resume
+  // or concurrent abort NEVER leaks live microphone tracks.
+  const mediaPromise = openVoiceMicrophone(options.deviceId).then((media) => {
+    if (disposed || options.signal?.aborted) {
+      stopStreamOnce(media);
       throw new Error("Voice audio session was cancelled.");
     }
     stream = media;
+    return media;
+  });
+
+  try {
+    const [media] = await Promise.all([
+      mediaPromise,
+      audioContext.audioWorklet.addModule(workletUrl),
+      resumePromise,
+    ]);
+    if (disposed || options.signal?.aborted) {
+      stopStreamOnce(media);
+      throw new Error("Voice audio session was cancelled.");
+    }
 
     for (const track of media.getTracks()) {
       track.addEventListener(
@@ -120,7 +161,7 @@ export async function startPromachosDuplexAudio(
       outputChannelCount: [1],
       channelCount: 1,
       processorOptions: {
-        speed: clampPromachosVoiceSpeed(options.speed),
+        speed: clampVoiceSpeed(options.speed),
       },
     });
     worklet = node;
@@ -161,7 +202,7 @@ export async function startPromachosDuplexAudio(
       setSpeed(speed) {
         if (disposed || !worklet) return;
         // oxlint-disable-next-line unicorn/require-post-message-target-origin -- AudioWorklet MessagePorts do not accept a target origin
-        worklet.port.postMessage({ type: "set_speed", speed: clampPromachosVoiceSpeed(speed) });
+        worklet.port.postMessage({ type: "set_speed", speed: clampVoiceSpeed(speed) });
       },
       setMuted(muted) {
         if (disposed || !worklet) return;
@@ -172,6 +213,8 @@ export async function startPromachosDuplexAudio(
     };
   } catch (error) {
     dispose();
+    // Ensure a late-resolving getUserMedia still stops its tracks if addModule/resume failed first.
+    void mediaPromise.then(stopStreamOnce).catch(() => {});
     throw error;
   }
 }

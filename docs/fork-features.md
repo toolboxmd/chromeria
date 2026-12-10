@@ -4731,6 +4731,7 @@ sources and reasons.
     "apps/web/src/components/chat/ComposerFooterControls.tsx",
     "apps/web/src/components/chat/ComposerPrimaryActions.tsx",
     "apps/web/src/components/promachos/PromachosChrome.tsx",
+    "apps/web/src/routes/_chat.tsx",
     "apps/web/src/i18n/translations/de.json",
     "apps/web/src/i18n/translations/en.json",
     "apps/web/src/i18n/translations/es.json",

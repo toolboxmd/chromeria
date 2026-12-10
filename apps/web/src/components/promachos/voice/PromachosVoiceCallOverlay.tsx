@@ -1,4 +1,5 @@
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useLocale } from "gt-react";
 import {
   AudioLinesIcon,
@@ -7,9 +8,12 @@ import {
   MicOffIcon,
   PhoneOffIcon,
   Settings2Icon,
+  XIcon,
 } from "lucide-react";
 import { useSyncExternalStore } from "react";
 
+import { useShownThreadRouteTarget } from "../../../hooks/useShownThreadRouteTarget";
+import { buildThreadRouteParams } from "../../../threadRoutes";
 import { tickTextContent } from "~/lib/tickTextContent";
 import { cn } from "~/lib/utils";
 import { compareLanguageLabels, languageLabel } from "../../settings/SpeechLanguageSelect";
@@ -143,15 +147,20 @@ function phaseLabel(phase: PromachosVoiceCallPhase, gt: ReturnType<typeof useGT>
 }
 
 export interface PromachosVoiceCallOverlayProps {
+  readonly currentEnvironmentId?: EnvironmentId | null | undefined;
   readonly currentThreadId?: ThreadId | null | undefined;
   readonly onOpenThread?: ((threadId: ThreadId, environmentId?: EnvironmentId) => void) | undefined;
   readonly controller?: PromachosVoiceController | undefined;
+  /** Mounts fixed at the top-level shell so Code mode and Settings never hide active calls. */
+  readonly global?: boolean | undefined;
 }
 
 export function PromachosVoiceCallOverlay({
+  currentEnvironmentId,
   currentThreadId,
   onOpenThread,
   controller = promachosVoiceController,
+  global = false,
 }: PromachosVoiceCallOverlayProps) {
   const gt = useGT();
   const locale = useLocale();
@@ -162,10 +171,58 @@ export function PromachosVoiceCallOverlay({
   );
   const active = call.phase !== "idle" && call.phase !== "ended";
 
-  if (!active) return null;
+  // Surface post-connect fatal errors (e.g. WS 1006 close, fatal server error frame) visibly
+  // even after the controller returns to `idle`.
+  if (!active) {
+    if (call.error === null) return null;
+    return (
+      <div
+        className={cn(
+          "pointer-events-none inset-x-0 top-3 flex justify-center px-3",
+          global ? "fixed z-50" : "absolute z-30",
+        )}
+      >
+        <div
+          role="alert"
+          data-promachos-voice-call-error="true"
+          className="pointer-events-auto flex w-full max-w-md items-center gap-2.5 rounded-2xl border border-destructive/40 bg-card/95 px-3.5 py-2.5 text-sm shadow-md backdrop-blur-md"
+        >
+          <span className="min-w-0 flex-1 text-xs text-destructive">{call.error.message}</span>
+          {call.error.activeThreadId && onOpenThread ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                onOpenThread(call.error!.activeThreadId!, currentEnvironmentId ?? undefined);
+                controller.dismissError();
+              }}
+            >
+              <T>Open active call</T>
+            </Button>
+          ) : null}
+          <button
+            type="button"
+            aria-label={gt`Dismiss voice call error`}
+            onClick={() => controller.dismissError()}
+            className={cn(
+              ROUND_ICON_BUTTON_CLASS,
+              "size-7 text-muted-foreground hover:bg-accent hover:text-foreground",
+            )}
+          >
+            <XIcon className="size-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   const onOtherThread =
-    call.threadId !== null && currentThreadId != null && call.threadId !== currentThreadId;
+    call.threadId !== null &&
+    (call.threadId !== currentThreadId ||
+      (call.environmentId !== null &&
+        currentEnvironmentId != null &&
+        call.environmentId !== currentEnvironmentId));
   const statusText = phaseLabel(call.phase, gt);
   const languageCodes = PROMACHOS_VOICE_LANGUAGE_OPTIONS.filter((code) => code !== "auto");
   const sortedLanguages = languageCodes.toSorted((left, right) =>
@@ -184,7 +241,10 @@ export function PromachosVoiceCallOverlay({
         aria-modal="true"
         aria-label={gt`Promachos voice call settings`}
         data-promachos-voice-call-fullscreen="true"
-        className="absolute inset-0 z-40 flex flex-col justify-between bg-background/98 px-6 py-5 backdrop-blur-md"
+        className={cn(
+          "inset-0 flex flex-col justify-between bg-background/98 px-6 py-5 backdrop-blur-md",
+          global ? "fixed z-50" : "absolute z-40",
+        )}
       >
         {/* Top bar: collapse button top-left */}
         <div className="flex items-center justify-between">
@@ -388,7 +448,12 @@ export function PromachosVoiceCallOverlay({
 
   // Floating top call bar (voice-call-island) — keeps chat scrollable & composer typeable underneath.
   return (
-    <div className="pointer-events-none absolute inset-x-0 top-3 z-30 flex justify-center px-3">
+    <div
+      className={cn(
+        "pointer-events-none inset-x-0 top-3 flex justify-center px-3",
+        global ? "fixed z-50" : "absolute z-30",
+      )}
+    >
       <div
         role="region"
         aria-label={gt`Active Promachos voice call`}
@@ -396,7 +461,18 @@ export function PromachosVoiceCallOverlay({
         className="pointer-events-auto flex w-full max-w-md flex-col items-center rounded-2xl border border-border bg-card/95 px-3 pt-2 pb-1.5 shadow-md backdrop-blur-md"
       >
         <div className="flex w-full items-center gap-2.5">
-          <PromachosAvatar size="sm" />
+          {onOtherThread && call.threadId && onOpenThread ? (
+            <button
+              type="button"
+              aria-label={gt`Return to active call thread`}
+              onClick={() => onOpenThread(call.threadId!, call.environmentId ?? undefined)}
+              className="shrink-0 cursor-pointer rounded-full focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              <PromachosAvatar size="sm" />
+            </button>
+          ) : (
+            <PromachosAvatar size="sm" />
+          )}
           <div className="flex min-w-0 flex-1 flex-col">
             <div className="flex items-center gap-2">
               <LiveWaveform
@@ -485,5 +561,29 @@ export function PromachosVoiceCallOverlay({
         </button>
       </div>
     </div>
+  );
+}
+
+/** Persistent top-level shell overlay so Code mode and Settings never hide live voice calls. */
+export function GlobalPromachosVoiceCallOverlay() {
+  const navigate = useNavigate();
+  const { shownTarget } = useShownThreadRouteTarget();
+  const currentEnvironmentId =
+    shownTarget?.kind === "server" ? shownTarget.threadRef.environmentId : null;
+  const currentThreadId = shownTarget?.kind === "server" ? shownTarget.threadRef.threadId : null;
+
+  return (
+    <PromachosVoiceCallOverlay
+      global
+      currentEnvironmentId={currentEnvironmentId}
+      currentThreadId={currentThreadId}
+      onOpenThread={(threadId, environmentId) => {
+        if (!environmentId) return;
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams({ environmentId, threadId }),
+        });
+      }}
+    />
   );
 }

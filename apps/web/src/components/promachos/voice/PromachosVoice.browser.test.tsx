@@ -22,14 +22,15 @@ import { render } from "../../../../test/render";
 import { ComposerPrimaryActions } from "../../chat/ComposerPrimaryActions";
 import { PromachosVoiceSettingsSection } from "../../settings/PromachosVoiceSettingsSection";
 import { PromachosNoticeLine } from "../PromachosChrome";
-import type { PromachosDuplexAudioSession } from "./duplexAudioEngine";
+import { startPromachosDuplexAudio, type PromachosDuplexAudioSession } from "./duplexAudioEngine";
 import { PromachosComposerCallButton } from "./PromachosComposerCallButton";
 import { PromachosVoiceCallOverlay } from "./PromachosVoiceCallOverlay";
 import {
   PromachosVoiceController,
   type PromachosVoiceSocketLike,
 } from "./promachosVoiceController";
-import { PromachosVoiceTranscriptSheet } from "./PromachosVoiceTranscriptSheet";
+import workletUrl from "./promachosVoiceWorklet.ts?worker&url";
+import { float32ToPcm16 } from "./wsolaTimeStretch";
 
 const ENV_ID = EnvironmentId.make("env-voice-test");
 const THREAD_ID = ThreadId.make("thread-promachos-voice");
@@ -143,6 +144,25 @@ vi.mock("../../../state/session", async (importOriginal) => {
     ...actual,
     useEnvironmentScope: () => true,
     useEnvironmentsWithScope: () => new Set([ENV_ID]),
+  };
+});
+
+const mockTranscriptRpc =
+  vi.fn<
+    (
+      environmentId: EnvironmentId,
+      input: { readonly threadId: ThreadId; readonly callId: PromachosVoiceCallId },
+    ) => Promise<PromachosVoiceCallTranscript>
+  >();
+
+vi.mock("./promachosVoiceRpc", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./promachosVoiceRpc")>();
+  return {
+    ...actual,
+    getPromachosVoiceCallTranscript: (
+      environmentId: EnvironmentId,
+      input: { readonly threadId: ThreadId; readonly callId: PromachosVoiceCallId },
+    ) => mockTranscriptRpc(environmentId, input),
   };
 });
 
@@ -416,8 +436,118 @@ describe("Promachos real-time voice call UI", () => {
     expect(screen.container.querySelector("[data-promachos-voice-call-bar]")).toBeNull();
   });
 
-  it("renders clickable <title> · MM:SS receipt and opens bubble transcript sheet with left/right bubbles and round X close", async () => {
+  it("loads the real promachosVoiceWorklet in Chromium AudioContext without TextEncoder errors, handles PCM + barge-in flush, and stops mic tracks if addModule fails", async () => {
+    // 1. Real Chromium AudioWorklet load + instantiation + PCM/flush/teardown
+    const ctx = new AudioContext();
+    try {
+      await ctx.audioWorklet.addModule(workletUrl);
+      const node = new AudioWorkletNode(ctx, "promachos-voice-duplex", {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+        channelCount: 1,
+        processorOptions: { speed: 1.25 },
+      });
+      const pcm = float32ToPcm16(new Float32Array(240));
+      node.port.postMessage({ type: "audio", pcm24k: pcm.buffer }, [pcm.buffer]);
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- AudioWorklet MessagePorts do not accept a target origin
+      node.port.postMessage({ type: "flush" });
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- AudioWorklet MessagePorts do not accept a target origin
+      node.port.postMessage({ type: "stop" });
+      node.port.close();
+      node.disconnect();
+    } finally {
+      await ctx.close();
+    }
+
+    // 2. Regression: if mic is acquired and addModule rejects, mic tracks and AudioContext are both cleaned up
+    const stopSpy = vi.fn();
+    const fakeTrack = {
+      stop: stopSpy,
+      addEventListener: vi.fn(),
+    } as unknown as MediaStreamTrack;
+    const fakeStream = {
+      getTracks: () => [fakeTrack],
+    } as unknown as MediaStream;
+
+    using _getUserMedia = vi
+      .spyOn(navigator.mediaDevices, "getUserMedia")
+      .mockResolvedValue(fakeStream);
+    using _addModule = vi
+      .spyOn(AudioWorklet.prototype, "addModule")
+      .mockRejectedValue(new Error("Simulated worklet failure"));
+    const closeSpy = vi.spyOn(AudioContext.prototype, "close");
+
+    try {
+      await expect(
+        startPromachosDuplexAudio({
+          speed: 1.0,
+          callbacks: {
+            onCapturePcm16: () => {},
+            onLevels: () => {},
+            onError: () => {},
+          },
+        }),
+      ).rejects.toThrow("Simulated worklet failure");
+
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+      expect(closeSpy).toHaveBeenCalled();
+    } finally {
+      closeSpy.mockRestore();
+    }
+  });
+
+  it("surfaces post-connect abnormal WS 1006 close visibly in the overlay error banner and allows dismissing", async () => {
     setupMocks();
+    const fakeSock = createFakeSocket();
+    const fakeAudio = createFakeAudio();
+    const started: PromachosStartVoiceCallResult = {
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      wsPath: "/ws/promachos-voice",
+      token: "tok-1006",
+      expiresAt: "2026-12-10T06:00:00.000Z",
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+    };
+
+    const controller = new PromachosVoiceController({
+      startRpc: vi.fn().mockResolvedValue(started),
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-1006",
+      createSocket: () => fakeSock.socket,
+      startAudio: async () => fakeAudio.session,
+    });
+
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+
+    await using screen = await render(
+      <div className="relative h-[400px] w-[600px]">
+        <PromachosVoiceCallOverlay
+          currentEnvironmentId={ENV_ID}
+          currentThreadId={THREAD_ID}
+          controller={controller}
+        />
+      </div>,
+    );
+
+    // Simulate post-connect abnormal WS 1006 drop
+    fakeSock.socket.onclose?.({ code: 1006, reason: "Upstream gateway dropped" } as CloseEvent);
+
+    await expect.element(screen.getByRole("alert")).toBeVisible();
+    await expect.element(screen.getByText("Upstream gateway dropped")).toBeVisible();
+    expect(fakeAudio.dispose).toHaveBeenCalledTimes(1);
+
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss voice call error" }));
+    expect(screen.container.querySelector("[data-promachos-voice-call-error]")).toBeNull();
+  });
+
+  it("clicks the real <title> · MM:SS receipt button in the timeline to call getVoiceCallTranscript and display left/right Promachos bubbles with round X close", async () => {
+    setupMocks();
+    mockTranscriptRpc.mockReset();
     const receipt = {
       callId: CALL_ID,
       title: "Morning architecture sync",
@@ -453,8 +583,9 @@ describe("Promachos real-time voice call UI", () => {
         },
       ],
     };
+    mockTranscriptRpc.mockResolvedValue(transcript);
 
-    // 1. Verify centered clickable receipt in PromachosNoticeLine
+    // Click the ACTUAL rendered receipt button in PromachosNoticeLine (real entry point!)
     await using receiptScreen = await render(
       <PromachosNoticeLine
         notice={{
@@ -469,23 +600,12 @@ describe("Promachos real-time voice call UI", () => {
       name: "Morning architecture sync · 02:05",
     });
     await expect.element(receiptBtn).toBeVisible();
+    await userEvent.click(receiptBtn);
 
-    // 2. Verify PromachosVoiceTranscriptSheet renders left/right bubbles and round X close
-    function SheetHarness() {
-      const [open, setOpen] = useState(true);
-      return (
-        <PromachosVoiceTranscriptSheet
-          open={open}
-          onOpenChange={setOpen}
-          receipt={receipt}
-          environmentId={ENV_ID}
-          threadId={THREAD_ID}
-          loadTranscript={async () => transcript}
-        />
-      );
-    }
-
-    await using _sheetScreen = await render(<SheetHarness />);
+    expect(mockTranscriptRpc).toHaveBeenCalledWith(ENV_ID, {
+      threadId: THREAD_ID,
+      callId: CALL_ID,
+    });
     await expect
       .element(page.getByRole("heading", { name: "Morning architecture sync · 02:05" }))
       .toBeVisible();

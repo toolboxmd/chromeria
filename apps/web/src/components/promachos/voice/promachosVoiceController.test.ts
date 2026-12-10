@@ -233,4 +233,147 @@ describe("PromachosVoiceController", () => {
     });
     expect(fakeAudio.dispose).toHaveBeenCalledTimes(1);
   });
+
+  it("acquires mic/audio BEFORE calling startVoiceCall RPC so permission denial never burns token or claims slot", async () => {
+    const startRpc = vi.fn().mockResolvedValue(STARTED_RESULT);
+    const controller = new PromachosVoiceController({
+      startRpc,
+      startAudio: vi.fn().mockRejectedValue(new Error("Permission denied")),
+    });
+
+    const ok = await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+    });
+    expect(ok).toBe(false);
+    expect(startRpc).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().error?.message).toBe("Permission denied");
+  });
+
+  it("aborts in-flight startup on hangup and disposes late-resolving audio with zero leaks", async () => {
+    const fakeAudio = createFakeAudio();
+    const startRpc = vi.fn().mockResolvedValue(STARTED_RESULT);
+    let resolveAudio!: (session: PromachosDuplexAudioSession) => void;
+    let observedSignal: AbortSignal | undefined;
+
+    const controller = new PromachosVoiceController({
+      startRpc,
+      startAudio: (opts) => {
+        observedSignal = opts.signal;
+        return new Promise<PromachosDuplexAudioSession>((resolve) => {
+          resolveAudio = resolve;
+        });
+      },
+    });
+
+    const startPromise = controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+    });
+    expect(controller.getSnapshot().phase).toBe("starting");
+
+    controller.hangup();
+    expect(observedSignal?.aborted).toBe(true);
+    expect(controller.getSnapshot().phase).toBe("idle");
+
+    // Late resolution must dispose immediately and never invoke startRpc.
+    resolveAudio(fakeAudio.session);
+    const ok = await startPromise;
+    expect(ok).toBe(false);
+    expect(fakeAudio.dispose).toHaveBeenCalledTimes(1);
+    expect(startRpc).not.toHaveBeenCalled();
+  });
+
+  it("queues settings changes made during connecting until ready, and carries appliedImmediately:false overrides across hangup + redial", async () => {
+    const fakeSock1 = createFakeSocket();
+    const fakeSock2 = createFakeSocket();
+    let sockIdx = 0;
+    const fakeAudio1 = createFakeAudio();
+    const fakeAudio2 = createFakeAudio();
+    let audioIdx = 0;
+
+    const startRpc = vi.fn().mockResolvedValue(STARTED_RESULT);
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-secret-1",
+      createSocket: () => (sockIdx++ === 0 ? fakeSock1.socket : fakeSock2.socket),
+      startAudio: async () => (audioIdx++ === 0 ? fakeAudio1.session : fakeAudio2.session),
+    });
+
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+    });
+    expect(controller.getSnapshot().phase).toBe("connecting");
+
+    // Change voice + speed BEFORE server sends `ready` -> must be queued, not dropped
+    controller.updateSettings({ voice: "Kore", speed: 1.5, language: "pl" });
+    expect(fakeSock1.sent).toHaveLength(0);
+
+    // Server sends `ready` -> queued settings flush immediately
+    fakeSock1.receiveJson({
+      type: "ready",
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T04:50:00.000Z",
+    });
+    expect(fakeSock1.sent).toContain(
+      JSON.stringify({ type: "update_settings", voice: "Kore", speed: 1.5, language: "pl" }),
+    );
+
+    // Server replies that voice/language will apply on next call
+    fakeSock1.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.5,
+      language: "auto",
+      appliedImmediately: false,
+      note: "Voice or language change will apply on the next call.",
+    });
+
+    // Hang up and redial -> next startVoiceCall RPC must carry the promised voice & language!
+    controller.hangup();
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+      language: "auto",
+    });
+    expect(startRpc).toHaveBeenLastCalledWith(
+      ENV_ID,
+      expect.objectContaining({
+        voice: "Kore",
+        language: "pl",
+      }),
+    );
+    controller.hangup();
+  });
+
+  it("does not navigate to materialized draft thread if user already navigated away", async () => {
+    const fakeSock = createFakeSocket();
+    const fakeAudio = createFakeAudio();
+    const onMaterializedThread = vi.fn();
+
+    const controller = new PromachosVoiceController({
+      startRpc: vi.fn().mockResolvedValue(STARTED_RESULT),
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-secret-1",
+      createSocket: () => fakeSock.socket,
+      startAudio: async () => fakeAudio.session,
+    });
+
+    await controller.startCall({
+      environmentId: ENV_ID,
+      materializeDraft: { commandId: "cmd-1" as never },
+      shouldNavigateToMaterializedThread: () => false,
+      onMaterializedThread,
+    });
+    expect(onMaterializedThread).not.toHaveBeenCalled();
+    controller.hangup();
+  });
 });

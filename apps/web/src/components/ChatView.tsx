@@ -48,7 +48,6 @@ import {
   usePromachosInlineCardHost,
 } from "./promachos/PromachosChat";
 import { usePromachosPresentation } from "./promachos/promachosMode";
-import { PromachosVoiceCallOverlay } from "./promachos/voice/PromachosVoiceCallOverlay";
 import { promachosPicksModel } from "@t3tools/client-runtime/promachos/start";
 import { ThreadFind, ThreadFindCanvas } from "./chat/ThreadFindProvider";
 import { closeThreadFind, openThreadFind, useThreadFindOpen } from "./chat/threadFindStore";
@@ -4138,12 +4137,6 @@ export default function ChatView(props: ChatViewProps) {
               {...conversationArea}
               className="relative flex min-h-0 flex-1 flex-col bg-background"
             >
-              {promachosChat ? (
-                <PromachosVoiceCallOverlay
-                  currentThreadId={activeThread.id}
-                  onOpenThread={onOpenRelatedThreadStable}
-                />
-              ) : null}
               <WorkspaceMutationIdContext value={workspaceMutationId}>
                 <ThreadTimeline
                   pendingApprovals={pendingApprovals}

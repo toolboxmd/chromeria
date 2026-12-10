@@ -91,6 +91,12 @@ export interface PromachosVoiceControllerDeps {
   ) => Promise<PromachosDuplexAudioSession>;
 }
 
+interface PendingSettingsPatch {
+  voice?: string | undefined;
+  speed?: number | undefined;
+  language?: string | undefined;
+}
+
 const WS_OPEN = 1;
 
 const IDLE_SNAPSHOT: PromachosVoiceCallSnapshot = {
@@ -150,6 +156,8 @@ export interface StartPromachosVoiceCallOptions {
   readonly language?: string | undefined;
   readonly deviceId?: string | undefined;
   readonly onMaterializedThread?: ((threadId: ThreadId) => void) | undefined;
+  /** Return false if the user already navigated away from the draft before materialization finished. */
+  readonly shouldNavigateToMaterializedThread?: (() => boolean) | undefined;
 }
 
 export class PromachosVoiceController {
@@ -159,7 +167,19 @@ export class PromachosVoiceController {
 
   private socket: PromachosVoiceSocketLike | null = null;
   private audio: PromachosDuplexAudioSession | null = null;
+  private startupAbort: AbortController | null = null;
   private sessionSeq = 0;
+
+  private readyReceived = false;
+  private pendingSettings: PendingSettingsPatch | null = null;
+  private lastRequestedVoice: string | null = null;
+  private lastRequestedLanguage: string | null = null;
+  /** Deferred voice/language/speed changes promised for the next call (`appliedImmediately: false`). */
+  private nextCallOverrides: PendingSettingsPatch = {};
+
+  private readonly handlePageTeardown = () => {
+    this.hangup();
+  };
 
   constructor(deps?: Partial<PromachosVoiceControllerDeps>) {
     this.deps = {
@@ -194,12 +214,32 @@ export class PromachosVoiceController {
     }
   }
 
-  private sendClientFrame(frame: PromachosVoiceClientFrame): void {
-    if (!this.socket || this.socket.readyState !== WS_OPEN) return;
+  private sendClientFrame(frame: PromachosVoiceClientFrame): boolean {
+    if (!this.socket || this.socket.readyState !== WS_OPEN) return false;
     this.socket.send(JSON.stringify(frame));
+    return true;
+  }
+
+  private attachPageListeners(): void {
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", this.handlePageTeardown);
+      window.addEventListener("beforeunload", this.handlePageTeardown);
+    }
+  }
+
+  private detachPageListeners(): void {
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pagehide", this.handlePageTeardown);
+      window.removeEventListener("beforeunload", this.handlePageTeardown);
+    }
   }
 
   private teardownResources(): void {
+    this.detachPageListeners();
+    const abort = this.startupAbort;
+    this.startupAbort = null;
+    abort?.abort();
+
     const sock = this.socket;
     this.socket = null;
     if (sock) {
@@ -216,21 +256,47 @@ export class PromachosVoiceController {
     const audioSession = this.audio;
     this.audio = null;
     audioSession?.dispose();
+    this.readyReceived = false;
+    this.pendingSettings = null;
+    this.lastRequestedVoice = null;
+    this.lastRequestedLanguage = null;
   }
 
-  /**
-   * Starts a Promachos voice call. Call directly from a click handler so `startAudio`
-   * creates and resumes its dedicated output-capable `AudioContext` inside the user gesture.
-   */
+  private flushPendingSettings(): void {
+    if (!this.readyReceived || !this.pendingSettings) return;
+    if (!this.socket || this.socket.readyState !== WS_OPEN) return;
+    const patch = this.pendingSettings;
+    this.pendingSettings = null;
+    if (patch.voice !== undefined) this.lastRequestedVoice = patch.voice;
+    if (patch.language !== undefined) this.lastRequestedLanguage = patch.language;
+    this.sendClientFrame({
+      type: "update_settings",
+      ...(patch.voice !== undefined ? { voice: patch.voice } : {}),
+      ...(patch.speed !== undefined ? { speed: patch.speed } : {}),
+      ...(patch.language !== undefined ? { language: patch.language } : {}),
+    });
+  }
+
+  /** Acquires mic and AudioWorklet inside the user gesture before minting the 30s admission token. */
   async startCall(options: StartPromachosVoiceCallOptions): Promise<boolean> {
     if (this.snapshot.phase !== "idle" && this.snapshot.phase !== "ended") {
       return false;
     }
 
     const seq = ++this.sessionSeq;
-    const initialSpeed = clampPromachosVoiceSpeed(options.speed ?? DEFAULT_PROMACHOS_VOICE_SPEED);
-    const initialVoice = options.voice ?? DEFAULT_PROMACHOS_VOICE_NAME;
-    const initialLanguage = options.language ?? DEFAULT_PROMACHOS_VOICE_LANGUAGE;
+    const abortController = new AbortController();
+    this.startupAbort = abortController;
+    this.readyReceived = false;
+    this.pendingSettings = null;
+    this.attachPageListeners();
+
+    const effectiveVoice =
+      this.nextCallOverrides.voice ?? options.voice ?? DEFAULT_PROMACHOS_VOICE_NAME;
+    const effectiveSpeed = clampPromachosVoiceSpeed(
+      this.nextCallOverrides.speed ?? options.speed ?? DEFAULT_PROMACHOS_VOICE_SPEED,
+    );
+    const effectiveLanguage =
+      this.nextCallOverrides.language ?? options.language ?? DEFAULT_PROMACHOS_VOICE_LANGUAGE;
     const initialModel = options.model ?? DEFAULT_PROMACHOS_VOICE_MODEL;
 
     this.emit({
@@ -240,9 +306,9 @@ export class PromachosVoiceController {
       threadId: options.threadId ?? null,
       threadTitle: options.threadTitle ?? null,
       model: initialModel,
-      voice: initialVoice,
-      speed: initialSpeed,
-      language: initialLanguage,
+      voice: effectiveVoice,
+      speed: effectiveSpeed,
+      language: effectiveLanguage,
       startedAt: null,
       muted: false,
       expanded: false,
@@ -252,64 +318,76 @@ export class PromachosVoiceController {
       error: null,
     });
 
-    // Launch audio capture/output synchronously inside the user gesture in parallel with the RPC.
-    const audioPromise = this.deps.startAudio({
-      speed: initialSpeed,
-      deviceId: options.deviceId,
-      callbacks: {
-        onCapturePcm16: (pcm16) => {
-          if (seq !== this.sessionSeq) return;
-          if (this.snapshot.muted) return;
-          if (this.socket && this.socket.readyState === WS_OPEN) {
-            this.socket.send(pcm16);
-          }
-        },
-        onLevels: ({ mic, assistant }) => {
-          if (seq !== this.sessionSeq) return;
-          if (
-            Math.abs(mic - this.snapshot.micLevel) > 0.015 ||
-            Math.abs(assistant - this.snapshot.assistantLevel) > 0.015
-          ) {
-            this.emit({ micLevel: mic, assistantLevel: assistant });
-          }
-        },
-        onError: (message) => {
-          if (seq !== this.sessionSeq) return;
-          this.handleFatalFailure({ message });
-        },
-      },
-    });
-    // Prevent unhandled rejection if RPC fails before audioPromise settles.
-    void audioPromise.catch(() => {});
-
     try {
+      // 1. Acquire dedicated output-capable AudioContext + mic + AudioWorklet FIRST.
+      const audioSession = await this.deps.startAudio({
+        speed: effectiveSpeed,
+        deviceId: options.deviceId,
+        signal: abortController.signal,
+        callbacks: {
+          onCapturePcm16: (pcm16) => {
+            if (seq !== this.sessionSeq) return;
+            if (this.snapshot.muted) return;
+            if (this.socket && this.socket.readyState === WS_OPEN) {
+              this.socket.send(pcm16);
+            }
+          },
+          onLevels: ({ mic, assistant }) => {
+            if (seq !== this.sessionSeq) return;
+            if (
+              Math.abs(mic - this.snapshot.micLevel) > 0.015 ||
+              Math.abs(assistant - this.snapshot.assistantLevel) > 0.015
+            ) {
+              this.emit({ micLevel: mic, assistantLevel: assistant });
+            }
+          },
+          onError: (message) => {
+            if (seq !== this.sessionSeq) return;
+            this.handleFatalFailure({ message });
+          },
+        },
+      });
+
+      if (seq !== this.sessionSeq || abortController.signal.aborted) {
+        audioSession.dispose();
+        return false;
+      }
+      this.audio = audioSession;
+      if (this.snapshot.muted) {
+        audioSession.setMuted(true);
+      }
+
+      // 2. Only AFTER mic & audio worklet are ready, mint the admission token via RPC.
+      const rpcVoice = this.snapshot.voice;
+      const rpcSpeed = this.snapshot.speed;
+      const rpcLanguage = this.snapshot.language;
       const rpcInput: PromachosStartVoiceCallInput = {
         ...(options.threadId !== undefined ? { threadId: options.threadId } : {}),
         ...(options.materializeDraft !== undefined
           ? { materializeDraft: options.materializeDraft }
           : {}),
         ...(options.model !== undefined ? { model: options.model } : {}),
-        ...(options.voice !== undefined ? { voice: options.voice } : {}),
-        ...(options.speed !== undefined ? { speed: initialSpeed } : {}),
-        ...(options.language !== undefined ? { language: options.language } : {}),
+        voice: rpcVoice,
+        speed: rpcSpeed,
+        language: rpcLanguage,
       };
 
       const started = await this.deps.startRpc(options.environmentId, rpcInput);
-      if (seq !== this.sessionSeq) {
-        void audioPromise.then((session) => session.dispose()).catch(() => {});
+      if (seq !== this.sessionSeq || abortController.signal.aborted) {
+        this.teardownResources();
         return false;
       }
 
-      if (options.materializeDraft !== undefined) {
+      // Consumed deferred overrides on the new call start.
+      this.nextCallOverrides = {};
+
+      if (
+        options.materializeDraft !== undefined &&
+        (options.shouldNavigateToMaterializedThread?.() ?? true)
+      ) {
         options.onMaterializedThread?.(started.threadId);
       }
 
-      const audioSession = await audioPromise;
-      if (seq !== this.sessionSeq) {
-        audioSession.dispose();
-        return false;
-      }
-      this.audio = audioSession;
       audioSession.setSpeed(started.speed);
 
       const wsUrl = this.deps.resolveWsUrl(options.environmentId, started);
@@ -328,6 +406,14 @@ export class PromachosVoiceController {
         startedAt: new Date().toISOString(),
       });
 
+      sock.onopen = () => {
+        if (seq !== this.sessionSeq) return;
+        if (this.snapshot.muted) {
+          this.sendClientFrame({ type: "mute", muted: true });
+        }
+        this.flushPendingSettings();
+      };
+
       sock.onmessage = (event) => {
         if (seq !== this.sessionSeq) return;
         this.handleSocketMessage(event.data);
@@ -335,7 +421,7 @@ export class PromachosVoiceController {
 
       sock.onerror = () => {
         if (seq !== this.sessionSeq) return;
-        // Let onclose handle teardown unless we are still connecting.
+        // Let onclose handle teardown and visible error reporting.
       };
 
       sock.onclose = (event) => {
@@ -350,6 +436,7 @@ export class PromachosVoiceController {
           this.resetToIdle(null);
         } else {
           this.resetToIdle({
+            code: event.code ? `ws_${event.code}` : "ws_closed",
             message: event.reason || m(msg("Voice call disconnected.")),
           });
         }
@@ -357,7 +444,6 @@ export class PromachosVoiceController {
 
       return true;
     } catch (error) {
-      void audioPromise.then((session) => session.dispose()).catch(() => {});
       if (seq !== this.sessionSeq) return false;
       this.teardownResources();
       this.resetToIdle(extractCallError(error));
@@ -393,16 +479,18 @@ export class PromachosVoiceController {
 
     switch (frame.type) {
       case "ready":
-        this.audio?.setSpeed(frame.speed);
+        this.readyReceived = true;
+        this.audio?.setSpeed(this.pendingSettings?.speed ?? frame.speed);
         this.emit({
           callId: frame.callId,
           threadId: frame.threadId,
           model: frame.model,
-          voice: frame.voice,
-          speed: frame.speed,
-          language: frame.language,
+          voice: this.pendingSettings?.voice ?? frame.voice,
+          speed: this.pendingSettings?.speed ?? frame.speed,
+          language: this.pendingSettings?.language ?? frame.language,
           startedAt: frame.startedAt,
         });
+        this.flushPendingSettings();
         break;
       case "state":
         this.emit({
@@ -414,9 +502,7 @@ export class PromachosVoiceController {
                   message: frame.detail,
                 },
               }
-            : frame.state === "listening" || frame.state === "speaking"
-              ? {}
-              : {}),
+            : {}),
         });
         break;
       case "playback_flush":
@@ -426,6 +512,17 @@ export class PromachosVoiceController {
         break;
       case "settings_applied":
         this.audio?.setSpeed(frame.speed);
+        if (!frame.appliedImmediately) {
+          // Preserve requested voice/language so redialing actually applies what was promised.
+          if (this.lastRequestedVoice && this.lastRequestedVoice !== frame.voice) {
+            this.nextCallOverrides.voice = this.lastRequestedVoice;
+          }
+          if (this.lastRequestedLanguage && this.lastRequestedLanguage !== frame.language) {
+            this.nextCallOverrides.language = this.lastRequestedLanguage;
+          }
+        } else {
+          this.nextCallOverrides = {};
+        }
         this.emit({
           voice: frame.voice,
           speed: frame.speed,
@@ -509,12 +606,27 @@ export class PromachosVoiceController {
       // Apply speed change immediately on the local WSOLA worklet for instant responsiveness.
       this.audio?.setSpeed(nextSpeed);
     }
-    this.sendClientFrame({
-      type: "update_settings",
-      ...(patch.voice !== undefined ? { voice: patch.voice } : {}),
-      ...(nextSpeed !== undefined ? { speed: nextSpeed } : {}),
-      ...(patch.language !== undefined ? { language: patch.language } : {}),
-    });
+
+    if (patch.voice !== undefined) this.lastRequestedVoice = patch.voice;
+    if (patch.language !== undefined) this.lastRequestedLanguage = patch.language;
+
+    if (!this.readyReceived || !this.socket || this.socket.readyState !== WS_OPEN) {
+      // Queue changes made during starting/connecting so they send as soon as `ready` arrives.
+      this.pendingSettings = {
+        ...this.pendingSettings,
+        ...(patch.voice !== undefined ? { voice: patch.voice } : {}),
+        ...(nextSpeed !== undefined ? { speed: nextSpeed } : {}),
+        ...(patch.language !== undefined ? { language: patch.language } : {}),
+      };
+    } else {
+      this.sendClientFrame({
+        type: "update_settings",
+        ...(patch.voice !== undefined ? { voice: patch.voice } : {}),
+        ...(nextSpeed !== undefined ? { speed: nextSpeed } : {}),
+        ...(patch.language !== undefined ? { language: patch.language } : {}),
+      });
+    }
+
     this.emit({
       ...(patch.voice !== undefined ? { voice: patch.voice } : {}),
       ...(nextSpeed !== undefined ? { speed: nextSpeed } : {}),
