@@ -26,6 +26,7 @@ import * as Providers from "../provider/ProviderRegistry.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
 import * as Settings from "../serverSettings.ts";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import * as Prism from "./PrismService.ts";
 import * as ResetRedemptions from "./ResetRedemptions.ts";
 import { CodexCreditReads, registerCodexCreditRead } from "./CodexCredits.ts";
@@ -1019,18 +1020,20 @@ describe("Prism capacity from durable run failures", () => {
   it.effect("uses the completed-run instance index for the later-success lookup", () => {
     const deps = dependencies();
     return Effect.gen(function* () {
+      const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      yield* ResetRedemptions.blockingUsageLimitFailures(now).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          statements.push(statement.compile());
+          return Effect.succeed(statement);
+        }),
+      );
+      assert.lengthOf(statements, 1);
+      const [query, params] = statements[0]!;
       const sql = yield* SqlClient.SqlClient;
-      const plan = (yield* sql<{ readonly detail: string }>`
-        EXPLAIN QUERY PLAN
-          SELECT 1 FROM orchestration_v2_projection_runs later
-          LEFT JOIN orchestration_v2_projection_provider_threads later_thread
-            ON later_thread.provider_thread_id = later.provider_thread_id
-          WHERE later.status = 'completed'
-            AND later.provider_instance_id = 'codex'
-            AND json_valid(later.payload_json)
-            AND julianday(COALESCE(json_extract(later.payload_json, '$.startedAt'), later.requested_at)) > julianday('2026-10-08T10:01:00Z')
-            AND julianday(COALESCE(later.completed_at, later.requested_at)) > julianday('2026-10-08T10:01:00Z')
-      `).map((row) => row.detail);
+      const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${query}`,
+        params,
+      )).map((row) => row.detail);
       assert.isTrue(
         plan.some((detail) =>
           detail.includes(
