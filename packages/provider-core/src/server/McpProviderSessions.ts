@@ -19,6 +19,9 @@ const MAX_KEPT_HTML_RENDERS = 64;
 const MAX_KEPT_TOOL_RESULTS = 64;
 // Screenshots make kept results large; a thread keeps at most this much until its turn ends.
 const MAX_KEPT_TOOL_RESULT_BYTES = 32 * 1024 * 1024;
+// Dedicated bounded budget for confirmed send_to_user captures so unrelated tool volume cannot evict them.
+const MAX_KEPT_SEND_TO_USER_RESULTS = 256;
+const MAX_KEPT_SEND_TO_USER_BYTES = 2 * 1024 * 1024;
 // A request whose call never comes back for its answer stays until the session ends.
 const MAX_KEPT_APPROVAL_REQUESTS = 8;
 
@@ -41,6 +44,7 @@ interface KeptToolResult {
   readonly inputHash: string;
   readonly outputJson: string;
   readonly output: Record<string, unknown>;
+  readonly executeIds?: ReadonlySet<string> | undefined;
 }
 
 /** What one of T3's own MCP tools is asking the person behind a thread to approve. */
@@ -61,6 +65,7 @@ export interface KeptApprovalRequest extends T3ApprovalRequest {
 interface ToolResultState {
   readonly entries: ReadonlyMap<ThreadId, ReadonlyArray<KeptToolResult>>;
   readonly sendToUserEntries: ReadonlyMap<ThreadId, ReadonlyArray<KeptToolResult>>;
+  readonly activeExecutes: ReadonlyMap<ThreadId, ReadonlySet<string>>;
   readonly epochs: ReadonlyMap<ThreadId, number>;
 }
 
@@ -103,6 +108,7 @@ export class McpProviderSessions extends Context.Service<
       options?: {
         readonly providerSessionId?: string | undefined;
         readonly epoch?: number | undefined;
+        readonly requireActiveExecute?: boolean | undefined;
       },
     ) => Effect.Effect<void>;
     // A reported output consumes only an exact (tool, input, output) match; input-only recovery
@@ -112,7 +118,13 @@ export class McpProviderSessions extends Context.Service<
       toolName: string,
       input: unknown,
       reported?: Record<string, unknown>,
+      options?: {
+        readonly executeId?: string | undefined;
+        readonly skipErrors?: boolean | undefined;
+      },
     ) => Effect.Effect<Record<string, unknown> | undefined>;
+    readonly beginCodeModeExecute: (threadId: ThreadId, executeId: string) => Effect.Effect<void>;
+    readonly endCodeModeExecute: (threadId: ThreadId, executeId: string) => Effect.Effect<void>;
     readonly clearToolResults: (threadId: ThreadId) => Effect.Effect<void>;
     // The provider's client hands an adapter a server name and the message. This is how the
     // adapter learns a request is T3's own, and what it names, from T3 itself: kept from when
@@ -138,6 +150,12 @@ export class McpProviderSessions extends Context.Service<
       providerInstanceId: ProviderInstanceId,
     ) => Effect.Effect<void>;
     readonly areToolResultImagesRecovered: (
+      providerInstanceId: ProviderInstanceId,
+    ) => Effect.Effect<boolean>;
+    readonly recoversSendToUserResults: (
+      providerInstanceId: ProviderInstanceId,
+    ) => Effect.Effect<void>;
+    readonly areSendToUserResultsRecovered: (
       providerInstanceId: ProviderInstanceId,
     ) => Effect.Effect<boolean>;
     readonly areApprovalRequestsShown: (
@@ -210,20 +228,29 @@ const matchingToolResultIndex = (
   toolName: string,
   input: unknown,
   reported?: Record<string, unknown>,
+  options?: {
+    readonly executeId?: string | undefined;
+    readonly skipErrors?: boolean | undefined;
+  },
 ): number => {
   const inputHash = hashToolInput(input);
+  const eligible = (entry: KeptToolResult) => {
+    if (entry.toolName !== toolName || entry.inputHash !== inputHash) return false;
+    if (options?.skipErrors === true && entry.output.isError === true) return false;
+    if (
+      options?.executeId !== undefined &&
+      entry.executeIds !== undefined &&
+      !entry.executeIds.has(options.executeId)
+    ) {
+      return false;
+    }
+    return true;
+  };
   if (reported !== undefined) {
     const reportedJson = stableStringify(reported);
-    return kept.findIndex(
-      (entry) =>
-        entry.toolName === toolName &&
-        entry.inputHash === inputHash &&
-        entry.outputJson === reportedJson,
-    );
+    return kept.findIndex((entry) => eligible(entry) && entry.outputJson === reportedJson);
   }
-  const matches = kept.flatMap((entry, index) =>
-    entry.toolName === toolName && entry.inputHash === inputHash ? [index] : [],
-  );
+  const matches = kept.flatMap((entry, index) => (eligible(entry) ? [index] : []));
   if (matches.length === 0) return -1;
   if (matches.length === 1) return matches[0]!;
   // Identical outputs (e.g. repeated send_to_user calls) are interchangeable; differing outputs
@@ -236,10 +263,13 @@ const matchingToolResultIndex = (
  * Drops the oldest results until the thread fits. Every result kept for the same call input goes
  * with it, so an input-only lookup can never hand the dropped call's sibling output to another call.
  */
-const withinByteLimit = (kept: ReadonlyArray<KeptToolResult>): ReadonlyArray<KeptToolResult> => {
+const withinByteLimit = (
+  kept: ReadonlyArray<KeptToolResult>,
+  maxBytes: number = MAX_KEPT_TOOL_RESULT_BYTES,
+): ReadonlyArray<KeptToolResult> => {
   let rest = kept;
   let bytes = rest.reduce((total, entry) => total + entry.outputJson.length, 0);
-  while (bytes > MAX_KEPT_TOOL_RESULT_BYTES && rest.length > 0) {
+  while (bytes > maxBytes && rest.length > 0) {
     const oldest = rest[0]!;
     const dropped = rest.filter(
       (entry) => entry.toolName === oldest.toolName && entry.inputHash === oldest.inputHash,
@@ -255,9 +285,11 @@ const clearThreadToolResults = (state: ToolResultState, threadId: ThreadId): Too
   entries.delete(threadId);
   const sendToUserEntries = new Map(state.sendToUserEntries);
   sendToUserEntries.delete(threadId);
+  const activeExecutes = new Map(state.activeExecutes);
+  activeExecutes.delete(threadId);
   const epochs = new Map(state.epochs);
   epochs.set(threadId, (state.epochs.get(threadId) ?? 0) + 1);
-  return { entries, sendToUserEntries, epochs };
+  return { entries, sendToUserEntries, activeExecutes, epochs };
 };
 
 const make = Effect.gen(function* () {
@@ -266,11 +298,13 @@ const make = Effect.gen(function* () {
   const toolResultState = yield* Ref.make<ToolResultState>({
     entries: new Map(),
     sendToUserEntries: new Map(),
+    activeExecutes: new Map(),
     epochs: new Map(),
   });
   const approvalRequests = yield* Ref.make(new Map<ThreadId, ReadonlyArray<KeptApprovalRequest>>());
   const approvalRequestsShownBy = yield* Ref.make<ReadonlySet<ProviderInstanceId>>(new Set());
   const toolResultImagesRecoveredBy = yield* Ref.make<ReadonlySet<ProviderInstanceId>>(new Set());
+  const sendToUserResultsRecoveredBy = yield* Ref.make<ReadonlySet<ProviderInstanceId>>(new Set());
   const withoutThread = <A>(kept: ReadonlyMap<ThreadId, A>, threadId: ThreadId) => {
     const next = new Map(kept);
     next.delete(threadId);
@@ -401,10 +435,29 @@ const make = Effect.gen(function* () {
             return state;
           }
           if (canonicalTool === SEND_TO_USER_TOOL_NAME) {
-            // Keep every confirmed send_to_user result until consumed or turn end so unrelated
+            const active = state.activeExecutes.get(threadId);
+            if (
+              options?.requireActiveExecute === true &&
+              (active === undefined || active.size === 0)
+            ) {
+              return state;
+            }
+            const scopedEntry: KeptToolResult =
+              active !== undefined && active.size > 0
+                ? { ...entry, executeIds: new Set(active) }
+                : entry;
+            // Keep confirmed send_to_user results in a dedicated bounded bucket so unrelated
             // tool volume or large outputs in one Code Mode execute cannot evict messages/statuses.
             const sendToUserEntries = new Map(state.sendToUserEntries);
-            sendToUserEntries.set(threadId, [...(sendToUserEntries.get(threadId) ?? []), entry]);
+            sendToUserEntries.set(
+              threadId,
+              withinByteLimit(
+                [...(sendToUserEntries.get(threadId) ?? []), scopedEntry].slice(
+                  -MAX_KEPT_SEND_TO_USER_RESULTS,
+                ),
+                MAX_KEPT_SEND_TO_USER_BYTES,
+              ),
+            );
             return { ...state, sendToUserEntries };
           }
           const entries = new Map(state.entries);
@@ -419,13 +472,13 @@ const make = Effect.gen(function* () {
       },
     ),
     takeToolResult: Effect.fn("McpProviderSessions.takeToolResult")(
-      function (threadId, toolName, input, reported) {
+      function (threadId, toolName, input, reported, options) {
         const canonicalTool = resolveT3McpToolId(toolName) ?? toolName;
         return Ref.modify(toolResultState, (state) => {
           const isSendToUser = canonicalTool === SEND_TO_USER_TOOL_NAME;
           const bucket = isSendToUser ? state.sendToUserEntries : state.entries;
           const kept = bucket.get(threadId) ?? [];
-          const index = matchingToolResultIndex(kept, canonicalTool, input, reported);
+          const index = matchingToolResultIndex(kept, canonicalTool, input, reported, options);
           if (index === -1) {
             return [undefined, state];
           }
@@ -442,6 +495,54 @@ const make = Effect.gen(function* () {
               ? { ...state, sendToUserEntries: nextBucket }
               : { ...state, entries: nextBucket },
           ];
+        });
+      },
+    ),
+    beginCodeModeExecute: Effect.fn("McpProviderSessions.beginCodeModeExecute")(
+      function (threadId, executeId) {
+        return Ref.update(toolResultState, (state) => {
+          const activeExecutes = new Map(state.activeExecutes);
+          const next = new Set(activeExecutes.get(threadId));
+          next.add(executeId);
+          activeExecutes.set(threadId, next);
+          return { ...state, activeExecutes };
+        });
+      },
+    ),
+    endCodeModeExecute: Effect.fn("McpProviderSessions.endCodeModeExecute")(
+      function (threadId, executeId) {
+        return Ref.update(toolResultState, (state) => {
+          const currentActive = state.activeExecutes.get(threadId);
+          const remainingActive = new Set(currentActive);
+          remainingActive.delete(executeId);
+          const activeExecutes = new Map(state.activeExecutes);
+          if (remainingActive.size === 0) {
+            activeExecutes.delete(threadId);
+          } else {
+            activeExecutes.set(threadId, remainingActive);
+          }
+          const kept = state.sendToUserEntries.get(threadId);
+          if (kept === undefined) {
+            return { ...state, activeExecutes };
+          }
+          // Retire every capture owned only by the finished execute, plus unscoped captures once
+          // no execute remains active on this thread.
+          const rest = kept.flatMap((entry) => {
+            if (entry.executeIds === undefined) {
+              return remainingActive.size === 0 ? [] : [entry];
+            }
+            if (!entry.executeIds.has(executeId)) return [entry];
+            const nextIds = new Set(entry.executeIds);
+            nextIds.delete(executeId);
+            return nextIds.size === 0 ? [] : [{ ...entry, executeIds: nextIds }];
+          });
+          const sendToUserEntries = new Map(state.sendToUserEntries);
+          if (rest.length === 0) {
+            sendToUserEntries.delete(threadId);
+          } else {
+            sendToUserEntries.set(threadId, rest);
+          }
+          return { ...state, activeExecutes, sendToUserEntries };
         });
       },
     ),
@@ -486,6 +587,20 @@ const make = Effect.gen(function* () {
     areToolResultImagesRecovered: Effect.fn("McpProviderSessions.areToolResultImagesRecovered")(
       function (providerInstanceId) {
         return Ref.get(toolResultImagesRecoveredBy).pipe(
+          Effect.map((current) => current.has(providerInstanceId)),
+        );
+      },
+    ),
+    recoversSendToUserResults: Effect.fn("McpProviderSessions.recoversSendToUserResults")(
+      function (providerInstanceId) {
+        return Ref.update(sendToUserResultsRecoveredBy, (current) =>
+          new Set(current).add(providerInstanceId),
+        );
+      },
+    ),
+    areSendToUserResultsRecovered: Effect.fn("McpProviderSessions.areSendToUserResultsRecovered")(
+      function (providerInstanceId) {
+        return Ref.get(sendToUserResultsRecoveredBy).pipe(
           Effect.map((current) => current.has(providerInstanceId)),
         );
       },

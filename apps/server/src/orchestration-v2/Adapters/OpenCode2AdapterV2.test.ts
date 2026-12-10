@@ -4853,6 +4853,330 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       }).pipe(Effect.scoped),
   );
 
+  it.effect(
+    "clears stale send_to_user captures at turn.terminal so a later turn cannot surface them",
+    () =>
+      Effect.gen(function* () {
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+        const server = "t3-code-c26f2f1fb6fbbcc2";
+        const staleStatus = { kind: "done" as const, text: "Stale from turn 1" };
+        const staleInput = { message: staleStatus.text, status: { kind: staleStatus.kind } };
+        yield* mcpSessions.recordToolResult(threadId, "send_to_user", staleInput, {
+          statusLine: staleStatus,
+        });
+        const tool = {
+          sessionID: SESSION,
+          assistantMessageID: "msg_assistant_turn2",
+          id: "call-execute-turn2",
+        };
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.tool.input.started", { ...tool, name: "execute" }),
+          event("session.tool.called", { ...tool, input: { code: "<script>" }, executed: true }),
+          event(
+            "session.tool.success",
+            {
+              ...tool,
+              content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+              metadata: {
+                toolCalls: [
+                  {
+                    tool: `${server}.send_to_user`,
+                    status: "completed",
+                    input: staleInput,
+                  },
+                ],
+                truncated: false,
+              },
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const turn1Events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        yield* Fiber.join(turn1Events);
+
+        const turn2Events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn({
+          ...turnInput(thread),
+          runId: RunId.make("run:turn-2"),
+          runOrdinal: 2,
+          attemptId: RunAttemptId.make("attempt:turn-2"),
+          rootNodeId: NodeId.make("node:turn-2"),
+        });
+        const collectedTurn2 = Array.from(yield* Fiber.join(turn2Events));
+        const shown = collectedTurn2.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool"
+            ? [statusLineFromToolItem(event.turnItem)].filter((line) => line !== undefined)
+            : [],
+        );
+        assert.deepEqual(shown, []);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "recovers the confirmed status when a failed send_to_user is followed by an identical successful retry in execute",
+    () =>
+      Effect.gen(function* () {
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+        const server = "t3-code-c26f2f1fb6fbbcc2";
+        const retriedStatus = {
+          kind: "started" as const,
+          text: "Worker started after retry",
+          job: { kind: "delegated_task" as const, id: "task:retry-1" },
+        };
+        const retryInput = {
+          message: retriedStatus.text,
+          status: { kind: retriedStatus.kind, job: retriedStatus.job.id },
+        };
+        yield* mcpSessions.recordToolResult(threadId, "send_to_user", retryInput, {
+          isError: true,
+        });
+        yield* mcpSessions.recordToolResult(threadId, "send_to_user", retryInput, {
+          statusLine: retriedStatus,
+        });
+        const tool = {
+          sessionID: SESSION,
+          assistantMessageID: "msg_assistant",
+          id: "call-execute-retry",
+        };
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.tool.input.started", { ...tool, name: "execute" }),
+          event("session.tool.called", { ...tool, input: { code: "<script>" }, executed: true }),
+          event(
+            "session.tool.success",
+            {
+              ...tool,
+              content: [{ type: "text", text: JSON.stringify({ retried: true }) }],
+              metadata: {
+                toolCalls: [
+                  {
+                    tool: `${server}.send_to_user`,
+                    status: "error",
+                    input: retryInput,
+                  },
+                  {
+                    tool: `${server}.send_to_user`,
+                    status: "completed",
+                    input: retryInput,
+                  },
+                ],
+                truncated: false,
+              },
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const collected = Array.from(yield* Fiber.join(events));
+        const shown = collected.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool"
+            ? [statusLineFromToolItem(event.turnItem)].filter((line) => line !== undefined)
+            : [],
+        );
+        assert.deepEqual(shown, [retriedStatus]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "does not leak a direct send_to_user capture into a later execute in the same turn",
+    () =>
+      Effect.gen(function* () {
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+        const server = "t3-code-c26f2f1fb6fbbcc2";
+        const directStatus = { kind: "done" as const, text: "Direct status only" };
+        const directInput = { message: directStatus.text, status: { kind: directStatus.kind } };
+        yield* mcpSessions.recordToolResult(threadId, "send_to_user", directInput, {
+          statusLine: directStatus,
+        });
+        const directTool = {
+          sessionID: SESSION,
+          assistantMessageID: "msg_assistant",
+          id: "call-direct-send",
+        };
+        const execTool = {
+          sessionID: SESSION,
+          assistantMessageID: "msg_assistant",
+          id: "call-later-execute",
+        };
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.tool.input.started", {
+            ...directTool,
+            name: `${server}.send_to_user`,
+          }),
+          event("session.tool.called", { ...directTool, input: directInput, executed: true }),
+          event(
+            "session.tool.success",
+            {
+              ...directTool,
+              content: [{ type: "text", text: JSON.stringify({ statusLine: directStatus }) }],
+              metadata: {},
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.tool.input.started", { ...execTool, name: "execute" }),
+          event("session.tool.called", {
+            ...execTool,
+            input: { code: "<script>" },
+            executed: true,
+          }),
+          event(
+            "session.tool.success",
+            {
+              ...execTool,
+              content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+              metadata: {
+                toolCalls: [
+                  {
+                    tool: `${server}.send_to_user`,
+                    status: "completed",
+                    input: directInput,
+                  },
+                ],
+                truncated: false,
+              },
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const collected = Array.from(yield* Fiber.join(events));
+        const reconstructed = collected.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "dynamic_tool" &&
+            event.turnItem.toolName === "t3-code.send_to_user",
+        );
+        assert.deepEqual(reconstructed, []);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "retires captures from an aborted execute so a later execute in the same turn cannot surface them",
+    () =>
+      Effect.gen(function* () {
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+        const server = "t3-code-c26f2f1fb6fbbcc2";
+        const abortedStatus = { kind: "started" as const, text: "Aborted execute status" };
+        const abortedInput = { message: abortedStatus.text, status: { kind: abortedStatus.kind } };
+        yield* mcpSessions.recordToolResult(threadId, "send_to_user", abortedInput, {
+          statusLine: abortedStatus,
+        });
+        const firstExec = {
+          sessionID: SESSION,
+          assistantMessageID: "msg_assistant",
+          id: "call-aborted-execute",
+        };
+        const secondExec = {
+          sessionID: SESSION,
+          assistantMessageID: "msg_assistant",
+          id: "call-second-execute",
+        };
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.tool.input.started", { ...firstExec, name: "execute" }),
+          event("session.tool.called", {
+            ...firstExec,
+            input: { code: "<script>" },
+            executed: true,
+          }),
+          event(
+            "session.tool.failed",
+            {
+              ...firstExec,
+              error: { type: "aborted", message: "Aborted" },
+              metadata: {},
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.tool.input.started", { ...secondExec, name: "execute" }),
+          event("session.tool.called", {
+            ...secondExec,
+            input: { code: "<script>" },
+            executed: true,
+          }),
+          event(
+            "session.tool.success",
+            {
+              ...secondExec,
+              content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+              metadata: {
+                toolCalls: [
+                  {
+                    tool: `${server}.send_to_user`,
+                    status: "completed",
+                    input: abortedInput,
+                  },
+                ],
+                truncated: false,
+              },
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const collected = Array.from(yield* Fiber.join(events));
+        const shown = collected.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool"
+            ? [statusLineFromToolItem(event.turnItem)].filter((line) => line !== undefined)
+            : [],
+        );
+        assert.deepEqual(shown, []);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("stores a shell command that exits non-zero as failed", () =>
     Effect.gen(function* () {
       const tool = { sessionID: SESSION, assistantMessageID: "msg_assistant", id: "call-exit" };

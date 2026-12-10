@@ -1845,10 +1845,18 @@ const withToolResultCapture = Effect.fn("McpHttpServer.withToolResultCapture")(f
                 if (exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)) {
                   return;
                 }
+                const canonicalTool = resolveT3McpToolId(toolName) ?? toolName;
+                const recoversImages = yield* mcpSessions.value.areToolResultImagesRecovered(
+                  thread.providerInstanceId,
+                );
+                const recoversSendToUser =
+                  canonicalTool === "send_to_user" &&
+                  (yield* mcpSessions.value.areSendToUserResultsRecovered(
+                    thread.providerInstanceId,
+                  ));
+                if (!recoversImages && !recoversSendToUser) return;
                 const screenshot =
-                  exit._tag === "Success" &&
-                  SCREENSHOT_TOOLS.has(resolveT3McpToolId(toolName) ?? toolName) &&
-                  (yield* mcpSessions.value.areToolResultImagesRecovered(thread.providerInstanceId))
+                  exit._tag === "Success" && SCREENSHOT_TOOLS.has(canonicalTool) && recoversImages
                     ? screenshotToolOutput(exit.value)
                     : undefined;
                 const output =
@@ -1856,12 +1864,21 @@ const withToolResultCapture = Effect.fn("McpHttpServer.withToolResultCapture")(f
                     ? (screenshot ?? compactT3McpToolOutput(toolName, exit.value))
                     : { isError: true };
                 if (output === undefined) return;
+                // Providers that only recover Code Mode send_to_user outputs never consume failed
+                // calls, and only capture while an execute wrapper is active.
+                if (!recoversImages && (exit._tag !== "Success" || output.isError === true)) {
+                  return;
+                }
                 yield* mcpSessions.value.recordToolResult(
                   thread.threadId,
                   toolName,
                   payload,
                   output,
-                  { providerSessionId: thread.providerSessionId, epoch },
+                  {
+                    providerSessionId: thread.providerSessionId,
+                    epoch,
+                    ...(!recoversImages ? { requireActiveExecute: true } : {}),
+                  },
                 );
               }),
             ),

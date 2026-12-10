@@ -78,6 +78,7 @@ import { t3OrchestrationSystemPrompt } from "@t3tools/provider-core/server/orche
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import {
   compactT3McpToolOutput,
   htmlRenderFromToolItem,
@@ -937,6 +938,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const host = yield* ProviderHost.ProviderHost;
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+  yield* mcpSessions.recoversSendToUserResults(instanceId);
   const fileSystem = yield* FileSystem.FileSystem;
   const paths = yield* Path.Path;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
@@ -1668,7 +1670,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       }> = [];
       const seenSentMessages = new Set<string>();
       const seenStatusLines = new Set<string>();
-      if (mcpServerName !== undefined) {
+      if (mcpServerName !== undefined && tool.name === "execute" && status === "completed") {
         for (const { index, input } of openCodeCodeModeSentMessages(
           result?.metadata,
           mcpServerName,
@@ -1692,6 +1694,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             mcpOwnerThreadId,
             SEND_TO_USER_TOOL_NAME,
             input,
+            undefined,
+            { executeId: nativeId, skipErrors: true },
           );
           const compact = compactT3McpToolOutput(SEND_TO_USER_TOOL_NAME, recovered);
           const sentMessage = compact?.isError
@@ -1729,6 +1733,25 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             });
           }
         }
+      }
+      if (status !== "running" && tool.name === "execute") {
+        yield* mcpSessions.endCodeModeExecute(mcpOwnerThreadId, nativeId);
+      }
+      if (
+        status !== "running" &&
+        ((mcpServerName !== undefined &&
+          tool.name === `${mcpServerName}.${SEND_TO_USER_TOOL_NAME}`) ||
+          resolveT3McpToolId(tool.name) === SEND_TO_USER_TOOL_NAME)
+      ) {
+        // Direct send_to_user calls carry their own output; drain any matching capture so it
+        // cannot leak into a later Code Mode execute.
+        const reported = compactT3McpToolOutput(SEND_TO_USER_TOOL_NAME, result?.output);
+        yield* mcpSessions.takeToolResult(
+          mcpOwnerThreadId,
+          SEND_TO_USER_TOOL_NAME,
+          tool.input,
+          reported,
+        );
       }
       // Strip only duplicate returned sentMessage / statusLine payloads so images and other fields
       // stay on the wrapper while nested send_to_user calls emit in their original call order.
@@ -2627,6 +2650,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       const turn = state.active;
       if (turn === undefined) return;
       if (state.cutIn?.turn === turn) {
+        const mcpOwnerThreadId = rootOf(state).providerThread.appThreadId ?? turn.input.threadId;
+        for (const [id, tool] of turn.tools.entries()) {
+          if (tool.name === "execute") {
+            yield* mcpSessions.endCodeModeExecute(mcpOwnerThreadId, `${turn.scope}${id}`);
+          }
+        }
         state.cutIn.terminal ??= terminal;
         state.active = undefined;
         yield* Deferred.succeed(state.cutIn.ended, undefined);
@@ -2733,6 +2762,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             yield* settleCall(attached, terminal.status, terminal.failure.message);
           }
         }
+        const root = rootOf(state);
+        if (root.active === undefined && !hasBackground(root)) {
+          yield* mcpSessions.clearToolResults(
+            root.providerThread.appThreadId ?? turn.input.threadId,
+          );
+        }
         return;
       }
       state.providerThread = {
@@ -2740,6 +2775,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         status: threadDisposition === "broken" ? "error" : "idle",
         updatedAt: completedAt,
       };
+      const root = rootOf(state);
+      if (!hasBackground(root)) {
+        yield* mcpSessions.clearToolResults(root.providerThread.appThreadId ?? turn.input.threadId);
+      }
       yield* emitProviderThread(state);
       const anyActive = [...threads.values()].some(
         (candidate) => candidate.subagent === undefined && candidate.active !== undefined,
@@ -3158,6 +3197,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           if (event.data.name === "subagent") return yield* startCall(state, turn, event.data.id);
           turn.tools.set(event.data.id, { name: event.data.name, input: {} });
           turn.startedAt.set(event.data.id, yield* DateTime.now);
+          if (event.data.name === "execute") {
+            const mcpOwnerThreadId =
+              rootOf(state).providerThread.appThreadId ?? turn.input.threadId;
+            yield* mcpSessions.beginCodeModeExecute(
+              mcpOwnerThreadId,
+              `${turn.scope}${event.data.id}`,
+            );
+          }
           return yield* emitTool(state, turn, event.data.id, "running");
         case "session.tool.called": {
           const call = state.calls.get(event.data.id);

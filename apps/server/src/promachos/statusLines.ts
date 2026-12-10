@@ -5,6 +5,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import {
+  SEND_TO_USER_STATUS_JOB_MAX_LENGTH,
   SEND_TO_USER_STATUS_MAX_LENGTH,
   type StatusLine,
   type StatusLineJob,
@@ -59,6 +60,21 @@ function matchThreadPullRequest(
   return undefined;
 }
 
+const MAX_ECHOED_JOB_ID_LENGTH = 120;
+
+function formatEchoedJobId(value: string): string {
+  return value.length <= MAX_ECHOED_JOB_ID_LENGTH
+    ? value
+    : `${value.slice(0, MAX_ECHOED_JOB_ID_LENGTH)}...`;
+}
+
+function jobTooLongFailure(length: number): OrchestratorMcpFailure {
+  return new OrchestratorMcpFailure({
+    code: "invalid_request",
+    message: `status.job must be at most ${SEND_TO_USER_STATUS_JOB_MAX_LENGTH} characters (got ${length}); omit job if the id is longer.`,
+  });
+}
+
 const resolveStatusLineJob = Effect.fn("PromachosStatusLines.resolveJob")(function* (
   callerThreadId: ThreadId,
   rawJob: string,
@@ -69,6 +85,9 @@ const resolveStatusLineJob = Effect.fn("PromachosStatusLines.resolveJob")(functi
       code: "invalid_request",
       message: "status.job must not be blank; pass a job id or URL, or omit job.",
     });
+  }
+  if (trimmed.length > SEND_TO_USER_STATUS_JOB_MAX_LENGTH) {
+    return yield* jobTooLongFailure(trimmed.length);
   }
 
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -111,6 +130,9 @@ const resolveStatusLineJob = Effect.fn("PromachosStatusLines.resolveJob")(functi
   if (shell !== null) {
     const prUrl = matchThreadPullRequest(shell, trimmed);
     if (prUrl !== undefined) {
+      if (prUrl.length > SEND_TO_USER_STATUS_JOB_MAX_LENGTH) {
+        return yield* jobTooLongFailure(prUrl.length);
+      }
       return { kind: "pull_request", id: prUrl } satisfies StatusLineJob;
     }
   }
@@ -127,12 +149,15 @@ const resolveStatusLineJob = Effect.fn("PromachosStatusLines.resolveJob")(functi
   );
   const matchedSchedule = listed.tasks.find((task) => task.id === trimmed);
   if (matchedSchedule !== undefined) {
+    if (matchedSchedule.id.length > SEND_TO_USER_STATUS_JOB_MAX_LENGTH) {
+      return yield* jobTooLongFailure(matchedSchedule.id.length);
+    }
     return { kind: "scheduled_task", id: matchedSchedule.id } satisfies StatusLineJob;
   }
 
   return yield* new OrchestratorMcpFailure({
     code: "task_not_found",
-    message: `Unknown status job "${trimmed}". Pass a delegated task id, Run group id, linked pull request URL, or scheduled task id, or omit job.`,
+    message: `Unknown status job "${formatEchoedJobId(trimmed)}". Pass a delegated task id, Run group id, linked pull request URL, or scheduled task id, or omit job.`,
   });
 });
 

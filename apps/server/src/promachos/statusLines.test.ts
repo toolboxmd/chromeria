@@ -17,6 +17,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import {
   compactT3McpToolOutput,
   SEND_TO_USER_MAX_LENGTH,
+  SEND_TO_USER_STATUS_JOB_MAX_LENGTH,
   SEND_TO_USER_STATUS_MAX_LENGTH,
   statusLineFromToolItem,
 } from "@t3tools/shared/toolOutput";
@@ -45,6 +46,7 @@ const longScheduledTaskId = ScheduledTaskService.scheduledTaskIdForCommand(
 );
 const otherThreadScheduledTaskId = ScheduledTaskId.make("sched:other-thread");
 const otherProjectScheduledTaskId = ScheduledTaskId.make("sched:other-project");
+const hugeScheduledTaskId = ScheduledTaskId.make(`sched:${"h".repeat(135_177)}`);
 const linkedPrUrl = "https://github.com/toolboxmd/chromeria/pull/1259";
 const branchPrUrl = "https://github.com/toolboxmd/chromeria/pull/1265";
 const dismissedPrUrl = "https://github.com/toolboxmd/chromeria/pull/1200";
@@ -183,6 +185,10 @@ const scheduledTasks: ReadonlyArray<ScheduledTask> = [
     projectId: ProjectId.make("project:other"),
     threadId: null,
   }),
+  makeScheduledTask(hugeScheduledTaskId, {
+    title: "Unrenderably long schedule id",
+    threadId: null,
+  }),
 ];
 
 const testLayer = McpHttpServer.layerMessageToolkit.pipe(
@@ -222,6 +228,8 @@ const parseFailure = (result: { readonly content: ReadonlyArray<unknown> }) => {
 it.effect("enforces 140-char status line limit while keeping 4,000-char plain messages", () =>
   Effect.gen(function* () {
     const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+    yield* mcpSessions.recoversSendToUserResults(scope.thread!.providerInstanceId);
+    yield* mcpSessions.beginCodeModeExecute(threadId, "exec-limits");
 
     const plainMax = "a".repeat(SEND_TO_USER_MAX_LENGTH);
     const plainOk = yield* callSendToUser({ message: plainMax });
@@ -250,6 +258,7 @@ it.effect("enforces 140-char status line limit while keeping 4,000-char plain me
         status: { kind: "done" },
       }),
     ).toEqual({ statusLine: { kind: "done", text: statusMax } });
+    yield* mcpSessions.endCodeModeExecute(threadId, "exec-limits");
 
     const statusTooLong = yield* callSendToUser({
       message: `${statusMax}b`,
@@ -352,7 +361,10 @@ it.effect("resolves known job references at the boundary and rejects unknown job
     });
 
     expect(longScheduledTaskId.length).toBeGreaterThan(2_048);
+    expect(longScheduledTaskId.length).toBeLessThanOrEqual(SEND_TO_USER_STATUS_JOB_MAX_LENGTH);
     const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+    yield* mcpSessions.recoversSendToUserResults(scope.thread!.providerInstanceId);
+    yield* mcpSessions.beginCodeModeExecute(threadId, "exec-jobs");
     const longScheduledArgs = {
       message: "New scheduled task: Thread-bound check",
       status: { kind: "changed", job: longScheduledTaskId },
@@ -385,6 +397,34 @@ it.effect("resolves known job references at the boundary and rejects unknown job
     expect(yield* mcpSessions.takeToolResult(threadId, "send_to_user", longScheduledArgs)).toEqual({
       statusLine: expectedLongStatusLine,
     });
+    yield* mcpSessions.endCodeModeExecute(threadId, "exec-jobs");
+
+    // An existing schedule id longer than the shared round-trip boundary is rejected before
+    // acknowledgment rather than acknowledged and dropped by compaction/parsing.
+    expect(hugeScheduledTaskId.length).toBe(135_183);
+    const hugeSchedule = yield* callSendToUser({
+      message: "Huge schedule updated",
+      status: { kind: "changed", job: hugeScheduledTaskId },
+    });
+    expect(hugeSchedule.isError).toBe(true);
+    expect(parseFailure(hugeSchedule)).toMatchObject({
+      _tag: "OrchestratorMcpFailure",
+      code: "invalid_request",
+    });
+
+    const longUnknownJob = `sched:missing-${"z".repeat(3_000)}`;
+    const longUnknown = yield* callSendToUser({
+      message: "Done",
+      status: { kind: "done", job: longUnknownJob },
+    });
+    expect(longUnknown.isError).toBe(true);
+    const longUnknownFailure = parseFailure(longUnknown);
+    expect(longUnknownFailure).toMatchObject({
+      _tag: "OrchestratorMcpFailure",
+      code: "task_not_found",
+    });
+    expect(String(longUnknownFailure?.message ?? "")).toContain("...");
+    expect(String(longUnknownFailure?.message ?? "").length).toBeLessThan(350);
 
     for (const accessibleScheduleId of [otherProjectScheduledTaskId, otherThreadScheduledTaskId]) {
       const accepted = yield* callSendToUser({

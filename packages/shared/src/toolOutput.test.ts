@@ -9,6 +9,7 @@ import {
   resourcesFromToolItem,
   mcpToolResultOutput,
   SEND_TO_USER_MAX_LENGTH,
+  SEND_TO_USER_STATUS_JOB_MAX_LENGTH,
   SEND_TO_USER_STATUS_MAX_LENGTH,
   sentMessageFromToolItem,
   statusLineFromToolItem,
@@ -491,6 +492,14 @@ describe("compactDynamicToolOutput", () => {
       { kind: "shipped", text: "Invalid kind" },
       { kind: "done", text: "Bad job kind", job: { kind: "issue", id: "123" } },
       { kind: "done", text: "Blank job id", job: { kind: "delegated_task", id: "  " } },
+      {
+        kind: "done",
+        text: "Oversized job id",
+        job: {
+          kind: "scheduled_task",
+          id: "x".repeat(SEND_TO_USER_STATUS_JOB_MAX_LENGTH + 1),
+        },
+      },
     ]) {
       expect(compactDynamicToolOutput({ statusLine: invalid }), JSON.stringify(invalid)).toBe(
         undefined,
