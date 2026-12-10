@@ -171,7 +171,7 @@ export function PromachosVoiceCallOverlay({
   );
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const active = call.phase !== "idle" && call.phase !== "ended";
-  const dragSessionKey = active && !call.expanded ? (call.callId ?? "starting") : null;
+  const dragSessionKey = active && !call.expanded ? call.sessionSeq : null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- removes active window pointer drag listeners when the floating handle hides, the call changes, or the overlay unmounts
   useEffect(() => {
     if (dragSessionKey === null) {
@@ -574,7 +574,7 @@ export function PromachosVoiceCallOverlay({
             dragCleanupRef.current?.();
             const startY = event.clientY;
             const pointerId = event.pointerId;
-            const dragCallId = call.callId;
+            const startedSessionSeq = call.sessionSeq;
             const target = event.currentTarget;
             try {
               target.setPointerCapture?.(pointerId);
@@ -601,7 +601,7 @@ export function PromachosVoiceCallOverlay({
               return (
                 current.phase !== "idle" &&
                 current.phase !== "ended" &&
-                current.callId === dragCallId
+                current.sessionSeq === startedSessionSeq
               );
             };
             const onMove = (moveEvent: PointerEvent) => {

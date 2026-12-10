@@ -48,6 +48,7 @@ export interface PromachosVoiceCallErrorState {
 }
 
 export interface PromachosVoiceCallSnapshot {
+  readonly sessionSeq: number;
   readonly phase: PromachosVoiceCallPhase;
   readonly callId: PromachosVoiceCallId | null;
   readonly environmentId: EnvironmentId | null;
@@ -112,6 +113,7 @@ function findLastDefined<T, R>(
 }
 
 const IDLE_SNAPSHOT: PromachosVoiceCallSnapshot = {
+  sessionSeq: 0,
   phase: "idle",
   callId: null,
   environmentId: null,
@@ -347,6 +349,7 @@ export class PromachosVoiceController {
     const initialModel = options.model ?? DEFAULT_PROMACHOS_VOICE_MODEL;
 
     this.emit({
+      sessionSeq: seq,
       phase: "starting",
       callId: null,
       environmentId: options.environmentId,
@@ -673,6 +676,7 @@ export class PromachosVoiceController {
   private resetToIdle(error: PromachosVoiceCallErrorState | null): void {
     this.snapshot = {
       ...IDLE_SNAPSHOT,
+      sessionSeq: this.sessionSeq,
       error,
     };
     for (const listener of this.listeners) {

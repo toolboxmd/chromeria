@@ -1194,4 +1194,95 @@ describe("Promachos real-time voice call UI", () => {
     expect(controller.getSnapshot().expanded).toBe(false);
     controller.hangup();
   });
+
+  it("keeps a held drag alive across starting -> connecting when startVoiceCall assigns callId", async () => {
+    setupMocks();
+    const fakeSock = createFakeSocket();
+    const fakeAudio = createFakeAudio();
+    let resolveRpc!: (value: PromachosStartVoiceCallResult) => void;
+    const startRpc = vi.fn(
+      () =>
+        new Promise<PromachosStartVoiceCallResult>((resolve) => {
+          resolveRpc = resolve;
+        }),
+    );
+
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-starting-drag",
+      createSocket: () => fakeSock.socket,
+      startAudio: async () => fakeAudio.session,
+    });
+
+    const startPromise = controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    await vi.waitFor(() => expect(startRpc).toHaveBeenCalledTimes(1));
+    expect(controller.getSnapshot().phase).toBe("starting");
+
+    await using screen = await render(
+      <div className="relative h-[640px] w-[720px]">
+        <PromachosVoiceCallOverlay
+          currentEnvironmentId={ENV_ID}
+          currentThreadId={THREAD_ID}
+          controller={controller}
+        />
+      </div>,
+    );
+
+    const handle = screen.getByRole("button", { name: "Expand voice call view" });
+    await expect.element(handle).toBeVisible();
+    const handleEl = handle.element();
+    const rect = handleEl.getBoundingClientRect();
+
+    // Press the drag handle while phase === "starting" (callId is still null).
+    handleEl.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        pointerId: 31,
+        button: 0,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2,
+      }),
+    );
+
+    // Resolve startVoiceCall RPC so callId is assigned and phase becomes "connecting".
+    resolveRpc({
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      wsPath: "/ws/promachos-voice",
+      token: "tok-starting-drag",
+      expiresAt: "2026-12-10T06:00:00.000Z",
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+    });
+    expect(await startPromise).toBe(true);
+    await vi.waitFor(() => expect(controller.getSnapshot().phase).toBe("connecting"));
+
+    // Drag 40px downward and release outside the handle -> must still expand!
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        pointerId: 31,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2 + 40,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        pointerId: 31,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2 + 40,
+      }),
+    );
+
+    await expect
+      .element(screen.getByRole("dialog", { name: "Promachos voice call settings" }))
+      .toBeVisible();
+    expect(controller.getSnapshot().expanded).toBe(true);
+    controller.hangup();
+  });
 });
