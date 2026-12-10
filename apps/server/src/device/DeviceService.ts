@@ -311,6 +311,13 @@ export class DeviceService extends Context.Service<
       threadId: ThreadId,
       isIdle: Effect.Effect<boolean>,
     ) => Effect.Effect<DeviceCloseResult, DeviceError>;
+    /**
+     * Retries Android mirror cleanup for devices whose explicit close finished while host or
+     * device process inspection was transiently unavailable.
+     */
+    readonly retryPendingAndroidMirrors: (
+      hostId?: DeviceHostId,
+    ) => Effect.Effect<ReadonlyArray<DeviceMirrorStopResult>>;
     readonly shutdown: (input: DeviceShutdownInput) => Effect.Effect<void, DeviceError>;
     readonly detail: (input: DeviceDetailInput) => Effect.Effect<DeviceDetail, DeviceError>;
     readonly action: (input: DeviceActionInput) => Effect.Effect<DeviceDetail, DeviceError>;
@@ -470,7 +477,11 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const commandOwners = new Map<DeviceSession, { namespace: string; generation: string }>();
   const commandCaptures = new Map<string, { directory: string; outputPath: string }>();
   const agentOwnedSessions = new WeakSet<DeviceSession>();
-  const sshHubPids = new WeakMap<DeviceHost.DeviceHostReady, number | undefined>();
+  const sshHubPids = new WeakMap<DeviceHost.DeviceHostReady, number>();
+  const pendingMirrorRetries = new Map<
+    string,
+    { readonly hostId: DeviceHostId; readonly deviceId: DeviceId }
+  >();
   const inFlightAgentOpensByThread = new Map<ThreadId, number>();
   const trackAgentOpen = <A, E, R>(
     threadId: ThreadId,
@@ -535,6 +546,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const launcherLock = yield* Semaphore.make(1);
   /** Launchers bound since startup, by agent-device session. */
   const boundLaunchers = new Map<string, string>();
+  /** Exact session object that owns each bound launcher so a replacement user session cannot inherit it. */
+  const boundLauncherSessions = new Map<string, DeviceSession>();
   /** Launchers on a session the host leases to every thread; the host ends it, not a retiring thread. */
   const hostSessionLaunchers = new Set<string>();
   // Binding and pruning read sessions under the lock, so neither acts on a session list the other has outdated.
@@ -544,13 +557,21 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     Effect.gen(function* () {
       if (!launchers) return;
       const { state } = yield* SynchronizedRef.get(stateRef);
-      const live = new Set(
+      const liveNames = new Set(
         yield* Effect.forEach(state.sessions, (session) =>
           agentDeviceSession(session.threadId, session.hostId, session.deviceId),
         ).pipe(Effect.provideService(Digest.Digest, digest)),
       );
-      const retired = [...boundLaunchers].filter(([session]) => !live.has(session));
-      for (const [session] of retired) boundLaunchers.delete(session);
+      const isLauncherLive = (name: string) => {
+        if (!liveNames.has(name)) return false;
+        const boundSession = boundLauncherSessions.get(name);
+        return boundSession === undefined || state.sessions.includes(boundSession);
+      };
+      const retired = [...boundLaunchers].filter(([session]) => !isLauncherLive(session));
+      for (const [session] of retired) {
+        boundLaunchers.delete(session);
+        boundLauncherSessions.delete(session);
+      }
       const ending = retired.filter(([session]) => !hostSessionLaunchers.delete(session));
       const release = launchers.release;
       if (release)
@@ -558,6 +579,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           concurrency: "unbounded",
           discard: true,
         });
+      const live = new Set([...liveNames].filter((name) => isLauncherLive(name)));
       yield* launchers.prune(live);
     }),
   );
@@ -577,6 +599,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             if (!launcher || hostSessionLaunchers.has(name) || !launchers?.release) return;
             yield* launchers.release(launcher);
             boundLaunchers.delete(name);
+            boundLauncherSessions.delete(name);
           }),
         { discard: true },
       ),
@@ -1400,6 +1423,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                   // Reopening by the booted id keeps the id the device was first opened as.
                   const openedAs = session.openedAs ?? replaced?.openedAs;
                   const published = openedAs === undefined ? session : { ...session, openedAs };
+                  pendingMirrorRetries.delete(`${published.hostId}\u0000${published.deviceId}`);
                   if (openedByAgent) agentOwnedSessions.add(published);
                   if (Option.isSome(caller) && request !== undefined)
                     commandOwners.set(published, {
@@ -1474,7 +1498,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     hostId: DeviceHostId,
     ready: DeviceHost.DeviceHostReady,
   ): Effect.fn.Return<number | undefined> {
-    if (sshHubPids.has(ready)) return sshHubPids.get(ready);
+    const cached = sshHubPids.get(ready);
+    if (cached !== undefined) return cached;
     if (Option.isNone(commandConfig) || Option.isNone(commandFs)) {
       return undefined;
     }
@@ -1494,7 +1519,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           "-e",
           `const fs = require("node:fs"), os = require("node:os"), path = require("node:path");
 try {
-  const data = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".t3-device-host", "hosts", process.argv[1], "hub.json"), "utf8"));
+  const data = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".t3", "device", "hosts", process.argv[1], "hub.json"), "utf8"));
   if (Number.isSafeInteger(data.pid) && data.pid > 0) process.stdout.write(String(data.pid));
 } catch {}`,
           owner,
@@ -1504,7 +1529,8 @@ try {
       .pipe(Effect.orElseSucceed(() => ({ stdout: "", stderr: "", code: 1 })));
     const parsed = probe.code === 0 ? Number(probe.stdout.trim()) : Number.NaN;
     const pid = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
-    sshHubPids.set(ready, pid);
+    // Cache only a resolved positive PID so transient SSH/file failures retry next time.
+    if (pid !== undefined) sshHubPids.set(ready, pid);
     return pid;
   });
 
@@ -1527,10 +1553,20 @@ try {
     if (!run) return { result: undefined, verified: false };
     const ownerHubPort =
       hostId === LOCAL_DEVICE_HOST_ID && ready ? parseOriginPort(ready.hub.origin) : undefined;
+    const isSshHost = hostId !== LOCAL_DEVICE_HOST_ID && (yield* host.summary).kind === "ssh";
     const ownerHubPid =
-      hostId !== LOCAL_DEVICE_HOST_ID && ready
-        ? yield* resolveSshOwnerHubPid(hostId, ready)
-        : undefined;
+      isSshHost && ready ? yield* resolveSshOwnerHubPid(hostId, ready) : undefined;
+    // On a real SSH host (with ServerConfig + FileSystem), failing to read our hub PID means we
+    // cannot safely distinguish our hub's mirror from another environment's; defer for retry.
+    if (
+      isSshHost &&
+      ready !== null &&
+      ownerHubPid === undefined &&
+      Option.isSome(commandConfig) &&
+      Option.isSome(commandFs)
+    ) {
+      return { result: undefined, verified: false };
+    }
     const stopped = yield* stopAndroidMirror(run, deviceId, {
       ...(hostId === LOCAL_DEVICE_HOST_ID ? { hostPlatform } : {}),
       ...(ownerHubPort === undefined ? {} : { ownerHubPort }),
@@ -1564,13 +1600,63 @@ try {
             session.hostId === candidate.hostId && session.deviceId === candidate.deviceId,
         )
       ) {
+        pendingMirrorRetries.delete(key);
         continue;
       }
-      const { result } = yield* stopMirrorForHostDevice(candidate.hostId, candidate.deviceId);
+      const { result, verified } = yield* stopMirrorForHostDevice(
+        candidate.hostId,
+        candidate.deviceId,
+      );
+      if (verified) {
+        pendingMirrorRetries.delete(key);
+      } else {
+        pendingMirrorRetries.set(key, { hostId: candidate.hostId, deviceId: candidate.deviceId });
+      }
       if (result !== undefined) results.push(result);
     }
     return results;
   });
+
+  const retryPendingAndroidMirrors: DeviceService["Service"]["retryPendingAndroidMirrors"] =
+    Effect.fn("DeviceService.retryPendingAndroidMirrors")(function* (hostId) {
+      if (pendingMirrorRetries.size === 0) return [];
+      const hasTarget =
+        hostId === undefined ||
+        [...pendingMirrorRetries.values()].some((entry) => entry.hostId === hostId);
+      if (!hasTarget) return [];
+      return yield* commandLock.withPermit(
+        lifecycleLock.withPermit(
+          Effect.gen(function* () {
+            const { state } = yield* SynchronizedRef.get(stateRef);
+            const entries = [...pendingMirrorRetries.entries()].filter(
+              ([, entry]) => hostId === undefined || entry.hostId === hostId,
+            );
+            if (entries.length === 0) return [];
+            const stopped: Array<DeviceMirrorStopResult> = [];
+            for (const [key, entry] of entries) {
+              if (
+                state.sessions.some(
+                  (session) =>
+                    session.hostId === entry.hostId && session.deviceId === entry.deviceId,
+                )
+              ) {
+                pendingMirrorRetries.delete(key);
+                continue;
+              }
+              const { result, verified } = yield* stopMirrorForHostDevice(
+                entry.hostId,
+                entry.deviceId,
+              );
+              if (verified) {
+                pendingMirrorRetries.delete(key);
+              }
+              if (result !== undefined) stopped.push(result);
+            }
+            return stopped;
+          }),
+        ),
+      );
+    });
 
   const close: DeviceService["Service"]["close"] = Effect.fn("DeviceService.close")(function* (
     input,
@@ -1936,7 +2022,11 @@ try {
       (session) =>
         agentDeviceSession(session.threadId, session.hostId, session.deviceId).pipe(
           Effect.provideService(Digest.Digest, digest),
-          Effect.map((name) => boundLaunchers.has(name) && !hostSessionLaunchers.has(name)),
+          Effect.map((name) => {
+            if (!boundLaunchers.has(name) || hostSessionLaunchers.has(name)) return false;
+            const boundSession = boundLauncherSessions.get(name);
+            return boundSession === undefined || boundSession === session;
+          }),
         ),
     );
   });
@@ -2918,6 +3008,7 @@ try {
             if (!liveSession) return Option.none();
             const launcher = yield* launchers.bind({ session, targetArgs });
             boundLaunchers.set(session, launcher);
+            boundLauncherSessions.set(session, liveSession);
             return Option.some(launcher);
           }),
         );
@@ -2929,6 +3020,7 @@ try {
       open,
       close,
       closeIdleAgentSessions,
+      retryPendingAndroidMirrors,
       shutdown,
       detail,
       action,

@@ -119,19 +119,43 @@ const make = Effect.gen(function* () {
   );
 
   // Retries cleanup for idle threads whose Android session remained pending during an SSH
-  // disconnect or transient inspection failure once the host reports ready again.
+  // disconnect or transient inspection failure, plus any explicit-close mirrors awaiting retry.
+  const processReadyHosts = Effect.fnUntraced(function* (
+    state: DeviceServiceState,
+    runForThread: (threadId: ThreadId, effect: Effect.Effect<void>) => Effect.Effect<void>,
+  ) {
+    const candidateThreads = new Set<ThreadId>();
+    const readyHosts = new Set<DeviceServiceState["hosts"][number]["id"]>();
+    for (const host of state.hosts) {
+      const hostStatus = state.hostStatuses[host.id]?.status;
+      if (hostStatus === undefined || hostStatus === "ready") {
+        readyHosts.add(host.id);
+      }
+    }
+    for (const session of state.sessions) {
+      if (session.platform !== "android") continue;
+      const hostStatus = state.hostStatuses[session.hostId]?.status;
+      if (hostStatus !== undefined && hostStatus !== "ready") continue;
+      candidateThreads.add(session.threadId);
+    }
+    for (const threadId of candidateThreads) {
+      yield* runForThread(threadId, retireIdleThread(threadId));
+    }
+    for (const hostId of readyHosts) {
+      yield* devices.retryPendingAndroidMirrors(hostId).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("retrying pending Android mirror cleanup failed", {
+            hostId,
+            cause,
+          }),
+        ),
+      );
+    }
+  });
+
   const handleDeviceState: DeviceMirrorLifecycleReactor["Service"]["handleDeviceState"] =
     Effect.fnUntraced(function* (state) {
-      const candidateThreads = new Set<ThreadId>();
-      for (const session of state.sessions) {
-        if (session.platform !== "android") continue;
-        const hostStatus = state.hostStatuses[session.hostId]?.status;
-        if (hostStatus !== undefined && hostStatus !== "ready") continue;
-        candidateThreads.add(session.threadId);
-      }
-      for (const threadId of candidateThreads) {
-        yield* retireIdleThread(threadId);
-      }
+      yield* processReadyHosts(state, (_threadId, effect) => effect);
     });
 
   const start: DeviceMirrorLifecycleReactor["Service"]["start"] = Effect.fn(
@@ -152,20 +176,9 @@ const make = Effect.gen(function* () {
     yield* forkParked(
       Effect.forever(
         PubSub.take(deviceStates).pipe(
-          Effect.flatMap((state) => {
-            const candidateThreads = new Set<ThreadId>();
-            for (const session of state.sessions) {
-              if (session.platform !== "android") continue;
-              const hostStatus = state.hostStatuses[session.hostId]?.status;
-              if (hostStatus !== undefined && hostStatus !== "ready") continue;
-              candidateThreads.add(session.threadId);
-            }
-            return Effect.forEach(
-              candidateThreads,
-              (threadId) => threadReactions.run(threadId, retireIdleThread(threadId)),
-              { discard: true },
-            );
-          }),
+          Effect.flatMap((state) =>
+            processReadyHosts(state, (threadId, effect) => threadReactions.run(threadId, effect)),
+          ),
         ),
       ).pipe(
         Effect.catchCause((cause) =>

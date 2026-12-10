@@ -15,6 +15,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
@@ -417,51 +418,56 @@ describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
   );
 
   it.effect(
-    "retries idle SSH mirror cleanup once the host reconnects after a transient disconnect",
+    "retries idle SSH mirror cleanup via live device subscription once the host reconnects after a transient disconnect",
     () =>
-      Effect.gen(function* () {
-        const sshHostId = DeviceHostId.make("ssh:remote-host");
-        const threadA = ThreadId.make("thread-ssh-reconnect");
-        let connected = true;
-        const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
-          [threadA, idleShell(threadA)],
-        ]);
-        const { devices, reactor, hostProcesses, deviceProcesses } = yield* makeHarness(shells, {
-          hostId: sshHostId,
-          hostKind: "ssh",
-          isConnected: () => connected,
-        });
-
-        yield* devices.open(
-          {
-            threadId: threadA,
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sshHostId = DeviceHostId.make("ssh:remote-host");
+          const threadA = ThreadId.make("thread-ssh-reconnect");
+          let connected = true;
+          const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+            [threadA, McpToolAccessTestkit.liveThreadShell(threadA)],
+          ]);
+          const { devices, reactor, hostProcesses, deviceProcesses } = yield* makeHarness(shells, {
             hostId: sshHostId,
-            deviceId: TV_SERIAL,
-            platform: "android",
-          },
-          { openedByAgent: true },
-        );
+            hostKind: "ssh",
+            isConnected: () => connected,
+          });
 
-        // Run ends while SSH host is temporarily disconnected.
-        connected = false;
-        yield* reactor.handle(makeRunEndedEvent(threadA, "completed"));
-        expect(yield* devices.sessionsForThread(threadA)).toHaveLength(1);
-        expect(hostProcesses.size).toBe(1);
+          yield* reactor.start();
+          yield* devices.open(
+            {
+              threadId: threadA,
+              hostId: sshHostId,
+              deviceId: TV_SERIAL,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          );
 
-        // SSH reconnects and device state publishes ready again.
-        connected = true;
-        const state = yield* devices.state;
-        yield* reactor.handleDeviceState({
-          ...state,
-          hostStatuses: {
-            ...state.hostStatuses,
-            [sshHostId]: { status: "ready" },
-          },
-        });
+          // Run ends while SSH host is temporarily disconnected.
+          shells.set(threadA, idleShell(threadA));
+          connected = false;
+          yield* reactor.handle(makeRunEndedEvent(threadA, "completed"));
+          expect(yield* devices.sessionsForThread(threadA)).toHaveLength(1);
+          expect(hostProcesses.size).toBe(1);
 
-        expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
-        expect(hostProcesses.size).toBe(0);
-        expect(deviceProcesses.size).toBe(0);
-      }),
+          // Watch device state updates, then reconnect SSH and publish ready via `devices.list`.
+          const updates = yield* devices.subscribe;
+          connected = true;
+          yield* devices.list;
+          let latest = yield* PubSub.take(updates);
+          while (latest.sessions.length > 0) {
+            latest = yield* PubSub.take(updates);
+          }
+          // Wait for the reactor's commandLock-guarded cleanup to finish committing stateRef.
+          yield* devices.close({ threadId: ThreadId.make("thread-drain-lock") });
+
+          expect(latest.sessions).toEqual([]);
+          expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
+          expect(hostProcesses.size).toBe(0);
+          expect(deviceProcesses.size).toBe(0);
+        }),
+      ),
   );
 });
