@@ -2612,8 +2612,9 @@ try {
           trackHandshake: (effect) =>
             trackAndroidMirrorActivityForHost(host, hostId, deviceId, effect),
           confirmStartup: () => {
+            // Confirm only this stream's own ensure() so a frame from an existing stream does not
+            // clear an unrelated interrupted stream-mode switch's replacement cleanup deadline.
             startupConfirmed = true;
-            clearUnconfirmedAndroidStartup(host, deviceId);
           },
         }),
       () =>

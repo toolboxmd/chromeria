@@ -1046,6 +1046,27 @@ describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
             { openedByAgent: true },
           );
 
+          // Active WebSocket stream already receiving frames from old PID 7801.
+          const streamReady = yield* Deferred.make<void>();
+          const sendOldFrame = yield* Deferred.make<void>();
+          const oldFrameDelivered = yield* Deferred.make<void>();
+          const streamFiber = yield* Effect.forkChild(
+            devices.trackAndroidMirrorStream!(
+              LOCAL_DEVICE_HOST_ID,
+              TV_SERIAL,
+              ({ sessionEnded, confirmStartup }) =>
+                Effect.gen(function* () {
+                  confirmStartup();
+                  yield* Deferred.succeed(streamReady, undefined);
+                  yield* Deferred.await(sendOldFrame);
+                  confirmStartup();
+                  yield* Deferred.succeed(oldFrameDelivered, undefined);
+                  yield* sessionEnded;
+                }),
+            ),
+          );
+          yield* Deferred.await(streamReady);
+
           // Simulate an interrupted PUT /vendor/serve-emu/api/stream-mode staging a replacement.
           const switchStarted = yield* Deferred.make<void>();
           const switchFiber = yield* Effect.forkChild(
@@ -1058,10 +1079,15 @@ describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
           yield* Deferred.await(switchStarted);
           yield* Fiber.interrupt(switchFiber);
 
+          // A frame from the old stream after the interrupted switch must not clear the 180s deadline.
+          yield* Deferred.succeed(sendOldFrame, undefined);
+          yield* Deferred.await(oldFrameDelivered);
+
           // Retire the session: old PID 7801 stops immediately, while the 180s startup window stays
           // queued so the staged replacement cannot survive retirement.
           shells.set(threadA, idleShell(threadA));
           yield* reactor.handle(makeRunEndedEvent(threadA, "completed"));
+          yield* Fiber.await(streamFiber);
           yield* Deferred.await(scheduled);
           expect(hostProcesses.has(oldPid)).toBe(false);
           expect(yield* rawDevices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
