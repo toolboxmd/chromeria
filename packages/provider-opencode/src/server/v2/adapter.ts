@@ -82,6 +82,7 @@ import {
   htmlRenderFromToolItem,
   SEND_TO_USER_TOOL_NAME,
   sentMessageFromToolItem,
+  statusLineFromToolItem,
 } from "@t3tools/shared/toolOutput";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -1674,10 +1675,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             SEND_TO_USER_TOOL_NAME,
             input,
           );
-          const sentMessage = sentMessageFromToolItem({
-            toolName: SEND_TO_USER_TOOL_NAME,
-            output: recovered,
-          });
+          const sentMessage =
+            sentMessageFromToolItem({
+              toolName: SEND_TO_USER_TOOL_NAME,
+              output: recovered,
+            }) ??
+            statusLineFromToolItem({
+              toolName: SEND_TO_USER_TOOL_NAME,
+              output: recovered,
+            })?.text;
           turn.takenSentMessages.set(messageId, sentMessage ?? null);
           if (sentMessage !== undefined) {
             seenSentMessages.add(sentMessage);

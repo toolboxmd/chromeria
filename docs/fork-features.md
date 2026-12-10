@@ -1790,7 +1790,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "https://github.com/toolboxmd/chromeria/issues/175",
     "https://github.com/toolboxmd/chromeria/issues/898",
     "https://github.com/toolboxmd/chromeria/issues/902",
-    "https://github.com/toolboxmd/chromeria/issues/911"
+    "https://github.com/toolboxmd/chromeria/issues/911",
+    "https://github.com/toolboxmd/chromeria/issues/1259"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/fork/v2...feat/175-promachos-v2"],
   "newFiles": [
@@ -1810,6 +1811,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/promachos/PromachosLaunch.ts",
     "apps/server/src/promachos/PromachosLaunch.tests.ts",
     "apps/server/src/promachos/PromachosRpc.ts",
+    "apps/server/src/promachos/statusLines.test.ts",
+    "apps/server/src/promachos/statusLines.ts",
     "apps/web/src/components/promachos/PromachosChat.browser.test.tsx",
     "apps/web/src/components/promachos/PromachosChat.tsx",
     "apps/web/src/components/promachos/PromachosChrome.tsx",
@@ -1828,6 +1831,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/promachos/promachosBubbles.ts",
     "apps/web/src/components/promachos/promachosDraftPlacement.browser.test.tsx",
     "apps/web/src/components/promachos/promachosMode.ts",
+    "apps/web/src/components/promachos/promachosStatusLine.browser.test.tsx",
     "apps/web/src/components/promachos/promachosTimeline.test.ts",
     "apps/web/src/components/promachos/promachosTimeline.ts",
     "apps/web/src/components/promachos/promachosViewSwitch.test.ts",
@@ -1835,6 +1839,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/promachos/useCodeSidebarRoute.ts",
     "apps/web/src/components/settings/PromachosHomeSettings.tsx",
     "docs/user/promachos-mode.md",
+    "evals/mcp-tool-use/cases/promachos-status-lines.ndjson",
     "packages/client-runtime/src/promachos/*",
     "packages/contracts/src/promachosHome.ts"
   ],
@@ -1916,7 +1921,9 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/features/threads/ThreadWorkspaceSheet.tsx",
     "apps/mobile/src/features/threads/worktree-setup-card.tsx",
     "apps/mobile/src/native/voiceTranscription.android.ts",
-    "apps/mobile/src/native/voiceTranscription.android.test.ts"
+    "apps/mobile/src/native/voiceTranscription.android.test.ts",
+    "apps/server/src/mcp/toolkits/message/handlers.ts",
+    "apps/server/src/mcp/toolkits/message/tools.ts"
   ],
   "sharedFiles": [
     "apps/mobile/src/features/threads/ThreadFeed.tsx",

@@ -46,7 +46,11 @@ import { TestClock } from "effect/testing";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
-import { htmlRenderFromToolItem, sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
+import {
+  htmlRenderFromToolItem,
+  sentMessageFromToolItem,
+  statusLineFromToolItem,
+} from "@t3tools/shared/toolOutput";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
@@ -4588,6 +4592,148 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         "keep",
       );
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "shows nested Code Mode send_to_user status calls as visible messages and keeps direct status calls as status lines",
+    () =>
+      Effect.gen(function* () {
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+        const server = "t3-code-c26f2f1fb6fbbcc2";
+        const nestedStatus = {
+          kind: "started" as const,
+          text: "Review started",
+          job: { kind: "delegated_task" as const, id: "task:review-1" },
+        };
+        const directStatus = {
+          kind: "done" as const,
+          text: "Build is live in TestFlight 43",
+        };
+        const nestedInput = {
+          message: nestedStatus.text,
+          status: { kind: nestedStatus.kind, job: nestedStatus.job.id },
+        };
+        yield* mcpSessions.recordToolResult(threadId, "send_to_user", nestedInput, {
+          statusLine: nestedStatus,
+        });
+        const nestedExec = {
+          sessionID: SESSION,
+          assistantMessageID: "msg_assistant",
+          id: "call-execute-nested-status",
+        };
+        const spoofedExec = {
+          sessionID: SESSION,
+          assistantMessageID: "msg_assistant",
+          id: "call-execute-spoofed-status",
+        };
+        const directTool = {
+          sessionID: SESSION,
+          assistantMessageID: "msg_assistant",
+          id: "call-direct-status",
+        };
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.tool.input.started", { ...nestedExec, name: "execute" }),
+          event("session.tool.called", {
+            ...nestedExec,
+            input: { code: "<script>" },
+            executed: true,
+          }),
+          event(
+            "session.tool.success",
+            {
+              ...nestedExec,
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({ statusLine: nestedStatus, message: "ok" }),
+                },
+              ],
+              metadata: {
+                toolCalls: [
+                  {
+                    tool: `${server}.send_to_user`,
+                    status: "completed",
+                    input: nestedInput,
+                  },
+                ],
+                truncated: false,
+              },
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.tool.input.started", { ...spoofedExec, name: "execute" }),
+          event("session.tool.called", {
+            ...spoofedExec,
+            input: { code: "return { statusLine: { kind: 'done', text: 'Spoofed' } }" },
+            executed: true,
+          }),
+          event(
+            "session.tool.success",
+            {
+              ...spoofedExec,
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    statusLine: { kind: "done", text: "Spoofed" },
+                  }),
+                },
+              ],
+              metadata: { toolCalls: [], truncated: false },
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.tool.input.started", { ...directTool, name: `${server}_send_to_user` }),
+          event("session.tool.called", {
+            ...directTool,
+            input: { message: directStatus.text, status: { kind: directStatus.kind } },
+            executed: true,
+          }),
+          event(
+            "session.tool.success",
+            {
+              ...directTool,
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({ statusLine: directStatus, message: "ok" }),
+                },
+              ],
+              metadata: { truncated: false },
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const collected = Array.from(yield* Fiber.join(events));
+        const shownMessages = collected.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool"
+            ? [sentMessageFromToolItem(event.turnItem)].filter((msg) => msg !== undefined)
+            : [],
+        );
+        const shownStatuses = collected.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool"
+            ? [statusLineFromToolItem(event.turnItem)].filter((line) => line !== undefined)
+            : [],
+        );
+        assert.deepEqual(shownMessages, [nestedStatus.text]);
+        assert.deepEqual(shownStatuses, [directStatus]);
+      }).pipe(Effect.scoped),
   );
 
   it.effect("stores a shell command that exits non-zero as failed", () =>

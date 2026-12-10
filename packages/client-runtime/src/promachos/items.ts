@@ -1,12 +1,13 @@
-import type {
-  EnvironmentId,
+import {
   NodeId,
-  OrchestrationV2RemoteTaskChild,
-  OrchestrationV2Subagent,
-  OrchestrationV2TurnItem,
-  ThreadId,
-  VoiceCallReceipt,
+  type EnvironmentId,
+  type OrchestrationV2RemoteTaskChild,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2TurnItem,
+  type ThreadId,
+  type VoiceCallReceipt,
 } from "@t3tools/contracts";
+import { statusLineFromToolItem, type StatusLineKind } from "@t3tools/shared/toolOutput";
 
 import { formatSubagentDisplayTitle } from "../state/subagentDisplay.ts";
 import { notificationChildThreadId, notificationSubagentId } from "../state/threadExecution.ts";
@@ -71,8 +72,11 @@ export function promachosTurnItemDisposition(
     case "approval_request":
     case "checkpoint":
     case "run_interrupt_request":
-    case "dynamic_tool":
       return "hide";
+    case "dynamic_tool":
+      return item.status === "completed" && statusLineFromToolItem(item) !== undefined
+        ? "notice"
+        : "hide";
     default: {
       const exhaustive: never = item;
       return exhaustive;
@@ -91,6 +95,21 @@ export function cleanPromachosNoticeLabel(raw: string): string {
     return rest ? `${title} · ${rest}` : title;
   }
   return formatSubagentDisplayTitle(collapsed);
+}
+
+function promachosNoticeToneForStatusKind(kind: StatusLineKind): PromachosNoticeTone {
+  switch (kind) {
+    case "done":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "needs_you":
+      return "warning";
+    case "started":
+      return "running";
+    case "changed":
+      return "neutral";
+  }
 }
 
 /** Builds structured notice presentation and optional child-thread target for a notice turn item. */
@@ -181,6 +200,19 @@ export function promachosNoticeForTurnItem(
       const label = cleanPromachosNoticeLabel(item.title || fallbackLabel || "");
       if (!label) return null;
       return { label, tone: "neutral" };
+    }
+    case "dynamic_tool": {
+      if (item.status !== "completed") return null;
+      const statusLine = statusLineFromToolItem(item);
+      if (statusLine === undefined) return null;
+      const label = statusLine.text.replace(/\s+/gu, " ").trim();
+      if (!label) return null;
+      const tone = promachosNoticeToneForStatusKind(statusLine.kind);
+      const target: PromachosNoticeTarget | undefined =
+        statusLine.job?.kind === "delegated_task"
+          ? { subagentId: NodeId.make(statusLine.job.id) }
+          : undefined;
+      return target === undefined ? { label, tone } : { label, tone, target };
     }
     default: {
       const label = cleanPromachosNoticeLabel(fallbackLabel || "");

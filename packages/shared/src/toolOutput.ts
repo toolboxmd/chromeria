@@ -26,6 +26,40 @@ import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
 export const SEND_TO_USER_TOOL_NAME = "send_to_user";
 // 4,000 UTF-16 units stay inside MAX_PARSED_BYTES even as 3-byte characters.
 export const SEND_TO_USER_MAX_LENGTH = 4_000;
+export const SEND_TO_USER_STATUS_MAX_LENGTH = 140;
+// Single round-trip bound shared by send_to_user validation and compaction: stays well under
+// MAX_PARSED_BYTES (16 KiB) even with 3-byte UTF-8 characters and JSON escaping. Longer ids
+// (for example a 256-char multibyte clientRequestId paired with a long legacy thread id) are
+// rejected before acknowledgment so the caller can post the status without `job`.
+export const SEND_TO_USER_STATUS_JOB_MAX_LENGTH = 4_096;
+
+export const SEND_TO_USER_STATUS_KINDS = [
+  "started",
+  "needs_you",
+  "failed",
+  "done",
+  "changed",
+] as const;
+export type StatusLineKind = (typeof SEND_TO_USER_STATUS_KINDS)[number];
+
+export const STATUS_LINE_JOB_KINDS = [
+  "delegated_task",
+  "run_group",
+  "pull_request",
+  "scheduled_task",
+] as const;
+export type StatusLineJobKind = (typeof STATUS_LINE_JOB_KINDS)[number];
+
+export interface StatusLineJob {
+  readonly kind: StatusLineJobKind;
+  readonly id: string;
+}
+
+export interface StatusLine {
+  readonly kind: StatusLineKind;
+  readonly text: string;
+  readonly job?: StatusLineJob;
+}
 
 const MAX_PARSED_BYTES = 16_384;
 const MAX_METADATA_BYTES = 8_192;
@@ -80,6 +114,7 @@ interface CompactToolOutput {
   guides?: Array<{ outcome: "started" | "running" | "failed" }>;
   checks?: Array<{ rerun: boolean }>;
   sentMessage?: string;
+  statusLine?: StatusLine;
 }
 
 function readResult(value: unknown, budget: ResultReadBudget, depth = 0): ResultEnvelope {
@@ -148,6 +183,47 @@ function boundedId(value: unknown): string | undefined {
     return undefined;
   }
   return Array.from(value).join("");
+}
+
+function isStatusLineKind(value: unknown): value is StatusLineKind {
+  return (
+    typeof value === "string" &&
+    (SEND_TO_USER_STATUS_KINDS as ReadonlyArray<string>).includes(value)
+  );
+}
+
+function isStatusLineJobKind(value: unknown): value is StatusLineJobKind {
+  return (
+    typeof value === "string" && (STATUS_LINE_JOB_KINDS as ReadonlyArray<string>).includes(value)
+  );
+}
+
+function readStatusLineJob(value: unknown): StatusLineJob | undefined {
+  if (!Predicate.isObject(value) || !isStatusLineJobKind(value.kind)) return undefined;
+  if (
+    typeof value.id !== "string" ||
+    value.id.length > SEND_TO_USER_STATUS_JOB_MAX_LENGTH ||
+    value.id.trim() === ""
+  ) {
+    return undefined;
+  }
+  return { kind: value.kind, id: Array.from(value.id).join("") };
+}
+
+function readStatusLine(value: unknown): StatusLine | undefined {
+  if (!Predicate.isObject(value) || !isStatusLineKind(value.kind)) return undefined;
+  if (
+    typeof value.text !== "string" ||
+    value.text.trim() === "" ||
+    value.text.length > SEND_TO_USER_STATUS_MAX_LENGTH
+  ) {
+    return undefined;
+  }
+  if (value.job === undefined) {
+    return { kind: value.kind, text: value.text };
+  }
+  const job = readStatusLineJob(value.job);
+  return job === undefined ? undefined : { kind: value.kind, text: value.text, job };
 }
 
 // All or nothing: a partial list would make the summary report wrong counts.
@@ -239,10 +315,12 @@ export function compactDynamicToolOutput(
   value: unknown,
   toolName?: string | null,
 ): CompactToolOutput | undefined {
-  const readsThread = resolveT3McpToolId(toolName) === "t3_thread_read";
+  const resolvedTool = resolveT3McpToolId(toolName);
+  const readsThread = resolvedTool === "t3_thread_read";
+  const isSendToUser = resolvedTool === SEND_TO_USER_TOOL_NAME;
   const budget: ResultReadBudget = {
-    // Thread-read pages can exceed the generic envelope budget before JSON escaping.
-    remainingBytes: readsThread ? 128 * 1024 : MAX_PARSED_BYTES,
+    // Thread-read pages and send_to_user status lines with long schedule ids can exceed the generic envelope budget.
+    remainingBytes: readsThread || isSendToUser ? 128 * 1024 : MAX_PARSED_BYTES,
     remainingNodes: MAX_ENVELOPE_NODES,
     exceeded: false,
   };
@@ -283,6 +361,10 @@ export function compactDynamicToolOutput(
       data.sentMessage.length <= SEND_TO_USER_MAX_LENGTH
     ) {
       output.sentMessage = data.sentMessage;
+    }
+    if (toolName == null || isSendToUser) {
+      const statusLine = readStatusLine(data.statusLine);
+      if (statusLine !== undefined) output.statusLine = statusLine;
     }
     const htmlRender = readHtmlRenderReference(data.htmlRender);
     if (htmlRender !== undefined) output.htmlRender = htmlRender;
@@ -330,9 +412,10 @@ export function compactDynamicToolOutput(
       }
     }
   }
-  // `sentMessage` has its own SEND_TO_USER_MAX_LENGTH bound; the rest is metadata.
+  // `sentMessage` and `statusLine` carry their own length bounds; the rest is metadata.
   const oversized = () =>
-    encoder.encode(JSON.stringify({ ...output, sentMessage: undefined })).byteLength >
+    encoder.encode(JSON.stringify({ ...output, sentMessage: undefined, statusLine: undefined }))
+      .byteLength >
     (output.resources === undefined ? MAX_METADATA_BYTES : MAX_RESOURCE_METADATA_BYTES);
   if (oversized()) {
     delete output.threads;
@@ -515,6 +598,18 @@ export function sentMessageFromToolItem(item: {
   }
   const output = compactDynamicToolOutput(item.output);
   return output?.isError ? undefined : output?.sentMessage;
+}
+
+/** The status line `send_to_user` posted with `status`, shown as one quiet line in Promachos mode. */
+export function statusLineFromToolItem(item: {
+  readonly toolName: string | null | undefined;
+  readonly output?: unknown;
+}): StatusLine | undefined {
+  if (resolveT3McpToolId(item.toolName) !== SEND_TO_USER_TOOL_NAME) {
+    return undefined;
+  }
+  const output = compactDynamicToolOutput(item.output, SEND_TO_USER_TOOL_NAME);
+  return output?.isError ? undefined : output?.statusLine;
 }
 
 /** The thread-owned file `preview_recording_stop` stored for the agent. */
