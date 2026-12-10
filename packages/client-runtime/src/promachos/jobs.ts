@@ -306,7 +306,7 @@ export function promachosFailureLines(
 }
 
 /** The red line's text. */
-export function promachosFailureLabel(line: PromachosFailureLine, resolve: M = mFallback): string {
+function promachosFailureLabel(line: PromachosFailureLine, resolve: M = mFallback): string {
   return resolve(msg`${{ title: line.title }} failed`);
 }
 

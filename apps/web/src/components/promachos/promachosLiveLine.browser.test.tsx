@@ -159,7 +159,7 @@ function syntheticThread() {
       reason: "Needed to publish the notes",
       secretStatus: "pending" as const,
     },
-  ] as ReadonlyArray<OrchestrationV2TurnItem>;
+  ] as unknown as ReadonlyArray<OrchestrationV2TurnItem>;
   const projection = {
     subagents,
     turnItems,
