@@ -13,11 +13,14 @@ import { ThreadSwipeable } from "../home/thread-swipe-actions";
 import type { useThreadListActions } from "../home/useThreadListActions";
 import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
 import { CustomSnoozeSheet } from "../threads/CustomSnoozeSheet";
-import { promachosConversationSwipeResetKey, promachosConversationSwipes } from "./promachosSwipe";
+import {
+  promachosConversationSwipeResetKey,
+  promachosConversationSwipes,
+  resolvePromachosSwipeSides,
+} from "./promachosSwipe";
 import {
   resolveThreadListV2SnoozeMenuSelection,
   resolveThreadListV2SnoozePresets,
-  resolveThreadListV2SwipeActions,
 } from "../threads/threadListV2";
 
 /**
@@ -47,23 +50,20 @@ export function PromachosConversationSwipe(props: {
   if (!promachosConversationSwipes(props)) return props.children;
 
   const now = new Date(props.nowMs).toISOString();
-  const swipe = resolveThreadListV2SwipeActions({
-    variant: props.group === "settled" ? "slim" : "card",
-    settlementSupported: true,
-    snoozeSupported: true,
+  const swipe = resolvePromachosSwipeSides({
+    group: props.group,
     snoozable: canSnooze(thread, { now }),
-    snoozed: props.group === "snoozed",
   });
   const title = thread.title;
   const primaryAction =
-    swipe.primary === "unsnooze"
+    swipe.right === "unsnooze"
       ? {
           accessibilityLabel: gt`Wake ${{ title }} now`,
           icon: "clock" as const,
           label: gt({ context: "verb, thread action" })`Wake`,
           onPress: () => void actions.unsnoozeThread(thread),
         }
-      : swipe.primary === "unsettle"
+      : swipe.right === "unsettle"
         ? {
             accessibilityLabel: gt`Un-settle ${{ title }}`,
             icon: "arrow.uturn.backward" as const,
@@ -77,7 +77,7 @@ export function PromachosConversationSwipe(props: {
             onPress: () => void actions.settleThread(thread),
           };
   const presets = resolveThreadListV2SnoozePresets(
-    { secondary: swipe.secondary, now, presets: props.snoozePresets },
+    { secondary: swipe.left, now, presets: props.snoozePresets },
     m,
   );
   const snoozeMenu: MenuAction[] = [
@@ -89,7 +89,7 @@ export function PromachosConversationSwipe(props: {
     { id: "snooze:custom", title: gt({ context: "custom snooze time" })`Custom…` },
   ];
   const snoozeAction =
-    swipe.secondary === "snooze"
+    swipe.left === "snooze"
       ? {
           accessibilityLabel: gt`Choose when to snooze ${{ title }}`,
           icon: "clock" as const,

@@ -4,6 +4,7 @@ import { DEFAULT_THREAD_ROW_PERMISSIONS } from "../../state/thread-row-permissio
 import {
   promachosConversationSwipeResetKey,
   promachosConversationSwipes,
+  resolvePromachosSwipeSides,
   shouldResetPromachosSwipesOnFocusChange,
 } from "./promachosSwipe";
 
@@ -59,5 +60,32 @@ describe("shouldResetPromachosSwipesOnFocusChange", () => {
     expect(shouldResetPromachosSwipesOnFocusChange(false, true)).toBe(true);
     expect(shouldResetPromachosSwipesOnFocusChange(true, true)).toBe(false);
     expect(shouldResetPromachosSwipesOnFocusChange(false, false)).toBe(false);
+  });
+});
+
+describe("resolvePromachosSwipeSides", () => {
+  it.each([
+    {
+      name: "active snoozable row maps right swipe to Snooze and left swipe to Settle",
+      input: { group: "active" as const, snoozable: true },
+      expected: { left: "snooze", right: "settle" },
+    },
+    {
+      name: "active non-snoozable row (e.g. pending approval) drops left tray and keeps Settle on right",
+      input: { group: "active" as const, snoozable: false },
+      expected: { left: null, right: "settle" },
+    },
+    {
+      name: "snoozed row drops left tray and maps left swipe to Wake",
+      input: { group: "snoozed" as const, snoozable: false },
+      expected: { left: null, right: "unsnooze" },
+    },
+    {
+      name: "settled row drops left tray and maps left swipe to Un-settle",
+      input: { group: "settled" as const, snoozable: false },
+      expected: { left: null, right: "unsettle" },
+    },
+  ])("$name", ({ input, expected }) => {
+    expect(resolvePromachosSwipeSides(input)).toEqual(expected);
   });
 });

@@ -27,6 +27,7 @@ import type {
 } from "react-native";
 import { Platform, Pressable, View, useWindowDimensions } from "react-native";
 import ReanimatedSwipeable, {
+  SwipeDirection,
   type SwipeableMethods,
 } from "react-native-gesture-handler/ReanimatedSwipeable";
 import Animated, {
@@ -50,6 +51,10 @@ import { setListScrolling } from "../../lib/list-scroll-activity";
 import { useScaledTextRole } from "../settings/appearance/useScaledTextRole";
 import { SwipeRowActivationContext, type SwipeRowActivation } from "./swipe-row-activation";
 import { registerThreadDismissal } from "./thread-dismissal";
+import {
+  shouldResetSwipeRowOnActionChange,
+  type SwipeOpenSide,
+} from "./thread-swipe-actions.logic";
 
 const ACTION_ITEM_WIDTH = 58;
 const ACTION_CIRCLE_SIZE = 36;
@@ -330,13 +335,16 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
   const dismissalRef = useRef<{ finished: Promise<void>; restore: () => void } | null>(null);
   const pendingDismissRef = useRef<{ id: number; resolve: () => void } | null>(null);
   const dismissalIdRef = useRef(0);
-  const activeTranslationRef = useRef<SharedValue<number> | null>(null);
+  const leftTranslationRef = useRef<SharedValue<number> | null>(null);
+  const rightTranslationRef = useRef<SharedValue<number> | null>(null);
   const content = useMemo(
     () => ({ resetKey: props.resetKey, threadKey: props.threadKey }),
     [props.resetKey, props.threadKey],
   );
   const contentRef = useRef(content);
   const [actionsFor, setActionsFor] = useState<typeof content | null>(null);
+  const [openSide, setOpenSide] = useState<SwipeOpenSide>(null);
+  const prevHasSecondaryActionRef = useRef(hasSecondaryAction);
   const [isDismissing, setIsDismissing] = useState(false);
   const [collapsedInList, setCollapsedInList] = useState(false);
   const dismissing = useSharedValue(false);
@@ -354,6 +362,7 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
     if (!mountedRef.current) return;
     dismissalRef.current = null;
     setActionsFor(null);
+    setOpenSide(null);
     // RN-to-UI jobs run in order, so this also resets a queued dismissal.
     runOnUI((methods: SwipeableMethods | null) => {
       "worklet";
@@ -392,7 +401,8 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
       cancelAnimation(collapse);
       cancelAnimation(actionOpacity);
       cancelAnimation(fallbackTranslation);
-      if (activeTranslationRef.current) cancelAnimation(activeTranslationRef.current);
+      if (leftTranslationRef.current) cancelAnimation(leftTranslationRef.current);
+      if (rightTranslationRef.current) cancelAnimation(rightTranslationRef.current);
       finishDismiss();
     };
   }, [actionOpacity, collapse, fallbackTranslation, finishDismiss]);
@@ -464,7 +474,10 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
             });
             setIsDismissing(true);
             if (swipeableRef.current) onSwipeableClose?.(swipeableRef.current);
-            runOnUI(dismiss)(activeTranslationRef.current ?? fallbackTranslation, id);
+            runOnUI(dismiss)(
+              rightTranslationRef.current ?? leftTranslationRef.current ?? fallbackTranslation,
+              id,
+            );
             const dismissal = {
               finished,
               restore: () => {
@@ -518,14 +531,42 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
     [content],
   );
   const { dormant, onSwipeableWillOpen, backgroundColor, containerStyle } = props;
-  const handleWillOpen = useCallback(() => {
-    if (!dormant && !dismissalRef.current && swipeableRef.current) {
-      setActionsFor(content);
-      onSwipeableWillOpen?.(swipeableRef.current);
+  const { leftAction, secondaryAction, threadTitle } = props;
+  const hasLeftAction = leftAction != null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- closes the open swipeable when its exposed tray loses an action or swiping becomes disabled
+  useLayoutEffect(() => {
+    const prevHasSecondaryAction = prevHasSecondaryActionRef.current;
+    prevHasSecondaryActionRef.current = hasSecondaryAction;
+    if (
+      dismissalRef.current === null &&
+      shouldResetSwipeRowOnActionChange({
+        openSide,
+        hasLeftAction,
+        prevHasSecondaryAction,
+        hasSecondaryAction,
+        enabled: props.enabled !== false,
+      })
+    ) {
+      restoreRow();
     }
-  }, [content, dormant, onSwipeableWillOpen]);
+  }, [hasLeftAction, hasSecondaryAction, openSide, props.enabled, restoreRow]);
+  const handleWillOpen = useCallback(
+    (direction: SwipeDirection) => {
+      if (!dormant && !dismissalRef.current && swipeableRef.current) {
+        const side: SwipeOpenSide = direction === SwipeDirection.RIGHT ? "left" : "right";
+        if (side === "left" && !hasLeftAction) return;
+        setActionsFor(content);
+        setOpenSide(side);
+        onSwipeableWillOpen?.(swipeableRef.current);
+      }
+    },
+    [content, dormant, hasLeftAction, onSwipeableWillOpen],
+  );
   const handleSwipeableClose = useCallback(() => {
-    if (!dismissalRef.current) setActionsFor(null);
+    if (!dismissalRef.current) {
+      setActionsFor(null);
+      setOpenSide(null);
+    }
     if (swipeableRef.current) onSwipeableClose?.(swipeableRef.current);
   }, [onSwipeableClose]);
   const { fontScale } = useWindowDimensions();
@@ -547,8 +588,6 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
   const compactActions =
     props.compactActions === true ||
     (measuredRowHeight > 0 && measuredRowHeight < fullActionsHeight);
-  const { leftAction, secondaryAction, threadTitle } = props;
-  const hasLeftAction = leftAction != null;
   const leftActionSlotStyle = useMemo(
     () => ({ width: ACTION_ITEM_WIDTH, height: "100%" as const }),
     [],
@@ -574,7 +613,7 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
         {actionsFor === content && (
           <SwipeActionSlot
             actionOpacity={actionOpacity}
-            activeTranslationRef={activeTranslationRef}
+            activeTranslationRef={leftTranslationRef}
             translation={translation}
           >
             <View
@@ -620,7 +659,7 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
         {actionsFor === content && (
           <SwipeActionSlot
             actionOpacity={actionOpacity}
-            activeTranslationRef={activeTranslationRef}
+            activeTranslationRef={rightTranslationRef}
             translation={translation}
           >
             <ThreadSwipeActions
