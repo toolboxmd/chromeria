@@ -4166,4 +4166,75 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         }),
       ),
   );
+
+  it.live(
+    "fails closed on symlink .gitignore in deinitialized submodules and still wakes on truncated ignored-file listings",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const {
+            service,
+            fs,
+            repo,
+            worktree,
+            submodule,
+            command,
+            setThreads,
+            dispatchedCommands,
+          } = yield* submoduleCleanupFixture();
+
+          // 1) Committed .gitignore is a symlink pointing to "build"; must NOT treat "build" as
+          //    an ignore rule and must keep untracked module/build/design.md.
+          yield* fs.remove(`${submodule}/.gitignore`);
+          yield* fs.symlink("build", `${submodule}/.gitignore`);
+          yield* command(submodule, ["add", ".gitignore"]);
+          yield* command(submodule, ["commit", "-m", "symlink gitignore"]);
+          yield* command(submodule, ["push", "origin", "HEAD:submodule-symlink"]);
+          yield* command(worktree, ["commit", "-am", "bump symlink submodule"]);
+          yield* command(worktree, ["submodule", "deinit", "module"]);
+          yield* fs.makeDirectory(`${submodule}/build`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/build/design.md`, "preserve me\n");
+
+          // 2) Second worktree with > 64 KiB of ignored .draft filenames so ls-files truncates.
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          const hugeIgnoredWorktree = `${worktree}-huge-ignored`;
+          yield* command(repo, [
+            "worktree",
+            "add",
+            "-b",
+            "huge-ignored",
+            hugeIgnoredWorktree,
+            "main",
+          ]);
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "*.draft\n");
+          const pad = "x".repeat(120);
+          for (let i = 0; i < 600; i++) {
+            yield* fs.writeFileString(`${hugeIgnoredWorktree}/${pad}-${i}.draft`, "draft\n");
+          }
+
+          setThreads([
+            shell({ branch: "feature", worktreePath: worktree }),
+            shell({
+              id: ThreadId.make("t-huge-ignored"),
+              branch: "huge-ignored",
+              worktreePath: hugeIgnoredWorktree,
+            }),
+          ]);
+
+          const report = yield* service.runNow;
+          expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+            outcome: "kept",
+          });
+          expect(yield* fs.readFileString(`${submodule}/build/design.md`)).toBe("preserve me\n");
+
+          const hugeEntry = report.entries.find((entry) => entry.path === hugeIgnoredWorktree);
+          expect(hugeEntry?.outcome).toBe("kept");
+          expect(hugeEntry?.reason).toContain(".draft");
+          const hugeWakes = dispatchedCommands.filter(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "t-huge-ignored",
+          );
+          expect(hugeWakes).toHaveLength(1);
+        }),
+      ),
+  );
 });

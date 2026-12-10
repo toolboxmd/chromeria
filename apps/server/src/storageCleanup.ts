@@ -1087,30 +1087,33 @@ const make = Effect.gen(function* () {
       });
       if (ignored.stdoutTruncated) {
         complete = false;
-      } else {
-        const patterns = compileRegenerablePatterns(rules.regenerableIgnoredPaths);
-        const seenIgnored = new Set<string>();
-        const matchEntry = (entry: string) =>
-          pathPrefix !== "" ? `${pathPrefix}/${entry}` : entry;
-        for (const entry of ignored.stdout.split("\0")) {
-          if (entry === "") continue;
-          const matchPath = matchEntry(entry);
-          if (matchesCompiledRegenerablePath(matchPath, patterns)) continue;
-          if (entry.endsWith("/") && mayContainRegenerableChild(matchPath, patterns)) {
-            const pruned = yield* inspectIgnoredDirectoryPruned(cwd, entry, patterns, pathPrefix);
-            if (!pruned.complete) complete = false;
-            for (const item of pruned.paths) {
-              if (!seenIgnored.has(item)) {
-                seenIgnored.add(item);
-                ignoredPaths.push(item);
-              }
+      }
+      const patterns = compileRegenerablePatterns(rules.regenerableIgnoredPaths);
+      const seenIgnored = new Set<string>();
+      const matchEntry = (entry: string) => (pathPrefix !== "" ? `${pathPrefix}/${entry}` : entry);
+      const rawEntries = ignored.stdout.split("\0");
+      // Drop the trailing partial record when stdout was truncated mid-entry.
+      const entriesToParse = ignored.stdoutTruncated ? rawEntries.slice(0, -1) : rawEntries;
+      for (const entry of entriesToParse) {
+        if (entry === "") continue;
+        const matchPath = matchEntry(entry);
+        if (matchesCompiledRegenerablePath(matchPath, patterns)) continue;
+        if (entry.endsWith("/") && mayContainRegenerableChild(matchPath, patterns)) {
+          const pruned = yield* inspectIgnoredDirectoryPruned(cwd, entry, patterns, pathPrefix);
+          if (!pruned.complete) complete = false;
+          for (const item of pruned.paths) {
+            if (!seenIgnored.has(item)) {
+              seenIgnored.add(item);
+              ignoredPaths.push(item);
             }
-            continue;
           }
-          if (!seenIgnored.has(entry)) {
-            seenIgnored.add(entry);
-            ignoredPaths.push(entry);
-          }
+          if (ignored.stdoutTruncated && ignoredPaths.length >= 25) break;
+          continue;
+        }
+        if (!seenIgnored.has(entry)) {
+          seenIgnored.add(entry);
+          ignoredPaths.push(entry);
+          if (ignored.stdoutTruncated && ignoredPaths.length >= 25) break;
         }
       }
     }
@@ -1268,6 +1271,7 @@ const make = Effect.gen(function* () {
           subRoot: string;
           target: string;
           storedGitDir: string | null;
+          gitlinkSha: string;
         }> = [];
         for (const repository of [root, ...paths]) {
           const index = yield* inspect(
@@ -1279,7 +1283,10 @@ const make = Effect.gen(function* () {
           const parentGitDir = repoGitDirs.get(repository) ?? null;
           for (const entry of index.stdout.split("\0")) {
             if (!entry.startsWith("160000 ")) continue;
-            const relEntry = entry.slice(entry.indexOf("\t") + 1);
+            const tabIdx = entry.indexOf("\t");
+            if (tabIdx === -1) continue;
+            const gitlinkSha = entry.slice(7, entry.indexOf(" ", 7));
+            const relEntry = entry.slice(tabIdx + 1);
             if (repository === root && nestedCheckouts?.has(relEntry)) continue;
             const submodule = path.resolve(repository, relEntry);
             if (!inside(root, submodule))
@@ -1291,7 +1298,7 @@ const make = Effect.gen(function* () {
                 candidateGitDir !== null && (yield* fs.exists(path.join(candidateGitDir, "HEAD")))
                   ? candidateGitDir
                   : null;
-              unchecked.push({ subRoot: submodule, target: submodule, storedGitDir });
+              unchecked.push({ subRoot: submodule, target: submodule, storedGitDir, gitlinkSha });
             }
           }
         }
@@ -1310,14 +1317,22 @@ const make = Effect.gen(function* () {
               readonly workTree: string;
             }
             const ignoreContexts = new Map<string, StoredSubmoduleIgnoreContext | null>();
-            const loadIgnoreContext = Effect.fnUntraced(function* (storedGitDir: string) {
-              const cached = ignoreContexts.get(storedGitDir);
+            const loadIgnoreContext = Effect.fnUntraced(function* (
+              storedGitDir: string,
+              gitlinkSha: string,
+            ) {
+              const cacheKey = `${storedGitDir}\0${gitlinkSha}`;
+              const cached = ignoreContexts.get(cacheKey);
               if (cached !== undefined) return cached;
+              if (!/^[0-9a-f]{40,64}$/i.test(gitlinkSha)) {
+                ignoreContexts.set(cacheKey, null);
+                return null;
+              }
               const tree = yield* git
                 .execute({
                   operation: "StorageCleanup.submoduleHeadTree",
                   cwd: root,
-                  args: ["--git-dir", storedGitDir, "ls-tree", "-r", "--name-only", "-z", "HEAD"],
+                  args: ["--git-dir", storedGitDir, "ls-tree", "-r", "-z", gitlinkSha],
                   allowNonZeroExit: true,
                   maxOutputBytes: 16 * 1024 * 1024,
                 })
@@ -1329,14 +1344,21 @@ const make = Effect.gen(function* () {
                   })),
                 );
               if (tree.exitCode !== 0 || tree.stdoutTruncated) {
-                ignoreContexts.set(storedGitDir, null);
+                ignoreContexts.set(cacheKey, null);
                 return null;
               }
               const trackedFiles = new Set<string>();
               const trackedDirPrefixes = new Set<string>();
               const gitignorePaths: string[] = [];
-              for (const raw of tree.stdout.split("\0")) {
-                if (raw === "") continue;
+              for (const line of tree.stdout.split("\0")) {
+                if (line === "") continue;
+                const tab = line.indexOf("\t");
+                if (tab === -1) {
+                  ignoreContexts.set(cacheKey, null);
+                  return null;
+                }
+                const mode = line.slice(0, line.indexOf(" "));
+                const raw = line.slice(tab + 1);
                 trackedFiles.add(raw);
                 let slash = raw.indexOf("/");
                 while (slash !== -1) {
@@ -1344,12 +1366,17 @@ const make = Effect.gen(function* () {
                   slash = raw.indexOf("/", slash + 1);
                 }
                 if (raw === ".gitignore" || raw.endsWith("/.gitignore")) {
+                  // Never materialize a symlink .gitignore target as literal ignore rules.
+                  if (mode !== "100644" && mode !== "100755") {
+                    ignoreContexts.set(cacheKey, null);
+                    return null;
+                  }
                   gitignorePaths.push(raw);
                 }
               }
-              // Materialize only HEAD's .gitignore files in a temp worktree so Git evaluates
-              // .gitignore > info/exclude > global excludes in exact native precedence without
-              // touching the user's worktree.
+              // Materialize only the gitlink commit's regular .gitignore files in a temp worktree
+              // so Git evaluates .gitignore > info/exclude > global excludes in exact native
+              // precedence without touching the user's worktree.
               const tempWorkTree = yield* fs.makeTempDirectoryScoped({
                 prefix: "cleanup-sm-ignore-",
               });
@@ -1358,7 +1385,7 @@ const make = Effect.gen(function* () {
                   .execute({
                     operation: "StorageCleanup.submoduleHeadGitignore",
                     cwd: root,
-                    args: ["--git-dir", storedGitDir, "show", `HEAD:${ignorePath}`],
+                    args: ["--git-dir", storedGitDir, "show", `${gitlinkSha}:${ignorePath}`],
                     allowNonZeroExit: true,
                     maxOutputBytes: 256 * 1024,
                   })
@@ -1370,12 +1397,12 @@ const make = Effect.gen(function* () {
                     })),
                   );
                 if (shown.exitCode !== 0 || shown.stdoutTruncated) {
-                  ignoreContexts.set(storedGitDir, null);
+                  ignoreContexts.set(cacheKey, null);
                   return null;
                 }
                 const dest = path.join(tempWorkTree, ignorePath);
                 if (!inside(tempWorkTree, dest)) {
-                  ignoreContexts.set(storedGitDir, null);
+                  ignoreContexts.set(cacheKey, null);
                   return null;
                 }
                 yield* fs.makeDirectory(path.dirname(dest), { recursive: true });
@@ -1386,15 +1413,16 @@ const make = Effect.gen(function* () {
                 trackedDirPrefixes,
                 workTree: tempWorkTree,
               };
-              ignoreContexts.set(storedGitDir, ctx);
+              ignoreContexts.set(cacheKey, ctx);
               return ctx;
             });
             const isIgnoredInStoredSubmodule = Effect.fnUntraced(function* (
               storedGitDir: string | null,
+              gitlinkSha: string,
               relInSub: string,
             ) {
               if (storedGitDir === null) return false;
-              const ctx = yield* loadIgnoreContext(storedGitDir);
+              const ctx = yield* loadIgnoreContext(storedGitDir, gitlinkSha);
               if (ctx === null) return false;
               const cleanRel = relInSub.replace(/\/+$/, "");
               if (ctx.trackedFiles.has(cleanRel)) return false;
@@ -1420,7 +1448,7 @@ const make = Effect.gen(function* () {
             });
             while (unchecked.length > 0) {
               if (inspected > 10_000) return true;
-              const { subRoot, target, storedGitDir } = unchecked.pop()!;
+              const { subRoot, target, storedGitDir, gitlinkSha } = unchecked.pop()!;
               const relInSub = path.relative(subRoot, target).split(path.sep).join("/");
               const relFromRoot = path.relative(root, target).split(path.sep).join("/");
               const isDir =
@@ -1431,7 +1459,7 @@ const make = Effect.gen(function* () {
                   compiledRegenerable !== null &&
                   relInSub !== "" &&
                   matchesCompiledRegenerablePath(relFromRoot, compiledRegenerable) &&
-                  (yield* isIgnoredInStoredSubmodule(storedGitDir, relInSub))
+                  (yield* isIgnoredInStoredSubmodule(storedGitDir, gitlinkSha, relInSub))
                 ) {
                   continue;
                 }
@@ -1443,7 +1471,7 @@ const make = Effect.gen(function* () {
                 if (
                   compiledRegenerable !== null
                     ? matchesCompiledRegenerablePath(`${relFromRoot}/`, compiledRegenerable) &&
-                      (yield* isIgnoredInStoredSubmodule(storedGitDir, `${relInSub}/`))
+                      (yield* isIgnoredInStoredSubmodule(storedGitDir, gitlinkSha, `${relInSub}/`))
                     : path.basename(target) === "node_modules"
                 ) {
                   continue;
@@ -1452,7 +1480,12 @@ const make = Effect.gen(function* () {
               const names = yield* fs.readDirectory(target);
               inspected += names.length;
               for (const name of names)
-                unchecked.push({ subRoot, target: path.join(target, name), storedGitDir });
+                unchecked.push({
+                  subRoot,
+                  target: path.join(target, name),
+                  storedGitDir,
+                  gitlinkSha,
+                });
             }
             return false;
           }),
