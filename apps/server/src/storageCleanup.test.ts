@@ -4082,4 +4082,88 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         }),
       ),
   );
+
+  it.effect(
+    "respects .gitignore precedence and tracked files in deinitialized submodules, and still sends Wake #1 for deeply nested ignored drafts",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-07-10T12:00:00.000Z"));
+          const {
+            service,
+            fs,
+            repo,
+            worktree,
+            submodule,
+            command,
+            setThreads,
+            dispatchedCommands,
+          } = yield* submoduleCleanupFixture();
+
+          // 1) Committed .gitignore has !build/ while info/exclude has build/ (precedence test),
+          //    and build/tracked-design.md is force-tracked in HEAD (tracked-path test).
+          yield* fs.writeFileString(`${submodule}/.gitignore`, "!build/\n");
+          yield* fs.makeDirectory(`${submodule}/build`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/build/tracked-design.md`, "committed v1\n");
+          yield* command(submodule, ["add", "-f", ".gitignore", "build/tracked-design.md"]);
+          yield* command(submodule, ["commit", "-m", "add gitignore and tracked build file"]);
+          yield* command(submodule, ["push", "origin", "HEAD:submodule-r9"]);
+          yield* command(worktree, ["commit", "-am", "bump submodule"]);
+          const subGitDir = (yield* command(submodule, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
+          yield* fs.writeFileString(`${subGitDir}/info/exclude`, "build/\n");
+          yield* command(worktree, ["submodule", "deinit", "module"]);
+          yield* fs.makeDirectory(`${submodule}/build`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/build/design.md`, "untracked draft\n");
+          yield* fs.writeFileString(`${submodule}/build/tracked-design.md`, "local rewrite\n");
+
+          // 2) Second worktree with an ignored _work/ draft nested 18 levels deep.
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          const deepDraftWorktree = `${worktree}-deep-draft`;
+          yield* command(repo, ["worktree", "add", "-b", "deep-draft", deepDraftWorktree, "main"]);
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n");
+          const deepDir = `${deepDraftWorktree}/_work/${Array.from({ length: 18 }, (_, i) => `d${i}`).join("/")}`;
+          yield* fs.makeDirectory(deepDir, { recursive: true });
+          yield* fs.writeFileString(`${deepDir}/draft.md`, "deep draft\n");
+
+          setThreads([
+            shell({ branch: "feature", worktreePath: worktree }),
+            shell({
+              id: ThreadId.make("t-deep-draft"),
+              branch: "deep-draft",
+              worktreePath: deepDraftWorktree,
+            }),
+          ]);
+
+          const report = yield* service.runNow;
+          expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+            outcome: "kept",
+          });
+          expect(yield* fs.readFileString(`${submodule}/build/design.md`)).toBe(
+            "untracked draft\n",
+          );
+          expect(yield* fs.readFileString(`${submodule}/build/tracked-design.md`)).toBe(
+            "local rewrite\n",
+          );
+
+          // Owner of the 18-level-deep _work/ draft still receives Wake #1 naming _work/.
+          const deepWakes = () =>
+            dispatchedCommands.filter(
+              (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "t-deep-draft",
+            );
+          expect(deepWakes()).toHaveLength(1);
+          const firstDeepWake = deepWakes()[0];
+          if (firstDeepWake?.type === "message.dispatch") {
+            expect(firstDeepWake.text).toContain("_work/");
+          }
+
+          // Subsequent sweep after 24h does not blindly re-wake while inspection is incomplete.
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(deepWakes()).toHaveLength(1);
+        }),
+      ),
+  );
 });

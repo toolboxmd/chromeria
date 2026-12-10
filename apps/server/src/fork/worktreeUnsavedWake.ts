@@ -244,6 +244,7 @@ export interface HandleUnsavedWorktreeWakeInput {
   readonly threadId: ThreadId;
   readonly paths: ReadonlyArray<string>;
   readonly targets: ReadonlyArray<FingerprintEntry>;
+  readonly inspectionComplete?: boolean;
   readonly regenerableIgnoredPaths?: ReadonlyArray<string>;
   readonly now: DateTime.Utc;
   readonly verifyIdleForDispatch: Effect.Effect<Pick<
@@ -274,6 +275,7 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
     threadId,
     paths,
     targets,
+    inspectionComplete = true,
     regenerableIgnoredPaths,
     now,
     verifyIdleForDispatch,
@@ -282,16 +284,28 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
     ids,
   } = input;
   const fp = yield* computeUnsavedFilesFingerprint(targets, regenerableIgnoredPaths);
-  if (!fp.complete) {
-    return { outcome: "incomplete", dirty: false };
-  }
+  const fingerprintComplete = inspectionComplete && fp.complete;
   const nowMs = DateTime.toEpochMillis(now);
   const prior = state[worktreeKey];
 
-  if (prior !== undefined && prior.threadId === threadId && prior.fingerprint !== fp.fingerprint) {
+  if (!fingerprintComplete) {
+    // We cannot prove whether deeper files changed, so never re-wake or escalate blindly,
+    // but still send Wake #1 when the owner has never been notified yet.
+    if (prior !== undefined && prior.threadId === threadId) {
+      return { outcome: "incomplete", dirty: false };
+    }
+  }
+  const effectiveFingerprint = fingerprintComplete ? fp.fingerprint : "";
+
+  if (
+    fingerprintComplete &&
+    prior !== undefined &&
+    prior.threadId === threadId &&
+    prior.fingerprint !== effectiveFingerprint
+  ) {
     state[worktreeKey] = {
       threadId,
-      fingerprint: fp.fingerprint,
+      fingerprint: effectiveFingerprint,
       wakeCount: 0,
       lastWakeAtMs: nowMs,
       escalatedAtMs: null,
@@ -462,7 +476,7 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
   }
   const cycle = prior !== undefined && prior.threadId === threadId ? prior.cycle : 1;
   const nextWake = prior !== undefined && prior.threadId === threadId ? prior.wakeCount + 1 : 1;
-  const key = `storage-cleanup-unsaved-wake:${threadId}:c${cycle}:${nextWake}:${fp.fingerprint.slice(0, 12)}`;
+  const key = `storage-cleanup-unsaved-wake:${threadId}:c${cycle}:${nextWake}:${(effectiveFingerprint || fp.fingerprint).slice(0, 12)}`;
   const text = buildUnsavedWakeMessage(worktreePath, paths);
   const dispatched = yield* engine
     .dispatch({
@@ -498,7 +512,7 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
   }
   state[worktreeKey] = {
     threadId,
-    fingerprint: fp.fingerprint,
+    fingerprint: effectiveFingerprint,
     wakeCount: nextWake,
     lastWakeAtMs: nowMs,
     escalatedAtMs: null,

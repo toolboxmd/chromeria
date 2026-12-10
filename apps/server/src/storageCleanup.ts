@@ -1123,9 +1123,9 @@ const make = Effect.gen(function* () {
         ? `has uncommitted changes (${uncommittedPaths.length} ${uncommittedPaths.length === 1 ? "file" : "files"})`
         : hidden !== null
           ? hidden.reason
-          : !complete
-            ? "ignored files exceed the inspection limit"
-            : formatIgnoredFilesReason(ignoredPaths);
+          : ignoredPaths.length > 0
+            ? formatIgnoredFilesReason(ignoredPaths)
+            : "ignored files exceed the inspection limit";
     const reason =
       (uncommittedPaths.length > 0 || hidden !== null) && ignoredReason !== null
         ? `${baseReason} and ${ignoredReason.replace(/^has /, "")}`
@@ -1304,20 +1304,61 @@ const make = Effect.gen(function* () {
         let foundDeinitFile = false;
         const limitExceeded = yield* Effect.scoped(
           Effect.gen(function* () {
-            const excludesFiles = new Map<string, string | null>();
-            const isIgnoredInStoredSubmodule = Effect.fnUntraced(function* (
-              storedGitDir: string | null,
-              subRoot: string,
-              relInSub: string,
-            ) {
-              if (storedGitDir === null) return false;
-              let excludesFile = excludesFiles.get(storedGitDir);
-              if (excludesFile === undefined) {
-                const headIgnore = yield* git
+            interface StoredSubmoduleIgnoreContext {
+              readonly trackedFiles: ReadonlySet<string>;
+              readonly trackedDirPrefixes: ReadonlySet<string>;
+              readonly workTree: string;
+            }
+            const ignoreContexts = new Map<string, StoredSubmoduleIgnoreContext | null>();
+            const loadIgnoreContext = Effect.fnUntraced(function* (storedGitDir: string) {
+              const cached = ignoreContexts.get(storedGitDir);
+              if (cached !== undefined) return cached;
+              const tree = yield* git
+                .execute({
+                  operation: "StorageCleanup.submoduleHeadTree",
+                  cwd: root,
+                  args: ["--git-dir", storedGitDir, "ls-tree", "-r", "--name-only", "-z", "HEAD"],
+                  allowNonZeroExit: true,
+                  maxOutputBytes: 16 * 1024 * 1024,
+                })
+                .pipe(
+                  Effect.orElseSucceed(() => ({
+                    exitCode: 1,
+                    stdout: "",
+                    stdoutTruncated: true,
+                  })),
+                );
+              if (tree.exitCode !== 0 || tree.stdoutTruncated) {
+                ignoreContexts.set(storedGitDir, null);
+                return null;
+              }
+              const trackedFiles = new Set<string>();
+              const trackedDirPrefixes = new Set<string>();
+              const gitignorePaths: string[] = [];
+              for (const raw of tree.stdout.split("\0")) {
+                if (raw === "") continue;
+                trackedFiles.add(raw);
+                let slash = raw.indexOf("/");
+                while (slash !== -1) {
+                  trackedDirPrefixes.add(raw.slice(0, slash));
+                  slash = raw.indexOf("/", slash + 1);
+                }
+                if (raw === ".gitignore" || raw.endsWith("/.gitignore")) {
+                  gitignorePaths.push(raw);
+                }
+              }
+              // Materialize only HEAD's .gitignore files in a temp worktree so Git evaluates
+              // .gitignore > info/exclude > global excludes in exact native precedence without
+              // touching the user's worktree.
+              const tempWorkTree = yield* fs.makeTempDirectoryScoped({
+                prefix: "cleanup-sm-ignore-",
+              });
+              for (const ignorePath of gitignorePaths) {
+                const shown = yield* git
                   .execute({
                     operation: "StorageCleanup.submoduleHeadGitignore",
-                    cwd: subRoot,
-                    args: ["--git-dir", storedGitDir, "show", "HEAD:.gitignore"],
+                    cwd: root,
+                    args: ["--git-dir", storedGitDir, "show", `HEAD:${ignorePath}`],
                     allowNonZeroExit: true,
                     maxOutputBytes: 256 * 1024,
                   })
@@ -1328,25 +1369,45 @@ const make = Effect.gen(function* () {
                       stdoutTruncated: true,
                     })),
                   );
-                if (headIgnore.exitCode === 0 && !headIgnore.stdoutTruncated) {
-                  const tempFile = yield* fs.makeTempFileScoped({ prefix: "cleanup-sm-ignore-" });
-                  yield* fs.writeFileString(tempFile, headIgnore.stdout);
-                  excludesFile = tempFile;
-                } else {
-                  excludesFile = null;
+                if (shown.exitCode !== 0 || shown.stdoutTruncated) {
+                  ignoreContexts.set(storedGitDir, null);
+                  return null;
                 }
-                excludesFiles.set(storedGitDir, excludesFile);
+                const dest = path.join(tempWorkTree, ignorePath);
+                if (!inside(tempWorkTree, dest)) {
+                  ignoreContexts.set(storedGitDir, null);
+                  return null;
+                }
+                yield* fs.makeDirectory(path.dirname(dest), { recursive: true });
+                yield* fs.writeFileString(dest, shown.stdout);
               }
+              const ctx: StoredSubmoduleIgnoreContext = {
+                trackedFiles,
+                trackedDirPrefixes,
+                workTree: tempWorkTree,
+              };
+              ignoreContexts.set(storedGitDir, ctx);
+              return ctx;
+            });
+            const isIgnoredInStoredSubmodule = Effect.fnUntraced(function* (
+              storedGitDir: string | null,
+              relInSub: string,
+            ) {
+              if (storedGitDir === null) return false;
+              const ctx = yield* loadIgnoreContext(storedGitDir);
+              if (ctx === null) return false;
+              const cleanRel = relInSub.replace(/\/+$/, "");
+              if (ctx.trackedFiles.has(cleanRel)) return false;
+              if (relInSub.endsWith("/") && ctx.trackedDirPrefixes.has(cleanRel)) return false;
               const check = yield* git
                 .execute({
                   operation: "StorageCleanup.submoduleCheckIgnore",
-                  cwd: subRoot,
+                  cwd: ctx.workTree,
                   args: [
-                    ...(excludesFile !== null ? ["-c", `core.excludesFile=${excludesFile}`] : []),
                     "--git-dir",
                     storedGitDir,
                     "--work-tree",
-                    subRoot,
+                    ctx.workTree,
                     "check-ignore",
                     "--no-index",
                     "--",
@@ -1370,7 +1431,7 @@ const make = Effect.gen(function* () {
                   compiledRegenerable !== null &&
                   relInSub !== "" &&
                   matchesCompiledRegenerablePath(relFromRoot, compiledRegenerable) &&
-                  (yield* isIgnoredInStoredSubmodule(storedGitDir, subRoot, relInSub))
+                  (yield* isIgnoredInStoredSubmodule(storedGitDir, relInSub))
                 ) {
                   continue;
                 }
@@ -1382,7 +1443,7 @@ const make = Effect.gen(function* () {
                 if (
                   compiledRegenerable !== null
                     ? matchesCompiledRegenerablePath(`${relFromRoot}/`, compiledRegenerable) &&
-                      (yield* isIgnoredInStoredSubmodule(storedGitDir, subRoot, `${relInSub}/`))
+                      (yield* isIgnoredInStoredSubmodule(storedGitDir, `${relInSub}/`))
                     : path.basename(target) === "node_modules"
                 ) {
                   continue;
@@ -1894,7 +1955,7 @@ const make = Effect.gen(function* () {
         clearWake(input.worktreeKey);
         return;
       }
-      if (!input.complete || input.paths.length === 0) return;
+      if (input.paths.length === 0) return;
       const verifyIdleForDispatch = Effect.gen(function* () {
         const blocked = yield* input.checkBlocked;
         if (blocked !== null) return null;
@@ -1919,6 +1980,7 @@ const make = Effect.gen(function* () {
         threadId: input.thread.id,
         paths: input.paths,
         targets: input.targets,
+        inspectionComplete: input.complete,
         regenerableIgnoredPaths: resolveWorktreeCleanup(serverSettings, input.thread.projectId)
           .regenerableIgnoredPaths,
         now: DateTime.makeUnsafe(now),
