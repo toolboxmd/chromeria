@@ -1076,7 +1076,7 @@ const make = Effect.gen(function* () {
           "--no-empty-directory",
           "-z",
         ],
-        maxOutputBytes: 64 * 1024,
+        maxOutputBytes: 16 * 1024 * 1024,
         appendTruncationMarker: true,
       });
       if (ignored.stdoutTruncated) {
@@ -1355,7 +1355,7 @@ const make = Effect.gen(function* () {
                 }
                 const mode = line.slice(0, line.indexOf(" "));
                 const raw = line.slice(tab + 1);
-                const normalizedRaw = raw.toLowerCase();
+                const normalizedRaw = raw.normalize("NFC").toLowerCase();
                 trackedFiles.add(normalizedRaw);
                 let slash = normalizedRaw.indexOf("/");
                 while (slash !== -1) {
@@ -1421,7 +1421,7 @@ const make = Effect.gen(function* () {
               if (storedGitDir === null) return false;
               const ctx = yield* loadIgnoreContext(storedGitDir, gitlinkSha);
               if (ctx === null) return false;
-              const cleanRel = relInSub.replace(/\/+$/, "").toLowerCase();
+              const cleanRel = relInSub.replace(/\/+$/, "").normalize("NFC").toLowerCase();
               if (ctx.trackedFiles.has(cleanRel)) return false;
               if (relInSub.endsWith("/") && ctx.trackedDirPrefixes.has(cleanRel)) return false;
               const check = yield* git

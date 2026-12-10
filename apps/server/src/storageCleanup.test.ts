@@ -4195,7 +4195,8 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           yield* fs.makeDirectory(`${submodule}/build`, { recursive: true });
           yield* fs.writeFileString(`${submodule}/build/design.md`, "preserve me\n");
 
-          // 2) Second worktree with > 64 KiB of ignored .draft filenames so ls-files truncates.
+          // 2) Second worktree with > 64 KiB of ignored build/ dirs plus zz_drafts/result.md;
+          //    must remove regenerable-only builds and still find & wake for zz_drafts/.
           yield* command(repo, ["merge", "--ff-only", "feature"]);
           const hugeIgnoredWorktree = `${worktree}-huge-ignored`;
           yield* command(repo, [
@@ -4206,11 +4207,15 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
             hugeIgnoredWorktree,
             "main",
           ]);
-          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "*.draft\n");
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "build/\nzz_drafts/\n");
           const pad = "x".repeat(120);
           for (let i = 0; i < 600; i++) {
-            yield* fs.writeFileString(`${hugeIgnoredWorktree}/${pad}-${i}.draft`, "draft\n");
+            const dir = `${hugeIgnoredWorktree}/${pad}-${i}/build`;
+            yield* fs.makeDirectory(dir, { recursive: true });
+            yield* fs.writeFileString(`${dir}/out.js`, "ok\n");
           }
+          yield* fs.makeDirectory(`${hugeIgnoredWorktree}/zz_drafts`, { recursive: true });
+          yield* fs.writeFileString(`${hugeIgnoredWorktree}/zz_drafts/result.md`, "draft\n");
 
           setThreads([
             shell({ branch: "feature", worktreePath: worktree }),
@@ -4229,7 +4234,7 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
 
           const hugeEntry = report.entries.find((entry) => entry.path === hugeIgnoredWorktree);
           expect(hugeEntry?.outcome).toBe("kept");
-          expect(hugeEntry?.reason).toContain(".draft");
+          expect(hugeEntry?.reason).toContain("zz_drafts/");
           const hugeWakes = dispatchedCommands.filter(
             (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "t-huge-ignored",
           );
@@ -4254,21 +4259,25 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
             dispatchedCommands,
           } = yield* submoduleCleanupFixture();
 
-          // 1) Parent gitlink points to commit B (still ignores build/ while tracking Build/design.md,
-          //    and stops ignoring dist/), while stored submodule HEAD is rolled back to A (ignored both).
+          // 1) Parent gitlink points to commit B (still ignores build/ while tracking Build/design.md
+          //    and composed-Unicode build/café.md, and stops ignoring dist/), while stored submodule
+          //    HEAD is rolled back to A (ignored both).
           yield* fs.writeFileString(`${submodule}/.gitignore`, "build/\ndist/\n");
           yield* command(submodule, ["add", "-f", ".gitignore"]);
           yield* command(submodule, ["commit", "-m", "A ignores build and dist"]);
           const commitA = (yield* command(submodule, ["rev-parse", "HEAD"])).stdout.trim();
 
+          const composedCafe = "build/caf\u00e9.md";
+          const decomposedCafe = "build/cafe\u0301.md";
           yield* fs.writeFileString(`${submodule}/.gitignore`, "build/\n");
           yield* fs.makeDirectory(`${submodule}/Build`, { recursive: true });
           yield* fs.writeFileString(`${submodule}/Build/design.md`, "tracked v1\n");
-          yield* command(submodule, ["add", "-f", ".gitignore", "Build/design.md"]);
+          yield* fs.writeFileString(`${submodule}/${composedCafe}`, "tracked cafe v1\n");
+          yield* command(submodule, ["add", "-f", ".gitignore", "Build/design.md", composedCafe]);
           yield* command(submodule, [
             "commit",
             "-m",
-            "B stops ignoring dist and tracks Build/design.md",
+            "B stops ignoring dist and tracks Build/design.md and café.md",
           ]);
           yield* command(submodule, ["push", "origin", "HEAD:submodule-gitlink-ahead"]);
           yield* command(worktree, ["commit", "-am", "record B"]);
@@ -4276,6 +4285,7 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           yield* command(worktree, ["submodule", "deinit", "-f", "module"]);
           yield* fs.makeDirectory(`${submodule}/build`, { recursive: true });
           yield* fs.writeFileString(`${submodule}/build/design.md`, "local rewrite\n");
+          yield* fs.writeFileString(`${submodule}/${decomposedCafe}`, "local cafe rewrite\n");
           yield* fs.makeDirectory(`${submodule}/dist`, { recursive: true });
           yield* fs.writeFileString(`${submodule}/dist/untracked.txt`, "not ignored in B\n");
 
@@ -4314,6 +4324,9 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           expect(worktreeEntry?.reason).toContain("module/build/design.md");
           expect(worktreeEntry?.reason).toContain("module/dist/untracked.txt");
           expect(yield* fs.readFileString(`${submodule}/build/design.md`)).toBe("local rewrite\n");
+          expect(yield* fs.readFileString(`${submodule}/${decomposedCafe}`)).toBe(
+            "local cafe rewrite\n",
+          );
 
           const hugeStatusEntry = report.entries.find((entry) => entry.path === hugeStatusWorktree);
           expect(hugeStatusEntry?.outcome).toBe("kept");
