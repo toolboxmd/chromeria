@@ -32,6 +32,7 @@ interface AndroidMirrorStopSummary {
   readonly devicePids: ReadonlyArray<number>;
   readonly verified: boolean;
   readonly unconfirmedScids?: ReadonlyArray<string>;
+  readonly unconfirmedForwardScids?: ReadonlyArray<string>;
 }
 
 interface HostMirrorFilterOptions {
@@ -42,6 +43,7 @@ interface HostMirrorFilterOptions {
 interface StopAndroidMirrorOptions extends HostMirrorFilterOptions {
   readonly hostPlatform?: NodeJS.Platform;
   readonly knownScids?: ReadonlySet<string>;
+  readonly knownForwardScids?: ReadonlySet<string>;
 }
 
 interface HostProcessInspection {
@@ -224,6 +226,10 @@ const inspectHostScrcpyProcesses = (
         // A live hub owns this mirror and we cannot prove whether it belongs to our environment.
         excludedScids.add(scid);
         hasUnresolvedLiveHubs = true;
+        continue;
+      } else if (entry.ppid !== 1 && allListedPids.has(entry.ppid)) {
+        // Another live non-hub parent process owns this mirror; do not treat it as an orphan.
+        excludedScids.add(scid);
         continue;
       }
     }
@@ -420,11 +426,16 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
       options?.knownScids === undefined
         ? []
         : [...options.knownScids].map((scid) => scid.toLowerCase());
+    const carriedForwards =
+      options?.knownForwardScids === undefined
+        ? []
+        : [...options.knownForwardScids].map((scid) => scid.toLowerCase());
     return {
       hostPids: [],
       devicePids: [],
       verified: false,
       ...(carried.length > 0 ? { unconfirmedScids: carried } : {}),
+      ...(carriedForwards.length > 0 ? { unconfirmedForwardScids: carriedForwards } : {}),
     };
   }
 
@@ -455,6 +466,12 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
   const initialForwards = yield* listForwards();
   const forwardsVerified = initialForwards.ok;
   const hostForwardScids = new Set<string>();
+  if (options?.knownForwardScids !== undefined) {
+    for (const scid of options.knownForwardScids) {
+      const normalized = scid.toLowerCase();
+      if (!excludedScids.has(normalized)) hostForwardScids.add(normalized);
+    }
+  }
   if (initialForwards.ok) {
     for (const scid of initialForwards.scids) {
       if (!excludedScids.has(scid)) hostForwardScids.add(scid);
@@ -485,6 +502,10 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
       !initialDevice.ok && scids.size > 0
         ? [...scids].filter((scid) => !excludedScids.has(scid))
         : [];
+    const unconfirmedForwardScids =
+      !initialDevice.ok && hostForwardScids.size > 0
+        ? [...hostForwardScids].filter((scid) => !excludedScids.has(scid) && !scids.has(scid))
+        : [];
     if (initialDevice.ok && (options?.knownScids?.size ?? 0) > 0 && scids.size > 0) {
       const listedForwards = yield* run("adb", ["-s", serial, "forward", "--list"], {
         timeoutMs: COMMAND_TIMEOUT_MS,
@@ -506,6 +527,7 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
       devicePids: [],
       verified,
       ...(unconfirmedScids.length > 0 ? { unconfirmedScids } : {}),
+      ...(unconfirmedForwardScids.length > 0 ? { unconfirmedForwardScids } : {}),
     };
   }
 
@@ -641,12 +663,17 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
     !deviceFullyVerified && scids.size > 0
       ? [...scids].filter((scid) => !excludedScids.has(scid))
       : [];
+  const unconfirmedForwardScids =
+    !deviceFullyVerified && hostForwardScids.size > 0
+      ? [...hostForwardScids].filter((scid) => !excludedScids.has(scid) && !scids.has(scid))
+      : [];
 
   return {
     hostPids,
     devicePids,
     verified,
     ...(unconfirmedScids.length > 0 ? { unconfirmedScids } : {}),
+    ...(unconfirmedForwardScids.length > 0 ? { unconfirmedForwardScids } : {}),
   };
 });
 

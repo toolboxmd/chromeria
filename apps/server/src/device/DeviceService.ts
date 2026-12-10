@@ -479,6 +479,9 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const commandOwners = new Map<DeviceSession, { namespace: string; generation: string }>();
   const commandCaptures = new Map<string, { directory: string; outputPath: string }>();
   const agentOwnedSessions = new WeakSet<DeviceSession>();
+  // Sessions where an agent reopened an already user-opened Device Panel: keep panel ownership
+  // even when another thread releases this thread's idle agent-device daemon claim.
+  const userPreservedSessions = new WeakSet<DeviceSession>();
   const sshHubPids = new WeakMap<DeviceHost.DeviceHostReady, number>();
   const pendingMirrorRetries = new Map<
     string,
@@ -494,7 +497,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     {
       readonly hostId: DeviceHostId;
       readonly host: DeviceHost.DeviceHost["Service"];
-      readonly scids: Set<string>;
+      readonly hostScids: Set<string>;
+      readonly forwardScids: Set<string>;
     }
   >();
   const deferredIdleCleanups = new Map<
@@ -505,6 +509,9 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       readonly host: DeviceHost.DeviceHost["Service"];
     }
   >();
+  // Tracks cold-hub Android screenshot calls that can lazily start scrcpy while close runs.
+  const inFlightAndroidScreenshots = new Map<string, number>();
+  const screenshotPostCloseCleanup = new Set<string>();
   const inFlightAgentOpensByThread = new Map<ThreadId, number>();
   const trackAgentOpen = <A, E, R>(
     threadId: ThreadId,
@@ -1453,7 +1460,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                   unconfirmedMirrorScids.delete(mirrorKey);
                   const keepsUserOwnership =
                     replaced !== undefined && !agentOwnedSessions.has(replaced);
-                  if (openedByAgent && !keepsUserOwnership) agentOwnedSessions.add(published);
+                  if (openedByAgent) {
+                    if (keepsUserOwnership) userPreservedSessions.add(published);
+                    else agentOwnedSessions.add(published);
+                  }
                   if (Option.isSome(caller) && request !== undefined)
                     commandOwners.set(published, {
                       namespace: requestNamespace(caller.value),
@@ -1599,7 +1609,9 @@ try {
     const mirrorKey = `${hostId}\u0000${deviceId}`;
     const savedScids = unconfirmedMirrorScids.get(mirrorKey);
     const knownScids =
-      savedScids !== undefined && savedScids.host === host ? savedScids.scids : undefined;
+      savedScids !== undefined && savedScids.host === host ? savedScids.hostScids : undefined;
+    const knownForwardScids =
+      savedScids !== undefined && savedScids.host === host ? savedScids.forwardScids : undefined;
     if (savedScids !== undefined && savedScids.host !== host) {
       unconfirmedMirrorScids.delete(mirrorKey);
     }
@@ -1608,13 +1620,31 @@ try {
       ...(ownerHubPort === undefined ? {} : { ownerHubPort }),
       ...(ownerHubPid === undefined ? {} : { ownerHubPid }),
       ...(knownScids !== undefined && knownScids.size > 0 ? { knownScids } : {}),
+      ...(knownForwardScids !== undefined && knownForwardScids.size > 0
+        ? { knownForwardScids }
+        : {}),
     });
-    if (stopped.verified) {
+    const screenshotInFlight = (inFlightAndroidScreenshots.get(mirrorKey) ?? 0) > 0;
+    if (screenshotInFlight) screenshotPostCloseCleanup.add(mirrorKey);
+    const verified = stopped.verified && !screenshotInFlight;
+    if (verified) {
       unconfirmedMirrorScids.delete(mirrorKey);
-    } else if (stopped.unconfirmedScids !== undefined && stopped.unconfirmedScids.length > 0) {
-      const merged = new Set(knownScids ?? []);
-      for (const scid of stopped.unconfirmedScids) merged.add(scid);
-      unconfirmedMirrorScids.set(mirrorKey, { hostId, host, scids: merged });
+    } else if (
+      (stopped.unconfirmedScids !== undefined && stopped.unconfirmedScids.length > 0) ||
+      (stopped.unconfirmedForwardScids !== undefined && stopped.unconfirmedForwardScids.length > 0)
+    ) {
+      const mergedHostScids = new Set(knownScids ?? []);
+      for (const scid of stopped.unconfirmedScids ?? []) mergedHostScids.add(scid);
+      const mergedForwardScids = new Set(knownForwardScids ?? []);
+      for (const scid of stopped.unconfirmedForwardScids ?? []) {
+        if (!mergedHostScids.has(scid)) mergedForwardScids.add(scid);
+      }
+      unconfirmedMirrorScids.set(mirrorKey, {
+        hostId,
+        host,
+        hostScids: mergedHostScids,
+        forwardScids: mergedForwardScids,
+      });
     }
     const result =
       stopped.hostPids.length === 0 && stopped.devicePids.length === 0
@@ -1625,7 +1655,7 @@ try {
             hostPids: [...stopped.hostPids],
             devicePids: [...stopped.devicePids],
           };
-    return { result, verified: stopped.verified };
+    return { result, verified };
   });
 
   const stopUnusedAndroidMirrors = Effect.fn("DeviceService.stopUnusedAndroidMirrors")(function* (
@@ -2023,9 +2053,29 @@ try {
                 ),
               );
             }
-            yield* retireCommandSession(session).pipe(
-              Effect.catch(() => forgetCommandSession(session)),
+            const commandRetired = yield* retireCommandSession(session).pipe(
+              Effect.as(true),
+              Effect.catch((cause) =>
+                Effect.logWarning(
+                  "Deferring retirement of idle agent session after typed command session close failed",
+                  {
+                    threadId,
+                    hostId: session.hostId,
+                    deviceId: session.deviceId,
+                    cause,
+                  },
+                ).pipe(Effect.as(false)),
+              ),
             );
+            if (!commandRetired) {
+              deferredHosts.add(session.hostId);
+              deferredIdleCleanups.set(`${threadId}\u0000${session.hostId}`, {
+                threadId,
+                hostId: session.hostId,
+                host,
+              });
+              continue;
+            }
             retired.push(session);
           }
           for (const session of retired) {
@@ -2079,7 +2129,59 @@ try {
     function* (input) {
       const { ready, device } = yield* resolveDevice(input.hostId, input.deviceId);
       yield* recheckAction;
-      const bytes = yield* ready.devices.screenshot(device);
+      const host = hosts.get(ready.hostId);
+      const trackAndroidMirror =
+        device.platform === "android" &&
+        host !== undefined &&
+        !(yield* isUpstreamHost(host, ready));
+      const mirrorKey = `${ready.hostId}\u0000${device.id}`;
+      const bytes = yield* !trackAndroidMirror
+        ? ready.devices.screenshot(device)
+        : Effect.acquireUseRelease(
+            Effect.sync(() => {
+              inFlightAndroidScreenshots.set(
+                mirrorKey,
+                (inFlightAndroidScreenshots.get(mirrorKey) ?? 0) + 1,
+              );
+            }),
+            () => ready.devices.screenshot(device),
+            () =>
+              Effect.gen(function* () {
+                const remaining = (inFlightAndroidScreenshots.get(mirrorKey) ?? 1) - 1;
+                if (remaining > 0) {
+                  inFlightAndroidScreenshots.set(mirrorKey, remaining);
+                  return;
+                }
+                inFlightAndroidScreenshots.delete(mirrorKey);
+                if (!screenshotPostCloseCleanup.delete(mirrorKey)) return;
+                yield* lifecycleLock.withPermit(
+                  Effect.gen(function* () {
+                    const { state } = yield* SynchronizedRef.get(stateRef);
+                    if (
+                      state.sessions.some(
+                        (session) =>
+                          session.hostId === ready.hostId && session.deviceId === device.id,
+                      )
+                    ) {
+                      const hasDeferredForHost = [...deferredIdleCleanups.values()].some(
+                        (entry) => entry.hostId === ready.hostId && entry.host === host,
+                      );
+                      if (hasDeferredForHost) {
+                        yield* publish((current) => current);
+                      }
+                      return;
+                    }
+                    yield* stopUnusedAndroidMirrors(
+                      [{ hostId: ready.hostId, deviceId: device.id }],
+                      state.sessions,
+                    );
+                    if (pendingMirrorRetries.has(mirrorKey)) {
+                      yield* publish((current) => current);
+                    }
+                  }),
+                );
+              }).pipe(Effect.ignore),
+          );
       const png = extractPng(bytes);
       if (png === undefined) {
         return yield* new DeviceOperationError({
@@ -2172,6 +2274,42 @@ try {
             Effect.provideService(Digest.Digest, digest),
           );
           yield* ready.releaseAgentSession(name, claim.deviceId);
+        }
+        // When an agent reopened a user's Device Panel, release only the daemon claim and launcher
+        // so the new thread can proceed while keeping the user's Device Panel session intact.
+        if (userPreservedSessions.has(claim)) {
+          yield* retireCommandSession(claim);
+          yield* launcherLock.withPermit(
+            Effect.gen(function* () {
+              const name = yield* agentDeviceSession(
+                claim.threadId,
+                claim.hostId,
+                claim.deviceId,
+              ).pipe(Effect.provideService(Digest.Digest, digest));
+              const launcher = boundLaunchers.get(name);
+              boundLaunchers.delete(name);
+              boundLauncherSessions.delete(name);
+              const isHostSession = hostSessionLaunchers.delete(name);
+              if (launcher && !isHostSession && launchers?.release) {
+                yield* launchers.release(launcher);
+              }
+              if (launchers) {
+                const live = new Set<string>();
+                for (const session of state.sessions) {
+                  if (session === claim) continue;
+                  live.add(
+                    yield* agentDeviceSession(
+                      session.threadId,
+                      session.hostId,
+                      session.deviceId,
+                    ).pipe(Effect.provideService(Digest.Digest, digest)),
+                  );
+                }
+                yield* launchers.prune(live);
+              }
+            }),
+          );
+          return true;
         }
         if (claim.platform === "android") {
           yield* stopUnusedAndroidMirrors(

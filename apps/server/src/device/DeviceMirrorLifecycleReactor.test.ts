@@ -589,4 +589,67 @@ describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
         }),
       ),
   );
+
+  it.effect(
+    "schedules bounded backoff retries when an SSH reconnect's idle cleanup fails inspection transiently",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sshHostId = DeviceHostId.make("ssh:reconnect-backoff");
+          const threadA = ThreadId.make("thread-ssh-reconnect-backoff");
+          let connected = true;
+          let psAttempts = 0;
+          const reconnectScanFailed = yield* Deferred.make<void>();
+          const mirrorStopped = yield* Deferred.make<void>();
+          const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+            [threadA, McpToolAccessTestkit.liveThreadShell(threadA)],
+          ]);
+          const { devices, reactor, hostProcesses, deviceProcesses } = yield* makeHarness(shells, {
+            hostId: sshHostId,
+            hostKind: "ssh",
+            isConnected: () => connected,
+            failPs: () => {
+              psAttempts++;
+              if (psAttempts === 1) {
+                Deferred.doneUnsafe(reconnectScanFailed, Effect.void);
+                return true;
+              }
+              return false;
+            },
+            onMirrorStopped: () => {
+              Deferred.doneUnsafe(mirrorStopped, Effect.void);
+            },
+          });
+
+          yield* reactor.start();
+          yield* devices.open(
+            {
+              threadId: threadA,
+              hostId: sshHostId,
+              deviceId: TV_SERIAL,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          );
+
+          // Run ends while SSH is disconnected, then SSH reconnects and its first ps inspection fails.
+          shells.set(threadA, idleShell(threadA));
+          connected = false;
+          yield* reactor.handle(makeRunEndedEvent(threadA, "completed"));
+          connected = true;
+          yield* devices.list;
+          yield* Deferred.await(reconnectScanFailed);
+          expect(yield* devices.sessionsForThread(threadA)).toHaveLength(1);
+          expect(hostProcesses.size).toBe(1);
+
+          // Without any further host publication, the scheduled backoff retry completes SSH cleanup.
+          yield* TestClock.adjust("5 seconds");
+          yield* Deferred.await(mirrorStopped);
+          yield* devices.close({ threadId: ThreadId.make("thread-drain-ssh-backoff") });
+          expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
+          expect(hostProcesses.size).toBe(0);
+          expect(deviceProcesses.size).toBe(0);
+        }),
+      ),
+  );
 });

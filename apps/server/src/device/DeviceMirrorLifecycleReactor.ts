@@ -13,6 +13,7 @@ import {
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -134,6 +135,7 @@ const make = Effect.gen(function* () {
     state: DeviceServiceState,
     hostId: DeviceHostId,
     runForThread: (threadId: ThreadId, effect: Effect.Effect<void>) => Effect.Effect<void>,
+    onHostProcessed?: (hostId: DeviceHostId) => Effect.Effect<void>,
   ) {
     const candidateThreads = new Set<ThreadId>();
     for (const session of state.sessions) {
@@ -141,7 +143,12 @@ const make = Effect.gen(function* () {
       candidateThreads.add(session.threadId);
     }
     for (const threadId of candidateThreads) {
-      yield* runForThread(threadId, retireIdleThread(threadId));
+      yield* runForThread(
+        threadId,
+        retireIdleThread(threadId).pipe(
+          Effect.andThen(onHostProcessed === undefined ? Effect.void : onHostProcessed(hostId)),
+        ),
+      );
     }
     yield* devices.retryPendingAndroidMirrors(hostId).pipe(
       Effect.catchCause((cause) =>
@@ -151,6 +158,7 @@ const make = Effect.gen(function* () {
         }),
       ),
     );
+    if (onHostProcessed !== undefined) yield* onHostProcessed(hostId);
   });
 
   const processReadyHosts = Effect.fnUntraced(function* (
@@ -161,8 +169,7 @@ const make = Effect.gen(function* () {
     for (const host of state.hosts) {
       const hostStatus = state.hostStatuses[host.id]?.status;
       if (hostStatus !== undefined && hostStatus !== "ready") continue;
-      yield* processHost(state, host.id, runForThread);
-      if (onHostProcessed !== undefined) yield* onHostProcessed(host.id);
+      yield* processHost(state, host.id, runForThread, onHostProcessed);
     }
   });
 
@@ -175,7 +182,14 @@ const make = Effect.gen(function* () {
     "DeviceMirrorLifecycleReactor.start",
   )(function* () {
     const scope = yield* Scope.Scope;
-    const threadReactions = yield* KeyedLock.makeRunner<ThreadId>();
+    const threadLock = yield* KeyedLock.make<ThreadId>();
+    const threadFibers = yield* FiberSet.make<void, never>();
+    const runForThreadAsync = (threadId: ThreadId, effect: Effect.Effect<void>) =>
+      FiberSet.run(threadFibers, threadLock.withLock(threadId, effect), {
+        startImmediately: true,
+      }).pipe(Effect.asVoid);
+    const runForThreadSync = (threadId: ThreadId, effect: Effect.Effect<void>) =>
+      threadLock.withLock(threadId, effect);
     const deviceStates = yield* devices.subscribe;
     const scheduledHostRetries = new Set<DeviceHostId>();
 
@@ -193,9 +207,7 @@ const make = Effect.gen(function* () {
             if (!current.hosts.some((host) => host.id === hostId)) return;
             const hostStatus = current.hostStatuses[hostId]?.status;
             if (hostStatus !== undefined && hostStatus !== "ready") return;
-            yield* processHost(current, hostId, (threadId, effect) =>
-              threadReactions.run(threadId, effect),
-            );
+            yield* processHost(current, hostId, runForThreadSync);
             if (!(yield* devices.hasPendingAndroidMirrorCleanup(hostId))) return;
           }
         }).pipe(
@@ -219,7 +231,7 @@ const make = Effect.gen(function* () {
         const threadId = targetThreadForEvent(event);
         return threadId === null
           ? Effect.void
-          : threadReactions.run(
+          : runForThreadAsync(
               threadId,
               handle(event).pipe(
                 Effect.andThen(devices.sessionsForThread(threadId)),
@@ -245,13 +257,7 @@ const make = Effect.gen(function* () {
     yield* forkParked(
       Effect.forever(
         PubSub.take(deviceStates).pipe(
-          Effect.flatMap((state) =>
-            processReadyHosts(
-              state,
-              (threadId, effect) => threadReactions.run(threadId, effect),
-              scheduleHostRetry,
-            ),
-          ),
+          Effect.flatMap((state) => processReadyHosts(state, runForThreadAsync, scheduleHostRetry)),
         ),
       ).pipe(
         Effect.catchCause((cause) =>
