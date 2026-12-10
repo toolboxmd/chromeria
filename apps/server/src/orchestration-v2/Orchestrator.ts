@@ -105,6 +105,7 @@ import {
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2Subagent,
+  type OrchestrationV2SubagentOutcome,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   latestProviderTurnForAttempt,
@@ -1309,7 +1310,7 @@ const remoteStopAdvances = (prior: RemoteStop, next: RemoteStop, snapshot: Remot
 
 function delegatedTaskTerminalStatus(
   status: OrchestrationV2Run["status"],
-): OrchestrationV2Subagent["status"] | null {
+): OrchestrationV2SubagentOutcome["status"] | null {
   switch (status) {
     case "completed":
     case "failed":
@@ -13543,6 +13544,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(followUp && observation.result !== undefined
         ? { followUpResult: observation.result.text }
         : {}),
+      ...(observation?.result === undefined
+        ? {}
+        : {
+            latestOutcome: {
+              runId: observation.result.runId,
+              status: observation.result.status,
+              completedAt: DateTime.formatIso(now),
+            },
+          }),
       ...(observation?.result !== undefined
         ? {
             completionSource: {
@@ -20023,6 +20033,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : {
               completionSource: { runId: childRun.id, purpose: executionPurposeOf(childRun) },
               ...(followUp ? { followUpResult: result.text } : {}),
+              latestOutcome: {
+                runId: childRun.id,
+                status: terminalStatus,
+                completedAt: DateTime.formatIso(now),
+              },
             }),
         updatedAt: now,
         // The cancelling parent gets no wake, and the task records the run it settled from.

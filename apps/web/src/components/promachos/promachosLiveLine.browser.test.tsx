@@ -17,6 +17,7 @@ import * as DateTime from "effect/DateTime";
 import { createRef } from "react";
 import { expect, it, vi } from "vite-plus/test";
 
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { render } from "../../../test/render";
 import { deriveTimelineEntriesFromVisibleTurnItems } from "../../session-logic";
 import { MessagesTimeline } from "../chat/MessagesTimeline";
@@ -271,7 +272,7 @@ it("shows the live line in the background-work slot under a needs-you line and h
   const onStop = vi.fn(async () => {});
   const liveLine = (jobs: ReturnType<typeof promachosJobs>) =>
     promachosLiveLineNowItem({
-      threadId,
+      parentRef: scopeThreadRef("environment-local" as never, threadId),
       jobs,
       stopDisabled: false,
       stopping: false,

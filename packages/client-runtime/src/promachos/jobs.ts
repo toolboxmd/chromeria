@@ -1,9 +1,8 @@
 import {
   isOrchestrationV2WorkActive,
   NodeId,
-  type EnvironmentId,
+  type OrchestrationV2RemoteTaskChild,
   type OrchestrationV2Subagent,
-  type ThreadId,
 } from "@t3tools/contracts";
 import {
   pendingBackgroundTurnItems,
@@ -15,9 +14,10 @@ import * as DateTime from "effect/DateTime";
 import { mFallback, msg, plural, part, type M } from "gt-i18n";
 
 import type { ThreadStructure, ThreadStructureTurnItem } from "../state/models.ts";
+import type { PendingBackgroundWorkItem } from "../state/threadExecution.ts";
 import type { PromachosNotice } from "./items.ts";
 import { formatSubagentDisplayTitle } from "../state/subagentDisplay.ts";
-import { subagentChildTarget } from "../state/threadRelationships.ts";
+import { subagentChildTarget, type SubagentChildTarget } from "../state/threadRelationships.ts";
 
 /**
  * Fork (promachos-mode): what a Promachos chat is working on, as one live line, and the red line
@@ -43,11 +43,8 @@ export interface PromachosJob {
   readonly needsUser: boolean;
   /** The pending task ids Stop ends for this job. */
   readonly stopTaskIds: ReadonlyArray<string>;
-  /** The child thread a single task runs in. */
-  readonly open: {
-    readonly threadId: ThreadId;
-    readonly environmentId: EnvironmentId | null;
-  } | null;
+  /** The delegated tasks a person can open: the task, or every Run group member. */
+  readonly taskIds: ReadonlyArray<string>;
 }
 
 const LIVE_RUN_STATUSES = new Set(["preparing", "starting", "running"]);
@@ -138,7 +135,7 @@ export function promachosJobs(
         ),
         needsUser: false,
         stopTaskIds: running.map((member) => String(member.id)),
-        open: null,
+        taskIds: members.map((member) => String(member.id)),
       });
       continue;
     }
@@ -150,7 +147,7 @@ export function promachosJobs(
       statusLine: newestStatusLine(posted, new Set([String(task.id)])),
       needsUser: false,
       stopTaskIds: [String(task.id)],
-      open: subagentChildTarget(task),
+      taskIds: [String(task.id)],
     });
   }
 
@@ -164,7 +161,7 @@ export function promachosJobs(
       statusLine: null,
       needsUser,
       stopTaskIds: [taskId],
-      open: null,
+      taskIds: [],
     });
   };
 
@@ -180,7 +177,7 @@ export function promachosJobs(
       if (task.kind === "subagent" && subagentsById.has(task.taskId)) continue;
       pushBackground(
         task.taskId,
-        task.description ?? task.command ?? task.kind,
+        task.description?.trim() || task.command?.trim() || task.kind,
         task.needsUserAction === true,
       );
     }
@@ -188,8 +185,9 @@ export function promachosJobs(
 
   for (const item of backgroundItems) {
     if (item.type === "subagent" && item.origin === "app_owned") continue;
-    // A live run's own tools are its foreground steps; they become background work once it settles.
-    if (item.type !== "subagent" && item.runId !== null && liveRunIds.has(String(item.runId))) {
+    // A live run's tool calls are its foreground steps; its commands may already run in the
+    // background, and nothing on the item tells them apart, so commands always count.
+    if (item.type === "dynamic_tool" && item.runId !== null && liveRunIds.has(String(item.runId))) {
       continue;
     }
     const taskId =
@@ -216,10 +214,11 @@ export function promachosJobs(
       statusLine: newestStatusLine(posted, new Set([link.url])),
       needsUser: false,
       stopTaskIds: [pullRequestWatchTaskId(link)],
-      open: null,
+      taskIds: [],
     });
   }
-  return jobs;
+  // Work only a person can finish leads, so a collapsed line never hides it.
+  return [...jobs.filter((job) => job.needsUser), ...jobs.filter((job) => !job.needsUser)];
 }
 
 /** The pending tasks the live line's Stop ends, in the shape the Stop request tracks. */
@@ -227,6 +226,43 @@ export function promachosJobStopTasks(
   jobs: ReadonlyArray<PromachosJob>,
 ): ReadonlyArray<{ readonly taskId: string }> {
   return jobs.flatMap((job) => job.stopTaskIds.map((taskId) => ({ taskId })));
+}
+
+/**
+ * The jobs as rows of the background-work list: one row per delegated task, so each opens its
+ * child as it does elsewhere, and one row for any other job.
+ */
+export function promachosJobItems(
+  jobs: ReadonlyArray<PromachosJob>,
+  subagents: ReadonlyArray<OrchestrationV2Subagent>,
+  resolve: M = mFallback,
+): ReadonlyArray<PendingBackgroundWorkItem> {
+  return jobs.flatMap((job): ReadonlyArray<PendingBackgroundWorkItem> => {
+    const label = promachosJobLabel(job, resolve);
+    if (job.taskIds.length === 0) {
+      return [
+        {
+          taskId: job.id,
+          kind: job.kind === "pull_request" ? "monitor" : "background_task",
+          label,
+          childThreadId: undefined,
+          childEnvironmentId: undefined,
+        },
+      ];
+    }
+    return job.taskIds.map((taskId) => {
+      const task = subagents.find((candidate) => candidate.id === taskId);
+      const remoteThreadId = task?.childThreadId == null ? task?.remoteChild?.threadId : undefined;
+      return {
+        taskId,
+        kind: "subagent",
+        label: job.taskIds.length === 1 ? label : `${label} · ${task?.model ?? taskId}`,
+        childThreadId: task?.childThreadId ?? remoteThreadId,
+        childEnvironmentId:
+          remoteThreadId === undefined ? undefined : task?.remoteChild?.environmentId,
+      };
+    });
+  });
 }
 
 /** "Working on N things", the live line's title. */
@@ -257,52 +293,76 @@ export function promachosJobLabel(job: PromachosJob, resolve: M = mFallback): st
 }
 
 export interface PromachosFailureLine {
-  /** One failure: `taskId:completedAt`, so a later failure of the same task is a new line. */
+  /** One failure: `taskId:failedAt`, so a later failure of the same task is a new line. */
   readonly key: string;
   readonly taskId: string;
   readonly runGroupId: string | null;
   readonly title: string;
   readonly failedAt: string;
-  readonly open: {
-    readonly threadId: ThreadId;
-    readonly environmentId: EnvironmentId | null;
-  } | null;
+  readonly open: SubagentChildTarget | null;
+  readonly remoteChild: OrchestrationV2RemoteTaskChild | undefined;
 }
 
+type FailureSource = Pick<ThreadStructure, "turnItems" | "subagents"> &
+  Partial<Pick<ThreadStructure, "visibleTurnItems">>;
+
 /**
- * A red line for each failed delegated task or Run group member, from its recorded failure, with
- * or without a wake. Only a later `failed` or `needs_you` status line naming the task or its Run
- * group clears it; replies do not.
+ * A red line per task failure: the recorded one, a follow-up's (`latestOutcome`), and failed rows
+ * with no record here, such as a fork's inherited rows. Only a later `failed` or `needs_you`
+ * status line naming the task or its Run group clears it; replies do not.
  */
-export function promachosFailureLines(
-  source: Pick<ThreadStructure, "turnItems" | "subagents">,
-): ReadonlyArray<PromachosFailureLine> {
+export function promachosFailureLines(source: FailureSource): ReadonlyArray<PromachosFailureLine> {
   const reports = postedStatusLines(source.turnItems).filter(
     (entry) =>
       entry.line.job !== undefined &&
       (entry.line.kind === "failed" || entry.line.kind === "needs_you"),
   );
-  const lines: PromachosFailureLine[] = [];
-  for (const task of source.subagents) {
-    if (task.origin !== "app_owned" || task.status !== "failed" || task.completedAt === null) {
-      continue;
-    }
-    const failedAtMs = DateTime.toEpochMillis(task.completedAt);
-    const named = new Set([String(task.id), ...(task.runGroupId ? [task.runGroupId] : [])]);
-    if (reports.some((entry) => entry.atMs > failedAtMs && named.has(entry.line.job!.id))) {
-      continue;
-    }
-    const failedAt = DateTime.formatIso(task.completedAt);
-    lines.push({
-      key: `${task.id}:${failedAt}`,
-      taskId: String(task.id),
+  const lines = new Map<string, PromachosFailureLine>();
+  const add = (
+    task: Pick<
+      OrchestrationV2Subagent,
+      "title" | "prompt" | "childThreadId" | "remoteChild" | "runGroupId"
+    > & { readonly id: string },
+    failedAt: string,
+  ) => {
+    const key = `${task.id}:${failedAt}`;
+    if (lines.has(key)) return;
+    const failedAtMs = Date.parse(failedAt);
+    const named = new Set([task.id, ...(task.runGroupId ? [task.runGroupId] : [])]);
+    if (reports.some((entry) => entry.atMs > failedAtMs && named.has(entry.line.job!.id))) return;
+    lines.set(key, {
+      key,
+      taskId: task.id,
       runGroupId: task.runGroupId ?? null,
       title: taskTitle(task),
       failedAt,
       open: subagentChildTarget(task),
+      remoteChild: task.remoteChild,
     });
+  };
+  const recorded = new Set<string>();
+  for (const task of source.subagents) {
+    const id = String(task.id);
+    recorded.add(id);
+    if (task.status === "failed" && task.completedAt !== null) {
+      add({ ...task, id }, DateTime.formatIso(task.completedAt));
+    }
+    if (task.latestOutcome?.status === "failed")
+      add({ ...task, id }, task.latestOutcome.completedAt);
   }
-  return lines.sort((left, right) => Date.parse(left.failedAt) - Date.parse(right.failedAt));
+  const items = [
+    ...source.turnItems,
+    ...(source.visibleTurnItems ?? []).map((visible) => visible.item),
+  ];
+  for (const item of items) {
+    if (item.type !== "subagent" || item.status !== "failed" || item.completedAt === null) continue;
+    const id = String(item.subagentId);
+    if (recorded.has(id)) continue;
+    add({ ...item, id, runGroupId: undefined }, DateTime.formatIso(item.completedAt));
+  }
+  return [...lines.values()].sort(
+    (left, right) => Date.parse(left.failedAt) - Date.parse(right.failedAt),
+  );
 }
 
 /** The red line's text. */
@@ -318,7 +378,7 @@ export interface PromachosFailureNotice {
 
 /** The red failure lines as chat notices that open the failed task. */
 export function promachosFailureNotices(
-  source: Pick<ThreadStructure, "turnItems" | "subagents">,
+  source: FailureSource,
   resolve: M = mFallback,
 ): ReadonlyArray<PromachosFailureNotice> {
   return promachosFailureLines(source).map((line) => ({
@@ -333,6 +393,7 @@ export function promachosFailureNotices(
         ...(line.open === null
           ? {}
           : { threadId: line.open.threadId, environmentId: line.open.environmentId }),
+        ...(line.remoteChild === undefined ? {} : { remoteChild: line.remoteChild }),
       },
     },
   }));

@@ -3327,6 +3327,10 @@ it.effect(
         );
         // The interrupted outcome stays on the task beside the follow-up's result.
         assert.equal(followup.status, "interrupted");
+        assert.deepEqual(
+          [followup.latestOutcome?.runId, followup.latestOutcome?.status],
+          [resumed.id, "completed"],
+        );
         assert.include(followup.result, "interrupted");
         // Resuming the child does not resume its Stopped parent; the owed wake parks until it is.
         assert.isTrue(Option.isNone(yield* Queue.poll(offers)));

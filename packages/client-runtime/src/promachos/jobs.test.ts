@@ -15,6 +15,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   promachosFailureLines,
+  promachosJobItems,
   promachosJobLabel,
   promachosJobs,
   promachosJobStopTasks,
@@ -162,14 +163,14 @@ describe("promachosJobs", () => {
         members: { running: 2, total: 3 },
         statusLine: expect.objectContaining({ text: "One reviewer done" }),
         stopTaskIds: ["m1", "m3"],
-        open: null,
+        taskIds: ["m1", "m2", "m3"],
       }),
     ]);
     expect(promachosJobLabel(jobs[0]!)).toBe("Task m1: One reviewer done");
     expect(promachosJobsTitle(jobs.length)).toBe("Working on 1 thing");
   });
 
-  it("counts a running delegated task while the parent run is live and opens its child", () => {
+  it("counts a running delegated task while the parent run is live", () => {
     const jobs = promachosJobs(
       source({
         subagents: [task("solo", "running")],
@@ -181,7 +182,7 @@ describe("promachosJobs", () => {
         id: "solo",
         kind: "task",
         stopTaskIds: ["solo"],
-        open: { threadId: ThreadId.make("child-solo"), environmentId: null },
+        taskIds: ["solo"],
       }),
     ]);
   });
@@ -228,29 +229,105 @@ describe("promachosJobs", () => {
     ]);
   });
 
-  it("leaves a live run's own tool calls out and shows a settled run's background command", () => {
-    const command = (runId: string): OrchestrationV2TurnItem =>
+  it("counts commands of live and settled runs, and leaves a live run's tool calls out", () => {
+    const running = (id: string, runId: string, fields: object): OrchestrationV2TurnItem =>
       ({
         ...itemBase,
-        id: TurnItemId.make(`cmd-${runId}`),
+        id: TurnItemId.make(id),
         runId: RunId.make(runId),
         status: "running",
         completedAt: null,
         updatedAt: at(1),
-        type: "command_execution",
-        input: `pnpm dev # ${runId}`,
+        ...fields,
       }) as OrchestrationV2TurnItem;
     const jobs = promachosJobs(
       source({
-        turnItems: [command("run-old"), command("run-live")],
+        turnItems: [
+          running("cmd-old", "run-old", { type: "command_execution", input: "pnpm dev" }),
+          // A backgrounded command of the live run, as ACP reports it: nothing marks it.
+          running("cmd-live", "run-live", { type: "command_execution", input: "pnpm watch" }),
+          running("tool-live", "run-live", {
+            type: "dynamic_tool",
+            toolName: "read_file",
+            input: {},
+          }),
+          running("tool-old", "run-old", {
+            type: "dynamic_tool",
+            toolName: "long_poll",
+            input: {},
+          }),
+        ],
         runs: [
           { id: RunId.make("run-old"), ordinal: 1, status: "completed" },
           { id: RunId.make("run-live"), ordinal: 2, status: "running" },
         ],
       }),
     );
-    expect(jobs.map((job) => [job.kind, job.title])).toEqual([
-      ["background", "pnpm dev # run-old"],
+    expect(jobs.map((job) => job.title)).toEqual(["pnpm dev", "pnpm watch", "long_poll"]);
+  });
+
+  it("trims a provider task's whitespace-only description", () => {
+    const jobs = promachosJobs(
+      source({
+        providerThreads: [
+          {
+            id: ProviderThreadId.make("pt-1"),
+            pendingBackgroundTasks: [
+              { taskId: "bg", kind: "command", description: "  ", command: " pnpm dev " },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(jobs.map((job) => job.title)).toEqual(["pnpm dev"]);
+  });
+});
+
+describe("promachosJobItems", () => {
+  it("lists a row per delegated task, remote ones in their environment, and a row per other job, the user's first", () => {
+    const remoteChild = {
+      environmentId: "cavallo",
+      threadId: ThreadId.make("remote-child"),
+      label: "cavallo",
+    };
+    const subagents = [
+      task("solo", "running", { childThreadId: null, remoteChild } as never),
+      task("m1", "running", { runGroupId: NodeId.make("g"), model: "gpt" }),
+      task("m2", "running", { runGroupId: NodeId.make("g"), model: "grok" }),
+    ];
+    const jobs = promachosJobs(
+      source({
+        subagents,
+        providerThreads: [
+          {
+            id: ProviderThreadId.make("pt-1"),
+            pendingBackgroundTasks: [
+              {
+                taskId: "sign-in",
+                kind: "background_task",
+                description: "Sign in",
+                needsUserAction: true,
+              },
+            ],
+          },
+        ],
+        pullRequests: [pullRequest("open")],
+      }),
+    );
+    expect(
+      promachosJobItems(jobs, subagents).map((item) => [
+        item.taskId,
+        item.kind,
+        item.label,
+        item.childThreadId ?? null,
+        item.childEnvironmentId ?? null,
+      ]),
+    ).toEqual([
+      ["sign-in", "background_task", "Sign in: needs you", null, null],
+      ["solo", "subagent", "Task solo", "remote-child", "cavallo"],
+      ["m1", "subagent", "Task m1: 2 of 2 running · gpt", "child-m1", null],
+      ["m2", "subagent", "Task m1: 2 of 2 running · grok", "child-m2", null],
+      ["https://github.com/example/app/pull/42", "monitor", "Pull request #42", null, null],
     ]);
   });
 });
@@ -264,6 +341,37 @@ describe("promachosFailureLines", () => {
         title: "Task t1",
         open: { threadId: ThreadId.make("child-t1"), environmentId: null },
       }),
+    ]);
+  });
+
+  it("shows a provider's own failed subagent and a failed row a fork inherited without a record", () => {
+    const failedRow = (id: string): OrchestrationV2TurnItem =>
+      ({
+        ...itemBase,
+        id: TurnItemId.make(`row-${id}`),
+        status: "failed",
+        completedAt: at(7),
+        updatedAt: at(7),
+        type: "subagent",
+        subagentId: NodeId.make(id),
+        origin: "app_owned",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        childThreadId: ThreadId.make(`child-${id}`),
+        title: `Task ${id}`,
+        prompt: "Inherited",
+        result: null,
+      }) as OrchestrationV2TurnItem;
+    const lines = promachosFailureLines({
+      ...source({
+        subagents: [task("native", "failed", { origin: "provider_native" })],
+        // Its record exists, so the record speaks for it.
+        turnItems: [failedRow("native")],
+      }),
+      visibleTurnItems: [{ item: failedRow("inherited") }],
+    } as unknown as Parameters<typeof promachosFailureLines>[0]);
+    expect(lines.map((line) => [line.key, line.open?.threadId])).toEqual([
+      ["native:2026-12-10T10:05:00.000Z", "child-native"],
+      ["inherited:2026-12-10T10:07:00.000Z", "child-inherited"],
     ]);
   });
 
@@ -329,19 +437,34 @@ describe("promachosFailureLines", () => {
     ).toEqual(["t1", "m1"]);
   });
 
-  it("shows a repeated failure as a new line even after the first was reported", () => {
-    const lines = promachosFailureLines(
-      source({
-        subagents: [task("t1", "failed", { completedAt: at(9) })],
-        turnItems: [
-          statusLine("r1", 6, {
-            kind: "failed",
-            text: "t1 failed",
-            job: { kind: "delegated_task", id: "t1" },
-          }),
-        ],
-      }),
-    );
-    expect(lines.map((line) => line.key)).toEqual(["t1:2026-12-10T10:09:00.000Z"]);
+  it("shows a follow-up's failure after a success, and after a reported failure, as the producer records it", () => {
+    const followUp = (minute: number) => ({
+      runId: RunId.make(`follow-up-${minute}`),
+      status: "failed" as const,
+      completedAt: `2026-12-10T10:${String(minute).padStart(2, "0")}:00.000Z`,
+    });
+    const report = statusLine("r1", 6, {
+      kind: "failed",
+      text: "t1 failed",
+      job: { kind: "delegated_task", id: "t1" },
+    });
+    const keys = (subagent: OrchestrationV2Subagent) =>
+      promachosFailureLines(source({ subagents: [subagent], turnItems: [report] })).map(
+        (line) => line.key,
+      );
+    // The task completed at :05; its follow-up failed at :09.
+    expect(keys(task("t1", "completed", { latestOutcome: followUp(9) }))).toEqual([
+      "t1:2026-12-10T10:09:00.000Z",
+    ]);
+    // The task failed at :05 and was reported at :06; its follow-up failed again at :09.
+    expect(keys(task("t1", "failed", { latestOutcome: followUp(9) }))).toEqual([
+      "t1:2026-12-10T10:09:00.000Z",
+    ]);
+    // A first failure the producer also recorded as latestOutcome is one line.
+    expect(
+      promachosFailureLines(
+        source({ subagents: [task("t1", "failed", { latestOutcome: followUp(5) })] }),
+      ).map((line) => line.key),
+    ).toEqual(["t1:2026-12-10T10:05:00.000Z"]);
   });
 });

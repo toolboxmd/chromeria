@@ -958,10 +958,6 @@ function ThreadDetailBody(
         {
           onOpen: () => {
             Keyboard.dismiss();
-            if (props.onOpenAgentsInspector) {
-              props.onOpenAgentsInspector();
-              return;
-            }
             navigation.navigate("ThreadBackgroundWork", {
               environmentId: props.environmentId,
               threadId: props.selectedThread.id,

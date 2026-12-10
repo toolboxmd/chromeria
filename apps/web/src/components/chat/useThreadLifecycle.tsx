@@ -681,7 +681,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     : promachosJobs
       ? promachosLiveLineNowItem(
           {
-            threadId: activeThread.id,
+            parentRef: scopeThreadRef(environmentId, activeThread.id),
             jobs: promachosJobs,
             stopDisabled: backgroundStopDisabled,
             stopping: isStoppingBackgroundWork,
