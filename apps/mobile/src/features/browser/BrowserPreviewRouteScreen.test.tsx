@@ -2,49 +2,17 @@ import { act, useEffect, useImperativeHandle, type ComponentProps, type ReactNod
 import { createRoot } from "react-dom/client";
 import { EnvironmentId, ThreadId, PreviewTabId } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
-const observed = vi.hoisted(() => ({ command: vi.fn(), alert: vi.fn() }));
+const observed = vi.hoisted(() => ({
+  command: vi.fn(),
+  alert: vi.fn(),
+  bar: null as null | { url: string; editable: boolean; onSubmit: (value: string) => void },
+}));
 vi.mock("../../components/ui/useBarInset", () => ({ useContentTopInset: () => 0 }));
 vi.mock("react-native", () => ({
   Platform: { OS: "android" },
   AppState: { currentState: "active", addEventListener: () => ({ remove() {} }) },
   Alert: { alert: observed.alert },
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  Pressable: ({
-    children,
-    onPress,
-    disabled,
-  }: {
-    children?: ReactNode;
-    onPress?: () => void;
-    disabled?: boolean;
-  }) => (
-    <button disabled={disabled} onClick={onPress}>
-      {children}
-    </button>
-  ),
-  TextInput: ({
-    value,
-    onChangeText,
-    onSubmitEditing,
-    accessibilityLabel,
-    editable,
-  }: {
-    value: string;
-    onChangeText: (value: string) => void;
-    onSubmitEditing: () => void;
-    accessibilityLabel: string;
-    editable: boolean;
-  }) => (
-    <input
-      aria-label={accessibilityLabel}
-      value={value}
-      disabled={!editable}
-      onInput={(event) => onChangeText(event.currentTarget.value)}
-      onKeyDown={(event) => {
-        if (event.key === "Enter") onSubmitEditing();
-      }}
-    />
-  ),
 }));
 vi.mock("@react-navigation/native", () => ({
   useIsFocused: () => true,
@@ -63,10 +31,20 @@ vi.mock("react-native-safe-area-context", () => ({
 vi.mock("../../components/ui/Menu", () => ({ Menu: () => null }));
 vi.mock("./BrowserBar", () => ({
   BrowserChrome: ({
+    bar,
     children,
   }: {
+    bar: { url: string; editable: boolean; onSubmit: (value: string) => void };
     children: (page: { topInset: number; onScrollDirection: () => void }) => ReactNode;
-  }) => <div>{children({ topInset: 0, onScrollDirection: () => {} })}</div>,
+  }) => {
+    observed.bar = bar;
+    return (
+      <div>
+        <input aria-label="Address" readOnly value={bar.url} />
+        {children({ topInset: 0, onScrollDirection: () => {} })}
+      </div>
+    );
+  },
 }));
 vi.mock("../../state/preview", () => ({ useThreadServerBrowserTabs: () => null }));
 vi.mock("../settings/appearance/AppearancePreferencesProvider", () => ({
@@ -102,7 +80,7 @@ vi.mock("./PreviewStreamWebView", () => ({
 }));
 import { BrowserPreviewRouteScreen } from "./BrowserPreviewRouteScreen";
 import type { PreviewStreamWebView as PreviewStreamWebViewComponent } from "./PreviewStreamWebView";
-it("qualified navigation reports invalid addresses and sends only normalized valid input", async () => {
+it("qualified navigation reports invalid addresses, sends normalized input and keeps it in the bar", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   observed.command.mockClear();
   observed.alert.mockClear();
@@ -135,22 +113,10 @@ it("qualified navigation reports invalid addresses and sends only normalized val
         />,
       ),
     );
-    const input = container.querySelector<HTMLInputElement>("input")!;
-    const go = [...container.querySelectorAll("button")].find(
-      (button) => button.textContent === "Go",
-    )!;
-    expect(input.disabled).toBe(false);
-    const enter = async (value: string) =>
-      act(async () => {
-        input.value = value;
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    for (const [index, value] of ["http://", "file:///private/test"].entries()) {
-      await enter(value);
-      await act(async () => {
-        if (index === 0) go.click();
-        else input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-      });
+    const bar = () => observed.bar!;
+    expect(bar().editable).toBe(true);
+    for (const value of ["http://", "file:///private/test"]) {
+      await act(async () => bar().onSubmit(value));
       expect(observed.command).not.toHaveBeenCalled();
       expect(observed.alert).toHaveBeenLastCalledWith(
         "Could not open this address",
@@ -158,11 +124,13 @@ it("qualified navigation reports invalid addresses and sends only normalized val
       );
     }
     expect(errors).toEqual([]);
-    await enter("localhost:3000");
-    await act(async () => go.click());
+    await act(async () => bar().onSubmit("localhost:3000"));
     expect(observed.command.mock.calls).toEqual([
       [{ type: "navigate", url: "http://localhost:3000/" }],
     ]);
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="Address"]')!.value).toBe(
+      "http://localhost:3000/",
+    );
   } finally {
     await act(async () => root.unmount());
     window.removeEventListener("error", error);

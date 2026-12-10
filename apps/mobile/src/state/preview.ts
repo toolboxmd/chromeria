@@ -27,6 +27,8 @@ interface ThreadPreviewTabs {
   readonly revision: number;
   readonly sessions: ReadonlyArray<PreviewSessionSnapshot>;
   readonly listed: boolean;
+  /** Receive order of the last settled live list; 0 before one arrives. */
+  readonly listSeq: number;
 }
 
 const EMPTY_TABS: ThreadPreviewTabs = {
@@ -34,7 +36,11 @@ const EMPTY_TABS: ThreadPreviewTabs = {
   revision: 0,
   sessions: [],
   listed: false,
+  listSeq: 0,
 };
+
+// Shared by every thread and never reset, so any two receipts compare.
+let receivedLists = 0;
 const emptyTabsAtom = Atom.make(EMPTY_TABS).pipe(Atom.withLabel("mobile-preview-tabs:empty"));
 
 const MAX_REPLAY_EVENTS = 200;
@@ -96,7 +102,11 @@ const threadPreviewTabsAtom = Atom.family((threadKey: string) => {
       events = events.filter(
         (event) => event.serverEpoch === result.serverEpoch && event.revision > result.revision,
       );
-      return events.reduce<ThreadPreviewTabs>(applyEvent, { ...result, listed: true });
+      return events.reduce<ThreadPreviewTabs>(applyEvent, {
+        ...result,
+        listed: true,
+        listSeq: state.listSeq,
+      });
     };
     get.addFinalizer(() => {
       disposed = true;
@@ -104,8 +114,9 @@ const threadPreviewTabsAtom = Atom.family((threadKey: string) => {
     get.subscribe(listAtom, (result) => {
       if (!AsyncResult.isSuccess(result)) return;
       sawLiveList = true;
-      const next = applyList(result.value);
-      if (next) publish(next);
+      const next = applyList(result.value) ?? state;
+      // A refresh in flight still holds the old list; only a settled one counts as received.
+      publish(result.waiting ? next : { ...next, listSeq: ++receivedLists });
     });
     get.subscribe(eventsAtom, (result) => {
       if (!AsyncResult.isSuccess(result) || result.value.threadId !== ref.threadId) return;
@@ -164,6 +175,24 @@ const serverBrowserTabCountAtom = Atom.family((threadKey: string) =>
 );
 const noServerBrowserTabsAtom = Atom.make(0);
 
+interface ThreadServerList {
+  readonly serverEpoch: string | null;
+  readonly listSeq: number;
+}
+
+export const threadServerListAtom = Atom.family((threadKey: string) =>
+  Atom.make((get): ThreadServerList => {
+    const { serverEpoch, listSeq } = get(threadPreviewTabsAtom(threadKey));
+    return { serverEpoch, listSeq };
+  }).pipe(
+    Atom.withEquality(
+      (previous: ThreadServerList, next: ThreadServerList) =>
+        previous.serverEpoch === next.serverEpoch && previous.listSeq === next.listSeq,
+    ),
+  ),
+);
+const noServerListAtom = Atom.make<ThreadServerList>({ serverEpoch: null, listSeq: 0 });
+
 export function useThreadServerBrowserTabs(input: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -190,6 +219,21 @@ export function useThreadServerBrowserTabCount(input: {
           scopedThreadKey({ environmentId: input.environmentId, threadId: input.threadId }),
         )
       : noServerBrowserTabsAtom,
+  );
+}
+
+/** The epoch and receive order of the thread's last server tab list. */
+export function useThreadServerList(input: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly enabled: boolean;
+}): ThreadServerList {
+  return useAtomValue(
+    input.enabled
+      ? threadServerListAtom(
+          scopedThreadKey({ environmentId: input.environmentId, threadId: input.threadId }),
+        )
+      : noServerListAtom,
   );
 }
 

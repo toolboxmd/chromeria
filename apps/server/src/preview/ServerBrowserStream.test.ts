@@ -15,6 +15,8 @@ import {
   PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE,
   PreviewStreamHostSetup,
   type AuthEnvironmentScope,
+  OrchestratorMcpFailure,
+  WS_METHODS,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -32,7 +34,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
-import { PreviewViewers, layerViewers, routeLayer } from "./ServerBrowserStream.ts";
+import { PreviewViewers, clientHandlers, layerViewers, routeLayer } from "./ServerBrowserStream.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -235,6 +237,145 @@ it.effect.each([
         { ...input, viewerId: "00000000-0000-0000-0000-000000000002" },
       ]);
     }).pipe(Effect.scoped),
+);
+
+type ViewerOpenRow = {
+  readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
+  readonly operation?: "view" | "control";
+  readonly remote?: boolean;
+  readonly browser?: boolean;
+  readonly tabId?: string;
+  readonly serverEpoch?: string;
+  readonly tokenFails?: boolean;
+  readonly peer?: "absent" | "unlinked" | OrchestratorMcpFailure["code"];
+  readonly reason: "denied" | "unsupported" | "unavailable";
+};
+
+it.effect.each<[string, ViewerOpenRow]>([
+  ["missing operate scope", { operation: "control", reason: "denied" }],
+  ["viewer token refused", { tokenFails: true, reason: "denied" }],
+  ["unlinked environment", { remote: true, peer: "unlinked", reason: "denied" }],
+  ["peer refusal", { remote: true, peer: "capability_denied", reason: "denied" }],
+  ["no server browser", { browser: false, reason: "unsupported" }],
+  ["no peer support", { remote: true, peer: "absent", reason: "unsupported" }],
+  ["missing tab", { tabId: "tab_9_current", reason: "unavailable" }],
+  ["tab from an earlier server run", { serverEpoch: "earlier", reason: "unavailable" }],
+  ["missing tab on the peer", { remote: true, peer: "session_unavailable", reason: "unavailable" }],
+  [
+    "peer unreachable, gateway 5xx or invalid reply",
+    { remote: true, peer: "orchestration_error", reason: "unavailable" },
+  ],
+])("previewViewerOpen reports %s as its reason", ([, row]) =>
+  Effect.gen(function* () {
+    const here = EnvironmentId.make("here");
+    const there = EnvironmentId.make("there");
+    const linkedAt = DateTime.makeUnsafe("2036-04-07T00:00:00.000Z");
+    const peer = row.peer;
+    const peers =
+      peer === undefined || peer === "absent"
+        ? Layer.empty
+        : Layer.mergeAll(
+            Layer.mock(PeerAuthority.PeerAuthority, {
+              preparePreviewViewer: () =>
+                Effect.succeed({
+                  version: 1,
+                  environmentId: there,
+                  generation: "generation",
+                  recordId: "record",
+                  actionId: "action",
+                  digest: "digest",
+                  route: [there],
+                  descendant: false,
+                }),
+            }),
+            Layer.mock(PeerLinks.PeerLinks, {
+              get: () =>
+                peer === "unlinked"
+                  ? Effect.succeedNone
+                  : Effect.succeedSome({
+                      environmentId: there,
+                      label: "there",
+                      urls: ["https://there.test"],
+                      access: "full-access",
+                      linkedAt,
+                      expiresAt: linkedAt,
+                      lastReachedAt: null,
+                      lastError: null,
+                      launchIdentity: "generation",
+                    }),
+            }),
+            Layer.mock(PeerMcpClient.PeerMcpClient, {
+              openPreviewViewer: () =>
+                Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code: peer === "unlinked" ? "orchestration_error" : peer,
+                    message: "refused",
+                  }),
+                ),
+            }),
+          );
+    const services = yield* Layer.build(
+      layerViewers.pipe(
+        Layer.provide(makeAuth(row.scopes ?? [AuthOrchestrationReadScope]).layer),
+        Layer.provide(
+          Layer.mock(ServerEnvironment.ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(here),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(SessionStore.SessionStore, {
+            cookieName: "stream-test",
+            legacyCookieName: undefined,
+            issueViewerToken: () =>
+              row.tokenFails
+                ? Effect.fail(
+                    new SessionStore.SessionTokenRevokedError({
+                      sessionId: AuthSessionId.make("stream-test"),
+                      revokedAt: linkedAt,
+                    }),
+                  )
+                : Effect.die("unused"),
+          }),
+        ),
+        Layer.provide(
+          row.browser === false
+            ? Layer.empty
+            : Layer.mock(ServerBrowser.ServerBrowser, {
+                authorizeViewer: (resource) =>
+                  resource.tabId === "tab_1_current" && resource.serverEpoch === "current"
+                    ? Effect.void
+                    : Effect.fail(
+                        new ServerBrowser.ServerBrowserTabNotFoundError({
+                          threadId: resource.threadId,
+                          tabId: resource.tabId,
+                        }),
+                      ),
+              }),
+        ),
+        Layer.provide(peers),
+      ),
+    );
+    const handlers = clientHandlers(
+      {
+        sessionId: AuthSessionId.make("stream-test"),
+        subject: "stream-test",
+        method: "bearer-access-token",
+        scopes: row.scopes ?? [AuthOrchestrationReadScope],
+      },
+      Context.get(services, PreviewViewers),
+    );
+    const error = yield* handlers[WS_METHODS.previewViewerOpen]({
+      resource: {
+        type: "preview",
+        environmentId: row.remote ? there : here,
+        threadId: ThreadId.make("thread"),
+        tabId: row.tabId ?? "tab_1_current",
+        serverEpoch: row.serverEpoch ?? "current",
+      },
+      operation: row.operation ?? "view",
+    }).pipe(Effect.flip);
+    expect(error.reason).toBe(row.reason);
+  }).pipe(Effect.scoped),
 );
 
 it.live.each([

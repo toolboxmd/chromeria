@@ -359,6 +359,125 @@ export function compactDynamicToolOutput(
 // OpenCode 2 Code Mode reports a script's nested T3 tool calls as one item with the script's result.
 const OPENCODE_CODE_MODE_TOOL_NAME = "execute";
 
+/**
+ * Whether a saved browser tab can still open, judged in its owning thread by local receive order.
+ * A list received after the tab, from another epoch, means its run ended. A list from before it
+ * cannot tell: ask for a newer list and keep showing. Elsewhere, or without a list, show.
+ */
+export function savedBrowserTabState(
+  resource: ToolResource,
+  /** The owning thread's list sequence when this client first saw the tab there. */
+  seenAtListSeq: number,
+  owner: {
+    readonly environmentId: string;
+    readonly threadId: string;
+    readonly serverEpoch: string | null;
+    /** Increases with every list this client receives; 0 before the first. */
+    readonly listSeq: number;
+  },
+): "shown" | "hidden" | "unconfirmed" {
+  if (!isSavedBrowserTabOf(resource, owner) || owner.serverEpoch === null) return "shown";
+  if (resource.serverEpoch === owner.serverEpoch) return "shown";
+  return owner.listSeq > seenAtListSeq ? "hidden" : "unconfirmed";
+}
+
+type SavedBrowserTabOwner = Parameters<typeof savedBrowserTabState>[2];
+
+/**
+ * Judges a client's saved browser tabs across renders. First sight is recorded only in the tab's
+ * owning thread, against that thread's list; a tab shown anywhere else is never hidden.
+ */
+type SavedBrowserThread = { readonly environmentId: string; readonly threadId: string };
+
+interface SavedBrowserThreadMemory {
+  /** Committed components rendering this thread's tabs; at zero the memory is released. */
+  retainers: number;
+  readonly seenAtListSeq: Map<string, number>;
+  refreshedAtListSeq: number | null;
+}
+
+const savedBrowserThreadKey = (thread: SavedBrowserThread) =>
+  JSON.stringify([thread.environmentId, thread.threadId]);
+
+/** Only a settled list of the owning thread orders anything; sequence 0 means none, or disabled. */
+const isOrderedBy = (resource: ToolResource, owner: SavedBrowserTabOwner) =>
+  isSavedBrowserTabOf(resource, owner) && owner.listSeq !== 0;
+
+/**
+ * Judges a client's saved browser tabs per owning thread. Rendering only reads (`judge`); the
+ * commit writes (`retain`, then `record`), so a render React abandons leaves nothing behind. A tab
+ * shown outside its owning thread, or before a settled list, is never hidden.
+ */
+export function createSavedBrowserTabJudge() {
+  const threads = new Map<string, SavedBrowserThreadMemory>();
+  return {
+    /** Safe in render. A tab not recorded yet counts as first read at this list. */
+    judge(resources: ReadonlyArray<ToolResource>, owner: SavedBrowserTabOwner) {
+      const seen = threads.get(savedBrowserThreadKey(owner))?.seenAtListSeq;
+      const judged = resources.map((resource) => {
+        if (!isOrderedBy(resource, owner)) return { resource, state: "shown" as const };
+        const at = seen?.get(JSON.stringify(resource)) ?? owner.listSeq;
+        return { resource, state: savedBrowserTabState(resource, at, owner) };
+      });
+      return {
+        shown: judged.filter((entry) => entry.state !== "hidden").map((entry) => entry.resource),
+        /** The owner's list sequence while a tab waits for a newer list, otherwise null. */
+        unconfirmedAtListSeq: judged.some((entry) => entry.state === "unconfirmed")
+          ? owner.listSeq
+          : null,
+      };
+    },
+    /** Commit phase: keeps a thread's memory while a component renders it; returns its release. */
+    retain(thread: SavedBrowserThread): () => void {
+      const key = savedBrowserThreadKey(thread);
+      let entry = threads.get(key);
+      if (entry === undefined) {
+        entry = { retainers: 0, seenAtListSeq: new Map(), refreshedAtListSeq: null };
+        threads.set(key, entry);
+      }
+      const retained = entry;
+      retained.retainers += 1;
+      return () => {
+        retained.retainers -= 1;
+        // After the commit: an effect replay or a row replacing this one retains it again first.
+        queueMicrotask(() => {
+          if (retained.retainers === 0 && threads.get(key) === retained) threads.delete(key);
+        });
+      };
+    },
+    /** Commit phase, after `retain`: records the first read of each tab at the owner's list. */
+    record(resources: ReadonlyArray<ToolResource>, owner: SavedBrowserTabOwner): void {
+      const entry = threads.get(savedBrowserThreadKey(owner));
+      if (entry === undefined) return;
+      for (const resource of resources) {
+        if (!isOrderedBy(resource, owner)) continue;
+        const key = JSON.stringify(resource);
+        if (!entry.seenAtListSeq.has(key)) entry.seenAtListSeq.set(key, owner.listSeq);
+      }
+    },
+    /** True once per retained thread and list, so every row waiting on it shares one refresh. */
+    claimRefresh(thread: SavedBrowserThread, listSeq: number): boolean {
+      const entry = threads.get(savedBrowserThreadKey(thread));
+      if (entry === undefined || entry.refreshedAtListSeq === listSeq) return false;
+      entry.refreshedAtListSeq = listSeq;
+      return true;
+    },
+  };
+}
+
+/** A preview resource for a tab of exactly this environment and thread. */
+function isSavedBrowserTabOf(
+  resource: ToolResource,
+  thread: { readonly environmentId: string; readonly threadId: string },
+): resource is PreviewViewerResource {
+  return (
+    !("_tag" in resource) &&
+    resource.type === "preview" &&
+    resource.environmentId === thread.environmentId &&
+    resource.threadId === thread.threadId
+  );
+}
+
 /** Navigation metadata only; opening any resource still requires server admission. */
 export function resourcesFromToolItem(item: {
   readonly output?: unknown;

@@ -161,6 +161,16 @@ after 30 minutes unused unless someone is watching them or a page watch is activ
 The agent browser allows up to 8 tabs per agent session and 32 per environment;
 agents can close or reuse tabs to make room.
 
+**View browser**, under an agent's tool call on web and desktop or in the
+thread's top bar on a phone, opens the tab that call used. A server restart
+ends all its tabs. In the tab's own thread, the button disappears once your
+client has received that thread's tab list from the restarted server after it
+first read the tool result in that thread. Until then, and wherever the button
+appears outside its own thread, it stays, and opening a tab that has closed
+says it is unavailable. To leave the viewer, use **Close view** in its toolbar
+on web and desktop, or the **×** at the left of the address bar on a phone,
+which stays below the status bar.
+
 For streaming controls and Linux setup, see
 [Browser on a remote environment](remote-access.md#browser-on-a-remote-environment).
 

@@ -4,6 +4,8 @@ import {
   commandIndicatesFailure,
   compactDynamicToolOutput,
   compactT3McpToolOutput,
+  createSavedBrowserTabJudge,
+  savedBrowserTabState,
   resourcesFromToolItem,
   mcpToolResultOutput,
   SEND_TO_USER_MAX_LENGTH,
@@ -167,6 +169,127 @@ describe("compactDynamicToolOutput", () => {
     expect(
       resourcesFromToolItem({ status: "cancelled", output: { resource: previewResource } }),
     ).toEqual([]);
+  });
+
+  it.each([
+    ["another epoch, listed after it was seen", "epoch-2", 2, 1, "hidden"],
+    ["another epoch, listed before it was seen", "epoch-2", 2, 2, "unconfirmed"],
+    ["the listed epoch", "epoch-1", 2, 1, "shown"],
+    ["no list yet", null, 0, 0, "shown"],
+  ] as const)(
+    "judges a saved browser tab from %s by receive order",
+    (_, serverEpoch, listSeq, seenAtListSeq, expected) => {
+      const [preview, device] = resourcesFromToolItem({
+        status: "completed",
+        output: { resources: [previewResource, deviceResource] },
+      });
+      // previewResource is a tab of epoch-1 owned by thread-b in environment-b.
+      const owner = { environmentId: "environment-b", threadId: "thread-b", serverEpoch, listSeq };
+      expect(savedBrowserTabState(preview!, seenAtListSeq, owner)).toBe(expected);
+      expect(savedBrowserTabState(device!, seenAtListSeq, owner)).toBe("shown");
+      // Shown in another thread or environment, it is never judged.
+      for (const elsewhere of [
+        { ...owner, environmentId: "environment-c" },
+        { ...owner, threadId: "thread-c" },
+      ])
+        expect(savedBrowserTabState(preview!, seenAtListSeq, elsewhere)).toBe("shown");
+    },
+  );
+
+  it("judges a saved tab only in its owning thread and shares one refresh per list", () => {
+    const [tab] = resourcesFromToolItem({
+      status: "completed",
+      output: { resource: { ...previewResource, serverEpoch: "epoch-new", tabId: "tab-new" } },
+    });
+    const judge = createSavedBrowserTabJudge();
+    const owner = { environmentId: "environment-b", threadId: "thread-b" };
+    // A committed read: retain the thread, record, then judge.
+    const commit = (list: { serverEpoch: string; listSeq: number }) => {
+      judge.retain(owner);
+      judge.record([tab!], { ...owner, ...list });
+      return judge.judge([tab!], { ...owner, ...list });
+    };
+    // In a linked caller thread whose own list is newer, it is never judged or recorded.
+    const caller = { environmentId: "environment-a", threadId: "thread-a", serverEpoch: "x" };
+    judge.retain(caller);
+    judge.record([tab!], { ...caller, listSeq: 3 });
+    expect(judge.judge([tab!], { ...caller, listSeq: 3 })).toEqual({
+      shown: [tab],
+      unconfirmedAtListSeq: null,
+    });
+    // In its owner, whose cached list (#8) is from the old run: it waits for a newer list.
+    expect(commit({ serverEpoch: "epoch-old", listSeq: 8 })).toEqual({
+      shown: [tab],
+      unconfirmedAtListSeq: 8,
+    });
+    expect(judge.claimRefresh(owner, 8)).toBe(true);
+    expect(judge.claimRefresh(owner, 8)).toBe(false);
+    // The newer list names its run, so it stays; a later list from another run hides it.
+    expect(commit({ serverEpoch: "epoch-new", listSeq: 9 }).shown).toEqual([tab]);
+    expect(commit({ serverEpoch: "epoch-next", listSeq: 10 }).shown).toEqual([]);
+  });
+
+  it("records first reads only in a committed thread with a settled list", () => {
+    const [tab] = resourcesFromToolItem({
+      status: "completed",
+      output: { resource: { ...previewResource, serverEpoch: "epoch-new", tabId: "tab-gap" } },
+    });
+    const judge = createSavedBrowserTabJudge();
+    const owner = { environmentId: "environment-b", threadId: "thread-b" };
+    // A render React abandons only judges: nothing is kept, and no refresh can be claimed.
+    expect(judge.judge([tab!], { ...owner, serverEpoch: "epoch-old", listSeq: 4 })).toEqual({
+      shown: [tab],
+      unconfirmedAtListSeq: 4,
+    });
+    expect(judge.claimRefresh(owner, 4)).toBe(false);
+    judge.retain(owner);
+    // Browser capability off (or no list yet): a synthetic empty list records nothing.
+    judge.record([tab!], { ...owner, serverEpoch: null, listSeq: 0 });
+    expect(judge.judge([tab!], { ...owner, serverEpoch: null, listSeq: 0 }).shown).toEqual([tab]);
+    // Its first committed read is at the warm list (#5) from before the tab: it waits, so the
+    // abandoned read at #4 did not count.
+    judge.record([tab!], { ...owner, serverEpoch: "epoch-old", listSeq: 5 });
+    expect(judge.judge([tab!], { ...owner, serverEpoch: "epoch-old", listSeq: 5 })).toEqual({
+      shown: [tab],
+      unconfirmedAtListSeq: 5,
+    });
+  });
+
+  it("settles a long history with one refresh and keeps nothing after its thread is gone", async () => {
+    const tabs = Array.from(
+      { length: 1_500 },
+      (_, index) =>
+        resourcesFromToolItem({
+          status: "completed",
+          output: { resource: { ...previewResource, tabId: `tab-${index}` } },
+        })[0]!,
+    );
+    const judge = createSavedBrowserTabJudge();
+    const owner = { environmentId: "environment-b", threadId: "thread-b" };
+    const release = judge.retain(owner);
+    // The history is read against list #5 from a newer run: one shared refresh.
+    judge.record(tabs, { ...owner, serverEpoch: "epoch-2", listSeq: 5 });
+    const first = judge.judge(tabs, { ...owner, serverEpoch: "epoch-2", listSeq: 5 });
+    expect(first.unconfirmedAtListSeq).toBe(5);
+    expect(judge.claimRefresh(owner, 5)).toBe(true);
+    // Every later list settles all 1,500 tabs, so nothing asks again.
+    for (const listSeq of [6, 7, 8]) {
+      judge.record(tabs, { ...owner, serverEpoch: "epoch-2", listSeq });
+      const later = judge.judge(tabs, { ...owner, serverEpoch: "epoch-2", listSeq });
+      expect(later).toEqual({ shown: [], unconfirmedAtListSeq: null });
+    }
+    // A release followed by a retain in the same commit (an effect replay) keeps the memory.
+    release();
+    const replay = judge.retain(owner);
+    await Promise.resolve();
+    expect(judge.judge(tabs, { ...owner, serverEpoch: "epoch-2", listSeq: 9 }).shown).toEqual([]);
+    // Once nothing renders the thread after the commit, its memory goes; reading it starts over.
+    replay();
+    await Promise.resolve();
+    expect(judge.judge(tabs, { ...owner, serverEpoch: "epoch-2", listSeq: 9 })).toEqual({
+      shown: tabs,
+      unconfirmedAtListSeq: 9,
+    });
   });
 
   it("does not turn failed, malformed or unbounded resource output into navigation", () => {

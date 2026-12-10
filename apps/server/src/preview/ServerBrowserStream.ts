@@ -190,13 +190,16 @@ export const layerViewers = Layer.effect(
     ) {
       if (Option.isNone(browser) || browser.value.authorizeViewer === undefined)
         return yield* viewerUnsupported();
-      yield* browser.value
-        .authorizeViewer(input.resource)
-        .pipe(
-          Effect.mapError(() =>
-            viewerRefused("This exact browser opening is no longer available."),
-          ),
-        );
+      // A missing tab is not a permission refusal: the tab closed or the server restarted.
+      yield* browser.value.authorizeViewer(input.resource).pipe(
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "session_unavailable",
+              message: "This exact browser opening is no longer available.",
+            }),
+        ),
+      );
     });
     const issue = Effect.fn("ServerBrowserStream.issue")(function* (
       sessionId: AuthSessionId,

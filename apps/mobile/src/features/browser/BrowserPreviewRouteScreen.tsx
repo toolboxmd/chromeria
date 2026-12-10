@@ -8,9 +8,8 @@ import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import { msg, useGT, useMessages } from "gt-react-native";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AppState, Platform, TextInput, View, Pressable } from "react-native";
+import { AppState, Platform, View } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
-import { AppText } from "../../components/ui/AppText";
 import { ControlPill } from "../../components/ui/ControlPill";
 import { Menu } from "../../components/ui/Menu";
 import { useContentTopInset } from "../../components/ui/useBarInset";
@@ -88,7 +87,8 @@ function QualifiedBrowserPreviewScreen({
   const [foreground, setForeground] = useState(AppState.currentState !== "background");
   const [selected, setSelected] = useState(resource);
   const [tabs, setTabs] = useState([resource]);
-  const [address, setAddress] = useState("");
+  // The stream reports no page URL, so the bar shows what was last sent to each tab.
+  const [addresses, setAddresses] = useState<Readonly<Record<string, string>>>({});
   const [canControl, setCanControl] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [pictureInPicture, setPictureInPicture] = useState(NO_PICTURE_IN_PICTURE);
@@ -100,114 +100,102 @@ function QualifiedBrowserPreviewScreen({
     );
     return () => subscription.remove();
   }, []);
-  const navigate = () => {
-    if (!canControl || !streaming || !address.trim()) return;
-    const stream = streamRef.current;
-    if (stream === null) return;
-    try {
-      stream.command({ type: "navigate", url: normalizePreviewUrl(address) });
-    } catch {
-      Dialog.alert(gt`Could not open this address`, gt`Enter an http or https URL.`);
-    }
-  };
+  const ready = streaming && canControl;
+  const command: PreviewStreamRef["command"] = (input) => streamRef.current?.command(input);
   return (
-    <View className="flex-1 bg-sheet">
-      <SheetHeader
-        title={gt({ context: "screen title" })`Browser`}
-        onClose={onClose}
-        accessibilityLabel={gt`Close browser`}
-        actions={
-          Platform.OS === "ios" && pictureInPicture.supported
-            ? [
-                {
-                  accessibilityLabel: pictureInPicture.active
-                    ? gt`Exit picture in picture`
-                    : gt`Picture in picture`,
-                  icon: {
+    // The route hides the native header, so the browser bar keeps the controls in the safe area.
+    <SafeAreaView
+      edges={["left", "right"]}
+      style={{ flex: 1, backgroundColor: themeVariables["--color-sheet-solid"] }}
+    >
+      <BrowserChrome
+        scrollsUnderBar={false}
+        bar={{
+          url: addresses[selected.tabId] ?? "",
+          editable: ready,
+          canGoBack: ready,
+          onClose,
+          onBack: () => command({ type: "history", delta: -1 }),
+          onReload: () => command({ type: "reload" }),
+          onSubmit: (value) => {
+            const url = normalizedOrNull(value);
+            if (url === null)
+              Dialog.alert(gt`Could not open this address`, gt`Enter an http or https URL.`);
+            else {
+              command({ type: "navigate", url });
+              setAddresses((current) => ({ ...current, [selected.tabId]: url }));
+            }
+          },
+          trailing: (
+            <>
+              {Platform.OS === "ios" && pictureInPicture.supported ? (
+                <ControlPill
+                  icon={{
                     ios: pictureInPicture.active ? "pip.exit" : "pip.enter",
                     android: "visibility",
-                  },
-                  onPress: () => streamRef.current?.togglePictureInPicture(),
-                },
-              ]
-            : []
-        }
-        menus={
-          tabs.length > 1
-            ? [
-                {
-                  title: gt({ context: "browser tabs menu" })`Tabs`,
-                  icon: "square.on.square",
-                  items: tabs.map((tab, index) => ({
-                    id: `tab-${index}`,
+                  }}
+                  accessibilityLabel={
+                    pictureInPicture.active ? gt`Exit picture in picture` : gt`Picture in picture`
+                  }
+                  onPress={() => streamRef.current?.togglePictureInPicture()}
+                />
+              ) : null}
+              {tabs.length > 1 ? (
+                <Menu
+                  accessible
+                  accessibilityLabel={gt({ context: "browser tabs menu" })`Tabs`}
+                  accessibilityRole="button"
+                  actions={tabs.map((tab, index) => ({
+                    id: tab.tabId,
                     title: gt`Browser ${{ number: String(index + 1) }}`,
-                    selected: tab.tabId === selected.tabId,
-                    onPress: () => {
-                      setSelected(tab);
-                      setPictureInPicture(NO_PICTURE_IN_PICTURE);
-                    },
-                  })),
-                },
-              ]
-            : []
-        }
-      />
-      <View className="flex-row items-center gap-3 px-4 py-2">
-        <Pressable accessibilityRole="button" onPress={onClose}>
-          <AppText>{gt`Close view`}</AppText>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          disabled={!streaming || !canControl}
-          onPress={() => streamRef.current?.command({ type: "history", delta: -1 })}
-        >
-          <AppText>{gt({ context: "browser history" })`Back`}</AppText>
-        </Pressable>
-        <TextInput
-          className="flex-1 text-foreground"
-          accessibilityLabel={gt`Browser address`}
-          placeholder={gt({ context: "browser address bar" })`Address`}
-          value={address}
-          onChangeText={setAddress}
-          onSubmitEditing={navigate}
-          autoCapitalize="none"
-          autoCorrect={false}
-          editable={streaming && canControl}
-        />
-        <Pressable
-          accessibilityRole="button"
-          disabled={!streaming || !canControl}
-          onPress={navigate}
-        >
-          <AppText>{gt({ context: "navigate to the address" })`Go`}</AppText>
-        </Pressable>
-      </View>
-      <PreviewStreamWebView
-        key={`${selected.environmentId}:${selected.threadId}:${selected.tabId}:${selected.serverEpoch}`}
-        environmentId={environmentId}
-        resource={selected}
-        threadId={selected.threadId}
-        tabId={selected.tabId}
-        paused={!(focused || pictureInPicture.active)}
-        backgrounded={!(foreground || pictureInPicture.active)}
-        ref={streamRef}
-        interactive
-        background={themeVariables["--color-sheet-solid"]}
-        onPictureInPicture={(state, detail) => {
-          setPictureInPicture(state);
-          if (detail) Dialog.alert(gt`Picture in picture is unavailable`, detail);
+                    state: tab.tabId === selected.tabId ? "on" : "off",
+                  }))}
+                  onPressAction={({ nativeEvent }) => {
+                    const tab = tabs.find((entry) => entry.tabId === nativeEvent.event);
+                    if (tab === undefined) return;
+                    setSelected(tab);
+                    setPictureInPicture(NO_PICTURE_IN_PICTURE);
+                  }}
+                >
+                  <ControlPill
+                    icon="square.on.square"
+                    accessibilityLabel={gt({ context: "browser tabs menu" })`Tabs`}
+                  />
+                </Menu>
+              ) : null}
+            </>
+          ),
         }}
-        onStreamingChange={setStreaming}
-        onControl={(control) => setCanControl(control?.controller === "you")}
-        onPopup={(popup) => {
-          setTabs((current) =>
-            current.some((tab) => tab.tabId === popup.tabId) ? current : [...current, popup],
-          );
-          setSelected(popup);
-          setPictureInPicture(NO_PICTURE_IN_PICTURE);
-        }}
-      />
-    </View>
+      >
+        {() => (
+          <PreviewStreamWebView
+            key={`${selected.environmentId}:${selected.threadId}:${selected.tabId}:${selected.serverEpoch}`}
+            environmentId={environmentId}
+            resource={selected}
+            threadId={selected.threadId}
+            tabId={selected.tabId}
+            paused={!(focused || pictureInPicture.active)}
+            backgrounded={!(foreground || pictureInPicture.active)}
+            ref={streamRef}
+            interactive
+            background={themeVariables["--color-sheet-solid"]}
+            onPictureInPicture={(state, detail) => {
+              setPictureInPicture(state);
+              if (detail) Dialog.alert(gt`Picture in picture is unavailable`, detail);
+            }}
+            onStreamingChange={setStreaming}
+            onControl={(control) => setCanControl(control?.controller === "you")}
+            onPopup={(popup) => {
+              setTabs((current) =>
+                current.some((tab) => tab.tabId === popup.tabId) ? current : [...current, popup],
+              );
+              setSelected(popup);
+              setPictureInPicture(NO_PICTURE_IN_PICTURE);
+            }}
+          />
+        )}
+      </BrowserChrome>
+    </SafeAreaView>
   );
 }
 

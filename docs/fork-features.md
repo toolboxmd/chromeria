@@ -2373,6 +2373,10 @@ sources and reasons.
     "https://github.com/pingdotgg/t3code/pull/34293"
   ],
   "newFiles": [
+    "apps/mobile/src/features/threads/ToolResourcesBar.tsx",
+    "apps/mobile/src/features/threads/ToolResourcesBar.test.tsx",
+    "apps/web/src/components/chat/ToolResourceLinks.tsx",
+    "apps/web/src/components/chat/ToolResourceLinks.browser.test.tsx",
     "apps/server/src/testUtils/loopbackHttpServer.ts",
     "apps/server/src/scheduledTasks/DestinationAutomationAuthority.ts",
     "apps/server/src/scheduledTasks/DestinationAutomationAuthority.test.ts",
@@ -2584,6 +2588,8 @@ sources and reasons.
     "apps/mobile/src/features/devices/threadDevicePreviews.ts",
     "apps/mobile/src/state/device.ts",
     "apps/mobile/src/state/preview.ts",
+    "apps/mobile/src/state/preview.test.ts",
+    "apps/web/src/previewStateStore.ts",
     "apps/server/src/assets/AssetAccess.ts",
     "apps/server/src/device/DeviceHubProxy.test.ts",
     "apps/server/src/device/DeviceHubProxy.ts",
