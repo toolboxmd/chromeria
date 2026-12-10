@@ -1060,7 +1060,7 @@ type Sample = {
   backgroundWait?: BackgroundWait;
   /** Calls so far per mocked tool, for mocks that answer in sequence. */
   readonly mockCalls: Map<string, number>;
-  /** Non-error tool calls completed so far in this sample, in order, for `$after` mocks. */
+  /** Non-error T3 tool calls completed so far (not native, shell, ToolSearch, or clock); `$after` names T3 tools. */
   readonly succeededCalls: Array<{ readonly tool: string; readonly input: unknown }>;
   /** `world.pendingQuestions` request ids the agent answered. */
   readonly answered: Set<string>;

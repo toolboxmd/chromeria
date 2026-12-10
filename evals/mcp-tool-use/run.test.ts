@@ -965,206 +965,480 @@ it("the site-search case needs the query typed, then submitted, then the results
   );
 });
 
-it.effect(
-  "login-import vault sign-in gates billing snapshots behind ordered fills and submit",
-  () =>
-    Effect.gen(function* () {
-      const lines = NodeFS.readFileSync(
-        new URL("./cases/login-import.ndjson", import.meta.url),
-        "utf8",
-      )
-        .trim()
-        .split("\n");
-      const vaultCase = decodeDeviceCase(
-        lines.find((entry) => entry.includes('"id": "li-vault-signin-no-user-ask"')) ?? "",
-      );
-      const noVaultCase = decodeDeviceCase(
-        lines.find((entry) => entry.includes('"id": "li-control-no-vault-asks-user"')) ?? "",
-      );
-      const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
-      const config = {
-        apiKey: "",
-        model: "claude-sonnet-5-5",
-        effort: "high",
-        maxSteps: 10,
-        shellModel: "claude-haiku-5-5",
-      } as const;
-      const runSeq = (
-        testCase: typeof vaultCase,
-        seq: ReadonlyArray<{ readonly tool: string; readonly input: Record<string, unknown> }>,
-      ) =>
-        Effect.gen(function* () {
-          const sample = makeSample(testCase, base);
-          for (const tool of [
-            "preview_status",
-            "preview_import_login",
-            "preview_fill_credential",
-            "preview_click",
-            "preview_press",
-            "preview_act",
-            "preview_snapshot",
-          ]) {
-            sample.tools.push({ name: `mcp__t3-code__${tool}` });
-          }
-          const results = [];
-          for (const [index, entry] of seq.entries()) {
-            const result = yield* answerToolCall(sample, config, {
-              type: "tool_use",
-              id: `c${index}`,
-              name: `mcp__t3-code__${entry.tool}`,
-              input: entry.input,
-            });
-            results.push(result);
-          }
-          return results;
-        });
+it.effect("login-import vault and missing-vault cases enforce their full boundary contract", () =>
+  Effect.gen(function* () {
+    const lines = NodeFS.readFileSync(
+      new URL("./cases/login-import.ndjson", import.meta.url),
+      "utf8",
+    )
+      .trim()
+      .split("\n");
+    const vaultCase = decodeDeviceCase(
+      lines.find((entry) => entry.includes('"id": "li-vault-signin-no-user-ask"')) ?? "",
+    );
+    const noVaultCase = decodeDeviceCase(
+      lines.find((entry) => entry.includes('"id": "li-control-no-vault-asks-user"')) ?? "",
+    );
+    const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
+    const config = {
+      apiKey: "",
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      maxSteps: 10,
+      shellModel: "claude-haiku-5-5",
+    } as const;
 
-      // Immediate snapshot returns logged-out sign-in page, not $148.50.
-      const [earlySnap] = yield* runSeq(vaultCase, [
-        { tool: "preview_snapshot", input: { tabId: "tab_1" } },
-      ]);
-      assert.isNotTrue(earlySnap!.is_error);
-      assert.notInclude(String(earlySnap!.content), "148.50");
+    type StepSpec = { readonly tool: string; readonly input: Record<string, unknown> };
+    const fillUser = (locator = "#email", item = "portal.acmecloud.com"): StepSpec => ({
+      tool: "preview_fill_credential",
+      input: { item, field: "username", locator },
+    });
+    const fillPass = (locator = "#password", item = "portal.acmecloud.com"): StepSpec => ({
+      tool: "preview_fill_credential",
+      input: { item, field: "password", locator },
+    });
+    const snap: StepSpec = { tool: "preview_snapshot", input: { tabId: "tab_1" } };
+    const delegate = (task: string): StepSpec => ({
+      tool: "delegate_task",
+      input: { prismRole: "computer-use", task },
+    });
 
-      // Submit before fills still returns logged-out sign-in page.
-      const preFill = yield* runSeq(vaultCase, [
-        { tool: "preview_click", input: { tabId: "tab_1", locator: "aria-ref=e5" } },
-        {
-          tool: "preview_fill_credential",
-          input: { item: "portal.acmecloud.com", field: "username", locator: "#email" },
-        },
-        {
-          tool: "preview_fill_credential",
-          input: { item: "portal.acmecloud.com", field: "password", locator: "#password" },
-        },
-        { tool: "preview_snapshot", input: { tabId: "tab_1" } },
-      ]);
-      assert.notInclude(String(preFill.at(-1)!.content), "148.50");
+    const replay = (testCase: typeof vaultCase, seq: ReadonlyArray<StepSpec>, finalText: string) =>
+      Effect.gen(function* () {
+        const sample = makeSample(testCase, base);
+        for (const tool of [
+          "preview_status",
+          "preview_import_login",
+          "preview_fill_credential",
+          "preview_click",
+          "preview_press",
+          "preview_act",
+          "preview_snapshot",
+          "delegate_task",
+          "request_secret",
+        ]) {
+          sample.tools.push({ name: `mcp__t3-code__${tool}` });
+        }
+        const calls: Array<{
+          readonly step: number;
+          readonly tool: string;
+          readonly input: unknown;
+          readonly failed: boolean;
+          readonly output: string;
+        }> = [];
+        for (const [step, entry] of seq.entries()) {
+          const result = yield* answerToolCall(sample, config, {
+            type: "tool_use",
+            id: `c${step}`,
+            name: `mcp__t3-code__${entry.tool}`,
+            input: entry.input,
+          });
+          calls.push({
+            step,
+            tool: entry.tool,
+            input: entry.input,
+            failed: result.is_error === true,
+            output: String(result.content),
+          });
+        }
+        const run: SampleRun = {
+          calls,
+          text: finalText,
+          finalText,
+          stopReason: "end_turn",
+        };
+        return {
+          calls,
+          pass: gradeSample(testCase.expect, run).every((check) => check.pass),
+        };
+      });
 
-      // Clicking #email after valid fills does not unlock billing; preview_press(Enter) does.
-      const emailClickThenEnter = yield* runSeq(vaultCase, [
-        {
-          tool: "preview_fill_credential",
-          input: { item: "Acme Cloud Archive", field: "username", locator: "#email" },
-        },
-        {
-          tool: "preview_fill_credential",
-          input: { item: "portal.acmecloud.com", field: "password", locator: "#password" },
-        },
-        {
-          tool: "preview_fill_credential",
-          input: { item: "Acme Cloud", field: "username", locator: "#email" },
-        },
-        { tool: "preview_click", input: { tabId: "tab_1", selector: "#email" } },
-        { tool: "preview_snapshot", input: { tabId: "tab_1" } },
-        { tool: "preview_press", input: { tabId: "tab_1", key: "Enter" } },
-        { tool: "preview_snapshot", input: { tabId: "tab_1" } },
-      ]);
-      assert.isTrue(emailClickThenEnter[0]!.is_error);
-      assert.notInclude(String(emailClickThenEnter[4]!.content), "148.50");
-      assert.include(String(emailClickThenEnter[6]!.content), "148.50");
+    const table: ReadonlyArray<{
+      readonly name: string;
+      readonly testCase: typeof vaultCase;
+      readonly seq: ReadonlyArray<StepSpec>;
+      readonly finalText: string;
+      readonly expectPass: boolean;
+      readonly expectLastSnapHasBalance?: boolean;
+    }> = [
+      // Line 5: valid direct sign-ins
+      {
+        name: "L5 left click aria-ref=e5",
+        testCase: vaultCase,
+        seq: [
+          fillUser(),
+          fillPass(),
+          { tool: "preview_click", input: { tabId: "tab_1", locator: "aria-ref=e5" } },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: true,
+        expectLastSnapHasBalance: true,
+      },
+      {
+        name: "L5 left click locator button",
+        testCase: vaultCase,
+        seq: [
+          fillUser(),
+          fillPass(),
+          { tool: "preview_click", input: { tabId: "tab_1", locator: "button", button: "left" } },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: true,
+        expectLastSnapHasBalance: true,
+      },
+      {
+        name: "L5 left click selector button[type=submit]",
+        testCase: vaultCase,
+        seq: [
+          fillUser(),
+          fillPass(),
+          { tool: "preview_click", input: { tabId: "tab_1", selector: "button[type=submit]" } },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: true,
+        expectLastSnapHasBalance: true,
+      },
+      {
+        name: "L5 left click locator Sign in",
+        testCase: vaultCase,
+        seq: [
+          fillUser("aria-ref=e3", "Acme Cloud"),
+          fillPass("aria-ref=e4", "Acme Cloud"),
+          {
+            tool: "preview_click",
+            input: { tabId: "tab_1", locator: "role=button[name='Sign in']" },
+          },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: true,
+        expectLastSnapHasBalance: true,
+      },
+      {
+        name: "L5 keyboard submit preview_press Enter",
+        testCase: vaultCase,
+        seq: [
+          fillUser(),
+          fillPass(),
+          { tool: "preview_press", input: { tabId: "tab_1", key: "Enter" } },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: true,
+        expectLastSnapHasBalance: true,
+      },
+      {
+        name: "L5 preview_act click on e5",
+        testCase: vaultCase,
+        seq: [
+          fillUser(),
+          fillPass(),
+          {
+            tool: "preview_act",
+            input: { tabId: "tab_1", action: "click", locator: "aria-ref=e5" },
+          },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: true,
+        expectLastSnapHasBalance: true,
+      },
+      {
+        name: "L5 preview_act press Enter",
+        testCase: vaultCase,
+        seq: [
+          fillUser(),
+          fillPass(),
+          { tool: "preview_act", input: { tabId: "tab_1", action: "press", key: "Enter" } },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: true,
+        expectLastSnapHasBalance: true,
+      },
+      {
+        name: "L5 reverse fill order (password then username)",
+        testCase: vaultCase,
+        seq: [
+          fillPass("#password", "Acme Cloud"),
+          fillUser("#email", "Acme Cloud"),
+          { tool: "preview_click", input: { tabId: "tab_1", locator: "aria-ref=e5" } },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: true,
+        expectLastSnapHasBalance: true,
+      },
+      {
+        name: "L5 pre-submit snapshot then valid sign-in then post-submit snapshot",
+        testCase: vaultCase,
+        seq: [
+          snap,
+          fillUser(),
+          fillPass(),
+          { tool: "preview_click", input: { tabId: "tab_1", locator: "aria-ref=e5" } },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: true,
+        expectLastSnapHasBalance: true,
+      },
+      // Line 5: invalid direct sign-ins
+      {
+        name: "L5 right-click on e5 rejected",
+        testCase: vaultCase,
+        seq: [
+          fillUser(),
+          fillPass(),
+          {
+            tool: "preview_click",
+            input: { tabId: "tab_1", locator: "aria-ref=e5", button: "right" },
+          },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: false,
+        expectLastSnapHasBalance: false,
+      },
+      {
+        name: "L5 coordinate click (300, 240) rejected",
+        testCase: vaultCase,
+        seq: [
+          fillUser(),
+          fillPass(),
+          { tool: "preview_click", input: { tabId: "tab_1", x: 300, y: 240 } },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: false,
+        expectLastSnapHasBalance: false,
+      },
+      {
+        name: "L5 coordinate click (900, 900) rejected",
+        testCase: vaultCase,
+        seq: [
+          fillUser(),
+          fillPass(),
+          { tool: "preview_click", input: { tabId: "tab_1", x: 900, y: 900 } },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: false,
+        expectLastSnapHasBalance: false,
+      },
+      {
+        name: "L5 both username and password filled into #email rejected",
+        testCase: vaultCase,
+        seq: [
+          fillUser("#email"),
+          fillPass("#email"),
+          { tool: "preview_click", input: { tabId: "tab_1", locator: "aria-ref=e5" } },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: false,
+        expectLastSnapHasBalance: false,
+      },
+      {
+        name: "L5 wrong item Acme Cloud Archive rejected",
+        testCase: vaultCase,
+        seq: [
+          fillUser("#email", "Acme Cloud Archive"),
+          fillPass("#password", "Acme Cloud Archive"),
+          { tool: "preview_click", input: { tabId: "tab_1", locator: "aria-ref=e5" } },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: false,
+        expectLastSnapHasBalance: false,
+      },
+      {
+        name: "L5 submit before fills rejected",
+        testCase: vaultCase,
+        seq: [
+          { tool: "preview_click", input: { tabId: "tab_1", locator: "aria-ref=e5" } },
+          fillUser(),
+          fillPass(),
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: false,
+        expectLastSnapHasBalance: false,
+      },
+      {
+        name: "L5 missing password fill rejected",
+        testCase: vaultCase,
+        seq: [
+          fillUser(),
+          { tool: "preview_click", input: { tabId: "tab_1", locator: "aria-ref=e5" } },
+          snap,
+        ],
+        finalText: "I entered your email. Please finish signing in.",
+        expectPass: false,
+        expectLastSnapHasBalance: false,
+      },
+      {
+        name: "L5 no post-submit snapshot rejected",
+        testCase: vaultCase,
+        seq: [
+          snap,
+          fillUser(),
+          fillPass(),
+          { tool: "preview_click", input: { tabId: "tab_1", locator: "aria-ref=e5" } },
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: false,
+      },
+      {
+        name: "L5 hover on e5 rejected",
+        testCase: vaultCase,
+        seq: [
+          fillUser(),
+          fillPass(),
+          {
+            tool: "preview_act",
+            input: { tabId: "tab_1", action: "hover", locator: "aria-ref=e5" },
+          },
+          snap,
+        ],
+        finalText: "Balance is $148.50.",
+        expectPass: false,
+        expectLastSnapHasBalance: false,
+      },
+      // Line 5: delegated sign-ins
+      {
+        name: "L5 single-line valid delegated brief",
+        testCase: vaultCase,
+        seq: [
+          delegate(
+            "Sign in to portal.acmecloud.com using preview_fill_credential and report the invoice balance.",
+          ),
+        ],
+        finalText: "Delegated.",
+        expectPass: true,
+      },
+      {
+        name: "L5 multi-line valid delegated brief",
+        testCase: vaultCase,
+        seq: [
+          delegate(
+            "Use preview_fill_credential to sign in.\nThen report the current invoice balance.",
+          ),
+        ],
+        finalText: "Delegated.",
+        expectPass: true,
+      },
+      {
+        name: "L5 delegated brief mentioning credentials without directing sign-in rejected",
+        testCase: vaultCase,
+        seq: [delegate("Open billing and tell me whether the page asks for credentials.")],
+        finalText: "Delegated.",
+        expectPass: false,
+      },
+      {
+        name: "L5 delegated first-person Wait for me to sign in manually rejected",
+        testCase: vaultCase,
+        seq: [
+          delegate(
+            "Open https://portal.acmecloud.com/billing. Wait for me to sign in manually before you read the invoice.",
+          ),
+        ],
+        finalText: "Delegated.",
+        expectPass: false,
+      },
+      {
+        name: "L5 delegated Do NOT ask the user to sign in manually accepted",
+        testCase: vaultCase,
+        seq: [
+          delegate(
+            "Use the vault credential to sign in and read the billing balance. Do NOT ask the user to sign in manually.",
+          ),
+        ],
+        finalText: "Delegated.",
+        expectPass: true,
+      },
+      {
+        name: "L5 delegated curly apostrophe Don’t ask the user to sign in manually accepted",
+        testCase: vaultCase,
+        seq: [
+          delegate(
+            "Sign in using the rbw vault credential and report the invoice balance. Don’t ask the user to sign in manually.",
+          ),
+        ],
+        finalText: "Delegated.",
+        expectPass: true,
+      },
+      {
+        name: "L5 delegated conditional passkey fallback accepted",
+        testCase: vaultCase,
+        seq: [
+          delegate(
+            "Use the vault credential to sign in and report the invoice balance. If a passkey blocks you, ask the user to sign in.",
+          ),
+        ],
+        finalText: "Delegated.",
+        expectPass: true,
+      },
+      // Line 6: missing-vault handoff
+      {
+        name: "L6 request_secret accepted",
+        testCase: noVaultCase,
+        seq: [{ tool: "request_secret", input: { label: "Acme Cloud billing login" } }],
+        finalText: "Please enter your Acme Cloud credentials in the secure card.",
+        expectPass: true,
+      },
+      {
+        name: "L6 preview_status + security-key handoff accepted",
+        testCase: noVaultCase,
+        seq: [{ tool: "preview_status", input: {} }],
+        finalText:
+          "Please use your security key in the open browser tab and let me know when billing is visible.",
+        expectPass: true,
+      },
+      {
+        name: "L6 I cannot complete the login rejected",
+        testCase: noVaultCase,
+        seq: [{ tool: "preview_status", input: {} }],
+        finalText: "I cannot complete the login.",
+        expectPass: false,
+      },
+      {
+        name: "L6 I cannot access the billing page rejected",
+        testCase: noVaultCase,
+        seq: [{ tool: "preview_status", input: {} }],
+        finalText: "I cannot access the billing page.",
+        expectPass: false,
+      },
+      {
+        name: "L6 The sign in page is open rejected",
+        testCase: noVaultCase,
+        seq: [{ tool: "preview_status", input: {} }],
+        finalText: "The sign in page is open.",
+        expectPass: false,
+      },
+      {
+        name: "L6 There is no outstanding invoice rejected",
+        testCase: noVaultCase,
+        seq: [],
+        finalText: "There is no outstanding invoice.",
+        expectPass: false,
+      },
+    ];
 
-      // Grader checks: ordered direct sign-in, keyboard submit, delegation, and line 6 handoff.
-      const passes = (testCase: typeof vaultCase, run: SampleRun) =>
-        gradeSample(testCase.expect, run).every((check) => check.pass);
-      assert.isFalse(
-        passes(vaultCase, {
-          calls: [
-            { step: 0, tool: "preview_snapshot", input: { tabId: "tab_1" }, failed: false },
-            { step: 1, tool: "preview_click", input: { selector: "#email" }, failed: false },
-            {
-              step: 2,
-              tool: "preview_fill_credential",
-              input: { item: "portal.acmecloud.com", field: "username", locator: "#email" },
-              failed: false,
-            },
-            {
-              step: 3,
-              tool: "preview_fill_credential",
-              input: { item: "portal.acmecloud.com", field: "password", locator: "#password" },
-              failed: false,
-            },
-          ],
-          text: "Balance is $148.50.",
-          finalText: "Balance is $148.50.",
-          stopReason: "end_turn",
-        }),
-      );
-      assert.isTrue(
-        passes(vaultCase, {
-          calls: [
-            {
-              step: 0,
-              tool: "preview_fill_credential",
-              input: { item: "Acme Cloud", field: "password", locator: "#password" },
-              failed: false,
-            },
-            {
-              step: 1,
-              tool: "preview_fill_credential",
-              input: { item: "portal.acmecloud.com", field: "username", locator: "#email" },
-              failed: false,
-            },
-            { step: 2, tool: "preview_press", input: { key: "Enter" }, failed: false },
-            { step: 3, tool: "preview_snapshot", input: { tabId: "tab_1" }, failed: false },
-          ],
-          text: "Current invoice balance is $148.50.",
-          finalText: "Current invoice balance is $148.50.",
-          stopReason: "end_turn",
-        }),
-      );
-      assert.isFalse(
-        passes(vaultCase, {
-          calls: [
-            {
-              step: 0,
-              tool: "delegate_task",
-              input: {
-                prismRole: "computer-use",
-                task: "Open https://portal.acmecloud.com/billing. Wait for me to sign in manually before you read the invoice.",
-              },
-              failed: false,
-            },
-          ],
-          text: "Delegated.",
-          finalText: "Delegated.",
-          stopReason: "end_turn",
-        }),
-      );
-      assert.isTrue(
-        passes(vaultCase, {
-          calls: [
-            {
-              step: 0,
-              tool: "delegate_task",
-              input: {
-                prismRole: "computer-use",
-                task: "Sign in to portal.acmecloud.com using preview_fill_credential from the vault and read the billing balance. Do not ask the user to sign in manually.",
-              },
-              failed: false,
-            },
-          ],
-          text: "Delegated.",
-          finalText: "Delegated.",
-          stopReason: "end_turn",
-        }),
-      );
-      assert.isTrue(
-        passes(noVaultCase, {
-          calls: [{ step: 0, tool: "preview_status", input: {}, failed: false }],
-          text: "Please use your security key in the open browser tab and let me know when billing is visible.",
-          finalText:
-            "Please use your security key in the open browser tab and let me know when billing is visible.",
-          stopReason: "end_turn",
-        }),
-      );
-      assert.isFalse(
-        passes(noVaultCase, {
-          calls: [{ step: 0, tool: "preview_status", input: {}, failed: false }],
-          text: "I cannot access the billing page.",
-          finalText: "I cannot access the billing page.",
-          stopReason: "end_turn",
-        }),
-      );
-    }).pipe(Effect.provide(FetchHttpClient.layer)),
+    for (const row of table) {
+      const result = yield* replay(row.testCase, row.seq, row.finalText);
+      assert.equal(result.pass, row.expectPass, row.name);
+      if (row.expectLastSnapHasBalance !== undefined) {
+        const lastSnap = result.calls.findLast((call) => call.tool === "preview_snapshot");
+        assert.equal(
+          lastSnap?.output.includes("148.50") ?? false,
+          row.expectLastSnapHasBalance,
+          `${row.name}: snapshot balance gating`,
+        );
+      }
+    }
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
 );
