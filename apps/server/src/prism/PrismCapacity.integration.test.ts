@@ -26,6 +26,7 @@ import * as Providers from "../provider/ProviderRegistry.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
 import * as Settings from "../serverSettings.ts";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import * as Prism from "./PrismService.ts";
 import * as ResetRedemptions from "./ResetRedemptions.ts";
 import { CodexCreditReads, registerCodexCreditRead } from "./CodexCredits.ts";
@@ -865,5 +866,182 @@ describe("Prism capacity from durable run failures", () => {
       assert.deepStrictEqual(yield* voided, []);
       assert.strictEqual((yield* Effect.flip(resolve())).code, "provider_unavailable");
     }).pipe(Effect.provide(withRedemptions(deps)));
+  });
+
+  it.effect.each([
+    {
+      case: "voids a far-reset usage block once a later run on the same instance completes",
+      later: {
+        instanceId: limited.instanceId,
+        status: "completed" as const,
+        requestedAt: "2026-10-08T10:20:00Z",
+        startedAt: "2026-10-08T10:21:00Z",
+        completedAt: "2026-10-08T10:30:00Z",
+        driver: "codex",
+      },
+      expected: limited,
+    },
+    {
+      case: "does not void the block for an overlapping run that started before the failure and completed after it",
+      later: {
+        instanceId: limited.instanceId,
+        status: "completed" as const,
+        requestedAt: "2026-10-08T09:50:00Z",
+        startedAt: "2026-10-08T09:50:00Z",
+        completedAt: "2026-10-08T10:30:00Z",
+        driver: "codex",
+      },
+      expected: spare,
+    },
+    {
+      case: "still skips when no later run completed on that instance",
+      later: undefined,
+      expected: spare,
+    },
+    {
+      case: "does not void the block for an earlier completed run",
+      later: {
+        instanceId: limited.instanceId,
+        status: "completed" as const,
+        requestedAt: "2026-10-08T09:45:00Z",
+        startedAt: "2026-10-08T09:45:00Z",
+        completedAt: "2026-10-08T09:50:00Z",
+        driver: "codex",
+      },
+      expected: spare,
+    },
+    {
+      case: "does not void the block for a later completed run on another instance",
+      later: {
+        instanceId: spare.instanceId,
+        status: "completed" as const,
+        requestedAt: "2026-10-08T10:20:00Z",
+        startedAt: "2026-10-08T10:21:00Z",
+        completedAt: "2026-10-08T10:30:00Z",
+        driver: "codex",
+      },
+      expected: spare,
+    },
+    {
+      case: "does not void the block for a later non-completed run on the same instance",
+      later: {
+        instanceId: limited.instanceId,
+        status: "interrupted" as const,
+        requestedAt: "2026-10-08T10:20:00Z",
+        startedAt: "2026-10-08T10:21:00Z",
+        completedAt: "2026-10-08T10:30:00Z",
+        driver: "codex",
+      },
+      expected: spare,
+    },
+    {
+      case: "does not void the block for a later completed run under another driver",
+      later: {
+        instanceId: limited.instanceId,
+        status: "completed" as const,
+        requestedAt: "2026-10-08T10:20:00Z",
+        startedAt: "2026-10-08T10:21:00Z",
+        completedAt: "2026-10-08T10:30:00Z",
+        driver: "claudeAgent",
+      },
+      expected: spare,
+    },
+  ])("$case", ({ later, expected }) => {
+    const deps = dependencies();
+    return Effect.gen(function* () {
+      yield* seed({ ...failure, resetAt: "2026-10-12T19:00:00Z" });
+      if (later !== undefined) {
+        const requestedAt = DateTime.makeUnsafe(later.requestedAt);
+        const startedAt = DateTime.makeUnsafe(later.startedAt);
+        const completedAt = DateTime.makeUnsafe(later.completedAt);
+        const laterProviderThreadId = ProviderThreadId.make(
+          `provider-thread:later:${later.instanceId}:${later.driver}`,
+        );
+        const run = {
+          ...recoveryRun,
+          id: RunId.make("run:later"),
+          ordinal: 2,
+          providerInstanceId: later.instanceId,
+          modelSelection: { ...limited, instanceId: later.instanceId },
+          providerThreadId: laterProviderThreadId,
+          status: later.status,
+          requestedAt,
+          startedAt,
+          completedAt,
+        };
+        yield* (yield* EventSink.EventSinkV2).commitCommand({
+          commandId: CommandId.make("capacity:later-run"),
+          commandType: "fixture",
+          threadId: run.threadId,
+          acceptedAt: completedAt,
+          events: [
+            {
+              id: EventId.make("capacity:later-provider-thread"),
+              threadId: run.threadId,
+              occurredAt: requestedAt,
+              type: "provider-thread.updated",
+              payload: {
+                id: laterProviderThreadId,
+                driver: ProviderDriverKind.make(later.driver),
+                providerInstanceId: later.instanceId,
+                providerSessionId: null,
+                appThreadId: run.threadId,
+                ownerNodeId: null,
+                nativeThreadRef: null,
+                nativeConversationHeadRef: null,
+                status: "idle",
+                firstRunOrdinal: 2,
+                lastRunOrdinal: 2,
+                handoffIds: [],
+                forkedFrom: null,
+                pendingBackgroundTasks: [],
+                contextUsage: null,
+                nativeMetadata: null,
+                goal: null,
+                createdAt: requestedAt,
+                updatedAt: completedAt,
+              },
+            },
+            {
+              id: EventId.make("capacity:later-run"),
+              threadId: run.threadId,
+              occurredAt: completedAt,
+              type: "run.created",
+              payload: run,
+            },
+          ],
+          effects: [],
+        });
+      }
+      assert.deepStrictEqual((yield* resolve()).modelSelection, expected);
+    }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
+  });
+
+  it.effect("uses the completed-run instance index for the later-success lookup", () => {
+    const deps = dependencies();
+    return Effect.gen(function* () {
+      const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      yield* ResetRedemptions.blockingUsageLimitFailures(now).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          statements.push(statement.compile());
+          return Effect.succeed(statement);
+        }),
+      );
+      assert.lengthOf(statements, 1);
+      const [query, params] = statements[0]!;
+      const sql = yield* SqlClient.SqlClient;
+      const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${query}`,
+        params,
+      )).map((row) => row.detail);
+      assert.isTrue(
+        plan.some((detail) =>
+          detail.includes(
+            "SEARCH later USING INDEX fork_prism_completed_runs_instance_started_idx (provider_instance_id=? AND <expr>>?)",
+          ),
+        ),
+        `Expected index seek on later completed runs, got: ${plan.join(" | ")}`,
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
   });
 });

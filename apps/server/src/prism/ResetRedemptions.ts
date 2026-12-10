@@ -12,13 +12,24 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
-/** Prism's capacity query reads this table, so its layer creates it too. */
+/** Prism's capacity query reads this table and index, so its layer creates them too. */
 export const initializeResetRedemptions = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`CREATE TABLE IF NOT EXISTS fork_prism_reset_voided_failures (
     turn_item_id TEXT NOT NULL, provider_instance_id TEXT NOT NULL, driver TEXT NOT NULL,
     redeemed_at TEXT NOT NULL, PRIMARY KEY (turn_item_id, provider_instance_id, driver)
   )`;
+  const runsTable = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_v2_projection_runs'
+  `;
+  if (runsTable.length > 0) {
+    yield* sql`CREATE INDEX IF NOT EXISTS fork_prism_completed_runs_instance_started_idx
+      ON orchestration_v2_projection_runs(
+        provider_instance_id,
+        julianday(COALESCE(json_extract(payload_json, '$.startedAt'), requested_at))
+      )
+      WHERE status = 'completed' AND provider_instance_id IS NOT NULL AND json_valid(payload_json)`;
+  }
 });
 
 /** A usage window Prism treats as closed: fully used, not yet reset, and limiting `model` if given. */
@@ -70,7 +81,8 @@ export function limitRestarted(
 
 /**
  * Unexpired usage-limit failures that still block their instance: each failed run's latest root
- * error, by the executing run's instance, minus those a confirmed reset voided.
+ * error, by the executing run's instance, minus those voided by a confirmed reset or a later
+ * completed run on that instance.
  */
 export const blockingUsageLimitFailures = Effect.fn("ResetRedemptions.blockingFailures")(function* (
   now: DateTime.DateTime,
@@ -101,6 +113,17 @@ export const blockingUsageLimitFailures = Effect.fn("ResetRedemptions.blockingFa
           WHERE voided.turn_item_id = item.turn_item_id
             AND voided.provider_instance_id = r.provider_instance_id
             AND voided.driver IS thread.driver
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs later
+          LEFT JOIN orchestration_v2_projection_provider_threads later_thread
+            ON later_thread.provider_thread_id = later.provider_thread_id
+          WHERE later.status = 'completed'
+            AND later.provider_instance_id = r.provider_instance_id
+            AND json_valid(later.payload_json)
+            AND (thread.driver IS NULL OR later_thread.driver IS NULL OR later_thread.driver = thread.driver)
+            AND julianday(COALESCE(json_extract(later.payload_json, '$.startedAt'), later.requested_at)) > julianday(item.updated_at)
+            AND julianday(COALESCE(later.completed_at, later.requested_at)) > julianday(item.updated_at)
         )
     `;
 });
