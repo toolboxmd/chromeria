@@ -27,7 +27,7 @@ export function PromachosVoiceReceiptRow(props: {
           className="min-w-0 max-w-full flex-row items-center gap-1.5 rounded-full px-3 py-1 active:opacity-70"
         >
           <SymbolView
-            name="speaker.wave.2"
+            name="waveform"
             size={12}
             tintColorClassName="accent-foreground-tertiary"
             type="monochrome"

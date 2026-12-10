@@ -19,10 +19,8 @@ export const PROMACHOS_TIME_ROW_PREFIX = "promachos-time:";
 export const PROMACHOS_NOTICE_ROW_PREFIX = "promachos-notice:";
 export const PROMACHOS_VOICE_RECEIPT_ROW_PREFIX = "promachos-voice-receipt:";
 
-const voiceCallReceiptByEntry = new WeakMap<ThreadFeedEntry, VoiceCallReceipt>();
-
 export function getPromachosVoiceCallReceipt(entry: ThreadFeedEntry): VoiceCallReceipt | undefined {
-  return voiceCallReceiptByEntry.get(entry);
+  return entry.type === "thinking" ? entry.voiceCallReceipt : undefined;
 }
 
 export function promachosVoiceReceiptForTurnItem(
@@ -233,7 +231,8 @@ function lineRow(
 }
 
 function voiceReceiptRow(row: ThreadFeedEntry, key: string, receipt: VoiceCallReceipt): StatusRow {
-  const entry = lineRow(row, PROMACHOS_VOICE_RECEIPT_ROW_PREFIX, receipt.title, key);
-  voiceCallReceiptByEntry.set(entry, receipt);
-  return entry;
+  return {
+    ...lineRow(row, PROMACHOS_VOICE_RECEIPT_ROW_PREFIX, receipt.title, key),
+    voiceCallReceipt: receipt,
+  };
 }

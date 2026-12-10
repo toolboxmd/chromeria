@@ -4706,7 +4706,8 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/issues/900",
     "https://github.com/toolboxmd/chromeria/issues/1224",
     "https://github.com/toolboxmd/chromeria/issues/1225",
-    "https://github.com/toolboxmd/chromeria/issues/1226"
+    "https://github.com/toolboxmd/chromeria/issues/1226",
+    "https://github.com/toolboxmd/chromeria/issues/1262"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/compare/main...feat/1224-server-gemini-live-voice",
@@ -4730,6 +4731,7 @@ sources and reasons.
   ],
   "upstreamFiles": [
     "apps/mobile/src/App.tsx",
+    "apps/mobile/src/components/ui/AppSymbol.android.tsx",
     "apps/mobile/src/features/settings/SettingsVoiceRouteScreen.tsx",
     "apps/mobile/src/features/voice-input/VoiceInputProvider.tsx",
     "apps/mobile/src/features/voice-input/useVoiceInputController.ts",
@@ -4775,6 +4777,7 @@ sources and reasons.
     "apps/web/src/i18n/translations/zh.json",
     "packages/client-runtime/src/promachos/items.test.ts",
     "packages/client-runtime/src/promachos/items.ts",
+    "packages/client-runtime/src/work-log/threadFeed.ts",
     "packages/contracts/src/clientRpcPermissions.ts",
     "packages/contracts/src/index.ts",
     "packages/contracts/src/orchestrationV2.ts",

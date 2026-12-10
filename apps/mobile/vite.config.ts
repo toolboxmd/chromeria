@@ -66,6 +66,7 @@ const reactTests = [
   "src/features/home/thread-swipe-actions.test.tsx",
   "src/features/threads/RemotePendingRequest.test.tsx",
   "src/features/threads/ToolResourcesBar.test.tsx",
+  "src/features/promachos/voice/PromachosVoiceCallOverlay.test.tsx",
 ];
 
 const sourceRoot = `${normalizePath(NodeURL.fileURLToPath(new URL("./src", import.meta.url)))}/`;

@@ -13,6 +13,7 @@ import {
   deriveThreadFeedPresentation,
   type ThreadFeedEntry,
 } from "@t3tools/client-runtime/work-log/thread-feed";
+import { createThreadFeedGrouping } from "../threads/pending-thread-feed";
 import {
   PROMACHOS_STATUS_ROW_ID,
   PROMACHOS_TYPING_ROW_ID,
@@ -436,5 +437,18 @@ describe("promachosFeedRows", () => {
     );
     expect(receiptRow).toBeDefined();
     expect(getPromachosVoiceCallReceipt(receiptRow!)).toEqual(receipt);
+
+    // ThreadFeed shallow-clones every row through createThreadFeedGrouping(); the receipt must survive.
+    const groupedRows = createThreadFeedGrouping()(rows, {});
+    const groupedReceiptRow = groupedRows.find((entry) =>
+      entry.id.startsWith(PROMACHOS_VOICE_RECEIPT_ROW_PREFIX),
+    );
+    expect(groupedReceiptRow).toBeDefined();
+    expect(groupedReceiptRow).not.toBe(receiptRow);
+    expect(groupedReceiptRow?.type).toBe("thinking");
+    if (groupedReceiptRow?.type === "thinking") {
+      expect(groupedReceiptRow.voiceCallReceipt).toEqual(receipt);
+    }
+    expect(getPromachosVoiceCallReceipt(groupedReceiptRow as ThreadFeedEntry)).toEqual(receipt);
   });
 });

@@ -1,18 +1,23 @@
+import { AuthSettingsWriteScope, type PromachosVoiceSettingsPatch } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { useEffect, useMemo, useState } from "react";
-import { Modal, Pressable, ScrollView, View } from "react-native";
+import { Modal, Platform, Pressable, ScrollView, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { scheduleOnRN } from "react-native-worklets";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../../components/ui/AppSymbol";
 import { AppText as Text } from "../../../components/ui/AppText";
+import { GlassSurface } from "../../../components/ui/GlassSurface";
 import { ListActionRow } from "../../../components/ui/ListActionRow";
 import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
 import { ListSection } from "../../../components/ui/ListSection";
-import { Sheet } from "../../../components/ui/Sheet";
 import { useFormattingLocale } from "../../../i18n/formattingLocale";
 import { cn } from "../../../lib/cn";
+import { APP_BAR_HEIGHT, IOS_NAV_BAR_HEIGHT } from "../../../lib/layoutMetrics";
+import { serverEnvironment } from "../../../state/server";
+import { useEnvironmentScope } from "../../../state/session";
+import { useAtomCommand } from "../../../state/use-atom-command";
 import { usePromachosVoiceCall } from "./promachosVoiceClient";
 import {
   PROMACHOS_VOICE_CHOICES,
@@ -49,10 +54,7 @@ function LiveCallWaveform(props: { readonly level: number; readonly speaking: bo
         return (
           <View
             key={bar.id}
-            className={cn(
-              "w-[3px] rounded-full",
-              props.speaking ? "bg-promachos-outbound" : "bg-foreground",
-            )}
+            className={cn("w-[3px] rounded-full", props.speaking ? "bg-primary" : "bg-foreground")}
             style={{ height }}
           />
         );
@@ -66,12 +68,12 @@ function VoiceErrorBanner(props: { readonly message: string; readonly onDismiss:
   return (
     <View
       accessibilityRole="alert"
-      className="mx-4 mt-2 flex-row items-center gap-2 rounded-2xl border border-danger/30 bg-surface px-3.5 py-2.5 shadow-sm"
+      className="mx-4 mt-2 flex-row items-center gap-2 rounded-2xl border border-danger-border bg-grouped-card px-3.5 py-2.5 shadow-sm"
     >
       <SymbolView
         name="exclamationmark.triangle"
         size={15}
-        tintColorClassName="accent-danger"
+        tintColorClassName="accent-danger-foreground"
         type="monochrome"
       />
       <Text className="min-w-0 flex-1 text-xs font-t3-medium text-foreground" numberOfLines={3}>
@@ -108,6 +110,12 @@ export function PromachosVoiceCallOverlay() {
   const insets = useSafeAreaInsets();
   const speedFormat = new Intl.NumberFormat(useFormattingLocale());
   const { snapshot, isActive, controller } = usePromachosVoiceCall();
+  const canPersistSettings = useEnvironmentScope(snapshot.environmentId, AuthSettingsWriteScope);
+  const updateServerSettings = useAtomCommand(serverEnvironment.updateSettings, {
+    label: "promachos voice call settings update",
+    reportFailure: false,
+    reportDefect: false,
+  });
   const [pickerState, setPickerState] = useState<{
     readonly sessionSeq: number;
     readonly kind: "voice" | "speed" | "language";
@@ -121,6 +129,19 @@ export function PromachosVoiceCallOverlay() {
   const closePicker = () => setPickerState(null);
   const elapsedSeconds = useElapsedSeconds(snapshot.startedAtMs, isActive);
 
+  const applyVoiceSettingPatch = (
+    patch: Pick<PromachosVoiceSettingsPatch, "voice" | "speed" | "language">,
+  ) => {
+    controller.updateSettings(patch);
+    closePicker();
+    if (snapshot.environmentId !== null && canPersistSettings) {
+      void updateServerSettings({
+        environmentId: snapshot.environmentId,
+        input: { patch: { promachosVoice: patch } },
+      }).catch(() => {});
+    }
+  };
+
   const expandToFullscreen = () => controller.setViewMode("fullscreen");
   const panGesture = useMemo(
     () => createExpandPanGesture(() => controller.setViewMode("fullscreen")),
@@ -130,6 +151,11 @@ export function PromachosVoiceCallOverlay() {
   if (!isActive && snapshot.errorBanner === null) {
     return null;
   }
+
+  // Sit cleanly below the navigation header (< back, Promachos title pill, ... menu) so all header
+  // controls remain visible and tappable above the floating call capsule.
+  const headerClearance =
+    insets.top + (Platform.OS === "android" ? APP_BAR_HEIGHT + 8 : IOS_NAV_BAR_HEIGHT + 12);
 
   const level = Math.max(snapshot.inputLevel, snapshot.outputLevel);
   const phaseLabel =
@@ -148,7 +174,7 @@ export function PromachosVoiceCallOverlay() {
       <View
         pointerEvents="box-none"
         className="absolute inset-x-0 top-0 z-50"
-        style={{ paddingTop: insets.top + 6 }}
+        style={{ paddingTop: headerClearance }}
       >
         <VoiceErrorBanner
           message={snapshot.errorBanner.message}
@@ -159,15 +185,30 @@ export function PromachosVoiceCallOverlay() {
   }
 
   if (snapshot.viewMode === "fullscreen") {
+    const pickerTitle =
+      picker === "voice"
+        ? gt({ context: "Promachos voice call speaker voice" })`Voice`
+        : picker === "speed"
+          ? gt`Playback speed`
+          : picker === "language"
+            ? gt`Language`
+            : "";
+
     return (
       <Modal
         visible
         animationType="slide"
         presentationStyle="fullScreen"
-        onRequestClose={() => controller.setViewMode("island")}
+        onRequestClose={() => {
+          if (picker !== null) {
+            closePicker();
+          } else {
+            controller.setViewMode("island");
+          }
+        }}
       >
         <View
-          className="flex-1 bg-background"
+          className="flex-1 bg-screen"
           style={{ paddingTop: insets.top + 8, paddingBottom: Math.max(insets.bottom, 20) }}
         >
           {/* Top bar with collapse chevron */}
@@ -207,20 +248,20 @@ export function PromachosVoiceCallOverlay() {
                 className={cn(
                   "size-24 items-center justify-center rounded-full border-2",
                   snapshot.phase === "speaking"
-                    ? "border-promachos-outbound bg-promachos-outbound/15"
+                    ? "border-primary bg-primary/15"
                     : "border-border-subtle bg-subtle",
                 )}
               >
                 <SymbolView
-                  name="speaker.wave.2"
+                  name="waveform"
                   size={34}
                   tintColorClassName={
-                    snapshot.phase === "speaking" ? "accent-promachos-outbound" : "accent-icon"
+                    snapshot.phase === "speaking" ? "accent-primary" : "accent-icon"
                   }
                   type="monochrome"
                 />
               </View>
-              <Text className="text-2xl font-t3-semibold text-foreground">{gt`Promachos`}</Text>
+              <Text className="text-2xl font-t3-bold text-foreground">{gt`Promachos`}</Text>
               <Text className="font-mono text-base text-foreground-secondary">
                 {formatVoiceCallDuration(elapsedSeconds)}
               </Text>
@@ -273,7 +314,7 @@ export function PromachosVoiceCallOverlay() {
               <SymbolView
                 name="mic"
                 size={22}
-                tintColorClassName={snapshot.muted ? "accent-background" : "accent-icon"}
+                tintColorClassName={snapshot.muted ? "accent-screen" : "accent-icon"}
                 type="monochrome"
               />
             </Pressable>
@@ -296,7 +337,7 @@ export function PromachosVoiceCallOverlay() {
               accessibilityRole="button"
               accessibilityLabel={gt`End voice call`}
               onPress={() => void controller.endCall()}
-              className="size-14 items-center justify-center rounded-full bg-danger active:opacity-70"
+              className="size-14 items-center justify-center rounded-full bg-red-500 active:opacity-70"
             >
               <SymbolView
                 name="xmark"
@@ -308,69 +349,78 @@ export function PromachosVoiceCallOverlay() {
             </Pressable>
           </View>
 
+          {/* In-modal picker sheet: avoids nesting native FormSheet inside RN fullScreen Modal. */}
           {picker !== null ? (
-            <Sheet
-              title={
-                picker === "voice"
-                  ? gt({ context: "Promachos voice call speaker voice" })`Voice`
-                  : picker === "speed"
-                    ? gt`Playback speed`
-                    : gt`Language`
-              }
-              onClose={closePicker}
-            >
-              <ScrollView
-                contentInsetAdjustmentBehavior="automatic"
-                contentContainerClassName="gap-3 px-5 pt-2 pb-8"
+            <View testID="voice-call-picker" className="absolute inset-0 z-20 justify-end">
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={gt`Close ${{ title: pickerTitle }}`}
+                onPress={closePicker}
+                className="absolute inset-0 bg-black/45"
+              />
+              <View
+                className="max-h-[75%] overflow-hidden rounded-t-[28px] border-t border-border bg-sheet-solid"
+                style={{ paddingBottom: Math.max(insets.bottom, 20) }}
               >
-                {picker === "voice" ? (
-                  <ListSection>
-                    {PROMACHOS_VOICE_CHOICES.map((voice, index) => (
-                      <ListChoiceRow
-                        key={voice}
-                        label={voice}
-                        selected={snapshot.voice === voice}
-                        separated={index > 0}
-                        onPress={() => {
-                          controller.updateSettings({ voice });
-                          closePicker();
-                        }}
-                      />
-                    ))}
-                  </ListSection>
-                ) : picker === "speed" ? (
-                  <ListSection>
-                    {PROMACHOS_VOICE_SPEED_OPTIONS.map((speed, index) => (
-                      <ListChoiceRow
-                        key={speed}
-                        label={gt`${{ speed: speedFormat.format(speed) }}×`}
-                        selected={snapshot.speed === speed}
-                        separated={index > 0}
-                        onPress={() => {
-                          controller.updateSettings({ speed });
-                          closePicker();
-                        }}
-                      />
-                    ))}
-                  </ListSection>
-                ) : (
-                  <ListSection>
-                    {PROMACHOS_VOICE_LANGUAGE_OPTIONS.map((item, index) => (
-                      <ListChoiceRow
-                        key={item.code}
-                        label={item.code === "auto" ? gt`Auto` : item.nativeName}
-                        selected={snapshot.language === item.code}
-                        separated={index > 0}
-                        onPress={() => {
-                          controller.updateSettings({ language: item.code });
-                          closePicker();
-                        }}
-                      />
-                    ))}
-                  </ListSection>
-                )}
-              </ScrollView>
-            </Sheet>
+                <View className="mt-2.5 mb-1 h-1 w-10 self-center rounded-full bg-foreground/20" />
+                <View className="flex-row items-center justify-between border-b border-border-subtle px-5 py-3">
+                  <Text className="text-lg font-t3-bold text-foreground">{pickerTitle}</Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={gt`Close ${{ title: pickerTitle }}`}
+                    onPress={closePicker}
+                    className="size-9 items-center justify-center rounded-full bg-subtle active:opacity-70"
+                  >
+                    <SymbolView
+                      name="xmark"
+                      size={15}
+                      weight="semibold"
+                      tintColorClassName="accent-icon"
+                      type="monochrome"
+                    />
+                  </Pressable>
+                </View>
+                <ScrollView contentContainerClassName="gap-3 px-5 pt-3 pb-4">
+                  {picker === "voice" ? (
+                    <ListSection>
+                      {PROMACHOS_VOICE_CHOICES.map((voice, index) => (
+                        <ListChoiceRow
+                          key={voice}
+                          label={voice}
+                          selected={snapshot.voice === voice}
+                          separated={index > 0}
+                          onPress={() => applyVoiceSettingPatch({ voice })}
+                        />
+                      ))}
+                    </ListSection>
+                  ) : picker === "speed" ? (
+                    <ListSection>
+                      {PROMACHOS_VOICE_SPEED_OPTIONS.map((speed, index) => (
+                        <ListChoiceRow
+                          key={speed}
+                          label={gt`${{ speed: speedFormat.format(speed) }}×`}
+                          selected={snapshot.speed === speed}
+                          separated={index > 0}
+                          onPress={() => applyVoiceSettingPatch({ speed })}
+                        />
+                      ))}
+                    </ListSection>
+                  ) : (
+                    <ListSection>
+                      {PROMACHOS_VOICE_LANGUAGE_OPTIONS.map((item, index) => (
+                        <ListChoiceRow
+                          key={item.code}
+                          label={item.code === "auto" ? gt`Auto` : item.nativeName}
+                          selected={snapshot.language === item.code}
+                          separated={index > 0}
+                          onPress={() => applyVoiceSettingPatch({ language: item.code })}
+                        />
+                      ))}
+                    </ListSection>
+                  )}
+                </ScrollView>
+              </View>
+            </View>
           ) : null}
         </View>
       </Modal>
@@ -382,12 +432,14 @@ export function PromachosVoiceCallOverlay() {
     <View
       pointerEvents="box-none"
       className="absolute inset-x-0 top-0 z-50"
-      style={{ paddingTop: insets.top + 6 }}
+      style={{ paddingTop: headerClearance }}
     >
       <GestureDetector gesture={panGesture}>
-        <View
+        <GlassSurface
           testID="voice-call-island"
-          className="mx-3 overflow-hidden rounded-3xl border border-border-subtle bg-surface/95 px-3.5 pt-2.5 pb-1.5 shadow-lg"
+          fallbackClassName="bg-grouped-card"
+          className="mx-3 px-3.5 pt-3 pb-2"
+          style={{ borderRadius: 32 }}
         >
           <View className="flex-row items-center gap-2.5">
             {/* Avatar + live waveform + status (tapping expands to fullscreen) */}
@@ -399,22 +451,22 @@ export function PromachosVoiceCallOverlay() {
             >
               <View
                 className={cn(
-                  "size-9 shrink-0 items-center justify-center rounded-full",
-                  snapshot.phase === "speaking" ? "bg-promachos-outbound/20" : "bg-subtle",
+                  "size-11 shrink-0 items-center justify-center rounded-full",
+                  snapshot.phase === "speaking" ? "bg-primary/15" : "bg-subtle",
                 )}
               >
                 <SymbolView
-                  name="speaker.wave.2"
-                  size={17}
+                  name="waveform"
+                  size={20}
                   tintColorClassName={
-                    snapshot.phase === "speaking" ? "accent-promachos-outbound" : "accent-icon"
+                    snapshot.phase === "speaking" ? "accent-primary" : "accent-icon"
                   }
                   type="monochrome"
                 />
               </View>
               <View className="min-w-0 flex-1">
                 <Text
-                  className="text-sm font-t3-semibold text-foreground"
+                  className="text-sm font-t3-bold text-foreground"
                   numberOfLines={1}
                 >{gt`Promachos`}</Text>
                 <View className="flex-row items-center gap-2">
@@ -434,11 +486,11 @@ export function PromachosVoiceCallOverlay() {
               accessibilityRole="button"
               accessibilityLabel={gt`Voice call settings`}
               onPress={expandToFullscreen}
-              className="size-9 shrink-0 items-center justify-center rounded-full bg-subtle active:opacity-70"
+              className="size-11 shrink-0 items-center justify-center rounded-full bg-subtle active:opacity-70"
             >
               <SymbolView
                 name="slider.horizontal.3"
-                size={15}
+                size={18}
                 tintColorClassName="accent-icon"
                 type="monochrome"
               />
@@ -451,14 +503,14 @@ export function PromachosVoiceCallOverlay() {
               accessibilityState={{ selected: snapshot.muted }}
               onPress={() => controller.toggleMute()}
               className={cn(
-                "size-9 shrink-0 items-center justify-center rounded-full active:opacity-70",
+                "size-11 shrink-0 items-center justify-center rounded-full active:opacity-70",
                 snapshot.muted ? "bg-foreground" : "bg-subtle",
               )}
             >
               <SymbolView
                 name="mic"
-                size={15}
-                tintColorClassName={snapshot.muted ? "accent-background" : "accent-icon"}
+                size={18}
+                tintColorClassName={snapshot.muted ? "accent-screen" : "accent-icon"}
                 type="monochrome"
               />
             </Pressable>
@@ -468,11 +520,11 @@ export function PromachosVoiceCallOverlay() {
               accessibilityRole="button"
               accessibilityLabel={gt`End voice call`}
               onPress={() => void controller.endCall()}
-              className="size-9 shrink-0 items-center justify-center rounded-full bg-danger active:opacity-70"
+              className="size-11 shrink-0 items-center justify-center rounded-full bg-red-500 active:opacity-70"
             >
               <SymbolView
                 name="xmark"
-                size={15}
+                size={18}
                 weight="semibold"
                 tintColorClassName="accent-white"
                 type="monochrome"
@@ -485,11 +537,11 @@ export function PromachosVoiceCallOverlay() {
             accessibilityRole="button"
             accessibilityLabel={gt`Expand voice call`}
             onPress={expandToFullscreen}
-            className="mt-1.5 items-center py-1"
+            className="mt-2 items-center py-0.5"
           >
-            <View className="h-1 w-9 rounded-full bg-foreground/25" />
+            <View className="h-1 w-10 rounded-full bg-foreground/25" />
           </Pressable>
-        </View>
+        </GlassSurface>
       </GestureDetector>
 
       {snapshot.errorBanner !== null ? (

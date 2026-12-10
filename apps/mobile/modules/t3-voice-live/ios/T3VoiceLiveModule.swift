@@ -116,6 +116,35 @@ public final class T3VoiceLiveModule: Module {
     return min(maxPlaybackRate, max(minPlaybackRate, rate))
   }
 
+  private func configureAudioSessionLocked() throws {
+    let session = AVAudioSession.sharedInstance()
+    // 0x4 is allowBluetooth / allowBluetoothHFP across iOS 18+ SDKs without deprecation warnings.
+    let bluetoothOption = AVAudioSession.CategoryOptions(rawValue: 0x4)
+    try session.setCategory(
+      .playAndRecord,
+      mode: .voiceChat,
+      options: [.defaultToSpeaker, bluetoothOption]
+    )
+    try? session.setPreferredIOBufferDuration(0.02)
+    try session.setActive(true, options: [])
+  }
+
+  private func enableVoiceProcessingLocked(
+    audioEngine: AVAudioEngine
+  ) -> (enabled: Bool, error: String?) {
+    let inputNode = audioEngine.inputNode
+    if !inputNode.isVoiceProcessingEnabled {
+      do {
+        try inputNode.setVoiceProcessingEnabled(true)
+      } catch {
+        return (false, error.localizedDescription)
+      }
+    }
+    inputNode.isVoiceProcessingBypassed = false
+    inputNode.isVoiceProcessingAGCEnabled = true
+    return (inputNode.isVoiceProcessingEnabled, nil)
+  }
+
   private func startEngineLocked(
     inputSampleRate: Double,
     outputSampleRate: Double,
@@ -133,22 +162,7 @@ public final class T3VoiceLiveModule: Module {
     lastOutputLevel = 0.0
     lastMeterEmitTime = 0
 
-    let session = AVAudioSession.sharedInstance()
-    // 0x4 is allowBluetooth / allowBluetoothHFP across iOS 18+ SDKs without deprecation warnings.
-    let bluetoothOption = AVAudioSession.CategoryOptions(rawValue: 0x4)
-    try session.setCategory(
-      .playAndRecord,
-      mode: .voiceChat,
-      options: [.defaultToSpeaker, bluetoothOption]
-    )
-    try? session.setPreferredIOBufferDuration(0.02)
-    try session.setActive(true, options: [])
-
-    let audioEngine = AVAudioEngine()
-    let player = AVAudioPlayerNode()
-    let pitchUnit = AVAudioUnitTimePitch()
-    pitchUnit.pitch = 0.0
-    pitchUnit.rate = currentPlaybackRate
+    try configureAudioSessionLocked()
 
     guard let outFormat = AVAudioFormat(
       commonFormat: .pcmFormatFloat32,
@@ -156,7 +170,7 @@ public final class T3VoiceLiveModule: Module {
       channels: 1,
       interleaved: false
     ) else {
-      try? session.setActive(false, options: .notifyOthersOnDeactivation)
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
       throw NSError(
         domain: "T3VoiceLive",
         code: -1,
@@ -164,25 +178,28 @@ public final class T3VoiceLiveModule: Module {
       )
     }
 
-    audioEngine.attach(player)
-    audioEngine.attach(pitchUnit)
-    audioEngine.connect(player, to: pitchUnit, format: outFormat)
-    audioEngine.connect(pitchUnit, to: audioEngine.mainMixerNode, format: outFormat)
-
+    let audioEngine = AVAudioEngine()
     engine = audioEngine
-    playerNode = player
-    timePitch = pitchUnit
-    playbackFormat = outFormat
 
     do {
-      var aecEnabled = false
-      do {
-        try audioEngine.inputNode.setVoiceProcessingEnabled(true)
-        aecEnabled = true
-      } catch {
-        // Devices without VPIO support may still provide standard capture; verify format below.
-        aecEnabled = false
-      }
+      // Enable VPIO hardware AEC BEFORE touching mainMixerNode or attaching/connecting playback
+      // nodes; otherwise AVAudioEngine initializes the default RemoteIO output unit first and
+      // either fails VPIO activation or bypasses speaker echo reference routing.
+      let vpio = enableVoiceProcessingLocked(audioEngine: audioEngine)
+
+      let player = AVAudioPlayerNode()
+      let pitchUnit = AVAudioUnitTimePitch()
+      pitchUnit.pitch = 0.0
+      pitchUnit.rate = currentPlaybackRate
+
+      audioEngine.attach(player)
+      audioEngine.attach(pitchUnit)
+      audioEngine.connect(player, to: pitchUnit, format: outFormat)
+      audioEngine.connect(pitchUnit, to: audioEngine.mainMixerNode, format: outFormat)
+
+      playerNode = player
+      timePitch = pitchUnit
+      playbackFormat = outFormat
 
       try installInputTapLocked(audioEngine: audioEngine, inputSampleRate: inputSampleRate)
 
@@ -193,11 +210,19 @@ public final class T3VoiceLiveModule: Module {
 
       registerNotificationsLocked(audioEngine: audioEngine)
 
-      return [
-        "aecEnabled": aecEnabled,
+      var result: [String: Any] = [
+        "aecEnabled": vpio.enabled,
         "inputSampleRate": Int(inputSampleRate),
         "outputSampleRate": Int(outputSampleRate),
       ]
+      if let aecError = vpio.error {
+        result["aecError"] = aecError
+        sendEvent("onError", [
+          "code": "aec_unavailable",
+          "message": "Hardware echo cancellation unavailable: \(aecError)",
+        ])
+      }
+      return result
     } catch {
       stopEngineLocked()
       throw error
@@ -299,7 +324,28 @@ public final class T3VoiceLiveModule: Module {
   private func reconfigureCaptureAndRestartLocked() {
     guard isRunning, let audioEngine = engine else { return }
     do {
-      try AVAudioSession.sharedInstance().setActive(true, options: [])
+      try configureAudioSessionLocked()
+      if !audioEngine.inputNode.isVoiceProcessingEnabled {
+        audioEngine.inputNode.removeTap(onBus: 0)
+        if audioEngine.isRunning {
+          audioEngine.stop()
+        }
+        let vpio = enableVoiceProcessingLocked(audioEngine: audioEngine)
+        if vpio.enabled, let player = playerNode, let pitchUnit = timePitch,
+           let outFormat = playbackFormat {
+          audioEngine.connect(player, to: pitchUnit, format: outFormat)
+          audioEngine.connect(pitchUnit, to: audioEngine.mainMixerNode, format: outFormat)
+        }
+        if let aecError = vpio.error {
+          sendEvent("onError", [
+            "code": "aec_unavailable",
+            "message": "Hardware echo cancellation unavailable after audio route change: \(aecError)",
+          ])
+        }
+      } else {
+        audioEngine.inputNode.isVoiceProcessingBypassed = false
+        audioEngine.inputNode.isVoiceProcessingAGCEnabled = true
+      }
       try installInputTapLocked(audioEngine: audioEngine, inputSampleRate: activeInputSampleRate)
       audioEngine.prepare()
       if !audioEngine.isRunning {
