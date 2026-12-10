@@ -721,4 +721,83 @@ describe("Promachos real-time voice call UI", () => {
     await userEvent.click(screen.getByRole("button", { name: "Open active call" }));
     expect(onOpenThread).toHaveBeenCalledWith(BUSY_THREAD, ENV_ID);
   });
+
+  it("still navigates to the materialized draft thread if typing swaps the call button to Send and back on the same route", async () => {
+    setupMocks();
+    const fakeSock = createFakeSocket();
+    const fakeAudio = createFakeAudio();
+    const onOpenThread = vi.fn();
+    let resolveRpc!: (value: PromachosStartVoiceCallResult) => void;
+    const startRpc = vi.fn(
+      () =>
+        new Promise<PromachosStartVoiceCallResult>((resolve) => {
+          resolveRpc = resolve;
+        }),
+    );
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-swap",
+      createSocket: () => fakeSock.socket,
+      startAudio: async () => fakeAudio.session,
+    });
+
+    function DraftComposerSwapHarness() {
+      const [draft, setDraft] = useState("");
+      return (
+        <RegistryContext.Provider value={appAtomRegistry}>
+          <input
+            aria-label="Draft composer input"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+          />
+          {draft.trim().length === 0 ? (
+            <PromachosComposerCallButton
+              environmentId={ENV_ID}
+              threadId={null}
+              isLocalDraftThread={true}
+              canOperateThread={true}
+              isEnvironmentUnavailable={false}
+              onOpenThread={onOpenThread}
+              controller={controller}
+            />
+          ) : (
+            <button type="button" aria-label="Send message">
+              Send
+            </button>
+          )}
+        </RegistryContext.Provider>
+      );
+    }
+
+    await using screen = await render(<DraftComposerSwapHarness />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Start voice call" }));
+    await vi.waitFor(() => expect(startRpc).toHaveBeenCalledTimes(1));
+
+    // Type text (unmounts PromachosComposerCallButton for Send) then clear it on the same route.
+    const input = screen.getByLabelText("Draft composer input");
+    await userEvent.fill(input, "hello");
+    await expect.element(screen.getByRole("button", { name: "Send message" })).toBeVisible();
+    await userEvent.clear(input);
+    await expect.element(screen.getByRole("button", { name: "Start voice call" })).toBeVisible();
+
+    resolveRpc({
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      wsPath: "/ws/promachos-voice",
+      token: "tok-swap",
+      expiresAt: "2026-12-10T06:00:00.000Z",
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+    });
+
+    await vi.waitFor(() => expect(controller.getSnapshot().phase).toBe("connecting"));
+    expect(onOpenThread).toHaveBeenCalledTimes(1);
+    expect(onOpenThread).toHaveBeenCalledWith(THREAD_ID, ENV_ID);
+    controller.hangup();
+  });
 });

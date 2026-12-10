@@ -524,4 +524,115 @@ describe("PromachosVoiceController", () => {
     );
     controller.hangup();
   });
+
+  it("tracks overlapping voice and language updates in FIFO order so final deferred values survive redial", async () => {
+    const fakeSock1 = createFakeSocket();
+    const fakeSock2 = createFakeSocket();
+    let sockIdx = 0;
+    const fakeAudio1 = createFakeAudio();
+    const fakeAudio2 = createFakeAudio();
+    let audioIdx = 0;
+
+    const startRpc = vi.fn().mockResolvedValue(STARTED_RESULT);
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-fifo",
+      createSocket: () => (sockIdx++ === 0 ? fakeSock1.socket : fakeSock2.socket),
+      startAudio: async () => (audioIdx++ === 0 ? fakeAudio1.session : fakeAudio2.session),
+    });
+
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+      language: "auto",
+    });
+    fakeSock1.receiveJson({
+      type: "ready",
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T05:00:00.000Z",
+    });
+
+    // Send 3 overlapping voice updates before any server ack arrives.
+    controller.updateSettings({ voice: "Kore" });
+    controller.updateSettings({ voice: "Aoede" });
+    controller.updateSettings({ voice: "Kore" });
+
+    // Deliver FIFO acks: Kore applied, Aoede applied, final Kore deferred (Aoede stays active).
+    fakeSock1.receiveJson({
+      type: "settings_applied",
+      voice: "Kore",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: true,
+    });
+    fakeSock1.receiveJson({
+      type: "settings_applied",
+      voice: "Aoede",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: true,
+    });
+    fakeSock1.receiveJson({
+      type: "settings_applied",
+      voice: "Aoede",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: false,
+      note: "Voice change will apply on the next call.",
+    });
+
+    // Send 3 overlapping language updates before any server ack arrives.
+    controller.updateSettings({ language: "pl" });
+    controller.updateSettings({ language: "de" });
+    controller.updateSettings({ language: "pl" });
+
+    // Deliver FIFO acks: pl applied, de applied, final pl deferred (de stays active).
+    fakeSock1.receiveJson({
+      type: "settings_applied",
+      voice: "Aoede",
+      speed: 1.0,
+      language: "pl",
+      appliedImmediately: true,
+    });
+    fakeSock1.receiveJson({
+      type: "settings_applied",
+      voice: "Aoede",
+      speed: 1.0,
+      language: "de",
+      appliedImmediately: true,
+    });
+    fakeSock1.receiveJson({
+      type: "settings_applied",
+      voice: "Aoede",
+      speed: 1.0,
+      language: "de",
+      appliedImmediately: false,
+      note: "Language change will apply on the next call.",
+    });
+
+    // Hang up and redial -> next startVoiceCall RPC must request Kore and pl.
+    controller.hangup();
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+      language: "auto",
+    });
+    expect(startRpc).toHaveBeenLastCalledWith(
+      ENV_ID,
+      expect.objectContaining({
+        voice: "Kore",
+        language: "pl",
+      }),
+    );
+    controller.hangup();
+  });
 });
