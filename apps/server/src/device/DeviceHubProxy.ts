@@ -818,14 +818,13 @@ const proxyWebSocket = Effect.fn("DeviceHubProxy.proxyWebSocket")(function* (
         new NodeWS.WebSocket(upstreamUrl, [...protocols], {
           perMessageDeflate: false,
           maxPayload: MAX_SOCKET_BUFFER_BYTES,
+          ...(Object.keys(headers).length > 0 ? { headers: { ...headers } } : {}),
         }),
     ),
     (socket) => Effect.sync(() => socket.close()),
   );
   const upstream = yield* Socket.fromWebSocket(Effect.succeed(rawUpstream), {
     openTimeout: "10 seconds",
-    ...(protocols.length > 0 ? { protocols: [...protocols] } : {}),
-    ...(Object.keys(headers).length > 0 ? { headers: { ...headers } } : {}),
     highWaterMark: MAX_SOCKET_BUFFER_BYTES,
   }).pipe(Effect.provide(upstreamWebSocketConstructor));
   yield* Effect.scoped(
