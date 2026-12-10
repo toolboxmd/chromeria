@@ -131,7 +131,9 @@ export const voiceInputAtom = Atom.make((get) => {
     },
     requestPermission: permission.requestPermission,
     configureRecording: async () => {
-      const token = acquireAudioSession("recording");
+      const token = acquireAudioSession("recording", () => {
+        session.controller.cancel();
+      });
       if (!isAudioSessionOwner(token)) {
         throw new Error("Microphone is currently in use by an active voice call.");
       }

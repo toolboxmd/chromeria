@@ -170,113 +170,133 @@ class T3VoiceLiveModule : Module() {
 
     val context = requireNotNull(appContext.reactContext) { "React context unavailable." }
     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-
-    muted.set(initialMuted)
     val clampedRate = clampRate(initialRate)
+    resetStateForStartLocked(clampedRate, initialMuted)
+
+    var started = false
+    try {
+      val focusAttrs = configureAudioRoutingLocked(audioManager)
+      val chunkBytes = (inputSampleRate / 50) * 2
+      val record = createAudioRecordLocked(inputSampleRate, chunkBytes)
+      val aecEnabled = attachEchoCancelerLocked(record.audioSessionId)
+      val track = createAudioTrackLocked(outputSampleRate, focusAttrs, clampedRate)
+      startWorkerThreadsLocked(record, track, chunkBytes)
+      started = true
+      return mapOf(
+        "aecEnabled" to aecEnabled,
+        "inputSampleRate" to inputSampleRate,
+        "outputSampleRate" to outputSampleRate
+      )
+    } finally {
+      if (!started) {
+        stopLocked()
+      }
+    }
+  }
+
+  private fun resetStateForStartLocked(clampedRate: Float, initialMuted: Boolean) {
+    muted.set(initialMuted)
     playbackRate.set(clampedRate)
     playbackGeneration.incrementAndGet()
     playbackQueue.clear()
     lastInputLevel = 0f
     lastOutputLevel = 0f
     lastMeterEmitMs = 0L
+  }
 
+  private fun configureAudioRoutingLocked(audioManager: AudioManager): AudioAttributes {
     previousAudioMode = audioManager.mode
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
       @Suppress("DEPRECATION")
       previousSpeakerphoneOn = audioManager.isSpeakerphoneOn
     }
+    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+    routeCommunicationSpeaker(audioManager)
 
-    try {
-      audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-      routeCommunicationSpeaker(audioManager)
+    val focusAttrs = AudioAttributes.Builder()
+      .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+      .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+      .build()
+    check(requestVoiceAudioFocus(audioManager, focusAttrs)) {
+      "Audio focus was not granted for voice call."
+    }
+    return focusAttrs
+  }
 
-      val focusAttrs = AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-        .build()
+  private fun createAudioRecordLocked(inputSampleRate: Int, chunkBytes: Int): AudioRecord {
+    val minRecBuf = AudioRecord.getMinBufferSize(
+      inputSampleRate,
+      AudioFormat.CHANNEL_IN_MONO,
+      AudioFormat.ENCODING_PCM_16BIT
+    )
+    val recBufSize = maxOf(minRecBuf * 2, chunkBytes * 4)
+    val record = AudioRecord(
+      MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+      inputSampleRate,
+      AudioFormat.CHANNEL_IN_MONO,
+      AudioFormat.ENCODING_PCM_16BIT,
+      recBufSize
+    )
+    if (record.state != AudioRecord.STATE_INITIALIZED) {
+      record.release()
+      error("AudioRecord failed to initialize.")
+    }
+    audioRecord = record
+    return record
+  }
 
-      val focusGranted = requestVoiceAudioFocus(audioManager, focusAttrs)
-      if (!focusGranted) {
-        throw IllegalStateException("Audio focus was not granted for voice call.")
-      }
+  private fun attachEchoCancelerLocked(audioSessionId: Int): Boolean {
+    if (!AcousticEchoCanceler.isAvailable()) return false
+    val canceler = AcousticEchoCanceler.create(audioSessionId) ?: return false
+    canceler.enabled = true
+    aec = canceler
+    return canceler.enabled
+  }
 
-      val minRecBuf = AudioRecord.getMinBufferSize(
-        inputSampleRate,
-        AudioFormat.CHANNEL_IN_MONO,
-        AudioFormat.ENCODING_PCM_16BIT
+  private fun createAudioTrackLocked(
+    outputSampleRate: Int,
+    focusAttrs: AudioAttributes,
+    clampedRate: Float
+  ): AudioTrack {
+    val minPlayBuf = AudioTrack.getMinBufferSize(
+      outputSampleRate,
+      AudioFormat.CHANNEL_OUT_MONO,
+      AudioFormat.ENCODING_PCM_16BIT
+    )
+    val playBufSize = maxOf(minPlayBuf * 2, (outputSampleRate / 10) * 2)
+    val track = AudioTrack.Builder()
+      .setAudioAttributes(focusAttrs)
+      .setAudioFormat(
+        AudioFormat.Builder()
+          .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+          .setSampleRate(outputSampleRate)
+          .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+          .build()
       )
-      val chunkBytes = (inputSampleRate / 50) * 2 // 20 ms mono PCM16
-      val recBufSize = maxOf(minRecBuf * 2, chunkBytes * 4)
+      .setBufferSizeInBytes(playBufSize)
+      .setTransferMode(AudioTrack.MODE_STREAM)
+      .build()
+    if (track.state != AudioTrack.STATE_INITIALIZED) {
+      track.release()
+      error("AudioTrack failed to initialize.")
+    }
+    audioTrack = track
+    applyPlaybackRateLocked(track, clampedRate)
+    return track
+  }
 
-      val record = AudioRecord(
-        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-        inputSampleRate,
-        AudioFormat.CHANNEL_IN_MONO,
-        AudioFormat.ENCODING_PCM_16BIT,
-        recBufSize
-      )
-      if (record.state != AudioRecord.STATE_INITIALIZED) {
-        record.release()
-        throw IllegalStateException("AudioRecord failed to initialize.")
-      }
-      audioRecord = record
+  private fun startWorkerThreadsLocked(record: AudioRecord, track: AudioTrack, chunkBytes: Int) {
+    running.set(true)
+    record.startRecording()
+    track.play()
 
-      var aecEnabled = false
-      if (AcousticEchoCanceler.isAvailable()) {
-        val canceler = AcousticEchoCanceler.create(record.audioSessionId)
-        if (canceler != null) {
-          canceler.enabled = true
-          aecEnabled = canceler.enabled
-          aec = canceler
-        }
-      }
-
-      val minPlayBuf = AudioTrack.getMinBufferSize(
-        outputSampleRate,
-        AudioFormat.CHANNEL_OUT_MONO,
-        AudioFormat.ENCODING_PCM_16BIT
-      )
-      val playBufSize = maxOf(minPlayBuf * 2, (outputSampleRate / 10) * 2)
-      val track = AudioTrack.Builder()
-        .setAudioAttributes(focusAttrs)
-        .setAudioFormat(
-          AudioFormat.Builder()
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setSampleRate(outputSampleRate)
-            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-            .build()
-        )
-        .setBufferSizeInBytes(playBufSize)
-        .setTransferMode(AudioTrack.MODE_STREAM)
-        .build()
-      if (track.state != AudioTrack.STATE_INITIALIZED) {
-        track.release()
-        throw IllegalStateException("AudioTrack failed to initialize.")
-      }
-      audioTrack = track
-      applyPlaybackRateLocked(track, clampedRate)
-
-      running.set(true)
-      record.startRecording()
-      track.play()
-
-      captureThread = Thread({ runCaptureLoop(record, chunkBytes) }, "T3VoiceLiveCapture").apply {
-        isDaemon = true
-        start()
-      }
-      playbackThread = Thread({ runPlaybackLoop(track) }, "T3VoiceLivePlayback").apply {
-        isDaemon = true
-        start()
-      }
-
-      return mapOf(
-        "aecEnabled" to aecEnabled,
-        "inputSampleRate" to inputSampleRate,
-        "outputSampleRate" to outputSampleRate
-      )
-    } catch (error: Throwable) {
-      stopLocked()
-      throw error
+    captureThread = Thread({ runCaptureLoop(record, chunkBytes) }, "T3VoiceLiveCapture").apply {
+      isDaemon = true
+      start()
+    }
+    playbackThread = Thread({ runPlaybackLoop(track) }, "T3VoiceLivePlayback").apply {
+      isDaemon = true
+      start()
     }
   }
 
@@ -316,14 +336,12 @@ class T3VoiceLiveModule : Module() {
     val track = audioTrack
 
     // Stop active I/O first so worker threads unblock from read/write promptly.
-    try {
-      rec?.stop()
-    } catch (_: Throwable) {}
-    try {
+    ignoreAudioError { rec?.stop() }
+    ignoreAudioError {
       track?.pause()
       track?.flush()
       track?.stop()
-    } catch (_: Throwable) {}
+    }
 
     val capThread = captureThread
     val playThread = playbackThread
@@ -335,49 +353,44 @@ class T3VoiceLiveModule : Module() {
     joinThreadSafely(playThread)
 
     audioRecord = null
-    try {
-      rec?.release()
-    } catch (_: Throwable) {}
+    ignoreAudioError { rec?.release() }
 
     val canceler = aec
     aec = null
-    try {
-      canceler?.release()
-    } catch (_: Throwable) {}
+    ignoreAudioError { canceler?.release() }
 
     audioTrack = null
     synchronized(playbackWriteLock) {
-      try {
-        track?.release()
-      } catch (_: Throwable) {}
+      ignoreAudioError { track?.release() }
     }
 
-    val context = appContext.reactContext
-    if (context != null) {
-      val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-        audioFocusRequest = null
-      } else if (legacyFocusHeld) {
-        @Suppress("DEPRECATION")
-        audioManager.abandonAudioFocus(focusChangeListener)
-        legacyFocusHeld = false
-      }
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        audioManager.clearCommunicationDevice()
-      } else {
-        previousSpeakerphoneOn?.let {
-          @Suppress("DEPRECATION")
-          audioManager.isSpeakerphoneOn = it
-        }
-        previousSpeakerphoneOn = null
-      }
-      previousAudioMode?.let { audioManager.mode = it }
-      previousAudioMode = null
-    }
-
+    restoreAudioManagerLocked()
     lastInputLevel = 0f
     lastOutputLevel = 0f
+  }
+
+  private fun restoreAudioManagerLocked() {
+    val context = appContext.reactContext ?: return
+    val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+      audioFocusRequest = null
+    } else if (legacyFocusHeld) {
+      @Suppress("DEPRECATION")
+      audioManager.abandonAudioFocus(focusChangeListener)
+      legacyFocusHeld = false
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      audioManager.clearCommunicationDevice()
+    } else {
+      previousSpeakerphoneOn?.let {
+        @Suppress("DEPRECATION")
+        audioManager.isSpeakerphoneOn = it
+      }
+      previousSpeakerphoneOn = null
+    }
+    previousAudioMode?.let { audioManager.mode = it }
+    previousAudioMode = null
   }
 
   private fun joinThreadSafely(thread: Thread?) {
@@ -395,11 +408,11 @@ class T3VoiceLiveModule : Module() {
     val track = audioTrack ?: return
     if (!running.get()) return
     synchronized(playbackWriteLock) {
-      try {
+      ignoreAudioError {
         track.pause()
         track.flush()
         track.play()
-      } catch (_: Throwable) {}
+      }
     }
     lastOutputLevel = 0f
     emitMeter(force = true)
@@ -407,10 +420,10 @@ class T3VoiceLiveModule : Module() {
 
   private fun applyPlaybackRateLocked(track: AudioTrack?, rate: Float) {
     if (track == null || track.state != AudioTrack.STATE_INITIALIZED) return
-    try {
+    ignoreAudioError {
       val params = PlaybackParams().setSpeed(rate).setPitch(1.0f)
       track.playbackParams = params
-    } catch (_: Throwable) {}
+    }
   }
 
   private fun routeCommunicationSpeaker(audioManager: AudioManager) {
@@ -434,80 +447,117 @@ class T3VoiceLiveModule : Module() {
   private fun runCaptureLoop(record: AudioRecord, chunkBytes: Int) {
     val buffer = ByteArray(chunkBytes)
     while (running.get() && !Thread.currentThread().isInterrupted) {
-      val read = record.read(buffer, 0, buffer.size)
-      if (read < 0) {
-        if (running.get()) {
-          sendEvent(
-            "onError",
-            mapOf("code" to "capture_read_failed", "message" to "AudioRecord read error: $read")
-          )
-        }
+      if (!processCaptureStep(record, buffer)) {
         break
       }
-      if (read == 0) continue
+    }
+  }
+
+  private fun processCaptureStep(record: AudioRecord, buffer: ByteArray): Boolean {
+    val read = record.read(buffer, 0, buffer.size)
+    if (read < 0) {
+      if (running.get()) {
+        sendEvent(
+          "onError",
+          mapOf("code" to "capture_read_failed", "message" to "AudioRecord read error: $read")
+        )
+      }
+      return false
+    }
+    if (read > 0) {
       if (muted.get()) {
         lastInputLevel = 0f
         emitMeter(force = false)
-        continue
+      } else {
+        val slice = if (read == buffer.size) buffer else buffer.copyOf(read)
+        val rms = computePcm16Rms(slice, read)
+        lastInputLevel = rms
+        val encoded = Base64.encodeToString(slice, Base64.NO_WRAP)
+        sendEvent("onAudioChunk", mapOf("pcmBase64" to encoded, "rms" to rms.toDouble()))
+        emitMeter(force = false)
       }
-      val slice = if (read == buffer.size) buffer else buffer.copyOf(read)
-      val rms = computePcm16Rms(slice, read)
-      lastInputLevel = rms
-      val encoded = Base64.encodeToString(slice, Base64.NO_WRAP)
-      sendEvent("onAudioChunk", mapOf("pcmBase64" to encoded, "rms" to rms.toDouble()))
-      emitMeter(force = false)
     }
+    return true
   }
 
   private fun runPlaybackLoop(track: AudioTrack) {
     while (running.get() && !Thread.currentThread().isInterrupted) {
-      val chunk = try {
-        playbackQueue.poll(50, TimeUnit.MILLISECONDS)
-      } catch (_: InterruptedException) {
+      if (!pollAndPlayNextChunk(track)) {
         break
       }
-      if (chunk == null) {
-        if (lastOutputLevel > 0.01f) {
-          lastOutputLevel *= 0.6f
-          emitMeter(force = false)
-        }
-        continue
-      }
-      if (chunk.generation != playbackGeneration.get()) continue
+    }
+  }
 
+  private fun pollAndPlayNextChunk(track: AudioTrack): Boolean {
+    val chunk = try {
+      playbackQueue.poll(50, TimeUnit.MILLISECONDS)
+    } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
+      return false
+    }
+    if (chunk == null) {
+      decayOutputMeter()
+      return true
+    }
+    if (chunk.generation == playbackGeneration.get()) {
       lastOutputLevel = computePcm16Rms(chunk.bytes, chunk.bytes.size)
       emitMeter(force = false)
+      writeChunkToTrack(track, chunk)
+    }
+    return true
+  }
 
-      var offset = 0
-      while (offset < chunk.bytes.size && running.get() && !Thread.currentThread().isInterrupted) {
-        if (chunk.generation != playbackGeneration.get()) break
-        val written = synchronized(playbackWriteLock) {
-          if (!running.get() || chunk.generation != playbackGeneration.get()) {
-            -1
-          } else {
-            try {
-              track.write(
-                chunk.bytes,
-                offset,
-                chunk.bytes.size - offset,
-                AudioTrack.WRITE_NON_BLOCKING
-              )
-            } catch (_: Throwable) {
-              -1
-            }
-          }
-        }
-        if (written < 0) break
-        if (written == 0) {
-          try {
-            Thread.sleep(5)
-          } catch (_: InterruptedException) {
-            break
-          }
-        } else {
-          offset += written
+  private fun decayOutputMeter() {
+    if (lastOutputLevel > 0.01f) {
+      lastOutputLevel *= 0.6f
+      emitMeter(force = false)
+    }
+  }
+
+  private fun writeChunkToTrack(track: AudioTrack, chunk: QueuedAudioChunk) {
+    var offset = 0
+    var active = true
+    while (active && offset < chunk.bytes.size && isPlaybackActive()) {
+      val written = writeSliceLocked(track, chunk, offset)
+      if (written < 0) {
+        active = false
+      } else if (written == 0) {
+        active = sleepPlaybackBackoff()
+      } else {
+        offset += written
+      }
+    }
+  }
+
+  private fun isPlaybackActive(): Boolean =
+    running.get() && !Thread.currentThread().isInterrupted
+
+  private fun writeSliceLocked(track: AudioTrack, chunk: QueuedAudioChunk, offset: Int): Int {
+    return synchronized(playbackWriteLock) {
+      if (!running.get() || chunk.generation != playbackGeneration.get()) {
+        -1
+      } else {
+        try {
+          track.write(
+            chunk.bytes,
+            offset,
+            chunk.bytes.size - offset,
+            AudioTrack.WRITE_NON_BLOCKING
+          )
+        } catch (_: IllegalStateException) {
+          -1
         }
       }
+    }
+  }
+
+  private fun sleepPlaybackBackoff(): Boolean {
+    return try {
+      Thread.sleep(5)
+      true
+    } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
+      false
     }
   }
 
@@ -516,7 +566,7 @@ class T3VoiceLiveModule : Module() {
     if (sampleCount <= 0) return 0f
     val bb = ByteBuffer.wrap(bytes, 0, sampleCount * 2).order(ByteOrder.LITTLE_ENDIAN)
     var sumSquares = 0.0
-    for (i in 0 until sampleCount) {
+    repeat(sampleCount) {
       val sample = bb.short.toDouble() / 32768.0
       sumSquares += sample * sample
     }
@@ -534,5 +584,17 @@ class T3VoiceLiveModule : Module() {
         "outputLevel" to lastOutputLevel.toDouble()
       )
     )
+  }
+
+  private inline fun ignoreAudioError(block: () -> Unit) {
+    try {
+      block()
+    } catch (_: IllegalStateException) {
+      // Expected when native audio handle is already stopped or released.
+    } catch (_: IllegalArgumentException) {
+      // Expected if device rejects unsupported audio parameters.
+    } catch (_: SecurityException) {
+      // Expected if microphone permission was revoked mid-call.
+    }
   }
 }

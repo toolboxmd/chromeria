@@ -258,7 +258,7 @@ export function PromachosVoiceCallOverlay() {
             </View>
           </ScrollView>
 
-          {/* Bottom bar: Mute / Back to chat / End call */}
+          {/* Bottom bar: Mute / Voice call settings / End call */}
           <View className="flex-row items-center justify-center gap-6 px-6 pt-3">
             <Pressable
               accessibilityRole="button"

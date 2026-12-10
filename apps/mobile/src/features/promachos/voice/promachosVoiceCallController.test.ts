@@ -670,4 +670,153 @@ describe("PromachosVoiceCallController", () => {
     expect(ws.readyState).toBe(3);
     expect(controller.getSnapshot().errorBanner?.code).toBe("transcript_persistence_failed");
   });
+
+  it("holds nativeDuplex audioSession until pending nativeModule.start() cleanup completes", async () => {
+    let resolveStart!: (value: {
+      aecEnabled: boolean;
+      inputSampleRate: number;
+      outputSampleRate: number;
+    }) => void;
+    const { controller, native, audioHandles } = createHarness();
+    native.start = vi.fn(
+      () =>
+        new Promise<{
+          aecEnabled: boolean;
+          inputSampleRate: number;
+          outputSampleRate: number;
+        }>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+
+    const startPromise = controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Hang up while native.start is still pending: audioSession must NOT be released yet!
+    const endPromise = controller.endCall();
+    await Promise.resolve();
+    expect(audioHandles[0]!.release).not.toHaveBeenCalled();
+
+    // Resolve deferred native.start -> stale native.stop runs -> ONLY THEN audioSession releases!
+    resolveStart({ aecEnabled: true, inputSampleRate: 16_000, outputSampleRate: 24_000 });
+    await startPromise;
+    await endPromise;
+
+    expect(native.stop).toHaveBeenCalledTimes(1);
+    expect(audioHandles[0]!.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("tears down active call on terminal native errors (route_recovery_failed, capture_read_failed, and startup errors)", async () => {
+    for (const code of ["route_recovery_failed", "capture_read_failed"] as const) {
+      const { controller, native, sockets, audioHandles } = createHarness();
+      await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+      const ws = sockets[0]!;
+      ws.open();
+      ws.receiveJson({
+        type: "ready",
+        callId: CALL_ID_1,
+        threadId: THREAD_ID,
+        model: "gemini-4-live",
+        voice: "Puck",
+        speed: 1.0,
+        language: "auto",
+        inputSampleRate: 16_000,
+        outputSampleRate: 24_000,
+        startedAt: "2026-12-10T06:20:00.000Z",
+      });
+
+      native.emit("onError", { code, message: `Native error: ${code}` });
+
+      await vi.waitFor(() => {
+        expect(audioHandles[0]!.release).toHaveBeenCalledTimes(1);
+      });
+      expect(controller.getSnapshot().phase).toBe("idle");
+      expect(controller.getSnapshot().errorBanner).toEqual({
+        code,
+        message: `Native error: ${code}`,
+      });
+      expect(ws.readyState).toBe(3);
+    }
+
+    // Startup error emitted BEFORE nativeModule.start() settles is also captured because listeners attach first.
+    const { controller, native } = createHarness();
+    native.start = vi.fn(async () => {
+      native.emit("onError", { code: "capture_read_failed", message: "Mic failed on start" });
+      return { aecEnabled: false, inputSampleRate: 16_000, outputSampleRate: 24_000 };
+    });
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    expect(controller.getSnapshot().phase).toBe("idle");
+    expect(controller.getSnapshot().errorBanner).toEqual({
+      code: "capture_read_failed",
+      message: "Mic failed on start",
+    });
+  });
+
+  it("never lets a retiring call's late transcript_persistence_failed overwrite a newer call's error banner", async () => {
+    let micAllow = true;
+    const { controller, sockets } = createHarness({
+      requestMicrophonePermission: async () => micAllow,
+    });
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    const wsA = sockets[0]!;
+    wsA.open();
+    wsA.receiveJson({
+      type: "ready",
+      callId: CALL_ID_1,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T06:20:00.000Z",
+    });
+
+    await controller.endCall();
+
+    // Start call B which fails with mic_permission_denied.
+    micAllow = false;
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    expect(controller.getSnapshot().errorBanner?.code).toBe("mic_permission_denied");
+
+    // Late transcript_persistence_failed from retiring call A must NOT overwrite call B's banner!
+    wsA.receiveJson({
+      type: "error",
+      code: "transcript_persistence_failed",
+      message: "Old call A transcript error",
+      fatal: false,
+    });
+    expect(controller.getSnapshot().errorBanner?.code).toBe("mic_permission_denied");
+  });
+
+  it("populates deferredSettingsNotice after ready when voice/language was changed before WS opened", async () => {
+    const { controller, sockets } = createHarness();
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    const ws = sockets[0]!;
+
+    // User changes voice & language while connecting (before WS opens).
+    controller.updateSettings({ voice: "Kore", language: "pl" });
+    ws.open();
+    ws.receiveJson({
+      type: "ready",
+      callId: CALL_ID_1,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T06:20:00.000Z",
+    });
+
+    expect(controller.getSnapshot().voice).toBe("Kore");
+    expect(controller.getSnapshot().language).toBe("pl");
+    expect(controller.getSnapshot().nextCallOverrides).toEqual({ voice: "Kore", language: "pl" });
+    expect(controller.getSnapshot().deferredSettingsNotice).toBe("Applies on next call");
+  });
 });

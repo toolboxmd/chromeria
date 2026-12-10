@@ -74,11 +74,22 @@ describe("audioSession nativeDuplex mode", () => {
     const playback = acquireAudioSession("playback", playbackCancelled);
     expect(isAudioSessionOwner(playback)).toBe(true);
 
-    const duplex = acquireAudioSession("nativeDuplex");
+    const duplex1 = acquireAudioSession("nativeDuplex");
     expect(playbackCancelled).toHaveBeenCalledTimes(1);
     expect(isAudioSessionOwner(playback)).toBe(false);
-    expect(isAudioSessionOwner(duplex)).toBe(true);
+    expect(isAudioSessionOwner(duplex1)).toBe(true);
+    await releaseAudioSession(duplex1);
 
-    await releaseAudioSession(duplex);
+    // Active recording (dictation) is cleanly cancelled when nativeDuplex starts.
+    const recordingCancelled = vi.fn();
+    const recording = acquireAudioSession("recording", recordingCancelled);
+    expect(isAudioSessionOwner(recording)).toBe(true);
+
+    const duplex2 = acquireAudioSession("nativeDuplex");
+    expect(recordingCancelled).toHaveBeenCalledTimes(1);
+    expect(isAudioSessionOwner(recording)).toBe(false);
+    expect(isAudioSessionOwner(duplex2)).toBe(true);
+
+    await releaseAudioSession(duplex2);
   });
 });
