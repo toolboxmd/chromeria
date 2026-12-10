@@ -230,6 +230,7 @@ describe("PromachosVoiceController", () => {
       code: "busy",
       message: "Another Promachos voice call is already active.",
       activeThreadId,
+      activeEnvironmentId: ENV_ID,
     });
     expect(fakeAudio.dispose).toHaveBeenCalledTimes(1);
   });
@@ -374,6 +375,153 @@ describe("PromachosVoiceController", () => {
       onMaterializedThread,
     });
     expect(onMaterializedThread).not.toHaveBeenCalled();
+    controller.hangup();
+  });
+
+  it("does not tear down a newer active call when a cancelled call's startRpc resolves late", async () => {
+    const ENV_B = EnvironmentId.make("env-voice-2");
+    const THREAD_B = ThreadId.make("thread-voice-2");
+    const CALL_B = PromachosVoiceCallId.make("call-voice-2");
+    const fakeAudio1 = createFakeAudio();
+    const fakeAudio2 = createFakeAudio();
+    const fakeSock2 = createFakeSocket();
+    let resolveRpc1!: (value: PromachosStartVoiceCallResult) => void;
+    let audioIdx = 0;
+
+    const startRpc = vi
+      .fn<(envId: EnvironmentId, input: unknown) => Promise<PromachosStartVoiceCallResult>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<PromachosStartVoiceCallResult>((resolve) => {
+            resolveRpc1 = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        ...STARTED_RESULT,
+        callId: CALL_B,
+        threadId: THREAD_B,
+      });
+
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-2",
+      createSocket: () => fakeSock2.socket,
+      startAudio: async () => (audioIdx++ === 0 ? fakeAudio1.session : fakeAudio2.session),
+    });
+
+    // Start call 1 and wait until startRpc is in flight.
+    const call1Promise = controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+    });
+    await vi.waitFor(() => expect(startRpc).toHaveBeenCalledTimes(1));
+
+    // Cancel call 1, then start call 2 in Environment B.
+    controller.hangup();
+    const call2Started = await controller.startCall({
+      environmentId: ENV_B,
+      threadId: THREAD_B,
+    });
+    expect(call2Started).toBe(true);
+    expect(controller.getSnapshot().environmentId).toBe(ENV_B);
+    expect(controller.getSnapshot().threadId).toBe(THREAD_B);
+
+    // Now resolve stale call 1's startRpc: call 2 must stay completely intact.
+    resolveRpc1(STARTED_RESULT);
+    expect(await call1Promise).toBe(false);
+
+    expect(fakeAudio2.dispose).not.toHaveBeenCalled();
+    expect(fakeSock2.closed).toHaveLength(0);
+    expect(controller.getSnapshot().phase).toBe("connecting");
+    expect(controller.getSnapshot().environmentId).toBe(ENV_B);
+
+    // Call 2 still accepts frames and sends mic audio normally.
+    fakeSock2.receiveJson({
+      type: "ready",
+      callId: CALL_B,
+      threadId: THREAD_B,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T05:00:00.000Z",
+    });
+    controller.updateSettings({ speed: 1.25 });
+    expect(fakeSock2.sent).toContain(JSON.stringify({ type: "update_settings", speed: 1.25 }));
+
+    controller.hangup();
+  });
+
+  it("preserves deferred voice override across a subsequent speed-only acknowledgment", async () => {
+    const fakeSock1 = createFakeSocket();
+    const fakeSock2 = createFakeSocket();
+    let sockIdx = 0;
+    const fakeAudio1 = createFakeAudio();
+    const fakeAudio2 = createFakeAudio();
+    let audioIdx = 0;
+
+    const startRpc = vi.fn().mockResolvedValue(STARTED_RESULT);
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-secret-1",
+      createSocket: () => (sockIdx++ === 0 ? fakeSock1.socket : fakeSock2.socket),
+      startAudio: async () => (audioIdx++ === 0 ? fakeAudio1.session : fakeAudio2.session),
+    });
+
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+    });
+    fakeSock1.receiveJson({
+      type: "ready",
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T05:00:00.000Z",
+    });
+
+    // Request Kore -> server defers to next call (appliedImmediately: false, voice still Puck).
+    controller.updateSettings({ voice: "Kore" });
+    fakeSock1.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: false,
+      note: "Voice change will apply on the next call.",
+    });
+
+    // Change speed to 1.25x -> server applies immediately (appliedImmediately: true, voice still Puck).
+    controller.updateSettings({ speed: 1.25 });
+    fakeSock1.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.25,
+      language: "auto",
+      appliedImmediately: true,
+    });
+
+    // Hang up and redial -> next startVoiceCall RPC must still request Kore!
+    controller.hangup();
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+    });
+    expect(startRpc).toHaveBeenLastCalledWith(
+      ENV_ID,
+      expect.objectContaining({
+        voice: "Kore",
+      }),
+    );
     controller.hangup();
   });
 });

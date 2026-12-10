@@ -44,6 +44,7 @@ export interface PromachosVoiceCallErrorState {
   readonly code?: PromachosVoiceCallErrorCode | string | undefined;
   readonly message: string;
   readonly activeThreadId?: ThreadId | undefined;
+  readonly activeEnvironmentId?: EnvironmentId | undefined;
 }
 
 export interface PromachosVoiceCallSnapshot {
@@ -118,7 +119,10 @@ const IDLE_SNAPSHOT: PromachosVoiceCallSnapshot = {
   error: null,
 };
 
-function extractCallError(error: unknown): PromachosVoiceCallErrorState {
+function extractCallError(
+  error: unknown,
+  environmentId?: EnvironmentId,
+): PromachosVoiceCallErrorState {
   if (error && typeof error === "object") {
     const candidate = error as {
       readonly code?: unknown;
@@ -137,7 +141,8 @@ function extractCallError(error: unknown): PromachosVoiceCallErrorState {
       typeof candidate.activeThreadId === "string"
         ? (candidate.activeThreadId as ThreadId)
         : undefined;
-    return { code, message, activeThreadId };
+    const activeEnvironmentId = activeThreadId !== undefined ? environmentId : undefined;
+    return { code, message, activeThreadId, activeEnvironmentId };
   }
   return {
     message:
@@ -267,8 +272,14 @@ export class PromachosVoiceController {
     if (!this.socket || this.socket.readyState !== WS_OPEN) return;
     const patch = this.pendingSettings;
     this.pendingSettings = null;
-    if (patch.voice !== undefined) this.lastRequestedVoice = patch.voice;
-    if (patch.language !== undefined) this.lastRequestedLanguage = patch.language;
+    if (patch.voice !== undefined) {
+      this.lastRequestedVoice = patch.voice;
+      delete this.nextCallOverrides.voice;
+    }
+    if (patch.language !== undefined) {
+      this.lastRequestedLanguage = patch.language;
+      delete this.nextCallOverrides.language;
+    }
     this.sendClientFrame({
       type: "update_settings",
       ...(patch.voice !== undefined ? { voice: patch.voice } : {}),
@@ -318,6 +329,7 @@ export class PromachosVoiceController {
       error: null,
     });
 
+    let localAudio: PromachosDuplexAudioSession | null = null;
     try {
       // 1. Acquire dedicated output-capable AudioContext + mic + AudioWorklet FIRST.
       const audioSession = await this.deps.startAudio({
@@ -347,6 +359,7 @@ export class PromachosVoiceController {
           },
         },
       });
+      localAudio = audioSession;
 
       if (seq !== this.sessionSeq || abortController.signal.aborted) {
         audioSession.dispose();
@@ -373,7 +386,11 @@ export class PromachosVoiceController {
       };
 
       const started = await this.deps.startRpc(options.environmentId, rpcInput);
-      if (seq !== this.sessionSeq || abortController.signal.aborted) {
+      if (seq !== this.sessionSeq) {
+        audioSession.dispose();
+        return false;
+      }
+      if (abortController.signal.aborted) {
         this.teardownResources();
         return false;
       }
@@ -444,9 +461,12 @@ export class PromachosVoiceController {
 
       return true;
     } catch (error) {
-      if (seq !== this.sessionSeq) return false;
+      if (seq !== this.sessionSeq) {
+        localAudio?.dispose();
+        return false;
+      }
       this.teardownResources();
-      this.resetToIdle(extractCallError(error));
+      this.resetToIdle(extractCallError(error, options.environmentId));
       return false;
     }
   }
@@ -521,7 +541,19 @@ export class PromachosVoiceController {
             this.nextCallOverrides.language = this.lastRequestedLanguage;
           }
         } else {
-          this.nextCallOverrides = {};
+          // Clear each deferred override only when the server acknowledges that exact field.
+          if (this.nextCallOverrides.voice === frame.voice) {
+            delete this.nextCallOverrides.voice;
+          }
+          if (this.nextCallOverrides.language === frame.language) {
+            delete this.nextCallOverrides.language;
+          }
+        }
+        if (this.lastRequestedVoice === frame.voice || !frame.appliedImmediately) {
+          this.lastRequestedVoice = null;
+        }
+        if (this.lastRequestedLanguage === frame.language || !frame.appliedImmediately) {
+          this.lastRequestedLanguage = null;
         }
         this.emit({
           voice: frame.voice,
@@ -607,8 +639,14 @@ export class PromachosVoiceController {
       this.audio?.setSpeed(nextSpeed);
     }
 
-    if (patch.voice !== undefined) this.lastRequestedVoice = patch.voice;
-    if (patch.language !== undefined) this.lastRequestedLanguage = patch.language;
+    if (patch.voice !== undefined) {
+      this.lastRequestedVoice = patch.voice;
+      delete this.nextCallOverrides.voice;
+    }
+    if (patch.language !== undefined) {
+      this.lastRequestedLanguage = patch.language;
+      delete this.nextCallOverrides.language;
+    }
 
     if (!this.readyReceived || !this.socket || this.socket.readyState !== WS_OPEN) {
       // Queue changes made during starting/connecting so they send as soon as `ready` arrives.

@@ -623,4 +623,102 @@ describe("Promachos real-time voice call UI", () => {
       .element(page.getByText("All unit and browser checks are green."))
       .not.toBeInTheDocument();
   });
+
+  it("does not navigate to a materialized draft thread if window.location.hash changes before startRpc resolves", async () => {
+    setupMocks();
+    const fakeSock = createFakeSocket();
+    const fakeAudio = createFakeAudio();
+    const onOpenThread = vi.fn();
+    let resolveRpc!: (value: PromachosStartVoiceCallResult) => void;
+    const startRpc = vi.fn(
+      () =>
+        new Promise<PromachosStartVoiceCallResult>((resolve) => {
+          resolveRpc = resolve;
+        }),
+    );
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-hash",
+      createSocket: () => fakeSock.socket,
+      startAudio: async () => fakeAudio.session,
+    });
+
+    const originalHash = window.location.hash;
+    window.location.hash = "#/draft/promachos-1";
+    try {
+      await using screen = await render(
+        <RegistryContext.Provider value={appAtomRegistry}>
+          <PromachosComposerCallButton
+            environmentId={ENV_ID}
+            threadId={null}
+            isLocalDraftThread={true}
+            canOperateThread={true}
+            isEnvironmentUnavailable={false}
+            onOpenThread={onOpenThread}
+            controller={controller}
+          />
+        </RegistryContext.Provider>,
+      );
+
+      await userEvent.click(screen.getByRole("button", { name: "Start voice call" }));
+      await vi.waitFor(() => expect(startRpc).toHaveBeenCalledTimes(1));
+
+      // Simulate Electron hash-history navigation away from the draft before startRpc resolves.
+      window.location.hash = "#/other-route";
+      resolveRpc({
+        callId: CALL_ID,
+        threadId: THREAD_ID,
+        wsPath: "/ws/promachos-voice",
+        token: "tok-hash",
+        expiresAt: "2026-12-10T06:00:00.000Z",
+        model: "gemini-4-live",
+        voice: "Puck",
+        speed: 1.0,
+        language: "auto",
+        inputSampleRate: 16_000,
+        outputSampleRate: 24_000,
+      });
+
+      await vi.waitFor(() => expect(controller.getSnapshot().phase).toBe("connecting"));
+      expect(onOpenThread).not.toHaveBeenCalled();
+      controller.hangup();
+    } finally {
+      window.location.hash = originalHash;
+    }
+  });
+
+  it("preserves the reporting environmentId on the busy-call banner after navigating to another environment", async () => {
+    setupMocks();
+    const ENV_B = EnvironmentId.make("env-voice-browser-2");
+    const BUSY_THREAD = ThreadId.make("thread-busy-env-a");
+    const fakeAudio = createFakeAudio();
+    const onOpenThread = vi.fn();
+
+    const controller = new PromachosVoiceController({
+      startRpc: vi.fn().mockRejectedValue({
+        code: "busy",
+        detail: "Another Promachos voice call is already active.",
+        activeThreadId: BUSY_THREAD,
+      }),
+      startAudio: async () => fakeAudio.session,
+    });
+
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    expect(controller.getSnapshot().error?.activeEnvironmentId).toBe(ENV_ID);
+
+    // Render overlay while the user has navigated to Environment B.
+    await using screen = await render(
+      <div className="relative h-[400px] w-[600px]">
+        <PromachosVoiceCallOverlay
+          currentEnvironmentId={ENV_B}
+          currentThreadId={null}
+          onOpenThread={onOpenThread}
+          controller={controller}
+        />
+      </div>,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Open active call" }));
+    expect(onOpenThread).toHaveBeenCalledWith(BUSY_THREAD, ENV_ID);
+  });
 });

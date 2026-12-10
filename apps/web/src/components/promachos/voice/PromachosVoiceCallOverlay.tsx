@@ -194,7 +194,10 @@ export function PromachosVoiceCallOverlay({
               size="xs"
               variant="outline"
               onClick={() => {
-                onOpenThread(call.error!.activeThreadId!, currentEnvironmentId ?? undefined);
+                onOpenThread(
+                  call.error!.activeThreadId!,
+                  call.error!.activeEnvironmentId ?? currentEnvironmentId ?? undefined,
+                );
                 controller.dismissError();
               }}
             >

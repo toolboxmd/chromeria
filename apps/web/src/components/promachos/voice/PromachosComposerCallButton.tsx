@@ -10,9 +10,10 @@ import {
   type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { AudioLinesIcon, PhoneCallIcon } from "lucide-react";
 import { useGT } from "gt-react";
+import { useRef } from "react";
 
 import { useClientSettings } from "../../../hooks/useSettings";
 import { serverEnvironment } from "../../../state/server";
@@ -40,6 +41,11 @@ export interface PromachosComposerCallButtonProps {
   readonly controller?: PromachosVoiceController | undefined;
 }
 
+function readCurrentLocationHref(): string | null {
+  if (typeof window === "undefined") return null;
+  return `${window.location.pathname}${window.location.search}${window.location.hash}`;
+}
+
 export function PromachosComposerCallButton({
   environmentId,
   threadId,
@@ -56,6 +62,8 @@ export function PromachosComposerCallButton({
 }: PromachosComposerCallButtonProps) {
   const gt = useGT();
   const navigate = useNavigate();
+  const router = useRouter();
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const voiceMicrophones = useClientSettings((settings) => settings.voiceMicrophones);
   const voiceMicrophone = useClientSettings((settings) => settings.voiceMicrophone);
@@ -101,7 +109,8 @@ export function PromachosComposerCallButton({
     const deviceId =
       (preferredDevice?.kind === "device" ? preferredDevice.deviceId : voiceMicrophone) ||
       undefined;
-    const originatingPathname = typeof window !== "undefined" ? window.location.pathname : null;
+    const originatingLocationHref = readCurrentLocationHref();
+    const originatingRouterHref = router.state.location.href;
 
     void controller
       .startCall({
@@ -125,9 +134,10 @@ export function PromachosComposerCallButton({
         language: voiceDefaults.language,
         deviceId,
         shouldNavigateToMaterializedThread: () =>
-          originatingPathname === null ||
-          typeof window === "undefined" ||
-          window.location.pathname === originatingPathname,
+          Boolean(buttonRef.current?.isConnected) &&
+          router.state.location.href === originatingRouterHref &&
+          (originatingLocationHref === null ||
+            readCurrentLocationHref() === originatingLocationHref),
         onMaterializedThread: (materializedThreadId) => {
           onOpenThread?.(materializedThreadId, environmentId);
         },
@@ -146,7 +156,7 @@ export function PromachosComposerCallButton({
                   actionProps: {
                     children: gt`Open active call`,
                     onClick: () => {
-                      onOpenThread(err.activeThreadId!, environmentId);
+                      onOpenThread(err.activeThreadId!, err.activeEnvironmentId ?? environmentId);
                     },
                   },
                 }
@@ -184,6 +194,7 @@ export function PromachosComposerCallButton({
     <Tooltip>
       <TooltipTrigger render={<span className="inline-flex" />}>
         <button
+          ref={buttonRef}
           type="button"
           data-promachos-voice-call-button="true"
           disabled={isDisabled}
