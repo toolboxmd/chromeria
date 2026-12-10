@@ -1,6 +1,10 @@
 import {
+  type AuthEnvironmentScope,
+  AuthOrchestrationReadScope,
   CommandId,
   MessageId,
+  ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2Command,
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
   type ProviderUserInputAnswers,
@@ -10,6 +14,8 @@ import {
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
+import { requiredScopesForRpcCall } from "../../auth/RpcAuthorization.ts";
+import { turnItemsSinceContextBoundary } from "../../orchestration-v2/contextBoundary.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 
@@ -73,6 +79,8 @@ function stringArg(args: Readonly<Record<string, unknown>> | undefined, key: str
 export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeToolCall")(
   function* (input: {
     readonly threadId: ThreadId;
+    readonly sessionScopes: ReadonlyArray<AuthEnvironmentScope>;
+    readonly initialKitText?: string | undefined;
     readonly call: PromachosVoiceToolCall;
   }): Effect.fn.Return<
     PromachosVoiceToolExecutionResult,
@@ -82,8 +90,30 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const random = yield* SecureRandom.SecureRandom;
-    const { threadId, call } = input;
+    const { threadId, sessionScopes, call } = input;
     const args = call.args;
+
+    const missingScopeForCommand = (
+      command: OrchestrationV2Command,
+    ): AuthEnvironmentScope | undefined =>
+      requiredScopesForRpcCall(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command).find(
+        (scope) => !sessionScopes.includes(scope),
+      );
+
+    const refuseMissingScope = (
+      requiredScope: AuthEnvironmentScope,
+    ): PromachosVoiceToolExecutionResult => ({
+      id: call.id,
+      name: call.name,
+      status: "refused",
+      summary: `Session lacks required scope ${requiredScope}.`,
+      response: {
+        status: "refused",
+        reason: "insufficient_scope",
+        requiredScope,
+        message: `This action requires the '${requiredScope}' permission scope, which this session does not have.`,
+      },
+    });
 
     const nextCommandId = (tag: string) =>
       random.uuidV4().pipe(
@@ -113,20 +143,31 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
           activeRun !== undefined
             ? ({ type: "queue_after_active" } as const)
             : ({ type: "start_immediately" } as const);
+        const shouldPrependKit =
+          input.initialKitText !== undefined &&
+          input.initialKitText.trim().length > 0 &&
+          (records === null || records.runs.length === 0);
+        const dispatchText = shouldPrependKit
+          ? [input.initialKitText!.trim(), text].join("\n\n")
+          : text;
 
-        const result = yield* orchestrator
-          .dispatch({
-            type: "message.dispatch",
-            commandId,
-            threadId,
-            messageId,
-            text,
-            attachments: [],
-            createdBy: "user",
-            creationSource: "server",
-            dispatchMode,
-          })
-          .pipe(Effect.result);
+        const command = {
+          type: "message.dispatch",
+          commandId,
+          threadId,
+          messageId,
+          text: dispatchText,
+          attachments: [],
+          createdBy: "user",
+          creationSource: "server",
+          dispatchMode,
+        } as const;
+        const missingScope = missingScopeForCommand(command);
+        if (missingScope !== undefined) {
+          return refuseMissingScope(missingScope);
+        }
+
+        const result = yield* orchestrator.dispatch(command).pipe(Effect.result);
 
         if (result._tag === "Failure") {
           return {
@@ -200,20 +241,24 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
           ? ({ type: "restart_active", targetRunId: activeRun.id } as const)
           : ({ type: "steer_active", targetRunId: activeRun.id } as const);
 
-        const result = yield* orchestrator
-          .dispatch({
-            type: "message.dispatch",
-            commandId,
-            threadId,
-            messageId,
-            text,
-            attachments: [],
-            createdBy: "user",
-            creationSource: "server",
-            deliveryIntent: urgent ? "restart" : "steer",
-            dispatchMode,
-          })
-          .pipe(Effect.result);
+        const command = {
+          type: "message.dispatch",
+          commandId,
+          threadId,
+          messageId,
+          text,
+          attachments: [],
+          createdBy: "user",
+          creationSource: "server",
+          deliveryIntent: urgent ? "restart" : "steer",
+          dispatchMode,
+        } as const;
+        const missingScope = missingScopeForCommand(command);
+        if (missingScope !== undefined) {
+          return refuseMissingScope(missingScope);
+        }
+
+        const result = yield* orchestrator.dispatch(command).pipe(Effect.result);
 
         if (result._tag === "Failure") {
           return {
@@ -261,14 +306,17 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
           };
         }
         const commandId = yield* nextCommandId("interrupt");
-        const result = yield* orchestrator
-          .dispatch({
-            type: "thread.stop",
-            commandId,
-            threadId,
-            reason,
-          })
-          .pipe(Effect.result);
+        const command = {
+          type: "thread.stop",
+          commandId,
+          threadId,
+          reason,
+        } as const;
+        const missingScope = missingScopeForCommand(command);
+        if (missingScope !== undefined) {
+          return refuseMissingScope(missingScope);
+        }
+        const result = yield* orchestrator.dispatch(command).pipe(Effect.result);
 
         if (result._tag === "Failure") {
           return {
@@ -299,6 +347,9 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
       }
 
       case "get_status": {
+        if (!sessionScopes.includes(AuthOrchestrationReadScope)) {
+          return refuseMissingScope(AuthOrchestrationReadScope);
+        }
         const records = yield* projections
           .getThreadRecords(threadId, ["runs", "turnItems", "runtimeRequests"])
           .pipe(Effect.orElseSucceed(() => null));
@@ -313,7 +364,11 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
         }
         const activeRun = findActiveRun(records.runs);
         const queuedRunsCount = records.runs.filter((run) => run.status === "queued").length;
-        const latestAssistant = records.turnItems.findLast(
+        const visibleSinceBoundary = turnItemsSinceContextBoundary({
+          runs: records.runs,
+          turnItems: records.turnItems,
+        }).turnItems;
+        const latestAssistant = visibleSinceBoundary.findLast(
           (
             item,
           ): item is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
@@ -468,15 +523,18 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
         }
 
         const commandId = yield* nextCommandId("answer-request");
-        const result = yield* orchestrator
-          .dispatch({
-            type: "runtime-request.respond",
-            commandId,
-            threadId,
-            requestId,
-            answers,
-          })
-          .pipe(Effect.result);
+        const command = {
+          type: "runtime-request.respond",
+          commandId,
+          threadId,
+          requestId,
+          answers,
+        } as const;
+        const missingScope = missingScopeForCommand(command);
+        if (missingScope !== undefined) {
+          return refuseMissingScope(missingScope);
+        }
+        const result = yield* orchestrator.dispatch(command).pipe(Effect.result);
 
         if (result._tag === "Failure") {
           return {

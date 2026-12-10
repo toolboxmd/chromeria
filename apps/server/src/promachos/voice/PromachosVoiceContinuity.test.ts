@@ -33,6 +33,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import * as EffectAcpErrors from "effect-acp/errors";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -42,13 +43,17 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as SqlClient from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as ContextmdServing from "../../contextmd/ContextmdServing.ts";
 import * as McpAppModelContext from "../../mcpApps/McpAppModelContext.ts";
 import * as ClaudeAdapterV2 from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as CodexAdapterV2 from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as BareLaunch from "../../orchestration-v2/BareLaunch.ts";
 import * as CheckpointService from "../../orchestration-v2/CheckpointService.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ContextHandoffService from "../../orchestration-v2/ContextHandoffService.ts";
@@ -58,7 +63,11 @@ import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderEventIngestor from "../../orchestration-v2/ProviderEventIngestor.ts";
+import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
+import * as ProviderTurnStartService from "../../orchestration-v2/ProviderTurnStartService.ts";
+import * as ProviderTurnStartServiceTestkit from "../../orchestration-v2/ProviderTurnStartService.testkit.ts";
 import * as RunExecutionService from "../../orchestration-v2/RunExecutionService.ts";
+import * as RuntimePolicy from "../../orchestration-v2/RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadViewers from "../../orchestration-v2/ThreadViewers.ts";
 import * as TurnItemPositionStore from "../../orchestration-v2/TurnItemPositionStore.ts";
@@ -67,7 +76,10 @@ import * as OrchestrationEventStore from "../../persistence/OrchestrationEventSt
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as PreviewAgentActivity from "../../preview/PreviewAgentActivity.ts";
+import * as ProviderAuthService from "../../provider/ProviderAuthService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import * as ProviderUsageAnalytics from "../../telemetry/ProviderUsageAnalytics.ts";
+import { ThreadWorktreeRestore } from "../../workspace/restoreMissingWorktree.ts";
 import * as PromachosVoiceStore from "./PromachosVoiceStore.ts";
 
 const SPOKEN_FACT = "spoken-only-fact: launch-codename-aurora-77";
@@ -950,5 +962,557 @@ describe("Promachos voice cross-provider appContext continuity (#1224)", () => {
           ),
         ),
       ),
+  );
+
+  it.effect(
+    "recomputes unseen voice calls for fresh replacement native session when ProviderTurnStartService recovers a lost session",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-voice-recovery-" });
+
+        const driver = ProviderDriverKind.make("grok");
+        const instanceId = ProviderInstanceId.make("grok");
+        const threadId = ThreadId.make("thread-recovery-voice");
+        const providerThreadId = ProviderThreadId.make("pt-recovery-1");
+        const providerSessionId = ProviderSessionId.make("ps-recovery-1");
+        const now = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 16, 0, 0));
+
+        const capturedStarts: Array<{
+          readonly nativeThreadId: string | null | undefined;
+          readonly appContext: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"];
+        }> = [];
+        let generation = 0;
+
+        const ptSessionA = makeProviderThread(
+          threadId,
+          providerThreadId,
+          driver,
+          instanceId,
+          "native-session-A",
+          now,
+        );
+        const fakeSession = {
+          driver,
+          providerSession: {
+            id: providerSessionId,
+            driver,
+            providerInstanceId: instanceId,
+            status: "ready" as const,
+            cwd: baseDir,
+            model: "default",
+            capabilities: AcpAdapter.AcpProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          events: Stream.empty,
+          resumeThread: () => Effect.succeed(ptSessionA),
+          ensureThread: (input: { readonly forceNewNativeThread?: boolean }) =>
+            Effect.sync(() => {
+              if (input.forceNewNativeThread) {
+                generation += 1;
+              }
+              const nativeId =
+                generation === 0 ? "native-session-A" : `native-session-B-${generation}`;
+              return {
+                id: providerThreadId,
+                appThreadId: threadId,
+                ownerNodeId: null,
+                driver,
+                providerInstanceId: instanceId,
+                providerSessionId,
+                nativeThreadRef: { driver, nativeId, strength: "strong" as const },
+                nativeConversationHeadRef: null,
+                status: "active" as const,
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+              } satisfies OrchestrationV2ProviderThread;
+            }),
+          startTurn: (input: ProviderAdapter.ProviderAdapterV2TurnInput) => {
+            const nativeThreadId = input.providerThread.nativeThreadRef?.nativeId;
+            capturedStarts.push({ nativeThreadId, appContext: input.appContext });
+            if (nativeThreadId === "native-session-A") {
+              return Effect.fail(
+                new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver,
+                  threadId: input.threadId,
+                  providerThreadId: input.providerThread.id,
+                  runId: input.runId,
+                  cause: new EffectAcpErrors.AcpTransportError({
+                    detail: "native session A lost during session/load",
+                    cause: new Error("lost"),
+                  }),
+                }),
+              );
+            }
+            return Effect.void;
+          },
+          interruptTurn: () => Effect.void,
+          steerTurn: () => Effect.void,
+          respondToRequest: () => Effect.void,
+          close: Effect.void,
+        } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+
+        const layerDb = SqlitePersistence.layerMemory;
+        const layerConfig = ServerConfig.layerTest(baseDir, { prefix: "t3-voice-rec-" });
+        const layerSecrets = ServerSecretStore.layer.pipe(
+          Layer.provide(layerConfig),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(NodeServices.layer),
+        );
+        const layerSettings = ServerSettings.layer.pipe(
+          Layer.provide(layerSecrets),
+          Layer.provideMerge(ManagedPolicy.layer),
+          Layer.provideMerge(layerDb),
+          Layer.provide(layerConfig),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(NodeServices.layer),
+        );
+        const layerEventInfra = Layer.mergeAll(
+          OrchestrationEventStore.layer,
+          OrchestrationCommandReceipts.layer,
+        ).pipe(Layer.provide(layerDb));
+        const layerEventStore = EventStore.layerFromOrchestrationEventStore.pipe(
+          Layer.provide(layerEventInfra),
+        );
+        const layerReceipts = CommandReceiptStore.layerFromApplicationReceipts.pipe(
+          Layer.provide(layerEventInfra),
+        );
+        const layerProjectionStore = ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provide(layerDb),
+        );
+        const layerStores = Layer.mergeAll(
+          layerEventInfra,
+          layerEventStore,
+          layerProjectionStore,
+          ProjectStore.layer,
+          layerReceipts,
+          EffectOutbox.layer,
+          TurnItemPositionStore.layer,
+        ).pipe(Layer.provide(layerDb));
+        const layerEventSink = EventSink.layerFromStores.pipe(
+          Layer.provide(Layer.merge(layerStores, ThreadViewers.layer)),
+          Layer.provide(layerDb),
+        );
+        const layerVoiceStore = PromachosVoiceStore.layer.pipe(Layer.provide(layerDb));
+        const layerContextHandoff = ContextHandoffService.layer.pipe(
+          Layer.provide(Layer.mergeAll(IdAllocator.layer, layerProjectionStore, layerVoiceStore)),
+        );
+        const layerRunExecution = RunExecutionService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              McpAppModelContext.layerEmpty,
+              layerVoiceStore,
+              PreviewAgentActivity.layer,
+              Layer.mock(CheckpointService.CheckpointServiceV2)({
+                captureBaseline: () => Effect.void,
+              }),
+              layerEventSink,
+              IdAllocator.layer,
+              Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+                ingestNormalized: () => Effect.succeed([]),
+              }),
+              TurnItemPositionStore.layer.pipe(Layer.provide(layerDb)),
+              ThreadCommandExecutor.layer,
+              layerSettings,
+            ),
+          ),
+        );
+        const layerTurnStart = ProviderTurnStartService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(BareLaunch.BareLaunch)({}),
+              layerContextHandoff,
+              layerVoiceStore,
+              layerEventSink,
+              IdAllocator.layer,
+              layerStores,
+              layerRunExecution,
+              layerConfig,
+              layerSettings,
+              ProviderTurnStartServiceTestkit.layer,
+              Layer.mock(ProviderAuthService.ProviderAuthService)({
+                tryHandlePromptCommand: () => Effect.succeed(false),
+              }),
+              Layer.mock(ProviderUsageAnalytics.ProviderTurnAnalytics)({}),
+              Layer.mock(ContextmdServing.ContextmdServing)({
+                stageSessionInstructions: () =>
+                  Effect.succeed({ reservation: null, text: undefined }),
+                releaseSessionInstructions: () => Effect.void,
+                recordInstallations: () => Effect.void,
+                attachSessionInstructions: () => Effect.void,
+                nativeSessionRegistered: () => Effect.succeed(false),
+              }),
+              Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+                resolve: () =>
+                  Effect.succeed(
+                    ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                      runtimeMode: "full-access",
+                      interactionMode: "default",
+                      cwd: baseDir,
+                    }),
+                  ),
+              }),
+              Layer.mock(ThreadWorktreeRestore)({
+                markSetupPending: () => Effect.void,
+                pendingSetup: () => Effect.undefined,
+                setupDone: () => Effect.void,
+                runSetupOnce: (_worktreePath, setup) => setup,
+              }),
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                open: () => Effect.succeed(fakeSession),
+              }),
+            ).pipe(
+              Layer.provideMerge(
+                Layer.mergeAll(NodeCrypto.layer, NodeCrypto.layerDigest, NodeServices.layer),
+              ),
+            ),
+          ),
+        );
+
+        const layerAll = Layer.mergeAll(
+          layerDb,
+          layerEventSink,
+          layerVoiceStore,
+          layerProjectionStore,
+          layerTurnStart,
+          IdAllocator.layer,
+        ).pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(NodeCrypto.layer, NodeCrypto.layerDigest, NodeServices.layer),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const voiceStore = yield* PromachosVoiceStore.PromachosVoiceStore;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const ids = yield* IdAllocator.IdAllocatorV2;
+          const turnStart = yield* ProviderTurnStartService.ProviderTurnStartServiceV2;
+
+          const appThread: OrchestrationV2AppThread = {
+            ...makeAppThread(threadId, now),
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "default" },
+            activeProviderThreadId: providerThreadId,
+          };
+          const ptSessionA = makeProviderThread(
+            threadId,
+            providerThreadId,
+            driver,
+            instanceId,
+            "native-session-A",
+            now,
+          );
+          const run2Id = RunId.make("run-recover-2");
+          const attempt2Id = RunAttemptId.make("att-recover-2");
+          const rootNode2Id = NodeId.make("node-recover-2");
+          const scope2Id = CheckpointScopeId.make("scope-recover-2");
+          const msg2Id = MessageId.make("msg-recover-2");
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: yield* ids.allocate.event({
+                  threadId,
+                  commandId: CommandId.make("rec:thread"),
+                }),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: appThread,
+              },
+              {
+                id: yield* ids.allocate.event({
+                  threadId,
+                  commandId: CommandId.make("rec:pt"),
+                }),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: ptSessionA,
+              },
+              {
+                id: yield* ids.allocate.event({
+                  threadId,
+                  commandId: CommandId.make("rec:run2"),
+                }),
+                type: "run.created",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: run2Id,
+                  threadId,
+                  ordinal: 2,
+                  status: "starting",
+                  userMessageId: msg2Id,
+                  modelSelection: { instanceId, model: "default" },
+                  providerInstanceId: instanceId,
+                  providerThreadId,
+                  rootNodeId: rootNode2Id,
+                  activeAttemptId: attempt2Id,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: yield* ids.allocate.event({
+                  threadId,
+                  commandId: CommandId.make("rec:scope2"),
+                }),
+                type: "checkpoint-scope.created",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: scope2Id,
+                  threadId,
+                  runId: run2Id,
+                  nodeId: rootNode2Id,
+                  parentScopeId: null,
+                  providerThreadId,
+                  kind: "root_run",
+                  ordinalWithinParent: 0,
+                  advancesAppRunCount: true,
+                  cwd: baseDir,
+                  createdAt: now,
+                },
+              },
+              {
+                id: yield* ids.allocate.event({
+                  threadId,
+                  commandId: CommandId.make("rec:node2"),
+                }),
+                type: "node.updated",
+                threadId,
+                runId: run2Id,
+                nodeId: rootNode2Id,
+                occurredAt: now,
+                payload: {
+                  id: rootNode2Id,
+                  threadId,
+                  runId: run2Id,
+                  parentNodeId: null,
+                  rootNodeId: rootNode2Id,
+                  kind: "root_turn",
+                  status: "pending",
+                  countsForRun: true,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  runtimeRequestId: null,
+                  checkpointScopeId: scope2Id,
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: yield* ids.allocate.event({
+                  threadId,
+                  commandId: CommandId.make("rec:att2"),
+                }),
+                type: "run-attempt.updated",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: attempt2Id,
+                  runId: run2Id,
+                  attemptOrdinal: 1,
+                  providerInstanceId: instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  rootNodeId: rootNode2Id,
+                  reason: "initial",
+                  status: "pending",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: yield* ids.allocate.event({
+                  threadId,
+                  commandId: CommandId.make("rec:msg2"),
+                }),
+                type: "message.updated",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: msg2Id,
+                  threadId,
+                  runId: run2Id,
+                  nodeId: rootNode2Id,
+                  role: "user",
+                  text: "Continue using the codename we agreed in voice.",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+
+          // Finalize voice call AND mark it ALREADY delivered to session A!
+          const callId = PromachosVoiceCallId.make("voice:recovery-call-1");
+          yield* voiceStore.createCall({
+            callId,
+            threadId,
+            model: "gemini-4-live",
+            voice: "Puck",
+            language: "auto",
+            startedAt: IsoDateTime.make("2026-12-09T15:55:00.000Z"),
+            afterRunOrdinal: 0,
+          });
+          yield* voiceStore.finalizeCall({
+            callId,
+            title: "Codename confirmation",
+            endedAt: IsoDateTime.make("2026-12-09T15:56:00.000Z"),
+            durationSeconds: 60,
+            endReason: "hangup",
+            afterRunOrdinal: 0,
+            receiptTurnItemId: TurnItemId.make("voice-call:recovery-1"),
+            entries: [
+              {
+                id: "e-rec-1",
+                speaker: "user",
+                text: `Confirmed: ${SPOKEN_FACT}`,
+                timestamp: IsoDateTime.make("2026-12-09T15:55:30.000Z"),
+              },
+            ],
+          });
+          yield* voiceStore.markDelivered({
+            callIds: [callId],
+            providerThreadId,
+            nativeThreadId: "native-session-A",
+          });
+
+          // Start run 2: session A fails as lost -> recovery creates session B -> MUST inject SPOKEN_FACT!
+          yield* turnStart.start({ threadId, runId: run2Id });
+
+          assert.equal(capturedStarts.length, 2);
+          assert.equal(capturedStarts[0]!.nativeThreadId, "native-session-A");
+          assert.isUndefined(capturedStarts[0]!.appContext);
+
+          assert.equal(capturedStarts[1]!.nativeThreadId, "native-session-B-1");
+          assert.isDefined(capturedStarts[1]!.appContext);
+          assert.include(capturedStarts[1]!.appContext?.[0]?.text ?? "", SPOKEN_FACT);
+
+          // Verify delivery was recorded for replacement session B so a subsequent turn won't duplicate it!
+          const unseenAfterRecovery = yield* voiceStore.listUnseenForProvider({
+            threadId,
+            providerThreadId,
+            nativeThreadId: "native-session-B-1",
+          });
+          assert.equal(unseenAfterRecovery.entries.length, 0);
+        }).pipe(Effect.provide(layerAll));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "bounds SQLite reads newest-first when many historical finalized voice calls exist on a thread",
+    () =>
+      Effect.gen(function* () {
+        let voiceCallRowsFetched = 0;
+        let voiceCallBatchQueries = 0;
+
+        const layerDb = SqlitePersistence.layerMemory;
+        const layerInstrumentedSql = Layer.effect(
+          SqlClient.SqlClient,
+          Effect.map(SqlClient.SqlClient, (baseSql) => {
+            return new Proxy(baseSql, {
+              apply(target, thisArg, argArray) {
+                const queryEffect = Reflect.apply(target, thisArg, argArray) as Effect.Effect<
+                  ReadonlyArray<Record<string, unknown>>,
+                  SqlError
+                >;
+                const strings = argArray[0];
+                const sqlText = Array.isArray(strings) ? strings.join("?") : "";
+                if (sqlText.includes("FROM fork_promachos_voice_calls")) {
+                  return Effect.tap(queryEffect, (rows) =>
+                    Effect.sync(() => {
+                      if (Array.isArray(rows)) {
+                        voiceCallBatchQueries += 1;
+                        voiceCallRowsFetched += rows.length;
+                      }
+                    }),
+                  );
+                }
+                return queryEffect;
+              },
+            });
+          }),
+        ).pipe(Layer.provide(layerDb));
+
+        const layerVoice = PromachosVoiceStore.layer.pipe(Layer.provide(layerInstrumentedSql));
+
+        yield* Effect.gen(function* () {
+          const store = yield* PromachosVoiceStore.PromachosVoiceStore;
+          const threadId = ThreadId.make("thread-many-calls");
+
+          // Seed 40 historical finalized voice calls on the same thread.
+          for (let i = 1; i <= 40; i += 1) {
+            const callId = PromachosVoiceCallId.make(`voice:hist-${String(i).padStart(2, "0")}`);
+            const minute = String(i).padStart(2, "0");
+            const startedAt = IsoDateTime.make(`2026-12-09T10:${minute}:00.000Z`);
+            const endedAt = IsoDateTime.make(`2026-12-09T10:${minute}:30.000Z`);
+            yield* store.createCall({
+              callId,
+              threadId,
+              model: "gemini-4-live",
+              voice: "Puck",
+              language: "auto",
+              startedAt,
+              afterRunOrdinal: 0,
+            });
+            yield* store.finalizeCall({
+              callId,
+              title: `Historical call ${i}`,
+              endedAt,
+              durationSeconds: 30,
+              endReason: "hangup",
+              afterRunOrdinal: 0,
+              receiptTurnItemId: TurnItemId.make(`voice-call:hist-${i}`),
+              entries: [
+                {
+                  id: `e-${i}`,
+                  speaker: "user",
+                  text: `Spoken payload number ${i}: ${"x".repeat(120)}`,
+                  timestamp: startedAt,
+                },
+              ],
+            });
+          }
+
+          voiceCallRowsFetched = 0;
+          voiceCallBatchQueries = 0;
+
+          const result = yield* store.listUnseenForProvider({
+            threadId,
+            providerThreadId: ProviderThreadId.make("pt-bounded"),
+            nativeThreadId: "native-bounded",
+            maxBytes: 260,
+          });
+
+          assert.equal(result.entries.length, 1);
+          assert.include(result.entries[0]!.text, "Spoken payload number 40");
+          assert.isAtMost(Buffer.byteLength(result.entries[0]!.text, "utf8"), 260);
+          // Must fetch at most one bounded batch (8 rows), never all 40 historical rows!
+          assert.equal(voiceCallBatchQueries, 1);
+          assert.isAtMost(voiceCallRowsFetched, 8);
+        }).pipe(Effect.provide(layerVoice));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

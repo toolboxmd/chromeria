@@ -1,4 +1,5 @@
 import {
+  type AuthEnvironmentScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   CloudSpeechApiKey,
@@ -60,12 +61,17 @@ import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import { cancelledBeforeStart } from "../../orchestration-v2/RestartBackgroundNote.ts";
+import * as Prism from "../../prism/PrismService.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import { requireSettingsSecret } from "../../secrets/settingsSecretValue.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as TextGeneration from "../../textGeneration/TextGeneration.ts";
 import {
   connectGeminiLive,
   type GeminiLiveConnection,
+  type GeminiLiveConnectionError,
   type GeminiLiveEvent,
 } from "./GeminiLiveClient.ts";
 import {
@@ -126,19 +132,42 @@ function sanitizeShortTitle(raw: string | null | undefined): string {
   return cleaned.length > 60 ? cleaned.slice(0, 60).trimEnd() : cleaned;
 }
 
+function safeGeminiConnectErrorMessage(code: GeminiLiveConnectionError["code"]): string {
+  switch (code) {
+    case "setup_timeout":
+      return "Gemini Live session timed out during setup.";
+    case "setup_rejected":
+      return "Gemini Live rejected the session setup.";
+    case "connect_failed":
+      return "Could not connect to Gemini Live.";
+    case "send_failed":
+      return "Could not send data to Gemini Live.";
+    case "closed":
+      return "Gemini Live connection closed.";
+  }
+}
+
 export interface PromachosVoiceAdmissionBinding {
   readonly callId: PromachosVoiceCallId;
   readonly threadId: ThreadId;
   readonly sessionId: EnvironmentAuth.AuthenticatedSession["sessionId"];
+  readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string | undefined;
   readonly model: string;
   readonly voice: string;
   readonly speed: number;
   readonly language: string;
   readonly apiKey: Redacted.Redacted<string>;
+  readonly kitText?: string | undefined;
 }
 
 type ActiveVoiceSlot =
+  | {
+      readonly status: "reserving";
+      readonly callId: PromachosVoiceCallId;
+      readonly threadId: ThreadId | null;
+      readonly sessionId: EnvironmentAuth.AuthenticatedSession["sessionId"];
+    }
   | {
       readonly status: "pending";
       readonly binding: PromachosVoiceAdmissionBinding;
@@ -194,13 +223,20 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const textGenerationOpt = yield* Effect.serviceOption(TextGeneration.TextGeneration);
+  const prismOpt = yield* Effect.serviceOption(Prism.PrismService);
+  const adaptersOpt = yield* Effect.serviceOption(
+    ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+  );
+  const providersOpt = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
 
   const activeSlot = yield* Ref.make<ActiveVoiceSlot | null>(null);
 
   const releaseSlotIfOwned = (callId: PromachosVoiceCallId) =>
-    Ref.update(activeSlot, (current) =>
-      current !== null && current.binding.callId === callId ? null : current,
-    );
+    Ref.update(activeSlot, (current) => {
+      if (current === null) return null;
+      const ownerCallId = current.status === "reserving" ? current.callId : current.binding.callId;
+      return ownerCallId === callId ? null : current;
+    });
 
   const resolveGeminiApiKey = Effect.fn("PromachosVoice.resolveGeminiApiKey")(function* () {
     const settings = yield* serverSettings.getSettings.pipe(
@@ -245,7 +281,13 @@ const make = Effect.gen(function* () {
     projections.getThreadRecords(threadId, ["runs"]).pipe(
       Effect.map((records) =>
         records.runs.reduce(
-          (max, run) => (run.status !== "rolled_back" && run.ordinal > max ? run.ordinal : max),
+          (max, run) =>
+            run.status !== "rolled_back" &&
+            run.status !== "queued" &&
+            !cancelledBeforeStart(run) &&
+            run.ordinal > max
+              ? run.ordinal
+              : max,
           0,
         ),
       ),
@@ -255,7 +297,13 @@ const make = Effect.gen(function* () {
   const latestActiveOrCompletedRun = (threadId: ThreadId) =>
     projections.getThreadRecords(threadId, ["runs"]).pipe(
       Effect.map((records) =>
-        records.runs.findLast((run) => run.status !== "rolled_back" && run.status !== "cancelled"),
+        records.runs.findLast(
+          (run) =>
+            run.status !== "rolled_back" &&
+            run.status !== "queued" &&
+            run.status !== "cancelled" &&
+            !cancelledBeforeStart(run),
+        ),
       ),
       Effect.orElseSucceed(() => undefined),
     );
@@ -372,15 +420,59 @@ const make = Effect.gen(function* () {
       existingReceipt.value.status === "accepted" &&
       existingReceipt.value.commandType === "thread.create"
     ) {
-      return existingReceipt.value.threadId;
+      const existingThreadId = existingReceipt.value.threadId;
+      let existingKitText: string | undefined;
+      if (Option.isSome(prismOpt)) {
+        const existingThread = yield* Effect.option(projections.getThread(existingThreadId));
+        if (Option.isSome(existingThread)) {
+          const resolved = yield* prismOpt.value
+            .resolve({
+              projectId,
+              role: "promachos",
+              explicit: existingThread.value.modelSelection,
+            })
+            .pipe(Effect.orElseSucceed(() => null));
+          existingKitText = resolved?.kitText || undefined;
+        }
+      }
+      return { threadId: existingThreadId, kitText: existingKitText };
+    }
+
+    let modelSelection = draft.modelSelection ?? settings.defaultModelSelection;
+    let kitText: string | undefined;
+    if (Option.isSome(prismOpt) && Option.isSome(adaptersOpt) && Option.isSome(providersOpt)) {
+      const adapters = adaptersOpt.value;
+      const providers = providersOpt.value;
+      const selected = yield* prismOpt.value
+        .resolve({
+          projectId,
+          role: "promachos",
+          inherited: draft.modelSelection,
+          validate: (selection) =>
+            Prism.validateLaunchSelection(selection).pipe(
+              Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
+              Effect.provideService(ProviderRegistry.ProviderRegistry, providers),
+            ),
+        })
+        .pipe(
+          Effect.mapError(
+            () =>
+              new PromachosVoiceCallError({
+                code: "draft_materialize_failed",
+                detail: "No eligible Promachos model with usage headroom.",
+              }),
+          ),
+        );
+      modelSelection = selected.modelSelection;
+      kitText = selected.kitText || undefined;
+    } else if (modelSelection === null) {
+      return yield* new PromachosVoiceCallError({
+        code: "draft_materialize_failed",
+        detail: "No eligible Promachos model is configured.",
+      });
     }
 
     const threadId = ThreadId.make(yield* random.uuidV4().pipe(Effect.orDie));
-    const modelSelection =
-      draft.modelSelection ??
-      settings.defaultModelSelection ??
-      settings.textGenerationModelSelection;
-
     yield* orchestrator
       .dispatch({
         type: "thread.create",
@@ -406,7 +498,7 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-    return threadId;
+    return { threadId, kitText };
   });
 
   const startVoiceCall: PromachosVoiceService["Service"]["startVoiceCall"] = Effect.fn(
@@ -422,103 +514,144 @@ const make = Effect.gen(function* () {
       });
     }
 
-    const { settings, apiKey } = yield* resolveGeminiApiKey();
-
-    let threadId: ThreadId;
-    if (input.threadId !== undefined) {
-      yield* ensurePromachosThreadEligible(input.threadId, settings.promachosHome);
-      threadId = input.threadId;
-    } else if (input.materializeDraft !== undefined) {
-      threadId = yield* materializeDraftThread(input.materializeDraft, settings);
-      yield* ensurePromachosThreadEligible(threadId, settings.promachosHome);
-    } else {
+    if (input.threadId === undefined && input.materializeDraft === undefined) {
       return yield* new PromachosVoiceCallError({
         code: "thread_not_found",
         detail: "Either threadId or materializeDraft is required to start a voice call.",
       });
     }
 
-    const voiceDefaults = settings.promachosVoice ?? DEFAULT_PROMACHOS_VOICE_SETTINGS;
-    const model = input.model ?? voiceDefaults.model;
-    const voice = input.voice ?? voiceDefaults.voice;
-    const speed = clampPromachosVoiceSpeed(input.speed ?? voiceDefaults.speed);
-    const language = input.language ?? voiceDefaults.language;
+    const { settings, apiKey } = yield* resolveGeminiApiKey();
 
+    // Reserve the single active voice slot BEFORE any draft materialization side effects
+    // so busy contention can never leave an orphan empty thread.
     const callId = PromachosVoiceCallId.make(`voice:${yield* random.uuidV4().pipe(Effect.orDie)}`);
-    const rawToken = NodeCrypto.randomBytes(32).toString("base64url");
-    const tokenHash = sha256Buffer(rawToken);
     const nowMs = yield* Clock.currentTimeMillis;
-    const ttlMs = Duration.toMillis(voiceConfig.admissionTokenTtl);
-    const expiresAtMs = nowMs + ttlMs;
-    const expiresAt = formatIsoFromMs(expiresAtMs);
 
-    const binding: PromachosVoiceAdmissionBinding = {
-      callId,
-      threadId,
-      sessionId: session.sessionId,
-      proofKeyThumbprint: session.proofKeyThumbprint,
-      model,
-      voice,
-      speed,
-      language,
-      apiKey,
-    };
-
-    type ClaimOutcome =
-      | { readonly claimed: true }
+    type ReserveOutcome =
+      | { readonly reserved: true }
       | {
-          readonly claimed: false;
+          readonly reserved: false;
           readonly activeCallId: PromachosVoiceCallId;
-          readonly activeThreadId: ThreadId;
+          readonly activeThreadId: ThreadId | null;
         };
 
-    const claimOutcome: ClaimOutcome = yield* Ref.modify(
+    const reserveOutcome: ReserveOutcome = yield* Ref.modify(
       activeSlot,
-      (current): readonly [ClaimOutcome, ActiveVoiceSlot | null] => {
+      (current): readonly [ReserveOutcome, ActiveVoiceSlot | null] => {
         if (current !== null && !(current.status === "pending" && nowMs >= current.expiresAtMs)) {
           return [
             {
-              claimed: false,
-              activeCallId: current.binding.callId,
-              activeThreadId: current.binding.threadId,
+              reserved: false,
+              activeCallId:
+                current.status === "reserving" ? current.callId : current.binding.callId,
+              activeThreadId:
+                current.status === "reserving" ? current.threadId : current.binding.threadId,
             },
             current,
           ];
         }
         return [
-          { claimed: true },
+          { reserved: true },
           {
-            status: "pending",
-            binding,
-            tokenHash,
-            expiresAtMs,
+            status: "reserving",
+            callId,
+            threadId: input.threadId ?? null,
+            sessionId: session.sessionId,
           },
         ];
       },
     );
 
-    if (!claimOutcome.claimed) {
+    if (!reserveOutcome.reserved) {
       return yield* new PromachosVoiceCallError({
         code: "busy",
         detail: "A Promachos voice call is already active on this environment.",
-        activeCallId: claimOutcome.activeCallId,
-        activeThreadId: claimOutcome.activeThreadId,
+        activeCallId: reserveOutcome.activeCallId,
+        ...(reserveOutcome.activeThreadId === null
+          ? {}
+          : { activeThreadId: reserveOutcome.activeThreadId }),
       });
     }
 
-    return {
-      callId,
-      threadId,
-      wsPath: PROMACHOS_VOICE_WS_PATH,
-      token: rawToken,
-      expiresAt,
-      model,
-      voice,
-      speed,
-      language,
-      inputSampleRate: PROMACHOS_VOICE_INPUT_SAMPLE_RATE,
-      outputSampleRate: PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE,
-    } satisfies PromachosStartVoiceCallResult;
+    return yield* Effect.gen(function* () {
+      let threadId: ThreadId;
+      let kitText: string | undefined;
+      if (input.threadId !== undefined) {
+        yield* ensurePromachosThreadEligible(input.threadId, settings.promachosHome);
+        threadId = input.threadId;
+      } else {
+        const materialized = yield* materializeDraftThread(input.materializeDraft!, settings);
+        threadId = materialized.threadId;
+        kitText = materialized.kitText;
+        yield* ensurePromachosThreadEligible(threadId, settings.promachosHome);
+      }
+
+      const voiceDefaults = settings.promachosVoice ?? DEFAULT_PROMACHOS_VOICE_SETTINGS;
+      const model = input.model ?? voiceDefaults.model;
+      const voice = input.voice ?? voiceDefaults.voice;
+      const speed = clampPromachosVoiceSpeed(input.speed ?? voiceDefaults.speed);
+      const language = input.language ?? voiceDefaults.language;
+
+      const rawToken = NodeCrypto.randomBytes(32).toString("base64url");
+      const tokenHash = sha256Buffer(rawToken);
+      const tokenNowMs = yield* Clock.currentTimeMillis;
+      const ttlMs = Duration.toMillis(voiceConfig.admissionTokenTtl);
+      const expiresAtMs = tokenNowMs + ttlMs;
+      const expiresAt = formatIsoFromMs(expiresAtMs);
+
+      const binding: PromachosVoiceAdmissionBinding = {
+        callId,
+        threadId,
+        sessionId: session.sessionId,
+        scopes: session.scopes,
+        proofKeyThumbprint: session.proofKeyThumbprint,
+        model,
+        voice,
+        speed,
+        language,
+        apiKey,
+        kitText,
+      };
+
+      const promoted = yield* Ref.modify(activeSlot, (current) => {
+        if (current === null || current.status !== "reserving" || current.callId !== callId) {
+          return [false, current] as const;
+        }
+        return [
+          true,
+          {
+            status: "pending" as const,
+            binding,
+            tokenHash,
+            expiresAtMs,
+          },
+        ] as const;
+      });
+
+      if (!promoted) {
+        return yield* new PromachosVoiceCallError({
+          code: "busy",
+          detail: "A Promachos voice call is already active on this environment.",
+        });
+      }
+
+      return {
+        callId,
+        threadId,
+        wsPath: PROMACHOS_VOICE_WS_PATH,
+        token: rawToken,
+        expiresAt,
+        model,
+        voice,
+        speed,
+        language,
+        inputSampleRate: PROMACHOS_VOICE_INPUT_SAMPLE_RATE,
+        outputSampleRate: PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE,
+      } satisfies PromachosStartVoiceCallResult;
+    }).pipe(
+      Effect.onExit((exit) => (Exit.isFailure(exit) ? releaseSlotIfOwned(callId) : Effect.void)),
+    );
   });
 
   const getVoiceCallTranscript: PromachosVoiceService["Service"]["getVoiceCallTranscript"] =
@@ -592,11 +725,11 @@ const make = Effect.gen(function* () {
       });
       if (claimed === null) return null;
 
-      // Reject if the bound auth session was revoked before WS upgrade.
-      const activeSessions = yield* sessions.listActive().pipe(Effect.orElseSucceed(() => null));
+      // Fail closed if the session store cannot be read or the bound session is no longer active.
+      const activeSessions = yield* sessions.listActive().pipe(Effect.result);
       if (
-        activeSessions !== null &&
-        !activeSessions.some((entry) => entry.sessionId === claimed.sessionId)
+        activeSessions._tag === "Failure" ||
+        !activeSessions.success.some((entry) => entry.sessionId === claimed.sessionId)
       ) {
         yield* releaseSlotIfOwned(claimed.callId);
         return null;
@@ -620,47 +753,7 @@ const make = Effect.gen(function* () {
           .latestSequence({ threadId: binding.threadId })
           .pipe(Effect.orElseSucceed(() => 0));
 
-        yield* store
-          .createCall({
-            callId: binding.callId,
-            threadId: binding.threadId,
-            model: binding.model,
-            voice: binding.voice,
-            language: binding.language,
-            startedAt,
-            afterRunOrdinal: initialAfterRunOrdinal,
-          })
-          .pipe(Effect.ignore);
-
-        let currentVoice = binding.voice;
-        let currentSpeed = binding.speed;
-        let currentLanguage = binding.language;
-        let muted = false;
-        let resumptionHandle: string | null = null;
-        let entrySeq = 0;
-
-        const entries: PromachosVoiceTranscriptEntry[] = [];
-        let pendingUserText = "";
-        let pendingAssistantText = "";
-
-        const finalizedRef = yield* Ref.make(false);
         const clientClosedRef = yield* Ref.make(false);
-        const endTrigger = yield* Deferred.make<PromachosVoiceCallEndReason>();
-        const activityQueue = yield* Queue.sliding<void>(1);
-        const touchActivity = Queue.offer(activityQueue, undefined).pipe(Effect.asVoid);
-
-        const upstreamRef = yield* Ref.make<{
-          readonly conn: GeminiLiveConnection;
-          readonly scope: Scope.Closeable;
-          readonly readerFiber: Fiber.Fiber<void, never>;
-        } | null>(null);
-        const reconnectSemaphore = yield* Semaphore.make(1);
-
-        const activeToolFibers = new Map<
-          string,
-          { readonly toolName: string; readonly fiber: Fiber.Fiber<void, never> }
-        >();
-        const cancelledToolIds = new Set<string>();
 
         const sendFrame = (frame: PromachosVoiceServerFrame) =>
           Ref.get(clientClosedRef).pipe(
@@ -675,6 +768,71 @@ const make = Effect.gen(function* () {
               closed ? Effect.void : writer.write(bytes).pipe(Effect.ignore),
             ),
           );
+
+        const closeClientTransport = (code: number, reasonText: string) =>
+          Ref.modify(clientClosedRef, (closed) => (closed ? [false, true] : [true, true])).pipe(
+            Effect.flatMap((shouldClose) =>
+              shouldClose
+                ? writer.write(new Socket.CloseEvent(code, reasonText)).pipe(Effect.ignore)
+                : Effect.void,
+            ),
+          );
+
+        const createResult = yield* store
+          .createCall({
+            callId: binding.callId,
+            threadId: binding.threadId,
+            model: binding.model,
+            voice: binding.voice,
+            language: binding.language,
+            startedAt,
+            afterRunOrdinal: initialAfterRunOrdinal,
+          })
+          .pipe(Effect.result);
+
+        if (createResult._tag === "Failure") {
+          yield* sendFrame({
+            type: "error",
+            code: "store_error",
+            message: "Could not initialize voice call storage.",
+            fatal: true,
+          });
+          yield* closeClientTransport(1011, "Voice call storage error");
+          return;
+        }
+
+        let currentVoice = binding.voice;
+        let currentSpeed = binding.speed;
+        let currentLanguage = binding.language;
+        let muted = false;
+        let resumptionHandle: string | null = null;
+        let entrySeq = 0;
+        let becameReady = false;
+        let callEnding = false;
+        let unexpectedResumeAttempted = false;
+
+        const entries: PromachosVoiceTranscriptEntry[] = [];
+        let pendingUserText = "";
+        let pendingAssistantText = "";
+
+        const finalizedRef = yield* Ref.make(false);
+        const endTrigger = yield* Deferred.make<PromachosVoiceCallEndReason>();
+        const activityQueue = yield* Queue.sliding<void>(1);
+        const touchActivity = Queue.offer(activityQueue, undefined).pipe(Effect.asVoid);
+
+        const upstreamRef = yield* Ref.make<{
+          readonly conn: GeminiLiveConnection;
+          readonly scope: Scope.Closeable;
+          readonly readerFiber: Fiber.Fiber<void, never>;
+        } | null>(null);
+        const retiringConnections = new Set<GeminiLiveConnection>();
+        const reconnectSemaphore = yield* Semaphore.make(1);
+
+        const activeToolFibers = new Map<
+          string,
+          { readonly toolName: string; readonly fiber: Fiber.Fiber<void, never> }
+        >();
+        const cancelledToolIds = new Set<string>();
 
         const checkpoint = Effect.fnUntraced(function* () {
           yield* store
@@ -715,8 +873,19 @@ const make = Effect.gen(function* () {
         const closeCurrentUpstream = Effect.fnUntraced(function* () {
           const current = yield* Ref.getAndSet(upstreamRef, null);
           if (current === null) return;
-          yield* Fiber.interrupt(current.readerFiber).pipe(Effect.ignore);
+          retiringConnections.add(current.conn);
           yield* current.conn.close.pipe(Effect.ignore);
+          yield* Fiber.interrupt(current.readerFiber).pipe(Effect.ignore);
+          const remaining = yield* Queue.clear(current.conn.events).pipe(
+            Effect.orElseSucceed(() => [] as ReadonlyArray<GeminiLiveEvent>),
+          );
+          for (const event of remaining) {
+            if (event.type === "input_transcription" && event.text.length > 0) {
+              pendingUserText += event.text;
+            } else if (event.type === "output_transcription" && event.text.length > 0) {
+              pendingAssistantText += event.text;
+            }
+          }
           yield* Scope.close(current.scope, Exit.void).pipe(Effect.ignore);
         });
 
@@ -729,6 +898,8 @@ const make = Effect.gen(function* () {
             });
             const outcome = yield* executePromachosVoiceToolCall({
               threadId: binding.threadId,
+              sessionScopes: binding.scopes,
+              initialKitText: binding.kitText,
               call,
             }).pipe(
               Effect.provideService(Orchestrator.OrchestratorV2, orchestrator),
@@ -772,6 +943,7 @@ const make = Effect.gen(function* () {
           event: GeminiLiveEvent,
           sourceConn: GeminiLiveConnection,
         ) {
+          if (callEnding) return;
           switch (event.type) {
             case "audio": {
               yield* touchActivity;
@@ -868,7 +1040,8 @@ const make = Effect.gen(function* () {
             }
             case "go_away": {
               yield* touchActivity;
-              // Transparently reconnect upstream using the saved resumption handle without dropping client WS.
+              // Mark outgoing socket retiring before forking reconnect so its close never ends the call.
+              retiringConnections.add(sourceConn);
               yield* Effect.forkIn(
                 reconnectUpstream({
                   nextVoice: currentVoice,
@@ -880,28 +1053,41 @@ const make = Effect.gen(function* () {
               return;
             }
             case "closed": {
+              if (retiringConnections.has(sourceConn)) return;
               const current = yield* Ref.get(upstreamRef);
               if (current?.conn !== sourceConn) return;
-              // If we have a resumption handle and the call has not ended, try transparent resume once.
               const alreadyFinal = yield* Ref.get(finalizedRef);
-              if (!alreadyFinal) {
-                yield* sendFrame({
-                  type: "error",
-                  code: "upstream_closed",
-                  message: event.reason || "Gemini Live connection closed.",
-                  fatal: true,
-                });
-                yield* Deferred.succeed(endTrigger, "upstream_error").pipe(Effect.ignore);
+              if (alreadyFinal) return;
+              if (resumptionHandle !== null && !unexpectedResumeAttempted) {
+                unexpectedResumeAttempted = true;
+                retiringConnections.add(sourceConn);
+                yield* Effect.forkIn(
+                  reconnectUpstream({
+                    nextVoice: currentVoice,
+                    nextLanguage: currentLanguage,
+                    reason: "go_away",
+                  }).pipe(Effect.ignore),
+                  callScope,
+                );
+                return;
               }
+              yield* sendFrame({
+                type: "error",
+                code: "upstream_closed",
+                message: "Gemini Live connection closed.",
+                fatal: true,
+              });
+              yield* Deferred.succeed(endTrigger, "upstream_error").pipe(Effect.ignore);
               return;
             }
           }
         });
 
-        const buildInstruction = () =>
+        const buildInstruction = (language: string) =>
           buildPromachosVoiceSystemInstruction({
             threadId: binding.threadId,
-            language: currentLanguage,
+            language,
+            kitText: binding.kitText,
           }).pipe(
             Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
             Effect.provideService(ProjectStore.ProjectStoreV2, projectStore),
@@ -915,7 +1101,7 @@ const make = Effect.gen(function* () {
           readonly language: string;
           readonly handle: string | null;
         }) {
-          const instruction = yield* buildInstruction();
+          const instruction = yield* buildInstruction(params.language);
           const connScope = yield* Scope.make();
           const conn = yield* connectGeminiLive({
             endpointUrl: voiceConfig.endpointUrl,
@@ -929,19 +1115,25 @@ const make = Effect.gen(function* () {
             setupTimeout: voiceConfig.setupTimeout,
           }).pipe(
             Scope.provide(connScope),
-            Effect.onError(() => Scope.close(connScope, Exit.void).pipe(Effect.ignore)),
+            Effect.onExit((exit) =>
+              Exit.isFailure(exit)
+                ? Scope.close(connScope, Exit.void).pipe(Effect.ignore)
+                : Effect.void,
+            ),
           );
 
           const readerFiber = yield* Effect.forever(
             Queue.take(conn.events).pipe(Effect.flatMap((event) => handleGeminiEvent(event, conn))),
           ).pipe(Effect.ignore, Effect.forkIn(callScope));
 
+          unexpectedResumeAttempted = false;
           const prev = yield* Ref.getAndSet(upstreamRef, {
             conn,
             scope: connScope,
             readerFiber,
           });
           if (prev !== null) {
+            retiringConnections.add(prev.conn);
             yield* Fiber.interrupt(prev.readerFiber).pipe(Effect.ignore);
             yield* prev.conn.close.pipe(Effect.ignore);
             yield* Scope.close(prev.scope, Exit.void).pipe(Effect.ignore);
@@ -983,7 +1175,7 @@ const make = Effect.gen(function* () {
               if (params.reason === "settings_update") {
                 // Resumption rejected the mid-call voice/language update; keep the call alive on prior settings.
                 const current = yield* Ref.get(upstreamRef);
-                if (current === null) {
+                if (current === null && resumptionHandle !== null) {
                   yield* openAndAttachUpstream({
                     voice: currentVoice,
                     language: currentLanguage,
@@ -1014,6 +1206,7 @@ const make = Effect.gen(function* () {
             done ? [false, true] : [true, true],
           );
           if (!won) return;
+          callEnding = true;
 
           // Interrupt any in-flight tool fibers.
           for (const tracked of activeToolFibers.values()) {
@@ -1021,91 +1214,160 @@ const make = Effect.gen(function* () {
           }
           activeToolFibers.clear();
 
+          // Close upstream FIRST (draining buffered transcription events) before the final flush.
+          yield* closeCurrentUpstream();
           yield* flushSpeakerBuffer("user");
           yield* flushSpeakerBuffer("assistant");
-          yield* closeCurrentUpstream();
+
+          yield* sendFrame({ type: "playback_flush", reason: "ended" });
+
+          // Close revoked or shutting-down client transports immediately before title generation.
+          if (reason === "session_revoked" || reason === "server_shutdown") {
+            yield* sendFrame({ type: "state", state: "ended" });
+            yield* closeClientTransport(
+              reason === "session_revoked" ? 1008 : 1000,
+              reason === "session_revoked" ? "Session revoked" : "Server shutdown",
+            );
+          }
 
           const endedAtMs = yield* Clock.currentTimeMillis;
           const endedAt = formatIsoFromMs(endedAtMs);
           const durationSeconds = Math.max(0, Math.round((endedAtMs - startedAtMs) / 1000));
+          const afterRunOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
+
+          // Do not generate a title or emit a 0s chat receipt when the call never became ready
+          // and captured zero transcript entries.
+          if (!becameReady && entries.length === 0) {
+            yield* store
+              .finalizeCall({
+                callId: binding.callId,
+                title: FALLBACK_CALL_TITLE,
+                endedAt,
+                durationSeconds,
+                endReason: reason,
+                afterRunOrdinal,
+                receiptTurnItemId: null,
+                entries,
+                voice: currentVoice,
+                language: currentLanguage,
+              })
+              .pipe(Effect.ignore);
+
+            yield* sendFrame({ type: "state", state: "ended" });
+            yield* sendFrame({
+              type: "ended",
+              callId: binding.callId,
+              title: FALLBACK_CALL_TITLE,
+              durationSeconds: NonNegativeInt.make(durationSeconds),
+              endReason: reason,
+            });
+            yield* closeClientTransport(1000, "Voice call ended");
+            yield* releaseSlotIfOwned(binding.callId);
+            return;
+          }
+
           const title = yield* generateShortCallTitle({
             threadId: binding.threadId,
             entries,
           });
-          const afterRunOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
           const latestRun = yield* latestActiveOrCompletedRun(binding.threadId);
           const receiptTurnItemId = TurnItemId.make(`voice-call:${binding.callId}`);
 
-          const dbWon = yield* store
-            .finalizeCall({
+          // Persist ended transcript as receipt_pending BEFORE writing the chat receipt event so
+          // a failed event write preserves the transcript without falsely marking finalized.
+          yield* store
+            .markReceiptPending({
               callId: binding.callId,
               title,
               endedAt,
               durationSeconds,
               endReason: reason,
               afterRunOrdinal,
-              receiptTurnItemId,
               entries,
               voice: currentVoice,
               language: currentLanguage,
             })
-            .pipe(Effect.orElseSucceed(() => false));
+            .pipe(Effect.ignore);
 
-          if (dbWon) {
-            const nowUtc = DateTime.makeUnsafe(endedAtMs);
-            const commandId = CommandId.make(`promachos-voice:receipt:${binding.callId}`);
-            const receiptMessage = `${title} · ${formatVoiceCallDuration(durationSeconds)}`;
-            const eventId = yield* ids.allocate
-              .event({ threadId: binding.threadId, commandId })
-              .pipe(Effect.orDie);
+          const nowUtc = DateTime.makeUnsafe(endedAtMs);
+          const commandId = CommandId.make(`promachos-voice:receipt:${binding.callId}`);
+          const receiptMessage = `${title} · ${formatVoiceCallDuration(durationSeconds)}`;
 
-            yield* eventSink
-              .write({
-                commandId,
-                events: [
-                  {
-                    id: eventId,
-                    type: "turn-item.updated",
+          const writeReceiptOnce = Effect.gen(function* () {
+            const eventId = yield* ids.allocate.event({
+              threadId: binding.threadId,
+              commandId,
+            });
+            yield* eventSink.write({
+              commandId,
+              events: [
+                {
+                  id: eventId,
+                  type: "turn-item.updated",
+                  threadId: binding.threadId,
+                  ...(latestRun ? { runId: latestRun.id } : {}),
+                  ...(latestRun?.rootNodeId ? { nodeId: latestRun.rootNodeId } : {}),
+                  ...(latestRun ? { providerInstanceId: latestRun.providerInstanceId } : {}),
+                  occurredAt: nowUtc,
+                  payload: {
+                    id: receiptTurnItemId,
                     threadId: binding.threadId,
-                    ...(latestRun ? { runId: latestRun.id } : {}),
-                    ...(latestRun?.rootNodeId ? { nodeId: latestRun.rootNodeId } : {}),
-                    ...(latestRun ? { providerInstanceId: latestRun.providerInstanceId } : {}),
-                    occurredAt: nowUtc,
-                    payload: {
-                      id: receiptTurnItemId,
-                      threadId: binding.threadId,
-                      runId: latestRun?.id ?? null,
-                      nodeId: latestRun?.rootNodeId ?? null,
-                      providerThreadId: latestRun?.providerThreadId ?? null,
-                      providerTurnId: null,
-                      nativeItemRef: null,
-                      parentItemId: null,
-                      ordinal: 0,
-                      status: "completed",
+                    runId: latestRun?.id ?? null,
+                    nodeId: latestRun?.rootNodeId ?? null,
+                    providerThreadId: latestRun?.providerThreadId ?? null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 0,
+                    status: "completed",
+                    title,
+                    startedAt: DateTime.makeUnsafe(startedAtMs),
+                    completedAt: nowUtc,
+                    updatedAt: nowUtc,
+                    type: "system_notice",
+                    message: receiptMessage,
+                    level: "info",
+                    voiceCallReceipt: {
+                      callId: binding.callId,
                       title,
-                      startedAt: DateTime.makeUnsafe(startedAtMs),
-                      completedAt: nowUtc,
-                      updatedAt: nowUtc,
-                      type: "system_notice",
-                      message: receiptMessage,
-                      level: "info",
-                      voiceCallReceipt: {
-                        callId: binding.callId,
-                        title,
-                        durationSeconds: NonNegativeInt.make(durationSeconds),
-                        startedAt,
-                        endedAt,
-                        entryCount: NonNegativeInt.make(entries.length),
-                        endReason: reason,
-                      },
+                      durationSeconds: NonNegativeInt.make(durationSeconds),
+                      startedAt,
+                      endedAt,
+                      entryCount: NonNegativeInt.make(entries.length),
+                      endReason: reason,
                     },
                   },
-                ],
+                },
+              ],
+            });
+          });
+
+          const receiptWriteResult = yield* writeReceiptOnce.pipe(
+            Effect.catch(() => writeReceiptOnce),
+            Effect.result,
+          );
+
+          let durableReceiptTurnItemId: TurnItemId | undefined;
+          if (receiptWriteResult._tag === "Success") {
+            const finalized = yield* store
+              .finalizeCall({
+                callId: binding.callId,
+                title,
+                endedAt,
+                durationSeconds,
+                endReason: reason,
+                afterRunOrdinal,
+                receiptTurnItemId,
+                entries,
+                voice: currentVoice,
+                language: currentLanguage,
               })
-              .pipe(Effect.ignore);
+              .pipe(Effect.orElseSucceed(() => false));
+            if (finalized) {
+              durableReceiptTurnItemId = receiptTurnItemId;
+            }
           }
 
-          yield* sendFrame({ type: "playback_flush", reason: "ended" });
           yield* sendFrame({ type: "state", state: "ended" });
           yield* sendFrame({
             type: "ended",
@@ -1113,34 +1375,64 @@ const make = Effect.gen(function* () {
             title,
             durationSeconds: NonNegativeInt.make(durationSeconds),
             endReason: reason,
-            receiptTurnItemId,
+            ...(durableReceiptTurnItemId === undefined
+              ? {}
+              : { receiptTurnItemId: durableReceiptTurnItemId }),
           });
-          yield* writer.write(new Socket.CloseEvent(1000, "Voice call ended")).pipe(Effect.ignore);
+          yield* closeClientTransport(1000, "Voice call ended");
           yield* releaseSlotIfOwned(binding.callId);
         });
 
         // Guarantee cleanup even on unexpected interruption / server shutdown.
         yield* Scope.addFinalizer(callScope, finalizeOnce("server_shutdown").pipe(Effect.ignore));
 
-        // 1. Connect upstream Gemini Live before signaling ready.
-        yield* sendFrame({ type: "state", state: "connecting" });
-        const initialConnect = yield* openAndAttachUpstream({
-          voice: currentVoice,
-          language: currentLanguage,
-          handle: null,
-        }).pipe(Effect.result);
+        // 1. Start live session revocation watcher BEFORE upstream setup so revocation races the
+        // entire socket lifetime; fail closed if the watcher itself errors.
+        const revocationFiber = yield* sessions
+          .awaitInvalidation(binding.sessionId, binding.proofKeyThumbprint)
+          .pipe(
+            Effect.matchEffect({
+              onFailure: () => Deferred.succeed(endTrigger, "session_revoked").pipe(Effect.ignore),
+              onSuccess: () => Deferred.succeed(endTrigger, "session_revoked").pipe(Effect.ignore),
+            }),
+            Effect.forkIn(callScope),
+          );
 
-        if (initialConnect._tag === "Failure") {
+        // 2. Connect upstream Gemini Live (racing revocation/endTrigger) before signaling ready.
+        yield* sendFrame({ type: "state", state: "connecting" });
+        const initialOutcome = yield* Effect.raceFirst(
+          openAndAttachUpstream({
+            voice: currentVoice,
+            language: currentLanguage,
+            handle: null,
+          }).pipe(
+            Effect.result,
+            Effect.map((result) => ({ _tag: "connect" as const, result })),
+          ),
+          Deferred.await(endTrigger).pipe(
+            Effect.map((reason) => ({ _tag: "ended" as const, reason })),
+          ),
+        );
+
+        if (initialOutcome._tag === "ended") {
+          yield* Fiber.interrupt(revocationFiber).pipe(Effect.ignore);
+          yield* finalizeOnce(initialOutcome.reason);
+          return;
+        }
+
+        if (initialOutcome.result._tag === "Failure") {
+          yield* Fiber.interrupt(revocationFiber).pipe(Effect.ignore);
           yield* sendFrame({
             type: "error",
-            code: initialConnect.failure.code,
-            message: initialConnect.failure.message,
+            code: initialOutcome.result.failure.code,
+            message: safeGeminiConnectErrorMessage(initialOutcome.result.failure.code),
             fatal: true,
           });
           yield* finalizeOnce("upstream_error");
           return;
         }
 
+        becameReady = true;
         yield* sendFrame({
           type: "ready",
           callId: binding.callId,
@@ -1155,7 +1447,7 @@ const make = Effect.gen(function* () {
         });
         yield* sendFrame({ type: "state", state: "listening" });
 
-        // 2. Cursor-tracked thread event narration fiber.
+        // 3. Cursor-tracked thread event narration fiber.
         const narrationState = createNarrationState(initialEventCursor);
         const narrationFiber = yield* eventSink
           .stream({ threadId: binding.threadId, afterSequence: initialEventCursor })
@@ -1175,13 +1467,15 @@ const make = Effect.gen(function* () {
             Effect.forkIn(callScope),
           );
 
-        // 3. Client WS reader fiber (binary 16 kHz PCM16 + JSON control frames).
+        // 4. Client WS reader fiber (binary 16 kHz PCM16 + JSON control frames).
         const clientReaderFiber = yield* Effect.gen(function* () {
           let exitedOnHangup = false;
           yield* Effect.gen(function* () {
             while (true) {
               const frames = yield* reader.pull;
+              if (callEnding) return;
               for (const frame of frames) {
+                if (callEnding) return;
                 if (typeof frame === "string") {
                   if (Buffer.byteLength(frame, "utf8") > MAX_CLIENT_CONTROL_FRAME_BYTES) {
                     yield* sendFrame({
@@ -1239,6 +1533,16 @@ const make = Effect.gen(function* () {
                           language: currentLanguage,
                           appliedImmediately: true,
                         });
+                      } else if (resumptionHandle === null) {
+                        // Never open a fresh unresumed session mid-call (would drop spoken context).
+                        yield* sendFrame({
+                          type: "settings_applied",
+                          voice: currentVoice,
+                          speed: currentSpeed,
+                          language: currentLanguage,
+                          appliedImmediately: false,
+                          note: "Voice or language change will apply on the next call.",
+                        });
                       } else {
                         const applied = yield* reconnectUpstream({
                           nextVoice,
@@ -1275,7 +1579,7 @@ const make = Effect.gen(function* () {
           }).pipe(Effect.ignore);
 
           // Only treat as an unexpected client disconnect if we did NOT exit via hangup.
-          if (exitedOnHangup) return;
+          if (exitedOnHangup || callEnding) return;
           yield* Ref.set(clientClosedRef, true);
           const done = yield* Ref.get(finalizedRef);
           if (done) return;
@@ -1285,7 +1589,7 @@ const make = Effect.gen(function* () {
           );
         }).pipe(Effect.ignore, Effect.forkIn(callScope));
 
-        // 4. Idle timeout watcher fiber.
+        // 5. Idle timeout watcher fiber.
         const idleFiber = yield* Effect.gen(function* () {
           while (true) {
             const heard = yield* Queue.take(activityQueue).pipe(
@@ -1298,21 +1602,12 @@ const make = Effect.gen(function* () {
           }
         }).pipe(Effect.ignore, Effect.forkIn(callScope));
 
-        // 5. Hard max-duration cap fiber.
+        // 6. Hard max-duration cap fiber.
         const maxDurationFiber = yield* Effect.sleep(voiceConfig.maxDuration).pipe(
           Effect.andThen(Deferred.succeed(endTrigger, "max_duration").pipe(Effect.ignore)),
           Effect.ignore,
           Effect.forkIn(callScope),
         );
-
-        // 6. Live session revocation watcher fiber (races active call).
-        const revocationFiber = yield* sessions
-          .awaitInvalidation(binding.sessionId, binding.proofKeyThumbprint)
-          .pipe(
-            Effect.andThen(Deferred.succeed(endTrigger, "session_revoked").pipe(Effect.ignore)),
-            Effect.ignore,
-            Effect.forkIn(callScope),
-          );
 
         const endReason = yield* Deferred.await(endTrigger);
 
@@ -1324,7 +1619,7 @@ const make = Effect.gen(function* () {
 
         yield* finalizeOnce(endReason);
       }).pipe(Effect.ignore),
-    );
+    ).pipe(Effect.ensuring(releaseSlotIfOwned(binding.callId)));
   });
 
   return PromachosVoiceService.of({

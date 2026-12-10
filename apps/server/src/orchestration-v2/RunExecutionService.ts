@@ -2584,6 +2584,7 @@ export const layer: Layer.Layer<
           input.message.attachments.length === 0 &&
           input.message.text.trim().toLowerCase() === "/compact";
         const { message: _message, ...resumeInput } = turnInput;
+        let recoveredLostNativeSession = false;
         const startTurn =
           input.resume === true
             ? (input.session.resumeTurn?.({ ...resumeInput, messageId: input.message.messageId }) ??
@@ -2613,23 +2614,21 @@ export const layer: Layer.Layer<
                     }),
                   }),
                 ))
-              : input.session
-                  .startTurn(turnInput)
-                  .pipe(
-                    Effect.catch((error) =>
-                      input.recoverLostNativeSession === undefined
-                        ? Effect.fail(error)
-                        : input
-                            .recoverLostNativeSession(turnInput, error)
-                            .pipe(
-                              Effect.flatMap((recovered) =>
-                                recovered === undefined
-                                  ? Effect.fail(error)
-                                  : Ref.set(latestProviderThread, recovered),
-                              ),
-                            ),
-                    ),
-                  );
+              : input.session.startTurn(turnInput).pipe(
+                  Effect.catch((error) =>
+                    input.recoverLostNativeSession === undefined
+                      ? Effect.fail(error)
+                      : input.recoverLostNativeSession(turnInput, error).pipe(
+                          Effect.flatMap((recovered) =>
+                            recovered === undefined
+                              ? Effect.fail(error)
+                              : Effect.sync(() => {
+                                  recoveredLostNativeSession = true;
+                                }).pipe(Effect.andThen(Ref.set(latestProviderThread, recovered))),
+                          ),
+                        ),
+                  ),
+                );
         yield* Effect.andThen(
           shouldStart,
           Effect.andThen(
@@ -2645,15 +2644,17 @@ export const layer: Layer.Layer<
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
           Effect.tap(() =>
-            Ref.get(latestProviderThread).pipe(
-              Effect.flatMap((providerThread) =>
-                PromachosVoiceStore.markDeliveredForProvider(promachosVoiceStore, {
-                  callIds: voiceContext.callIds,
-                  providerThreadId: providerThread.id,
-                  nativeThreadId: providerThread.nativeThreadRef?.nativeId,
-                }),
-              ),
-            ),
+            recoveredLostNativeSession
+              ? Effect.void
+              : Ref.get(latestProviderThread).pipe(
+                  Effect.flatMap((providerThread) =>
+                    PromachosVoiceStore.markDeliveredForProvider(promachosVoiceStore, {
+                      callIds: voiceContext.callIds,
+                      providerThreadId: providerThread.id,
+                      nativeThreadId: providerThread.nativeThreadRef?.nativeId,
+                    }),
+                  ),
+                ),
           ),
           Effect.tap(() =>
             Fiber.await(providerEventFiber).pipe(

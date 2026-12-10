@@ -5,6 +5,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthStandardClientScopes,
   CloudSpeechProvider,
@@ -47,14 +48,18 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Socket from "effect/socket/Socket";
+import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServer } from "effect/http";
 
 import type * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
@@ -77,6 +82,8 @@ import * as OrchestrationCommandReceipts from "../../persistence/OrchestrationCo
 import * as OrchestrationEventStore from "../../persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
+import * as Prism from "../../prism/PrismService.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as SecretResolver from "../../secrets/SecretResolver.ts";
 import * as ServerSettingsModule from "../../serverSettings.ts";
 import * as PromachosVoiceConfig from "./PromachosVoiceConfig.ts";
@@ -117,6 +124,19 @@ function createAsyncInbox<A>(): AsyncInbox<A> {
   };
 }
 
+interface AsyncGate {
+  readonly promise: Promise<void>;
+  readonly release: () => void;
+}
+
+function createAsyncGate(): AsyncGate {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
 interface FakeGeminiConnectionRecord {
   readonly url: string;
   readonly headers: NodeHttp.IncomingHttpHeaders;
@@ -140,6 +160,7 @@ const startFakeGeminiLiveServer = (options?: {
     connectionIndex: number,
     setup: Record<string, unknown>,
   ) => { readonly code: number; readonly reason: string } | null;
+  readonly holdSetupCompleteOnConnection?: (connectionIndex: number) => AsyncGate | null;
 }) =>
   Effect.gen(function* () {
     const connections = yield* Queue.unbounded<FakeGeminiConnectionRecord>();
@@ -187,9 +208,30 @@ const startFakeGeminiLiveServer = (options?: {
         if (!sawSetup && "setup" in parsed) {
           sawSetup = true;
           Deferred.doneUnsafe(setupDeferred, Exit.succeed(parsed));
+          // Enforce Google's documented Gemini 4 Live handshake contract: thinkingBudget is unsupported.
+          const setupObj = parsed.setup as Record<string, unknown> | undefined;
+          const genCfg = setupObj?.generationConfig as Record<string, unknown> | undefined;
+          const thinkingCfg = genCfg?.thinkingConfig as Record<string, unknown> | undefined;
+          if (
+            setupObj?.model === `models/${DEFAULT_PROMACHOS_VOICE_MODEL}` &&
+            thinkingCfg !== undefined &&
+            "thinkingBudget" in thinkingCfg
+          ) {
+            socket.close(1007, "thinkingBudget is unsupported on gemini-4-live");
+            return;
+          }
           const reject = options?.rejectSetupOnConnection?.(index, parsed) ?? null;
           if (reject !== null) {
             socket.close(reject.code, reject.reason);
+            return;
+          }
+          const hold = options?.holdSetupCompleteOnConnection?.(index) ?? null;
+          if (hold !== null) {
+            void hold.promise.then(() => {
+              if (socket.readyState === NodeWS.WebSocket.OPEN) {
+                socket.send(encodeUnknownJson({ setupComplete: {} }));
+              }
+            });
             return;
           }
           socket.send(encodeUnknownJson({ setupComplete: {} }));
@@ -369,16 +411,31 @@ const makeHarness = Effect.fn("PromachosVoiceTest.makeHarness")(function* (optio
     connectionIndex: number,
     setup: Record<string, unknown>,
   ) => { readonly code: number; readonly reason: string } | null;
+  readonly holdSetupCompleteOnConnection?: (connectionIndex: number) => AsyncGate | null;
   readonly seedGeminiKey?: string | null;
   readonly seedPromachosHomeAgentsMd?: string | null;
   readonly setPromachosHome?: boolean;
+  readonly wrapSessionStore?: (
+    store: SessionStore.SessionStore["Service"],
+  ) => SessionStore.SessionStore["Service"];
+  readonly wrapEventSink?: (
+    sink: EventSink.EventSinkV2["Service"],
+  ) => EventSink.EventSinkV2["Service"];
+  readonly wrapVoiceStore?: (
+    store: PromachosVoiceStore.PromachosVoiceStore["Service"],
+  ) => PromachosVoiceStore.PromachosVoiceStore["Service"];
+  readonly prismService?: Prism.PrismService["Service"];
+  readonly providerRegistry?: ProviderRegistry.ProviderRegistry["Service"];
 }) {
   const scope = yield* Scope.Scope;
-  const fakeGemini = yield* startFakeGeminiLiveServer(
-    options?.rejectSetupOnConnection
+  const fakeGemini = yield* startFakeGeminiLiveServer({
+    ...(options?.rejectSetupOnConnection
       ? { rejectSetupOnConnection: options.rejectSetupOnConnection }
-      : undefined,
-  );
+      : {}),
+    ...(options?.holdSetupCompleteOnConnection
+      ? { holdSetupCompleteOnConnection: options.holdSetupCompleteOnConnection }
+      : {}),
+  });
 
   const capturedLogs: string[] = [];
   const captureLogger = Logger.make(({ message, cause }) => {
@@ -426,7 +483,7 @@ const makeHarness = Effect.fn("PromachosVoiceTest.makeHarness")(function* (optio
     Layer.provide(layerConfig),
     Layer.provide(NodeServices.layer),
   );
-  const layerSessionStore = SessionStore.layer.pipe(
+  const layerBaseSessionStore = SessionStore.layer.pipe(
     Layer.provide(layerDb),
     Layer.provide(layerSecrets),
     Layer.provide(layerEnvId),
@@ -434,6 +491,12 @@ const makeHarness = Effect.fn("PromachosVoiceTest.makeHarness")(function* (optio
     Layer.provide(NodeServices.layer),
     Layer.provide(NodeCrypto.layer),
   );
+  const layerSessionStore = options?.wrapSessionStore
+    ? Layer.effect(
+        SessionStore.SessionStore,
+        Effect.map(SessionStore.SessionStore, options.wrapSessionStore),
+      ).pipe(Layer.provide(layerBaseSessionStore))
+    : layerBaseSessionStore;
   const layerEventInfra = Layer.mergeAll(
     OrchestrationEventStore.layer,
     OrchestrationCommandReceipts.layer,
@@ -451,16 +514,37 @@ const makeHarness = Effect.fn("PromachosVoiceTest.makeHarness")(function* (optio
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
     openSession: () => Effect.die("No provider process needed for Promachos voice tests"),
   } as ProviderAdapter.ProviderAdapterV2["Service"];
+  const layerAdapterRegistry = ProviderAdapterRegistry.layerFromAdapters([stubCodexAdapter]);
   const layerOrchestration = ProviderReplayHarness.layerWithRegistry(
     { name: "promachos-voice" },
-    ProviderAdapterRegistry.layerFromAdapters([stubCodexAdapter]),
+    layerAdapterRegistry,
     {
       databaseLayer: layerDb,
       runEffectWorker: false,
     },
   );
   const layerProjectStore = ProjectStore.layer.pipe(Layer.provide(layerDb));
-  const layerVoiceStore = PromachosVoiceStore.layer.pipe(Layer.provide(layerDb));
+  const layerBaseVoiceStore = PromachosVoiceStore.layer.pipe(Layer.provide(layerDb));
+  const layerVoiceStore = options?.wrapVoiceStore
+    ? Layer.effect(
+        PromachosVoiceStore.PromachosVoiceStore,
+        Effect.map(PromachosVoiceStore.PromachosVoiceStore, options.wrapVoiceStore),
+      ).pipe(Layer.provide(layerBaseVoiceStore))
+    : layerBaseVoiceStore;
+  const layerVoiceEventSink = options?.wrapEventSink
+    ? Layer.effect(
+        EventSink.EventSinkV2,
+        Effect.map(EventSink.EventSinkV2, options.wrapEventSink),
+      ).pipe(Layer.provide(layerOrchestration))
+    : layerOrchestration;
+  const layerOptionalPrism =
+    options?.prismService !== undefined && options?.providerRegistry !== undefined
+      ? Layer.mergeAll(
+          Layer.succeed(Prism.PrismService, options.prismService),
+          Layer.succeed(ProviderRegistry.ProviderRegistry, options.providerRegistry),
+          layerAdapterRegistry,
+        )
+      : Layer.empty;
   const layerVoiceConfig = PromachosVoiceConfig.makeLayer({
     endpointUrl: fakeGemini.endpointUrl,
     admissionTokenTtl: Duration.seconds(30),
@@ -489,10 +573,12 @@ const makeHarness = Effect.fn("PromachosVoiceTest.makeHarness")(function* (optio
         layerSecretResolver,
         layerSessionStore,
         layerOrchestration,
+        layerVoiceEventSink,
         layerProjectStore,
         layerEventStore,
         layerReceipts,
         IdAllocator.layer,
+        layerOptionalPrism,
       ).pipe(Layer.provideMerge(layerBaseRuntime)),
     ),
   );
@@ -593,6 +679,10 @@ const makeHarness = Effect.fn("PromachosVoiceTest.makeHarness")(function* (optio
 
   yield* settingsSvc.updateSettings({
     promachosHome: options?.setPromachosHome === false ? null : homeProject.id,
+    defaultModelSelection: {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5.4",
+    },
     cloudSpeechCredentials: {
       gemini:
         options?.seedGeminiKey === undefined ? TEST_GEMINI_API_KEY : (options.seedGeminiKey ?? ""),
@@ -1185,7 +1275,8 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         assert.deepEqual(setup.outputAudioTranscription, {});
         const genConfig = setup.generationConfig as Record<string, unknown>;
         assert.deepEqual(genConfig.responseModalities, ["AUDIO"]);
-        assert.deepEqual(genConfig.thinkingConfig, { thinkingBudget: 0 });
+        assert.deepEqual(genConfig.thinkingConfig, { thinkingLevel: "MINIMAL" });
+        assert.isUndefined((genConfig.thinkingConfig as Record<string, unknown>).thinkingBudget);
         const sysInst = setup.systemInstruction as { parts: Array<{ text: string }> };
         assert.include(sysInst.parts[0]!.text, "Call me Promachos.");
         assert.include(sysInst.parts[0]!.text, "Please check the release checklist for Friday.");
@@ -1472,7 +1563,17 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
 
   it.live("immediately tears down active call and upstream WS on live session revocation", () =>
     Effect.gen(function* () {
-      const h = yield* makeHarness();
+      const titleBlocked = yield* Deferred.make<void>();
+      const titleStarted = yield* Deferred.make<void>();
+      const h = yield* makeHarness({
+        configOverrides: {
+          titleGenerator: () =>
+            Deferred.succeed(titleStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(titleBlocked)),
+              Effect.as("Revoked call title"),
+            ),
+        },
+      });
       const session = yield* h.issueAuthSession(AuthStandardClientScopes, "revocable-device");
       const threadId = ThreadId.make("thread-revoke");
       yield* h.createThread({ threadId, prismRole: "promachos" });
@@ -1484,15 +1585,39 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
       const upstream = yield* h.fakeGemini.nextConnection;
       yield* Deferred.await(upstream.setupDeferred);
       yield* takeMatchingFrame(client.jsonFrames, (frame) => frame.type === "ready");
+      yield* upstream.sendJson({
+        serverContent: {
+          inputTranscription: { text: "Quick update before revoke.", finished: true },
+        },
+      });
+      yield* takeMatchingFrame(
+        client.jsonFrames,
+        (frame) => frame.type === "transcript" && frame.final === true,
+      );
 
       // Revoke the user's auth session while the call is active.
       yield* h.sessions.revoke(session.sessionId);
 
-      // Both client WS and upstream Gemini WS tear down immediately, and finalizer records session_revoked.
-      const ended = yield* takeMatchingFrame(client.jsonFrames, (frame) => frame.type === "ended");
-      assert.equal(ended.endReason, "session_revoked");
-      yield* Deferred.await(client.closed);
+      // Both client WS (1008) and upstream Gemini WS tear down BEFORE title generation completes.
+      const clientClosed = yield* Deferred.await(client.closed);
+      assert.equal(clientClosed.code, 1008);
       yield* Deferred.await(upstream.closed);
+      yield* Deferred.await(titleStarted);
+
+      // Now unblock title generation and wait for the receipt event to prove durable finalization.
+      const receiptWritten = yield* h.eventSink.stream({ threadId, afterSequence: 0 }).pipe(
+        Stream.filter(
+          (stored) =>
+            stored.event.type === "turn-item.updated" &&
+            stored.event.payload.type === "system_notice" &&
+            stored.event.payload.voiceCallReceipt?.callId === started.callId,
+        ),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* Deferred.succeed(titleBlocked, undefined);
+      yield* Fiber.join(receiptWritten);
 
       const stored = yield* h.voiceStore.getCall(threadId, started.callId);
       assert.isTrue(Option.isSome(stored));
@@ -1788,5 +1913,707 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         assert.include(approval ?? "", "do NOT approve over voice");
         assert.include(approval ?? "", "Deploy to production");
       }),
+  );
+
+  it.live(
+    "fails closed on admission session read error, revokes during upstream setup without 0s receipt, fails closed on revocation watcher error, and releases slot on socket.writer failure",
+    () =>
+      Effect.gen(function* () {
+        // 1. consumeAdmissionToken fails closed when sessions.listActive() fails and releases slot.
+        let failListActive = true;
+        const h1 = yield* makeHarness({
+          wrapSessionStore: (base) => ({
+            ...base,
+            listActive: () =>
+              failListActive
+                ? Effect.fail(new Error("simulated sqlite read failure") as never)
+                : base.listActive(),
+          }),
+        });
+        const session1 = yield* h1.issueAuthSession(AuthStandardClientScopes, "fail-closed");
+        const thread1 = ThreadId.make("thread-fail-closed-admission");
+        yield* h1.createThread({ threadId: thread1, prismRole: "promachos" });
+        const start1 = yield* h1.voice.startVoiceCall(session1, { threadId: thread1 });
+        const status1 = yield* expectWsUpgradeRejected(
+          `${h1.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(start1.token)}`,
+        );
+        assert.equal(status1, 401);
+        assert.equal(h1.fakeGemini.connectionCount(), 0);
+
+        // Slot was released after admission failure, so a new call starts cleanly.
+        failListActive = false;
+        const start1Retry = yield* h1.voice.startVoiceCall(session1, { threadId: thread1 });
+        assert.notEqual(start1Retry.callId, start1.callId);
+        yield* h1.voice.releaseSlot(start1Retry.callId);
+
+        // 2. Session revoked DURING upstream setup aborts setup, closes transports, releases slot, and emits NO 0s receipt.
+        const holdSetup = createAsyncGate();
+        const h2 = yield* makeHarness({
+          holdSetupCompleteOnConnection: () => holdSetup,
+        });
+        const session2 = yield* h2.issueAuthSession(AuthStandardClientScopes, "revoke-mid-setup");
+        const thread2 = ThreadId.make("thread-revoke-during-setup");
+        yield* h2.createThread({ threadId: thread2, prismRole: "promachos" });
+        const start2 = yield* h2.voice.startVoiceCall(session2, { threadId: thread2 });
+        const client2 = yield* connectClientVoiceWs(
+          `${h2.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(start2.token)}`,
+        );
+        const upstream2 = yield* h2.fakeGemini.nextConnection;
+        yield* Deferred.await(upstream2.setupDeferred);
+
+        // Revoke BEFORE setupComplete is sent.
+        yield* h2.sessions.revoke(session2.sessionId);
+        const closed2 = yield* Deferred.await(client2.closed);
+        assert.equal(closed2.code, 1008);
+        yield* Deferred.await(upstream2.closed);
+        holdSetup.release();
+
+        // Slot is released and NO 0s receipt was emitted.
+        const freshSession2 = yield* h2.issueAuthSession(AuthStandardClientScopes, "after-setup");
+        const afterRevokeStart = yield* h2.voice.startVoiceCall(freshSession2, {
+          threadId: thread2,
+        });
+        assert.notEqual(afterRevokeStart.callId, start2.callId);
+        yield* h2.voice.releaseSlot(afterRevokeStart.callId);
+        const notices2 = (yield* h2.projections.getThreadRecords(thread2, [
+          "turnItems",
+        ])).turnItems.filter(
+          (item) => item.type === "system_notice" && item.voiceCallReceipt !== undefined,
+        );
+        assert.equal(notices2.length, 0);
+
+        // 3. Revocation watcher error fails closed and terminates active call.
+        const watcherFailGate = yield* Deferred.make<void>();
+        const h3 = yield* makeHarness({
+          wrapSessionStore: (base) => ({
+            ...base,
+            awaitInvalidation: () =>
+              Deferred.await(watcherFailGate).pipe(
+                Effect.andThen(Effect.fail(new Error("watcher crashed") as never)),
+              ),
+          }),
+        });
+        const session3 = yield* h3.issueAuthSession(AuthStandardClientScopes, "watcher-err");
+        const thread3 = ThreadId.make("thread-watcher-err");
+        yield* h3.createThread({ threadId: thread3, prismRole: "promachos" });
+        const start3 = yield* h3.voice.startVoiceCall(session3, { threadId: thread3 });
+        const client3 = yield* connectClientVoiceWs(
+          `${h3.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(start3.token)}`,
+        );
+        const upstream3 = yield* h3.fakeGemini.nextConnection;
+        yield* Deferred.await(upstream3.setupDeferred);
+        yield* takeMatchingFrame(client3.jsonFrames, (frame) => frame.type === "ready");
+
+        yield* Deferred.succeed(watcherFailGate, undefined);
+        const closed3 = yield* Deferred.await(client3.closed);
+        assert.equal(closed3.code, 1008);
+        yield* Deferred.await(upstream3.closed);
+
+        // 4. Failing socket.writer releases claimed slot unconditionally.
+        const start4 = yield* h3.voice.startVoiceCall(session3, { threadId: thread3 });
+        const claimed4 = yield* h3.voice.consumeAdmissionToken({
+          token: start4.token,
+          callId: start4.callId,
+          threadId: thread3,
+        });
+        assert.isNotNull(claimed4);
+        const brokenSocket = {
+          writer: Effect.die("writer acquisition failed"),
+          reader: Effect.die("reader acquisition failed"),
+        } as unknown as Socket.Socket;
+        const exit4 = yield* Effect.exit(h3.voice.runVoiceSocket(brokenSocket, claimed4!));
+        assert.isTrue(Exit.isFailure(exit4));
+        const start4After = yield* h3.voice.startVoiceCall(session3, { threadId: thread3 });
+        assert.notEqual(start4After.callId, start4.callId);
+        yield* h3.voice.releaseSlot(start4After.callId);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "enforces payload-dependent command authorization for voice tools on narrow-scope sessions",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        // Narrow session has orchestration read + operate, but lacks providers:manage.
+        const narrowSession = yield* h.issueAuthSession(
+          [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          "narrow-voice-client",
+        );
+        const threadId = ThreadId.make("thread-narrow-auth");
+        yield* h.createThread({ threadId, prismRole: "promachos" });
+
+        const started = yield* h.voice.startVoiceCall(narrowSession, { threadId });
+        const client = yield* connectClientVoiceWs(
+          `${h.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(started.token)}`,
+        );
+        const conn = yield* h.fakeGemini.nextConnection;
+        yield* Deferred.await(conn.setupDeferred);
+        yield* takeMatchingFrame(client.jsonFrames, (frame) => frame.type === "ready");
+
+        // /logout requires providers:manage via requiredScopesForRpcCall -> MUST be refused!
+        yield* conn.sendJson({
+          toolCall: {
+            functionCalls: [{ id: "tc-logout", name: "send_message", args: { text: "/logout" } }],
+          },
+        });
+        const logoutRespMsg = yield* takeMatchingInboxMessage(
+          conn.messages,
+          (msg) => "toolResponse" in msg,
+        );
+        const logoutResp = (
+          logoutRespMsg.toolResponse as {
+            functionResponses: Array<{ id: string; response: Record<string, unknown> }>;
+          }
+        ).functionResponses[0]!;
+        assert.equal(logoutResp.id, "tc-logout");
+        assert.equal(logoutResp.response.status, "refused");
+        assert.equal(logoutResp.response.reason, "insufficient_scope");
+        assert.equal(logoutResp.response.requiredScope, "providers:manage");
+
+        // Verify no run was created by the refused /logout command.
+        const runsBeforeNormal = (yield* h.projections.getThreadRecords(threadId, ["runs"])).runs;
+        assert.equal(runsBeforeNormal.length, 0);
+
+        // Normal message within orchestration:operate succeeds cleanly.
+        yield* conn.sendJson({
+          toolCall: {
+            functionCalls: [
+              { id: "tc-normal", name: "send_message", args: { text: "Check git status." } },
+            ],
+          },
+        });
+        const normalRespMsg = yield* takeMatchingInboxMessage(
+          conn.messages,
+          (msg) => "toolResponse" in msg,
+        );
+        const normalResp = (
+          normalRespMsg.toolResponse as {
+            functionResponses: Array<{ id: string; response: Record<string, unknown> }>;
+          }
+        ).functionResponses[0]!;
+        assert.equal(normalResp.id, "tc-normal");
+        assert.equal(normalResp.response.status, "accepted");
+
+        yield* client.sendJson({ type: "hangup" });
+        yield* Deferred.await(client.closed);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "preserves receipt durability on store.createCall failure and eventSink.write failure without falsely claiming finalized receipt",
+    () =>
+      Effect.gen(function* () {
+        // 1. Failing store.createCall aborts cleanly with store_error, never connects Gemini, releases slot.
+        const hCreateFail = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            createCall: () =>
+              Effect.fail(
+                new PromachosVoiceStore.PromachosVoiceStoreError({
+                  operation: "createCall",
+                  cause: new Error("disk full"),
+                }),
+              ),
+          }),
+        });
+        const sessionA = yield* hCreateFail.issueAuthSession(AuthStandardClientScopes, "store-err");
+        const threadA = ThreadId.make("thread-create-call-fail");
+        yield* hCreateFail.createThread({ threadId: threadA, prismRole: "promachos" });
+        const startA = yield* hCreateFail.voice.startVoiceCall(sessionA, { threadId: threadA });
+        const clientA = yield* connectClientVoiceWs(
+          `${hCreateFail.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startA.token)}`,
+        );
+        const errFrame = yield* takeMatchingFrame(
+          clientA.jsonFrames,
+          (frame) => frame.type === "error",
+        );
+        assert.equal(errFrame.code, "store_error");
+        assert.equal(errFrame.fatal, true);
+        yield* Deferred.await(clientA.closed);
+        assert.equal(hCreateFail.fakeGemini.connectionCount(), 0);
+        // Slot is free after createCall failure.
+        const startARetry = yield* hCreateFail.voice.startVoiceCall(sessionA, {
+          threadId: threadA,
+        });
+        assert.notEqual(startARetry.callId, startA.callId);
+        yield* hCreateFail.voice.releaseSlot(startARetry.callId);
+
+        // 2. Failing eventSink.write on receipt keeps SQLite row in receipt_pending (retryable)
+        //    and omits receiptTurnItemId from ended frame.
+        const hReceiptFail = yield* makeHarness({
+          wrapEventSink: (base) => ({
+            ...base,
+            write: (input) =>
+              input.commandId && String(input.commandId).startsWith("promachos-voice:receipt:")
+                ? Effect.fail(new Error("simulated eventSink write failure") as never)
+                : base.write(input),
+          }),
+        });
+        const sessionB = yield* hReceiptFail.issueAuthSession(
+          AuthStandardClientScopes,
+          "receipt-err",
+        );
+        const threadB = ThreadId.make("thread-receipt-fail");
+        yield* hReceiptFail.createThread({ threadId: threadB, prismRole: "promachos" });
+        const startB = yield* hReceiptFail.voice.startVoiceCall(sessionB, { threadId: threadB });
+        const clientB = yield* connectClientVoiceWs(
+          `${hReceiptFail.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startB.token)}`,
+        );
+        const connB = yield* hReceiptFail.fakeGemini.nextConnection;
+        yield* Deferred.await(connB.setupDeferred);
+        yield* takeMatchingFrame(clientB.jsonFrames, (frame) => frame.type === "ready");
+        yield* connB.sendJson({
+          serverContent: {
+            inputTranscription: { text: "Important spoken decision.", finished: true },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientB.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === true,
+        );
+        yield* clientB.sendJson({ type: "hangup" });
+        const endedB = yield* takeMatchingFrame(
+          clientB.jsonFrames,
+          (frame) => frame.type === "ended",
+        );
+        assert.isUndefined(endedB.receiptTurnItemId);
+        yield* Deferred.await(clientB.closed);
+
+        const pendingRow = yield* hReceiptFail.voiceStore.getCall(threadB, startB.callId);
+        assert.isTrue(Option.isSome(pendingRow));
+        if (Option.isSome(pendingRow)) {
+          assert.equal(pendingRow.value.status, "receipt_pending");
+          assert.equal(pendingRow.value.entries.length, 1);
+          assert.include(pendingRow.value.entries[0]!.text, "Important spoken decision.");
+        }
+
+        // Durable retry can still transition receipt_pending -> finalized!
+        const retried = yield* hReceiptFail.voiceStore.finalizeCall({
+          callId: startB.callId,
+          title: "Sprint planning check-in",
+          endedAt: IsoDateTime.make("2026-12-09T12:05:00.000Z"),
+          durationSeconds: 10,
+          endReason: "hangup",
+          afterRunOrdinal: 0,
+          receiptTurnItemId: TurnItemId.make(`voice-call:${startB.callId}`),
+          entries: Option.isSome(pendingRow) ? pendingRow.value.entries : [],
+        });
+        assert.isTrue(retried);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "handles GoAway when conn0 closes before conn1 setupComplete, refuses unresumed mid-call settings reconnect, and rebuilds systemInstruction with new language",
+    () =>
+      Effect.gen(function* () {
+        const holdConn1Setup = createAsyncGate();
+        const h = yield* makeHarness({
+          holdSetupCompleteOnConnection: (idx) => (idx === 1 ? holdConn1Setup : null),
+        });
+        const session = yield* h.issueAuthSession(AuthStandardClientScopes, "goaway-user");
+        const threadId = ThreadId.make("thread-goaway-settings");
+        yield* h.createThread({ threadId, prismRole: "promachos" });
+
+        const started = yield* h.voice.startVoiceCall(session, {
+          threadId,
+          voice: "Kore",
+          language: "en-US",
+        });
+        const client = yield* connectClientVoiceWs(
+          `${h.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(started.token)}`,
+        );
+        const conn0 = yield* h.fakeGemini.nextConnection;
+        const setup0 = (yield* Deferred.await(conn0.setupDeferred)).setup as Record<
+          string,
+          unknown
+        >;
+        const sys0 = (setup0.systemInstruction as { parts: Array<{ text: string }> }).parts[0]!
+          .text;
+        assert.include(sys0, "Preferred spoken language: en-US.");
+        yield* takeMatchingFrame(client.jsonFrames, (frame) => frame.type === "ready");
+
+        // 1. Mid-call settings update BEFORE any resumption handle arrives MUST NOT open a fresh session.
+        yield* client.sendJson({
+          type: "update_settings",
+          voice: "Fenrir",
+          language: "pl-PL",
+          speed: 1.4,
+        });
+        const unresumedSettings = yield* takeMatchingFrame(
+          client.jsonFrames,
+          (frame) => frame.type === "settings_applied",
+        );
+        assert.equal(unresumedSettings.appliedImmediately, false);
+        assert.equal(unresumedSettings.voice, "Kore");
+        assert.equal(unresumedSettings.language, "en-US");
+        assert.equal(unresumedSettings.speed, 1.4);
+        assert.equal(h.fakeGemini.connectionCount(), 1);
+
+        // 2. GoAway where conn0 closes IMMEDIATELY before conn1 finishes setupComplete!
+        yield* conn0.sendJson({
+          sessionResumptionUpdate: { newHandle: "handle-v1", resumable: true },
+        });
+        yield* conn0.sendJson({ goAway: { timeLeft: "0s" } });
+        const conn1 = yield* h.fakeGemini.nextConnection;
+        yield* Deferred.await(conn1.setupDeferred);
+        // Close conn0 while conn1 is STILL waiting on holdConn1Setup!
+        yield* conn0.close(1001, "going away now");
+        yield* Deferred.await(conn0.closed);
+        // Now complete conn1 setup -> call stays alive!
+        holdConn1Setup.release();
+        yield* takeMatchingFrame(
+          client.jsonFrames,
+          (frame) => frame.type === "state" && frame.state === "listening",
+        );
+
+        // Verify audio still relays cleanly on conn1.
+        const pcmAfterGoAway = new Uint8Array([31, 32, 33, 34]);
+        yield* client.sendBinary(pcmAfterGoAway);
+        const audioMsg1 = yield* takeMatchingInboxMessage(
+          conn1.messages,
+          (msg) => "realtimeInput" in msg,
+        );
+        assert.deepEqual(
+          Uint8Array.from(
+            Buffer.from(
+              (audioMsg1.realtimeInput as { audio: { data: string } }).audio.data,
+              "base64",
+            ),
+          ),
+          pcmAfterGoAway,
+        );
+
+        // 3. Language switch between two explicit languages ("en-US" -> "pl-PL") with resumption handle
+        //    rebuilds systemInstruction with the NEW language ("pl-PL").
+        yield* conn1.sendJson({
+          sessionResumptionUpdate: { newHandle: "handle-v2", resumable: true },
+        });
+        yield* client.sendJson({ type: "update_settings", language: "pl-PL" });
+        const conn2 = yield* h.fakeGemini.nextConnection;
+        const setup2 = (yield* Deferred.await(conn2.setupDeferred)).setup as Record<
+          string,
+          unknown
+        >;
+        const sys2 = (setup2.systemInstruction as { parts: Array<{ text: string }> }).parts[0]!
+          .text;
+        assert.include(sys2, "Preferred spoken language: pl-PL.");
+        assert.notInclude(sys2, "Preferred spoken language: en-US.");
+        const appliedLang = yield* takeMatchingFrame(
+          client.jsonFrames,
+          (frame) => frame.type === "settings_applied",
+        );
+        assert.equal(appliedLang.appliedImmediately, true);
+        assert.equal(appliedLang.language, "pl-PL");
+
+        yield* client.sendJson({ type: "hangup" });
+        yield* Deferred.await(client.closed);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "respects started fresh-context boundaries during call finalization (ignoring queued /clear) and in get_status",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const session = yield* h.issueAuthSession(AuthStandardClientScopes, "boundary-user");
+        const threadId = ThreadId.make("thread-boundary-check");
+        yield* h.createThread({ threadId, prismRole: "promachos" });
+
+        const nowUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 13, 0, 0));
+        const run1Id = RunId.make("run-pre-clear-1");
+        const run2Id = RunId.make("run-queued-clear-2");
+        const ptId = ProviderThreadId.make("pt-boundary-1");
+
+        // Seed started run 1 (completed with an assistant reply) AND a QUEUED freshContext run 2.
+        yield* h.eventSink.write({
+          events: [
+            {
+              id: yield* h.ids.allocate.event({
+                threadId,
+                commandId: CommandId.make("bnd:run1"),
+              }),
+              type: "run.created",
+              threadId,
+              runId: run1Id,
+              occurredAt: nowUtc,
+              payload: {
+                id: run1Id,
+                threadId,
+                ordinal: 1,
+                status: "completed",
+                userMessageId: MessageId.make("msg-bnd-1"),
+                modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ptId,
+                rootNodeId: NodeId.make("node-bnd-1"),
+                activeAttemptId: null,
+                requestedAt: nowUtc,
+                startedAt: nowUtc,
+                completedAt: nowUtc,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+            {
+              id: yield* h.ids.allocate.event({
+                threadId,
+                commandId: CommandId.make("bnd:reply1"),
+              }),
+              type: "turn-item.updated",
+              threadId,
+              runId: run1Id,
+              occurredAt: nowUtc,
+              payload: {
+                id: TurnItemId.make("item-bnd-reply-1"),
+                threadId,
+                runId: run1Id,
+                nodeId: NodeId.make("node-bnd-1"),
+                providerThreadId: ptId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 1,
+                status: "completed",
+                title: null,
+                startedAt: nowUtc,
+                completedAt: nowUtc,
+                updatedAt: nowUtc,
+                type: "assistant_message",
+                messageId: MessageId.make("msg-bnd-reply-1"),
+                text: "Pre-clear secret assistant reply",
+                streaming: false,
+              },
+            },
+            {
+              id: yield* h.ids.allocate.event({
+                threadId,
+                commandId: CommandId.make("bnd:queued-clear"),
+              }),
+              type: "run.created",
+              threadId,
+              runId: run2Id,
+              occurredAt: nowUtc,
+              payload: {
+                id: run2Id,
+                threadId,
+                ordinal: 2,
+                status: "queued",
+                freshContext: true,
+                userMessageId: MessageId.make("msg-bnd-2"),
+                modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ptId,
+                rootNodeId: null,
+                activeAttemptId: null,
+                requestedAt: nowUtc,
+                startedAt: null,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+
+        // Complete a voice call while run 2 is STILL queued -> must record afterRunOrdinal=1 (NOT 2!).
+        const started1 = yield* h.voice.startVoiceCall(session, { threadId });
+        const client1 = yield* connectClientVoiceWs(
+          `${h.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(started1.token)}`,
+        );
+        const conn1 = yield* h.fakeGemini.nextConnection;
+        yield* Deferred.await(conn1.setupDeferred);
+        yield* takeMatchingFrame(client1.jsonFrames, (frame) => frame.type === "ready");
+        yield* conn1.sendJson({
+          serverContent: {
+            inputTranscription: { text: "Pre-clear spoken secret", finished: true },
+          },
+        });
+        yield* takeMatchingFrame(
+          client1.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === true,
+        );
+        yield* client1.sendJson({ type: "hangup" });
+        yield* takeMatchingFrame(client1.jsonFrames, (frame) => frame.type === "ended");
+        yield* Deferred.await(client1.closed);
+
+        // Now start and complete the freshContext run 2!
+        yield* h.eventSink.write({
+          events: [
+            {
+              id: yield* h.ids.allocate.event({
+                threadId,
+                commandId: CommandId.make("bnd:start-clear"),
+              }),
+              type: "run.updated",
+              threadId,
+              runId: run2Id,
+              occurredAt: nowUtc,
+              payload: {
+                id: run2Id,
+                threadId,
+                ordinal: 2,
+                status: "completed",
+                freshContext: true,
+                userMessageId: MessageId.make("msg-bnd-2"),
+                modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ptId,
+                rootNodeId: NodeId.make("node-bnd-2"),
+                activeAttemptId: null,
+                requestedAt: nowUtc,
+                startedAt: nowUtc,
+                completedAt: nowUtc,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+
+        // Pre-clear voice call MUST be excluded after run 2 started!
+        const unseenAfterClear = yield* h.voiceStore.listUnseenForProvider({
+          threadId,
+          providerThreadId: ProviderThreadId.make("pt-after-clear"),
+          nativeThreadId: "native-after-clear",
+        });
+        assert.equal(unseenAfterClear.entries.length, 0);
+
+        // Start a second call after /clear and invoke get_status -> MUST NOT return pre-clear assistant reply!
+        const started2 = yield* h.voice.startVoiceCall(session, { threadId });
+        const client2 = yield* connectClientVoiceWs(
+          `${h.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(started2.token)}`,
+        );
+        const conn2 = yield* h.fakeGemini.nextConnection;
+        yield* Deferred.await(conn2.setupDeferred);
+        yield* takeMatchingFrame(client2.jsonFrames, (frame) => frame.type === "ready");
+
+        yield* conn2.sendJson({
+          toolCall: {
+            functionCalls: [{ id: "tc-status-post-clear", name: "get_status", args: {} }],
+          },
+        });
+        const statusMsg = yield* takeMatchingInboxMessage(
+          conn2.messages,
+          (msg) => "toolResponse" in msg,
+        );
+        const statusResp = (
+          statusMsg.toolResponse as {
+            functionResponses: Array<{ id: string; response: Record<string, unknown> }>;
+          }
+        ).functionResponses[0]!;
+        assert.equal(statusResp.id, "tc-status-post-clear");
+        assert.isNull(statusResp.response.latestAssistantMessage);
+
+        yield* client2.sendJson({ type: "hangup" });
+        yield* Deferred.await(client2.closed);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "reserves slot before draft materialization (zero orphan threads on busy), uses Prism Promachos selection + kit text, and sanitizes upstream credential markers from errors",
+    () =>
+      Effect.gen(function* () {
+        const prismModelSelection = {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4-promachos-prism",
+        } as const;
+        const syntheticSecret = "AIzaSySyntheticLeakToken999";
+
+        // 1. Prism selection + kit text on draft materialization + zero orphan threads on busy contention.
+        const h1 = yield* makeHarness({
+          prismService: {
+            resolve: () =>
+              Effect.succeed({
+                modelSelection: prismModelSelection,
+                kitText: "PROMACHOS_KIT_MARKER: follow sprint discipline",
+              } as never),
+          } as unknown as Prism.PrismService["Service"],
+          providerRegistry: {} as ProviderRegistry.ProviderRegistry["Service"],
+        });
+        const session = yield* h1.issueAuthSession(AuthStandardClientScopes, "prism-draft");
+        const started = yield* h1.voice.startVoiceCall(session, {
+          materializeDraft: {
+            commandId: CommandId.make("draft-prism-1"),
+            title: "Prism Promachos call",
+          },
+        });
+
+        const createdThread = yield* h1.projections.getThread(started.threadId);
+        assert.equal(createdThread.modelSelection.model, "gpt-5.4-promachos-prism");
+
+        const threadCountBeforeBusy = yield* h1.projections.countThreads();
+        const busyDraft = yield* h1.voice
+          .startVoiceCall(session, {
+            materializeDraft: {
+              commandId: CommandId.make("draft-busy-orphan"),
+              title: "Must not create orphan",
+            },
+          })
+          .pipe(Effect.result);
+        assert.equal(busyDraft._tag, "Failure");
+        if (busyDraft._tag === "Failure") {
+          assert.equal(busyDraft.failure.code, "busy");
+        }
+        const threadCountAfterBusy = yield* h1.projections.countThreads();
+        assert.equal(threadCountAfterBusy, threadCountBeforeBusy);
+
+        // Connect and verify kitText is present in setup systemInstruction and first send_message.
+        const client = yield* connectClientVoiceWs(
+          `${h1.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(started.token)}`,
+        );
+        const conn = yield* h1.fakeGemini.nextConnection;
+        const setup = (yield* Deferred.await(conn.setupDeferred)).setup as Record<string, unknown>;
+        const sysInst = (setup.systemInstruction as { parts: Array<{ text: string }> }).parts[0]!
+          .text;
+        assert.include(sysInst, "PROMACHOS_KIT_MARKER");
+        yield* takeMatchingFrame(client.jsonFrames, (frame) => frame.type === "ready");
+
+        yield* conn.sendJson({
+          toolCall: {
+            functionCalls: [
+              { id: "tc-first-msg", name: "send_message", args: { text: "Start release check." } },
+            ],
+          },
+        });
+        yield* takeMatchingInboxMessage(conn.messages, (msg) => "toolResponse" in msg);
+        const itemsAfterFirst = (yield* h1.projections.getThreadRecords(started.threadId, [
+          "turnItems",
+        ])).turnItems;
+        const firstUserMsg = itemsAfterFirst.find((item) => item.type === "user_message");
+        assert.isDefined(firstUserMsg);
+        if (firstUserMsg?.type === "user_message") {
+          assert.include(firstUserMsg.text, "PROMACHOS_KIT_MARKER");
+          assert.include(firstUserMsg.text, "Start release check.");
+        }
+        yield* client.sendJson({ type: "hangup" });
+        yield* Deferred.await(client.closed);
+
+        // 2. Upstream close reason containing a synthetic credential marker NEVER leaks to client frames.
+        const h2 = yield* makeHarness({
+          rejectSetupOnConnection: () => ({
+            code: 1008,
+            reason: `invalid key ${syntheticSecret} rejected`,
+          }),
+        });
+        const session2 = yield* h2.issueAuthSession(AuthStandardClientScopes, "sanitize-err");
+        const thread2 = ThreadId.make("thread-sanitize-err");
+        yield* h2.createThread({ threadId: thread2, prismRole: "promachos" });
+        const start2 = yield* h2.voice.startVoiceCall(session2, { threadId: thread2 });
+        const client2 = yield* connectClientVoiceWs(
+          `${h2.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(start2.token)}`,
+        );
+        const errFrame2 = yield* takeMatchingFrame(
+          client2.jsonFrames,
+          (frame) => frame.type === "error",
+        );
+        assert.notInclude(String(errFrame2.message), syntheticSecret);
+        assert.notInclude(String(errFrame2.message), TEST_GEMINI_API_KEY);
+        const closed2 = yield* Deferred.await(client2.closed);
+        assert.notInclude(closed2.reason, syntheticSecret);
+        assert.notInclude(h2.capturedLogs.join("\n"), syntheticSecret);
+        assert.isFalse(
+          Redacted.value(Redacted.make(String(errFrame2.message))).includes(syntheticSecret),
+        );
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });

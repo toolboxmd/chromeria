@@ -38,11 +38,11 @@ export const promachosVoiceRouteLayer = Layer.unwrap(
           return HttpServerResponse.empty({ status: 401 });
         }
 
-        const socket = yield* request.upgrade.pipe(
-          Effect.onError(() => voice.releaseSlot(binding.callId)),
-        );
-        yield* voice.runVoiceSocket(socket, binding);
-        return HttpServerResponse.empty();
+        return yield* Effect.gen(function* () {
+          const socket = yield* request.upgrade;
+          yield* voice.runVoiceSocket(socket, binding);
+          return HttpServerResponse.empty();
+        }).pipe(Effect.ensuring(voice.releaseSlot(binding.callId)));
       }),
     );
   }),

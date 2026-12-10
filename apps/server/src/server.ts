@@ -99,6 +99,7 @@ import * as ProviderUsageAnalytics from "./telemetry/ProviderUsageAnalytics.ts";
 import * as ModelManifest from "./provider/ModelManifest.ts";
 import * as ResetCreditCoordinator from "./provider/resetCreditCoordinator.ts";
 import * as ResetRedemptions from "./prism/ResetRedemptions.ts";
+import * as Prism from "./prism/PrismService.ts";
 import * as EventNdjsonLogger from "./provider/EventNdjsonLogger.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -1061,6 +1062,8 @@ const layerMakeRoutes = Layer.mergeAll(
             EventStoreV2.layerFromOrchestrationEventStore,
             CommandReceiptStoreV2.layerFromApplicationReceipts,
             IdAllocator.layer,
+            Prism.layer,
+            ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
           ),
         ),
       ),

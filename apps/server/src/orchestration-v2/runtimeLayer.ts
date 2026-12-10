@@ -230,6 +230,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
     Layer.mergeAll(
       layerBareLaunchProvided,
       layerContextHandoffServiceProvided,
+      PromachosVoiceStore.layer,
       layerEventSink,
       IdAllocator.layer,
       ProjectionStore.layer,

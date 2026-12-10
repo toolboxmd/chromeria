@@ -104,7 +104,7 @@ export const PromachosVoiceCallEndReason = Schema.Literals([
 ]);
 export type PromachosVoiceCallEndReason = typeof PromachosVoiceCallEndReason.Type;
 
-export const PromachosVoiceCallStatus = Schema.Literals(["active", "finalized"]);
+export const PromachosVoiceCallStatus = Schema.Literals(["active", "receipt_pending", "finalized"]);
 export type PromachosVoiceCallStatus = typeof PromachosVoiceCallStatus.Type;
 
 export const PromachosVoiceSpeaker = Schema.Literals(["user", "assistant"]);

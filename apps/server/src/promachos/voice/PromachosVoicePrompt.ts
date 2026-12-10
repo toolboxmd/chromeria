@@ -71,7 +71,11 @@ function selectRecentVisibleMessages(
 
 export const buildPromachosVoiceSystemInstruction = Effect.fn(
   "PromachosVoice.buildSystemInstruction",
-)(function* (input: { readonly threadId: ThreadId; readonly language: string }) {
+)(function* (input: {
+  readonly threadId: ThreadId;
+  readonly language: string;
+  readonly kitText?: string | undefined;
+}) {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -101,6 +105,10 @@ export const buildPromachosVoiceSystemInstruction = Effect.fn(
   }
 
   const sections: string[] = [persona, VOICE_CALL_TOOL_INSTRUCTIONS];
+
+  if (input.kitText !== undefined && input.kitText.trim().length > 0) {
+    sections.push(clampChars(input.kitText, 4_000));
+  }
 
   if (input.language !== "auto" && input.language.trim().length > 0) {
     sections.push(`Preferred spoken language: ${input.language.trim()}.`);

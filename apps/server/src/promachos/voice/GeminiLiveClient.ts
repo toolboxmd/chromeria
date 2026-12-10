@@ -44,7 +44,7 @@ export type GeminiLiveEvent =
       readonly resumable: boolean;
     }
   | { readonly type: "go_away"; readonly timeLeft: string | null }
-  | { readonly type: "closed"; readonly code: number; readonly reason: string };
+  | { readonly type: "closed"; readonly code: number };
 
 export interface GeminiLiveSetupOptions {
   readonly endpointUrl: string;
@@ -89,16 +89,20 @@ function buildGeminiLiveSetupPayload(options: GeminiLiveSetupOptions): Record<st
     speechConfig.languageCode = options.language.trim();
   }
 
+  const normalizedModel = normalizeGeminiLiveModel(options.model);
+  // Gemini 3/4 Live models use thinkingLevel (thinkingBudget is unsupported on gemini-4-live).
+  const supportsThinkingLevel = /^models\/gemini-(?:3|4)(?:\.|[-/]|$)/i.test(normalizedModel);
+
+  const generationConfig: Record<string, unknown> = {
+    responseModalities: ["AUDIO"],
+    speechConfig,
+    ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: "MINIMAL" } } : {}),
+  };
+
   return {
     setup: {
-      model: normalizeGeminiLiveModel(options.model),
-      generationConfig: {
-        responseModalities: ["AUDIO"],
-        speechConfig,
-        thinkingConfig: {
-          thinkingBudget: 0,
-        },
-      },
+      model: normalizedModel,
+      generationConfig,
       systemInstruction: {
         parts: [{ text: options.systemInstruction }],
       },
@@ -318,17 +322,15 @@ export const connectGeminiLive = Effect.fn("GeminiLiveClient.connect")(
       );
     });
 
-    ws.on("close", (code, reasonBuffer) => {
-      const reason = reasonBuffer.toString("utf8");
+    ws.on("close", (code) => {
+      // Never copy arbitrary upstream close reasons into errors or client frames.
       failSetup(
         new GeminiLiveConnectionError({
           code: "setup_rejected",
-          detail: reason
-            ? `Gemini Live closed during setup (code ${code}): ${reason}`
-            : `Gemini Live closed during setup (code ${code}).`,
+          detail: `Gemini Live closed during setup (code ${code}).`,
         }),
       );
-      Queue.offerUnsafe(events, { type: "closed", code, reason });
+      Queue.offerUnsafe(events, { type: "closed", code });
     });
 
     yield* Deferred.await(setupReady).pipe(

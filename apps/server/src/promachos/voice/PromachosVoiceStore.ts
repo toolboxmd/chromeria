@@ -97,6 +97,10 @@ export const ensurePromachosVoiceSchema = Effect.gen(function* () {
       ON fork_promachos_voice_calls (thread_id, started_at)
   `;
   yield* sql`
+    CREATE INDEX IF NOT EXISTS idx_fork_promachos_voice_calls_thread_started_desc
+      ON fork_promachos_voice_calls (thread_id, started_at DESC, call_id DESC)
+  `;
+  yield* sql`
     CREATE TABLE IF NOT EXISTS fork_promachos_voice_deliveries (
       call_id TEXT NOT NULL,
       provider_thread_id TEXT NOT NULL,
@@ -246,7 +250,19 @@ export class PromachosVoiceStore extends Context.Service<
       readonly voice?: string;
       readonly language?: string;
     }) => Effect.Effect<void, PromachosVoiceStoreError>;
-    /** Atomically transitions an active call to finalized. Returns true only for the winning caller. */
+    /** Persists ended transcript state while receipt emission is still pending retry. */
+    readonly markReceiptPending: (input: {
+      readonly callId: PromachosVoiceCallId;
+      readonly title: string;
+      readonly endedAt: IsoDateTime;
+      readonly durationSeconds: number;
+      readonly endReason: PromachosVoiceCallEndReason;
+      readonly afterRunOrdinal: number;
+      readonly entries: ReadonlyArray<PromachosVoiceTranscriptEntry>;
+      readonly voice?: string;
+      readonly language?: string;
+    }) => Effect.Effect<void, PromachosVoiceStoreError>;
+    /** Atomically transitions an active or receipt_pending call to finalized. Returns true only for the winning caller. */
     readonly finalizeCall: (input: {
       readonly callId: PromachosVoiceCallId;
       readonly title: string;
@@ -254,7 +270,7 @@ export class PromachosVoiceStore extends Context.Service<
       readonly durationSeconds: number;
       readonly endReason: PromachosVoiceCallEndReason;
       readonly afterRunOrdinal: number;
-      readonly receiptTurnItemId: TurnItemId;
+      readonly receiptTurnItemId: TurnItemId | null;
       readonly entries: ReadonlyArray<PromachosVoiceTranscriptEntry>;
       readonly voice?: string;
       readonly language?: string;
@@ -351,6 +367,31 @@ export const layer = Layer.effect(
       `.pipe(Effect.mapError(fail("checkpointEntries")));
     });
 
+    const markReceiptPending: PromachosVoiceStore["Service"]["markReceiptPending"] = Effect.fn(
+      "PromachosVoiceStore.markReceiptPending",
+    )(function* (input) {
+      const entriesJson = yield* encodeEntries(input.entries).pipe(
+        Effect.mapError(fail("markReceiptPending.encode")),
+      );
+      const updatedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+        UPDATE fork_promachos_voice_calls
+        SET
+          status = 'receipt_pending',
+          title = ${input.title},
+          ended_at = ${input.endedAt},
+          duration_seconds = ${Math.max(0, Math.floor(input.durationSeconds))},
+          end_reason = ${input.endReason},
+          after_run_ordinal = ${input.afterRunOrdinal},
+          receipt_turn_item_id = NULL,
+          entries_json = ${entriesJson},
+          voice = COALESCE(${input.voice ?? null}, voice),
+          language = COALESCE(${input.language ?? null}, language),
+          updated_at = ${updatedAt}
+        WHERE call_id = ${input.callId} AND status IN ('active', 'receipt_pending')
+      `.pipe(Effect.mapError(fail("markReceiptPending")));
+    });
+
     const finalizeCall: PromachosVoiceStore["Service"]["finalizeCall"] = Effect.fn(
       "PromachosVoiceStore.finalizeCall",
     )(function* (input) {
@@ -372,7 +413,7 @@ export const layer = Layer.effect(
           voice = COALESCE(${input.voice ?? null}, voice),
           language = COALESCE(${input.language ?? null}, language),
           updated_at = ${updatedAt}
-        WHERE call_id = ${input.callId} AND status = 'active'
+        WHERE call_id = ${input.callId} AND status IN ('active', 'receipt_pending')
         RETURNING call_id
       `.pipe(Effect.mapError(fail("finalizeCall")));
       return rows.length > 0;
@@ -427,128 +468,174 @@ export const layer = Layer.effect(
       Effect.fn("PromachosVoiceStore.listUnseenForProvider")(function* (input) {
         const nativeKey = input.nativeThreadId ?? "";
         const maxBytes = input.maxBytes ?? DEFAULT_PROMACHOS_VOICE_APP_CONTEXT_MAX_BYTES;
-        // Mirrors McpAppModelContext's /clear (freshContext) boundary CTE so finalized calls
-        // completed before a non-scheduled /clear run are never injected into newer turns.
-        const rows = yield* sql<VoiceCallRow>`
-          WITH boundary AS (
-            SELECT COALESCE(MAX(b.ordinal), 0) AS min_ordinal
-            FROM orchestration_v2_projection_runs AS b
-            WHERE b.thread_id = ${input.threadId}
-              AND json_extract(b.payload_json, '$.freshContext') = 1
-              AND b.status <> 'queued'
-              AND NOT (
-                b.status = 'cancelled'
-                AND json_extract(b.payload_json, '$.startedAt') IS NULL
-                AND json_extract(b.payload_json, '$.restartContinuationOfRunId') IS NULL
-              )
-              AND (
-                SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
-                FROM orchestration_v2_projection_turn_items AS ti
-                WHERE ti.thread_id = b.thread_id
-                  AND ti.type = 'user_message'
-                  AND (
-                    ti.run_id = b.run_id
-                    OR json_extract(ti.payload_json, '$.messageId') = json_extract(b.payload_json, '$.userMessageId')
-                  )
-                ORDER BY ti.run_id = b.run_id DESC, ti.ordinal
-                LIMIT 1
-              ) IS NULL
-          )
-          SELECT
-            c.call_id,
-            c.thread_id,
-            c.status,
-            c.title,
-            c.model,
-            c.voice,
-            c.language,
-            c.started_at,
-            c.ended_at,
-            c.duration_seconds,
-            c.end_reason,
-            c.after_run_ordinal,
-            c.receipt_turn_item_id,
-            c.entries_json,
-            c.updated_at
-          FROM fork_promachos_voice_calls AS c
-          CROSS JOIN boundary
-          WHERE c.thread_id = ${input.threadId}
-            AND c.status = 'finalized'
+        if (maxBytes <= 0) {
+          return { callIds: [], entries: [] };
+        }
+
+        // Mirrors McpAppModelContext's /clear (freshContext) boundary CTE so calls completed
+        // before a non-scheduled /clear run are never injected into newer turns.
+        const boundaryRows = yield* sql<{ readonly min_ordinal: number }>`
+          SELECT COALESCE(MAX(b.ordinal), 0) AS min_ordinal
+          FROM orchestration_v2_projection_runs AS b
+          WHERE b.thread_id = ${input.threadId}
+            AND json_extract(b.payload_json, '$.freshContext') = 1
+            AND b.status <> 'queued'
+            AND b.status <> 'rolled_back'
+            AND NOT (
+              b.status = 'cancelled'
+              AND json_extract(b.payload_json, '$.startedAt') IS NULL
+              AND json_extract(b.payload_json, '$.restartContinuationOfRunId') IS NULL
+            )
             AND (
-              boundary.min_ordinal = 0
-              OR c.after_run_ordinal >= boundary.min_ordinal
-            )
-            AND NOT EXISTS (
-              SELECT 1
-              FROM fork_promachos_voice_deliveries AS d
-              WHERE d.call_id = c.call_id
-                AND d.provider_thread_id = ${input.providerThreadId}
-                AND d.native_thread_id = ${nativeKey}
-            )
-          ORDER BY c.started_at ASC, c.call_id ASC
-        `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listUnseenForProvider")));
+              SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
+              FROM orchestration_v2_projection_turn_items AS ti
+              WHERE ti.thread_id = b.thread_id
+                AND ti.type = 'user_message'
+                AND (
+                  ti.run_id = b.run_id
+                  OR json_extract(ti.payload_json, '$.messageId') = json_extract(b.payload_json, '$.userMessageId')
+                )
+              ORDER BY ti.run_id = b.run_id DESC, ti.ordinal
+              LIMIT 1
+            ) IS NULL
+        `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listUnseenForProvider.boundary")));
+        const minOrdinal = boundaryRows[0]?.min_ordinal ?? 0;
 
-        if (rows.length === 0) {
-          return { callIds: [], entries: [] };
-        }
-
-        const decoded: Array<{
-          readonly callId: PromachosVoiceCallId;
-          readonly title: string;
-          readonly startedAt: string;
-          readonly endedAt: string;
-          readonly durationSeconds: number;
-          readonly entries: ReadonlyArray<PromachosVoiceTranscriptEntry>;
-        }> = [];
-
-        for (const row of rows) {
-          const parsed = yield* decodeEntries(row.entries_json).pipe(
-            Effect.orElseSucceed(() => [] as ReadonlyArray<PromachosVoiceTranscriptEntry>),
-          );
-          if (parsed.every((entry) => entry.text.trim().length === 0)) continue;
-          decoded.push({
-            callId: PromachosVoiceCallId.make(row.call_id),
-            title: row.title,
-            startedAt: row.started_at,
-            endedAt: row.ended_at ?? row.updated_at,
-            durationSeconds: row.duration_seconds,
-            entries: parsed,
-          });
-        }
-
-        if (decoded.length === 0) {
-          return { callIds: [], entries: [] };
-        }
-
-        // Enforce bounded byte budget, keeping the newest calls if multiple unseen calls exist.
+        // Read newest unseen calls in small keyset-paginated batches and stop as soon as the
+        // bounded byte budget is filled, avoiding full-history transcript decoding.
+        const BATCH_SIZE = 8;
+        let cursorStartedAt: string | null = null;
+        let cursorCallId: string | null = null;
         let remainingBytes = maxBytes;
         const selected: Array<{
           readonly callId: PromachosVoiceCallId;
           readonly entry: PromachosVoiceAppContextEntry;
         }> = [];
+        let budgetFull = false;
 
-        for (let i = decoded.length - 1; i >= 0; i--) {
-          const call = decoded[i]!;
-          if (remainingBytes <= 0) break;
-          const text = formatVoiceCallTranscriptForContext({
-            title: call.title,
-            startedAt: call.startedAt,
-            durationSeconds: call.durationSeconds,
-            entries: call.entries,
-            maxBytes: remainingBytes,
-          });
-          if (text.length === 0) continue;
-          const cost = byteLength(text);
-          if (cost > remainingBytes && selected.length > 0) break;
-          remainingBytes = Math.max(0, remainingBytes - cost);
-          selected.unshift({
-            callId: call.callId,
-            entry: {
-              key: voiceCallAppContextKey(call.callId),
-              text,
-              updatedAt: call.endedAt,
-            },
-          });
+        while (!budgetFull && remainingBytes > 0) {
+          const rows: ReadonlyArray<VoiceCallRow> =
+            cursorStartedAt === null || cursorCallId === null
+              ? yield* sql<VoiceCallRow>`
+                  SELECT
+                    c.call_id,
+                    c.thread_id,
+                    c.status,
+                    c.title,
+                    c.model,
+                    c.voice,
+                    c.language,
+                    c.started_at,
+                    c.ended_at,
+                    c.duration_seconds,
+                    c.end_reason,
+                    c.after_run_ordinal,
+                    c.receipt_turn_item_id,
+                    c.entries_json,
+                    c.updated_at
+                  FROM fork_promachos_voice_calls AS c
+                  WHERE c.thread_id = ${input.threadId}
+                    AND c.status IN ('finalized', 'receipt_pending')
+                    AND (${minOrdinal} = 0 OR c.after_run_ordinal >= ${minOrdinal})
+                    AND NOT EXISTS (
+                      SELECT 1
+                      FROM fork_promachos_voice_deliveries AS d
+                      WHERE d.call_id = c.call_id
+                        AND d.provider_thread_id = ${input.providerThreadId}
+                        AND d.native_thread_id = ${nativeKey}
+                    )
+                  ORDER BY c.started_at DESC, c.call_id DESC
+                  LIMIT ${BATCH_SIZE}
+                `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listUnseenForProvider")))
+              : yield* sql<VoiceCallRow>`
+                  SELECT
+                    c.call_id,
+                    c.thread_id,
+                    c.status,
+                    c.title,
+                    c.model,
+                    c.voice,
+                    c.language,
+                    c.started_at,
+                    c.ended_at,
+                    c.duration_seconds,
+                    c.end_reason,
+                    c.after_run_ordinal,
+                    c.receipt_turn_item_id,
+                    c.entries_json,
+                    c.updated_at
+                  FROM fork_promachos_voice_calls AS c
+                  WHERE c.thread_id = ${input.threadId}
+                    AND c.status IN ('finalized', 'receipt_pending')
+                    AND (${minOrdinal} = 0 OR c.after_run_ordinal >= ${minOrdinal})
+                    AND (
+                      c.started_at < ${cursorStartedAt}
+                      OR (c.started_at = ${cursorStartedAt} AND c.call_id < ${cursorCallId})
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1
+                      FROM fork_promachos_voice_deliveries AS d
+                      WHERE d.call_id = c.call_id
+                        AND d.provider_thread_id = ${input.providerThreadId}
+                        AND d.native_thread_id = ${nativeKey}
+                    )
+                  ORDER BY c.started_at DESC, c.call_id DESC
+                  LIMIT ${BATCH_SIZE}
+                `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listUnseenForProvider")));
+
+          if (rows.length === 0) break;
+
+          for (const row of rows) {
+            cursorStartedAt = row.started_at;
+            cursorCallId = row.call_id;
+            const parsed = yield* decodeEntries(row.entries_json).pipe(
+              Effect.orElseSucceed(() => [] as ReadonlyArray<PromachosVoiceTranscriptEntry>),
+            );
+            if (parsed.every((entry) => entry.text.trim().length === 0)) continue;
+
+            // Once we have at least one newer call, stop if the remaining budget cannot hold
+            // another meaningful header + utterance instead of emitting a truncated stub.
+            if (selected.length > 0 && remainingBytes < 128) {
+              budgetFull = true;
+              break;
+            }
+
+            const text = formatVoiceCallTranscriptForContext({
+              title: row.title,
+              startedAt: row.started_at,
+              durationSeconds: row.duration_seconds,
+              entries: parsed,
+              maxBytes: remainingBytes,
+            });
+            if (text.length === 0) {
+              if (selected.length > 0) {
+                budgetFull = true;
+                break;
+              }
+              continue;
+            }
+            const cost = byteLength(text);
+            if (cost > remainingBytes && selected.length > 0) {
+              budgetFull = true;
+              break;
+            }
+            remainingBytes = Math.max(0, remainingBytes - cost);
+            const callId = PromachosVoiceCallId.make(row.call_id);
+            selected.unshift({
+              callId,
+              entry: {
+                key: voiceCallAppContextKey(callId),
+                text,
+                updatedAt: row.ended_at ?? row.updated_at,
+              },
+            });
+            if (remainingBytes <= 0) {
+              budgetFull = true;
+              break;
+            }
+          }
+
+          if (rows.length < BATCH_SIZE) break;
         }
 
         return {
@@ -584,6 +671,7 @@ export const layer = Layer.effect(
     return PromachosVoiceStore.of({
       createCall,
       checkpointEntries,
+      markReceiptPending,
       finalizeCall,
       getCall,
       listUnseenForProvider,

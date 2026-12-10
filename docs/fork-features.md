@@ -4702,11 +4702,13 @@ sources and reasons.
   "newFiles": ["apps/server/src/promachos/voice/*", "packages/contracts/src/promachosVoice.ts"],
   "upstreamFiles": ["apps/server/src/sourceControl/sourceControlHostSecrets.test.ts"],
   "sharedFiles": [
+    "apps/server/src/auth/RpcAuthorization.ts",
     "apps/server/src/forkWsRpc.ts",
     "apps/server/src/http/ResourceWebSocketServer.ts",
     "apps/server/src/observability/RpcInstrumentation.ts",
     "apps/server/src/orchestration-v2/ContextHandoffService.ts",
     "apps/server/src/orchestration-v2/ProviderTurnControlService.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
     "apps/server/src/orchestration-v2/RunExecutionService.ts",
     "apps/server/src/orchestration-v2/runtimeLayer.ts",
     "apps/server/src/persistence/forkV1Backfills.ts",
