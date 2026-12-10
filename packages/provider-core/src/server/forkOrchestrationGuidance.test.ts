@@ -3,6 +3,7 @@ import { T3_CODE_TOOL_USE_INSTRUCTIONS } from "@t3tools/shared/forkToolInstructi
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_SECTIONS,
 } from "./orchestrationInstructions.ts";
@@ -27,8 +28,22 @@ describe("fork orchestration guidance", () => {
   });
 
   it("keeps each orchestration section under Codex's entry limit", () => {
-    for (const section of T3_CODE_ORCHESTRATION_SECTIONS) {
+    for (const section of [
+      ...T3_CODE_ORCHESTRATION_SECTIONS,
+      T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
+    ]) {
       expect(new TextEncoder().encode(section).length).toBeLessThan(4_000);
     }
+  });
+
+  it("documents the browser authentication order and scopes web_read login limits", () => {
+    expect(T3_CODE_BROWSER_TOOL_INSTRUCTIONS).toContain("existing CLI or API login/token");
+    expect(T3_CODE_BROWSER_TOOL_INSTRUCTIONS).toContain("preview_import_login");
+    expect(T3_CODE_BROWSER_TOOL_INSTRUCTIONS).toContain("preview_fill_credential");
+    expect(T3_CODE_BROWSER_TOOL_INSTRUCTIONS).toContain(
+      "Ask the user to sign in only when access is unavailable",
+    );
+    expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).toContain("`web_read` never runs automated login");
+    expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).toContain("`preview_fill_credential`");
   });
 });
