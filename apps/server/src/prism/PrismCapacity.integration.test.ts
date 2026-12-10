@@ -873,10 +873,24 @@ describe("Prism capacity from durable run failures", () => {
       later: {
         instanceId: limited.instanceId,
         status: "completed" as const,
+        requestedAt: "2026-10-08T10:20:00Z",
+        startedAt: "2026-10-08T10:21:00Z",
         completedAt: "2026-10-08T10:30:00Z",
         driver: "codex",
       },
       expected: limited,
+    },
+    {
+      case: "does not void the block for an overlapping run that started before the failure and completed after it",
+      later: {
+        instanceId: limited.instanceId,
+        status: "completed" as const,
+        requestedAt: "2026-10-08T09:50:00Z",
+        startedAt: "2026-10-08T09:50:00Z",
+        completedAt: "2026-10-08T10:30:00Z",
+        driver: "codex",
+      },
+      expected: spare,
     },
     {
       case: "still skips when no later run completed on that instance",
@@ -888,6 +902,8 @@ describe("Prism capacity from durable run failures", () => {
       later: {
         instanceId: limited.instanceId,
         status: "completed" as const,
+        requestedAt: "2026-10-08T09:45:00Z",
+        startedAt: "2026-10-08T09:45:00Z",
         completedAt: "2026-10-08T09:50:00Z",
         driver: "codex",
       },
@@ -898,6 +914,8 @@ describe("Prism capacity from durable run failures", () => {
       later: {
         instanceId: spare.instanceId,
         status: "completed" as const,
+        requestedAt: "2026-10-08T10:20:00Z",
+        startedAt: "2026-10-08T10:21:00Z",
         completedAt: "2026-10-08T10:30:00Z",
         driver: "codex",
       },
@@ -908,6 +926,8 @@ describe("Prism capacity from durable run failures", () => {
       later: {
         instanceId: limited.instanceId,
         status: "interrupted" as const,
+        requestedAt: "2026-10-08T10:20:00Z",
+        startedAt: "2026-10-08T10:21:00Z",
         completedAt: "2026-10-08T10:30:00Z",
         driver: "codex",
       },
@@ -918,6 +938,8 @@ describe("Prism capacity from durable run failures", () => {
       later: {
         instanceId: limited.instanceId,
         status: "completed" as const,
+        requestedAt: "2026-10-08T10:20:00Z",
+        startedAt: "2026-10-08T10:21:00Z",
         completedAt: "2026-10-08T10:30:00Z",
         driver: "claudeAgent",
       },
@@ -928,7 +950,9 @@ describe("Prism capacity from durable run failures", () => {
     return Effect.gen(function* () {
       yield* seed({ ...failure, resetAt: "2026-10-12T19:00:00Z" });
       if (later !== undefined) {
-        const at = DateTime.makeUnsafe(later.completedAt);
+        const requestedAt = DateTime.makeUnsafe(later.requestedAt);
+        const startedAt = DateTime.makeUnsafe(later.startedAt);
+        const completedAt = DateTime.makeUnsafe(later.completedAt);
         const laterProviderThreadId = ProviderThreadId.make(
           `provider-thread:later:${later.instanceId}:${later.driver}`,
         );
@@ -940,20 +964,20 @@ describe("Prism capacity from durable run failures", () => {
           modelSelection: { ...limited, instanceId: later.instanceId },
           providerThreadId: laterProviderThreadId,
           status: later.status,
-          requestedAt: at,
-          startedAt: at,
-          completedAt: at,
+          requestedAt,
+          startedAt,
+          completedAt,
         };
         yield* (yield* EventSink.EventSinkV2).commitCommand({
           commandId: CommandId.make("capacity:later-run"),
           commandType: "fixture",
           threadId: run.threadId,
-          acceptedAt: at,
+          acceptedAt: completedAt,
           events: [
             {
               id: EventId.make("capacity:later-provider-thread"),
               threadId: run.threadId,
-              occurredAt: at,
+              occurredAt: requestedAt,
               type: "provider-thread.updated",
               payload: {
                 id: laterProviderThreadId,
@@ -973,14 +997,14 @@ describe("Prism capacity from durable run failures", () => {
                 contextUsage: null,
                 nativeMetadata: null,
                 goal: null,
-                createdAt: at,
-                updatedAt: at,
+                createdAt: requestedAt,
+                updatedAt: completedAt,
               },
             },
             {
               id: EventId.make("capacity:later-run"),
               threadId: run.threadId,
-              occurredAt: at,
+              occurredAt: completedAt,
               type: "run.created",
               payload: run,
             },
@@ -989,6 +1013,32 @@ describe("Prism capacity from durable run failures", () => {
         });
       }
       assert.deepStrictEqual((yield* resolve()).modelSelection, expected);
+    }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
+  });
+
+  it.effect("uses the completed-run instance index for the later-success lookup", () => {
+    const deps = dependencies();
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const plan = (yield* sql<{ readonly detail: string }>`
+        EXPLAIN QUERY PLAN
+          SELECT 1 FROM orchestration_v2_projection_runs later
+          LEFT JOIN orchestration_v2_projection_provider_threads later_thread
+            ON later_thread.provider_thread_id = later.provider_thread_id
+          WHERE later.status = 'completed'
+            AND later.provider_instance_id = 'codex'
+            AND json_valid(later.payload_json)
+            AND julianday(COALESCE(json_extract(later.payload_json, '$.startedAt'), later.requested_at)) > julianday('2026-10-08T10:01:00Z')
+            AND julianday(COALESCE(later.completed_at, later.requested_at)) > julianday('2026-10-08T10:01:00Z')
+      `).map((row) => row.detail);
+      assert.isTrue(
+        plan.some((detail) =>
+          detail.includes(
+            "SEARCH later USING INDEX fork_prism_completed_runs_instance_started_idx (provider_instance_id=? AND <expr>>?)",
+          ),
+        ),
+        `Expected index seek on later completed runs, got: ${plan.join(" | ")}`,
+      );
     }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
   });
 });
