@@ -29,6 +29,7 @@ import {
   threadFeedCompactionLabels,
   createThreadFeedCache,
   deriveThreadFeedPresentation,
+  foldKeepWarmPings,
   messageFoldRunId,
   threadFeedEntryMatchesSource,
   type ThreadFeedCache,
@@ -142,6 +143,7 @@ it("keeps historical plan detail accessible from its paged turn item", () => {
   expect(presented.some((entry) => threadFeedEntryMatchesSource(entry, "missing-plan"))).toBe(
     false,
   );
+  expect(threadFeedEntryMatchesSource({ type: "sent-message", id: "sent-1" }, "sent-1")).toBe(true);
   expect(messageFoldRunId(entries, item.id, presented)).toBe(runId);
 });
 
@@ -2747,6 +2749,46 @@ it("caps live thought previews while preserving reasoning detail", () => {
   expect(activity.detail).toBe(text);
   expect(JSON.parse(activity.getFullDetail()!).item).toMatchObject({ text });
   expect(activity.getCopyText()).toContain(text);
+});
+
+describe("foldKeepWarmPings", () => {
+  it("folds consecutive pings and their replies into one growing line", () => {
+    const message = (id: string, role: "user" | "assistant", runId: string) =>
+      ({
+        type: "message",
+        id,
+        createdAt: "2026-11-23T10:00:00Z",
+        message: {
+          id: MessageId.make(id),
+          role,
+          text: role === "user" ? "Prompt" : "Ok",
+          attachments: [],
+          runId: RunId.make(runId),
+          streaming: false,
+          visibility: "local",
+          sourceThreadId: ThreadId.make("thread"),
+          createdAt: "2026-11-23T10:00:00Z",
+          updatedAt: "2026-11-23T10:00:00Z",
+        },
+      }) satisfies ThreadFeedEntry;
+    const ping = (n: number) => [
+      message(`keep-warm:thread:0:${n}`, "user", `ping-${n}`),
+      message(`ping-reply-${n}`, "assistant", `ping-${n}`),
+    ];
+    const rows = foldKeepWarmPings([
+      message("ask", "user", "real"),
+      ...ping(1),
+      ...ping(2),
+      message("back", "user", "return"),
+      ...ping(3),
+    ]);
+    expect(rows.map((row) => (row.type === "keep-warm" ? row.label : row.id))).toEqual([
+      "ask",
+      "Kept warm, 2 pings",
+      "back",
+      "Kept warm, 1 ping",
+    ]);
+  });
 });
 
 it("marks compacted reasoning as expandable detail-fetch and preserves checkpoint changed-file counts", () => {
