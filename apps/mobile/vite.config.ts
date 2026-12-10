@@ -63,6 +63,7 @@ const reactTests = [
   "src/features/browser/preview-stream.browser.test.ts",
   "src/features/browser/PreviewStreamWebView.test.tsx",
   "src/features/home/HomeRouteScreen.search.test.tsx",
+  "src/features/home/thread-swipe-actions.test.tsx",
   "src/features/threads/RemotePendingRequest.test.tsx",
 ];
 

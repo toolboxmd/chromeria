@@ -1799,6 +1799,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/features/layout/workspace/workspace-launch.ts",
     "apps/mobile/src/features/home/thread-swipe-actions.logic.test.ts",
     "apps/mobile/src/features/home/thread-swipe-actions.logic.ts",
+    "apps/mobile/src/features/home/thread-swipe-actions.test.tsx",
     "apps/mobile/src/features/promachos/*",
     "apps/server/src/promachos/PromachosClientCommands.test.ts",
     "apps/server/src/promachos/PromachosClientCommands.ts",

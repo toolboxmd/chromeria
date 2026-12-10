@@ -344,7 +344,6 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
   const contentRef = useRef(content);
   const [actionsFor, setActionsFor] = useState<typeof content | null>(null);
   const [openSide, setOpenSide] = useState<SwipeOpenSide>(null);
-  const prevHasSecondaryActionRef = useRef(hasSecondaryAction);
   const [isDismissing, setIsDismissing] = useState(false);
   const [collapsedInList, setCollapsedInList] = useState(false);
   const dismissing = useSharedValue(false);
@@ -533,34 +532,49 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
   const { dormant, onSwipeableWillOpen, backgroundColor, containerStyle } = props;
   const { leftAction, secondaryAction, threadTitle } = props;
   const hasLeftAction = leftAction != null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- closes the open swipeable when its exposed tray loses an action or swiping becomes disabled
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- closes the open swipeable when the exposed left tray loses its action
   useLayoutEffect(() => {
-    const prevHasSecondaryAction = prevHasSecondaryActionRef.current;
-    prevHasSecondaryActionRef.current = hasSecondaryAction;
     if (
       dismissalRef.current === null &&
-      shouldResetSwipeRowOnActionChange({
-        openSide,
-        hasLeftAction,
-        prevHasSecondaryAction,
-        hasSecondaryAction,
-        enabled: props.enabled !== false,
-      })
+      shouldResetSwipeRowOnActionChange({ openSide, hasLeftAction })
     ) {
       restoreRow();
     }
-  }, [hasLeftAction, hasSecondaryAction, openSide, props.enabled, restoreRow]);
-  const handleWillOpen = useCallback(
+  }, [hasLeftAction, openSide, restoreRow]);
+  const handleOpenStartDrag = useCallback(
     (direction: SwipeDirection) => {
       if (!dormant && !dismissalRef.current && swipeableRef.current) {
-        const side: SwipeOpenSide = direction === SwipeDirection.RIGHT ? "left" : "right";
-        if (side === "left" && !hasLeftAction) return;
         setActionsFor(content);
-        setOpenSide(side);
+        if (direction === SwipeDirection.RIGHT && hasLeftAction) {
+          setOpenSide("left");
+        } else if (direction === SwipeDirection.LEFT) {
+          setOpenSide("right");
+        }
         onSwipeableWillOpen?.(swipeableRef.current);
       }
     },
     [content, dormant, hasLeftAction, onSwipeableWillOpen],
+  );
+  const handleWillOpen = useCallback(
+    (direction: SwipeDirection) => {
+      if (dormant || dismissalRef.current || !swipeableRef.current) return;
+      if (direction === SwipeDirection.RIGHT && !hasLeftAction) {
+        restoreRow();
+        return;
+      }
+      setActionsFor(content);
+      setOpenSide(direction === SwipeDirection.RIGHT ? "left" : "right");
+      onSwipeableWillOpen?.(swipeableRef.current);
+    },
+    [content, dormant, hasLeftAction, onSwipeableWillOpen, restoreRow],
+  );
+  const handleOpen = useCallback(
+    (direction: SwipeDirection) => {
+      if (direction === SwipeDirection.RIGHT && !hasLeftAction && dismissalRef.current === null) {
+        restoreRow();
+      }
+    },
+    [hasLeftAction, restoreRow],
   );
   const handleSwipeableClose = useCallback(() => {
     if (!dismissalRef.current) {
@@ -708,8 +722,9 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
             friction={1}
             leftThreshold={ACTION_ITEM_WIDTH * 0.42}
             onSwipeableClose={handleSwipeableClose}
+            onSwipeableOpen={handleOpen}
             onSwipeableRelease={handleRelease}
-            onSwipeableOpenStartDrag={handleWillOpen}
+            onSwipeableOpenStartDrag={handleOpenStartDrag}
             onSwipeableWillOpen={handleWillOpen}
             overshootFriction={1}
             overshootLeft={false}
