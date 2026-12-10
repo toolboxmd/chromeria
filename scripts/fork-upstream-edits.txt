@@ -1060,7 +1060,12 @@ apps/mobile-nitro/src/state/newChat.test.ts
 apps/mobile-nitro/src/features/modelPicker/modelOptions.ts
 apps/mobile-nitro/src/features/modelPicker/ModelPicker.tsx
 
-# Promachos Gemini Live voice calls (#1224, #1225)
+# Promachos Gemini Live voice calls (#1224, #1225, #1226)
 apps/server/src/sourceControl/sourceControlHostSecrets.test.ts
 apps/web/src/components/settings/SecretsSettings.logic.ts
 apps/web/src/components/settings/VoiceSettingsPanel.tsx
+apps/mobile/src/App.tsx
+apps/mobile/src/features/settings/SettingsVoiceRouteScreen.tsx
+apps/mobile/src/features/voice-input/VoiceInputProvider.tsx
+apps/mobile/src/features/voice-input/useVoiceInputController.ts
+apps/mobile/src/lib/audioSession.ts

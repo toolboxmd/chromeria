@@ -13,6 +13,7 @@ import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/at
 import { pastedTextDisposition, replaceTextSelection } from "@t3tools/client-runtime/text-paste";
 import {
   AuthOrchestrationOperateScope,
+  CommandId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type EnvironmentId,
@@ -153,6 +154,13 @@ import {
   usePromachosReply,
 } from "../promachos/promachosReply";
 import { PromachosDictationBar } from "../promachos/PromachosDictationBar";
+import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
+import { uuidv4 } from "../../lib/uuid";
+import { resolvePromachosVoiceCallButtonState } from "../promachos/voice/promachosComposerVoice";
+import {
+  promachosVoiceCallController,
+  useIsPromachosVoiceCallActive,
+} from "../promachos/voice/promachosVoiceClient";
 import {
   PROMACHOS_DICTATION_AUTO_SEND_IDLE,
   PROMACHOS_DICTATION_BAR_HEIGHT_LARGE,
@@ -627,6 +635,67 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     autoSend: promachosAutoSend,
     canSendAfterDictation,
   });
+  const isPromachosVoiceCallActive = useIsPromachosVoiceCallActive();
+  const selectWorkspaceDetail = useSelectWorkspaceDetail();
+  const promachosVoiceButton = resolvePromachosVoiceCallButtonState({
+    promachos,
+    hasText: draftMessage.trim().length > 0,
+    hasAttachments: stripAttachments.length > 0,
+    showStopAction,
+    showResumeAction,
+    canOperateThread: props.canOperateThread,
+    connectionState: props.connectionState,
+    geminiCredential: props.serverConfig?.settings.cloudSpeechCredentials?.gemini,
+    isCallActive: isPromachosVoiceCallActive,
+  });
+  const promachosVoiceButtonLabel =
+    promachosVoiceButton.reason === "missing_api_key"
+      ? gt`Add a Gemini API key in Voice settings to start a voice call`
+      : promachosVoiceButton.reason === "disconnected"
+        ? gt`Connect to the environment to start a voice call`
+        : promachosVoiceButton.reason === "read_only"
+          ? gt`This connection cannot start a voice call`
+          : promachosVoiceButton.reason === "call_active"
+            ? gt`Voice call already active`
+            : gt`Start voice call`;
+  const handleStartPromachosVoiceCall = () => {
+    if (promachosVoiceButton.disabled) return;
+    const originatingDraftKey = props.isDraft ? composerDraftKey : undefined;
+    const voiceDefaults = props.serverConfig?.settings.promachosVoice;
+    void promachosVoiceCallController.startCall({
+      environmentId: props.environmentId,
+      ...(props.isDraft
+        ? {
+            materializeDraft: {
+              commandId: CommandId.make(uuidv4()),
+              projectId: props.selectedThread.projectId,
+              modelSelection: props.selectedThread.modelSelection,
+              runtimeMode: props.selectedThread.runtimeMode,
+              interactionMode: props.selectedThread.interactionMode,
+            },
+            originatingDraftKey,
+            onMaterializedThread: (materializedThreadId, draftKeyAtStart) => {
+              const live = promachosLiveStateRef.current;
+              if (
+                promachosMountedRef.current &&
+                live.screenFocused &&
+                !live.hidden &&
+                live.draftKey === draftKeyAtStart
+              ) {
+                selectWorkspaceDetail({
+                  name: "Thread",
+                  params: {
+                    environmentId: String(props.environmentId),
+                    threadId: String(materializedThreadId),
+                  },
+                });
+              }
+            },
+          }
+        : { threadId: props.selectedThread.id }),
+      ...(voiceDefaults !== undefined ? { defaults: voiceDefaults } : {}),
+    });
+  };
   const promachosBarHeight = usesLargeControls
     ? PROMACHOS_DICTATION_BAR_HEIGHT_LARGE
     : PROMACHOS_DICTATION_BAR_HEIGHT_REGULAR;
@@ -1479,7 +1548,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   size={usesLargeControls ? "large" : "regular"}
                   state={voiceInput.state}
                   isAvailable={voiceInput.isAvailable}
-                  disabled={isSubmissionLocked}
+                  disabled={isSubmissionLocked || voiceInput.isBlockedByVoiceCall}
                   onStart={voiceInput.start}
                   onCancel={voiceInput.cancel}
                 />
@@ -1499,6 +1568,15 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     icon="play"
                     disabled={!props.canOperateThread || resumingQueue}
                     onPress={() => void handleResumeQueue()}
+                  />
+                ) : promachosVoiceButton.visible ? (
+                  <ComposerActionButton
+                    size={usesLargeControls ? "large" : "regular"}
+                    accessibilityLabel={promachosVoiceButtonLabel}
+                    icon="speaker.wave.2"
+                    variant="neutral"
+                    disabled={promachosVoiceButton.disabled}
+                    onPress={handleStartPromachosVoiceCall}
                   />
                 ) : (
                   <SendActionButton

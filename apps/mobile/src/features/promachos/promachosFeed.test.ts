@@ -16,6 +16,8 @@ import {
 import {
   PROMACHOS_STATUS_ROW_ID,
   PROMACHOS_TYPING_ROW_ID,
+  PROMACHOS_VOICE_RECEIPT_ROW_PREFIX,
+  getPromachosVoiceCallReceipt,
   promachosFeedRows,
   promachosRunIds,
   promachosWorkGroupIds,
@@ -397,5 +399,42 @@ describe("promachosFeedRows", () => {
           entry.activities.some((item) => item.projectedItem.item.id === interruptItem.id),
       ),
     ).toBe(true);
+  });
+
+  it("emits a clickable voice receipt row for system_notice items carrying voiceCallReceipt", () => {
+    const receipt = {
+      callId: "call-123",
+      title: "Morning sync",
+      durationSeconds: 135,
+      startedAt: "2026-12-10T06:00:00.000Z",
+      endedAt: "2026-12-10T06:02:15.000Z",
+      entryCount: 4,
+    };
+    const rows = promachosFeedRows([
+      row({
+        type: "activity-group",
+        id: "voice-group",
+        activities: [
+          {
+            id: "voice-notice-1",
+            summary: "Voice chat · 02:15",
+            projectedItem: {
+              item: {
+                type: "system_notice",
+                level: "info",
+                message: "Voice chat · 02:15",
+                voiceCallReceipt: receipt,
+              },
+            },
+          },
+        ],
+      }),
+    ]);
+
+    const receiptRow = rows.find((entry) =>
+      entry.id.startsWith(PROMACHOS_VOICE_RECEIPT_ROW_PREFIX),
+    );
+    expect(receiptRow).toBeDefined();
+    expect(getPromachosVoiceCallReceipt(receiptRow!)).toEqual(receipt);
   });
 });

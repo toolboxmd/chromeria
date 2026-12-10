@@ -1,4 +1,4 @@
-import type { RunId } from "@t3tools/contracts";
+import type { OrchestrationV2TurnItem, RunId, VoiceCallReceipt } from "@t3tools/contracts";
 import {
   promachosNoticeForTurnItem,
   promachosStartsTimeGroup,
@@ -17,6 +17,21 @@ export const PROMACHOS_TYPING_ROW_ID = "promachos-typing";
 /** Centered gray lines: a time between groups, or something that happened without a message. */
 export const PROMACHOS_TIME_ROW_PREFIX = "promachos-time:";
 export const PROMACHOS_NOTICE_ROW_PREFIX = "promachos-notice:";
+export const PROMACHOS_VOICE_RECEIPT_ROW_PREFIX = "promachos-voice-receipt:";
+
+const voiceCallReceiptByEntry = new WeakMap<ThreadFeedEntry, VoiceCallReceipt>();
+
+export function getPromachosVoiceCallReceipt(entry: ThreadFeedEntry): VoiceCallReceipt | undefined {
+  return voiceCallReceiptByEntry.get(entry);
+}
+
+export function promachosVoiceReceiptForTurnItem(
+  item: OrchestrationV2TurnItem,
+): VoiceCallReceipt | null {
+  return item.type === "system_notice" && item.voiceCallReceipt !== undefined
+    ? item.voiceCallReceipt
+    : null;
+}
 
 type StatusRow = Extract<ThreadFeedEntry, { readonly type: "thinking" }>;
 
@@ -70,6 +85,11 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
         if (live !== undefined) status = statusRow(row, live.summary, status);
         if (row.activities.length === 1) {
           const only = row.activities[0]!;
+          const voiceReceipt = promachosVoiceReceiptForTurnItem(only.projectedItem.item);
+          if (voiceReceipt !== null) {
+            push(voiceReceiptRow(row, only.id, voiceReceipt));
+            break;
+          }
           const disposition = promachosTurnItemDisposition(only.projectedItem.item);
           if (disposition === "keep") {
             push(row);
@@ -98,6 +118,12 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
           keptBatch = [];
         };
         for (const activity of row.activities) {
+          const voiceReceipt = promachosVoiceReceiptForTurnItem(activity.projectedItem.item);
+          if (voiceReceipt !== null) {
+            flushKept();
+            push(voiceReceiptRow(row, activity.id, voiceReceipt));
+            continue;
+          }
           const disposition = promachosTurnItemDisposition(activity.projectedItem.item);
           if (disposition === "keep") {
             if (isStandaloneCardActivity(activity)) {
@@ -175,7 +201,9 @@ export function promachosWorkGroupIds(feed: ReadonlyArray<ThreadFeedEntry>): Rea
     if (
       entry.type === "activity-group" &&
       entry.activities.some(
-        (activity) => promachosTurnItemDisposition(activity.projectedItem.item) !== "hide",
+        (activity) =>
+          promachosVoiceReceiptForTurnItem(activity.projectedItem.item) !== null ||
+          promachosTurnItemDisposition(activity.projectedItem.item) !== "hide",
       )
     ) {
       for (const activity of entry.activities) {
@@ -202,4 +230,10 @@ function lineRow(
     ...(label === undefined ? {} : { label }),
     ...(promachosNotice === undefined ? {} : { promachosNotice }),
   };
+}
+
+function voiceReceiptRow(row: ThreadFeedEntry, key: string, receipt: VoiceCallReceipt): StatusRow {
+  const entry = lineRow(row, PROMACHOS_VOICE_RECEIPT_ROW_PREFIX, receipt.title, key);
+  voiceCallReceiptByEntry.set(entry, receipt);
+  return entry;
 }
