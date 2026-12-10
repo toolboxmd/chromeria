@@ -1797,6 +1797,9 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/modules/t3-native-controls/android/src/main/res/drawable/t3_promachos.xml",
     "apps/mobile/src/features/layout/workspace/workspace-launch.test.ts",
     "apps/mobile/src/features/layout/workspace/workspace-launch.ts",
+    "apps/mobile/src/features/home/thread-swipe-actions.logic.test.ts",
+    "apps/mobile/src/features/home/thread-swipe-actions.logic.ts",
+    "apps/mobile/src/features/home/thread-swipe-actions.test.tsx",
     "apps/mobile/src/features/promachos/*",
     "apps/server/src/promachos/PromachosClientCommands.test.ts",
     "apps/server/src/promachos/PromachosClientCommands.ts",
@@ -1838,6 +1841,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
   "upstreamFiles": [
     "packages/client-runtime/src/work-log/threadFeed.ts",
     "apps/mobile/src/components/ui/Button.android.tsx",
+    "apps/mobile/src/features/home/thread-swipe-actions.tsx",
     "apps/mobile/src/features/threads/UsageLimitRecoveryCard.tsx",
     "apps/server/src/auth/RpcAuthorization.test.ts",
     "apps/web/src/components/AppSidebarLayout.tsx",

@@ -196,6 +196,7 @@ apps/web/src/components/chat/MessagesTimeline.logic.ts
 
 # Promachos mode (#175)
 apps/mobile/src/components/ui/Button.android.tsx
+apps/mobile/src/features/home/thread-swipe-actions.tsx
 apps/mobile/src/features/threads/UsageLimitRecoveryCard.tsx
 apps/server/src/auth/RpcAuthorization.test.ts
 apps/web/src/components/AppSidebarLayout.tsx
