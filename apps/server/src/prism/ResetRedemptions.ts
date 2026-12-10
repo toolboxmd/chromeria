@@ -70,7 +70,8 @@ export function limitRestarted(
 
 /**
  * Unexpired usage-limit failures that still block their instance: each failed run's latest root
- * error, by the executing run's instance, minus those a confirmed reset voided.
+ * error, by the executing run's instance, minus those voided by a confirmed reset or a later
+ * completed run on that instance.
  */
 export const blockingUsageLimitFailures = Effect.fn("ResetRedemptions.blockingFailures")(function* (
   now: DateTime.DateTime,
@@ -101,6 +102,15 @@ export const blockingUsageLimitFailures = Effect.fn("ResetRedemptions.blockingFa
           WHERE voided.turn_item_id = item.turn_item_id
             AND voided.provider_instance_id = r.provider_instance_id
             AND voided.driver IS thread.driver
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs later
+          LEFT JOIN orchestration_v2_projection_provider_threads later_thread
+            ON later_thread.provider_thread_id = later.provider_thread_id
+          WHERE later.status = 'completed'
+            AND later.provider_instance_id = r.provider_instance_id
+            AND (thread.driver IS NULL OR later_thread.driver IS NULL OR later_thread.driver = thread.driver)
+            AND julianday(COALESCE(later.completed_at, later.requested_at)) > julianday(item.updated_at)
         )
     `;
 });

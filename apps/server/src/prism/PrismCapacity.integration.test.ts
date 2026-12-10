@@ -866,4 +866,129 @@ describe("Prism capacity from durable run failures", () => {
       assert.strictEqual((yield* Effect.flip(resolve())).code, "provider_unavailable");
     }).pipe(Effect.provide(withRedemptions(deps)));
   });
+
+  it.effect.each([
+    {
+      case: "voids a far-reset usage block once a later run on the same instance completes",
+      later: {
+        instanceId: limited.instanceId,
+        status: "completed" as const,
+        completedAt: "2026-10-08T10:30:00Z",
+        driver: "codex",
+      },
+      expected: limited,
+    },
+    {
+      case: "still skips when no later run completed on that instance",
+      later: undefined,
+      expected: spare,
+    },
+    {
+      case: "does not void the block for an earlier completed run",
+      later: {
+        instanceId: limited.instanceId,
+        status: "completed" as const,
+        completedAt: "2026-10-08T09:50:00Z",
+        driver: "codex",
+      },
+      expected: spare,
+    },
+    {
+      case: "does not void the block for a later completed run on another instance",
+      later: {
+        instanceId: spare.instanceId,
+        status: "completed" as const,
+        completedAt: "2026-10-08T10:30:00Z",
+        driver: "codex",
+      },
+      expected: spare,
+    },
+    {
+      case: "does not void the block for a later non-completed run on the same instance",
+      later: {
+        instanceId: limited.instanceId,
+        status: "interrupted" as const,
+        completedAt: "2026-10-08T10:30:00Z",
+        driver: "codex",
+      },
+      expected: spare,
+    },
+    {
+      case: "does not void the block for a later completed run under another driver",
+      later: {
+        instanceId: limited.instanceId,
+        status: "completed" as const,
+        completedAt: "2026-10-08T10:30:00Z",
+        driver: "claudeAgent",
+      },
+      expected: spare,
+    },
+  ])("$case", ({ later, expected }) => {
+    const deps = dependencies();
+    return Effect.gen(function* () {
+      yield* seed({ ...failure, resetAt: "2026-10-12T19:00:00Z" });
+      if (later !== undefined) {
+        const at = DateTime.makeUnsafe(later.completedAt);
+        const laterProviderThreadId = ProviderThreadId.make(
+          `provider-thread:later:${later.instanceId}:${later.driver}`,
+        );
+        const run = {
+          ...recoveryRun,
+          id: RunId.make("run:later"),
+          ordinal: 2,
+          providerInstanceId: later.instanceId,
+          modelSelection: { ...limited, instanceId: later.instanceId },
+          providerThreadId: laterProviderThreadId,
+          status: later.status,
+          requestedAt: at,
+          startedAt: at,
+          completedAt: at,
+        };
+        yield* (yield* EventSink.EventSinkV2).commitCommand({
+          commandId: CommandId.make("capacity:later-run"),
+          commandType: "fixture",
+          threadId: run.threadId,
+          acceptedAt: at,
+          events: [
+            {
+              id: EventId.make("capacity:later-provider-thread"),
+              threadId: run.threadId,
+              occurredAt: at,
+              type: "provider-thread.updated",
+              payload: {
+                id: laterProviderThreadId,
+                driver: ProviderDriverKind.make(later.driver),
+                providerInstanceId: later.instanceId,
+                providerSessionId: null,
+                appThreadId: run.threadId,
+                ownerNodeId: null,
+                nativeThreadRef: null,
+                nativeConversationHeadRef: null,
+                status: "idle",
+                firstRunOrdinal: 2,
+                lastRunOrdinal: 2,
+                handoffIds: [],
+                forkedFrom: null,
+                pendingBackgroundTasks: [],
+                contextUsage: null,
+                nativeMetadata: null,
+                goal: null,
+                createdAt: at,
+                updatedAt: at,
+              },
+            },
+            {
+              id: EventId.make("capacity:later-run"),
+              threadId: run.threadId,
+              occurredAt: at,
+              type: "run.created",
+              payload: run,
+            },
+          ],
+          effects: [],
+        });
+      }
+      assert.deepStrictEqual((yield* resolve()).modelSelection, expected);
+    }).pipe(Effect.provide(Layer.mergeAll(deps, Prism.layer.pipe(Layer.provide(deps)))));
+  });
 });
