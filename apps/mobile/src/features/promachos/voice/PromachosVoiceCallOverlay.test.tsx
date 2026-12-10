@@ -86,12 +86,16 @@ vi.mock("react-native", () => {
       children,
       onPress,
       accessibilityLabel,
+      accessibilityValue,
+      accessibilityLiveRegion,
       testID,
       className,
     }: {
       children?: ReactNode;
       onPress?: () => void;
       accessibilityLabel?: string;
+      accessibilityValue?: { readonly text?: string };
+      accessibilityLiveRegion?: string;
       testID?: string;
       className?: string;
     }) => (
@@ -99,6 +103,8 @@ vi.mock("react-native", () => {
         type="button"
         data-testid={testID}
         data-classname={className}
+        data-accessibility-value-text={accessibilityValue?.text}
+        data-accessibility-live-region={accessibilityLiveRegion}
         aria-label={accessibilityLabel}
         onClick={onPress}
       >
@@ -393,7 +399,8 @@ describe("PromachosVoiceCallOverlay", () => {
   });
 
   it("renders the floating island inside GlassSurface using useBarInset clearance and expands from the status row", async () => {
-    mocks.snapshot = { ...mocks.snapshot, viewMode: "island" };
+    using _now = vi.spyOn(Date, "now").mockReturnValue(12_000);
+    mocks.snapshot = { ...mocks.snapshot, viewMode: "island", startedAtMs: 1_000 };
     await renderOverlay();
 
     const island = container.querySelector<HTMLElement>('[data-testid="voice-call-island"]');
@@ -405,10 +412,14 @@ describe("PromachosVoiceCallOverlay", () => {
     expect(container.querySelector('[data-symbol="waveform"]')).not.toBeNull();
     expect(container.querySelector('[data-symbol="speaker.wave.2"]')).toBeNull();
 
-    // Row 2 carries the status/timer cleanly separated from the waveform row and expands on press.
+    // Row 2 carries the status/timer cleanly separated from the waveform row, exposes live phase
+    // and duration to screen readers via accessibilityValue without a live region, and expands on press.
     const statusRow = container.querySelector<HTMLButtonElement>(
       '[data-testid="voice-call-island-status"]',
     );
+    expect(statusRow?.getAttribute("aria-label")).toBe("Expand voice call");
+    expect(statusRow?.getAttribute("data-accessibility-value-text")).toBe("Listening, 00:11");
+    expect(statusRow?.getAttribute("data-accessibility-live-region")).toBeNull();
     expect(statusRow?.textContent).toContain("Promachos");
     expect(statusRow?.textContent).toContain("Listening");
     await act(async () => {

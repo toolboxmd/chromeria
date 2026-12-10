@@ -439,6 +439,10 @@ export function PromachosVoiceCallOverlay() {
   }
 
   // Floating voice-call-island mounted over root navigation (keeps underlying chat scrollable & typeable).
+  const durationLabel = formatVoiceCallDuration(elapsedSeconds);
+  const islandStatusAccessibilityValue = {
+    text: gt`${{ phase: phaseLabel }}, ${{ duration: durationLabel }}`,
+  };
   return (
     <View
       pointerEvents="box-none"
@@ -457,6 +461,7 @@ export function PromachosVoiceCallOverlay() {
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={gt`Expand voice call`}
+              accessibilityValue={islandStatusAccessibilityValue}
               onPress={expandToFullscreen}
               className="min-w-0 flex-1 flex-row items-center gap-3 active:opacity-80"
             >
@@ -536,6 +541,7 @@ export function PromachosVoiceCallOverlay() {
             testID="voice-call-island-status"
             accessibilityRole="button"
             accessibilityLabel={gt`Expand voice call`}
+            accessibilityValue={islandStatusAccessibilityValue}
             onPress={expandToFullscreen}
             className="mt-2 items-center gap-1.5 pt-0.5 active:opacity-80"
           >
@@ -554,7 +560,7 @@ export function PromachosVoiceCallOverlay() {
                 ·
               </Text>
               <Text className="shrink-0 font-mono text-xs text-foreground-tertiary">
-                {formatVoiceCallDuration(elapsedSeconds)}
+                {durationLabel}
               </Text>
             </View>
             <View className="h-1 w-10 rounded-full bg-foreground/25" />
