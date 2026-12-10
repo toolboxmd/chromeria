@@ -480,7 +480,11 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const sshHubPids = new WeakMap<DeviceHost.DeviceHostReady, number>();
   const pendingMirrorRetries = new Map<
     string,
-    { readonly hostId: DeviceHostId; readonly deviceId: DeviceId }
+    {
+      readonly hostId: DeviceHostId;
+      readonly deviceId: DeviceId;
+      readonly host: DeviceHost.DeviceHost["Service"];
+    }
   >();
   const inFlightAgentOpensByThread = new Map<ThreadId, number>();
   const trackAgentOpen = <A, E, R>(
@@ -567,7 +571,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         const boundSession = boundLauncherSessions.get(name);
         return boundSession === undefined || state.sessions.includes(boundSession);
       };
-      const retired = [...boundLaunchers].filter(([session]) => !isLauncherLive(session));
+      // Compute `live` before clearing retired `boundLauncherSessions` entries so a replaced
+      // agent session's launcher directory is pruned even when a user reopened the same device.
+      const live = new Set([...liveNames].filter((name) => isLauncherLive(name)));
+      const retired = [...boundLaunchers].filter(([session]) => !live.has(session));
       for (const [session] of retired) {
         boundLaunchers.delete(session);
         boundLauncherSessions.delete(session);
@@ -579,7 +586,6 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           concurrency: "unbounded",
           discard: true,
         });
-      const live = new Set([...liveNames].filter((name) => isLauncherLive(name)));
       yield* launchers.prune(live);
     }),
   );
@@ -1603,6 +1609,11 @@ try {
         pendingMirrorRetries.delete(key);
         continue;
       }
+      const host = hosts.get(candidate.hostId);
+      if (!host) {
+        pendingMirrorRetries.delete(key);
+        continue;
+      }
       const { result, verified } = yield* stopMirrorForHostDevice(
         candidate.hostId,
         candidate.deviceId,
@@ -1610,7 +1621,11 @@ try {
       if (verified) {
         pendingMirrorRetries.delete(key);
       } else {
-        pendingMirrorRetries.set(key, { hostId: candidate.hostId, deviceId: candidate.deviceId });
+        pendingMirrorRetries.set(key, {
+          hostId: candidate.hostId,
+          deviceId: candidate.deviceId,
+          host,
+        });
       }
       if (result !== undefined) results.push(result);
     }
@@ -1634,6 +1649,10 @@ try {
             if (entries.length === 0) return [];
             const stopped: Array<DeviceMirrorStopResult> = [];
             for (const [key, entry] of entries) {
+              if (hosts.get(entry.hostId) !== entry.host) {
+                pendingMirrorRetries.delete(key);
+                continue;
+              }
               if (
                 state.sessions.some(
                   (session) =>
@@ -1747,6 +1766,11 @@ try {
         }
         yield* Effect.forEach(ending, retireCommandSession, { discard: true });
         if (input.shutdown) yield* releaseLaunchers(ending);
+        const shutdownTargets: Array<{
+          readonly session: DeviceSession;
+          readonly ready: DeviceReadiness;
+          readonly key: string;
+        }> = [];
         if (input.shutdown) {
           const shutDownKeys = new Set<string>();
           for (const session of closing) {
@@ -1759,13 +1783,10 @@ try {
                 hostId: session.hostId,
                 reason: "Device host is not running. Reconnect before retrying close.",
               });
-            yield* shutdownDevice(ready, session.deviceId, session.platform);
+            shutdownTargets.push({ session, ready, key });
           }
         }
-        const next = yield* publish((current) => ({
-          ...current,
-          sessions: current.sessions.filter((session) => !ending.includes(session)),
-        }));
+        const remainingSessions = state.sessions.filter((session) => !ending.includes(session));
         const mirrorCandidates: Array<{
           readonly hostId: DeviceHostId;
           readonly deviceId: DeviceId;
@@ -1793,7 +1814,17 @@ try {
             }
           }
         }
-        const stoppedMirrors = yield* stopUnusedAndroidMirrors(mirrorCandidates, next.sessions);
+        // Stop mirrors before shutdown (while the device is online) and before publish so any
+        // queued retry is already visible to the lifecycle reactor's state subscription.
+        const stoppedMirrors = yield* stopUnusedAndroidMirrors(mirrorCandidates, remainingSessions);
+        for (const target of shutdownTargets) {
+          yield* shutdownDevice(target.ready, target.session.deviceId, target.session.platform);
+          pendingMirrorRetries.delete(target.key);
+        }
+        yield* publish((current) => ({
+          ...current,
+          sessions: current.sessions.filter((session) => !ending.includes(session)),
+        }));
         return {
           closing,
           result: {
@@ -1946,6 +1977,7 @@ try {
       }));
       const ready = yield* readiness(host.id);
       yield* shutdownDevice(ready, input.deviceId, input.platform);
+      pendingMirrorRetries.delete(`${host.id}\u0000${input.deviceId}`);
       yield* refreshAfterShutdown(ready);
     },
     commandLock.withPermit,
@@ -2049,16 +2081,16 @@ try {
           );
           yield* ready.releaseAgentSession(name, claim.deviceId);
         }
-        const next = yield* publish((current) => ({
-          ...current,
-          sessions: current.sessions.filter((session) => session !== claim),
-        }));
         if (claim.platform === "android") {
           yield* stopUnusedAndroidMirrors(
             [{ hostId: claim.hostId, deviceId: claim.deviceId }],
-            next.sessions,
+            state.sessions.filter((session) => session !== claim),
           );
         }
+        yield* publish((current) => ({
+          ...current,
+          sessions: current.sessions.filter((session) => session !== claim),
+        }));
         return true;
       }),
     );
@@ -2767,16 +2799,21 @@ try {
                   }
                   if (command.type === "close") {
                     yield* forgetCommandSession(session);
-                    const next = yield* publish((current) => ({
-                      ...current,
-                      sessions: current.sessions.filter((candidate) => candidate !== session),
-                    }));
-                    if (session.platform === "android") {
-                      yield* stopUnusedAndroidMirrors(
-                        [{ hostId: session.hostId, deviceId: session.deviceId }],
-                        next.sessions,
-                      );
-                    }
+                    yield* lifecycleLock.withPermit(
+                      Effect.gen(function* () {
+                        const { state } = yield* SynchronizedRef.get(stateRef);
+                        if (session.platform === "android") {
+                          yield* stopUnusedAndroidMirrors(
+                            [{ hostId: session.hostId, deviceId: session.deviceId }],
+                            state.sessions.filter((candidate) => candidate !== session),
+                          );
+                        }
+                        yield* publish((current) => ({
+                          ...current,
+                          sessions: current.sessions.filter((candidate) => candidate !== session),
+                        }));
+                      }),
+                    );
                     return { type: "closed" as const, target: input.target };
                   }
                   if (command.type === "snapshot" && result !== undefined && "nodes" in result) {
@@ -3050,6 +3087,11 @@ try {
       }
       for (const id of discoveryDetails.keys()) {
         if (!unchanged(id)) discoveryDetails.delete(id);
+      }
+      for (const [key, entry] of pendingMirrorRetries) {
+        if (!unchanged(entry.hostId) || hosts.get(entry.hostId) !== entry.host) {
+          pendingMirrorRetries.delete(key);
+        }
       }
       yield* Effect.forEach(
         [...commandOwners.keys()].filter((session) => !unchanged(session.hostId)),

@@ -13,6 +13,7 @@ import {
 } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
@@ -95,6 +96,8 @@ const makeHarness = Effect.fn("makeHarness")(function* (
     readonly hostId?: DeviceHostId;
     readonly hostKind?: "local" | "ssh";
     readonly isConnected?: () => boolean;
+    readonly failPs?: () => boolean;
+    readonly onMirrorStopped?: () => void;
   },
 ) {
   const hostId = options?.hostId ?? LOCAL_DEVICE_HOST_ID;
@@ -125,6 +128,9 @@ const makeHarness = Effect.fn("makeHarness")(function* (
   const run: DeviceHost.DeviceHostReady["run"] = (command, args) =>
     Effect.sync(() => {
       if (command === "ps") {
+        if (options?.failPs?.() === true) {
+          return { code: 1, stdout: "", stderr: "transient ps failure" };
+        }
         const lines = [...hostProcesses.entries()].map(
           ([pid, cmd]) => `${String(pid).padStart(5)} ${cmd}`,
         );
@@ -133,6 +139,9 @@ const makeHarness = Effect.fn("makeHarness")(function* (
       if (command === "kill") {
         for (const pid of args.filter((arg) => /^\d+$/.test(arg)).map(Number)) {
           hostProcesses.delete(pid);
+        }
+        if (hostProcesses.size === 0 && deviceProcesses.size === 0) {
+          options?.onMirrorStopped?.();
         }
         return { code: 0, stdout: "", stderr: "" };
       }
@@ -143,6 +152,9 @@ const makeHarness = Effect.fn("makeHarness")(function* (
             .filter((arg) => /^\d+$/.test(arg))
             .map(Number)) {
             deviceProcesses.delete(pid);
+          }
+          if (hostProcesses.size === 0 && deviceProcesses.size === 0) {
+            options?.onMirrorStopped?.();
           }
           return { code: 0, stdout: "", stderr: "" };
         }
@@ -465,6 +477,56 @@ describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
 
           expect(latest.sessions).toEqual([]);
           expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
+          expect(hostProcesses.size).toBe(0);
+          expect(deviceProcesses.size).toBe(0);
+        }),
+      ),
+  );
+
+  it.effect(
+    "retries an explicit device_close mirror failure on a quiet host via the close publication",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const threadA = ThreadId.make("thread-quiet-host-retry");
+          const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+            [threadA, McpToolAccessTestkit.liveThreadShell(threadA)],
+          ]);
+          let psAttempts = 0;
+          const mirrorStopped = yield* Deferred.make<void>();
+          const { devices, reactor, hostProcesses, deviceProcesses } = yield* makeHarness(shells, {
+            failPs: () => {
+              psAttempts++;
+              return psAttempts === 1;
+            },
+            onMirrorStopped: () => {
+              Deferred.doneUnsafe(mirrorStopped, Effect.void);
+            },
+          });
+
+          yield* reactor.start();
+          yield* devices.open(
+            {
+              threadId: threadA,
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: TV_SERIAL,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          );
+
+          // First ps call fails inside close(), queuing a pending retry before publish() emits.
+          const closed = yield* devices.close({
+            threadId: threadA,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+          });
+          expect(closed.closedSessions).toHaveLength(1);
+          expect(closed.stoppedMirrors).toEqual([]);
+
+          // Without any further host event, the reactor receives close()'s publication and retries.
+          yield* Deferred.await(mirrorStopped);
+          yield* devices.close({ threadId: ThreadId.make("thread-drain-quiet-retry") });
           expect(hostProcesses.size).toBe(0);
           expect(deviceProcesses.size).toBe(0);
         }),

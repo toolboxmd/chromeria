@@ -27,25 +27,31 @@ export interface ScrcpyProcessInfo {
   readonly scid?: string;
 }
 
-export interface AndroidMirrorStopSummary {
+interface AndroidMirrorStopSummary {
   readonly hostPids: ReadonlyArray<number>;
   readonly devicePids: ReadonlyArray<number>;
   readonly verified: boolean;
 }
 
-export interface HostMirrorFilterOptions {
+interface HostMirrorFilterOptions {
   readonly ownerHubPid?: number;
   readonly ownerHubPort?: number;
 }
 
-export interface StopAndroidMirrorOptions extends HostMirrorFilterOptions {
+interface StopAndroidMirrorOptions extends HostMirrorFilterOptions {
   readonly hostPlatform?: NodeJS.Platform;
 }
 
-export interface HostProcessInspection {
+interface HostProcessInspection {
   readonly owned: ReadonlyArray<ScrcpyProcessInfo>;
   readonly excludedScids: ReadonlySet<string>;
   readonly hasUnresolvedLiveHubs: boolean;
+}
+
+interface DeviceProcessFilterOptions {
+  readonly allowedHostScids?: ReadonlySet<string>;
+  readonly allowedForwardScids?: ReadonlySet<string>;
+  readonly excludedScids?: ReadonlySet<string>;
 }
 
 type HostListResult =
@@ -54,6 +60,10 @@ type HostListResult =
 
 type DeviceListResult =
   | { readonly ok: true; readonly processes: ReadonlyArray<ScrcpyProcessInfo> }
+  | { readonly ok: false };
+
+type ForwardListResult =
+  | { readonly ok: true; readonly scids: ReadonlySet<string>; readonly raw: string }
   | { readonly ok: false };
 
 const extractScid = (tokens: ReadonlyArray<string>): string | undefined => {
@@ -151,12 +161,13 @@ const parsePsLines = (psOutput: string): ReadonlyArray<ParsedPsEntry> => {
  * com.genymobile.scrcpy.Server` processes, excluding mirrors owned by another live
  * `expo-device-hub` environment on the same host.
  */
-export const inspectHostScrcpyProcesses = (
+const inspectHostScrcpyProcesses = (
   psOutput: string,
   serial: string,
   options?: HostMirrorFilterOptions,
 ): HostProcessInspection => {
   const entries = parsePsLines(psOutput);
+  const allListedPids = new Set<number>(entries.map((entry) => entry.pid));
   const liveHubs = new Map<number, number | undefined>();
   for (const entry of entries) {
     const tokens = entry.command.split(/\s+/);
@@ -198,7 +209,12 @@ export const inspectHostScrcpyProcesses = (
 
     if (entry.ppid !== undefined) {
       if (resolvedOwnerHubPid !== undefined) {
-        if (entry.ppid !== resolvedOwnerHubPid && entry.ppid !== 1) {
+        // On Windows, exiting parents do not reparent children to PID 1; treat a dead parent PID
+        // absent from the live process snapshot as an orphaned mirror rather than another live hub.
+        if (
+          entry.ppid !== resolvedOwnerHubPid &&
+          (liveHubs.has(entry.ppid) || (entry.ppid !== 1 && allListedPids.has(entry.ppid)))
+        ) {
           excludedScids.add(scid);
           continue;
         }
@@ -227,15 +243,18 @@ export const parseHostScrcpyProcesses = (
 ): ReadonlyArray<ScrcpyProcessInfo> => inspectHostScrcpyProcesses(psOutput, serial, options).owned;
 
 /**
- * Parses `<pid> [CLASSPATH=/data/local/tmp/serve-emu-scrcpy-<scid>.jar] <cmdline>` lines for
- * hub-owned on-device `app_process ... com.genymobile.scrcpy.Server` processes, skipping any
- * `scid` owned by another live environment on the host.
+ * Parses on-device `app_process ... com.genymobile.scrcpy.Server` lines; when host evidence is
+ * supplied, matches only scids tied to this host's `adb` process or `adb forward` table.
  */
 export const parseDeviceScrcpyProcesses = (
   output: string,
-  allowedScids?: ReadonlySet<string>,
-  excludedScids?: ReadonlySet<string>,
+  options?: DeviceProcessFilterOptions,
 ): ReadonlyArray<ScrcpyProcessInfo> => {
+  const allowedHostScids = options?.allowedHostScids;
+  const allowedForwardScids = options?.allowedForwardScids;
+  const excludedScids = options?.excludedScids;
+  const restrictToHostEvidence =
+    allowedHostScids !== undefined || allowedForwardScids !== undefined;
   const results: Array<ScrcpyProcessInfo> = [];
   for (const line of output.split(/\r?\n/)) {
     const match = /^\s*(\d+)\s+(.+)$/.exec(line);
@@ -252,14 +271,37 @@ export const parseDeviceScrcpyProcesses = (
     const argScid = extractScid(cmdTokens);
     const ownedByClasspath =
       jarScid !== undefined && (argScid === undefined || argScid === jarScid);
-    const ownedByScid =
-      allowedScids !== undefined && argScid !== undefined && allowedScids.has(argScid);
-    if (!ownedByClasspath && !ownedByScid) continue;
     const scid = argScid ?? jarScid;
     if (scid !== undefined && excludedScids?.has(scid)) continue;
+    const ownedByHost =
+      allowedHostScids !== undefined && argScid !== undefined && allowedHostScids.has(argScid);
+    const ownedByHostForward =
+      ownedByClasspath &&
+      allowedForwardScids !== undefined &&
+      scid !== undefined &&
+      allowedForwardScids.has(scid);
+    if (restrictToHostEvidence) {
+      if (!ownedByHost && !ownedByHostForward) continue;
+    } else if (!ownedByClasspath) {
+      continue;
+    }
     results.push(scid === undefined ? { pid } : { pid, scid });
   }
   return results;
+};
+
+const parseScrcpyForwardScids = (
+  forwardListOutput: string,
+  serial: string,
+): ReadonlySet<string> => {
+  const scids = new Set<string>();
+  for (const line of forwardListOutput.split(/\r?\n/)) {
+    const match = FORWARD_LINE.exec(line.trim());
+    if (!match) continue;
+    if (match[1] !== serial) continue;
+    scids.add(match[3]!.toLowerCase());
+  }
+  return scids;
 };
 
 /** Parses `adb forward --list` lines matching `serial` and any observed hub-owned `scid`s. */
@@ -333,8 +375,22 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
           timeoutMs: COMMAND_TIMEOUT_MS,
         });
 
+  const listForwards = (): Effect.Effect<ForwardListResult> =>
+    run("adb", ["-s", serial, "forward", "--list"], { timeoutMs: COMMAND_TIMEOUT_MS }).pipe(
+      Effect.map((result): ForwardListResult =>
+        result.code === 0
+          ? {
+              ok: true,
+              scids: parseScrcpyForwardScids(result.stdout, serial),
+              raw: result.stdout,
+            }
+          : { ok: false },
+      ),
+    );
+
   const listDevice = (
-    allowedScids: ReadonlySet<string>,
+    allowedHostScids: ReadonlySet<string>,
+    allowedForwardScids: ReadonlySet<string>,
     excludedScids: ReadonlySet<string>,
   ): Effect.Effect<DeviceListResult> =>
     run("adb", ["-s", serial, "shell", DEVICE_LIST_SCRCPY_SCRIPT], {
@@ -344,7 +400,11 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
         result.code === 0
           ? {
               ok: true,
-              processes: parseDeviceScrcpyProcesses(result.stdout, allowedScids, excludedScids),
+              processes: parseDeviceScrcpyProcesses(result.stdout, {
+                allowedHostScids,
+                allowedForwardScids,
+                excludedScids,
+              }),
             }
           : { ok: false },
       ),
@@ -357,26 +417,49 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
     return { hostPids: [], devicePids: [], verified: false };
   }
 
+  const ownedHostScids = new Set<string>();
   const scids = new Set<string>();
   const excludedScids = new Set<string>(initialHost.inspection.excludedScids);
   const initialHostProcesses = initialHost.inspection.owned;
   for (const proc of initialHostProcesses) {
-    if (proc.scid !== undefined) scids.add(proc.scid);
+    if (proc.scid !== undefined) {
+      ownedHostScids.add(proc.scid);
+      scids.add(proc.scid);
+    }
   }
 
-  const initialDevice = yield* listDevice(scids, excludedScids);
+  let hostVerified = !initialHost.inspection.hasUnresolvedLiveHubs;
+
+  // Query this host's adb forward table to identify any orphaned mirror started by this host whose
+  // host adb process already exited, without touching another computer's Wi-Fi serve-emu mirror.
+  const initialForwards = yield* listForwards();
+  const forwardsVerified = initialForwards.ok;
+  const hostForwardScids = new Set<string>();
+  if (initialForwards.ok) {
+    for (const scid of initialForwards.scids) {
+      if (!excludedScids.has(scid)) hostForwardScids.add(scid);
+    }
+  }
+
+  if (initialHostProcesses.length === 0 && hostForwardScids.size === 0) {
+    return {
+      hostPids: [],
+      devicePids: [],
+      verified: hostVerified && forwardsVerified,
+    };
+  }
+
+  const initialDevice = yield* listDevice(ownedHostScids, hostForwardScids, excludedScids);
   const initialDeviceProcesses = initialDevice.ok ? initialDevice.processes : [];
   for (const proc of initialDeviceProcesses) {
     if (proc.scid !== undefined) scids.add(proc.scid);
   }
 
-  let hostVerified = !initialHost.inspection.hasUnresolvedLiveHubs;
-
   if (initialHostProcesses.length === 0 && initialDeviceProcesses.length === 0) {
     return {
       hostPids: [],
       devicePids: [],
-      verified: hostVerified && initialDevice.ok,
+      verified: hostVerified && forwardsVerified && initialDevice.ok,
     };
   }
 
@@ -424,7 +507,9 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
   // Re-check the device after host termination: adbd often tears down app_process on its own,
   // while orphaned or Wi-Fi adb sessions can leave com.genymobile.scrcpy.Server running.
   const deviceAfterHost =
-    initialHostPids.length > 0 ? yield* listDevice(scids, excludedScids) : initialDevice;
+    initialHostPids.length > 0
+      ? yield* listDevice(ownedHostScids, hostForwardScids, excludedScids)
+      : initialDevice;
   let remainingDeviceProcesses: ReadonlyArray<ScrcpyProcessInfo> = [];
   if (!deviceAfterHost.ok) {
     deviceVerified = false;
@@ -446,7 +531,7 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
     yield* run("adb", ["-s", serial, "shell", "kill", "-TERM", ...targetDevicePids.map(String)], {
       timeoutMs: COMMAND_TIMEOUT_MS,
     });
-    const afterTerm = yield* listDevice(scids, excludedScids);
+    const afterTerm = yield* listDevice(ownedHostScids, hostForwardScids, excludedScids);
     if (!afterTerm.ok) {
       deviceVerified = false;
     } else {
@@ -454,7 +539,7 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
       let stillAlive = targetDevicePids.filter((pid) => unconfirmedDevicePids.has(pid));
       if (stillAlive.length > 0) {
         yield* Effect.sleep(TERM_GRACE_PERIOD);
-        const afterGrace = yield* listDevice(scids, excludedScids);
+        const afterGrace = yield* listDevice(ownedHostScids, hostForwardScids, excludedScids);
         if (!afterGrace.ok) {
           deviceVerified = false;
         } else {
@@ -464,7 +549,7 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
             yield* run("adb", ["-s", serial, "shell", "kill", "-KILL", ...stillAlive.map(String)], {
               timeoutMs: COMMAND_TIMEOUT_MS,
             });
-            const afterKill = yield* listDevice(scids, excludedScids);
+            const afterKill = yield* listDevice(ownedHostScids, hostForwardScids, excludedScids);
             if (!afterKill.ok) {
               deviceVerified = false;
             } else {
@@ -501,6 +586,7 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
     devicePids,
     verified:
       hostVerified &&
+      forwardsVerified &&
       deviceVerified &&
       unconfirmedHostPids.size === 0 &&
       unconfirmedDevicePids.size === 0,
