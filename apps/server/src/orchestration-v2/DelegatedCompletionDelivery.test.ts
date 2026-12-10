@@ -4753,6 +4753,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             completionDelivery: _firstDelivery,
             completionSource: _firstCompletionSource,
             cancelledRunId: _firstCancelledRunId,
+            latestOutcome: _firstOutcome,
             updatedAt: _firstUpdatedAt,
             ...firstResult
           } = original;
@@ -4761,10 +4762,13 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             completionSource: _latestCompletionSource,
             cancelledRunId: _cancelledRunId,
             followUpResult: _followUpResult,
+            latestOutcome,
             updatedAt: _updatedAt,
             ...stableResult
           } = followup;
           assert.deepEqual(stableResult, firstResult);
+          // The newest result's outcome is recorded beside the first one.
+          assert.equal(latestOutcome?.runId, followup.completionSource?.runId);
           assert.deepEqual(
             finished.contextTransfers.find((transfer) => transfer.id === originalTransfer.id),
             originalTransfer,
