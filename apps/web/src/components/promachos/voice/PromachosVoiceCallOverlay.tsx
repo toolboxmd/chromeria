@@ -558,7 +558,47 @@ export function PromachosVoiceCallOverlay({
           type="button"
           aria-label={gt`Expand voice call view`}
           onClick={() => controller.setExpanded(true)}
-          className="mt-1 flex h-3 w-12 cursor-pointer items-center justify-center rounded-full hover:bg-accent/60 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          onPointerDown={(event) => {
+            if (event.button !== 0) return;
+            const startY = event.clientY;
+            const pointerId = event.pointerId;
+            const target = event.currentTarget;
+            try {
+              target.setPointerCapture?.(pointerId);
+            } catch {
+              // Synthetic PointerEvents may not have an active pointer id
+            }
+            const cleanup = () => {
+              window.removeEventListener("pointermove", onMove);
+              window.removeEventListener("pointerup", onEnd);
+              window.removeEventListener("pointercancel", onEnd);
+              try {
+                if (target.hasPointerCapture?.(pointerId)) {
+                  target.releasePointerCapture?.(pointerId);
+                }
+              } catch {
+                // ignore release errors
+              }
+            };
+            const onMove = (moveEvent: PointerEvent) => {
+              if (moveEvent.pointerId !== pointerId) return;
+              if (moveEvent.clientY - startY >= 24) {
+                cleanup();
+                controller.setExpanded(true);
+              }
+            };
+            const onEnd = (endEvent: PointerEvent) => {
+              if (endEvent.pointerId !== pointerId) return;
+              if (endEvent.clientY - startY >= 24) {
+                controller.setExpanded(true);
+              }
+              cleanup();
+            };
+            window.addEventListener("pointermove", onMove);
+            window.addEventListener("pointerup", onEnd);
+            window.addEventListener("pointercancel", onEnd);
+          }}
+          className="mt-1 flex h-3 w-12 cursor-grab touch-none items-center justify-center rounded-full hover:bg-accent/60 active:cursor-grabbing focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <span className="h-1 w-8 rounded-full bg-muted-foreground/40" aria-hidden="true" />
         </button>

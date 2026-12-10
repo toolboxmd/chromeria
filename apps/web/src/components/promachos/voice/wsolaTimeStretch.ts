@@ -9,10 +9,8 @@ const WSOLA_WINDOW_SIZE = 480;
 const WSOLA_SYNTHESIS_HOP = WSOLA_WINDOW_SIZE / 2;
 /** Cross-correlation search radius (±5 ms at 24 kHz). */
 const WSOLA_SEARCH_TOLERANCE = 120;
-/** Cap queued input to ~8 seconds of 24 kHz audio to bound memory on stalls. */
-const MAX_INPUT_BUFFER_SAMPLES = VOICE_OUTPUT_SAMPLE_RATE * 8;
-/** Cap stretched output queue to ~4 seconds of 24 kHz audio. */
-const MAX_OUTPUT_BUFFER_SAMPLES = VOICE_OUTPUT_SAMPLE_RATE * 4;
+/** High safety cap for queued raw 24 kHz input (~120 seconds) so long 0.75x replies never drop speech. */
+const MAX_INPUT_BUFFER_SAMPLES = VOICE_OUTPUT_SAMPLE_RATE * 120;
 
 /** Precomputed Hann window for 50% overlap-add (sums to 1.0 across adjacent hops). */
 function createHannWindow(size: number): Float32Array {
@@ -58,12 +56,13 @@ export class WsolaPlaybackEngine {
   private readonly outputSampleRate: number;
   private speed: number;
 
-  // Dynamic input FIFO (24 kHz mono float32)
+  // Dynamic raw input FIFO (24 kHz mono float32) with O(1) amortized read cursor
   private inputQueue = new Float32Array(4096);
+  private inputRead = 0;
   private inputLength = 0;
 
-  // Dynamic stretched 24 kHz output FIFO
-  private stretchedQueue = new Float32Array(4096);
+  // Small demand-driven stretched 24 kHz output FIFO
+  private stretchedQueue = new Float32Array(2048);
   private stretchedRead = 0;
   private stretchedLength = 0;
 
@@ -103,13 +102,14 @@ export class WsolaPlaybackEngine {
     }
   }
 
-  /** Number of 24 kHz samples currently buffered (input + stretched output). */
+  /** Number of 24 kHz samples currently buffered (raw input + stretched output). */
   get bufferedInputSamples(): number {
-    return this.inputLength + (this.stretchedLength - this.stretchedRead);
+    return this.inputLength - this.inputRead + (this.stretchedLength - this.stretchedRead);
   }
 
   /** Immediately discard all queued and in-flight audio (zero trailing bleed on barge-in). */
   flush(): void {
+    this.inputRead = 0;
     this.inputLength = 0;
     this.stretchedRead = 0;
     this.stretchedLength = 0;
@@ -127,28 +127,38 @@ export class WsolaPlaybackEngine {
     this.pushSamples(pcm16ToFloat32(bytes));
   }
 
-  /** Enqueue normalized Float32 24 kHz mono samples. */
+  /** Enqueue normalized Float32 24 kHz mono samples without eager stretching. */
   pushSamples(samples: Float32Array): void {
     if (samples.length === 0) return;
-    if (this.inputLength + samples.length > MAX_INPUT_BUFFER_SAMPLES) {
+    this.compactInput();
+    const unread = this.inputLength - this.inputRead;
+    if (unread + samples.length > MAX_INPUT_BUFFER_SAMPLES) {
       const keep = Math.max(0, MAX_INPUT_BUFFER_SAMPLES - samples.length);
       if (keep > 0) {
         this.inputQueue.copyWithin(0, this.inputLength - keep, this.inputLength);
       }
+      this.inputRead = 0;
       this.inputLength = keep;
     }
     this.ensureInputCapacity(this.inputLength + samples.length);
     this.inputQueue.set(samples, this.inputLength);
     this.inputLength += samples.length;
-    this.processAvailable();
   }
 
   /**
    * Fill `output` with resampled mono audio at `outputSampleRate`.
-   * Writes silence when the queue is empty and returns the output RMS level in [0, 1].
+   * Synthesizes WSOLA frames on demand at the current speed, writes silence when
+   * empty, and returns the output RMS level in [0, 1].
    */
   readOutput(output: Float32Array): number {
-    this.processAvailable();
+    const neededStretched =
+      this.inputSampleRate === this.outputSampleRate
+        ? output.length
+        : Math.ceil(
+            this.resamplePos + output.length * (this.inputSampleRate / this.outputSampleRate),
+          ) + 2;
+    this.ensureStretchedSamples(neededStretched);
+
     const available = this.stretchedLength - this.stretchedRead;
     if (available <= 0) {
       output.fill(0);
@@ -210,28 +220,39 @@ export class WsolaPlaybackEngine {
     return Math.min(1, Math.sqrt(energy / output.length) * 3.5);
   }
 
-  private processAvailable(): void {
-    if (this.inputLength === 0) return;
-
-    // Exact 1.0x passthrough avoids windowing overhead and adds zero algorithmic delay.
+  private ensureStretchedSamples(targetSamples: number): void {
+    // Exact 1.0x passthrough pulls only what is needed for the current render block
+    // so mid-playback speed changes immediately apply to all remaining buffered input.
     if (Math.abs(this.speed - 1.0) < 1e-4) {
-      this.appendStretched(this.inputQueue.subarray(0, this.inputLength));
-      this.inputLength = 0;
+      const deficit = targetSamples - (this.stretchedLength - this.stretchedRead);
+      if (deficit <= 0) return;
+      const unread = this.inputLength - this.inputRead;
+      if (unread <= 0) return;
+      const count = Math.min(unread, deficit);
+      this.appendStretched(this.inputQueue.subarray(this.inputRead, this.inputRead + count));
+      this.consumeInput(count);
       return;
     }
 
     const analysisHop = Math.max(1, Math.round(WSOLA_SYNTHESIS_HOP * this.speed));
     const minRequired = WSOLA_WINDOW_SIZE + WSOLA_SEARCH_TOLERANCE + analysisHop;
 
-    while (this.inputLength >= minRequired) {
+    while (
+      this.stretchedLength - this.stretchedRead < targetSamples &&
+      this.inputLength - this.inputRead >= minRequired
+    ) {
+      const base = this.inputRead;
+      const unread = this.inputLength - base;
+
       if (!this.hasPreviousFrame) {
         // Emit the first half-window directly and save overlap tail + natural continuation.
         const firstHalf = new Float32Array(WSOLA_SYNTHESIS_HOP);
         for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i++) {
-          firstHalf[i] = this.inputQueue[i]!;
+          firstHalf[i] = this.inputQueue[base + i]!;
           this.overlapTail[i] =
-            this.inputQueue[i + WSOLA_SYNTHESIS_HOP]! * HANN_WINDOW[i + WSOLA_SYNTHESIS_HOP]!;
-          this.naturalContinuation[i] = this.inputQueue[i + WSOLA_SYNTHESIS_HOP]!;
+            this.inputQueue[base + i + WSOLA_SYNTHESIS_HOP]! *
+            HANN_WINDOW[i + WSOLA_SYNTHESIS_HOP]!;
+          this.naturalContinuation[i] = this.inputQueue[base + i + WSOLA_SYNTHESIS_HOP]!;
         }
         this.appendStretched(firstHalf);
         this.hasPreviousFrame = true;
@@ -241,7 +262,7 @@ export class WsolaPlaybackEngine {
 
       // Find the offset within [0, 2 * WSOLA_SEARCH_TOLERANCE] maximizing similarity
       // between the candidate frame's first half and the natural continuation of the previous frame.
-      const maxSearch = Math.min(WSOLA_SEARCH_TOLERANCE * 2, this.inputLength - WSOLA_WINDOW_SIZE);
+      const maxSearch = Math.min(WSOLA_SEARCH_TOLERANCE * 2, unread - WSOLA_WINDOW_SIZE);
       let bestOffset = Math.min(WSOLA_SEARCH_TOLERANCE, maxSearch);
       let bestScore = Number.NEGATIVE_INFINITY;
 
@@ -251,7 +272,7 @@ export class WsolaPlaybackEngine {
         let candEnergy = 0;
         for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i += 2) {
           const ref = this.naturalContinuation[i]!;
-          const cand = this.inputQueue[offset + i]!;
+          const cand = this.inputQueue[base + offset + i]!;
           dot += ref * cand;
           candEnergy += cand * cand;
         }
@@ -266,47 +287,69 @@ export class WsolaPlaybackEngine {
       // Overlap-add first half with previous tail using Hann window.
       const outFrame = new Float32Array(WSOLA_SYNTHESIS_HOP);
       for (let i = 0; i < WSOLA_SYNTHESIS_HOP; i++) {
-        const fadedIn = this.inputQueue[bestOffset + i]! * HANN_WINDOW[i]!;
+        const fadedIn = this.inputQueue[base + bestOffset + i]! * HANN_WINDOW[i]!;
         outFrame[i] = Math.max(-1, Math.min(1, this.overlapTail[i]! + fadedIn));
         this.overlapTail[i] =
-          this.inputQueue[bestOffset + WSOLA_SYNTHESIS_HOP + i]! *
+          this.inputQueue[base + bestOffset + WSOLA_SYNTHESIS_HOP + i]! *
           HANN_WINDOW[WSOLA_SYNTHESIS_HOP + i]!;
-        this.naturalContinuation[i] = this.inputQueue[bestOffset + WSOLA_SYNTHESIS_HOP + i]!;
+        this.naturalContinuation[i] = this.inputQueue[base + bestOffset + WSOLA_SYNTHESIS_HOP + i]!;
       }
       this.appendStretched(outFrame);
 
       // Advance input strictly by analysisHop so long-term playback speed is exact (no drift).
-      this.consumeInput(Math.min(analysisHop, this.inputLength));
+      this.consumeInput(Math.min(analysisHop, unread));
     }
   }
 
   private consumeInput(count: number): void {
     if (count <= 0) return;
-    if (count >= this.inputLength) {
+    this.inputRead += count;
+    if (this.inputRead >= this.inputLength) {
+      this.inputRead = 0;
       this.inputLength = 0;
       return;
     }
-    this.inputQueue.copyWithin(0, count, this.inputLength);
-    this.inputLength -= count;
+    this.compactInput();
+  }
+
+  private compactInput(): void {
+    if (this.inputRead === 0) return;
+    const remaining = this.inputLength - this.inputRead;
+    if (remaining <= 0) {
+      this.inputRead = 0;
+      this.inputLength = 0;
+      return;
+    }
+    if (this.inputRead >= 4096 && this.inputRead > this.inputQueue.length / 2) {
+      this.inputQueue.copyWithin(0, this.inputRead, this.inputLength);
+      this.inputRead = 0;
+      this.inputLength = remaining;
+    }
   }
 
   private ensureInputCapacity(needed: number): void {
     if (needed <= this.inputQueue.length) return;
+    const additional = needed - this.inputLength;
+    if (this.inputRead > 0) {
+      const remaining = this.inputLength - this.inputRead;
+      this.inputQueue.copyWithin(0, this.inputRead, this.inputLength);
+      this.inputRead = 0;
+      this.inputLength = remaining;
+      if (this.inputLength + additional <= this.inputQueue.length) {
+        return;
+      }
+    }
+    const targetLength = this.inputLength + additional;
     let nextSize = this.inputQueue.length * 2;
-    while (nextSize < needed) nextSize *= 2;
+    while (nextSize < targetLength) nextSize *= 2;
     const next = new Float32Array(nextSize);
-    next.set(this.inputQueue.subarray(0, this.inputLength));
+    next.set(this.inputQueue.subarray(this.inputRead, this.inputLength));
+    this.inputLength -= this.inputRead;
+    this.inputRead = 0;
     this.inputQueue = next;
   }
 
   private appendStretched(samples: Float32Array): void {
-    const unread = this.stretchedLength - this.stretchedRead;
-    if (unread + samples.length > MAX_OUTPUT_BUFFER_SAMPLES) {
-      this.compactStretched();
-      const drop = unread + samples.length - MAX_OUTPUT_BUFFER_SAMPLES;
-      this.stretchedRead = Math.min(this.stretchedLength, this.stretchedRead + drop);
-      this.compactStretched();
-    }
     const needed = this.stretchedLength + samples.length;
     if (needed > this.stretchedQueue.length) {
       this.compactStretched();

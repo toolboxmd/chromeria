@@ -157,4 +157,69 @@ describe("WsolaPlaybackEngine", () => {
       expect(Math.abs(out[i]!)).toBeLessThanOrEqual(1);
     }
   });
+
+  it("sustains 0.75x playback over 24 seconds of 24 kHz input at 48 kHz without dropping speech, and flushes cleanly", () => {
+    const engine = new WsolaPlaybackEngine({
+      inputSampleRate: SAMPLE_RATE,
+      outputSampleRate: 48_000,
+      speed: 0.75,
+    });
+    const fullTone = makeSineWave(200, 24);
+    const block = new Float32Array(128);
+    let renderedSamples = 0;
+
+    // Stream 24s in 960-sample (40ms) chunks, reading 15 x 128-sample (40ms at 48 kHz) blocks per chunk.
+    for (let offset = 0; offset < fullTone.length; offset += 960) {
+      engine.pushSamples(fullTone.subarray(offset, Math.min(offset + 960, fullTone.length)));
+      for (let r = 0; r < 15; r++) {
+        const rms = engine.readOutput(block);
+        if (rms > 0) {
+          renderedSamples += block.length;
+        }
+      }
+    }
+
+    // Drain remaining buffered output (~8s of tail at 0.75x)
+    for (let guard = 0; guard < 10_000; guard++) {
+      const rms = engine.readOutput(block);
+      if (rms === 0 && block.every((v) => v === 0)) {
+        break;
+      }
+      renderedSamples += block.length;
+    }
+
+    const totalSeconds = renderedSamples / 48_000;
+    // 24s / 0.75 = 32s; must not truncate to ~28s.
+    expect(totalSeconds).toBeGreaterThan(31.2);
+    expect(totalSeconds).toBeLessThan(32.5);
+
+    // Queue another chunk and verify flush() clears it immediately.
+    engine.pushSamples(makeSineWave(200, 1.0));
+    expect(engine.bufferedInputSamples).toBeGreaterThan(0);
+    engine.flush();
+    expect(engine.bufferedInputSamples).toBe(0);
+    expect(engine.readOutput(block)).toBe(0);
+    expect(block.every((v) => v === 0)).toBe(true);
+  });
+
+  it("applies mid-reply speed change from 1x to 2x to already-buffered audio immediately", () => {
+    const engine = new WsolaPlaybackEngine({
+      inputSampleRate: SAMPLE_RATE,
+      outputSampleRate: 48_000,
+      speed: 1.0,
+    });
+    engine.pushSamples(makeSineWave(220, 1.0));
+
+    // Render one 128-sample block at 1x, then switch to 2x.
+    const firstBlock = new Float32Array(128);
+    expect(engine.readOutput(firstBlock)).toBeGreaterThan(0);
+
+    engine.setSpeed(2.0);
+    const remaining = drainAll(engine);
+    const remainingSeconds = remaining.length / 48_000;
+
+    // Remaining ~0.997s of raw input stretched at 2x must drain in ~0.5s, not ~1.0s.
+    expect(remainingSeconds).toBeGreaterThan(0.42);
+    expect(remainingSeconds).toBeLessThan(0.58);
+  });
 });

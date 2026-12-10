@@ -938,4 +938,78 @@ describe("Promachos real-time voice call UI", () => {
     );
     controller.hangup();
   });
+
+  it("expands the floating call bar to full-screen when dragging the bottom handle downward and releasing outside", async () => {
+    setupMocks();
+    const fakeSock = createFakeSocket();
+    const fakeAudio = createFakeAudio();
+    const started: PromachosStartVoiceCallResult = {
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      wsPath: "/ws/promachos-voice",
+      token: "tok-drag",
+      expiresAt: "2026-12-10T06:00:00.000Z",
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+    };
+
+    const controller = new PromachosVoiceController({
+      startRpc: vi.fn().mockResolvedValue(started),
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-drag",
+      createSocket: () => fakeSock.socket,
+      startAudio: async () => fakeAudio.session,
+    });
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+
+    await using screen = await render(
+      <div className="relative h-[640px] w-[720px]">
+        <PromachosVoiceCallOverlay
+          currentEnvironmentId={ENV_ID}
+          currentThreadId={THREAD_ID}
+          controller={controller}
+        />
+      </div>,
+    );
+
+    const handle = screen.getByRole("button", { name: "Expand voice call view" });
+    await expect.element(handle).toBeVisible();
+    const handleEl = handle.element();
+    const rect = handleEl.getBoundingClientRect();
+
+    // Pointer down on handle, drag downward past 24px, release on window outside the handle button.
+    handleEl.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        pointerId: 7,
+        button: 0,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        pointerId: 7,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2 + 40,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        pointerId: 7,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2 + 40,
+      }),
+    );
+
+    await expect
+      .element(screen.getByRole("dialog", { name: "Promachos voice call settings" }))
+      .toBeVisible();
+    controller.hangup();
+  });
 });
