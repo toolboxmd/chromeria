@@ -1128,16 +1128,6 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const localChangesReason = Effect.fn("StorageCleanup.localChangesReason")(function* (
-    cwd: string,
-    rules: WorktreeCleanupRules,
-    /** Paths of checkouts inspected on their own; a gitlink there may differ only on disk. */
-    nestedCheckouts: ReadonlySet<string> = new Set(),
-  ) {
-    const result = yield* inspectLocalChanges(cwd, rules, nestedCheckouts);
-    return result?.reason ?? null;
-  });
-
   // Git removes a worktree whose nested checkout's gitlink is gone only with force. Force only
   // then: status cannot see files inside any other gitlink directory.
   const nestedGitlinksOnly = Effect.fn("StorageCleanup.nestedGitlinksOnly")(function* (
@@ -1233,13 +1223,26 @@ const make = Effect.gen(function* () {
         }
       }
       // Check files after walking stored history to shorten the gap before forced removal.
+      const rootForRel = yield* fs.realPath(cwd);
       for (const submodule of paths) {
-        const changes = yield* localChangesReason(submodule, rules);
-        if (changes !== null) return { force: false, reason: `submodule ${changes}` };
+        const changes = yield* inspectLocalChanges(submodule, rules);
+        if (changes !== null) {
+          const relSub = path.relative(rootForRel, submodule).split(path.sep).join("/");
+          const prefixed = changes.paths.map((item) => (relSub ? `${relSub}/${item}` : item));
+          return {
+            force: false,
+            reason: `submodule ${changes.reason}`,
+            unsaved: {
+              paths: prefixed,
+              complete: changes.complete,
+              statusDigest: changes.statusDigest,
+            },
+          };
+        }
       }
       const force = stored || paths.length > 0;
       if (force && rules.worktreeKeepWhen !== "tracked-changes") {
-        const root = yield* fs.realPath(cwd);
+        const root = rootForRel;
         // Git status and foreach omit files inside deinitialized gitlink directories.
         const populatedPaths = new Set(paths.map(pathKey));
         const unchecked: string[] = [];
@@ -1267,8 +1270,18 @@ const make = Effect.gen(function* () {
           if (
             (yield* fs.realPath(target)) !== path.resolve(target) ||
             (yield* fs.stat(target)).type !== "Directory"
-          )
-            return { force: false, reason: "submodule has local files" };
+          ) {
+            const relFile = path.relative(root, target).split(path.sep).join("/");
+            return {
+              force: false,
+              reason: "submodule has local files",
+              unsaved: {
+                paths: relFile ? [relFile] : [],
+                complete: true,
+                statusDigest: "deinitialized-submodule",
+              },
+            };
+          }
           if (path.basename(target) === "node_modules") continue;
           const names = yield* fs.readDirectory(target);
           inspected += names.length;
@@ -1277,7 +1290,11 @@ const make = Effect.gen(function* () {
       }
       return { force, reason: null };
     },
-    Effect.orElseSucceed(() => ({ force: false, reason: "submodules could not be inspected" })),
+    Effect.orElseSucceed(() => ({
+      force: false,
+      reason: "submodules could not be inspected",
+      unsaved: undefined,
+    })),
   );
 
   const cleanupGit = Effect.fn("StorageCleanup.cleanupGit")(function* (
@@ -1539,7 +1556,12 @@ const make = Effect.gen(function* () {
         // Before anything is deleted: a submodule may be the reason this checkout stays whole.
         const submodules = yield* submoduleRemoval(checkoutPath, rules);
         if (submodules.reason !== null)
-          return { keep: submodules.reason, force: submodules.force, bytes, unsaved: null };
+          return {
+            keep: submodules.reason,
+            force: submodules.force,
+            bytes,
+            unsaved: submodules.unsaved ?? null,
+          };
         const force =
           submodules.force || (yield* nestedGitlinksOnly(checkoutPath, nestedCheckouts));
         if (phase === "remove" && rules.worktreeKeepWhen === "tracked-changes" && !force)
@@ -2104,7 +2126,15 @@ const make = Effect.gen(function* () {
               if (result.kept.length === 0) {
                 clearWake(worktreeKey);
               } else if (unsavedByCheckout.size > 0) {
-                const multiple = taskFolder.repositories.length > 1;
+                const totalCheckouts =
+                  taskFolder.repositories.length +
+                  (taskFolder.projectIsWorktree &&
+                  !taskFolder.repositories.some(
+                    (repo) => repo.worktreePath === taskFolder.projectPath,
+                  )
+                    ? 1
+                    : 0);
+                const multiple = totalCheckouts > 1;
                 const targets: FingerprintEntry[] = [];
                 const aggregatedPaths: string[] = [];
                 let allComplete = true;
@@ -2514,7 +2544,27 @@ const make = Effect.gen(function* () {
             }
             if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
             const submodules = yield* submoduleRemoval(worktreePath, settings);
-            if (submodules.reason !== null) return keep(submodules.reason);
+            if (submodules.reason !== null) {
+              if (submodules.unsaved !== undefined) {
+                yield* maybeWakeForUnsaved({
+                  worktreeKey,
+                  worktreePath,
+                  thread,
+                  deleted,
+                  checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
+                  targets: [
+                    {
+                      worktreePath,
+                      paths: submodules.unsaved.paths,
+                      statusDigest: submodules.unsaved.statusDigest,
+                    },
+                  ],
+                  paths: submodules.unsaved.paths,
+                  complete: submodules.unsaved.complete,
+                });
+              }
+              return keep(submodules.reason);
+            }
             if (submodules.force) {
               const forcedChanges = yield* inspectLocalChanges(worktreePath, settings);
               if (forcedChanges !== null) {
