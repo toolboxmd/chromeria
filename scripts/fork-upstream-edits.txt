@@ -666,6 +666,8 @@ apps/mobile/src/features/devices/DevicePreviewRouteScreen.tsx
 apps/mobile/src/features/devices/threadDevicePreviews.ts
 apps/mobile/src/state/device.ts
 apps/mobile/src/state/preview.ts
+apps/mobile/src/state/preview.test.ts
+apps/web/src/previewStateStore.ts
 apps/server/src/assets/AssetAccess.ts
 apps/server/src/device/DeviceHubProxy.test.ts
 apps/server/src/device/DeviceHubProxy.ts

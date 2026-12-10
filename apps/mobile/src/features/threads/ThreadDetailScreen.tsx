@@ -22,9 +22,7 @@ import * as Dialog from "../../components/ui/Dialog";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button as RetryStopButton } from "../../components/ui/Button";
 import { resourcesFromToolItem, type ToolResource } from "@t3tools/shared/toolOutput";
-import { useRefreshAssetUrl } from "../../state/assets";
-import { downloadAndShareAttachment } from "../../lib/attachmentDownload";
-import { AppText } from "../../components/ui/AppText";
+import { ToolResourcesBar } from "./ToolResourcesBar";
 import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
 import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import { RemoteTaskViewer } from "./RemoteTaskViewer";
@@ -124,9 +122,7 @@ import {
 import { useGT, useMessages, plural, part } from "gt-react-native";
 import { m } from "../../i18n/messages";
 import {
-  Pressable,
   AppState,
-  ScrollView,
   Keyboard,
   Platform,
   useWindowDimensions,
@@ -152,7 +148,6 @@ import Animated, {
   useSharedValue,
   withTiming,
 } from "react-native-reanimated";
-import { SafeAreaView } from "react-native-safe-area-context";
 import { useBarOverlap } from "../../components/ui/useBarInset";
 import {
   useWorkspaceContentWidth,
@@ -187,7 +182,11 @@ import { environmentCatalog } from "../../connection/catalog";
 import { useThreadDevicePreviewCount } from "../../state/device";
 import { SiteHoldChatCards } from "../browser/SiteHoldBanner";
 import { ThreadBrowserFloat } from "../browser/ThreadBrowserFloat";
-import { previewEnvironment, useThreadServerBrowserTabCount } from "../../state/preview";
+import {
+  previewEnvironment,
+  useThreadServerBrowserTabCount,
+  useThreadServerList,
+} from "../../state/preview";
 import { useHtmlRenderTheme } from "./HtmlRenderWebView";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
 import { scopedThreadKey } from "../../lib/scopedEntities";
@@ -461,63 +460,6 @@ const USER_INPUT_TOGGLE_TIMING = {
   easing: Easing.out(Easing.cubic),
 };
 
-function ToolArtifactButton({
-  environmentId,
-  resource,
-}: {
-  readonly environmentId: EnvironmentId;
-  readonly resource: Extract<ToolResource, { _tag: string }>;
-}) {
-  const gt = useGT();
-  const reference = resource._tag === "peer-attachment" ? resource.reference : resource;
-  const operation = useRef<AbortController | null>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Abort the native artifact download when its button unmounts.
-  useEffect(() => () => operation.current?.abort(), []);
-  const refresh = useRefreshAssetUrl(environmentId, resource);
-  const [pending, setPending] = useState(false);
-  return (
-    <Pressable
-      accessibilityRole="button"
-      disabled={pending}
-      onPress={() => {
-        const controller = new AbortController();
-        operation.current?.abort();
-        operation.current = controller;
-        setPending(true);
-        void (async () => {
-          const url = await refresh();
-          if (controller.signal.aborted) return;
-          if (url === null)
-            throw new Error(gt`This artifact is unavailable to the current connection.`);
-          await downloadAndShareAttachment({
-            url,
-            attachment: { name: reference.name, mimeType: reference.mimeType },
-            signal: controller.signal,
-          });
-        })()
-          .catch((error: unknown) => {
-            if (!controller.signal.aborted)
-              Dialog.alert(
-                gt`Could not save artifact`,
-                error instanceof Error ? error.message : gt`The artifact is unavailable.`,
-              );
-          })
-          .finally(() => {
-            if (operation.current === controller) {
-              operation.current = null;
-              setPending(false);
-            }
-          });
-      }}
-      className="px-3 py-2"
-    >
-      <AppText numberOfLines={1}>
-        {pending ? gt`Saving…` : gt`Save ${{ name: reference.name }}`}
-      </AppText>
-    </Pressable>
-  );
-}
-
 // A scheduled wake can happen without a newer server update, so the tracker
 // is told when one takes effect. The shell's updatedAt ticks while a run
 // streams; the tracker follows it outside React.
@@ -613,6 +555,18 @@ function ThreadDetailBody(
         : EMPTY_SCOPED_VARIABLES,
     [promachosChat, theme],
   );
+  const serverBrowserEnabled =
+    !props.draftMode && props.serverConfig?.environment.capabilities.serverBrowser === true;
+  const browserTabCount = useThreadServerBrowserTabCount({
+    environmentId: props.environmentId,
+    threadId: props.selectedThread.id,
+    enabled: serverBrowserEnabled,
+  });
+  const serverList = useThreadServerList({
+    environmentId: props.environmentId,
+    threadId: props.selectedThread.id,
+    enabled: serverBrowserEnabled,
+  });
   const toolResources = useMemo(() => {
     const resources = new Map<string, ToolResource>();
     for (const entry of props.selectedThreadFeed) {
@@ -665,13 +619,6 @@ function ThreadDetailBody(
       threadId: props.selectedThread.id,
     });
   };
-  const serverBrowserEnabled =
-    !props.draftMode && props.serverConfig?.environment.capabilities.serverBrowser === true;
-  const browserTabCount = useThreadServerBrowserTabCount({
-    environmentId: props.environmentId,
-    threadId: props.selectedThread.id,
-    enabled: serverBrowserEnabled,
-  });
   const openBrowserPreview = (tabId?: string) => {
     Keyboard.dismiss();
     navigation.navigate("ThreadBrowserPreview", {
@@ -1892,35 +1839,14 @@ function ThreadDetailBody(
         />
       ) : null}
       {!usesNativeWorkspaceColumns ? <NativeLayoutObserver onChange={setScreenMetrics} /> : null}
-      {showContent && toolResources.length > 0 ? (
-        <SafeAreaView edges={Platform.OS === "ios" ? ["top"] : []} style={{ flexShrink: 0 }}>
-          <View className="h-12 shrink-0 border-b border-secondary-border">
-            <ScrollView
-              horizontal
-              accessibilityLabel={gt`Resources returned by tools`}
-              showsHorizontalScrollIndicator={false}
-            >
-              {toolResources.map((item) =>
-                "_tag" in item ? (
-                  <ToolArtifactButton
-                    key={JSON.stringify(item)}
-                    environmentId={props.environmentId}
-                    resource={item}
-                  />
-                ) : (
-                  <Pressable
-                    key={JSON.stringify(item)}
-                    accessibilityRole="button"
-                    onPress={() => openToolResource(item)}
-                    className="px-3 py-2"
-                  >
-                    <AppText>{item.type === "device" ? gt`View device` : gt`View browser`}</AppText>
-                  </Pressable>
-                ),
-              )}
-            </ScrollView>
-          </View>
-        </SafeAreaView>
+      {showContent ? (
+        <ToolResourcesBar
+          environmentId={props.environmentId}
+          resources={toolResources}
+          threadId={props.selectedThread.id}
+          list={serverList}
+          onOpen={openToolResource}
+        />
       ) : null}
       {props.draftMode ? (
         props.draftMode.content(

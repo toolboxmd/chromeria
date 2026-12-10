@@ -1,6 +1,6 @@
 import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
-import { resourcesFromToolItem, type ToolResource } from "@t3tools/shared/toolOutput";
-import { useRightPanelStore } from "../../rightPanelStore";
+import { resourcesFromToolItem } from "@t3tools/shared/toolOutput";
+import { ToolResourceLinks } from "./ToolResourceLinks";
 import { WorkLogDetails, WorkLogRow } from "./WorkLog";
 import {
   getQuestionAnswerPreview,
@@ -12,7 +12,6 @@ import {
 import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type EnvironmentId,
-  type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -61,7 +60,7 @@ import {
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import { Button, InlineButton } from "../ui/button";
 import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
-import { useAssetUrlRefresh, useAssetUrls } from "../../assets/assetUrls";
+import { useAssetUrls } from "../../assets/assetUrls";
 import { observeResize } from "../../lib/observeResize";
 import { useThreadShell } from "../../state/entities";
 import { useAtomValue } from "@effect/atom-react";
@@ -374,15 +373,7 @@ export const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEn
       <>
         <WorkEntryLogRow {...props} />
         {ctx.threadRef && resources.length > 0 ? (
-          <div className="flex flex-wrap gap-2 px-7 py-1">
-            {resources.map((resource) => (
-              <ToolResourceLink
-                key={JSON.stringify(resource)}
-                resource={resource}
-                threadRef={ctx.threadRef!}
-              />
-            ))}
-          </div>
+          <ToolResourceLinks resources={resources} threadRef={ctx.threadRef} />
         ) : null}
       </>
     );
@@ -431,88 +422,6 @@ export function ViewedImagesTimelineRow({
         ) : null;
       })}
     </div>
-  );
-}
-
-function ToolResourceLink({
-  resource,
-  threadRef,
-}: {
-  resource: ToolResource;
-  threadRef: ScopedThreadRef;
-}) {
-  if ("_tag" in resource)
-    return <QualifiedArtifactLink resource={resource} threadRef={threadRef} />;
-  return (
-    <Button
-      size="xs"
-      variant="outline"
-      onClick={() => {
-        const panels = useRightPanelStore.getState();
-        if (resource.type === "device")
-          panels.openDevice(threadRef, {
-            hostId: resource.hostId,
-            deviceId: resource.deviceId,
-            platform: resource.platform,
-            name: "Device",
-            resource,
-          });
-        else panels.openBrowser(threadRef, resource.tabId, resource);
-      }}
-    >
-      {resource.type === "device" ? <T>View device</T> : <T>View browser</T>}
-    </Button>
-  );
-}
-function QualifiedArtifactLink({
-  resource,
-  threadRef,
-}: {
-  resource: Extract<ToolResource, { _tag: string }>;
-  threadRef: ScopedThreadRef;
-}) {
-  const gt = useGT();
-  const reference = resource._tag === "peer-attachment" ? resource.reference : resource;
-  const refresh = useAssetUrlRefresh(threadRef.environmentId, resource);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  return (
-    <span>
-      <Button
-        variant="outline"
-        size="xs"
-        disabled={pending}
-        onClick={() => {
-          const view = window.open("about:blank", "_blank");
-          if (view) view.opener = null;
-          setPending(true);
-          setError(null);
-          void refresh()
-            .then((url) => {
-              if (url === null) throw new Error(gt`The file is unavailable.`);
-              if (view) view.location.replace(url);
-              else {
-                const link = document.createElement("a");
-                link.href = url;
-                link.download = reference.name;
-                link.click();
-              }
-            })
-            .catch((cause: unknown) => {
-              view?.close();
-              setError(cause instanceof Error ? cause.message : gt`The file is unavailable.`);
-            })
-            .finally(() => setPending(false));
-        }}
-      >
-        {pending ? gt`Opening…` : gt`Open ${{ name: reference.name }}`}
-      </Button>
-      {error ? (
-        <span role="alert" className="ps-2 text-xs text-destructive">
-          {error}
-        </span>
-      ) : null}
-    </span>
   );
 }
 
