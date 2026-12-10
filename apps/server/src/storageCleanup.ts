@@ -888,11 +888,13 @@ const make = Effect.gen(function* () {
   const hiddenTrackedChange = Effect.fn("StorageCleanup.hiddenTrackedChange")(function* (
     cwd: string,
   ) {
+    const boundEnv = { GIT_DIR: path.join(cwd, ".git"), GIT_WORK_TREE: cwd };
     const inspect = (args: string[], stdin?: string) =>
       git.execute({
         operation: "StorageCleanup.hiddenTrackedChanges",
         cwd,
         args,
+        env: boundEnv,
         ...(stdin === undefined ? {} : { stdin }),
         maxOutputBytes: 1024 * 1024,
       });
@@ -911,6 +913,7 @@ const make = Effect.gen(function* () {
       operation: "StorageCleanup.hiddenTrackedChanges",
       cwd,
       args: ["-c", "core.quotePath=false", "ls-files", "-s", "-v"],
+      env: boundEnv,
       maxOutputBytes: 64 * 1024,
       appendTruncationMarker: true,
       keepLineCallbacksAfterTruncation: true,
@@ -1016,6 +1019,8 @@ const make = Effect.gen(function* () {
     /** Relative prefix from the worktree root when inspecting a submodule, so anchored patterns stay root-relative. */
     pathPrefix = "",
   ) {
+    // Bind git-dir and work-tree to cwd so core.worktree cannot redirect inspection elsewhere.
+    const boundEnv = { GIT_DIR: path.join(cwd, ".git"), GIT_WORK_TREE: cwd };
     const status = yield* git.execute({
       operation: "StorageCleanup.localChanges",
       cwd,
@@ -1028,6 +1033,7 @@ const make = Effect.gen(function* () {
           ? "--untracked-files=no"
           : "--untracked-files=all",
       ],
+      env: boundEnv,
       maxOutputBytes: 64 * 1024,
       appendTruncationMarker: true,
     });
@@ -1051,6 +1057,7 @@ const make = Effect.gen(function* () {
           operation: "StorageCleanup.stagedChanges",
           cwd,
           args: ["diff", "--cached", "--raw", "-z"],
+          env: boundEnv,
           maxOutputBytes: 64 * 1024,
           appendTruncationMarker: true,
         })
@@ -1076,6 +1083,7 @@ const make = Effect.gen(function* () {
           "--no-empty-directory",
           "-z",
         ],
+        env: boundEnv,
         maxOutputBytes: 16 * 1024 * 1024,
         appendTruncationMarker: true,
       });
@@ -2509,32 +2517,57 @@ const make = Effect.gen(function* () {
                       ...inspected,
                       ...(phase === "remove" && settings.worktreeKeepWhen === "any-local-files"
                         ? {
-                            beforeDelete: inspectLocalChanges(
-                              checkout.worktreePath,
-                              settings,
-                              nestedCheckouts,
-                            ).pipe(
-                              Effect.mapError(
-                                (error) =>
-                                  new GitCommandError({
-                                    operation: "StorageCleanup.beforeDelete",
-                                    command: "git status",
-                                    cwd: checkout.worktreePath,
-                                    detail: cleanupFailureReason(error),
-                                  }),
-                              ),
-                              Effect.flatMap((lateChanges) => {
-                                if (lateChanges === null) return Effect.void;
-                                unsavedByCheckout.set(checkout.worktreePath, lateChanges);
-                                return Effect.fail(
-                                  new GitCommandError({
-                                    operation: "StorageCleanup.beforeDelete",
-                                    command: "git status",
-                                    cwd: checkout.worktreePath,
-                                    detail: lateChanges.reason,
-                                  }),
+                            beforeDelete: Effect.gen(function* () {
+                              const lateChanges = yield* inspectLocalChanges(
+                                checkout.worktreePath,
+                                settings,
+                                nestedCheckouts,
+                              );
+                              if (lateChanges !== null) {
+                                const merged = yield* mergeWithSubmoduleUnsaved(
+                                  checkout.worktreePath,
+                                  settings,
+                                  lateChanges,
+                                  nestedCheckouts,
                                 );
-                              }),
+                                unsavedByCheckout.set(checkout.worktreePath, merged);
+                                return yield* new GitCommandError({
+                                  operation: "StorageCleanup.beforeDelete",
+                                  command: "git status",
+                                  cwd: checkout.worktreePath,
+                                  detail: merged.reason,
+                                });
+                              }
+                              const lateSubmodules = yield* submoduleRemoval(
+                                checkout.worktreePath,
+                                settings,
+                                nestedCheckouts,
+                              );
+                              if (lateSubmodules.reason !== null) {
+                                if (lateSubmodules.unsaved !== undefined) {
+                                  unsavedByCheckout.set(
+                                    checkout.worktreePath,
+                                    lateSubmodules.unsaved,
+                                  );
+                                }
+                                return yield* new GitCommandError({
+                                  operation: "StorageCleanup.beforeDelete",
+                                  command: "git status",
+                                  cwd: checkout.worktreePath,
+                                  detail: lateSubmodules.reason,
+                                });
+                              }
+                            }).pipe(
+                              Effect.mapError((error) =>
+                                isGitCommandError(error)
+                                  ? error
+                                  : new GitCommandError({
+                                      operation: "StorageCleanup.beforeDelete",
+                                      command: "git status",
+                                      cwd: checkout.worktreePath,
+                                      detail: cleanupFailureReason(error),
+                                    }),
+                              ),
                               Effect.provideService(FileSystem.FileSystem, fs),
                               Effect.provideService(Path.Path, path),
                             ),
@@ -3059,9 +3092,15 @@ const make = Effect.gen(function* () {
             if (settings.worktreeKeepWhen === "tracked-changes" && !submodules.force)
               yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
             const adminDir = yield* worktreeAdminDir(worktreePath);
-            const beforeDeleteUnsaved: {
-              value: Effect.Success<ReturnType<typeof inspectLocalChanges>>;
-            } = { value: null };
+            const beforeDeleteResult: {
+              reason: string | null;
+              unsaved: {
+                readonly reason: string;
+                readonly paths: ReadonlyArray<string>;
+                readonly complete: boolean;
+                readonly statusDigest: string;
+              } | null;
+            } = { reason: null, unsaved: null };
             const beforeDeleteKept = yield* removeLinkedWorktree({
               operation: "StorageCleanup.cleanupGit",
               cwd: repository,
@@ -3070,28 +3109,50 @@ const make = Effect.gen(function* () {
               force: submodules.force,
               ...(settings.worktreeKeepWhen === "any-local-files"
                 ? {
-                    beforeDelete: inspectLocalChanges(worktreePath, settings).pipe(
-                      Effect.mapError(
-                        (error) =>
-                          new GitCommandError({
-                            operation: "StorageCleanup.beforeDelete",
-                            command: "git status",
-                            cwd: worktreePath,
-                            detail: cleanupFailureReason(error),
-                          }),
-                      ),
-                      Effect.flatMap((lateChanges) => {
-                        if (lateChanges === null) return Effect.void;
-                        beforeDeleteUnsaved.value = lateChanges;
-                        return Effect.fail(
-                          new GitCommandError({
-                            operation: "StorageCleanup.beforeDelete",
-                            command: "git status",
-                            cwd: worktreePath,
-                            detail: lateChanges.reason,
-                          }),
+                    beforeDelete: Effect.gen(function* () {
+                      const lateChanges = yield* inspectLocalChanges(worktreePath, settings);
+                      if (lateChanges !== null) {
+                        const merged = yield* mergeWithSubmoduleUnsaved(
+                          worktreePath,
+                          settings,
+                          lateChanges,
                         );
-                      }),
+                        beforeDeleteResult.reason = merged.reason;
+                        beforeDeleteResult.unsaved = merged;
+                        return yield* new GitCommandError({
+                          operation: "StorageCleanup.beforeDelete",
+                          command: "git status",
+                          cwd: worktreePath,
+                          detail: merged.reason,
+                        });
+                      }
+                      const lateSubmodules = yield* submoduleRemoval(worktreePath, settings);
+                      if (lateSubmodules.reason !== null) {
+                        beforeDeleteResult.reason = lateSubmodules.reason;
+                        if (lateSubmodules.unsaved !== undefined) {
+                          beforeDeleteResult.unsaved = {
+                            reason: lateSubmodules.reason,
+                            ...lateSubmodules.unsaved,
+                          };
+                        }
+                        return yield* new GitCommandError({
+                          operation: "StorageCleanup.beforeDelete",
+                          command: "git status",
+                          cwd: worktreePath,
+                          detail: lateSubmodules.reason,
+                        });
+                      }
+                    }).pipe(
+                      Effect.mapError((error) =>
+                        isGitCommandError(error)
+                          ? error
+                          : new GitCommandError({
+                              operation: "StorageCleanup.beforeDelete",
+                              command: "git status",
+                              cwd: worktreePath,
+                              detail: cleanupFailureReason(error),
+                            }),
+                      ),
                       Effect.provideService(FileSystem.FileSystem, fs),
                       Effect.provideService(Path.Path, path),
                     ),
@@ -3102,30 +3163,32 @@ const make = Effect.gen(function* () {
             }).pipe(
               Effect.as(false),
               Effect.catch((error) =>
-                beforeDeleteUnsaved.value !== null
+                beforeDeleteResult.reason !== null
                   ? Effect.succeed(true)
                   : noteLeftover(adminDir, entry).pipe(Effect.andThen(Effect.fail(error))),
               ),
             );
-            if (beforeDeleteKept && beforeDeleteUnsaved.value !== null) {
-              const unsaved = beforeDeleteUnsaved.value;
-              yield* maybeWakeForUnsaved({
-                worktreeKey,
-                worktreePath,
-                thread,
-                deleted,
-                checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
-                targets: [
-                  {
-                    worktreePath,
-                    paths: unsaved.paths,
-                    statusDigest: unsaved.statusDigest,
-                  },
-                ],
-                paths: unsaved.paths,
-                complete: unsaved.complete,
-              });
-              return keep(unsaved.reason);
+            if (beforeDeleteKept && beforeDeleteResult.reason !== null) {
+              if (beforeDeleteResult.unsaved !== null) {
+                const unsaved = beforeDeleteResult.unsaved;
+                yield* maybeWakeForUnsaved({
+                  worktreeKey,
+                  worktreePath,
+                  thread,
+                  deleted,
+                  checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
+                  targets: [
+                    {
+                      worktreePath,
+                      paths: unsaved.paths,
+                      statusDigest: unsaved.statusDigest,
+                    },
+                  ],
+                  paths: unsaved.paths,
+                  complete: unsaved.complete,
+                });
+              }
+              return keep(beforeDeleteResult.reason);
             }
             clearWake(worktreeKey);
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });

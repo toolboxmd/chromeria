@@ -1,3 +1,6 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- FileSystem.remove has no non-recursive rmdir for empty directories.
+import * as NodeFSP from "node:fs/promises";
+
 import { GitCommandError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -258,9 +261,11 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
       .pipe(Effect.mapError(failedToDelete));
   }
   yield* fileSystem.remove(gitFile).pipe(Effect.mapError(failedToDelete));
-  yield* fileSystem.remove(worktreePath, { recursive: true }).pipe(
+  yield* Effect.tryPromise({
+    try: () => NodeFSP.rmdir(worktreePath),
+    catch: failedToDelete,
+  }).pipe(
     Effect.tapError(() => fileSystem.writeFileString(gitFile, gitFileContents).pipe(Effect.ignore)),
-    Effect.mapError(failedToDelete),
   );
   // The folder is gone, so Git only drops the worktree's metadata. The caller's `cwd` may
   // have been inside it; the common Git directory survives, and is named explicitly

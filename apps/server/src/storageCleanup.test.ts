@@ -4679,4 +4679,173 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         }),
       ),
   );
+
+  it.live(
+    "ignores core.worktree redirection, catches late submodule writes in beforeDelete, and never wipes late root files on rmdir",
+    () =>
+      Effect.gen(function* () {
+        // 1) core.worktree pointing to another clean directory must not hide .env in the worktree.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const decoy = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+              prefix: "cleanup-decoy-",
+            });
+            const { service, fs, repo, worktree, command, setThreads, dispatchedCommands } =
+              yield* cleanupFixture({
+                ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+                worktreeKeepWhen: "any-local-files",
+                worktreeOnMerge: true,
+                worktreeOnDelete: true,
+                worktreeAfterDays: 1,
+                worktreeSettledAfterDays: null,
+              });
+            yield* fs.writeFileString(`${repo}/.git/info/exclude`, ".env\n");
+            yield* fs.writeFileString(`${worktree}/.env`, "CORE_WORKTREE_SECRET=1\n");
+            yield* command(repo, ["merge", "--ff-only", "feature"]);
+            yield* command(repo, ["config", "core.worktree", decoy]);
+            setThreads([
+              shell({
+                branch: "feature",
+                worktreePath: worktree,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const report = yield* service.runNow;
+            const entry = report.entries.find((e) => e.path === worktree);
+            expect(entry?.outcome).toBe("kept");
+            expect(entry?.reason).toContain(".env");
+            expect(yield* fs.readFileString(`${worktree}/.env`)).toBe("CORE_WORKTREE_SECRET=1\n");
+            const wake = dispatchedCommands.find(
+              (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
+            );
+            expect(wake?.type).toBe("message.dispatch");
+          }),
+        );
+
+        // 2) Populated submodule file written after first submoduleRemoval and before beforeDelete.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const baseFs = yield* FileSystem.FileSystem;
+            let subPath: string | undefined;
+            let worktreeLockFile: string | undefined;
+            let injectedSub = false;
+            const hookedFs: FileSystem.FileSystem = {
+              ...baseFs,
+              stat: (filePath) =>
+                Effect.gen(function* () {
+                  if (
+                    !injectedSub &&
+                    subPath !== undefined &&
+                    worktreeLockFile !== undefined &&
+                    filePath === worktreeLockFile
+                  ) {
+                    // Runs inside removeLinkedWorktree (after first submoduleRemoval, before beforeDelete).
+                    injectedSub = true;
+                    yield* baseFs.writeFileString(`${subPath}/.env`, "SUB_LATE=1\n");
+                  }
+                  return yield* baseFs.stat(filePath);
+                }),
+            };
+            const { service, fs, worktree, submodule, command, setThreads, dispatchedCommands } =
+              yield* submoduleCleanupFixture().pipe(
+                Effect.provideService(FileSystem.FileSystem, hookedFs),
+              );
+            const subGitDir = (yield* command(submodule, [
+              "rev-parse",
+              "--absolute-git-dir",
+            ])).stdout.trim();
+            const worktreeAdminDir = (yield* command(worktree, [
+              "rev-parse",
+              "--absolute-git-dir",
+            ])).stdout.trim();
+            yield* fs.writeFileString(`${subGitDir}/info/exclude`, ".env\n");
+            subPath = submodule;
+            worktreeLockFile = `${worktreeAdminDir}/locked`;
+            setThreads([
+              shell({
+                branch: "feature",
+                worktreePath: worktree,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const report = yield* service.runNow;
+            expect(injectedSub).toBe(true);
+            const entry = report.entries.find((e) => e.path === worktree);
+            expect(entry?.outcome).toBe("kept");
+            expect(entry?.reason).toContain(".env");
+            expect(yield* fs.readFileString(`${submodule}/.env`)).toBe("SUB_LATE=1\n");
+            const wake = dispatchedCommands.find(
+              (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
+            );
+            expect(wake?.type).toBe("message.dispatch");
+            if (wake?.type === "message.dispatch") {
+              expect(wake.text).toContain("module/.env");
+            }
+          }),
+        );
+
+        // 3) Root file written after removeLinkedWorktree enumerates entries, right before .git removal.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const baseFs = yield* FileSystem.FileSystem;
+            let targetWorktree: string | undefined;
+            let targetGitFile: string | undefined;
+            let injectedBeforeGitRemove = false;
+            const hookedFs: FileSystem.FileSystem = {
+              ...baseFs,
+              remove: (filePath, options) =>
+                Effect.gen(function* () {
+                  if (
+                    !injectedBeforeGitRemove &&
+                    targetWorktree !== undefined &&
+                    targetGitFile !== undefined &&
+                    filePath === targetGitFile
+                  ) {
+                    injectedBeforeGitRemove = true;
+                    yield* baseFs.writeFileString(`${targetWorktree}/.env`, "RACE_ROOT=1\n");
+                  }
+                  return yield* baseFs.remove(filePath, options);
+                }),
+            };
+            const { service, fs, repo, worktree, command, setThreads } = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeKeepWhen: "any-local-files",
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeAfterDays: 1,
+              worktreeSettledAfterDays: null,
+            }).pipe(Effect.provideService(FileSystem.FileSystem, hookedFs));
+            yield* fs.writeFileString(`${repo}/.git/info/exclude`, ".env\n");
+            yield* command(repo, ["merge", "--ff-only", "feature"]);
+            targetWorktree = worktree;
+            targetGitFile = `${worktree}/.git`;
+            setThreads([
+              shell({
+                branch: "feature",
+                worktreePath: worktree,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const report = yield* service.runNow;
+            expect(injectedBeforeGitRemove).toBe(true);
+            const entry = report.entries.find((e) => e.path === worktree);
+            expect(entry?.outcome).not.toBe("removed");
+            expect(yield* fs.readFileString(`${worktree}/.env`)).toBe("RACE_ROOT=1\n");
+            expect(yield* fs.exists(`${worktree}/.git`)).toBe(true);
+          }),
+        );
+      }),
+  );
 });
