@@ -17,6 +17,7 @@ public final class T3VoiceLiveModule: Module {
   private var playbackFormat: AVAudioFormat?
   private var activeInputSampleRate: Double = defaultInputSampleRate
   private var isRunning = false
+  private var hasInputTap = false
   private var mutedFlag = false
   private var currentPlaybackRate: Float = 1.0
   private var lastInputLevel: Float = 0.0
@@ -120,11 +121,25 @@ public final class T3VoiceLiveModule: Module {
     let session = AVAudioSession.sharedInstance()
     // 0x4 is allowBluetooth / allowBluetoothHFP across iOS 18+ SDKs without deprecation warnings.
     let bluetoothOption = AVAudioSession.CategoryOptions(rawValue: 0x4)
+    #if targetEnvironment(simulator)
+    do {
+      try session.setCategory(
+        .playAndRecord,
+        mode: .voiceChat,
+        options: [.defaultToSpeaker, bluetoothOption]
+      )
+    } catch {
+      // Headless Simulator hosts without an input device may reject .playAndRecord; fall back
+      // to playback-only so active calls still play audio cleanly.
+      try session.setCategory(.playback, mode: .default, options: [])
+    }
+    #else
     try session.setCategory(
       .playAndRecord,
       mode: .voiceChat,
       options: [.defaultToSpeaker, bluetoothOption]
     )
+    #endif
     try? session.setPreferredIOBufferDuration(0.02)
     try session.setActive(true, options: [])
   }
@@ -132,7 +147,20 @@ public final class T3VoiceLiveModule: Module {
   private func enableVoiceProcessingLocked(
     audioEngine: AVAudioEngine
   ) -> (enabled: Bool, error: String?) {
+    #if targetEnvironment(simulator)
+    // iOS Simulator does not provide hardware VPIO AEC and raises an uncaught ObjC NSException
+    // inside setVoiceProcessingEnabled(true) when input hardware has 0 Hz / 0 channels.
+    return (false, nil)
+    #else
+    let session = AVAudioSession.sharedInstance()
+    guard session.isInputAvailable, session.sampleRate > 0 else {
+      return (false, "Audio input hardware format is unavailable.")
+    }
     let inputNode = audioEngine.inputNode
+    let inputFormat = inputNode.inputFormat(forBus: 0)
+    guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+      return (false, "Audio input hardware format is unavailable.")
+    }
     if !inputNode.isVoiceProcessingEnabled {
       do {
         try inputNode.setVoiceProcessingEnabled(true)
@@ -143,6 +171,7 @@ public final class T3VoiceLiveModule: Module {
     inputNode.isVoiceProcessingBypassed = false
     inputNode.isVoiceProcessingAGCEnabled = true
     return (inputNode.isVoiceProcessingEnabled, nil)
+    #endif
   }
 
   private func startEngineLocked(
@@ -233,9 +262,22 @@ public final class T3VoiceLiveModule: Module {
     audioEngine: AVAudioEngine,
     inputSampleRate: Double
   ) throws {
-    let inputNode = audioEngine.inputNode
-    inputNode.removeTap(onBus: 0)
+    if hasInputTap {
+      audioEngine.inputNode.removeTap(onBus: 0)
+      hasInputTap = false
+    }
 
+    #if targetEnvironment(simulator)
+    guard AVAudioSession.sharedInstance().isInputAvailable else {
+      return
+    }
+    let inputNode = audioEngine.inputNode
+    let hwFormat = inputNode.outputFormat(forBus: 0)
+    guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+      return
+    }
+    #else
+    let inputNode = audioEngine.inputNode
     let hwFormat = inputNode.outputFormat(forBus: 0)
     guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
       throw NSError(
@@ -244,6 +286,7 @@ public final class T3VoiceLiveModule: Module {
         userInfo: [NSLocalizedDescriptionKey: "Microphone input is unavailable on this device."]
       )
     }
+    #endif
 
     guard let targetFormat = AVAudioFormat(
       commonFormat: .pcmFormatInt16,
@@ -319,14 +362,20 @@ public final class T3VoiceLiveModule: Module {
         self.emitMeterLocked(force: false)
       }
     }
+    hasInputTap = true
   }
 
   private func reconfigureCaptureAndRestartLocked() {
     guard isRunning, let audioEngine = engine else { return }
     do {
       try configureAudioSessionLocked()
-      if !audioEngine.inputNode.isVoiceProcessingEnabled {
-        audioEngine.inputNode.removeTap(onBus: 0)
+      #if !targetEnvironment(simulator)
+      let inputNode = audioEngine.inputNode
+      if !inputNode.isVoiceProcessingEnabled {
+        if hasInputTap {
+          inputNode.removeTap(onBus: 0)
+          hasInputTap = false
+        }
         if audioEngine.isRunning {
           audioEngine.stop()
         }
@@ -343,9 +392,10 @@ public final class T3VoiceLiveModule: Module {
           ])
         }
       } else {
-        audioEngine.inputNode.isVoiceProcessingBypassed = false
-        audioEngine.inputNode.isVoiceProcessingAGCEnabled = true
+        inputNode.isVoiceProcessingBypassed = false
+        inputNode.isVoiceProcessingAGCEnabled = true
       }
+      #endif
       try installInputTapLocked(audioEngine: audioEngine, inputSampleRate: activeInputSampleRate)
       audioEngine.prepare()
       if !audioEngine.isRunning {
@@ -366,11 +416,15 @@ public final class T3VoiceLiveModule: Module {
     isRunning = false
 
     if let audioEngine = engine {
-      audioEngine.inputNode.removeTap(onBus: 0)
+      if hasInputTap {
+        audioEngine.inputNode.removeTap(onBus: 0)
+        hasInputTap = false
+      }
       playerNode?.stop()
       audioEngine.stop()
       audioEngine.reset()
     }
+    hasInputTap = false
 
     engine = nil
     playerNode = nil
