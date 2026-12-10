@@ -1,0 +1,1792 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeHttp from "node:http";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeWS from "@effect/platform-node/NodeWS";
+import { assert, describe, it } from "@effect/vitest";
+import {
+  AuthOrchestrationReadScope,
+  AuthStandardClientScopes,
+  CloudSpeechProvider,
+  CommandId,
+  DEFAULT_PROMACHOS_VOICE_LANGUAGE,
+  DEFAULT_PROMACHOS_VOICE_MODEL,
+  DEFAULT_PROMACHOS_VOICE_NAME,
+  DEFAULT_PROMACHOS_VOICE_SETTINGS,
+  DEFAULT_PROMACHOS_VOICE_SPEED,
+  EnvironmentId,
+  EventId,
+  IsoDateTime,
+  MAX_PROMACHOS_VOICE_SPEED,
+  MIN_PROMACHOS_VOICE_SPEED,
+  MessageId,
+  NodeId,
+  OrchestrationV2TurnItem,
+  OrchestrationV2TurnItemJson,
+  ProjectId,
+  PROMACHOS_VOICE_INPUT_SAMPLE_RATE,
+  PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE,
+  PROMACHOS_VOICE_PRESET_VOICES,
+  PROMACHOS_VOICE_WS_PATH,
+  PromachosVoiceCallId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderThreadId,
+  RunId,
+  RuntimeRequestId,
+  ServerSettings,
+  ThreadId,
+  TurnItemId,
+  clampPromachosVoiceSpeed,
+} from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import { HttpRouter, HttpServer } from "effect/http";
+
+import type * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
+import * as SessionStore from "../../auth/SessionStore.ts";
+import * as ServerConfig from "../../config.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as ResourceWebSocketServer from "../../http/ResourceWebSocketServer.ts";
+import { guardHttpResponseWriteErrors } from "../../httpResponseErrorGuard.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as EventSink from "../../orchestration-v2/EventSink.ts";
+import * as EventStore from "../../orchestration-v2/EventStore.ts";
+import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
+import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
+import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import { CodexProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as ProviderReplayHarness from "../../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as OrchestrationCommandReceipts from "../../persistence/OrchestrationCommandReceipts.ts";
+import * as OrchestrationEventStore from "../../persistence/OrchestrationEventStore.ts";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
+import * as SecretResolver from "../../secrets/SecretResolver.ts";
+import * as ServerSettingsModule from "../../serverSettings.ts";
+import * as PromachosVoiceConfig from "./PromachosVoiceConfig.ts";
+import { createNarrationState, formatThreadEventForNarration } from "./PromachosVoiceNarration.ts";
+import { promachosVoiceRouteLayer } from "./PromachosVoiceRoute.ts";
+import * as PromachosVoiceService from "./PromachosVoiceService.ts";
+import * as PromachosVoiceStore from "./PromachosVoiceStore.ts";
+
+const TEST_GEMINI_API_KEY = "AIzaSyFakeUltraSecretKey1234567890";
+
+interface AsyncInbox<A> {
+  readonly push: (value: A) => void;
+  readonly take: Effect.Effect<A>;
+}
+
+function createAsyncInbox<A>(): AsyncInbox<A> {
+  const buffered: A[] = [];
+  const waiters: Array<(value: A) => void> = [];
+  return {
+    push: (value) => {
+      const waiter = waiters.shift();
+      if (waiter !== undefined) {
+        waiter(value);
+      } else {
+        buffered.push(value);
+      }
+    },
+    take: Effect.promise(
+      () =>
+        new Promise<A>((resolve) => {
+          if (buffered.length > 0) {
+            resolve(buffered.shift()!);
+          } else {
+            waiters.push(resolve);
+          }
+        }),
+    ),
+  };
+}
+
+interface FakeGeminiConnectionRecord {
+  readonly url: string;
+  readonly headers: NodeHttp.IncomingHttpHeaders;
+  readonly socket: NodeWS.WebSocket;
+  readonly setupDeferred: Deferred.Deferred<Record<string, unknown>>;
+  readonly messages: AsyncInbox<Record<string, unknown>>;
+  readonly closed: Deferred.Deferred<{ readonly code: number; readonly reason: string }>;
+  readonly sendJson: (payload: Record<string, unknown>) => Effect.Effect<void>;
+  readonly close: (code?: number, reason?: string) => Effect.Effect<void>;
+}
+
+const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const decodeUnknownJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const isCloudSpeechProvider = Schema.is(CloudSpeechProvider);
+const decodeServerSettingsEffect = Schema.decodeEffect(ServerSettings);
+const decodeTurnItemJsonEffect = Schema.decodeUnknownEffect(OrchestrationV2TurnItemJson);
+const encodeTurnItemEffect = Schema.encodeEffect(OrchestrationV2TurnItem);
+
+const startFakeGeminiLiveServer = (options?: {
+  readonly rejectSetupOnConnection?: (
+    connectionIndex: number,
+    setup: Record<string, unknown>,
+  ) => { readonly code: number; readonly reason: string } | null;
+}) =>
+  Effect.gen(function* () {
+    const connections = yield* Queue.unbounded<FakeGeminiConnectionRecord>();
+    let connectionCount = 0;
+
+    const wss = yield* Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<NodeWS.WebSocketServer>((resolve) => {
+            const server = new NodeWS.WebSocketServer({
+              host: "127.0.0.1",
+              port: 0,
+              perMessageDeflate: false,
+            });
+            server.once("listening", () => resolve(server));
+          }),
+      ),
+      (server) =>
+        Effect.promise(
+          () =>
+            new Promise<void>((resolve) => {
+              for (const client of server.clients) client.terminate();
+              server.close(() => resolve());
+            }),
+        ),
+    );
+
+    wss.on("connection", (socket, req) => {
+      const index = connectionCount++;
+      const setupDeferred = Deferred.makeUnsafe<Record<string, unknown>>();
+      const messages = createAsyncInbox<Record<string, unknown>>();
+      const closed = Deferred.makeUnsafe<{ readonly code: number; readonly reason: string }>();
+      let sawSetup = false;
+
+      socket.on("message", (raw) => {
+        const text =
+          typeof raw === "string"
+            ? raw
+            : Buffer.isBuffer(raw)
+              ? raw.toString("utf8")
+              : Array.isArray(raw)
+                ? Buffer.concat(raw).toString("utf8")
+                : Buffer.from(raw).toString("utf8");
+        const parsed = decodeUnknownJson(text) as Record<string, unknown>;
+        if (!sawSetup && "setup" in parsed) {
+          sawSetup = true;
+          Deferred.doneUnsafe(setupDeferred, Exit.succeed(parsed));
+          const reject = options?.rejectSetupOnConnection?.(index, parsed) ?? null;
+          if (reject !== null) {
+            socket.close(reject.code, reject.reason);
+            return;
+          }
+          socket.send(encodeUnknownJson({ setupComplete: {} }));
+          return;
+        }
+        messages.push(parsed);
+      });
+
+      socket.on("close", (code, reasonBuffer) => {
+        Deferred.doneUnsafe(closed, Exit.succeed({ code, reason: reasonBuffer.toString("utf8") }));
+      });
+
+      const record: FakeGeminiConnectionRecord = {
+        url: req.url ?? "",
+        headers: req.headers,
+        socket,
+        setupDeferred,
+        messages,
+        closed,
+        sendJson: (payload) =>
+          Effect.sync(() => {
+            if (socket.readyState === NodeWS.WebSocket.OPEN) {
+              socket.send(encodeUnknownJson(payload));
+            }
+          }),
+        close: (code = 1000, reason = "") =>
+          Effect.sync(() => {
+            if (
+              socket.readyState === NodeWS.WebSocket.OPEN ||
+              socket.readyState === NodeWS.WebSocket.CONNECTING
+            ) {
+              socket.close(code, reason);
+            }
+          }),
+      };
+      Queue.offerUnsafe(connections, record);
+    });
+
+    const address = wss.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("Expected TCP address for fake Gemini Live server");
+    }
+    const endpointUrl = `ws://127.0.0.1:${address.port}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`;
+
+    return {
+      endpointUrl,
+      nextConnection: Queue.take(connections),
+      connectionCount: () => connectionCount,
+    };
+  });
+
+interface ClientWsHandle {
+  readonly socket: NodeWS.WebSocket;
+  readonly upgradeHeaders: NodeHttp.IncomingHttpHeaders;
+  readonly jsonFrames: Queue.Queue<Record<string, unknown>>;
+  readonly binaryFrames: Queue.Queue<Uint8Array>;
+  readonly closed: Deferred.Deferred<{ readonly code: number; readonly reason: string }>;
+  readonly sendJson: (payload: Record<string, unknown>) => Effect.Effect<void>;
+  readonly sendBinary: (bytes: Uint8Array) => Effect.Effect<void>;
+  readonly close: () => Effect.Effect<void>;
+}
+
+const connectClientVoiceWs = (url: string) =>
+  Effect.acquireRelease(
+    Effect.gen(function* () {
+      const jsonFrames = yield* Queue.unbounded<Record<string, unknown>>();
+      const binaryFrames = yield* Queue.unbounded<Uint8Array>();
+      return yield* Effect.promise(
+        () =>
+          new Promise<ClientWsHandle>((resolve, reject) => {
+            const closed = Deferred.makeUnsafe<{
+              readonly code: number;
+              readonly reason: string;
+            }>();
+            let upgradeHeaders: NodeHttp.IncomingHttpHeaders = {};
+
+            const socket = new NodeWS.WebSocket(url, { perMessageDeflate: true });
+            socket.on("upgrade", (response) => {
+              upgradeHeaders = response.headers;
+            });
+            socket.on("message", (data, isBinary) => {
+              if (isBinary) {
+                const bytes = Buffer.isBuffer(data)
+                  ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+                  : Array.isArray(data)
+                    ? new Uint8Array(Buffer.concat(data))
+                    : new Uint8Array(data as ArrayBuffer);
+                Queue.offerUnsafe(binaryFrames, bytes);
+              } else {
+                const text = Buffer.isBuffer(data) ? data.toString("utf8") : String(data);
+                Queue.offerUnsafe(jsonFrames, decodeUnknownJson(text) as Record<string, unknown>);
+              }
+            });
+            socket.on("close", (code, reasonBuffer) => {
+              Deferred.doneUnsafe(
+                closed,
+                Exit.succeed({ code, reason: reasonBuffer.toString("utf8") }),
+              );
+            });
+            socket.once("open", () => {
+              resolve({
+                socket,
+                upgradeHeaders,
+                jsonFrames,
+                binaryFrames,
+                closed,
+                sendJson: (payload) =>
+                  Effect.sync(() => {
+                    socket.send(encodeUnknownJson(payload));
+                  }),
+                sendBinary: (bytes) =>
+                  Effect.sync(() => {
+                    socket.send(bytes, { binary: true });
+                  }),
+                close: () =>
+                  Effect.sync(() => {
+                    if (
+                      socket.readyState === NodeWS.WebSocket.OPEN ||
+                      socket.readyState === NodeWS.WebSocket.CONNECTING
+                    ) {
+                      socket.close(1000);
+                    }
+                  }),
+              });
+            });
+            socket.once("error", reject);
+          }),
+      );
+    }),
+    (handle) => handle.close(),
+  );
+
+const expectWsUpgradeRejected = (url: string) =>
+  Effect.promise(
+    () =>
+      new Promise<number>((resolve, reject) => {
+        const socket = new NodeWS.WebSocket(url);
+        socket.once("unexpected-response", (_req, res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        socket.once("open", () => {
+          socket.close();
+          reject(new Error(`Expected WebSocket upgrade rejection for ${url}, but it opened`));
+        });
+        socket.once("error", () => {
+          // Ignore trailing error after unexpected-response.
+        });
+      }),
+  );
+
+const takeMatchingFrame = (
+  queue: Queue.Dequeue<Record<string, unknown>>,
+  predicate: (frame: Record<string, unknown>) => boolean,
+) =>
+  Effect.gen(function* () {
+    while (true) {
+      const frame = yield* Queue.take(queue);
+      if (predicate(frame)) return frame;
+    }
+  });
+
+const takeMatchingInboxMessage = (
+  inbox: AsyncInbox<Record<string, unknown>>,
+  predicate: (frame: Record<string, unknown>) => boolean,
+) =>
+  Effect.gen(function* () {
+    while (true) {
+      const frame = yield* inbox.take;
+      if (predicate(frame)) return frame;
+    }
+  });
+
+const makeHarness = Effect.fn("PromachosVoiceTest.makeHarness")(function* (options?: {
+  readonly configOverrides?: Partial<PromachosVoiceConfig.PromachosVoiceRuntimeConfig>;
+  readonly rejectSetupOnConnection?: (
+    connectionIndex: number,
+    setup: Record<string, unknown>,
+  ) => { readonly code: number; readonly reason: string } | null;
+  readonly seedGeminiKey?: string | null;
+  readonly seedPromachosHomeAgentsMd?: string | null;
+  readonly setPromachosHome?: boolean;
+}) {
+  const scope = yield* Scope.Scope;
+  const fakeGemini = yield* startFakeGeminiLiveServer(
+    options?.rejectSetupOnConnection
+      ? { rejectSetupOnConnection: options.rejectSetupOnConnection }
+      : undefined,
+  );
+
+  const capturedLogs: string[] = [];
+  const captureLogger = Logger.make(({ message, cause }) => {
+    capturedLogs.push(`${String(message)} ${String(cause ?? "")}`);
+  });
+
+  const baseDir = yield* Effect.flatMap(FileSystem.FileSystem, (fs) =>
+    fs.makeTempDirectoryScoped({ prefix: "t3-promachos-voice-test-" }),
+  );
+  const pathService = yield* Path.Path;
+  const fsService = yield* FileSystem.FileSystem;
+
+  const homeDir = pathService.join(baseDir, "promachos-home");
+  yield* fsService.makeDirectory(homeDir, { recursive: true });
+  if (options?.seedPromachosHomeAgentsMd !== null) {
+    yield* fsService.writeFileString(
+      pathService.join(homeDir, "AGENTS.md"),
+      options?.seedPromachosHomeAgentsMd ??
+        "# Promachos Persona\nI am the Promachos, concise and direct.",
+    );
+  }
+  const otherProjectDir = pathService.join(baseDir, "other-code-project");
+  yield* fsService.makeDirectory(otherProjectDir, { recursive: true });
+
+  const layerConfig = ServerConfig.layerTest(baseDir, { prefix: "t3-voice-cfg-" });
+  const layerDb = SqlitePersistence.layerMemory;
+  const layerEnvId = Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+    getEnvironmentId: Effect.succeed(EnvironmentId.make("voice-test-env")),
+  });
+  const layerSecrets = ServerSecretStore.layer.pipe(
+    Layer.provide(layerConfig),
+    Layer.provide(NodeCrypto.layer),
+    Layer.provide(NodeServices.layer),
+  );
+  const layerSettings = ServerSettingsModule.layer.pipe(
+    Layer.provide(layerSecrets),
+    Layer.provideMerge(ManagedPolicy.layer),
+    Layer.provideMerge(layerDb),
+    Layer.provide(layerConfig),
+    Layer.provide(NodeCrypto.layer),
+    Layer.provide(NodeServices.layer),
+  );
+  const layerSecretResolver = SecretResolver.layer.pipe(
+    Layer.provide(layerSettings),
+    Layer.provide(layerConfig),
+    Layer.provide(NodeServices.layer),
+  );
+  const layerSessionStore = SessionStore.layer.pipe(
+    Layer.provide(layerDb),
+    Layer.provide(layerSecrets),
+    Layer.provide(layerEnvId),
+    Layer.provide(layerConfig),
+    Layer.provide(NodeServices.layer),
+    Layer.provide(NodeCrypto.layer),
+  );
+  const layerEventInfra = Layer.mergeAll(
+    OrchestrationEventStore.layer,
+    OrchestrationCommandReceipts.layer,
+  ).pipe(Layer.provide(layerDb));
+  const layerEventStore = EventStore.layerFromOrchestrationEventStore.pipe(
+    Layer.provide(layerEventInfra),
+  );
+  const layerReceipts = CommandReceiptStore.layerFromApplicationReceipts.pipe(
+    Layer.provide(layerEventInfra),
+  );
+  const stubCodexAdapter = {
+    instanceId: ProviderInstanceId.make("codex"),
+    driver: ProviderDriverKind.make("codex"),
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: () => Effect.die("No provider process needed for Promachos voice tests"),
+  } as ProviderAdapter.ProviderAdapterV2["Service"];
+  const layerOrchestration = ProviderReplayHarness.layerWithRegistry(
+    { name: "promachos-voice" },
+    ProviderAdapterRegistry.layerFromAdapters([stubCodexAdapter]),
+    {
+      databaseLayer: layerDb,
+      runEffectWorker: false,
+    },
+  );
+  const layerProjectStore = ProjectStore.layer.pipe(Layer.provide(layerDb));
+  const layerVoiceStore = PromachosVoiceStore.layer.pipe(Layer.provide(layerDb));
+  const layerVoiceConfig = PromachosVoiceConfig.makeLayer({
+    endpointUrl: fakeGemini.endpointUrl,
+    admissionTokenTtl: Duration.seconds(30),
+    disconnectGrace: Duration.millis(80),
+    idleTimeout: Duration.seconds(30),
+    maxDuration: Duration.seconds(60),
+    setupTimeout: Duration.seconds(5),
+    titleGenerationTimeout: Duration.seconds(2),
+    titleGenerator: ({ entries }) =>
+      Effect.succeed(entries.length > 0 ? "Sprint planning check-in" : null),
+    ...options?.configOverrides,
+  });
+
+  const layerBaseRuntime = Layer.mergeAll(
+    NodeCrypto.layer,
+    NodeCrypto.layerDigest,
+    NodeServices.layer,
+  );
+
+  const layerVoiceService = PromachosVoiceService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerVoiceStore,
+        layerVoiceConfig,
+        layerSettings,
+        layerSecretResolver,
+        layerSessionStore,
+        layerOrchestration,
+        layerProjectStore,
+        layerEventStore,
+        layerReceipts,
+        IdAllocator.layer,
+      ).pipe(Layer.provideMerge(layerBaseRuntime)),
+    ),
+  );
+
+  const layerAll = Layer.mergeAll(
+    layerDb,
+    layerConfig,
+    layerSecrets,
+    layerSettings,
+    layerSecretResolver,
+    layerSessionStore,
+    layerEventInfra,
+    layerEventStore,
+    layerReceipts,
+    layerOrchestration,
+    layerProjectStore,
+    IdAllocator.layer,
+    layerVoiceStore,
+    layerVoiceService,
+    Logger.layer([captureLogger]),
+  ).pipe(Layer.provideMerge(layerBaseRuntime));
+
+  const context = yield* Layer.buildWithScope(layerAll, scope);
+
+  const nativeHttp = guardHttpResponseWriteErrors(NodeHttp.createServer());
+  const httpLayer = ResourceWebSocketServer.layer(() => nativeHttp, {
+    host: "127.0.0.1",
+    port: 0,
+    gracefulShutdownTimeout: "10 millis",
+    websocket: { perMessageDeflate: true },
+  });
+  const routeLayer = HttpRouter.serve(promachosVoiceRouteLayer, { disableLogger: true }).pipe(
+    Layer.provide(Layer.succeedContext(context)),
+    Layer.provideMerge(httpLayer),
+  );
+  const httpCtx = yield* Layer.buildWithScope(routeLayer, scope);
+  const httpServer = Context.get(httpCtx, HttpServer.HttpServer);
+  const origin = HttpServer.formatAddress(httpServer.address);
+  const wsOrigin = origin.replace(/^http:/, "ws:");
+
+  const settingsSvc = Context.get(context, ServerSettingsModule.ServerSettingsService);
+  const projectStore = Context.get(context, ProjectStore.ProjectStoreV2);
+  const orchestrator = Context.get(context, Orchestrator.OrchestratorV2);
+  const projections = Context.get(context, ProjectionStore.ProjectionStoreV2);
+  const eventSink = Context.get(context, EventSink.EventSinkV2);
+  const ids = Context.get(context, IdAllocator.IdAllocatorV2);
+  const sessions = Context.get(context, SessionStore.SessionStore);
+  const voice = Context.get(context, PromachosVoiceService.PromachosVoiceService);
+  const voiceStore = Context.get(context, PromachosVoiceStore.PromachosVoiceStore);
+
+  const homeProjectId = ProjectId.make("proj-promachos-home");
+  const codeProjectId = ProjectId.make("proj-code");
+  const seedIso = IsoDateTime.make("2026-12-09T10:00:00.000Z");
+  yield* projectStore.apply({
+    sequence: 0,
+    eventId: EventId.make(`created:${homeProjectId}`),
+    aggregateKind: "project",
+    aggregateId: homeProjectId,
+    occurredAt: seedIso,
+    commandId: null,
+    causationEventId: null,
+    correlationId: null,
+    metadata: {},
+    type: "project.created",
+    payload: {
+      projectId: homeProjectId,
+      title: "Promachos Home",
+      workspaceRoot: homeDir,
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt: seedIso,
+      updatedAt: seedIso,
+    },
+  });
+  yield* projectStore.apply({
+    sequence: 0,
+    eventId: EventId.make(`created:${codeProjectId}`),
+    aggregateKind: "project",
+    aggregateId: codeProjectId,
+    occurredAt: seedIso,
+    commandId: null,
+    causationEventId: null,
+    correlationId: null,
+    metadata: {},
+    type: "project.created",
+    payload: {
+      projectId: codeProjectId,
+      title: "Code Project",
+      workspaceRoot: otherProjectDir,
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt: seedIso,
+      updatedAt: seedIso,
+    },
+  });
+  const homeProject = { id: homeProjectId, workspaceRoot: homeDir };
+  const codeProject = { id: codeProjectId, workspaceRoot: otherProjectDir };
+
+  yield* settingsSvc.updateSettings({
+    promachosHome: options?.setPromachosHome === false ? null : homeProject.id,
+    cloudSpeechCredentials: {
+      gemini:
+        options?.seedGeminiKey === undefined ? TEST_GEMINI_API_KEY : (options.seedGeminiKey ?? ""),
+    },
+  });
+
+  const issueAuthSession = (
+    scopes: ReadonlyArray<(typeof AuthStandardClientScopes)[number]> = AuthStandardClientScopes,
+    label = "Test client",
+  ) =>
+    Effect.gen(function* () {
+      const issued = yield* sessions.issue({
+        subject: `test-subject:${label}`,
+        method: "dpop-access-token",
+        scopes,
+        proofKeyThumbprint: `thumb-${label}`,
+        ttl: Duration.hours(1),
+        client: { label, deviceType: "desktop" },
+      });
+      return {
+        sessionId: issued.sessionId,
+        subject: `test-subject:${label}`,
+        method: "dpop-access-token" as const,
+        scopes: issued.scopes,
+        proofKeyThumbprint: `thumb-${label}`,
+      } satisfies EnvironmentAuth.AuthenticatedSession;
+    });
+
+  const createThread = (params: {
+    readonly threadId: ThreadId;
+    readonly projectId?: ProjectId;
+    readonly prismRole?: "promachos";
+    readonly title?: string;
+    readonly bare?: boolean;
+    readonly subagentParentThreadId?: ThreadId;
+  }) =>
+    Effect.gen(function* () {
+      const projectId = params.projectId ?? homeProject.id;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`test:create:${params.threadId}`),
+        threadId: params.threadId,
+        projectId,
+        title: params.title ?? "Promachos chat",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "server",
+        ...(params.prismRole ? { prismRole: params.prismRole } : {}),
+        ...(params.bare ? { bare: { additions: [] } } : {}),
+        ...(params.subagentParentThreadId
+          ? {
+              linkOrigin: {
+                sessionId: "remote-link-1",
+                label: "Remote environment",
+              },
+              delegatedFrom: {
+                environmentId: EnvironmentId.make("remote-env-1"),
+                threadId: params.subagentParentThreadId,
+                title: "Parent thread",
+              },
+            }
+          : {}),
+      });
+    });
+
+  return {
+    fakeGemini,
+    wsOrigin,
+    origin,
+    homeProject,
+    codeProject,
+    settingsSvc,
+    orchestrator,
+    projections,
+    eventSink,
+    ids,
+    sessions,
+    voice,
+    voiceStore,
+    issueAuthSession,
+    createThread,
+    capturedLogs,
+  };
+});
+
+describe("Promachos Gemini Live voice engine (#1224)", () => {
+  it.effect(
+    "keeps gemini out of HTTP batch STT CloudSpeechProvider and preserves old-row/old-client system_notice compatibility",
+    () =>
+      Effect.gen(function* () {
+        // CloudSpeechProvider must NEVER include gemini (batch HTTP STT stays untouched).
+        assert.isFalse(isCloudSpeechProvider("gemini"));
+        assert.isTrue(isCloudSpeechProvider("openai"));
+
+        // Promachos voice defaults decode cleanly with gemini-4-live and speed 1.0.
+        const decodedSettings = yield* decodeServerSettingsEffect({});
+        assert.deepEqual(decodedSettings.promachosVoice, DEFAULT_PROMACHOS_VOICE_SETTINGS);
+        assert.equal(decodedSettings.promachosVoice.model, DEFAULT_PROMACHOS_VOICE_MODEL);
+        assert.equal(decodedSettings.promachosVoice.voice, DEFAULT_PROMACHOS_VOICE_NAME);
+        assert.equal(decodedSettings.promachosVoice.speed, DEFAULT_PROMACHOS_VOICE_SPEED);
+        assert.equal(decodedSettings.promachosVoice.language, DEFAULT_PROMACHOS_VOICE_LANGUAGE);
+        assert.include(PROMACHOS_VOICE_PRESET_VOICES, DEFAULT_PROMACHOS_VOICE_NAME);
+        assert.equal(clampPromachosVoiceSpeed(0.1), MIN_PROMACHOS_VOICE_SPEED);
+        assert.equal(clampPromachosVoiceSpeed(5.0), MAX_PROMACHOS_VOICE_SPEED);
+        assert.equal(decodedSettings.cloudSpeechCredentials.gemini, "");
+
+        // Old system_notice rows without voiceCallReceipt still decode cleanly.
+        const oldRowJson = {
+          id: "item-old",
+          threadId: "thread-1",
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: "Old notice",
+          startedAt: "2026-12-09T10:00:00.000Z",
+          completedAt: "2026-12-09T10:00:00.000Z",
+          updatedAt: "2026-12-09T10:00:00.000Z",
+          type: "system_notice",
+          message: "Legacy message",
+        };
+        const decodedOld = yield* decodeTurnItemJsonEffect(oldRowJson);
+        assert.equal(decodedOld.type, "system_notice");
+        if (decodedOld.type === "system_notice") {
+          assert.isUndefined(decodedOld.voiceCallReceipt);
+          assert.equal(decodedOld.message, "Legacy message");
+        }
+
+        // New system_notice with voiceCallReceipt round-trips cleanly and carries readable message for old clients.
+        const receiptRow = yield* decodeTurnItemJsonEffect({
+          ...oldRowJson,
+          id: "item-voice-1",
+          message: "Sprint planning · 02:15",
+          voiceCallReceipt: {
+            callId: "voice:call-1",
+            title: "Sprint planning",
+            durationSeconds: 135,
+            startedAt: "2026-12-09T10:00:00.000Z",
+            endedAt: "2026-12-09T10:02:15.000Z",
+            entryCount: 4,
+            endReason: "hangup",
+          },
+        });
+        assert.equal(receiptRow.type, "system_notice");
+        if (receiptRow.type === "system_notice") {
+          assert.equal(
+            receiptRow.voiceCallReceipt?.callId,
+            PromachosVoiceCallId.make("voice:call-1"),
+          );
+          assert.equal(receiptRow.voiceCallReceipt?.durationSeconds, 135);
+          assert.equal(receiptRow.message, "Sprint planning · 02:15");
+        }
+        const liveEncoded = yield* encodeTurnItemEffect(receiptRow);
+        assert.equal(liveEncoded.type, "system_notice");
+      }),
+  );
+
+  it.live(
+    "enforces RPC auth, thread eligibility, draft materialization, single-active-call busy, and single-use WS token rules",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const operateSession = yield* h.issueAuthSession(AuthStandardClientScopes, "operator");
+        const readOnlySession = yield* h.issueAuthSession([AuthOrchestrationReadScope], "reader");
+
+        const promachosThreadId = ThreadId.make("thread-promachos-1");
+        yield* h.createThread({ threadId: promachosThreadId, prismRole: "promachos" });
+
+        const codeThreadId = ThreadId.make("thread-code-1");
+        yield* h.createThread({ threadId: codeThreadId, projectId: h.codeProject.id });
+
+        const subagentThreadId = ThreadId.make("thread-subagent-1");
+        yield* h.createThread({
+          threadId: subagentThreadId,
+          projectId: h.homeProject.id,
+          subagentParentThreadId: promachosThreadId,
+        });
+
+        const bareThreadId = ThreadId.make("thread-bare-1");
+        yield* h.createThread({
+          threadId: bareThreadId,
+          projectId: h.homeProject.id,
+          prismRole: "promachos",
+          bare: true,
+        });
+
+        // Read-only session rejected before opening any Gemini WS.
+        const readOnlyResult = yield* h.voice
+          .startVoiceCall(readOnlySession, { threadId: promachosThreadId })
+          .pipe(Effect.result);
+        assert.equal(readOnlyResult._tag, "Failure");
+        if (readOnlyResult._tag === "Failure") {
+          assert.equal(readOnlyResult.failure.code, "thread_ineligible");
+        }
+
+        // Non-Promachos, subagent, and bare threads rejected before opening any Gemini WS.
+        for (const ineligible of [codeThreadId, subagentThreadId, bareThreadId]) {
+          const res = yield* h.voice
+            .startVoiceCall(operateSession, { threadId: ineligible })
+            .pipe(Effect.result);
+          assert.equal(res._tag, "Failure");
+          if (res._tag === "Failure") {
+            assert.equal(res.failure.code, "thread_ineligible");
+          }
+        }
+        assert.equal(h.fakeGemini.connectionCount(), 0);
+
+        // Materializing an unsent Promachos draft creates a real Promachos thread and issues a call token.
+        const started = yield* h.voice.startVoiceCall(operateSession, {
+          materializeDraft: {
+            commandId: CommandId.make("draft-voice-1"),
+            title: "Morning catchup",
+          },
+        });
+        assert.equal(started.wsPath, PROMACHOS_VOICE_WS_PATH);
+        assert.equal(started.model, DEFAULT_PROMACHOS_VOICE_MODEL);
+        assert.equal(started.inputSampleRate, PROMACHOS_VOICE_INPUT_SAMPLE_RATE);
+        assert.equal(started.outputSampleRate, PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE);
+
+        // Second concurrent start atomically fails with explicit busy.
+        const busyResult = yield* h.voice
+          .startVoiceCall(operateSession, { threadId: promachosThreadId })
+          .pipe(Effect.result);
+        assert.equal(busyResult._tag, "Failure");
+        if (busyResult._tag === "Failure") {
+          assert.equal(busyResult.failure.code, "busy");
+          assert.equal(busyResult.failure.activeCallId, started.callId);
+          assert.equal(busyResult.failure.activeThreadId, started.threadId);
+        }
+
+        // Wrong token or mismatched callId/threadId rejected with HTTP 401 without consuming the slot.
+        const wrongTokenStatus = yield* expectWsUpgradeRejected(
+          `${h.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=wrong-token`,
+        );
+        assert.equal(wrongTokenStatus, 401);
+
+        const wrongBindingStatus = yield* expectWsUpgradeRejected(
+          `${h.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(started.token)}&threadId=other-thread`,
+        );
+        assert.equal(wrongBindingStatus, 401);
+
+        // Valid first connection succeeds with perMessageDeflate disabled.
+        const wsUrl = `${h.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(started.token)}&callId=${encodeURIComponent(started.callId)}&threadId=${encodeURIComponent(started.threadId)}`;
+        const client = yield* connectClientVoiceWs(wsUrl);
+        assert.isUndefined(client.upgradeHeaders["sec-websocket-extensions"]);
+
+        const readyFrame = yield* takeMatchingFrame(
+          client.jsonFrames,
+          (frame) => frame.type === "ready",
+        );
+        assert.equal(readyFrame.callId, started.callId);
+
+        // Reusing the already-consumed single-use token is rejected with HTTP 401.
+        const reuseStatus = yield* expectWsUpgradeRejected(wsUrl);
+        assert.equal(reuseStatus, 401);
+
+        // Clean hangup frees the slot and emits one receipt.
+        yield* client.sendJson({ type: "hangup" });
+        const endedFrame = yield* takeMatchingFrame(
+          client.jsonFrames,
+          (frame) => frame.type === "ended",
+        );
+        assert.equal(endedFrame.endReason, "hangup");
+        yield* Deferred.await(client.closed);
+
+        // Expired admission token (zero TTL) is rejected with HTTP 401 and releases the slot immediately (no sleep).
+        const hExpired = yield* makeHarness({
+          configOverrides: {
+            admissionTokenTtl: Duration.zero,
+          },
+        });
+        const expSession = yield* hExpired.issueAuthSession(AuthStandardClientScopes, "exp-user");
+        const expThread = ThreadId.make("thread-expired-token");
+        yield* hExpired.createThread({ threadId: expThread, prismRole: "promachos" });
+        const expiring = yield* hExpired.voice.startVoiceCall(expSession, {
+          threadId: expThread,
+        });
+        const expiredStatus = yield* expectWsUpgradeRejected(
+          `${hExpired.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(expiring.token)}`,
+        );
+        assert.equal(expiredStatus, 401);
+
+        // After expiry, a new start succeeds cleanly.
+        const nextStart = yield* hExpired.voice.startVoiceCall(expSession, {
+          threadId: expThread,
+        });
+        assert.notEqual(nextStart.callId, expiring.callId);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "bridges setup payload (x-goog-api-key only, no secret leaks), bidirectional PCM16, GoAway resumption, mid-call settings, barge-in without stopping agent, toolCallCancellation, approval refusal vs question answering, and transcript RPC",
+    () =>
+      Effect.gen(function* () {
+        let rejectThirdSetup = true;
+        const h = yield* makeHarness({
+          seedPromachosHomeAgentsMd: "# Promachos Home\nCall me Promachos. Be sharp and concise.",
+          rejectSetupOnConnection: (index) => {
+            // Connection 0: initial connect (accept)
+            // Connection 1: GoAway resumption (accept)
+            // Connection 2: mid-call voice change (reject once to test honest fallback!)
+            if (index === 2 && rejectThirdSetup) {
+              rejectThirdSetup = false;
+              return { code: 1008, reason: "Voice change not allowed during session resumption" };
+            }
+            return null;
+          },
+        });
+
+        const operateSession = yield* h.issueAuthSession(AuthStandardClientScopes, "operator");
+        const readOnlySession = yield* h.issueAuthSession([AuthOrchestrationReadScope], "reader");
+        const threadId = ThreadId.make("thread-live-bridge");
+        yield* h.createThread({ threadId, prismRole: "promachos" });
+
+        // Seed prior user-visible conversation so setup systemInstruction includes it.
+        const seedRunId = RunId.make("run-seed-1");
+        const nowUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 12, 0, 0));
+        yield* h.eventSink.write({
+          events: [
+            {
+              id: yield* h.ids.allocate.event({
+                threadId,
+                commandId: CommandId.make("seed:provider-thread"),
+              }),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: nowUtc,
+              payload: {
+                id: ProviderThreadId.make("pt-seed-1"),
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerSessionId: null,
+                appThreadId: threadId,
+                ownerNodeId: null,
+                nativeThreadRef: {
+                  driver: ProviderDriverKind.make("codex"),
+                  nativeId: "native-seed-1",
+                  strength: "strong",
+                },
+                nativeConversationHeadRef: null,
+                status: "active",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: nowUtc,
+                updatedAt: nowUtc,
+              },
+            },
+            {
+              id: yield* h.ids.allocate.event({
+                threadId,
+                commandId: CommandId.make("seed:run"),
+              }),
+              type: "run.created",
+              threadId,
+              runId: seedRunId,
+              occurredAt: nowUtc,
+              payload: {
+                id: seedRunId,
+                threadId,
+                ordinal: 1,
+                status: "running",
+                userMessageId: MessageId.make("msg-seed-1"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.4",
+                },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ProviderThreadId.make("pt-seed-1"),
+                rootNodeId: NodeId.make("node-seed-1"),
+                activeAttemptId: null,
+                requestedAt: nowUtc,
+                startedAt: nowUtc,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+            {
+              id: yield* h.ids.allocate.event({
+                threadId,
+                commandId: CommandId.make("seed:root-node"),
+              }),
+              type: "node.updated",
+              threadId,
+              runId: seedRunId,
+              nodeId: NodeId.make("node-seed-1"),
+              occurredAt: nowUtc,
+              payload: {
+                id: NodeId.make("node-seed-1"),
+                threadId,
+                runId: seedRunId,
+                parentNodeId: null,
+                rootNodeId: NodeId.make("node-seed-1"),
+                kind: "root_turn",
+                status: "running",
+                countsForRun: true,
+                providerThreadId: ProviderThreadId.make("pt-seed-1"),
+                providerTurnId: null,
+                nativeItemRef: null,
+                runtimeRequestId: null,
+                checkpointScopeId: null,
+                startedAt: nowUtc,
+                completedAt: null,
+              },
+            },
+            {
+              id: yield* h.ids.allocate.event({
+                threadId,
+                commandId: CommandId.make("seed:user-msg"),
+              }),
+              type: "turn-item.updated",
+              threadId,
+              runId: seedRunId,
+              occurredAt: nowUtc,
+              payload: {
+                id: TurnItemId.make("item-seed-user"),
+                threadId,
+                runId: seedRunId,
+                nodeId: NodeId.make("node-seed-1"),
+                providerThreadId: ProviderThreadId.make("pt-seed-1"),
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 0,
+                status: "completed",
+                title: null,
+                startedAt: nowUtc,
+                completedAt: nowUtc,
+                updatedAt: nowUtc,
+                type: "user_message",
+                messageId: MessageId.make("msg-seed-1"),
+                inputIntent: "turn_start",
+                text: "Please check the release checklist for Friday.",
+                attachments: [],
+                createdBy: "user",
+                creationSource: "server",
+              },
+            },
+            // Seed a pending approval_request and a pending user_input_request on the running turn.
+            {
+              id: yield* h.ids.allocate.event({
+                threadId,
+                commandId: CommandId.make("seed:approval-req"),
+              }),
+              type: "runtime-request.updated",
+              threadId,
+              runId: seedRunId,
+              occurredAt: nowUtc,
+              payload: {
+                id: RuntimeRequestId.make("req-approval-1"),
+                nodeId: NodeId.make("node-seed-1"),
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "command",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: nowUtc,
+                resolvedAt: null,
+              },
+            },
+            {
+              id: yield* h.ids.allocate.event({
+                threadId,
+                commandId: CommandId.make("seed:approval-item"),
+              }),
+              type: "turn-item.updated",
+              threadId,
+              runId: seedRunId,
+              occurredAt: nowUtc,
+              payload: {
+                id: TurnItemId.make("item-approval-1"),
+                threadId,
+                runId: seedRunId,
+                nodeId: NodeId.make("node-seed-1"),
+                providerThreadId: ProviderThreadId.make("pt-seed-1"),
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 0,
+                status: "pending",
+                title: "Command approval",
+                startedAt: nowUtc,
+                completedAt: null,
+                updatedAt: nowUtc,
+                type: "approval_request",
+                requestId: RuntimeRequestId.make("req-approval-1"),
+                requestKind: "command",
+                prompt: "Run rm -rf dist",
+                reason: "Needs destructive approval",
+              },
+            },
+            {
+              id: yield* h.ids.allocate.event({
+                threadId,
+                commandId: CommandId.make("seed:question-req"),
+              }),
+              type: "runtime-request.updated",
+              threadId,
+              runId: seedRunId,
+              occurredAt: nowUtc,
+              payload: {
+                id: RuntimeRequestId.make("req-question-1"),
+                nodeId: NodeId.make("node-seed-1"),
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: nowUtc,
+                resolvedAt: null,
+              },
+            },
+            {
+              id: yield* h.ids.allocate.event({
+                threadId,
+                commandId: CommandId.make("seed:question-item"),
+              }),
+              type: "turn-item.updated",
+              threadId,
+              runId: seedRunId,
+              occurredAt: nowUtc,
+              payload: {
+                id: TurnItemId.make("item-question-1"),
+                threadId,
+                runId: seedRunId,
+                nodeId: NodeId.make("node-seed-1"),
+                providerThreadId: ProviderThreadId.make("pt-seed-1"),
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 0,
+                status: "pending",
+                title: "Question",
+                startedAt: nowUtc,
+                completedAt: null,
+                updatedAt: nowUtc,
+                type: "user_input_request",
+                requestId: RuntimeRequestId.make("req-question-1"),
+                questions: [
+                  {
+                    id: "branch",
+                    header: "Target branch",
+                    question: "Which target branch should we ship?",
+                    options: [
+                      { label: "main", description: "Main branch" },
+                      { label: "release", description: "Release branch" },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        });
+
+        const started = yield* h.voice.startVoiceCall(operateSession, {
+          threadId,
+          voice: "Kore",
+          language: "en-US",
+          speed: 1.25,
+        });
+        const wsUrl = `${h.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(started.token)}`;
+        const client = yield* connectClientVoiceWs(wsUrl);
+        const conn0 = yield* h.fakeGemini.nextConnection;
+
+        // 1. Verify auth header ONLY (no API key in URL, no traceparent) and full setup payload.
+        assert.equal(conn0.headers["x-goog-api-key"], TEST_GEMINI_API_KEY);
+        assert.isUndefined(conn0.headers["traceparent"]);
+        assert.notInclude(conn0.url, TEST_GEMINI_API_KEY);
+        assert.notInclude(conn0.url, "key=");
+
+        const setupMsg = yield* Deferred.await(conn0.setupDeferred);
+        const setup = setupMsg.setup as Record<string, unknown>;
+        assert.equal(setup.model, `models/${DEFAULT_PROMACHOS_VOICE_MODEL}`);
+        assert.deepEqual(setup.contextWindowCompression, { slidingWindow: {} });
+        assert.deepEqual(setup.sessionResumption, {});
+        assert.deepEqual(setup.inputAudioTranscription, {});
+        assert.deepEqual(setup.outputAudioTranscription, {});
+        const genConfig = setup.generationConfig as Record<string, unknown>;
+        assert.deepEqual(genConfig.responseModalities, ["AUDIO"]);
+        assert.deepEqual(genConfig.thinkingConfig, { thinkingBudget: 0 });
+        const sysInst = setup.systemInstruction as { parts: Array<{ text: string }> };
+        assert.include(sysInst.parts[0]!.text, "Call me Promachos.");
+        assert.include(sysInst.parts[0]!.text, "Please check the release checklist for Friday.");
+        assert.include(sysInst.parts[0]!.text, "approval_request");
+        const toolDecls = (
+          setup.tools as Array<{ functionDeclarations: Array<{ name: string }> }>
+        )[0]!.functionDeclarations;
+        assert.deepEqual(
+          toolDecls.map((d) => d.name),
+          ["send_message", "steer", "interrupt", "get_status", "answer_request"],
+        );
+
+        yield* takeMatchingFrame(client.jsonFrames, (frame) => frame.type === "ready");
+
+        // 2. Binary PCM16 relay in both directions (16 kHz up, 24 kHz down).
+        const upPcm = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+        yield* client.sendBinary(upPcm);
+        const receivedAudioMsg = yield* conn0.messages.take;
+        const realtimeAudio = (
+          receivedAudioMsg.realtimeInput as { audio: { mimeType: string; data: string } }
+        ).audio;
+        assert.equal(realtimeAudio.mimeType, "audio/pcm;rate=16000");
+        assert.deepEqual(Uint8Array.from(Buffer.from(realtimeAudio.data, "base64")), upPcm);
+
+        const downPcm = new Uint8Array([9, 10, 11, 12, 13, 14, 15, 16]);
+        yield* conn0.sendJson({
+          serverContent: {
+            modelTurn: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: "audio/pcm;rate=24000",
+                    data: Buffer.from(downPcm).toString("base64"),
+                  },
+                },
+              ],
+            },
+          },
+        });
+        const receivedDownPcm = yield* Queue.take(client.binaryFrames);
+        assert.deepEqual(receivedDownPcm, downPcm);
+
+        // 3. Barge-in (`serverContent.interrupted`) flushes client playback WITHOUT stopping active coding run!
+        yield* conn0.sendJson({
+          serverContent: {
+            inputTranscription: { text: "Wait, ship codename Orion on Friday.", finished: true },
+            outputTranscription: { text: "Got it, noting codename Orion", finished: false },
+          },
+        });
+        yield* conn0.sendJson({
+          serverContent: { interrupted: true },
+        });
+        const flushFrame = yield* takeMatchingFrame(
+          client.jsonFrames,
+          (frame) => frame.type === "playback_flush" && frame.reason === "barge_in",
+        );
+        assert.equal(flushFrame.reason, "barge_in");
+        const runsAfterBargeIn = (yield* h.projections.getThreadRecords(threadId, ["runs"])).runs;
+        assert.equal(runsAfterBargeIn.find((r) => r.id === seedRunId)?.status, "running");
+
+        // 4. `answer_request` MUST explicitly refuse `approval_request` while succeeding for `user_input_request`.
+        yield* conn0.sendJson({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "tc-approval-1",
+                name: "answer_request",
+                args: { requestId: "req-approval-1", answers: { decision: "approve" } },
+              },
+              {
+                id: "tc-question-1",
+                name: "answer_request",
+                args: { requestId: "req-question-1", answers: { branch: "main" } },
+              },
+            ],
+          },
+        });
+        const toolResp1 = yield* conn0.messages.take;
+        const toolResp2 = yield* conn0.messages.take;
+        const allToolResponses = [toolResp1, toolResp2].flatMap(
+          (msg) =>
+            (
+              msg.toolResponse as {
+                functionResponses: Array<{ id: string; response: Record<string, unknown> }>;
+              }
+            ).functionResponses,
+        );
+        const approvalResp = allToolResponses.find((r) => r.id === "tc-approval-1");
+        const questionResp = allToolResponses.find((r) => r.id === "tc-question-1");
+        assert.isDefined(approvalResp);
+        assert.equal(approvalResp!.response.status, "refused");
+        assert.equal(approvalResp!.response.reason, "approval_requires_chat_confirmation");
+        assert.include(String(approvalResp!.response.message), "Approve or Deny");
+        assert.isDefined(questionResp);
+        assert.equal(
+          questionResp!.response.status,
+          "accepted",
+          `Unexpected answer_request response: ${encodeUnknownJson(questionResp!.response)}`,
+        );
+
+        // Verify approval_request is STILL pending (never answered over voice!), while user_input_request was resolved!
+        const reqsAfter = (yield* h.projections.getThreadRecords(threadId, ["runtimeRequests"]))
+          .runtimeRequests;
+        assert.equal(
+          reqsAfter.find((r) => r.id === RuntimeRequestId.make("req-approval-1"))?.status,
+          "pending",
+        );
+        assert.equal(
+          reqsAfter.find((r) => r.id === RuntimeRequestId.make("req-question-1"))?.status,
+          "resolved",
+        );
+
+        // 5. `toolCallCancellation.ids` cleanly cancels a tool call and suppresses sending a toolResponse.
+        yield* conn0.sendJson({
+          toolCallCancellation: { ids: ["tc-cancelled-1"] },
+        });
+        yield* conn0.sendJson({
+          toolCall: {
+            functionCalls: [{ id: "tc-cancelled-1", name: "get_status", args: {} }],
+          },
+        });
+        // Follow immediately with a non-cancelled get_status so we prove tc-cancelled-1 never produced a toolResponse.
+        yield* conn0.sendJson({
+          toolCall: {
+            functionCalls: [{ id: "tc-status-ok", name: "get_status", args: {} }],
+          },
+        });
+        const statusRespMsg = yield* conn0.messages.take;
+        const statusResps = (
+          statusRespMsg.toolResponse as {
+            functionResponses: Array<{ id: string; response: Record<string, unknown> }>;
+          }
+        ).functionResponses;
+        assert.equal(statusResps.length, 1);
+        assert.equal(statusResps[0]!.id, "tc-status-ok");
+        assert.equal(statusResps[0]!.response.status, "ok");
+
+        const takeToolResponse = (
+          inbox: AsyncInbox<Record<string, unknown>>,
+          expectedId?: string,
+        ) =>
+          Effect.gen(function* () {
+            while (true) {
+              const msg = yield* takeMatchingInboxMessage(inbox, (m) => "toolResponse" in m);
+              const responses = (
+                msg.toolResponse as {
+                  functionResponses: Array<{ id: string; response: Record<string, unknown> }>;
+                }
+              ).functionResponses;
+              if (expectedId === undefined) return responses;
+              const match = responses.find((r) => r.id === expectedId);
+              if (match !== undefined) return [match];
+            }
+          });
+
+        // 5b. Non-blocking thread tools: `steer`, `send_message`, and `interrupt` dispatch real commands and return receipts.
+        yield* conn0.sendJson({
+          toolCall: {
+            functionCalls: [
+              { id: "tc-steer-1", name: "steer", args: { text: "Focus on unit tests first." } },
+            ],
+          },
+        });
+        const steerResp = (yield* takeToolResponse(conn0.messages, "tc-steer-1"))[0]!;
+        assert.equal(steerResp.id, "tc-steer-1");
+        assert.equal(steerResp.response.status, "accepted");
+
+        yield* conn0.sendJson({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "tc-send-1",
+                name: "send_message",
+                args: { text: "Then summarize the test coverage." },
+              },
+            ],
+          },
+        });
+        const sendResp = (yield* takeToolResponse(conn0.messages, "tc-send-1"))[0]!;
+        assert.equal(sendResp.id, "tc-send-1");
+        assert.equal(sendResp.response.status, "accepted");
+
+        yield* conn0.sendJson({
+          toolCall: {
+            functionCalls: [{ id: "tc-interrupt-1", name: "interrupt", args: {} }],
+          },
+        });
+        const interruptResp = (yield* takeToolResponse(conn0.messages, "tc-interrupt-1"))[0]!;
+        assert.equal(interruptResp.id, "tc-interrupt-1");
+        assert.equal(interruptResp.response.status, "accepted");
+
+        // 6. `sessionResumptionUpdate` + `GoAway` transparently reconnects upstream without dropping client WS.
+        yield* conn0.sendJson({
+          sessionResumptionUpdate: { newHandle: "resume-handle-abc", resumable: true },
+        });
+        yield* conn0.sendJson({
+          goAway: { timeLeft: "5s" },
+        });
+        const conn1 = yield* h.fakeGemini.nextConnection;
+        const setup1 = (yield* Deferred.await(conn1.setupDeferred)).setup as Record<
+          string,
+          unknown
+        >;
+        assert.deepEqual(setup1.sessionResumption, { handle: "resume-handle-abc" });
+        yield* takeMatchingFrame(
+          client.jsonFrames,
+          (frame) => frame.type === "state" && frame.state === "reconnecting",
+        );
+        yield* takeMatchingFrame(
+          client.jsonFrames,
+          (frame) => frame.type === "state" && frame.state === "listening",
+        );
+
+        // Audio continues flowing on resumed conn1.
+        const postResumePcm = new Uint8Array([21, 22, 23, 24]);
+        yield* client.sendBinary(postResumePcm);
+        const resumedAudioMsg = yield* conn1.messages.take;
+        const resumedAudio = (resumedAudioMsg.realtimeInput as { audio: { data: string } }).audio;
+        assert.deepEqual(Uint8Array.from(Buffer.from(resumedAudio.data, "base64")), postResumePcm);
+
+        // 7. Mid-call voice/language update when resumption rejects it reports appliedImmediately: false honestly.
+        yield* client.sendJson({ type: "update_settings", voice: "Fenrir", speed: 1.5 });
+        const conn2Rejected = yield* h.fakeGemini.nextConnection;
+        yield* Deferred.await(conn2Rejected.setupDeferred);
+        const settingsFrame = yield* takeMatchingFrame(
+          client.jsonFrames,
+          (frame) => frame.type === "settings_applied",
+        );
+        assert.equal(settingsFrame.appliedImmediately, false);
+        assert.equal(settingsFrame.voice, "Kore");
+        assert.equal(settingsFrame.speed, 1.5);
+        assert.include(String(settingsFrame.note), "next call");
+
+        // 8. Hangup finalizes call idempotently, emits ONE system_notice (voiceCallReceipt), and loads via read-scoped RPC.
+        yield* client.sendJson({ type: "hangup" });
+        const endedFrame = yield* takeMatchingFrame(
+          client.jsonFrames,
+          (frame) => frame.type === "ended",
+        );
+        assert.equal(endedFrame.title, "Sprint planning check-in");
+        yield* Deferred.await(client.closed);
+
+        const recordsAfter = yield* h.projections.getThreadRecords(threadId, ["turnItems"]);
+        const receiptNotices = recordsAfter.turnItems.filter(
+          (item) => item.type === "system_notice" && item.voiceCallReceipt !== undefined,
+        );
+        assert.equal(receiptNotices.length, 1);
+        const notice = receiptNotices[0]!;
+        if (notice.type === "system_notice") {
+          assert.equal(notice.voiceCallReceipt?.callId, started.callId);
+          assert.equal(notice.voiceCallReceipt?.title, "Sprint planning check-in");
+          assert.isAtLeast(notice.voiceCallReceipt?.entryCount ?? 0, 2);
+        }
+
+        // Read-scoped RPC returns full ordered transcript for read-only session.
+        const transcript = yield* h.voice.getVoiceCallTranscript(readOnlySession, {
+          threadId,
+          callId: started.callId,
+        });
+        assert.equal(transcript.status, "finalized");
+        assert.equal(transcript.title, "Sprint planning check-in");
+        assert.isAtLeast(transcript.entries.length, 2);
+        assert.equal(transcript.entries[0]!.speaker, "user");
+        assert.include(transcript.entries[0]!.text, "codename Orion");
+
+        // Cross-thread lookup is refused (not_found).
+        const otherThreadId = ThreadId.make("thread-other-promachos");
+        yield* h.createThread({ threadId: otherThreadId, prismRole: "promachos" });
+        const crossThread = yield* h.voice
+          .getVoiceCallTranscript(readOnlySession, {
+            threadId: otherThreadId,
+            callId: started.callId,
+          })
+          .pipe(Effect.result);
+        assert.equal(crossThread._tag, "Failure");
+        if (crossThread._tag === "Failure") {
+          assert.equal(crossThread.failure.code, "not_found");
+        }
+
+        // Zero secret leaks in any captured logs!
+        assert.notInclude(h.capturedLogs.join("\n"), TEST_GEMINI_API_KEY);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live("immediately tears down active call and upstream WS on live session revocation", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const session = yield* h.issueAuthSession(AuthStandardClientScopes, "revocable-device");
+      const threadId = ThreadId.make("thread-revoke");
+      yield* h.createThread({ threadId, prismRole: "promachos" });
+
+      const started = yield* h.voice.startVoiceCall(session, { threadId });
+      const client = yield* connectClientVoiceWs(
+        `${h.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(started.token)}`,
+      );
+      const upstream = yield* h.fakeGemini.nextConnection;
+      yield* Deferred.await(upstream.setupDeferred);
+      yield* takeMatchingFrame(client.jsonFrames, (frame) => frame.type === "ready");
+
+      // Revoke the user's auth session while the call is active.
+      yield* h.sessions.revoke(session.sessionId);
+
+      // Both client WS and upstream Gemini WS tear down immediately, and finalizer records session_revoked.
+      const ended = yield* takeMatchingFrame(client.jsonFrames, (frame) => frame.type === "ended");
+      assert.equal(ended.endReason, "session_revoked");
+      yield* Deferred.await(client.closed);
+      yield* Deferred.await(upstream.closed);
+
+      const stored = yield* h.voiceStore.getCall(threadId, started.callId);
+      assert.isTrue(Option.isSome(stored));
+      if (Option.isSome(stored)) {
+        assert.equal(stored.value.status, "finalized");
+        assert.equal(stored.value.endReason, "session_revoked");
+      }
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "finalizes idempotently with fallback 'Voice chat' title on unexpected disconnect grace expiry and idle timeout",
+    () =>
+      Effect.gen(function* () {
+        // 1. Unexpected client disconnect -> grace expiry -> finalized once with fallback "Voice chat" title.
+        const h1 = yield* makeHarness({
+          configOverrides: {
+            disconnectGrace: Duration.millis(40),
+            titleGenerator: () => Effect.succeed(null),
+          },
+        });
+        const session1 = yield* h1.issueAuthSession(AuthStandardClientScopes, "grace-user");
+        const thread1 = ThreadId.make("thread-disconnect-grace");
+        yield* h1.createThread({ threadId: thread1, prismRole: "promachos" });
+
+        const start1 = yield* h1.voice.startVoiceCall(session1, { threadId: thread1 });
+        const client1 = yield* connectClientVoiceWs(
+          `${h1.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(start1.token)}`,
+        );
+        const upstream1 = yield* h1.fakeGemini.nextConnection;
+        yield* Deferred.await(upstream1.setupDeferred);
+        yield* takeMatchingFrame(client1.jsonFrames, (frame) => frame.type === "ready");
+
+        // Drop client without sending hangup.
+        yield* client1.close();
+        yield* Deferred.await(upstream1.closed);
+
+        const stored1 = yield* h1.voiceStore.getCall(thread1, start1.callId);
+        assert.isTrue(Option.isSome(stored1));
+        if (Option.isSome(stored1)) {
+          assert.equal(stored1.value.status, "finalized");
+          assert.equal(stored1.value.endReason, "disconnect_timeout");
+          assert.equal(stored1.value.title, "Voice chat");
+        }
+        const notices1 = (yield* h1.projections.getThreadRecords(thread1, [
+          "turnItems",
+        ])).turnItems.filter(
+          (item) => item.type === "system_notice" && item.voiceCallReceipt !== undefined,
+        );
+        assert.equal(notices1.length, 1);
+
+        // 2. Idle timeout finalizes cleanly with idle_timeout.
+        const h2 = yield* makeHarness({
+          configOverrides: {
+            idleTimeout: Duration.millis(60),
+          },
+        });
+        const session2 = yield* h2.issueAuthSession(AuthStandardClientScopes, "idle-user");
+        const thread2 = ThreadId.make("thread-idle-timeout");
+        yield* h2.createThread({ threadId: thread2, prismRole: "promachos" });
+
+        const start2 = yield* h2.voice.startVoiceCall(session2, { threadId: thread2 });
+        const client2 = yield* connectClientVoiceWs(
+          `${h2.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(start2.token)}`,
+        );
+        const upstream2 = yield* h2.fakeGemini.nextConnection;
+        yield* Deferred.await(upstream2.setupDeferred);
+        yield* takeMatchingFrame(client2.jsonFrames, (frame) => frame.type === "ready");
+
+        const ended2 = yield* takeMatchingFrame(
+          client2.jsonFrames,
+          (frame) => frame.type === "ended",
+        );
+        assert.equal(ended2.endReason, "idle_timeout");
+        yield* Deferred.await(client2.closed);
+        yield* Deferred.await(upstream2.closed);
+
+        // 3. Hard max duration cap finalizes cleanly with max_duration + fallback persona when AGENTS.md missing.
+        const h3 = yield* makeHarness({
+          seedPromachosHomeAgentsMd: null,
+          configOverrides: {
+            maxDuration: Duration.millis(70),
+            idleTimeout: Duration.seconds(30),
+          },
+        });
+        const session3 = yield* h3.issueAuthSession(AuthStandardClientScopes, "maxdur-user");
+        const thread3 = ThreadId.make("thread-max-duration");
+        yield* h3.createThread({ threadId: thread3, prismRole: "promachos" });
+        const start3 = yield* h3.voice.startVoiceCall(session3, { threadId: thread3 });
+        const client3 = yield* connectClientVoiceWs(
+          `${h3.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(start3.token)}`,
+        );
+        const upstream3 = yield* h3.fakeGemini.nextConnection;
+        const setup3 = (yield* Deferred.await(upstream3.setupDeferred)).setup as Record<
+          string,
+          unknown
+        >;
+        const sysInst3 = setup3.systemInstruction as { parts: Array<{ text: string }> };
+        assert.include(sysInst3.parts[0]!.text, "Promachos");
+        yield* takeMatchingFrame(client3.jsonFrames, (frame) => frame.type === "ready");
+        const ended3 = yield* takeMatchingFrame(
+          client3.jsonFrames,
+          (frame) => frame.type === "ended",
+        );
+        assert.equal(ended3.endReason, "max_duration");
+        yield* Deferred.await(client3.closed);
+        yield* Deferred.await(upstream3.closed);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "cursor-tracked narration forwards replies, status transitions, questions, and approvals while excluding voice receipts, raw tool logs, and secret requests",
+    () =>
+      Effect.sync(() => {
+        const state = createNarrationState(10);
+        const threadId = ThreadId.make("thread-narration");
+        const runId = RunId.make("run-1");
+        const now = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 12, 0, 0));
+
+        const baseItem = {
+          threadId,
+          runId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        };
+
+        // Sequence <= cursor is ignored.
+        assert.isNull(
+          formatThreadEventForNarration(
+            {
+              sequence: 10,
+              commandId: null,
+              event: {
+                id: "ev-10" as never,
+                type: "turn-item.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...baseItem,
+                  id: TurnItemId.make("item-old"),
+                  status: "completed",
+                  type: "assistant_message",
+                  messageId: MessageId.make("msg-old"),
+                  text: "Old reply",
+                  streaming: false,
+                },
+              },
+            },
+            state,
+          ),
+        );
+
+        // Voice call receipt notice is EXCLUDED.
+        assert.isNull(
+          formatThreadEventForNarration(
+            {
+              sequence: 11,
+              commandId: null,
+              event: {
+                id: "ev-11" as never,
+                type: "turn-item.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...baseItem,
+                  id: TurnItemId.make("item-receipt"),
+                  status: "completed",
+                  type: "system_notice",
+                  message: "Voice chat · 00:45",
+                  voiceCallReceipt: {
+                    callId: PromachosVoiceCallId.make("voice:1"),
+                    title: "Voice chat",
+                    durationSeconds: 45,
+                    startedAt: IsoDateTime.make("2026-12-09T12:00:00.000Z"),
+                    endedAt: IsoDateTime.make("2026-12-09T12:00:45.000Z"),
+                    entryCount: 2,
+                  },
+                },
+              },
+            },
+            state,
+          ),
+        );
+
+        // Raw command_execution log is EXCLUDED.
+        assert.isNull(
+          formatThreadEventForNarration(
+            {
+              sequence: 12,
+              commandId: null,
+              event: {
+                id: "ev-12" as never,
+                type: "turn-item.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...baseItem,
+                  id: TurnItemId.make("item-cmd"),
+                  status: "completed",
+                  type: "command_execution",
+                  input: "git status",
+                  output: "clean",
+                  exitCode: 0,
+                },
+              },
+            },
+            state,
+          ),
+        );
+
+        // secret_request is EXCLUDED.
+        assert.isNull(
+          formatThreadEventForNarration(
+            {
+              sequence: 13,
+              commandId: null,
+              event: {
+                id: "ev-13" as never,
+                type: "turn-item.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...baseItem,
+                  id: TurnItemId.make("item-secret"),
+                  status: "pending",
+                  type: "secret_request",
+                  label: "Stripe API Key",
+                  reason: "Need Stripe key",
+                  secretStatus: "pending",
+                },
+              },
+            },
+            state,
+          ),
+        );
+
+        // Completed assistant_message IS forwarded.
+        const reply = formatThreadEventForNarration(
+          {
+            sequence: 14,
+            commandId: null,
+            event: {
+              id: "ev-14" as never,
+              type: "turn-item.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                ...baseItem,
+                id: TurnItemId.make("item-reply"),
+                status: "completed",
+                type: "assistant_message",
+                messageId: MessageId.make("msg-reply"),
+                text: "All unit tests passed.",
+                streaming: false,
+              },
+            },
+          },
+          state,
+        );
+        assert.include(reply ?? "", "All unit tests passed.");
+
+        // Pending approval_request IS forwarded with chat-tap warning.
+        const approval = formatThreadEventForNarration(
+          {
+            sequence: 15,
+            commandId: null,
+            event: {
+              id: "ev-15" as never,
+              type: "turn-item.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                ...baseItem,
+                id: TurnItemId.make("item-appr"),
+                status: "pending",
+                type: "approval_request",
+                requestId: RuntimeRequestId.make("req-appr"),
+                requestKind: "command",
+                prompt: "Deploy to production",
+              },
+            },
+          },
+          state,
+        );
+        assert.include(approval ?? "", "do NOT approve over voice");
+        assert.include(approval ?? "", "Deploy to production");
+      }),
+  );
+});

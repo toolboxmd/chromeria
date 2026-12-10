@@ -4,6 +4,7 @@ import { NativeInputEvidence, NativeExecutionSegment, UsageClosure } from "./nat
 import { PeerTaskObservation, PeerTaskResult, PeerTaskSnapshot, PeerTaskStop } from "./peerTask.ts";
 import { PeerCeiling } from "./peerAuthority.ts";
 import { BareLaunchRequest, ThreadBare, BareReceipt } from "./bareLaunch.ts";
+import { VoiceCallReceipt } from "./promachosVoice.ts";
 import { PrismLane, StoredPrismRole } from "./prism.ts";
 import {
   ExecutionPurpose,
@@ -2514,6 +2515,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("system_notice"),
     bareReceipt: Schema.optional(BareReceipt),
+    voiceCallReceipt: Schema.optional(VoiceCallReceipt),
     message: Schema.String,
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
     mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
@@ -3599,6 +3601,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("system_notice"),
     bareReceipt: Schema.optional(BareReceipt),
+    voiceCallReceipt: Schema.optional(VoiceCallReceipt),
     message: Schema.String,
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
     mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),

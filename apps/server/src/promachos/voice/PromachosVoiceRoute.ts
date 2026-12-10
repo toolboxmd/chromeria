@@ -1,0 +1,49 @@
+import { PROMACHOS_VOICE_WS_PATH } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+
+import { requestUrl } from "../../requestUrl.ts";
+import * as PromachosVoiceService from "./PromachosVoiceService.ts";
+
+/**
+ * WebSocket media/control endpoint for Promachos Gemini Live voice calls (`/ws/promachos-voice`).
+ * Mounted under `/ws/` with `perMessageDeflate: false` in `ResourceWebSocketServer`.
+ * Validates and atomically consumes the single-use call admission token and verifies the bound
+ * auth session is still active before upgrading.
+ */
+export const promachosVoiceRouteLayer = Layer.unwrap(
+  Effect.gen(function* () {
+    const voice = yield* PromachosVoiceService.PromachosVoiceService;
+
+    return HttpRouter.add(
+      "GET",
+      PROMACHOS_VOICE_WS_PATH,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const url = requestUrl(request);
+        if (Option.isNone(url)) {
+          return HttpServerResponse.empty({ status: 400 });
+        }
+        const token = url.value.searchParams.get("token") ?? "";
+        const callId = url.value.searchParams.get("callId") ?? undefined;
+        const threadId = url.value.searchParams.get("threadId") ?? undefined;
+        if (token.trim().length === 0) {
+          return HttpServerResponse.empty({ status: 401 });
+        }
+
+        const binding = yield* voice.consumeAdmissionToken({ token, callId, threadId });
+        if (binding === null) {
+          return HttpServerResponse.empty({ status: 401 });
+        }
+
+        const socket = yield* request.upgrade.pipe(
+          Effect.onError(() => voice.releaseSlot(binding.callId)),
+        );
+        yield* voice.runVoiceSocket(socket, binding);
+        return HttpServerResponse.empty();
+      }),
+    );
+  }),
+);

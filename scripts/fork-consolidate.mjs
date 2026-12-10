@@ -91,6 +91,7 @@ const order = [
   "provider-update-wait",
   "dictation-startup",
   "usage-limits-state",
+  "promachos-voice",
   "fork-maintenance",
 ];
 

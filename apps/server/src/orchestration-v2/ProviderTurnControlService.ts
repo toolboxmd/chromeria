@@ -21,6 +21,7 @@ import * as Stream from "effect/Stream";
 
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as PromachosVoiceStore from "../promachos/voice/PromachosVoiceStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -128,6 +129,9 @@ export const layer: Layer.Layer<
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
+    const promachosVoiceStore = yield* Effect.serviceOption(
+      PromachosVoiceStore.PromachosVoiceStore,
+    );
 
     const load = Effect.fn("ProviderTurnControlService.load")(function* (input: {
       readonly threadId: ThreadId;
@@ -500,14 +504,23 @@ export const layer: Layer.Layer<
           // Fork: a bare thread gets no app model context or sender note, as at turn start; app notices
           // name their source in their own header.
           const { bare } = yield* projections.getThread(input.threadId);
-          const appContext =
-            bare !== undefined
-              ? []
-              : yield* McpAppModelContext.forProvider(mcpAppModelContext, input.threadId);
           const steerText = projectComposerContextForProvider({
             text: message.text,
             records: message.context?.records ?? [],
           });
+          const mcpAppContext =
+            bare !== undefined
+              ? []
+              : yield* McpAppModelContext.forProvider(mcpAppModelContext, input.threadId);
+          const voiceContext =
+            bare !== undefined || steerText.trim().startsWith("/")
+              ? { callIds: [], entries: [] }
+              : yield* PromachosVoiceStore.forProvider(promachosVoiceStore, {
+                  threadId: input.threadId,
+                  providerThreadId: loaded.providerThread.id,
+                  nativeThreadId: loaded.providerThread.nativeThreadRef?.nativeId,
+                });
+          const appContext = [...mcpAppContext, ...voiceContext.entries];
           yield* loaded.session.value
             .steerTurn({
               purpose: executionPurposeOf(run),
@@ -537,6 +550,13 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
+              Effect.tap(() =>
+                PromachosVoiceStore.markDeliveredForProvider(promachosVoiceStore, {
+                  callIds: voiceContext.callIds,
+                  providerThreadId: loaded.providerThread.id,
+                  nativeThreadId: loaded.providerThread.nativeThreadRef?.nativeId,
+                }),
+              ),
               Effect.catchTags({
                 ProviderAdapterSteerDeclinedError: (cause) =>
                   Effect.fail(

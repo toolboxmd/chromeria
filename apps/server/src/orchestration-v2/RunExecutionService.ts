@@ -50,6 +50,7 @@ import * as Stream from "effect/Stream";
 
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as PromachosVoiceStore from "../promachos/voice/PromachosVoiceStore.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -788,6 +789,9 @@ export const layer: Layer.Layer<
     const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
+    const promachosVoiceStore = yield* Effect.serviceOption(
+      PromachosVoiceStore.PromachosVoiceStore,
+    );
     const previewAgentActivity = yield* PreviewAgentActivity.PreviewAgentActivity;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const finalizationObserver = yield* RunFinalizationService.RunFinalizationObserver;
@@ -2525,10 +2529,20 @@ export const layer: Layer.Layer<
           }),
         );
         yield* touchMcpCredential;
-        const appContext =
+        const isSlashCommand = input.message.text.trim().startsWith("/");
+        const mcpAppContext =
           input.appThread.bare !== undefined
             ? []
             : yield* McpAppModelContext.forProvider(mcpAppModelContext, input.run.threadId);
+        const voiceContext =
+          input.appThread.bare !== undefined || input.resume === true || isSlashCommand
+            ? { callIds: [], entries: [] }
+            : yield* PromachosVoiceStore.forProvider(promachosVoiceStore, {
+                threadId: input.run.threadId,
+                providerThreadId: input.providerThread.id,
+                nativeThreadId: input.providerThread.nativeThreadRef?.nativeId,
+              });
+        const appContext = [...mcpAppContext, ...voiceContext.entries];
         const turnInput = {
           purpose: executionPurposeOf(input.run),
           appThread: input.appThread,
@@ -2630,6 +2644,17 @@ export const layer: Layer.Layer<
         ).pipe(
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
+          Effect.tap(() =>
+            Ref.get(latestProviderThread).pipe(
+              Effect.flatMap((providerThread) =>
+                PromachosVoiceStore.markDeliveredForProvider(promachosVoiceStore, {
+                  callIds: voiceContext.callIds,
+                  providerThreadId: providerThread.id,
+                  nativeThreadId: providerThread.nativeThreadRef?.nativeId,
+                }),
+              ),
+            ),
+          ),
           Effect.tap(() =>
             Fiber.await(providerEventFiber).pipe(
               Effect.raceFirst(touchMcpCredential.pipe(Effect.delay("1 hour"), Effect.forever)),

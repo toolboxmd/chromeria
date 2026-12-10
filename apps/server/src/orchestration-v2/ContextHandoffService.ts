@@ -14,7 +14,10 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+
+import * as PromachosVoiceStore from "../promachos/voice/PromachosVoiceStore.ts";
 
 import {
   DEFAULT_HANDOFF_TOKEN_CAP,
@@ -386,6 +389,9 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
   function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const promachosVoiceStore = yield* Effect.serviceOption(
+      PromachosVoiceStore.PromachosVoiceStore,
+    );
     const historyBudget = handoffByteCap(
       yield* handoffTokenCapConfig.pipe(Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP)),
     );
@@ -515,11 +521,56 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           coveredRunOrdinals: input.coveredRunOrdinals,
           items: input.deltaItems,
         });
+        const voiceForkMessages =
+          Option.isNone(promachosVoiceStore) || input.sourceThreadId === input.targetThreadId
+            ? []
+            : yield* Effect.forEach(
+                input.deltaItems.filter(
+                  (
+                    item,
+                  ): item is Extract<OrchestrationV2TurnItem, { readonly type: "system_notice" }> =>
+                    item.type === "system_notice" && item.voiceCallReceipt !== undefined,
+                ),
+                (item) =>
+                  promachosVoiceStore.value
+                    .getCall(input.sourceThreadId, item.voiceCallReceipt!.callId)
+                    .pipe(
+                      Effect.orElseSucceed(() => Option.none()),
+                      Effect.map((found) => {
+                        if (Option.isNone(found)) return null;
+                        const text = PromachosVoiceStore.formatVoiceCallTranscriptForContext({
+                          title: found.value.title,
+                          startedAt: found.value.startedAt,
+                          durationSeconds: found.value.durationSeconds,
+                          entries: found.value.entries,
+                          maxBytes: Math.min(historyBudget, 8 * 1024),
+                        });
+                        if (text.length === 0) return null;
+                        return {
+                          role: "user" as const,
+                          text,
+                          threadId: item.threadId,
+                          runId: item.runId,
+                          itemId: item.id,
+                          providerThreadId: item.providerThreadId,
+                          status: item.status,
+                          kind: "user_message" as const,
+                        };
+                      }),
+                    ),
+              ).pipe(
+                Effect.map((list) =>
+                  list.filter((entry): entry is NonNullable<typeof entry> => entry !== null),
+                ),
+              );
         const selected = selectHistory({
-          messages: input.deltaItems.flatMap((item) => {
-            const message = historicalMessage(limitCommandOutput(item));
-            return message === null ? [] : [message];
-          }),
+          messages: [
+            ...input.deltaItems.flatMap((item) => {
+              const message = historicalMessage(limitCommandOutput(item));
+              return message === null ? [] : [message];
+            }),
+            ...voiceForkMessages,
+          ],
           coverage,
           budget: historyBudget,
         });

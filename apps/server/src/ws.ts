@@ -9,8 +9,14 @@ import { abandonScheduledReport } from "./spectrum/humanReportRpc.ts";
 import { SPECTRUM_WS_METHODS } from "@t3tools/contracts";
 import type * as PromachosLaunch from "./promachos/PromachosLaunch.ts";
 import * as PromachosRpc from "./promachos/PromachosRpc.ts";
+import * as PromachosVoiceService from "./promachos/voice/PromachosVoiceService.ts";
 import { withoutPromachosClaims } from "./promachos/PromachosClientCommands.ts";
-import { PROMACHOS_HOME_WS_METHODS, SCHEDULED_TASK_RUNS_WS_METHODS } from "@t3tools/contracts";
+import {
+  PROMACHOS_HOME_WS_METHODS,
+  PROMACHOS_VOICE_WS_METHODS,
+  PromachosVoiceCallError,
+  SCHEDULED_TASK_RUNS_WS_METHODS,
+} from "@t3tools/contracts";
 import {
   AgentToolsListError,
   GitCommandError,
@@ -2071,6 +2077,9 @@ export const layerWsRpc = (
       const projectStore = yield* ProjectStore.ProjectStoreV2;
       const projectService = yield* ProjectService.ProjectService;
       const promachos = yield* PromachosRpc.makeHandlers;
+      const promachosVoice = yield* Effect.serviceOption(
+        PromachosVoiceService.PromachosVoiceService,
+      );
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const threadWorkspace = yield* ThreadWorkspaceService.ThreadWorkspaceService;
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
@@ -4063,6 +4072,24 @@ export const layerWsRpc = (
             ),
           ),
         [PROMACHOS_HOME_WS_METHODS.create]: (input) => promachos.createHome(input),
+        [PROMACHOS_VOICE_WS_METHODS.startVoiceCall]: (input) =>
+          Option.isSome(promachosVoice)
+            ? promachosVoice.value.startVoiceCall(currentSession, input)
+            : Effect.fail(
+                new PromachosVoiceCallError({
+                  code: "internal_error",
+                  detail: "Promachos voice service is not configured on this environment.",
+                }),
+              ),
+        [PROMACHOS_VOICE_WS_METHODS.getVoiceCallTranscript]: (input) =>
+          Option.isSome(promachosVoice)
+            ? promachosVoice.value.getVoiceCallTranscript(currentSession, input)
+            : Effect.fail(
+                new PromachosVoiceCallError({
+                  code: "internal_error",
+                  detail: "Promachos voice service is not configured on this environment.",
+                }),
+              ),
         [WS_METHODS.projectsCreateNew]: (input) =>
           managedFolders
             .createNamedProject(input)
@@ -4912,6 +4939,7 @@ export const layer = Layer.unwrap(
     const peerAuthority = yield* PeerAuthority.PeerAuthority;
     const deviceViewers = yield* DeviceHubProxy.DeviceViewers;
     const previewViewers = yield* ServerBrowserStream.PreviewViewers;
+    const promachosVoice = yield* Effect.serviceOption(PromachosVoiceService.PromachosVoiceService);
     const sql = yield* SqlClient.SqlClient;
     return HttpRouter.add(
       "GET",
@@ -5036,6 +5064,14 @@ export const layer = Layer.unwrap(
                 Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, peerAuthority)),
                 Layer.provide(Layer.succeed(DeviceHubProxy.DeviceViewers, deviceViewers)),
                 Layer.provide(Layer.succeed(ServerBrowserStream.PreviewViewers, previewViewers)),
+                Layer.provide(
+                  Option.isSome(promachosVoice)
+                    ? Layer.succeed(
+                        PromachosVoiceService.PromachosVoiceService,
+                        promachosVoice.value,
+                      )
+                    : Layer.empty,
+                ),
                 Layer.provide(
                   SourceControlDiscovery.layer.pipe(
                     Layer.provide(
