@@ -100,6 +100,17 @@ interface PendingSettingsPatch {
 
 const WS_OPEN = 1;
 
+function findLastDefined<T, R>(
+  items: readonly T[],
+  select: (item: T) => R | undefined,
+): R | undefined {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const value = select(items[i]!);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
 const IDLE_SNAPSHOT: PromachosVoiceCallSnapshot = {
   phase: "idle",
   callId: null,
@@ -260,6 +271,17 @@ export class PromachosVoiceController {
     const audioSession = this.audio;
     this.audio = null;
     audioSession?.dispose();
+    // Preserve any unacknowledged voice/language intent queued before disconnect.
+    const unackedVoice =
+      this.pendingSettings?.voice ?? findLastDefined(this.inFlightSettings, (e) => e.voice);
+    if (unackedVoice !== undefined) {
+      this.nextCallOverrides.voice = unackedVoice;
+    }
+    const unackedLanguage =
+      this.pendingSettings?.language ?? findLastDefined(this.inFlightSettings, (e) => e.language);
+    if (unackedLanguage !== undefined) {
+      this.nextCallOverrides.language = unackedLanguage;
+    }
     this.readyReceived = false;
     this.pendingSettings = null;
     this.inFlightSettings = [];
@@ -390,9 +412,6 @@ export class PromachosVoiceController {
         return false;
       }
 
-      // Consumed deferred overrides on the new call start.
-      this.nextCallOverrides = {};
-
       if (
         options.materializeDraft !== undefined &&
         (options.shouldNavigateToMaterializedThread?.() ?? true)
@@ -495,6 +514,8 @@ export class PromachosVoiceController {
     switch (frame.type) {
       case "ready":
         this.readyReceived = true;
+        // Consume deferred redial overrides only once the call actually reaches ready.
+        this.nextCallOverrides = {};
         this.audio?.setSpeed(this.pendingSettings?.speed ?? frame.speed);
         this.emit({
           callId: frame.callId,
@@ -526,37 +547,42 @@ export class PromachosVoiceController {
         this.emit({ assistantLevel: 0 });
         break;
       case "settings_applied": {
-        this.audio?.setSpeed(frame.speed);
         const req = this.inFlightSettings.shift();
+        const latestQueuedVoice = findLastDefined(this.inFlightSettings, (e) => e.voice);
+        const latestQueuedLanguage = findLastDefined(this.inFlightSettings, (e) => e.language);
+        const latestQueuedSpeed = findLastDefined(this.inFlightSettings, (e) => e.speed);
+        if (latestQueuedSpeed === undefined) {
+          this.audio?.setSpeed(frame.speed);
+        }
         if (req) {
           if (req.voice !== undefined) {
-            const voiceSuperseded = this.inFlightSettings.some(
-              (entry) => entry.voice !== undefined,
-            );
-            if (!voiceSuperseded) {
-              if (!frame.appliedImmediately && req.voice !== frame.voice) {
-                this.nextCallOverrides.voice = req.voice;
-              } else if (frame.appliedImmediately) {
+            if (!frame.appliedImmediately) {
+              const desiredVoice = latestQueuedVoice ?? req.voice;
+              if (desiredVoice !== frame.voice) {
+                this.nextCallOverrides.voice = desiredVoice;
+              } else {
                 delete this.nextCallOverrides.voice;
               }
+            } else if (latestQueuedVoice === undefined) {
+              delete this.nextCallOverrides.voice;
             }
           }
           if (req.language !== undefined) {
-            const languageSuperseded = this.inFlightSettings.some(
-              (entry) => entry.language !== undefined,
-            );
-            if (!languageSuperseded) {
-              if (!frame.appliedImmediately && req.language !== frame.language) {
-                this.nextCallOverrides.language = req.language;
-              } else if (frame.appliedImmediately) {
+            if (!frame.appliedImmediately) {
+              const desiredLanguage = latestQueuedLanguage ?? req.language;
+              if (desiredLanguage !== frame.language) {
+                this.nextCallOverrides.language = desiredLanguage;
+              } else {
                 delete this.nextCallOverrides.language;
               }
+            } else if (latestQueuedLanguage === undefined) {
+              delete this.nextCallOverrides.language;
             }
           }
         }
         this.emit({
           voice: frame.voice,
-          speed: frame.speed,
+          speed: latestQueuedSpeed ?? frame.speed,
           language: frame.language,
           notice: !frame.appliedImmediately
             ? {

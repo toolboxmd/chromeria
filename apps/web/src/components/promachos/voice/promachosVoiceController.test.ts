@@ -635,4 +635,213 @@ describe("PromachosVoiceController", () => {
     );
     controller.hangup();
   });
+
+  it("preserves promised redial voice and language across mid-queue WS 1006 disconnect", async () => {
+    const fakeSock1 = createFakeSocket();
+    const fakeSock2 = createFakeSocket();
+    let sockIdx = 0;
+    const fakeAudio1 = createFakeAudio();
+    const fakeAudio2 = createFakeAudio();
+    let audioIdx = 0;
+
+    const startRpc = vi.fn().mockResolvedValue(STARTED_RESULT);
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-1006-queue",
+      createSocket: () => (sockIdx++ === 0 ? fakeSock1.socket : fakeSock2.socket),
+      startAudio: async () => (audioIdx++ === 0 ? fakeAudio1.session : fakeAudio2.session),
+    });
+
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+      language: "auto",
+    });
+    fakeSock1.receiveJson({
+      type: "ready",
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T05:00:00.000Z",
+    });
+
+    // Send overlapping voice and language updates before replies arrive.
+    controller.updateSettings({ voice: "Kore", language: "pl" });
+    controller.updateSettings({ voice: "Aoede", language: "de" });
+    controller.updateSettings({ voice: "Kore", language: "pl" });
+
+    // First reply defers Kore/pl and shows next-call notice; socket drops with 1006 before next reply.
+    fakeSock1.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: false,
+      note: "Voice or language change will apply on the next call.",
+    });
+    expect(controller.getSnapshot().notice?.message).toBe(
+      "Voice or language change will apply on the next call.",
+    );
+
+    fakeSock1.socket.onclose?.({ code: 1006, reason: "Connection dropped" } as CloseEvent);
+    expect(controller.getSnapshot().phase).toBe("idle");
+
+    // Redial must carry Kore and pl.
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+      language: "auto",
+    });
+    expect(startRpc).toHaveBeenLastCalledWith(
+      ENV_ID,
+      expect.objectContaining({
+        voice: "Kore",
+        language: "pl",
+      }),
+    );
+    controller.hangup();
+  });
+
+  it("keeps deferred redial override intact when a redial disconnects before ready", async () => {
+    const sockets = [createFakeSocket(), createFakeSocket(), createFakeSocket()];
+    let sockIdx = 0;
+    const audios = [createFakeAudio(), createFakeAudio(), createFakeAudio()];
+    let audioIdx = 0;
+
+    const startRpc = vi.fn().mockResolvedValue(STARTED_RESULT);
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-retry",
+      createSocket: () => sockets[sockIdx++]!.socket,
+      startAudio: async () => audios[audioIdx++]!.session,
+    });
+
+    // Call 1: defer Kore and hang up.
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+    });
+    sockets[0]!.receiveJson({
+      type: "ready",
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T05:00:00.000Z",
+    });
+    controller.updateSettings({ voice: "Kore" });
+    sockets[0]!.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: false,
+    });
+    controller.hangup();
+
+    // Call 2 (first redial): RPC succeeds with Kore, then socket drops with 1006 BEFORE ready.
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+    });
+    expect(startRpc).toHaveBeenLastCalledWith(ENV_ID, expect.objectContaining({ voice: "Kore" }));
+    sockets[1]!.socket.onclose?.({ code: 1006, reason: "Handshake failed" } as CloseEvent);
+    expect(controller.getSnapshot().phase).toBe("idle");
+
+    // Call 3 (retry): must STILL request Kore since call 2 never reached ready!
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+    });
+    expect(startRpc).toHaveBeenLastCalledWith(ENV_ID, expect.objectContaining({ voice: "Kore" }));
+
+    // Once call 3 reaches ready, the deferred override is consumed.
+    sockets[2]!.receiveJson({
+      type: "ready",
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Kore",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T05:01:00.000Z",
+    });
+    controller.hangup();
+  });
+
+  it("does not revert newer local playback speed when a stale settings_applied reply arrives", async () => {
+    const fakeSock = createFakeSocket();
+    const fakeAudio = createFakeAudio();
+
+    const controller = new PromachosVoiceController({
+      startRpc: vi.fn().mockResolvedValue(STARTED_RESULT),
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-speed",
+      createSocket: () => fakeSock.socket,
+      startAudio: async () => fakeAudio.session,
+    });
+
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+    });
+    fakeSock.receiveJson({
+      type: "ready",
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T05:00:00.000Z",
+    });
+    fakeAudio.setSpeed.mockClear();
+
+    // Select 1.25x, then 2x before either reply arrives.
+    controller.updateSettings({ speed: 1.25 });
+    controller.updateSettings({ speed: 2.0 });
+    expect(fakeAudio.setSpeed).toHaveBeenLastCalledWith(2.0);
+    expect(controller.getSnapshot().speed).toBe(2.0);
+    fakeAudio.setSpeed.mockClear();
+
+    // Deliver only the first (stale) reply for 1.25x -> must NOT revert audio or UI from 2.0x!
+    fakeSock.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.25,
+      language: "auto",
+      appliedImmediately: true,
+    });
+    expect(fakeAudio.setSpeed).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().speed).toBe(2.0);
+
+    // Deliver the second reply for 2.0x -> now applies cleanly.
+    fakeSock.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 2.0,
+      language: "auto",
+      appliedImmediately: true,
+    });
+    expect(fakeAudio.setSpeed).toHaveBeenCalledWith(2.0);
+    expect(controller.getSnapshot().speed).toBe(2.0);
+    controller.hangup();
+  });
 });
