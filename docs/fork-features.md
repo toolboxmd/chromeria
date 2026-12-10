@@ -1838,6 +1838,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
   "upstreamFiles": [
     "packages/client-runtime/src/work-log/threadFeed.ts",
     "apps/mobile/src/components/ui/Button.android.tsx",
+    "apps/mobile/src/features/home/thread-swipe-actions.tsx",
     "apps/mobile/src/features/threads/UsageLimitRecoveryCard.tsx",
     "apps/server/src/auth/RpcAuthorization.test.ts",
     "apps/web/src/components/AppSidebarLayout.tsx",

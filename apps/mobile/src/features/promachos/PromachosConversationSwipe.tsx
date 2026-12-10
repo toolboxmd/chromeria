@@ -21,8 +21,8 @@ import {
 } from "../threads/threadListV2";
 
 /**
- * The home thread list's swipe actions on a Promachos conversation: settle and snooze in the
- * list, wake or un-settle in the Snoozed and Settled groups.
+ * Swipe actions on a Promachos conversation: swipe left for the primary action (settle, or wake /
+ * un-settle in the Snoozed and Settled groups), swipe right for snooze where snoozable.
  */
 export function PromachosConversationSwipe(props: {
   readonly thread: EnvironmentThreadShell;
@@ -88,7 +88,7 @@ export function PromachosConversationSwipe(props: {
     })),
     { id: "snooze:custom", title: gt({ context: "custom snooze time" })`Custom…` },
   ];
-  const secondaryAction =
+  const snoozeAction =
     swipe.secondary === "snooze"
       ? {
           accessibilityLabel: gt`Choose when to snooze ${{ title }}`,
@@ -142,9 +142,10 @@ export function PromachosConversationSwipe(props: {
         enableTrackpadSwipe
         fullSwipeAction="primary"
         fullSwipeWidth={width - 32}
+        leftAction={snoozeAction}
         onDelete={() => actions.confirmDeleteThread(thread)}
         primaryAction={primaryAction}
-        secondaryAction={secondaryAction}
+        secondaryAction={null}
         threadTitle={title}
       >
         {() => props.children}
