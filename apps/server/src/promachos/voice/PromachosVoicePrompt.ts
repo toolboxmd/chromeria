@@ -1,4 +1,8 @@
-import type { OrchestrationV2TurnItem, ThreadId } from "@t3tools/contracts";
+import type {
+  OrchestrationV2TurnItem,
+  PromachosVoiceTranscriptEntry,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -12,6 +16,7 @@ import * as ServerSettings from "../../serverSettings.ts";
 const MAX_PERSONA_CHARS = 8_000;
 const MAX_HISTORY_MESSAGES = 12;
 const MAX_HISTORY_CHARS = 6_000;
+const MAX_CURRENT_CALL_CHARS = 4_000;
 
 const DEFAULT_PROMACHOS_VOICE_PERSONA =
   "You are the Promachos, the user's personal colleague in Chromeria. Speak concisely, directly, and naturally as in a real-time phone conversation.";
@@ -69,12 +74,43 @@ function selectRecentVisibleMessages(
   return kept;
 }
 
+function selectCurrentCallEntries(
+  entries: ReadonlyArray<PromachosVoiceTranscriptEntry>,
+): ReadonlyArray<{ readonly speaker: "User" | "Promachos"; readonly text: string }> {
+  const cleaned = entries
+    .map((entry) => ({
+      speaker: (entry.speaker === "user" ? "User" : "Promachos") as "User" | "Promachos",
+      text: entry.text.trim(),
+    }))
+    .filter((entry) => entry.text.length > 0);
+  const kept: Array<{ readonly speaker: "User" | "Promachos"; readonly text: string }> = [];
+  let remaining = MAX_CURRENT_CALL_CHARS;
+  for (let i = cleaned.length - 1; i >= 0; i--) {
+    const entry = cleaned[i]!;
+    const line = `${entry.speaker}: ${entry.text}`;
+    if (line.length <= remaining) {
+      kept.unshift(entry);
+      remaining -= line.length + 1;
+    } else if (kept.length === 0 && remaining > 40) {
+      kept.unshift({
+        speaker: entry.speaker,
+        text: clampChars(entry.text, Math.max(20, remaining - entry.speaker.length - 2)),
+      });
+      break;
+    } else {
+      break;
+    }
+  }
+  return kept;
+}
+
 export const buildPromachosVoiceSystemInstruction = Effect.fn(
   "PromachosVoice.buildSystemInstruction",
 )(function* (input: {
   readonly threadId: ThreadId;
   readonly language: string;
   readonly kitText?: string | undefined;
+  readonly currentCallEntries?: ReadonlyArray<PromachosVoiceTranscriptEntry> | undefined;
 }) {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
@@ -125,6 +161,19 @@ export const buildPromachosVoiceSystemInstruction = Effect.fn(
         [
           "## Recent Thread Conversation",
           ...recentMessages.map((entry) => `${entry.speaker}: ${entry.text}`),
+        ].join("\n"),
+      );
+    }
+  }
+
+  if (input.currentCallEntries !== undefined && input.currentCallEntries.length > 0) {
+    const currentCall = selectCurrentCallEntries(input.currentCallEntries);
+    if (currentCall.length > 0) {
+      sections.push(
+        [
+          "## Current Voice Call So Far (Reconnected Session)",
+          "The live audio stream reconnected without a native resumption handle. Continue naturally from this spoken context without repeating yourself:",
+          ...currentCall.map((entry) => `${entry.speaker}: ${entry.text}`),
         ].join("\n"),
       );
     }

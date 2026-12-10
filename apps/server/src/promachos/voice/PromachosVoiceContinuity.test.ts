@@ -23,6 +23,7 @@ import {
   ProviderThreadId,
   RunAttemptId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -1513,6 +1514,417 @@ describe("Promachos voice cross-provider appContext continuity (#1224)", () => {
           assert.equal(voiceCallBatchQueries, 1);
           assert.isAtMost(voiceCallRowsFetched, 8);
         }).pipe(Effect.provide(layerVoice));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "uses SQLite 3.51.0-compatible split boundary lookups (no correlated ORDER BY) and keeps speech across scheduled freshContext runs while clearing on manual /clear",
+    () =>
+      Effect.gen(function* () {
+        const boundarySqlStatements: string[] = [];
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-voice-sql351-" });
+
+        const layerDb = SqlitePersistence.layerMemory;
+        const layerInstrumentedSql = Layer.effect(
+          SqlClient.SqlClient,
+          Effect.map(SqlClient.SqlClient, (baseSql) => {
+            return new Proxy(baseSql, {
+              apply(target, thisArg, argArray) {
+                const strings = argArray[0];
+                const sqlText = Array.isArray(strings) ? strings.join("?") : "";
+                if (sqlText.includes("FROM orchestration_v2_projection_runs AS b")) {
+                  boundarySqlStatements.push(sqlText);
+                }
+                return Reflect.apply(target, thisArg, argArray);
+              },
+            });
+          }),
+        ).pipe(Layer.provide(layerDb));
+
+        const layerEventInfra = Layer.mergeAll(
+          OrchestrationEventStore.layer,
+          OrchestrationCommandReceipts.layer,
+        ).pipe(Layer.provide(layerDb));
+        const layerEventStore = EventStore.layerFromOrchestrationEventStore.pipe(
+          Layer.provide(layerEventInfra),
+        );
+        const layerReceipts = CommandReceiptStore.layerFromApplicationReceipts.pipe(
+          Layer.provide(layerEventInfra),
+        );
+        const layerProjectionStore = ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provide(layerDb),
+        );
+        const layerStores = Layer.mergeAll(
+          layerEventInfra,
+          layerEventStore,
+          layerProjectionStore,
+          ProjectStore.layer,
+          layerReceipts,
+          EffectOutbox.layer,
+          TurnItemPositionStore.layer,
+        ).pipe(Layer.provide(layerDb));
+        const layerEventSink = EventSink.layerFromStores.pipe(
+          Layer.provide(Layer.merge(layerStores, ThreadViewers.layer)),
+          Layer.provide(layerDb),
+        );
+        const layerVoice = PromachosVoiceStore.layer.pipe(Layer.provide(layerInstrumentedSql));
+        const layerAll = Layer.mergeAll(
+          layerDb,
+          layerEventSink,
+          layerVoice,
+          IdAllocator.layer,
+        ).pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(NodeCrypto.layer, NodeCrypto.layerDigest, NodeServices.layer),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const store = yield* PromachosVoiceStore.PromachosVoiceStore;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const ids = yield* IdAllocator.IdAllocatorV2;
+          const now = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 17, 0, 0));
+          const threadId = ThreadId.make(`thread-sql351-${baseDir.slice(-6)}`);
+          const ptId = ProviderThreadId.make("pt-sql351");
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: yield* ids.allocate.event({
+                  threadId,
+                  commandId: CommandId.make("sql351:thread"),
+                }),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeAppThread(threadId, now),
+              },
+            ],
+          });
+
+          const callId = PromachosVoiceCallId.make("voice:sql351-call-1");
+          yield* store.createCall({
+            callId,
+            threadId,
+            model: "gemini-4-live",
+            voice: "Puck",
+            language: "auto",
+            startedAt: IsoDateTime.make("2026-12-09T17:00:00.000Z"),
+            afterRunOrdinal: 0,
+          });
+          yield* store.finalizeCall({
+            callId,
+            title: "SQLite 3.51 proof",
+            endedAt: IsoDateTime.make("2026-12-09T17:01:00.000Z"),
+            durationSeconds: 60,
+            endReason: "hangup",
+            afterRunOrdinal: 0,
+            receiptTurnItemId: TurnItemId.make("voice-call:sql351-1"),
+            entries: [
+              {
+                id: "e-sql351",
+                speaker: "user",
+                text: SPOKEN_FACT,
+                timestamp: IsoDateTime.make("2026-12-09T17:00:10.000Z"),
+              },
+            ],
+          });
+
+          // 1. Seed a scheduled freshContext run (ordinal 1) -> must NOT clear earlier speech!
+          const schedRunId = RunId.make("run-sched-fresh-1");
+          const schedMsgId = MessageId.make("msg-sched-fresh-1");
+          yield* eventSink.write({
+            events: [
+              {
+                id: yield* ids.allocate.event({
+                  threadId,
+                  commandId: CommandId.make("sql351:sched-run"),
+                }),
+                type: "run.created",
+                threadId,
+                runId: schedRunId,
+                occurredAt: now,
+                payload: {
+                  id: schedRunId,
+                  threadId,
+                  ordinal: 1,
+                  status: "completed",
+                  freshContext: true,
+                  userMessageId: schedMsgId,
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("codex"),
+                    model: "gpt-5.4",
+                  },
+                  providerInstanceId: ProviderInstanceId.make("codex"),
+                  providerThreadId: ptId,
+                  rootNodeId: NodeId.make("node-sched-1"),
+                  activeAttemptId: null,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: yield* ids.allocate.event({
+                  threadId,
+                  commandId: CommandId.make("sql351:sched-item"),
+                }),
+                type: "turn-item.updated",
+                threadId,
+                runId: schedRunId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item-sched-msg-1"),
+                  threadId,
+                  runId: schedRunId,
+                  nodeId: NodeId.make("node-sched-1"),
+                  providerThreadId: ptId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 0,
+                  status: "completed",
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "user_message",
+                  messageId: schedMsgId,
+                  inputIntent: "turn_start",
+                  text: "Scheduled check",
+                  attachments: [],
+                  createdBy: "user",
+                  creationSource: "server",
+                  scheduledTaskId: ScheduledTaskId.make("sched-task-1"),
+                },
+              },
+            ],
+          });
+
+          const afterScheduled = yield* store.listUnseenForProvider({
+            threadId,
+            providerThreadId: ptId,
+            nativeThreadId: "native-sql351-1",
+          });
+          assert.equal(afterScheduled.entries.length, 1);
+          assert.include(afterScheduled.entries[0]!.text, SPOKEN_FACT);
+
+          // Verify SQL avoids correlated outer table reference in ORDER BY (SQLite 3.51.0 constraint).
+          assert.isAtLeast(boundarySqlStatements.length, 1);
+          for (const stmt of boundarySqlStatements) {
+            assert.isFalse(
+              /ORDER\s+BY[^)]*\bb\./i.test(stmt),
+              `Boundary SQL must not reference outer alias 'b.' in ORDER BY: ${stmt}`,
+            );
+          }
+
+          // 2. Seed a manual non-scheduled /clear run (ordinal 2) -> MUST clear earlier speech!
+          const manualRunId = RunId.make("run-manual-clear-2");
+          yield* eventSink.write({
+            events: [
+              {
+                id: yield* ids.allocate.event({
+                  threadId,
+                  commandId: CommandId.make("sql351:manual-run"),
+                }),
+                type: "run.created",
+                threadId,
+                runId: manualRunId,
+                occurredAt: now,
+                payload: {
+                  id: manualRunId,
+                  threadId,
+                  ordinal: 2,
+                  status: "completed",
+                  freshContext: true,
+                  userMessageId: MessageId.make("msg-manual-clear-2"),
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("codex"),
+                    model: "gpt-5.4",
+                  },
+                  providerInstanceId: ProviderInstanceId.make("codex"),
+                  providerThreadId: ptId,
+                  rootNodeId: NodeId.make("node-manual-2"),
+                  activeAttemptId: null,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+            ],
+          });
+
+          const afterManualClear = yield* store.listUnseenForProvider({
+            threadId,
+            providerThreadId: ptId,
+            nativeThreadId: "native-sql351-2",
+          });
+          assert.equal(afterManualClear.entries.length, 0);
+        }).pipe(Effect.provide(layerAll));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "bounds voice call transcript reads in ContextHandoffService.prepareForkDelta once the combined history budget is spent",
+    () =>
+      Effect.gen(function* () {
+        let getCallCount = 0;
+        const layerDb = SqlitePersistence.layerMemory;
+        const layerBaseVoice = PromachosVoiceStore.layer.pipe(Layer.provide(layerDb));
+        const layerCountingVoice = Layer.effect(
+          PromachosVoiceStore.PromachosVoiceStore,
+          Effect.map(PromachosVoiceStore.PromachosVoiceStore, (base) => ({
+            ...base,
+            getCall: (threadId, callId) => {
+              getCallCount += 1;
+              return base.getCall(threadId, callId);
+            },
+          })),
+        ).pipe(Layer.provide(layerBaseVoice));
+        const layerProjectionStore = ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provide(layerDb),
+        );
+        const layerHandoff = ContextHandoffService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(IdAllocator.layer, layerProjectionStore, layerCountingVoice),
+          ),
+        );
+        const layerAll = Layer.mergeAll(
+          layerDb,
+          layerProjectionStore,
+          layerCountingVoice,
+          layerHandoff,
+          IdAllocator.layer,
+        ).pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(NodeCrypto.layer, NodeCrypto.layerDigest, NodeServices.layer),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const voiceStore = yield* PromachosVoiceStore.PromachosVoiceStore;
+          const handoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
+          const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+          const ids = yield* IdAllocator.IdAllocatorV2;
+          const now = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 18, 0, 0));
+          const sourceThreadId = ThreadId.make("thread-fork-source-bounded");
+          const targetThreadId = ThreadId.make("thread-fork-target-bounded");
+
+          yield* projectionStore.apply({
+            id: yield* ids.allocate.event({
+              threadId: sourceThreadId,
+              commandId: CommandId.make("cont:create-fork-bounded-source"),
+            }),
+            type: "thread.created",
+            threadId: sourceThreadId,
+            occurredAt: now,
+            payload: makeAppThread(sourceThreadId, now),
+          });
+          yield* projectionStore.apply({
+            id: yield* ids.allocate.event({
+              threadId: targetThreadId,
+              commandId: CommandId.make("cont:create-fork-bounded-target"),
+            }),
+            type: "thread.created",
+            threadId: targetThreadId,
+            occurredAt: now,
+            payload: makeAppThread(targetThreadId, now),
+          });
+
+          // Seed 30 finalized voice calls each with ~6 KiB of spoken text (> 180 KiB total).
+          const receiptItems = [];
+          for (let i = 1; i <= 30; i += 1) {
+            const callId = PromachosVoiceCallId.make(
+              `voice:fork-hist-${String(i).padStart(2, "0")}`,
+            );
+            const startedAt = IsoDateTime.make(
+              `2026-12-09T18:${String(i).padStart(2, "0")}:00.000Z`,
+            );
+            const endedAt = IsoDateTime.make(`2026-12-09T18:${String(i).padStart(2, "0")}:30.000Z`);
+            yield* voiceStore.createCall({
+              callId,
+              threadId: sourceThreadId,
+              model: "gemini-4-live",
+              voice: "Puck",
+              language: "auto",
+              startedAt,
+              afterRunOrdinal: 0,
+            });
+            yield* voiceStore.finalizeCall({
+              callId,
+              title: `Fork call ${i}`,
+              endedAt,
+              durationSeconds: 30,
+              endReason: "hangup",
+              afterRunOrdinal: 0,
+              receiptTurnItemId: TurnItemId.make(`voice-call:fork-hist-${i}`),
+              entries: [
+                {
+                  id: `e-fork-${i}`,
+                  speaker: "user",
+                  text: `Fork spoken payload ${i}: ${"z".repeat(6000)}`,
+                  timestamp: startedAt,
+                },
+              ],
+            });
+            receiptItems.push({
+              id: TurnItemId.make(`voice-call:fork-hist-${i}`),
+              threadId: sourceThreadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: i,
+              status: "completed" as const,
+              title: `Fork call ${i}`,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "system_notice" as const,
+              message: `Fork call ${i} · 00:30`,
+              voiceCallReceipt: {
+                callId,
+                title: `Fork call ${i}`,
+                durationSeconds: 30,
+                startedAt,
+                endedAt,
+                entryCount: 1,
+              },
+            });
+          }
+
+          getCallCount = 0;
+          const handoff = yield* handoffService.prepareForkDelta({
+            sourceThreadId,
+            targetThreadId,
+            targetRunId: RunId.make("run-fork-bounded-1"),
+            transferId: ContextTransferId.make("transfer-fork-bounded-1"),
+            fromProviderThreadIds: [ProviderThreadId.make("pt-fork-src")],
+            toProviderThreadId: ProviderThreadId.make("pt-fork-dst"),
+            fromProviderInstanceId: ProviderInstanceId.make("codex"),
+            toProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+            coveredRunOrdinals: { from: 1, to: 1 },
+            deltaItems: receiptItems,
+            createdAt: now,
+          });
+
+          // Combined default fork history budget (~64 KiB) fills long before reading all 30 receipts!
+          assert.isBelow(getCallCount, 30);
+          assert.isAtLeast(getCallCount, 1);
+          assert.isTrue(
+            handoff.history?.messages.some((msg) => msg.text.includes("Fork spoken payload 30")) ??
+              false,
+          );
+        }).pipe(Effect.provide(layerAll));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

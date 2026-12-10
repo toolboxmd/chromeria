@@ -521,56 +521,67 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           coveredRunOrdinals: input.coveredRunOrdinals,
           items: input.deltaItems,
         });
-        const voiceForkMessages =
-          Option.isNone(promachosVoiceStore) || input.sourceThreadId === input.targetThreadId
-            ? []
-            : yield* Effect.forEach(
-                input.deltaItems.filter(
-                  (
-                    item,
-                  ): item is Extract<OrchestrationV2TurnItem, { readonly type: "system_notice" }> =>
-                    item.type === "system_notice" && item.voiceCallReceipt !== undefined,
-                ),
-                (item) =>
-                  promachosVoiceStore.value
-                    .getCall(input.sourceThreadId, item.voiceCallReceipt!.callId)
-                    .pipe(
-                      Effect.orElseSucceed(() => Option.none()),
-                      Effect.map((found) => {
-                        if (Option.isNone(found)) return null;
-                        const text = PromachosVoiceStore.formatVoiceCallTranscriptForContext({
-                          title: found.value.title,
-                          startedAt: found.value.startedAt,
-                          durationSeconds: found.value.durationSeconds,
-                          entries: found.value.entries,
-                          maxBytes: Math.min(historyBudget, 8 * 1024),
-                        });
-                        if (text.length === 0) return null;
-                        return {
-                          role: "user" as const,
-                          text,
-                          threadId: item.threadId,
-                          runId: item.runId,
-                          itemId: item.id,
-                          providerThreadId: item.providerThreadId,
-                          status: item.status,
-                          kind: "user_message" as const,
-                        };
-                      }),
-                    ),
-              ).pipe(
-                Effect.map((list) =>
-                  list.filter((entry): entry is NonNullable<typeof entry> => entry !== null),
-                ),
-              );
-        const selected = selectHistory({
-          messages: [
-            ...input.deltaItems.flatMap((item) => {
+        const baseMessages = input.deltaItems.flatMap((item) => {
+          const message = historicalMessage(limitCommandOutput(item));
+          return message === null ? [] : [message];
+        });
+        const voiceForkMessages: Array<{
+          readonly role: "user";
+          readonly text: string;
+          readonly threadId: ThreadId;
+          readonly runId: RunId | null;
+          readonly itemId: OrchestrationV2TurnItem["id"];
+          readonly providerThreadId: ProviderThreadId | null;
+          readonly status: OrchestrationV2TurnItem["status"];
+          readonly kind: "user_message";
+        }> = [];
+        if (Option.isSome(promachosVoiceStore) && input.sourceThreadId !== input.targetThreadId) {
+          // Walk newest-first against the combined history budget and stop fetching voice call
+          // transcripts as soon as the budget is spent.
+          let remainingBytes = historyBudget;
+          for (let index = input.deltaItems.length - 1; index >= 0; index -= 1) {
+            if (remainingBytes <= 0) break;
+            const item = input.deltaItems[index]!;
+            if (item.type === "system_notice" && item.voiceCallReceipt !== undefined) {
+              if (voiceForkMessages.length > 0 && remainingBytes < 128) break;
+              const found = yield* promachosVoiceStore.value
+                .getCall(input.sourceThreadId, item.voiceCallReceipt.callId)
+                .pipe(Effect.orElseSucceed(() => Option.none()));
+              if (Option.isNone(found)) continue;
+              const text = PromachosVoiceStore.formatVoiceCallTranscriptForContext({
+                title: found.value.title,
+                startedAt: found.value.startedAt,
+                durationSeconds: found.value.durationSeconds,
+                entries: found.value.entries,
+                maxBytes: Math.min(remainingBytes, 8 * 1024),
+              });
+              if (text.length === 0) continue;
+              const cost = Buffer.byteLength(text, "utf8");
+              if (cost > remainingBytes && voiceForkMessages.length > 0) break;
+              remainingBytes = Math.max(0, remainingBytes - cost);
+              voiceForkMessages.unshift({
+                role: "user" as const,
+                text,
+                threadId: item.threadId,
+                runId: item.runId,
+                itemId: item.id,
+                providerThreadId: item.providerThreadId,
+                status: item.status,
+                kind: "user_message" as const,
+              });
+            } else {
               const message = historicalMessage(limitCommandOutput(item));
-              return message === null ? [] : [message];
-            }),
-            ...voiceForkMessages,
-          ],
+              if (message !== null) {
+                remainingBytes = Math.max(
+                  0,
+                  remainingBytes - Buffer.byteLength(message.text, "utf8"),
+                );
+              }
+            }
+          }
+        }
+        const selected = selectHistory({
+          messages: [...baseMessages, ...voiceForkMessages],
           coverage,
           budget: historyBudget,
         });

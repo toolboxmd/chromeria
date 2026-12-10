@@ -86,6 +86,7 @@ import * as Prism from "../../prism/PrismService.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as SecretResolver from "../../secrets/SecretResolver.ts";
 import * as ServerSettingsModule from "../../serverSettings.ts";
+import { buildGeminiLiveSetupPayload } from "./GeminiLiveClient.ts";
 import * as PromachosVoiceConfig from "./PromachosVoiceConfig.ts";
 import { createNarrationState, formatThreadEventForNarration } from "./PromachosVoiceNarration.ts";
 import { promachosVoiceRouteLayer } from "./PromachosVoiceRoute.ts";
@@ -208,17 +209,32 @@ const startFakeGeminiLiveServer = (options?: {
         if (!sawSetup && "setup" in parsed) {
           sawSetup = true;
           Deferred.doneUnsafe(setupDeferred, Exit.succeed(parsed));
-          // Enforce Google's documented Gemini 4 Live handshake contract: thinkingBudget is unsupported.
+          // Enforce Google's documented Gemini Live handshake contracts per model family:
+          // - gemini-4-live rejects thinkingBudget
+          // - standard gemini-3.8-live rejects thinkingConfig
+          // - extended thinking gemini-3.8 rejects thinkingLevel: "MINIMAL"
           const setupObj = parsed.setup as Record<string, unknown> | undefined;
+          const modelStr = String(setupObj?.model ?? "");
           const genCfg = setupObj?.generationConfig as Record<string, unknown> | undefined;
           const thinkingCfg = genCfg?.thinkingConfig as Record<string, unknown> | undefined;
           if (
-            setupObj?.model === `models/${DEFAULT_PROMACHOS_VOICE_MODEL}` &&
+            modelStr === `models/${DEFAULT_PROMACHOS_VOICE_MODEL}` &&
             thinkingCfg !== undefined &&
             "thinkingBudget" in thinkingCfg
           ) {
             socket.close(1007, "thinkingBudget is unsupported on gemini-4-live");
             return;
+          }
+          if (modelStr.startsWith("models/gemini-3.8") && thinkingCfg !== undefined) {
+            const isExtended = modelStr.includes("thinking") || modelStr.includes("pro");
+            if (!isExtended) {
+              socket.close(1007, "thinkingConfig is unsupported on standard gemini-3.8 live");
+              return;
+            }
+            if (thinkingCfg.thinkingLevel === "MINIMAL") {
+              socket.close(1007, "thinkingLevel MINIMAL is unsupported on gemini-3.8 extended");
+              return;
+            }
           }
           const reject = options?.rejectSetupOnConnection?.(index, parsed) ?? null;
           if (reject !== null) {
@@ -426,6 +442,8 @@ const makeHarness = Effect.fn("PromachosVoiceTest.makeHarness")(function* (optio
   ) => PromachosVoiceStore.PromachosVoiceStore["Service"];
   readonly prismService?: Prism.PrismService["Service"];
   readonly providerRegistry?: ProviderRegistry.ProviderRegistry["Service"];
+  readonly databasePath?: string;
+  readonly seedProjects?: boolean;
 }) {
   const scope = yield* Scope.Scope;
   const fakeGemini = yield* startFakeGeminiLiveServer({
@@ -461,7 +479,12 @@ const makeHarness = Effect.fn("PromachosVoiceTest.makeHarness")(function* (optio
   yield* fsService.makeDirectory(otherProjectDir, { recursive: true });
 
   const layerConfig = ServerConfig.layerTest(baseDir, { prefix: "t3-voice-cfg-" });
-  const layerDb = SqlitePersistence.layerMemory;
+  const layerDb =
+    options?.databasePath !== undefined
+      ? SqlitePersistence.layerFromPath(options.databasePath).pipe(
+          Layer.provide(NodeServices.layer),
+        )
+      : SqlitePersistence.layerMemory;
   const layerEnvId = Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
     getEnvironmentId: Effect.succeed(EnvironmentId.make("voice-test-env")),
   });
@@ -632,48 +655,50 @@ const makeHarness = Effect.fn("PromachosVoiceTest.makeHarness")(function* (optio
   const homeProjectId = ProjectId.make("proj-promachos-home");
   const codeProjectId = ProjectId.make("proj-code");
   const seedIso = IsoDateTime.make("2026-12-09T10:00:00.000Z");
-  yield* projectStore.apply({
-    sequence: 0,
-    eventId: EventId.make(`created:${homeProjectId}`),
-    aggregateKind: "project",
-    aggregateId: homeProjectId,
-    occurredAt: seedIso,
-    commandId: null,
-    causationEventId: null,
-    correlationId: null,
-    metadata: {},
-    type: "project.created",
-    payload: {
-      projectId: homeProjectId,
-      title: "Promachos Home",
-      workspaceRoot: homeDir,
-      defaultModelSelection: null,
-      scripts: [],
-      createdAt: seedIso,
-      updatedAt: seedIso,
-    },
-  });
-  yield* projectStore.apply({
-    sequence: 0,
-    eventId: EventId.make(`created:${codeProjectId}`),
-    aggregateKind: "project",
-    aggregateId: codeProjectId,
-    occurredAt: seedIso,
-    commandId: null,
-    causationEventId: null,
-    correlationId: null,
-    metadata: {},
-    type: "project.created",
-    payload: {
-      projectId: codeProjectId,
-      title: "Code Project",
-      workspaceRoot: otherProjectDir,
-      defaultModelSelection: null,
-      scripts: [],
-      createdAt: seedIso,
-      updatedAt: seedIso,
-    },
-  });
+  if (options?.seedProjects !== false) {
+    yield* projectStore.apply({
+      sequence: 0,
+      eventId: EventId.make(`created:${homeProjectId}`),
+      aggregateKind: "project",
+      aggregateId: homeProjectId,
+      occurredAt: seedIso,
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.created",
+      payload: {
+        projectId: homeProjectId,
+        title: "Promachos Home",
+        workspaceRoot: homeDir,
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: seedIso,
+        updatedAt: seedIso,
+      },
+    });
+    yield* projectStore.apply({
+      sequence: 0,
+      eventId: EventId.make(`created:${codeProjectId}`),
+      aggregateKind: "project",
+      aggregateId: codeProjectId,
+      occurredAt: seedIso,
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.created",
+      payload: {
+        projectId: codeProjectId,
+        title: "Code Project",
+        workspaceRoot: otherProjectDir,
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: seedIso,
+        updatedAt: seedIso,
+      },
+    });
+  }
   const homeProject = { id: homeProjectId, workspaceRoot: homeDir };
   const codeProject = { id: codeProjectId, workspaceRoot: otherProjectDir };
 
@@ -2614,6 +2639,433 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         assert.isFalse(
           Redacted.value(Redacted.make(String(errFrame2.message))).includes(syntheticSecret),
         );
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "recovers pending voice receipts through production startup after reopening SQLite and emits exactly one visible chat receipt",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-voice-restart-" });
+        const dbPath = pathSvc.join(tmpDir, "chromeria-v2.sqlite");
+        const threadId = ThreadId.make("thread-restart-recovery");
+        let savedCallId: PromachosVoiceCallId;
+
+        // 1. First process run: receipt eventSink.write fails -> row stays receipt_pending, 0 chat receipts.
+        {
+          const scope1 = yield* Scope.make();
+          const h1 = yield* makeHarness({
+            databasePath: dbPath,
+            wrapEventSink: (base) => ({
+              ...base,
+              write: (input) =>
+                input.commandId && String(input.commandId).startsWith("promachos-voice:receipt:")
+                  ? Effect.fail(new Error("transient event sink outage") as never)
+                  : base.write(input),
+            }),
+          }).pipe(Scope.provide(scope1));
+
+          const session1 = yield* h1.issueAuthSession(AuthStandardClientScopes, "restart-user");
+          yield* h1.createThread({ threadId, prismRole: "promachos" });
+          const start1 = yield* h1.voice.startVoiceCall(session1, { threadId });
+          savedCallId = start1.callId;
+          const client1 = yield* connectClientVoiceWs(
+            `${h1.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(start1.token)}`,
+          ).pipe(Scope.provide(scope1));
+          const conn1 = yield* h1.fakeGemini.nextConnection;
+          yield* Deferred.await(conn1.setupDeferred);
+          yield* takeMatchingFrame(client1.jsonFrames, (frame) => frame.type === "ready");
+          yield* conn1.sendJson({
+            serverContent: {
+              inputTranscription: {
+                text: "Saved spoken fact before server restart.",
+                finished: true,
+              },
+            },
+          });
+          yield* takeMatchingFrame(
+            client1.jsonFrames,
+            (frame) => frame.type === "transcript" && frame.final === true,
+          );
+          yield* client1.sendJson({ type: "hangup" });
+          const ended1 = yield* takeMatchingFrame(
+            client1.jsonFrames,
+            (frame) => frame.type === "ended",
+          );
+          assert.isUndefined(ended1.receiptTurnItemId);
+          yield* Deferred.await(client1.closed);
+
+          const beforeRestartRow = yield* h1.voiceStore.getCall(threadId, savedCallId);
+          assert.isTrue(Option.isSome(beforeRestartRow));
+          if (Option.isSome(beforeRestartRow)) {
+            assert.equal(beforeRestartRow.value.status, "receipt_pending");
+          }
+          const receiptsBeforeRestart = (yield* h1.projections.getThreadRecords(threadId, [
+            "turnItems",
+          ])).turnItems.filter(
+            (item) => item.type === "system_notice" && item.voiceCallReceipt !== undefined,
+          );
+          assert.equal(receiptsBeforeRestart.length, 0);
+          yield* Scope.close(scope1, Exit.void);
+        }
+
+        // 2. Second process run against the SAME SQLite file: production PromachosVoiceService
+        //    startup automatically recovers the pending receipt and emits EXACTLY ONE chat notice!
+        {
+          const scope2 = yield* Scope.make();
+          const h2 = yield* makeHarness({
+            databasePath: dbPath,
+            seedProjects: false,
+          }).pipe(Scope.provide(scope2));
+
+          const session2 = yield* h2.issueAuthSession(AuthStandardClientScopes, "restart-reader");
+          const receiptsAfterRestart = (yield* h2.projections.getThreadRecords(threadId, [
+            "turnItems",
+          ])).turnItems.filter(
+            (item) => item.type === "system_notice" && item.voiceCallReceipt !== undefined,
+          );
+          assert.equal(receiptsAfterRestart.length, 1);
+          const recoveredNotice = receiptsAfterRestart[0]!;
+          if (recoveredNotice.type === "system_notice") {
+            assert.equal(recoveredNotice.voiceCallReceipt?.callId, savedCallId);
+            assert.equal(recoveredNotice.voiceCallReceipt?.entryCount, 1);
+          }
+
+          const transcript = yield* h2.voice.getVoiceCallTranscript(session2, {
+            threadId,
+            callId: savedCallId,
+          });
+          assert.equal(transcript.status, "finalized");
+          assert.equal(transcript.entries.length, 1);
+          assert.include(transcript.entries[0]!.text, "Saved spoken fact before server restart.");
+
+          // Idempotency: repeated recovery leaves receipt count at exactly 1.
+          yield* h2.voice.recoverPendingReceipts(threadId);
+          const receiptsAfterSecondPass = (yield* h2.projections.getThreadRecords(threadId, [
+            "turnItems",
+          ])).turnItems.filter(
+            (item) => item.type === "system_notice" && item.voiceCallReceipt !== undefined,
+          );
+          assert.equal(receiptsAfterSecondPass.length, 1);
+          yield* Scope.close(scope2, Exit.void);
+        }
+
+        // 3. Failure to persist markReceiptPending does not falsely claim a finalized receipt.
+        const hMarkFail = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            markReceiptPending: () =>
+              Effect.fail(
+                new PromachosVoiceStore.PromachosVoiceStoreError({
+                  operation: "markReceiptPending",
+                  cause: new Error("sqlite busy"),
+                }),
+              ),
+          }),
+        });
+        const session3 = yield* hMarkFail.issueAuthSession(AuthStandardClientScopes, "mark-fail");
+        const thread3 = ThreadId.make("thread-mark-pending-fail");
+        yield* hMarkFail.createThread({ threadId: thread3, prismRole: "promachos" });
+        const start3 = yield* hMarkFail.voice.startVoiceCall(session3, { threadId: thread3 });
+        const client3 = yield* connectClientVoiceWs(
+          `${hMarkFail.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(start3.token)}`,
+        );
+        const conn3 = yield* hMarkFail.fakeGemini.nextConnection;
+        yield* Deferred.await(conn3.setupDeferred);
+        yield* takeMatchingFrame(client3.jsonFrames, (frame) => frame.type === "ready");
+        yield* client3.sendJson({ type: "hangup" });
+        const ended3 = yield* takeMatchingFrame(
+          client3.jsonFrames,
+          (frame) => frame.type === "ended",
+        );
+        assert.isUndefined(ended3.receiptTurnItemId);
+        yield* Deferred.await(client3.closed);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "releases admission slot on fiber interruption mid-listActive and closes replacement upstream sockets completing during teardown",
+    () =>
+      Effect.gen(function* () {
+        // 1. Interruption during sessions.listActive() inside consumeAdmissionToken must NOT strand slot.
+        const listActiveEntered = yield* Deferred.make<void>();
+        const listActiveRelease = yield* Deferred.make<void>();
+        let holdListActive = true;
+        const h1 = yield* makeHarness({
+          wrapSessionStore: (base) => ({
+            ...base,
+            listActive: () =>
+              holdListActive
+                ? Deferred.succeed(listActiveEntered, undefined).pipe(
+                    Effect.andThen(Deferred.await(listActiveRelease)),
+                    Effect.andThen(base.listActive()),
+                  )
+                : base.listActive(),
+          }),
+        });
+        const session1 = yield* h1.issueAuthSession(AuthStandardClientScopes, "interrupt-admit");
+        const thread1 = ThreadId.make("thread-interrupt-admit");
+        yield* h1.createThread({ threadId: thread1, prismRole: "promachos" });
+        const start1 = yield* h1.voice.startVoiceCall(session1, { threadId: thread1 });
+
+        const consumeFiber = yield* h1.voice
+          .consumeAdmissionToken({
+            token: start1.token,
+            callId: start1.callId,
+            threadId: thread1,
+          })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(listActiveEntered);
+        yield* Fiber.interrupt(consumeFiber);
+        holdListActive = false;
+        yield* Deferred.succeed(listActiveRelease, undefined);
+
+        // A subsequent ordinary call MUST be admitted (not stuck in busy!).
+        const nextStart = yield* h1.voice.startVoiceCall(session1, { threadId: thread1 });
+        assert.notEqual(nextStart.callId, start1.callId);
+        yield* h1.voice.releaseSlot(nextStart.callId);
+
+        // 2. Replacement Gemini connection completing setup AFTER hangup begins during title generation
+        //    must be closed immediately rather than leaking open.
+        const holdConn1Setup = createAsyncGate();
+        const titleStarted = yield* Deferred.make<void>();
+        const titleBlocked = yield* Deferred.make<void>();
+        const h2 = yield* makeHarness({
+          holdSetupCompleteOnConnection: (idx) => (idx === 1 ? holdConn1Setup : null),
+          configOverrides: {
+            titleGenerator: () =>
+              Deferred.succeed(titleStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(titleBlocked)),
+                Effect.as("Teardown race title"),
+              ),
+          },
+        });
+        const session2 = yield* h2.issueAuthSession(AuthStandardClientScopes, "teardown-race");
+        const thread2 = ThreadId.make("thread-teardown-race");
+        yield* h2.createThread({ threadId: thread2, prismRole: "promachos" });
+        const start2 = yield* h2.voice.startVoiceCall(session2, { threadId: thread2 });
+        const client2 = yield* connectClientVoiceWs(
+          `${h2.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(start2.token)}`,
+        );
+        const conn0 = yield* h2.fakeGemini.nextConnection;
+        yield* Deferred.await(conn0.setupDeferred);
+        yield* takeMatchingFrame(client2.jsonFrames, (frame) => frame.type === "ready");
+        yield* conn0.sendJson({
+          serverContent: {
+            inputTranscription: { text: "Spoken text before race.", finished: true },
+          },
+        });
+        yield* takeMatchingFrame(
+          client2.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === true,
+        );
+
+        // Trigger GoAway so conn1 opens and waits on holdConn1Setup.
+        yield* conn0.sendJson({
+          sessionResumptionUpdate: { newHandle: "handle-race", resumable: true },
+        });
+        yield* conn0.sendJson({ goAway: { timeLeft: "1s" } });
+        const conn1 = yield* h2.fakeGemini.nextConnection;
+        yield* Deferred.await(conn1.setupDeferred);
+
+        // Hang up while conn1 handshake is still pending -> enters title generation.
+        yield* client2.sendJson({ type: "hangup" });
+        yield* Deferred.await(conn0.closed);
+        yield* Deferred.await(titleStarted);
+
+        // Complete conn1 handshake DURING teardown -> conn1 MUST close immediately!
+        holdConn1Setup.release();
+        yield* Deferred.await(conn1.closed);
+
+        yield* Deferred.succeed(titleBlocked, undefined);
+        yield* Deferred.await(client2.closed);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "preserves spoken context on GoAway without resumptionHandle, supports Gemini 3.8 Live models, and carries Prism kit to first coding turn across calls",
+    () =>
+      Effect.gen(function* () {
+        // 1. Unit check of buildGeminiLiveSetupPayload across gemini-4-live, standard gemini-3.8-live,
+        //    and extended thinking gemini-3.8-live-thinking.
+        const payload4 = buildGeminiLiveSetupPayload({
+          model: "gemini-4-live",
+          voice: "Puck",
+          language: "auto",
+          systemInstruction: "Test",
+          tools: [],
+          resumptionHandle: null,
+        }).setup as { generationConfig: Record<string, unknown> };
+        assert.deepEqual(payload4.generationConfig.thinkingConfig, { thinkingLevel: "MINIMAL" });
+
+        for (const model38 of [
+          "gemini-3.8-live",
+          "gemini-3.8-live-thinking",
+          "gemini-3.8-pro-live",
+        ]) {
+          const payload38 = buildGeminiLiveSetupPayload({
+            model: model38,
+            voice: "Puck",
+            language: "auto",
+            systemInstruction: "Test",
+            tools: [],
+            resumptionHandle: null,
+          }).setup as { generationConfig: Record<string, unknown> };
+          assert.isUndefined(payload38.generationConfig.thinkingConfig);
+        }
+
+        // 2. End-to-end handshake for standard and extended Gemini 3.8 Live models against strict fake Gemini.
+        const hModels = yield* makeHarness();
+        const sessionM = yield* hModels.issueAuthSession(AuthStandardClientScopes, "model-38");
+        const threadM = ThreadId.make("thread-model-38");
+        yield* hModels.createThread({ threadId: threadM, prismRole: "promachos" });
+        for (const modelId of ["gemini-3.8-live", "gemini-3.8-live-thinking"]) {
+          const startedM = yield* hModels.voice.startVoiceCall(sessionM, {
+            threadId: threadM,
+            model: modelId,
+          });
+          const clientM = yield* connectClientVoiceWs(
+            `${hModels.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startedM.token)}`,
+          );
+          const connM = yield* hModels.fakeGemini.nextConnection;
+          const setupM = (yield* Deferred.await(connM.setupDeferred)).setup as {
+            model: string;
+            generationConfig: Record<string, unknown>;
+          };
+          assert.equal(setupM.model, `models/${modelId}`);
+          assert.isUndefined(setupM.generationConfig.thinkingConfig);
+          yield* takeMatchingFrame(clientM.jsonFrames, (frame) => frame.type === "ready");
+          yield* clientM.sendJson({ type: "hangup" });
+          yield* Deferred.await(clientM.closed);
+        }
+
+        // 3. GoAway with NO prior sessionResumptionUpdate handle preserves current call spoken
+        //    turns in systemInstruction and reports explicit reconnection detail to the client.
+        const startedNoHandle = yield* hModels.voice.startVoiceCall(sessionM, {
+          threadId: threadM,
+        });
+        const clientNH = yield* connectClientVoiceWs(
+          `${hModels.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startedNoHandle.token)}`,
+        );
+        const connNH0 = yield* hModels.fakeGemini.nextConnection;
+        yield* Deferred.await(connNH0.setupDeferred);
+        yield* takeMatchingFrame(clientNH.jsonFrames, (frame) => frame.type === "ready");
+
+        yield* connNH0.sendJson({
+          serverContent: {
+            inputTranscription: { text: "Remember codename Zephyr for launch.", finished: true },
+            outputTranscription: { text: "Noted, codename Zephyr.", finished: true },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientNH.jsonFrames,
+          (frame) =>
+            frame.type === "transcript" && frame.speaker === "assistant" && frame.final === true,
+        );
+
+        // Send GoAway WITHOUT any sessionResumptionUpdate!
+        yield* connNH0.sendJson({ goAway: { timeLeft: "2s" } });
+        const connNH1 = yield* hModels.fakeGemini.nextConnection;
+        const setupNH1 = (yield* Deferred.await(connNH1.setupDeferred)).setup as {
+          sessionResumption: Record<string, unknown>;
+          systemInstruction: { parts: Array<{ text: string }> };
+        };
+        assert.deepEqual(setupNH1.sessionResumption, {});
+        assert.include(setupNH1.systemInstruction.parts[0]!.text, "Current Voice Call So Far");
+        assert.include(
+          setupNH1.systemInstruction.parts[0]!.text,
+          "Remember codename Zephyr for launch.",
+        );
+        assert.include(setupNH1.systemInstruction.parts[0]!.text, "Noted, codename Zephyr.");
+
+        const resumedState = yield* takeMatchingFrame(
+          clientNH.jsonFrames,
+          (frame) =>
+            frame.type === "state" &&
+            frame.state === "listening" &&
+            typeof frame.detail === "string",
+        );
+        assert.include(String(resumedState.detail), "without session handle");
+        yield* clientNH.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientNH.closed);
+
+        // 4. Two-call Prism kit persistence: Call 1 materializes draft and hangs up with 0 coding runs;
+        //    Call 2 on that threadId still delivers Prism kit ONCE on the first coding send_message!
+        const hKit = yield* makeHarness({
+          prismService: {
+            resolve: () =>
+              Effect.succeed({
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.4-promachos-kit",
+                },
+                kitText: "PROMACHOS_TWO_CALL_KIT_MARKER",
+              } as never),
+          } as unknown as Prism.PrismService["Service"],
+          providerRegistry: {} as ProviderRegistry.ProviderRegistry["Service"],
+        });
+        const sessionK = yield* hKit.issueAuthSession(AuthStandardClientScopes, "two-call-kit");
+
+        // Call 1: materialize draft, hang up WITHOUT sending any coding message.
+        const call1 = yield* hKit.voice.startVoiceCall(sessionK, {
+          materializeDraft: {
+            commandId: CommandId.make("draft-two-call-kit"),
+            title: "Two-call kit thread",
+          },
+        });
+        const clientK1 = yield* connectClientVoiceWs(
+          `${hKit.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(call1.token)}`,
+        );
+        const connK1 = yield* hKit.fakeGemini.nextConnection;
+        yield* Deferred.await(connK1.setupDeferred);
+        yield* takeMatchingFrame(clientK1.jsonFrames, (frame) => frame.type === "ready");
+        yield* clientK1.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientK1.closed);
+
+        // Call 2: reconnect by threadId -> first coding send_message MUST carry kit once, second MUST NOT!
+        const call2 = yield* hKit.voice.startVoiceCall(sessionK, { threadId: call1.threadId });
+        const clientK2 = yield* connectClientVoiceWs(
+          `${hKit.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(call2.token)}`,
+        );
+        const connK2 = yield* hKit.fakeGemini.nextConnection;
+        const setupK2 = (yield* Deferred.await(connK2.setupDeferred)).setup as {
+          systemInstruction: { parts: Array<{ text: string }> };
+        };
+        assert.include(setupK2.systemInstruction.parts[0]!.text, "PROMACHOS_TWO_CALL_KIT_MARKER");
+        yield* takeMatchingFrame(clientK2.jsonFrames, (frame) => frame.type === "ready");
+
+        yield* connK2.sendJson({
+          toolCall: {
+            functionCalls: [
+              { id: "tc-k2-1", name: "send_message", args: { text: "First coding message." } },
+            ],
+          },
+        });
+        yield* takeMatchingInboxMessage(connK2.messages, (msg) => "toolResponse" in msg);
+
+        yield* connK2.sendJson({
+          toolCall: {
+            functionCalls: [
+              { id: "tc-k2-2", name: "send_message", args: { text: "Second coding message." } },
+            ],
+          },
+        });
+        yield* takeMatchingInboxMessage(connK2.messages, (msg) => "toolResponse" in msg);
+
+        const recordsAfterCall2 = yield* hKit.projections.getThreadRecords(call1.threadId, [
+          "messages",
+        ]);
+        const userMessages = recordsAfterCall2.messages.filter((msg) => msg.role === "user");
+        assert.equal(userMessages.length, 2);
+        assert.include(userMessages[0]!.text, "PROMACHOS_TWO_CALL_KIT_MARKER");
+        assert.include(userMessages[0]!.text, "First coding message.");
+        assert.notInclude(userMessages[1]!.text, "PROMACHOS_TWO_CALL_KIT_MARKER");
+        assert.include(userMessages[1]!.text, "Second coding message.");
+
+        yield* clientK2.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientK2.closed);
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });

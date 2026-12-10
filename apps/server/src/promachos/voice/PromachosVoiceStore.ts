@@ -40,6 +40,21 @@ export interface PromachosVoiceUnseenContext {
   readonly entries: ReadonlyArray<PromachosVoiceAppContextEntry>;
 }
 
+export interface PromachosVoicePendingReceipt {
+  readonly callId: PromachosVoiceCallId;
+  readonly threadId: ThreadId;
+  readonly title: string;
+  readonly model: string;
+  readonly voice: string;
+  readonly language: string;
+  readonly startedAt: IsoDateTime;
+  readonly endedAt: IsoDateTime;
+  readonly durationSeconds: number;
+  readonly endReason: PromachosVoiceCallEndReason;
+  readonly afterRunOrdinal: number;
+  readonly entries: ReadonlyArray<PromachosVoiceTranscriptEntry>;
+}
+
 const decodeEntries = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Array(PromachosVoiceTranscriptEntry)),
 );
@@ -279,6 +294,9 @@ export class PromachosVoiceStore extends Context.Service<
       threadId: ThreadId,
       callId: PromachosVoiceCallId,
     ) => Effect.Effect<Option.Option<PromachosVoiceCallTranscript>, PromachosVoiceStoreError>;
+    readonly listPendingReceipts: (
+      threadId?: ThreadId,
+    ) => Effect.Effect<ReadonlyArray<PromachosVoicePendingReceipt>, PromachosVoiceStoreError>;
     readonly listUnseenForProvider: (input: {
       readonly threadId: ThreadId;
       readonly providerThreadId: ProviderThreadId;
@@ -464,6 +482,80 @@ export const layer = Layer.effect(
       } satisfies PromachosVoiceCallTranscript);
     });
 
+    const listPendingReceipts: PromachosVoiceStore["Service"]["listPendingReceipts"] = Effect.fn(
+      "PromachosVoiceStore.listPendingReceipts",
+    )(function* (threadId) {
+      const rows: ReadonlyArray<VoiceCallRow> =
+        threadId === undefined
+          ? yield* sql<VoiceCallRow>`
+              SELECT
+                call_id,
+                thread_id,
+                status,
+                title,
+                model,
+                voice,
+                language,
+                started_at,
+                ended_at,
+                duration_seconds,
+                end_reason,
+                after_run_ordinal,
+                receipt_turn_item_id,
+                entries_json,
+                updated_at
+              FROM fork_promachos_voice_calls
+              WHERE status = 'receipt_pending'
+              ORDER BY started_at ASC, call_id ASC
+              LIMIT 100
+            `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listPendingReceipts")))
+          : yield* sql<VoiceCallRow>`
+              SELECT
+                call_id,
+                thread_id,
+                status,
+                title,
+                model,
+                voice,
+                language,
+                started_at,
+                ended_at,
+                duration_seconds,
+                end_reason,
+                after_run_ordinal,
+                receipt_turn_item_id,
+                entries_json,
+                updated_at
+              FROM fork_promachos_voice_calls
+              WHERE status = 'receipt_pending' AND thread_id = ${threadId}
+              ORDER BY started_at ASC, call_id ASC
+              LIMIT 100
+            `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listPendingReceipts")));
+
+      const pending: PromachosVoicePendingReceipt[] = [];
+      for (const row of rows) {
+        const entries = yield* decodeEntries(row.entries_json).pipe(
+          Effect.orElseSucceed(() => [] as ReadonlyArray<PromachosVoiceTranscriptEntry>),
+        );
+        const endReason = decodeEndReason(row.end_reason) ?? "server_shutdown";
+        pending.push({
+          callId: PromachosVoiceCallId.make(row.call_id),
+          threadId: row.thread_id as ThreadId,
+          title: row.title,
+          model: row.model,
+          voice: row.voice,
+          language: row.language,
+          startedAt: IsoDateTime.make(row.started_at),
+          endedAt: IsoDateTime.make(row.ended_at ?? row.updated_at),
+          durationSeconds: Math.max(0, Math.floor(row.duration_seconds)),
+          endReason,
+          afterRunOrdinal: row.after_run_ordinal,
+          entries,
+        });
+      }
+      return pending;
+    });
+
     const listUnseenForProvider: PromachosVoiceStore["Service"]["listUnseenForProvider"] =
       Effect.fn("PromachosVoiceStore.listUnseenForProvider")(function* (input) {
         const nativeKey = input.nativeThreadId ?? "";
@@ -472,8 +564,8 @@ export const layer = Layer.effect(
           return { callIds: [], entries: [] };
         }
 
-        // Mirrors McpAppModelContext's /clear (freshContext) boundary CTE so calls completed
-        // before a non-scheduled /clear run are never injected into newer turns.
+        // Mirrors McpAppModelContext's /clear (freshContext) boundary query with split lookups:
+        // older SQLite (Node 22 ships 3.51.0) rejects outer columns in a subquery's ORDER BY.
         const boundaryRows = yield* sql<{ readonly min_ordinal: number }>`
           SELECT COALESCE(MAX(b.ordinal), 0) AS min_ordinal
           FROM orchestration_v2_projection_runs AS b
@@ -487,16 +579,33 @@ export const layer = Layer.effect(
               AND json_extract(b.payload_json, '$.restartContinuationOfRunId') IS NULL
             )
             AND (
-              SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
-              FROM orchestration_v2_projection_turn_items AS ti
-              WHERE ti.thread_id = b.thread_id
-                AND ti.type = 'user_message'
-                AND (
-                  ti.run_id = b.run_id
-                  OR json_extract(ti.payload_json, '$.messageId') = json_extract(b.payload_json, '$.userMessageId')
+              CASE
+                WHEN EXISTS (
+                  SELECT 1
+                  FROM orchestration_v2_projection_turn_items AS own
+                  WHERE own.thread_id = b.thread_id
+                    AND own.type = 'user_message'
+                    AND own.run_id = b.run_id
                 )
-              ORDER BY ti.run_id = b.run_id DESC, ti.ordinal
-              LIMIT 1
+                THEN (
+                  SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
+                  FROM orchestration_v2_projection_turn_items AS ti
+                  WHERE ti.thread_id = b.thread_id
+                    AND ti.type = 'user_message'
+                    AND ti.run_id = b.run_id
+                  ORDER BY ti.ordinal
+                  LIMIT 1
+                )
+                ELSE (
+                  SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
+                  FROM orchestration_v2_projection_turn_items AS ti
+                  WHERE ti.thread_id = b.thread_id
+                    AND ti.type = 'user_message'
+                    AND json_extract(ti.payload_json, '$.messageId') = json_extract(b.payload_json, '$.userMessageId')
+                  ORDER BY ti.ordinal
+                  LIMIT 1
+                )
+              END
             ) IS NULL
         `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listUnseenForProvider.boundary")));
         const minOrdinal = boundaryRows[0]?.min_ordinal ?? 0;
@@ -674,6 +783,7 @@ export const layer = Layer.effect(
       markReceiptPending,
       finalizeCall,
       getCall,
+      listPendingReceipts,
       listUnseenForProvider,
       markDelivered,
     });

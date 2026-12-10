@@ -33,16 +33,25 @@ export const promachosVoiceRouteLayer = Layer.unwrap(
           return HttpServerResponse.empty({ status: 401 });
         }
 
-        const binding = yield* voice.consumeAdmissionToken({ token, callId, threadId });
-        if (binding === null) {
-          return HttpServerResponse.empty({ status: 401 });
-        }
-
-        return yield* Effect.gen(function* () {
-          const socket = yield* request.upgrade;
-          yield* voice.runVoiceSocket(socket, binding);
-          return HttpServerResponse.empty();
-        }).pipe(Effect.ensuring(voice.releaseSlot(binding.callId)));
+        // Keep slot claim and cleanup registration atomic across fiber interruption so
+        // cancelling admission or upgrade can never strand the single active voice slot.
+        return yield* Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const binding = yield* restore(
+              voice.consumeAdmissionToken({ token, callId, threadId }),
+            );
+            if (binding === null) {
+              return HttpServerResponse.empty({ status: 401 });
+            }
+            return yield* restore(
+              Effect.gen(function* () {
+                const socket = yield* request.upgrade;
+                yield* voice.runVoiceSocket(socket, binding);
+                return HttpServerResponse.empty();
+              }),
+            ).pipe(Effect.ensuring(voice.releaseSlot(binding.callId)));
+          }),
+        );
       }),
     );
   }),

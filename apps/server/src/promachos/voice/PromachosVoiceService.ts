@@ -30,6 +30,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -196,6 +197,7 @@ export class PromachosVoiceService extends Context.Service<
       readonly threadId?: string | undefined;
     }) => Effect.Effect<PromachosVoiceAdmissionBinding | null>;
     readonly releaseSlot: (callId: PromachosVoiceCallId) => Effect.Effect<void>;
+    readonly recoverPendingReceipts: (threadId?: ThreadId) => Effect.Effect<number>;
     readonly runVoiceSocket: (
       socket: Socket.Socket,
       binding: PromachosVoiceAdmissionBinding,
@@ -230,6 +232,7 @@ const make = Effect.gen(function* () {
   const providersOpt = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
 
   const activeSlot = yield* Ref.make<ActiveVoiceSlot | null>(null);
+  const receiptRecoverySemaphore = yield* Semaphore.make(1);
 
   const releaseSlotIfOwned = (callId: PromachosVoiceCallId) =>
     Ref.update(activeSlot, (current) => {
@@ -501,6 +504,166 @@ const make = Effect.gen(function* () {
     return { threadId, kitText };
   });
 
+  const emitReceiptAndFinalize = Effect.fn("PromachosVoice.emitReceiptAndFinalize")(
+    function* (call: {
+      readonly callId: PromachosVoiceCallId;
+      readonly threadId: ThreadId;
+      readonly title: string;
+      readonly startedAt: IsoDateTime;
+      readonly endedAt: IsoDateTime;
+      readonly durationSeconds: number;
+      readonly endReason: PromachosVoiceCallEndReason;
+      readonly afterRunOrdinal: number;
+      readonly entries: ReadonlyArray<PromachosVoiceTranscriptEntry>;
+      readonly voice: string;
+      readonly language: string;
+    }): Effect.fn.Return<TurnItemId | undefined> {
+      return yield* receiptRecoverySemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const receiptTurnItemId = TurnItemId.make(`voice-call:${call.callId}`);
+          const existingRecords = yield* projections
+            .getThreadRecords(call.threadId, ["turnItems"])
+            .pipe(Effect.orElseSucceed(() => null));
+          const alreadyInChat =
+            existingRecords?.turnItems.some((item) => item.id === receiptTurnItemId) ?? false;
+
+          let receiptDurablyWritten = alreadyInChat;
+          if (!alreadyInChat) {
+            const latestRun = yield* latestActiveOrCompletedRun(call.threadId);
+            const startedAtUtc = DateTime.makeUnsafe(call.startedAt);
+            const endedAtUtc = DateTime.makeUnsafe(call.endedAt);
+            const commandId = CommandId.make(`promachos-voice:receipt:${call.callId}`);
+            const receiptMessage = `${call.title} · ${formatVoiceCallDuration(call.durationSeconds)}`;
+
+            const writeReceiptOnce = Effect.gen(function* () {
+              const eventId = yield* ids.allocate.event({
+                threadId: call.threadId,
+                commandId,
+              });
+              yield* eventSink.write({
+                commandId,
+                events: [
+                  {
+                    id: eventId,
+                    type: "turn-item.updated",
+                    threadId: call.threadId,
+                    ...(latestRun ? { runId: latestRun.id } : {}),
+                    ...(latestRun?.rootNodeId ? { nodeId: latestRun.rootNodeId } : {}),
+                    ...(latestRun ? { providerInstanceId: latestRun.providerInstanceId } : {}),
+                    occurredAt: endedAtUtc,
+                    payload: {
+                      id: receiptTurnItemId,
+                      threadId: call.threadId,
+                      runId: latestRun?.id ?? null,
+                      nodeId: latestRun?.rootNodeId ?? null,
+                      providerThreadId: latestRun?.providerThreadId ?? null,
+                      providerTurnId: null,
+                      nativeItemRef: null,
+                      parentItemId: null,
+                      ordinal: 0,
+                      status: "completed",
+                      title: call.title,
+                      startedAt: startedAtUtc,
+                      completedAt: endedAtUtc,
+                      updatedAt: endedAtUtc,
+                      type: "system_notice",
+                      message: receiptMessage,
+                      level: "info",
+                      voiceCallReceipt: {
+                        callId: call.callId,
+                        title: call.title,
+                        durationSeconds: NonNegativeInt.make(call.durationSeconds),
+                        startedAt: call.startedAt,
+                        endedAt: call.endedAt,
+                        entryCount: NonNegativeInt.make(call.entries.length),
+                        endReason: call.endReason,
+                      },
+                    },
+                  },
+                ],
+              });
+            });
+
+            const writeResult = yield* writeReceiptOnce.pipe(
+              Effect.catch(() => writeReceiptOnce),
+              Effect.result,
+            );
+            receiptDurablyWritten = writeResult._tag === "Success";
+          }
+
+          if (!receiptDurablyWritten) {
+            return undefined;
+          }
+
+          const finalized = yield* store
+            .finalizeCall({
+              callId: call.callId,
+              title: call.title,
+              endedAt: call.endedAt,
+              durationSeconds: call.durationSeconds,
+              endReason: call.endReason,
+              afterRunOrdinal: call.afterRunOrdinal,
+              receiptTurnItemId,
+              entries: call.entries,
+              voice: call.voice,
+              language: call.language,
+            })
+            .pipe(Effect.orElseSucceed(() => false));
+          return finalized || alreadyInChat ? receiptTurnItemId : undefined;
+        }),
+      );
+    },
+  );
+
+  const recoverPendingReceipts: PromachosVoiceService["Service"]["recoverPendingReceipts"] =
+    Effect.fn("PromachosVoiceService.recoverPendingReceipts")(function* (threadId) {
+      const pending = yield* store
+        .listPendingReceipts(threadId)
+        .pipe(
+          Effect.orElseSucceed(
+            () => [] as ReadonlyArray<PromachosVoiceStore.PromachosVoicePendingReceipt>,
+          ),
+        );
+      let recovered = 0;
+      for (const call of pending) {
+        const receiptId = yield* emitReceiptAndFinalize(call);
+        if (receiptId !== undefined) {
+          recovered += 1;
+        }
+      }
+      return recovered;
+    });
+
+  // Recover any calls left in receipt_pending across a prior crash or transient event write failure.
+  yield* recoverPendingReceipts().pipe(Effect.ignore);
+
+  const resolveFirstTurnKitForThread = Effect.fn("PromachosVoice.resolveFirstTurnKitForThread")(
+    function* (shell: {
+      readonly id: ThreadId;
+      readonly projectId: ServerSettingsContract["promachosHome"];
+      readonly prismRole?: string | undefined;
+      readonly modelSelection: Parameters<Prism.PrismService["Service"]["resolve"]>[0]["explicit"];
+    }) {
+      if (shell.prismRole !== "promachos" || shell.projectId === null || Option.isNone(prismOpt)) {
+        return undefined;
+      }
+      const records = yield* projections
+        .getThreadRecords(shell.id, ["runs"])
+        .pipe(Effect.orElseSucceed(() => null));
+      if (records !== null && records.runs.length > 0) {
+        return undefined;
+      }
+      const resolved = yield* prismOpt.value
+        .resolve({
+          projectId: shell.projectId,
+          role: "promachos",
+          explicit: shell.modelSelection,
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+      return resolved?.kitText || undefined;
+    },
+  );
+
   const startVoiceCall: PromachosVoiceService["Service"]["startVoiceCall"] = Effect.fn(
     "PromachosVoiceService.startVoiceCall",
   )(function* (session, input) {
@@ -578,14 +741,20 @@ const make = Effect.gen(function* () {
       let threadId: ThreadId;
       let kitText: string | undefined;
       if (input.threadId !== undefined) {
-        yield* ensurePromachosThreadEligible(input.threadId, settings.promachosHome);
+        const shell = yield* ensurePromachosThreadEligible(input.threadId, settings.promachosHome);
         threadId = input.threadId;
+        kitText = yield* resolveFirstTurnKitForThread(shell);
       } else {
         const materialized = yield* materializeDraftThread(input.materializeDraft!, settings);
         threadId = materialized.threadId;
         kitText = materialized.kitText;
-        yield* ensurePromachosThreadEligible(threadId, settings.promachosHome);
+        const shell = yield* ensurePromachosThreadEligible(threadId, settings.promachosHome);
+        if (kitText === undefined) {
+          kitText = yield* resolveFirstTurnKitForThread(shell);
+        }
       }
+
+      yield* recoverPendingReceipts(threadId).pipe(Effect.ignore);
 
       const voiceDefaults = settings.promachosVoice ?? DEFAULT_PROMACHOS_VOICE_SETTINGS;
       const model = input.model ?? voiceDefaults.model;
@@ -677,6 +846,7 @@ const make = Effect.gen(function* () {
           detail: `Thread ${input.threadId} was not found.`,
         });
       }
+      yield* recoverPendingReceipts(input.threadId).pipe(Effect.ignore);
       const found = yield* store.getCall(input.threadId, input.callId).pipe(
         Effect.mapError(
           () =>
@@ -698,43 +868,54 @@ const make = Effect.gen(function* () {
   const consumeAdmissionToken: PromachosVoiceService["Service"]["consumeAdmissionToken"] =
     Effect.fn("PromachosVoiceService.consumeAdmissionToken")(function* (input) {
       if (!input.token || input.token.trim().length === 0) return null;
-      const nowMs = yield* Clock.currentTimeMillis;
-      const claimed = yield* Ref.modify(activeSlot, (current) => {
-        if (current === null || current.status !== "pending") {
-          return [null, current];
-        }
-        if (nowMs >= current.expiresAtMs) {
-          return [null, null];
-        }
-        if (!timingSafeMatches(current.tokenHash, input.token)) {
-          return [null, current];
-        }
-        if (input.callId !== undefined && input.callId !== current.binding.callId) {
-          return [null, current];
-        }
-        if (input.threadId !== undefined && input.threadId !== current.binding.threadId) {
-          return [null, current];
-        }
-        return [
-          current.binding,
-          {
-            status: "active" as const,
-            binding: current.binding,
-          },
-        ];
-      });
-      if (claimed === null) return null;
+      return yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const nowMs = yield* Clock.currentTimeMillis;
+          const claimed = yield* Ref.modify(activeSlot, (current) => {
+            if (current === null || current.status !== "pending") {
+              return [null, current];
+            }
+            if (nowMs >= current.expiresAtMs) {
+              return [null, null];
+            }
+            if (!timingSafeMatches(current.tokenHash, input.token)) {
+              return [null, current];
+            }
+            if (input.callId !== undefined && input.callId !== current.binding.callId) {
+              return [null, current];
+            }
+            if (input.threadId !== undefined && input.threadId !== current.binding.threadId) {
+              return [null, current];
+            }
+            return [
+              current.binding,
+              {
+                status: "active" as const,
+                binding: current.binding,
+              },
+            ];
+          });
+          if (claimed === null) return null;
 
-      // Fail closed if the session store cannot be read or the bound session is no longer active.
-      const activeSessions = yield* sessions.listActive().pipe(Effect.result);
-      if (
-        activeSessions._tag === "Failure" ||
-        !activeSessions.success.some((entry) => entry.sessionId === claimed.sessionId)
-      ) {
-        yield* releaseSlotIfOwned(claimed.callId);
-        return null;
-      }
-      return claimed;
+          // Fail closed on read errors, revoked/missing session, or fiber interruption during
+          // admission verification so the active slot can never be stranded.
+          const activeSessionsExit = yield* Effect.exit(restore(sessions.listActive()));
+          if (
+            Exit.isFailure(activeSessionsExit) ||
+            !activeSessionsExit.value.some((entry) => entry.sessionId === claimed.sessionId)
+          ) {
+            yield* releaseSlotIfOwned(claimed.callId);
+            if (
+              Exit.isFailure(activeSessionsExit) &&
+              Cause.hasInterruptsOnly(activeSessionsExit.cause)
+            ) {
+              return yield* Effect.interrupt;
+            }
+            return null;
+          }
+          return claimed;
+        }),
+      );
     });
 
   const runVoiceSocket: PromachosVoiceService["Service"]["runVoiceSocket"] = Effect.fn(
@@ -820,13 +1001,22 @@ const make = Effect.gen(function* () {
         const activityQueue = yield* Queue.sliding<void>(1);
         const touchActivity = Queue.offer(activityQueue, undefined).pipe(Effect.asVoid);
 
-        const upstreamRef = yield* Ref.make<{
+        interface ActiveUpstream {
           readonly conn: GeminiLiveConnection;
           readonly scope: Scope.Closeable;
           readonly readerFiber: Fiber.Fiber<void, never>;
-        } | null>(null);
+        }
+        type UpstreamSlot =
+          | { readonly state: "open"; readonly active: ActiveUpstream | null }
+          | { readonly state: "closed" };
+
+        const upstreamSlot = yield* Ref.make<UpstreamSlot>({ state: "open", active: null });
+        const getActiveUpstream = Ref.get(upstreamSlot).pipe(
+          Effect.map((slot) => (slot.state === "open" ? slot.active : null)),
+        );
         const retiringConnections = new Set<GeminiLiveConnection>();
         const reconnectSemaphore = yield* Semaphore.make(1);
+        const activeReconnectFibers = new Set<Fiber.Fiber<void, never>>();
 
         const activeToolFibers = new Map<
           string,
@@ -871,7 +1061,13 @@ const make = Effect.gen(function* () {
         });
 
         const closeCurrentUpstream = Effect.fnUntraced(function* () {
-          const current = yield* Ref.getAndSet(upstreamRef, null);
+          // Atomically transition upstreamSlot to "closed" so no racing replacement connection
+          // can install itself after teardown begins.
+          const current = yield* Ref.modify(upstreamSlot, (slot) =>
+            slot.state === "open"
+              ? ([slot.active, { state: "closed" as const }] as const)
+              : ([null, slot] as const),
+          );
           if (current === null) return;
           retiringConnections.add(current.conn);
           yield* current.conn.close.pipe(Effect.ignore);
@@ -909,7 +1105,7 @@ const make = Effect.gen(function* () {
             if (cancelledToolIds.has(call.id)) {
               return;
             }
-            const upstream = yield* Ref.get(upstreamRef);
+            const upstream = yield* getActiveUpstream;
             if (upstream !== null) {
               yield* upstream.conn
                 .sendToolResponses([
@@ -1042,31 +1238,47 @@ const make = Effect.gen(function* () {
               yield* touchActivity;
               // Mark outgoing socket retiring before forking reconnect so its close never ends the call.
               retiringConnections.add(sourceConn);
-              yield* Effect.forkIn(
+              const fiber = yield* Effect.forkIn(
                 reconnectUpstream({
                   nextVoice: currentVoice,
                   nextLanguage: currentLanguage,
                   reason: "go_away",
-                }).pipe(Effect.ignore),
+                }).pipe(Effect.asVoid, Effect.ignore),
+                callScope,
+              );
+              activeReconnectFibers.add(fiber);
+              yield* Effect.forkIn(
+                Fiber.await(fiber).pipe(
+                  Effect.andThen(Effect.sync(() => activeReconnectFibers.delete(fiber))),
+                  Effect.ignore,
+                ),
                 callScope,
               );
               return;
             }
             case "closed": {
               if (retiringConnections.has(sourceConn)) return;
-              const current = yield* Ref.get(upstreamRef);
+              const current = yield* getActiveUpstream;
               if (current?.conn !== sourceConn) return;
               const alreadyFinal = yield* Ref.get(finalizedRef);
               if (alreadyFinal) return;
               if (resumptionHandle !== null && !unexpectedResumeAttempted) {
                 unexpectedResumeAttempted = true;
                 retiringConnections.add(sourceConn);
-                yield* Effect.forkIn(
+                const fiber = yield* Effect.forkIn(
                   reconnectUpstream({
                     nextVoice: currentVoice,
                     nextLanguage: currentLanguage,
                     reason: "go_away",
-                  }).pipe(Effect.ignore),
+                  }).pipe(Effect.asVoid, Effect.ignore),
+                  callScope,
+                );
+                activeReconnectFibers.add(fiber);
+                yield* Effect.forkIn(
+                  Fiber.await(fiber).pipe(
+                    Effect.andThen(Effect.sync(() => activeReconnectFibers.delete(fiber))),
+                    Effect.ignore,
+                  ),
                   callScope,
                 );
                 return;
@@ -1083,11 +1295,39 @@ const make = Effect.gen(function* () {
           }
         });
 
-        const buildInstruction = (language: string) =>
+        const snapshotCallEntriesForReconnect = Effect.fnUntraced(function* () {
+          const snapshot: PromachosVoiceTranscriptEntry[] = [...entries];
+          const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
+          const pendingUser = pendingUserText.trim();
+          if (pendingUser.length > 0) {
+            snapshot.push({
+              id: `${binding.callId}:pending-user`,
+              speaker: "user",
+              text: pendingUser,
+              timestamp: nowIso,
+            });
+          }
+          const pendingAssistant = pendingAssistantText.trim();
+          if (pendingAssistant.length > 0) {
+            snapshot.push({
+              id: `${binding.callId}:pending-assistant`,
+              speaker: "assistant",
+              text: pendingAssistant,
+              timestamp: nowIso,
+            });
+          }
+          return snapshot;
+        });
+
+        const buildInstruction = (
+          language: string,
+          currentCallEntries?: ReadonlyArray<PromachosVoiceTranscriptEntry>,
+        ) =>
           buildPromachosVoiceSystemInstruction({
             threadId: binding.threadId,
             language,
             kitText: binding.kitText,
+            currentCallEntries,
           }).pipe(
             Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
             Effect.provideService(ProjectStore.ProjectStoreV2, projectStore),
@@ -1100,8 +1340,15 @@ const make = Effect.gen(function* () {
           readonly voice: string;
           readonly language: string;
           readonly handle: string | null;
+          readonly carryCallEntries?: boolean;
         }) {
-          const instruction = yield* buildInstruction(params.language);
+          if ((yield* Ref.get(upstreamSlot)).state === "closed") {
+            return false;
+          }
+          const currentCallEntries = params.carryCallEntries
+            ? yield* snapshotCallEntriesForReconnect()
+            : undefined;
+          const instruction = yield* buildInstruction(params.language, currentCallEntries);
           const connScope = yield* Scope.make();
           const conn = yield* connectGeminiLive({
             endpointUrl: voiceConfig.endpointUrl,
@@ -1126,18 +1373,47 @@ const make = Effect.gen(function* () {
             Queue.take(conn.events).pipe(Effect.flatMap((event) => handleGeminiEvent(event, conn))),
           ).pipe(Effect.ignore, Effect.forkIn(callScope));
 
-          unexpectedResumeAttempted = false;
-          const prev = yield* Ref.getAndSet(upstreamRef, {
+          const nextActive: ActiveUpstream = {
             conn,
             scope: connScope,
             readerFiber,
-          });
-          if (prev !== null) {
-            retiringConnections.add(prev.conn);
-            yield* Fiber.interrupt(prev.readerFiber).pipe(Effect.ignore);
-            yield* prev.conn.close.pipe(Effect.ignore);
-            yield* Scope.close(prev.scope, Exit.void).pipe(Effect.ignore);
+          };
+
+          type InstallOutcome =
+            | { readonly installed: false; readonly prev: null }
+            | { readonly installed: true; readonly prev: ActiveUpstream | null };
+
+          // Atomically install only while upstreamSlot is still open; if teardown closed the
+          // slot while this handshake was in flight, immediately close the replacement socket.
+          const installOutcome = yield* Ref.modify(
+            upstreamSlot,
+            (slot): readonly [InstallOutcome, UpstreamSlot] => {
+              if (slot.state === "closed") {
+                return [{ installed: false, prev: null }, slot];
+              }
+              return [
+                { installed: true, prev: slot.active },
+                { state: "open", active: nextActive },
+              ];
+            },
+          );
+
+          if (!installOutcome.installed) {
+            retiringConnections.add(conn);
+            yield* Fiber.interrupt(readerFiber).pipe(Effect.ignore);
+            yield* conn.close.pipe(Effect.ignore);
+            yield* Scope.close(connScope, Exit.void).pipe(Effect.ignore);
+            return false;
           }
+
+          unexpectedResumeAttempted = false;
+          if (installOutcome.prev !== null) {
+            retiringConnections.add(installOutcome.prev.conn);
+            yield* Fiber.interrupt(installOutcome.prev.readerFiber).pipe(Effect.ignore);
+            yield* installOutcome.prev.conn.close.pipe(Effect.ignore);
+            yield* Scope.close(installOutcome.prev.scope, Exit.void).pipe(Effect.ignore);
+          }
+          return true;
         });
 
         const reconnectUpstream = Effect.fnUntraced(function* (params: {
@@ -1147,14 +1423,22 @@ const make = Effect.gen(function* () {
         }): Effect.fn.Return<boolean> {
           return yield* reconnectSemaphore.withPermits(1)(
             Effect.gen(function* () {
-              const alreadyFinal = yield* Ref.get(finalizedRef);
-              if (alreadyFinal) return false;
+              if (
+                (yield* Ref.get(finalizedRef)) ||
+                (yield* Ref.get(upstreamSlot)).state === "closed"
+              ) {
+                return false;
+              }
+              const handleForReconnect = resumptionHandle;
+              const withoutHandle = handleForReconnect === null;
               yield* sendFrame({
                 type: "state",
                 state: "reconnecting",
                 detail:
                   params.reason === "go_away"
-                    ? "Refreshing Gemini Live session"
+                    ? withoutHandle
+                      ? "Reconnecting Gemini Live session without resumption handle"
+                      : "Refreshing Gemini Live session"
                     : "Applying voice settings",
               });
               yield* sendFrame({ type: "playback_flush", reason: "reconnecting" });
@@ -1162,19 +1446,30 @@ const make = Effect.gen(function* () {
               const attempt = yield* openAndAttachUpstream({
                 voice: params.nextVoice,
                 language: params.nextLanguage,
-                handle: resumptionHandle,
+                handle: handleForReconnect,
+                carryCallEntries: withoutHandle,
               }).pipe(Effect.result);
 
               if (attempt._tag === "Success") {
+                if (!attempt.success) return false;
                 currentVoice = params.nextVoice;
                 currentLanguage = params.nextLanguage;
-                yield* sendFrame({ type: "state", state: "listening" });
+                yield* sendFrame({
+                  type: "state",
+                  state: "listening",
+                  ...(withoutHandle
+                    ? {
+                        detail:
+                          "Reconnected without session handle; restored spoken transcript context.",
+                      }
+                    : {}),
+                });
                 return true;
               }
 
               if (params.reason === "settings_update") {
                 // Resumption rejected the mid-call voice/language update; keep the call alive on prior settings.
-                const current = yield* Ref.get(upstreamRef);
+                const current = yield* getActiveUpstream;
                 if (current === null && resumptionHandle !== null) {
                   yield* openAndAttachUpstream({
                     voice: currentVoice,
@@ -1186,6 +1481,12 @@ const make = Effect.gen(function* () {
                 return false;
               }
 
+              if (
+                (yield* Ref.get(finalizedRef)) ||
+                (yield* Ref.get(upstreamSlot)).state === "closed"
+              ) {
+                return false;
+              }
               yield* sendFrame({
                 type: "error",
                 code: "reconnect_failed",
@@ -1208,14 +1509,18 @@ const make = Effect.gen(function* () {
           if (!won) return;
           callEnding = true;
 
-          // Interrupt any in-flight tool fibers.
+          // Close upstream slot atomically FIRST so no in-flight reconnect can install a new
+          // socket after teardown starts, and interrupt any active tool/reconnect fibers.
+          yield* closeCurrentUpstream();
+          for (const fiber of activeReconnectFibers) {
+            yield* Fiber.interrupt(fiber).pipe(Effect.ignore);
+          }
+          activeReconnectFibers.clear();
           for (const tracked of activeToolFibers.values()) {
             yield* Fiber.interrupt(tracked.fiber).pipe(Effect.ignore);
           }
           activeToolFibers.clear();
 
-          // Close upstream FIRST (draining buffered transcription events) before the final flush.
-          yield* closeCurrentUpstream();
           yield* flushSpeakerBuffer("user");
           yield* flushSpeakerBuffer("assistant");
 
@@ -1270,12 +1575,10 @@ const make = Effect.gen(function* () {
             threadId: binding.threadId,
             entries,
           });
-          const latestRun = yield* latestActiveOrCompletedRun(binding.threadId);
-          const receiptTurnItemId = TurnItemId.make(`voice-call:${binding.callId}`);
 
           // Persist ended transcript as receipt_pending BEFORE writing the chat receipt event so
-          // a failed event write preserves the transcript without falsely marking finalized.
-          yield* store
+          // a failed event write or restart preserves the transcript for production recovery.
+          const pendingPersistResult = yield* store
             .markReceiptPending({
               callId: binding.callId,
               title,
@@ -1287,86 +1590,32 @@ const make = Effect.gen(function* () {
               voice: currentVoice,
               language: currentLanguage,
             })
-            .pipe(Effect.ignore);
+            .pipe(Effect.result);
 
-          const nowUtc = DateTime.makeUnsafe(endedAtMs);
-          const commandId = CommandId.make(`promachos-voice:receipt:${binding.callId}`);
-          const receiptMessage = `${title} · ${formatVoiceCallDuration(durationSeconds)}`;
-
-          const writeReceiptOnce = Effect.gen(function* () {
-            const eventId = yield* ids.allocate.event({
+          if (pendingPersistResult._tag === "Failure") {
+            yield* Effect.logWarning("Failed to persist Promachos voice receipt_pending state.", {
+              callId: binding.callId,
               threadId: binding.threadId,
-              commandId,
+              cause: pendingPersistResult.failure,
             });
-            yield* eventSink.write({
-              commandId,
-              events: [
-                {
-                  id: eventId,
-                  type: "turn-item.updated",
-                  threadId: binding.threadId,
-                  ...(latestRun ? { runId: latestRun.id } : {}),
-                  ...(latestRun?.rootNodeId ? { nodeId: latestRun.rootNodeId } : {}),
-                  ...(latestRun ? { providerInstanceId: latestRun.providerInstanceId } : {}),
-                  occurredAt: nowUtc,
-                  payload: {
-                    id: receiptTurnItemId,
-                    threadId: binding.threadId,
-                    runId: latestRun?.id ?? null,
-                    nodeId: latestRun?.rootNodeId ?? null,
-                    providerThreadId: latestRun?.providerThreadId ?? null,
-                    providerTurnId: null,
-                    nativeItemRef: null,
-                    parentItemId: null,
-                    ordinal: 0,
-                    status: "completed",
-                    title,
-                    startedAt: DateTime.makeUnsafe(startedAtMs),
-                    completedAt: nowUtc,
-                    updatedAt: nowUtc,
-                    type: "system_notice",
-                    message: receiptMessage,
-                    level: "info",
-                    voiceCallReceipt: {
-                      callId: binding.callId,
-                      title,
-                      durationSeconds: NonNegativeInt.make(durationSeconds),
-                      startedAt,
-                      endedAt,
-                      entryCount: NonNegativeInt.make(entries.length),
-                      endReason: reason,
-                    },
-                  },
-                },
-              ],
-            });
-          });
-
-          const receiptWriteResult = yield* writeReceiptOnce.pipe(
-            Effect.catch(() => writeReceiptOnce),
-            Effect.result,
-          );
-
-          let durableReceiptTurnItemId: TurnItemId | undefined;
-          if (receiptWriteResult._tag === "Success") {
-            const finalized = yield* store
-              .finalizeCall({
-                callId: binding.callId,
-                title,
-                endedAt,
-                durationSeconds,
-                endReason: reason,
-                afterRunOrdinal,
-                receiptTurnItemId,
-                entries,
-                voice: currentVoice,
-                language: currentLanguage,
-              })
-              .pipe(Effect.orElseSucceed(() => false));
-            if (finalized) {
-              durableReceiptTurnItemId = receiptTurnItemId;
-            }
           }
+
+          const durableReceiptTurnItemId =
+            pendingPersistResult._tag === "Failure"
+              ? undefined
+              : yield* emitReceiptAndFinalize({
+                  callId: binding.callId,
+                  threadId: binding.threadId,
+                  title,
+                  startedAt,
+                  endedAt,
+                  durationSeconds,
+                  endReason: reason,
+                  afterRunOrdinal,
+                  entries,
+                  voice: currentVoice,
+                  language: currentLanguage,
+                });
 
           yield* sendFrame({ type: "state", state: "ended" });
           yield* sendFrame({
@@ -1457,7 +1706,7 @@ const make = Effect.gen(function* () {
                 const text = formatThreadEventForNarration(stored, narrationState);
                 if (text === null) return;
                 yield* touchActivity;
-                const upstream = yield* Ref.get(upstreamRef);
+                const upstream = yield* getActiveUpstream;
                 if (upstream !== null) {
                   yield* upstream.conn.sendClientText(text).pipe(Effect.ignore);
                 }
@@ -1569,7 +1818,7 @@ const make = Effect.gen(function* () {
                   }
                   yield* touchActivity;
                   if (muted) continue;
-                  const upstream = yield* Ref.get(upstreamRef);
+                  const upstream = yield* getActiveUpstream;
                   if (upstream !== null) {
                     yield* upstream.conn.sendAudioPcm16(frame).pipe(Effect.ignore);
                   }
@@ -1627,6 +1876,7 @@ const make = Effect.gen(function* () {
     getVoiceCallTranscript,
     consumeAdmissionToken,
     releaseSlot: releaseSlotIfOwned,
+    recoverPendingReceipts,
     runVoiceSocket,
   });
 });

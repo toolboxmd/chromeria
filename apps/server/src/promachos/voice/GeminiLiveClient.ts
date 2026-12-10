@@ -77,7 +77,12 @@ function normalizeGeminiLiveModel(model: string): string {
   return trimmed.startsWith("models/") ? trimmed : `models/${trimmed}`;
 }
 
-function buildGeminiLiveSetupPayload(options: GeminiLiveSetupOptions): Record<string, unknown> {
+export function buildGeminiLiveSetupPayload(
+  options: Pick<
+    GeminiLiveSetupOptions,
+    "model" | "voice" | "language" | "systemInstruction" | "tools" | "resumptionHandle"
+  >,
+): Record<string, unknown> {
   const speechConfig: Record<string, unknown> = {
     voiceConfig: {
       prebuiltVoiceConfig: {
@@ -90,13 +95,14 @@ function buildGeminiLiveSetupPayload(options: GeminiLiveSetupOptions): Record<st
   }
 
   const normalizedModel = normalizeGeminiLiveModel(options.model);
-  // Gemini 3/4 Live models use thinkingLevel (thinkingBudget is unsupported on gemini-4-live).
-  const supportsThinkingLevel = /^models\/gemini-(?:3|4)(?:\.|[-/]|$)/i.test(normalizedModel);
+  // Only Gemini 4 Live models support thinkingLevel: "MINIMAL".
+  // Standard Gemini 3.8 Live rejects thinkingConfig and Gemini 3.8 Live Extended Thinking rejects MINIMAL.
+  const supportsMinimalThinkingLevel = /^models\/gemini-4(?:\.|[-/]|$)/i.test(normalizedModel);
 
   const generationConfig: Record<string, unknown> = {
     responseModalities: ["AUDIO"],
     speechConfig,
-    ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: "MINIMAL" } } : {}),
+    ...(supportsMinimalThinkingLevel ? { thinkingConfig: { thinkingLevel: "MINIMAL" } } : {}),
   };
 
   return {
