@@ -4237,4 +4237,92 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         }),
       ),
   );
+
+  it.live(
+    "uses parent gitlink SHA over stale stored HEAD, checks tracked paths case-insensitively, and wakes on truncated git status",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const {
+            service,
+            fs,
+            repo,
+            worktree,
+            submodule,
+            command,
+            setThreads,
+            dispatchedCommands,
+          } = yield* submoduleCleanupFixture();
+
+          // 1) Parent gitlink points to commit B (still ignores build/ while tracking Build/design.md,
+          //    and stops ignoring dist/), while stored submodule HEAD is rolled back to A (ignored both).
+          yield* fs.writeFileString(`${submodule}/.gitignore`, "build/\ndist/\n");
+          yield* command(submodule, ["add", "-f", ".gitignore"]);
+          yield* command(submodule, ["commit", "-m", "A ignores build and dist"]);
+          const commitA = (yield* command(submodule, ["rev-parse", "HEAD"])).stdout.trim();
+
+          yield* fs.writeFileString(`${submodule}/.gitignore`, "build/\n");
+          yield* fs.makeDirectory(`${submodule}/Build`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/Build/design.md`, "tracked v1\n");
+          yield* command(submodule, ["add", "-f", ".gitignore", "Build/design.md"]);
+          yield* command(submodule, [
+            "commit",
+            "-m",
+            "B stops ignoring dist and tracks Build/design.md",
+          ]);
+          yield* command(submodule, ["push", "origin", "HEAD:submodule-gitlink-ahead"]);
+          yield* command(worktree, ["commit", "-am", "record B"]);
+          yield* command(submodule, ["checkout", "--detach", commitA]);
+          yield* command(worktree, ["submodule", "deinit", "-f", "module"]);
+          yield* fs.makeDirectory(`${submodule}/build`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/build/design.md`, "local rewrite\n");
+          yield* fs.makeDirectory(`${submodule}/dist`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/dist/untracked.txt`, "not ignored in B\n");
+
+          // 2) Second worktree with > 64 KiB of untracked files so git status truncates, plus
+          //    an ignored _work/design.md; must still name _work/ and send Wake #1.
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          const hugeStatusWorktree = `${worktree}-huge-status`;
+          yield* command(repo, [
+            "worktree",
+            "add",
+            "-b",
+            "huge-status",
+            hugeStatusWorktree,
+            "main",
+          ]);
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n");
+          const pad = "u".repeat(120);
+          for (let i = 0; i < 600; i++) {
+            yield* fs.writeFileString(`${hugeStatusWorktree}/${pad}-${i}.txt`, "untracked\n");
+          }
+          yield* fs.makeDirectory(`${hugeStatusWorktree}/_work`, { recursive: true });
+          yield* fs.writeFileString(`${hugeStatusWorktree}/_work/design.md`, "draft\n");
+
+          setThreads([
+            shell({ branch: "feature", worktreePath: worktree }),
+            shell({
+              id: ThreadId.make("t-huge-status"),
+              branch: "huge-status",
+              worktreePath: hugeStatusWorktree,
+            }),
+          ]);
+
+          const report = yield* service.runNow;
+          const worktreeEntry = report.entries.find((entry) => entry.path === worktree);
+          expect(worktreeEntry?.outcome).toBe("kept");
+          expect(worktreeEntry?.reason).toContain("module/build/design.md");
+          expect(worktreeEntry?.reason).toContain("module/dist/untracked.txt");
+          expect(yield* fs.readFileString(`${submodule}/build/design.md`)).toBe("local rewrite\n");
+
+          const hugeStatusEntry = report.entries.find((entry) => entry.path === hugeStatusWorktree);
+          expect(hugeStatusEntry?.outcome).toBe("kept");
+          expect(hugeStatusEntry?.reason).toContain("_work/");
+          const hugeStatusWakes = dispatchedCommands.filter(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "t-huge-status",
+          );
+          expect(hugeStatusWakes).toHaveLength(1);
+        }),
+      ),
+  );
 });

@@ -1032,15 +1032,10 @@ const make = Effect.gen(function* () {
       appendTruncationMarker: true,
     });
     const statusHash = NodeCrypto.createHash("sha256").update(status.stdout);
-    if (status.stdoutTruncated) {
-      return {
-        reason: "local changes exceed the inspection limit",
-        paths: [] as ReadonlyArray<string>,
-        complete: false,
-        statusDigest: statusHash.digest("hex"),
-      };
-    }
-    const records = status.stdout.split("\0").filter(Boolean);
+    let complete = !status.stdoutTruncated;
+    const rawRecords = status.stdout.split("\0");
+    // Drop the trailing partial record when stdout was truncated mid-entry.
+    const records = (status.stdoutTruncated ? rawRecords.slice(0, -1) : rawRecords).filter(Boolean);
     const uncommittedPaths: string[] = [];
     for (let i = 0; i < records.length; i++) {
       const record = records[i]!;
@@ -1049,7 +1044,6 @@ const make = Effect.gen(function* () {
       uncommittedPaths.push(filePath);
       if (/^[RC]|^.[RC]/.test(record)) i++;
     }
-    let complete = true;
     if (uncommittedPaths.length > 0) {
       // Include staged index blob hashes so partial-staging edits (`MM`) change the fingerprint.
       const staged = yield* git
@@ -1121,8 +1115,9 @@ const make = Effect.gen(function* () {
       return null;
     }
     const ignoredReason = ignoredPaths.length > 0 ? formatIgnoredFilesReason(ignoredPaths) : null;
-    const baseReason =
-      uncommittedPaths.length > 0
+    const baseReason = status.stdoutTruncated
+      ? "local changes exceed the inspection limit"
+      : uncommittedPaths.length > 0
         ? `has uncommitted changes (${uncommittedPaths.length} ${uncommittedPaths.length === 1 ? "file" : "files"})`
         : hidden !== null
           ? hidden.reason
@@ -1130,7 +1125,8 @@ const make = Effect.gen(function* () {
             ? formatIgnoredFilesReason(ignoredPaths)
             : "ignored files exceed the inspection limit";
     const reason =
-      (uncommittedPaths.length > 0 || hidden !== null) && ignoredReason !== null
+      (status.stdoutTruncated || uncommittedPaths.length > 0 || hidden !== null) &&
+      ignoredReason !== null
         ? `${baseReason} and ${ignoredReason.replace(/^has /, "")}`
         : baseReason;
     return {
@@ -1359,11 +1355,12 @@ const make = Effect.gen(function* () {
                 }
                 const mode = line.slice(0, line.indexOf(" "));
                 const raw = line.slice(tab + 1);
-                trackedFiles.add(raw);
-                let slash = raw.indexOf("/");
+                const normalizedRaw = raw.toLowerCase();
+                trackedFiles.add(normalizedRaw);
+                let slash = normalizedRaw.indexOf("/");
                 while (slash !== -1) {
-                  trackedDirPrefixes.add(raw.slice(0, slash));
-                  slash = raw.indexOf("/", slash + 1);
+                  trackedDirPrefixes.add(normalizedRaw.slice(0, slash));
+                  slash = normalizedRaw.indexOf("/", slash + 1);
                 }
                 if (raw === ".gitignore" || raw.endsWith("/.gitignore")) {
                   // Never materialize a symlink .gitignore target as literal ignore rules.
@@ -1424,7 +1421,7 @@ const make = Effect.gen(function* () {
               if (storedGitDir === null) return false;
               const ctx = yield* loadIgnoreContext(storedGitDir, gitlinkSha);
               if (ctx === null) return false;
-              const cleanRel = relInSub.replace(/\/+$/, "");
+              const cleanRel = relInSub.replace(/\/+$/, "").toLowerCase();
               if (ctx.trackedFiles.has(cleanRel)) return false;
               if (relInSub.endsWith("/") && ctx.trackedDirPrefixes.has(cleanRel)) return false;
               const check = yield* git
