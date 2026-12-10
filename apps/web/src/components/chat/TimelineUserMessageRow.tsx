@@ -86,8 +86,11 @@ import type { ChatMarkdownContextReference } from "../ChatMarkdown";
 import { cn } from "~/lib/utils";
 import { markdownProseDirection } from "~/textDirection";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
+import { PROMACHOS_OUTBOUND_BUBBLE_CLASS_NAME } from "../promachos/PromachosChat";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import { WorkflowOpeningBlock } from "./WorkflowOpeningBlock";
+import { useChildRequestNotice } from "./useChildRequestNotice";
+import { SideThreadsOpenContext } from "~/hooks/useSideThreadTrigger";
 import { useTallEnoughToFold } from "./useTallEnoughToFold";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
 import {
@@ -406,7 +409,7 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
           <div className="flex shrink-0 items-center gap-2">
             {scheduledTaskId ? (
               <Link
-                to="/settings/scheduled-tasks"
+                to="/scheduled-tasks"
                 search={{ environmentId: ctx.activeThreadEnvironmentId, taskId: scheduledTaskId }}
                 className="rounded-sm text-xs text-muted-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring"
               >
@@ -457,8 +460,54 @@ export function FoldedMessageHeader(props: {
   summary: string;
   expanded: boolean;
   onToggle: () => void;
+  /** Fork: makes the label a link to the thread it names, beside the toggle. */
+  onOpenLabel?: (() => void) | undefined;
 }) {
   const Icon = props.icon;
+  const labelClassName = cn(
+    "shrink-0 text-muted-foreground",
+    props.fitLabel !== true && "max-w-1/2 truncate",
+  );
+  const toggleContent = (
+    <>
+      {/* Mentioned macOS paths can be NFD; compose them like the chips in the body. */}
+      <span className="min-w-0 flex-1 truncate">{props.summary.normalize("NFC")}</span>
+      <ChevronDownIcon
+        className={cn(
+          "size-3.5 shrink-0 text-muted-foreground transition-transform",
+          props.expanded && "rotate-180",
+        )}
+      />
+    </>
+  );
+  if (props.onOpenLabel !== undefined) {
+    const onOpenLabel = props.onOpenLabel;
+    return (
+      <div className="flex w-full min-w-0 items-center gap-1.5 px-3 py-2 text-sm">
+        <Icon className="size-4 shrink-0 stroke-2 text-muted-foreground" />
+        <button
+          type="button"
+          data-scroll-anchor-ignore
+          onClick={onOpenLabel}
+          className={cn(
+            labelClassName,
+            "rounded-sm font-medium hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring",
+          )}
+        >
+          {props.label}
+        </button>
+        <button
+          type="button"
+          aria-expanded={props.expanded}
+          data-scroll-anchor-ignore
+          onClick={props.onToggle}
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm text-left focus-visible:outline-2 focus-visible:outline-ring"
+        >
+          {toggleContent}
+        </button>
+      </div>
+    );
+  }
   return (
     <button
       type="button"
@@ -468,22 +517,8 @@ export function FoldedMessageHeader(props: {
       className="flex w-full min-w-0 items-center gap-1.5 rounded-2xl px-3 py-2 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring"
     >
       <Icon className="size-4 shrink-0 stroke-2 text-muted-foreground" />
-      <span
-        className={cn(
-          "shrink-0 text-muted-foreground",
-          props.fitLabel !== true && "max-w-1/2 truncate",
-        )}
-      >
-        {props.label}
-      </span>
-      {/* Mentioned macOS paths can be NFD; compose them like the chips in the body. */}
-      <span className="min-w-0 flex-1 truncate">{props.summary.normalize("NFC")}</span>
-      <ChevronDownIcon
-        className={cn(
-          "size-3.5 shrink-0 text-muted-foreground transition-transform",
-          props.expanded && "rotate-180",
-        )}
-      />
+      <span className={labelClassName}>{props.label}</span>
+      {toggleContent}
     </button>
   );
 }
@@ -513,7 +548,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   const { onImageExpand, onFileOpen } = ctx;
   const coarsePointer = useMediaQuery({ pointer: "coarse" });
   // A linked environment's agent sent it from a thread there.
-  const senderRef =
+  const messageSenderRef =
     row.message.linkedSender ??
     (row.message.senderThreadId === undefined
       ? null
@@ -543,14 +578,26 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
     (attachment) => !isImageAttachment(attachment) && !isFileAttachment(attachment),
   );
   const userMessage = resolveUserMessagePresentation(row.message);
+  // Fork: a descendant's relayed request folds to one line naming that child (toolboxmd/chromeria#906).
+  const childNotice = useChildRequestNotice(
+    ctx.activeThreadEnvironmentId,
+    userMessage.childRequest,
+  );
+  const senderRef = childNotice?.childRef ?? messageSenderRef;
+  // Read-only timelines (guest page, linked pane) cannot open another thread.
+  const canOpenThreads = use(SideThreadsOpenContext);
   // Messages from other agents fold to one line so the user's own messages stay easy to find.
-  const folded = userMessage.attribution === "agent";
+  const folded = userMessage.attribution === "agent" || childNotice !== null;
   const [expanded, setExpanded] = useState(false);
   const revealFoldRef = findRevealRef(() => setExpanded(true));
   const senderShell = useQuietThreadShell(folded ? senderRef : null);
-  const senderTitle = senderShell?.title.trim() || row.message.linkedSender?.title.trim();
+  const senderTitle =
+    senderShell?.title.trim() || row.message.linkedSender?.title.trim() || childNotice?.title;
   const senderLabel =
-    senderTitle || gt({ context: "sender of a message from another agent" })`Agent`;
+    senderTitle ||
+    (childNotice === null
+      ? gt({ context: "sender of a message from another agent" })`Agent`
+      : gt`Child thread`);
   // Only an environment this client is connected to can open the sender's thread there.
   const linkedSenderEnvironment = useEnvironment(row.message.linkedSender?.environmentId ?? null);
   const canOpenSender =
@@ -661,10 +708,12 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   const promptLink = promptLinkFor(plainText);
   const foldSummary = folded
     ? composerFileLinksToPlainText(
-        plainText
-          .split(/\r?\n/)
-          .find((line) => line.trim().length > 0)
-          ?.trim() ?? "",
+        childNotice?.summary ??
+          plainText
+            .split(/\r?\n/)
+            .find((line) => line.trim().length > 0)
+            ?.trim() ??
+          "",
       ).trim()
     : "";
   const mediaCopyRecords = mediaOnly
@@ -902,7 +951,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
 
   // Touch shows actions all the time, and narrow lanes have no room beside the
   // bubble, so both keep the actions on their own line.
-  const floatActions = row.groupedWithNext === true && !coarsePointer;
+  const floatActions = (ctx.promachos || row.groupedWithNext === true) && !coarsePointer;
   const messageActions = (
     <div
       className={cn(
@@ -910,7 +959,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         floatActions ? "flex-wrap" : "shrink-0",
       )}
     >
-      {folded && senderRef && canOpenSender ? (
+      {folded && senderRef && canOpenSender && canOpenThreads ? (
         <InlineButton
           onClick={() => ctx.onOpenThread(senderRef.threadId, senderRef.environmentId)}
           tone="muted"
@@ -958,9 +1007,14 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
       </div>
     </div>
   );
+  // Fork: a server wake attributed to T3 Code is not announced as the user's own message.
+  const ownAuthor =
+    userMessage.attribution === "t3code"
+      ? gt`Sent by T3 Code`
+      : gt({ context: "author of the user's own message" })`You`;
   return (
     <div
-      className="group @container flex flex-col items-end gap-1"
+      className={cn("group @container flex flex-col items-end gap-1", ctx.promachos && "relative")}
       data-user-message-attribution={folded ? "agent" : undefined}
     >
       {userMessage.attribution === "t3code" ? (
@@ -988,190 +1042,200 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
       {mediaAboveText ? (
         <div className="flex max-w-[80%] justify-end">
           {/* The heading leads the media so screen readers reach it before the images. */}
-          <MessageAuthorHeading>
-            {gt({ context: "author of the user's own message" })`You`}
-          </MessageAuthorHeading>
+          <MessageAuthorHeading>{ownAuthor}</MessageAuthorHeading>
           {mediaBlock}
         </div>
       ) : null}
-      <div
-        className={cn(
-          "relative min-w-0 max-w-[80%] rounded-2xl text-message-foreground",
-          (mediaAboveText || row.groupedWithPrevious) && "rounded-tr-md",
-          row.groupedWithNext && "rounded-br-md",
-          BUBBLE_CHIP_CLASS_NAME,
-          userMessage.attribution === "guest"
-            ? guestBubbleClassName(false)
-            : !mediaOnly && !fileCardsOnly && !audioOnly && "bg-message",
-          !folded && !mediaOnly && !fileCardsOnly && !audioOnly && "p-3",
-          folded && expanded && "w-full",
-        )}
-        data-user-message-bubble=""
-      >
-        {/* Outside the fold so a collapsed message still has a heading to navigate to. */}
-        {mediaAboveText ? null : (
-          <MessageAuthorHeading>
-            {folded
-              ? senderLabel
-              : userMessage.guestName === undefined
-                ? gt({ context: "author of the user's own message" })`You`
-                : gt`${{ name: userMessage.guestName }} (guest)`}
-          </MessageAuthorHeading>
-        )}
-        {folded ? (
-          <FoldedMessageHeader
-            icon={MessagesSquareIcon}
-            label={senderLabel}
-            fitLabel={!senderTitle}
-            summary={foldSummary}
-            expanded={expanded}
-            onToggle={() => setExpanded((value) => !value)}
-          />
-        ) : null}
-        {/* Find reads the DOM, so a folded message stays mounted but hidden while find is open. */}
-        {!folded || expanded || ctx.findActive ? (
-          <div
-            ref={folded ? revealFoldRef : undefined}
-            hidden={folded && !expanded}
-            dir={markdownProseDirection(resolvedContext.text)}
-            className={cn(
-              folded && "px-3 pb-3",
-              folded && !ctx.findActive && "max-h-96 overflow-auto",
-            )}
-          >
-            {!mediaAboveText && mediaBlock}
-            {userAudio.length > 0 ? (
-              <div className={cn("flex max-w-full flex-col gap-1", !audioOnly && "mb-2")}>
-                {userAudio.map((file) => (
-                  <InlineAudioPreview
-                    key={file.id}
-                    name={file.name}
-                    variant={audioOnly ? "bubble" : "chip"}
-                    environmentId={ctx.activeThreadEnvironmentId}
-                    resource={{
-                      _tag: "attachment",
-                      attachmentId: file.id,
-                      fileName: file.name,
-                      mimeType: file.mimeType,
-                      disposition: "inline",
-                    }}
-                    onOpen={() => ctx.onFileOpen(file)}
-                  />
-                ))}
-              </div>
-            ) : null}
-            {fileCardsOnly ? (
-              <div className="flex flex-col items-end gap-1" onCopyCapture={onBodyCopyCapture}>
-                {otherUserFiles.map((file) => (
-                  <UserFileCard
-                    key={file.id}
-                    file={file}
-                    copyMarkdown={
-                      attachmentReferences.find((reference) => reference.attachmentId === file.id)
-                        ?.source
+      <div className={cn("relative max-w-[80%]", folded && expanded && "w-full")}>
+        <div
+          className={cn(
+            "min-w-0 rounded-2xl text-message-foreground",
+            (mediaAboveText || row.groupedWithPrevious) && "rounded-tr-md",
+            row.groupedWithNext && "rounded-br-md",
+            BUBBLE_CHIP_CLASS_NAME,
+            userMessage.attribution === "guest"
+              ? guestBubbleClassName(false)
+              : !mediaOnly && !fileCardsOnly && !audioOnly && "bg-message",
+            !folded && !mediaOnly && !fileCardsOnly && !audioOnly && "p-3",
+            ctx.promachos && PROMACHOS_OUTBOUND_BUBBLE_CLASS_NAME,
+            folded && expanded && "w-full",
+          )}
+          data-user-message-bubble=""
+        >
+          {/* Outside the fold so a collapsed message still has a heading to navigate to. */}
+          {mediaAboveText ? null : (
+            <MessageAuthorHeading>
+              {folded
+                ? senderLabel
+                : userMessage.guestName === undefined
+                  ? ownAuthor
+                  : gt`${{ name: userMessage.guestName }} (guest)`}
+            </MessageAuthorHeading>
+          )}
+          {folded ? (
+            <FoldedMessageHeader
+              icon={childNotice?.icon ?? MessagesSquareIcon}
+              label={senderLabel}
+              fitLabel={!senderTitle}
+              summary={foldSummary}
+              expanded={expanded}
+              onToggle={() => setExpanded((value) => !value)}
+              onOpenLabel={
+                childNotice === null || !canOpenThreads
+                  ? undefined
+                  : () => ctx.onOpenThread(childNotice.childRef.threadId)
+              }
+            />
+          ) : null}
+          {/* Find reads the DOM, so a folded message stays mounted but hidden while find is open. */}
+          {!folded || expanded || ctx.findActive ? (
+            <div
+              ref={folded ? revealFoldRef : undefined}
+              hidden={folded && !expanded}
+              dir={markdownProseDirection(resolvedContext.text)}
+              className={cn(
+                folded && "px-3 pb-3",
+                folded && !ctx.findActive && "max-h-96 overflow-auto",
+              )}
+            >
+              {!mediaAboveText && mediaBlock}
+              {userAudio.length > 0 ? (
+                <div className={cn("flex max-w-full flex-col gap-1", !audioOnly && "mb-2")}>
+                  {userAudio.map((file) => (
+                    <InlineAudioPreview
+                      key={file.id}
+                      name={file.name}
+                      variant={audioOnly ? "bubble" : "chip"}
+                      environmentId={ctx.activeThreadEnvironmentId}
+                      resource={{
+                        _tag: "attachment",
+                        attachmentId: file.id,
+                        fileName: file.name,
+                        mimeType: file.mimeType,
+                        disposition: "inline",
+                      }}
+                      onOpen={() => ctx.onFileOpen(file)}
+                    />
+                  ))}
+                </div>
+              ) : null}
+              {fileCardsOnly ? (
+                <div className="flex flex-col items-end gap-1" onCopyCapture={onBodyCopyCapture}>
+                  {otherUserFiles.map((file) => (
+                    <UserFileCard
+                      key={file.id}
+                      file={file}
+                      copyMarkdown={
+                        attachmentReferences.find((reference) => reference.attachmentId === file.id)
+                          ?.source
+                      }
+                    />
+                  ))}
+                </div>
+              ) : null}
+              {!fileCardsOnly && (unchippedFiles.length > 0 || unknownAttachments.length > 0) ? (
+                <div className="mb-2 flex flex-col gap-1">
+                  {unchippedFiles.map((file) => {
+                    const pastedText = file.source?._tag === "pasted-text";
+                    const label = userMessageFileLabel(file, m);
+                    const fileIdentity = (
+                      <>
+                        <PierreEntryIcon
+                          pathValue={file.name}
+                          kind="file"
+                          theme={ctx.resolvedTheme}
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate">{label}</span>
+                          {file.downloadable === false || pastedText ? (
+                            <span className="block text-xs text-muted-foreground tabular-nums">
+                              {file.downloadable === false ? (
+                                <T>Sending…</T>
+                              ) : (
+                                formatBytes(file.sizeBytes)
+                              )}
+                            </span>
+                          ) : null}
+                        </span>
+                      </>
+                    );
+                    if (file.downloadable !== false) {
+                      return (
+                        <div key={file.id} className="flex min-w-0 items-center gap-1">
+                          <button
+                            type="button"
+                            aria-label={gt`Preview ${{ label }}`}
+                            onClick={() => ctx.onFileOpen(file)}
+                            className="focus-visible:ring-ring/70 flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-1 text-left text-sm hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:outline-none"
+                          >
+                            {fileIdentity}
+                            <EyeIcon className="size-4 shrink-0" />
+                          </button>
+                          <SharedTooltipTrigger
+                            render={
+                              <Button
+                                size="icon-xs"
+                                variant="ghost-muted"
+                                aria-label={gt`Download ${{ label }}`}
+                                onClick={() => ctx.onFileDownload(file)}
+                              />
+                            }
+                            label={
+                              <>
+                                <T>
+                                  Download <Var>{label}</Var>
+                                </T>
+                              </>
+                            }
+                          >
+                            <DownloadIcon />
+                          </SharedTooltipTrigger>
+                        </div>
+                      );
                     }
-                  />
-                ))}
-              </div>
-            ) : null}
-            {!fileCardsOnly && (unchippedFiles.length > 0 || unknownAttachments.length > 0) ? (
-              <div className="mb-2 flex flex-col gap-1">
-                {unchippedFiles.map((file) => {
-                  const pastedText = file.source?._tag === "pasted-text";
-                  const label = userMessageFileLabel(file, m);
-                  const fileIdentity = (
-                    <>
+
+                    return (
+                      <div key={file.id} className="flex min-w-0 items-center gap-2 py-1 text-sm">
+                        {fileIdentity}
+                      </div>
+                    );
+                  })}
+                  {unknownAttachments.map((attachment) => (
+                    <div
+                      key={attachment.id}
+                      className="flex min-w-0 items-center gap-2 py-1 text-sm"
+                    >
                       <PierreEntryIcon
-                        pathValue={file.name}
+                        pathValue={attachment.name}
                         kind="file"
                         theme={ctx.resolvedTheme}
                       />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate">{label}</span>
-                        {file.downloadable === false || pastedText ? (
-                          <span className="block text-xs text-muted-foreground tabular-nums">
-                            {file.downloadable === false ? (
-                              <T>Sending…</T>
-                            ) : (
-                              formatBytes(file.sizeBytes)
-                            )}
-                          </span>
-                        ) : null}
-                      </span>
-                    </>
-                  );
-                  if (file.downloadable !== false) {
-                    return (
-                      <div key={file.id} className="flex min-w-0 items-center gap-1">
-                        <button
-                          type="button"
-                          aria-label={gt`Preview ${{ label }}`}
-                          onClick={() => ctx.onFileOpen(file)}
-                          className="focus-visible:ring-ring/70 flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-1 text-left text-sm hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:outline-none"
-                        >
-                          {fileIdentity}
-                          <EyeIcon className="size-4 shrink-0" />
-                        </button>
-                        <SharedTooltipTrigger
-                          render={
-                            <Button
-                              size="icon-xs"
-                              variant="ghost-muted"
-                              aria-label={gt`Download ${{ label }}`}
-                              onClick={() => ctx.onFileDownload(file)}
-                            />
-                          }
-                          label={
-                            <>
-                              <T>
-                                Download <Var>{label}</Var>
-                              </T>
-                            </>
-                          }
-                        >
-                          <DownloadIcon />
-                        </SharedTooltipTrigger>
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div key={file.id} className="flex min-w-0 items-center gap-2 py-1 text-sm">
-                      {fileIdentity}
+                      <span className="min-w-0 flex-1 truncate">{attachment.name}</span>
                     </div>
-                  );
-                })}
-                {unknownAttachments.map((attachment) => (
-                  <div key={attachment.id} className="flex min-w-0 items-center gap-2 py-1 text-sm">
-                    <PierreEntryIcon
-                      pathValue={attachment.name}
-                      kind="file"
-                      theme={ctx.resolvedTheme}
-                    />
-                    <span className="min-w-0 flex-1 truncate">{attachment.name}</span>
-                  </div>
-                ))}
-              </div>
-            ) : null}
-            {fileCardsOnly || audioOnly ? null : (
-              <div onCopyCapture={onBodyCopyCapture}>
-                <CollapsibleUserMessageBody
-                  text={resolvedContext.text}
-                  renderContextReference={renderContextReference}
-                  skills={ctx.skills}
-                  markdownCwd={ctx.markdownCwd}
-                  collapsible={!folded}
-                />
-              </div>
-            )}
-          </div>
-        ) : null}
+                  ))}
+                </div>
+              ) : null}
+              {fileCardsOnly || audioOnly ? null : (
+                <div onCopyCapture={onBodyCopyCapture}>
+                  <CollapsibleUserMessageBody
+                    text={resolvedContext.text}
+                    renderContextReference={renderContextReference}
+                    skills={ctx.skills}
+                    markdownCwd={ctx.markdownCwd}
+                    collapsible={!folded}
+                  />
+                </div>
+              )}
+            </div>
+          ) : null}
+        </div>
         {floatActions ? (
           <div
             className={cn(
               "absolute end-full top-1/2 me-2 hidden w-max max-w-[calc(20cqw-0.5rem)] -translate-y-1/2 @min-[37rem]:flex",
               ACTIONS_REVEAL_CLASS_NAME,
             )}
+            data-user-message-actions="float"
           >
             {messageActions}
           </div>
@@ -1183,8 +1247,12 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           className={cn(
             "flex w-full max-w-[80%] justify-end pe-1",
             floatActions && "@min-[37rem]:hidden",
+            ctx.promachos &&
+              !coarsePointer &&
+              "pointer-events-none absolute end-0 top-full z-20 w-auto rounded-md border border-border/60 bg-background/95 px-1.5 py-0.5 shadow-xs focus-within:pointer-events-auto group-hover:pointer-events-auto",
             ACTIONS_REVEAL_CLASS_NAME,
           )}
+          data-user-message-actions="inline"
         >
           {messageActions}
         </div>

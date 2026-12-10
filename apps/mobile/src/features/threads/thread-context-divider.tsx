@@ -1,8 +1,10 @@
 import type { ReactNode } from "react";
+import { use } from "react";
 import { Pressable, View, type ColorValue } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { ShimmeringWorkContent } from "./thread-work-log";
+import { feedRowClassName, PromachosChatContext } from "../promachos/PromachosBubbles";
 
 export function ThreadContextDivider(props: {
   label: string;
@@ -13,7 +15,13 @@ export function ThreadContextDivider(props: {
   children?: ReactNode;
 }) {
   return (
-    <View className="mb-3 flex-row items-center gap-3 px-1 py-1">
+    <View
+      className={feedRowClassName(
+        use(PromachosChatContext),
+        "mb-3",
+        "flex-row items-center gap-3 px-1 py-1",
+      )}
+    >
       <View className="h-px min-w-4 flex-1 bg-separator" />
       <View className="shrink flex-row flex-wrap items-center justify-center gap-1.5">
         {/* One row, so a long label wraps beside its icon instead of under it. */}
@@ -81,7 +89,13 @@ export function ThreadStatusLine(props: {
     </>
   );
   return (
-    <View className="mb-3 flex-row items-center gap-1.5 px-1 py-1">
+    <View
+      className={feedRowClassName(
+        use(PromachosChatContext),
+        "mb-3",
+        "flex-row items-center gap-1.5 px-1 py-1",
+      )}
+    >
       {line.onOpen ? (
         <Pressable
           accessibilityRole="button"

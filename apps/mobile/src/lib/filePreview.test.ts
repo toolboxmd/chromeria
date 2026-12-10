@@ -253,6 +253,15 @@ vi.mock("react-native-reanimated", () => {
     FadeInUp: transition,
   };
 });
+// Fork: the Promachos time reveal is a gesture wrapper around the feed and its rows.
+vi.mock("../features/promachos/PromachosTimestampReveal", () => ({
+  PromachosTimestampReveal: ({ children }: { children?: ReactNode }) => children,
+  PromachosTimestampRow: ({ children }: { children?: ReactNode }) => children,
+}));
+// Fork: a Promachos bubble's reply swipe is a gesture wrapper around it.
+vi.mock("../features/promachos/PromachosBubbleReplySwipe", () => ({
+  PromachosBubbleReplySwipe: ({ children }: { children?: ReactNode }) => children,
+}));
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0 }),
 }));
@@ -260,7 +269,9 @@ vi.mock("expo-haptics", () => ({ selectionAsync: async () => {} }));
 vi.mock("expo-image", () => ({ Image: () => null }));
 vi.mock("expo/fetch", () => ({}));
 vi.mock("react-native-svg", () => ({}));
-vi.mock("uniwind", () => ({}));
+vi.mock("uniwind", () => ({
+  ScopedVariables: (props: { children: unknown }) => props.children,
+}));
 vi.mock("../components/ui/Dialog", () => ({}));
 vi.mock("../components/ui/Sheet", () => ({
   Sheet: ({ children }: { children?: ReactNode }) => children,

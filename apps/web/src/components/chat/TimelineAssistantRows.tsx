@@ -6,7 +6,7 @@ import {
   readAloudHighlightRoot,
 } from "../../speech/readAloudHighlight";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
-import { MessageId, type TurnItemId } from "@t3tools/contracts";
+import { MessageId, TurnItemId } from "@t3tools/contracts";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import { agentWorkingDirectories } from "@t3tools/client-runtime/workspace-basename-lookup";
 import { T, useGT, useMessages } from "gt-react";
@@ -25,12 +25,18 @@ import { MessageCopyButton } from "./MessageCopyButton";
 import { AssistantCitationSource } from "./AssistantCitationSource";
 import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
 import { cn } from "~/lib/utils";
-import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
+import { PROMACHOS_BUBBLE_MARKDOWN } from "../promachos/promachosBubbles";
+import {
+  formatChatTimestampTooltip,
+  formatDayAwareTimestamp,
+  formatShortTimestamp,
+} from "../../timestampFormat";
 import { readThreadTurnItems } from "../../state/entities";
 import { useV2ItemSupport } from "../../state/v2ItemSupport";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
 import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { APP_BASE_NAME } from "../../branding";
 
 export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
@@ -49,8 +55,8 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
 
   return (
     <>
-      <div className="relative min-w-0 px-1 py-0.5">
-        <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
+      <div className={cn("relative min-w-0 px-1 py-0.5", ctx.promachos && "@container")}>
+        <MessageAuthorHeading>{APP_BASE_NAME}</MessageAuthorHeading>
         <div
           data-thread-find-text="true"
           ref={readAloudHighlightRoot(readAloudId)}
@@ -70,6 +76,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             listRef={ctx.listRef}
           >
             <ChatMarkdown
+              {...(ctx.promachos ? PROMACHOS_BUBBLE_MARKDOWN : {})}
               text={messageText}
               renderInsights
               previewMarkdownFences
@@ -96,7 +103,18 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             <AssistantStatusBadge status="interrupted" />
           </div>
         ) : null}
-        {row.showAssistantMeta ? (
+        {ctx.promachos ? (
+          row.message.streaming ? null : (
+            <PromachosAssistantMeta
+              at={row.message.updatedAt}
+              reply={
+                row.projectedItem
+                  ? { message: row.message, itemId: row.projectedItem.sourceItemId }
+                  : undefined
+              }
+            />
+          )
+        ) : row.showAssistantMeta ? (
           <AssistantMessageMeta
             className="mt-1.5"
             projectedItem={row.projectedItem}
@@ -119,7 +137,7 @@ export function SentMessageTimelineRow({
   const ctx = use(TimelineRowCtx);
 
   return (
-    <div className="min-w-0 px-1 py-0.5">
+    <div className={cn("relative min-w-0 px-1 py-0.5", ctx.promachos && "@container")}>
       <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
       {/* Sent messages have no message id; citations name their turn item instead. */}
       <AssistantCitationSource
@@ -130,6 +148,7 @@ export function SentMessageTimelineRow({
         listRef={ctx.listRef}
       >
         <ChatMarkdown
+          {...(ctx.promachos ? PROMACHOS_BUBBLE_MARKDOWN : {})}
           text={row.text}
           previewMarkdownFences
           cwd={ctx.markdownCwd}
@@ -142,6 +161,15 @@ export function SentMessageTimelineRow({
           onImageExpand={ctx.onImageExpand}
         />
       </AssistantCitationSource>
+      {ctx.promachos ? (
+        <PromachosAssistantMeta
+          at={row.createdAt}
+          reply={{
+            message: { id: MessageId.make(row.id), text: row.text },
+            itemId: TurnItemId.make(row.id),
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -272,7 +300,42 @@ function AssistantMessageMeta({
   );
 }
 
-function AssistantReplyButton({ message, itemId }: { message: ChatMessage; itemId: TurnItemId }) {
+/** Promachos mode: only Reply and time-of-day in the right gutter on hover or focus. */
+function PromachosAssistantMeta({
+  at,
+  reply,
+}: {
+  at: string;
+  reply: { message: Pick<ChatMessage, "id" | "text">; itemId: TurnItemId } | undefined;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const m = useMessages();
+
+  return (
+    <div
+      className="pointer-events-none absolute end-1 bottom-0.5 z-20 flex flex-col items-end gap-0.5 text-xs tabular-nums opacity-0 transition-opacity duration-200 @min-[36rem]:flex-row @min-[36rem]:items-center @min-[36rem]:gap-1 pointer-coarse:pointer-events-auto pointer-coarse:static pointer-coarse:mt-0.5 pointer-coarse:flex-row pointer-coarse:items-center pointer-coarse:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 group-hover/assistant:pointer-events-auto group-hover/assistant:opacity-100"
+      data-promachos-assistant-meta=""
+    >
+      {reply ? <AssistantReplyButton message={reply.message} itemId={reply.itemId} /> : null}
+      <SharedTooltipTrigger
+        render={
+          <p className="whitespace-nowrap text-muted-foreground text-2xs leading-none tabular-nums @min-[36rem]:text-xs" />
+        }
+        label={formatChatTimestampTooltip(at, ctx.timestampFormat, m)}
+      >
+        {formatShortTimestamp(at, ctx.timestampFormat)}
+      </SharedTooltipTrigger>
+    </div>
+  );
+}
+
+function AssistantReplyButton({
+  message,
+  itemId,
+}: {
+  message: Pick<ChatMessage, "id" | "text">;
+  itemId: TurnItemId;
+}) {
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
   const { threadRef, onReplyToResponse } = ctx;

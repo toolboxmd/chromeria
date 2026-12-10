@@ -61,7 +61,13 @@ import type {
   ScheduledTaskId,
   TurnItemId,
 } from "@t3tools/contracts";
-import { idleCompactionOf, isCompactionCommandMessage, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  idleCompactionOf,
+  isCompactionCommandMessage,
+  requestAnsweredByLabel,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 import {
   classifyToolActivity,
   collectToolFilePaths,
@@ -87,6 +93,7 @@ import * as DateTime from "effect/DateTime";
 import { mFallback, msg, plural, part, type M, type Msg } from "gt-i18n";
 import { runStopReasonLabel } from "../contractLabels.ts";
 import { IDLE_COMPACTION_TITLES, IDLE_COMPACTING_LABELS } from "../userMessage.ts";
+import { keepWarmPingRunIds, keepWarmPingsLabel } from "../threadIdleMode.ts";
 
 export type PendingApproval = ThreadPendingApproval;
 export type PendingUserInput = ThreadPendingUserInput;
@@ -275,11 +282,61 @@ type ThreadFeedEntryContent =
       readonly createdAt: string;
       readonly runId: RunId | null;
       readonly label?: string;
+      /** Structured Promachos inline notice metadata (tone + optional child thread target). */
+      readonly promachosNotice?: import("../promachos/items.ts").PromachosNotice;
       /** Shown instead of "Thinking" while the provider has not started a turn. */
       readonly providerStartingLabel?: string;
       /** The starting provider's driver, whose logo replaces the thinking icon. */
       readonly providerStartingDriver?: string;
+    }
+  | {
+      /** Consecutive keep-warm pings, folded with their replies into one gray line. */
+      readonly type: "keep-warm";
+      readonly id: string;
+      readonly createdAt: string;
+      readonly runId: null;
+      readonly label: string;
     };
+
+/** Keep-warm pings fold into one line per run of consecutive pings, placed where the first was. */
+export function foldKeepWarmPings(
+  rows: ReadonlyArray<ThreadFeedEntry>,
+  resolve: M = mFallback,
+): ReadonlyArray<ThreadFeedEntry> {
+  const pingRunIds = keepWarmPingRunIds(
+    rows.flatMap((row) => (row.type === "message" ? [row.message] : [])),
+  );
+  if (pingRunIds.size === 0) return rows;
+  const folded: ThreadFeedEntry[] = [];
+  let open: { index: number; id: string; createdAt: string; count: number } | null = null;
+  for (const row of rows) {
+    const runId = row.type === "message" ? row.message.runId : row.runId;
+    if (runId === null || !pingRunIds.has(runId)) {
+      open = null;
+      folded.push(row);
+      continue;
+    }
+    if (row.type !== "message" || row.message.role !== "user") continue;
+    if (open === null) {
+      open = {
+        index: folded.length,
+        id: `keep-warm:${row.id}`,
+        createdAt: row.createdAt,
+        count: 0,
+      };
+      folded.push(row);
+    }
+    open.count += 1;
+    folded[open.index] = {
+      type: "keep-warm",
+      id: open.id,
+      createdAt: open.createdAt,
+      runId: null,
+      label: keepWarmPingsLabel(open.count, resolve),
+    };
+  }
+  return folded;
+}
 
 export interface ThreadFeedLatestRun {
   readonly runId: RunId;
@@ -703,9 +760,13 @@ function itemSummary(
     case "web_search":
       return resolve(msg("Searched the web"));
     case "approval_request":
-      return resolve(msg("Approval requested"));
+      return item.answeredBy
+        ? requestAnsweredByLabel(item.answeredBy)
+        : resolve(msg("Approval requested"));
     case "user_input_request":
-      return resolve(msg("Input requested"));
+      return item.answeredBy
+        ? requestAnsweredByLabel(item.answeredBy)
+        : resolve(msg("Input requested"));
     case "checkpoint":
       return resolve(msg("Checkpoint captured"));
     case "run_interrupt_request":
@@ -1348,7 +1409,8 @@ export function threadFeedEntryMatchesSource(
   },
   sourceId: string,
 ): boolean {
-  if (entry.type === "message") return entry.id === sourceId;
+  // Fork: a quote of a sent message names its feed row (toolboxmd/chromeria#1206).
+  if (entry.type === "message" || entry.type === "sent-message") return entry.id === sourceId;
   if (entry.type !== "activity-group") return false;
   const item = entry.activities?.[0]?.projectedItem.item;
   return item?.type === "proposed_plan" && item.id === sourceId;

@@ -1,0 +1,401 @@
+import {
+  MessageId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  buildThreadFeed,
+  deriveThreadFeedPresentation,
+  type ThreadFeedEntry,
+} from "@t3tools/client-runtime/work-log/thread-feed";
+import {
+  PROMACHOS_STATUS_ROW_ID,
+  PROMACHOS_TYPING_ROW_ID,
+  promachosFeedRows,
+  promachosRunIds,
+  promachosWorkGroupIds,
+} from "./promachosFeed";
+
+// Only the fields the presentation reads; the rest of each row is irrelevant here.
+const row = (fields: Record<string, unknown>) =>
+  ({
+    createdAt: "2026-11-23T14:00:00.000Z",
+    runId: "run-1",
+    ...fields,
+  }) as unknown as ThreadFeedEntry;
+const activity = (type: string, summary = "") => ({
+  id: `${type}-activity`,
+  summary,
+  projectedItem: { item: { type } },
+});
+
+describe("promachosFeedRows", () => {
+  it("keeps the conversation and errors, and collapses his work into one status row", () => {
+    const user = row({ type: "message", id: "user", message: { role: "user", streaming: false } });
+    const reply = row({
+      type: "message",
+      id: "reply",
+      message: { role: "assistant", streaming: false },
+    });
+    const rows = promachosFeedRows([
+      user,
+      row({ type: "run-fold", id: "fold", workingSince: "2026-11-23T14:00:00.000Z" }),
+      row({ type: "activity-group", id: "tools", activities: [activity("dynamic_tool")] }),
+      row({ type: "work-toggle", id: "read", live: false, summary: "Read 2 files" }),
+      row({ type: "keep-warm", id: "warm", label: "Cache kept warm" }),
+      row({
+        type: "activity-group",
+        id: "mixed",
+        activities: [activity("dynamic_tool"), activity("error")],
+      }),
+      reply,
+      row({ type: "work-toggle", id: "search", live: true, summary: "Searching the web" }),
+      row({ type: "thinking", id: "live" }),
+    ]);
+    expect(rows.map((entry) => entry.id)).toEqual([
+      "promachos-time:user",
+      "user",
+      "mixed",
+      "reply",
+      PROMACHOS_STATUS_ROW_ID,
+    ]);
+    expect(rows[2]).toMatchObject({ activities: [activity("error")] });
+    expect(rows.at(-1)).toMatchObject({ type: "thinking", label: "Searching the web" });
+  });
+
+  it("holds his reply back while it is written, showing the typing status instead", () => {
+    const reply = row({
+      type: "message",
+      id: "reply",
+      message: { role: "assistant", streaming: true },
+    });
+    expect(promachosFeedRows([row({ type: "thinking", id: "live" }), reply])).toEqual([
+      expect.objectContaining({ id: PROMACHOS_TYPING_ROW_ID }),
+    ]);
+  });
+
+  it("shows a Drafter notice inline, and starts a time line after a long pause or a new day", () => {
+    // Local wall-clock times, so the day boundary holds in any timezone.
+    const local = (day: number, hour: number, minute: number) =>
+      new Date(2026, 10, day, hour, minute).toISOString();
+    const message = (id: string, createdAt: string) =>
+      row({ type: "message", id, createdAt, message: { role: "user", streaming: false } });
+    expect(
+      promachosFeedRows([
+        message("late", local(23, 23, 50)),
+        message("next-day", local(24, 0, 10)),
+        message("soon-after", local(24, 0, 20)),
+      ]).map((entry) => entry.id),
+    ).toEqual(["promachos-time:late", "late", "promachos-time:next-day", "next-day", "soon-after"]);
+
+    const rows = promachosFeedRows([
+      row({ type: "message", id: "a", message: { role: "user", streaming: false } }),
+      row({
+        type: "activity-group",
+        id: "drafter",
+        activities: [
+          {
+            id: "subagent-activity",
+            summary: "Started Drafter: fix the build",
+            projectedItem: {
+              item: {
+                type: "subagent",
+                status: "completed",
+                title: "Drafter: fix the build",
+                subagentId: "sub-1",
+                childThreadId: "child-1",
+              },
+            },
+          },
+        ],
+      }),
+      row({
+        type: "message",
+        id: "b",
+        createdAt: "2026-11-23T16:00:00.000Z",
+        message: { role: "assistant", streaming: false },
+      }),
+    ]);
+    expect(
+      rows.map((entry) => [entry.id, entry.type === "thinking" ? (entry.label ?? null) : null]),
+    ).toEqual([
+      ["promachos-time:a", null],
+      ["a", null],
+      ["promachos-notice:subagent-activity", "Drafter: fix the build"],
+      ["promachos-time:b", null],
+      ["b", null],
+    ]);
+  });
+
+  it("names a lone live tool call in the status line", () => {
+    const rows = promachosFeedRows([
+      row({
+        type: "activity-group",
+        id: "tool",
+        activities: [{ ...activity("dynamic_tool", "Searching the web"), live: true }],
+      }),
+    ]);
+    expect(rows.at(-1)).toMatchObject({ id: PROMACHOS_STATUS_ROW_ID, label: "Searching the web" });
+  });
+
+  it("keeps requests for the user and shows no status once he is done", () => {
+    const request = row({
+      type: "activity-group",
+      id: "secret",
+      activities: [activity("secret_request")],
+    });
+    expect(
+      promachosFeedRows([request, row({ type: "work-toggle", id: "done", live: false })]),
+    ).toEqual([expect.objectContaining({ id: "promachos-time:secret" }), request]);
+  });
+
+  it("keeps handoff_request, proposed_plan, run_interrupt_result, thread_created, mcpSignIn, and failed compaction", () => {
+    const handoffRequest = row({
+      type: "activity-group",
+      id: "handoff-req",
+      activities: [activity("handoff_request")],
+    });
+    const plan = row({
+      type: "activity-group",
+      id: "plan",
+      activities: [activity("proposed_plan")],
+    });
+    const interrupt = row({
+      type: "activity-group",
+      id: "interrupt",
+      activities: [activity("run_interrupt_result")],
+    });
+    const created = row({
+      type: "activity-group",
+      id: "created",
+      activities: [activity("thread_created")],
+    });
+    const mcpSignIn = row({
+      type: "activity-group",
+      id: "mcp-signin",
+      activities: [
+        {
+          id: "signin-activity",
+          summary: "Sign in to Linear",
+          projectedItem: {
+            item: {
+              type: "system_notice",
+              providerThreadId: "pt-1",
+              mcpSignIn: { server: "linear" },
+            },
+          },
+        },
+      ],
+    });
+    const failedCompaction = row({
+      type: "activity-group",
+      id: "compact-fail",
+      activities: [
+        {
+          id: "compact-fail-activity",
+          summary: "Compaction failed",
+          projectedItem: { item: { type: "compaction", status: "failed" } },
+        },
+      ],
+    });
+    const completedCompaction = row({
+      type: "activity-group",
+      id: "compact-ok",
+      activities: [
+        {
+          id: "compact-ok-activity",
+          summary: "Context compacted",
+          projectedItem: { item: { type: "compaction", status: "completed" } },
+        },
+      ],
+    });
+
+    const rows = promachosFeedRows([
+      handoffRequest,
+      plan,
+      interrupt,
+      created,
+      mcpSignIn,
+      failedCompaction,
+      completedCompaction,
+    ]).filter((entry) => !entry.id.startsWith("promachos-time:"));
+
+    expect(rows).toEqual([handoffRequest, plan, interrupt, created, mcpSignIn, failedCompaction]);
+  });
+
+  it("preserves errors, notices, and live status from the same activity-group", () => {
+    const rows = promachosFeedRows([
+      row({
+        type: "activity-group",
+        id: "mixed-all",
+        activities: [
+          activity("error", "Provider failed"),
+          {
+            id: "subagent-activity",
+            summary: "Started Drafter: fix tests",
+            projectedItem: {
+              item: {
+                type: "subagent",
+                status: "completed",
+                title: "Drafter: fix tests",
+                subagentId: "sub-2",
+                childThreadId: null,
+              },
+            },
+          },
+          {
+            id: "notification-activity",
+            summary: 'Delegated task "Check PR" completed',
+            projectedItem: {
+              item: {
+                type: "notification",
+                source: { kind: "delegated_task", taskIds: ["task-1"], childThreadId: "child-pr" },
+                outcome: "completed",
+                summary: 'Delegated task "Check PR" completed',
+              },
+            },
+          },
+          activity("handoff", "Switched provider"),
+          { ...activity("dynamic_tool", "Asking for a secret"), live: true },
+        ],
+      }),
+    ]).filter((entry) => !entry.id.startsWith("promachos-time:"));
+
+    expect(rows).toEqual([
+      expect.objectContaining({
+        type: "activity-group",
+        id: "mixed-all",
+        activities: [activity("error", "Provider failed")],
+      }),
+      expect.objectContaining({
+        type: "thinking",
+        id: "promachos-notice:subagent-activity",
+        label: "Drafter: fix tests",
+      }),
+      expect.objectContaining({
+        type: "thinking",
+        id: "promachos-notice:notification-activity",
+        label: "Check PR · completed",
+        promachosNotice: expect.objectContaining({
+          tone: "completed",
+          target: expect.objectContaining({ threadId: "child-pr" }),
+        }),
+      }),
+      expect.objectContaining({
+        type: "thinking",
+        id: "promachos-notice:handoff-activity",
+        label: "Switched provider",
+      }),
+      expect.objectContaining({
+        type: "thinking",
+        id: PROMACHOS_STATUS_ROW_ID,
+        label: "Asking for a secret",
+      }),
+    ]);
+  });
+
+  it("keeps run_interrupt_result visible through the real pipeline when grouped with tool work", () => {
+    const runId = RunId.make("run-stop");
+    const threadId = ThreadId.make("thread-stop");
+    const t1 = DateTime.makeUnsafe("2026-11-23T14:00:01.000Z");
+    const t2 = DateTime.makeUnsafe("2026-11-23T14:00:02.000Z");
+    const t3 = DateTime.makeUnsafe("2026-11-23T14:00:03.000Z");
+    const userItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("u-stop"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: null,
+      startedAt: t1,
+      completedAt: t1,
+      updatedAt: t1,
+      type: "user_message",
+      createdBy: "user",
+      creationSource: "mobile",
+      messageId: MessageId.make("msg-u-stop"),
+      inputIntent: "turn_start",
+      text: "Run a long check",
+      attachments: [],
+    };
+    const toolItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("tool-stop"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      status: "completed",
+      title: null,
+      startedAt: t2,
+      completedAt: t2,
+      updatedAt: t2,
+      type: "dynamic_tool",
+      toolName: "mcp__t3-code__t3_thread_list",
+      input: {},
+    };
+    const interruptItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("interrupt-stop"),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 3,
+      status: "completed",
+      title: null,
+      startedAt: t3,
+      completedAt: t3,
+      updatedAt: t3,
+      type: "run_interrupt_result",
+      message: "Stopped by user",
+    };
+
+    const feed = buildThreadFeed(
+      [userItem, toolItem, interruptItem].map((item, position) => ({
+        item,
+        position,
+        visibility: "local" as const,
+        sourceThreadId: item.threadId,
+        sourceItemId: item.id,
+      })),
+    );
+    const presented = deriveThreadFeedPresentation(
+      feed,
+      {
+        runId,
+        status: "interrupted",
+        startedAt: "2026-11-23T14:00:01.000Z",
+        completedAt: "2026-11-23T14:00:03.000Z",
+      },
+      promachosRunIds(feed),
+      promachosWorkGroupIds(feed),
+    );
+    const rows = promachosFeedRows(presented).filter(
+      (entry) => !entry.id.startsWith("promachos-time:"),
+    );
+
+    expect(
+      rows.some(
+        (entry) =>
+          entry.type === "activity-group" &&
+          entry.activities.some((item) => item.projectedItem.item.id === interruptItem.id),
+      ),
+    ).toBe(true);
+  });
+});

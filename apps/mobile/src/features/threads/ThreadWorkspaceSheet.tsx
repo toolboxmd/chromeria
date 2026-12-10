@@ -6,7 +6,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react-native";
-import { useState } from "react";
+import { use, useState } from "react";
 import { Platform, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -19,6 +19,7 @@ import { useProject, useProjects, useThreadShell } from "../../state/entities";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useCanMoveThreadWorkspace, type useMissingWorkspace } from "./useThreadWorkspace";
+import { feedRowClassName, PromachosChatContext } from "../promachos/PromachosBubbles";
 
 type WorkspaceTarget = {
   readonly environmentId: EnvironmentId;
@@ -49,7 +50,13 @@ export function MissingWorkspaceCard({
     });
 
   return (
-    <View className="mb-2 gap-2 rounded-2xl border border-warning-border bg-warning p-3">
+    <View
+      className={feedRowClassName(
+        use(PromachosChatContext),
+        "mb-2",
+        "gap-2 rounded-2xl border border-warning-border bg-warning p-3",
+      )}
+    >
       <Text accessibilityRole="alert" className="font-t3-medium text-warning-foreground">
         <T>Workspace folder missing</T>
       </Text>
