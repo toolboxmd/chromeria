@@ -55,7 +55,7 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
   }
 
   process(inputs: Float32Array[][]): boolean {
-    if (!this.recording) return true;
+    if (!this.recording) return !this.flushed;
     const channels = inputs[0];
     if (!channels?.[0]) return true;
     const mono = new Float32Array(channels[0].length);
