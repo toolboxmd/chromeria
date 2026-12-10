@@ -826,3 +826,114 @@ it.effect(
       }).pipe(Effect.provide(layerWithVoice));
     }),
 );
+
+it.effect(
+  "fork delta fails closed and omits voice receipts when getFreshContextBoundaryOrdinal fails",
+  () =>
+    Effect.gen(function* () {
+      const sourceThreadId = ThreadId.make("thread:fork-voice-boundary-fail-source");
+      const targetThreadId = ThreadId.make("thread:fork-voice-boundary-fail-target");
+      const clearedCallId = PromachosVoiceCallId.make("voice:cleared-call-must-not-leak");
+      const now = DateTime.makeUnsafe("2026-12-09T21:10:00.000Z");
+      const startedAt = IsoDateTime.make("2026-12-09T21:08:00.000Z");
+      const endedAt = IsoDateTime.make("2026-12-09T21:09:00.000Z");
+      let getCallCount = 0;
+
+      const failingBoundaryStore = Layer.mock(PromachosVoiceStore.PromachosVoiceStore)({
+        getFreshContextBoundaryOrdinal: () =>
+          Effect.fail(
+            new PromachosVoiceStore.PromachosVoiceStoreError({
+              operation: "listUnseenForProvider.boundary",
+              cause: new Error("SQLITE_BUSY: cannot query fresh-context boundary"),
+            }),
+          ),
+        getCall: () => {
+          getCallCount += 1;
+          return Effect.succeedSome({
+            callId: clearedCallId,
+            threadId: sourceThreadId,
+            title: "CLEARED_TITLE_MUST_NOT_LEAK",
+            status: "finalized" as const,
+            startedAt,
+            endedAt,
+            durationSeconds: NonNegativeInt.make(60),
+            model: "gemini-4-live",
+            voice: "Puck",
+            language: "auto",
+            endReason: "hangup" as const,
+            freshContextOrdinal: NonNegativeInt.make(1),
+            entries: [
+              {
+                id: "e-cleared-1",
+                speaker: "user" as const,
+                text: "CLEARED_SPEECH_MUST_NOT_LEAK",
+                timestamp: startedAt,
+                freshContextOrdinal: NonNegativeInt.make(1),
+              },
+            ],
+          });
+        },
+      });
+
+      const layerFailingBoundary = ContextHandoffService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThread: (id) => Effect.succeed(idleThreadProjection(liveThreadShell(id)).thread),
+            }),
+            failingBoundaryStore,
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+        const clearedReceipt: OrchestrationV2TurnItem = {
+          id: TurnItemId.make(`voice-call:${clearedCallId}`),
+          threadId: sourceThreadId,
+          runId: RunId.make("run-2"),
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: "CLEARED_TITLE_MUST_NOT_LEAK",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "system_notice",
+          message: "CLEARED_TITLE_MUST_NOT_LEAK · 01:00",
+          voiceCallReceipt: {
+            callId: clearedCallId,
+            title: "CLEARED_TITLE_MUST_NOT_LEAK",
+            durationSeconds: NonNegativeInt.make(60),
+            startedAt,
+            endedAt,
+            entryCount: NonNegativeInt.make(1),
+          },
+        };
+
+        const handoff = yield* service.prepareForkDelta({
+          sourceThreadId,
+          targetThreadId,
+          targetRunId: RunId.make("run-fork-fail-closed-1"),
+          transferId: ContextTransferId.make("transfer-fork-fail-closed-1"),
+          fromProviderThreadIds: [ProviderThreadId.make("pt-fail-src")],
+          toProviderThreadId: ProviderThreadId.make("pt-fail-dst"),
+          fromProviderInstanceId: ProviderInstanceId.make("codex"),
+          toProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+          coveredRunOrdinals: { from: 1, to: 2 },
+          deltaItems: [clearedReceipt],
+          createdAt: now,
+        });
+
+        assert.equal(getCallCount, 0);
+        const text = (handoff.history?.messages ?? []).map((msg) => msg.text).join("\n");
+        assert.notInclude(text, "CLEARED_SPEECH_MUST_NOT_LEAK");
+        assert.notInclude(text, "CLEARED_TITLE_MUST_NOT_LEAK");
+      }).pipe(Effect.provide(layerFailingBoundary));
+    }),
+);

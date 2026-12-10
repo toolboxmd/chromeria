@@ -1111,10 +1111,10 @@ const make = Effect.gen(function* () {
         const entries: PromachosVoiceTranscriptEntry[] = [];
         const speakerBuffers: Record<
           "user" | "assistant",
-          { text: string; ordinal: number | null }
+          { text: string; ordinal: number | null; freshContextBoundary: number | null }
         > = {
-          user: { text: "", ordinal: null },
-          assistant: { text: "", ordinal: null },
+          user: { text: "", ordinal: null, freshContextBoundary: null },
+          assistant: { text: "", ordinal: null, freshContextBoundary: null },
         };
 
         const finalizedRef = yield* Ref.make(false);
@@ -1180,6 +1180,7 @@ const make = Effect.gen(function* () {
           const bufferedOrdinal = buffer.ordinal;
           buffer.text = "";
           buffer.ordinal = null;
+          buffer.freshContextBoundary = null;
           if (text.length === 0) return;
           const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
           const entryOrdinal =
@@ -1229,19 +1230,25 @@ const make = Effect.gen(function* () {
           if (text.length === 0) return;
           const buffer = speakerBuffers[speaker];
           const currentOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
-          // If a manual /clear boundary advanced while a partial utterance was buffered, flush
-          // the pre-clear prefix with its original ordinal before starting the post-clear chunk.
+          const currentBoundary = yield* store
+            .getFreshContextBoundaryOrdinal(binding.threadId)
+            .pipe(Effect.orElseSucceed(() => 0));
+          // Split ONLY when a manual /clear boundary advanced while non-whitespace text was
+          // buffered (never on ordinary freshContext: false runs).
           if (
             buffer.text.trim().length > 0 &&
-            buffer.ordinal !== null &&
-            currentOrdinal > buffer.ordinal
+            buffer.freshContextBoundary !== null &&
+            currentBoundary > buffer.freshContextBoundary
           ) {
-            yield* flushSpeakerBuffer(speaker, buffer.ordinal);
-          }
-          if (buffer.ordinal === null) {
-            buffer.ordinal = currentOrdinal;
+            yield* flushSpeakerBuffer(speaker, buffer.ordinal ?? buffer.freshContextBoundary);
           }
           buffer.text += text;
+          // Only latch ordinal & boundary once non-whitespace text enters the buffer so a
+          // leading whitespace-only partial never pins post-clear speech to a pre-clear ordinal.
+          if (buffer.ordinal === null && buffer.text.trim().length > 0) {
+            buffer.ordinal = currentOrdinal;
+            buffer.freshContextBoundary = currentBoundary;
+          }
           if (emitPartial) {
             const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
             yield* sendFrame({

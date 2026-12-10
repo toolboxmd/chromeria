@@ -4009,6 +4009,179 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         assert.include(partialProviderText, "Voice chat");
         assert.notInclude(partialProviderText, "PENDING_BEFORE_CLEAR");
         assert.notInclude(partialProviderText, "PRE_CLEAR_PARTIAL_TITLE_SECRET");
+
+        // 6. Ordinary freshContext: false run between partial and final MUST NOT split the
+        // utterance into two entries.
+        const hNoSplit = yield* makeHarness();
+        const sNoSplit = yield* hNoSplit.issueAuthSession(AuthStandardClientScopes, "no-split");
+        const threadNoSplit = ThreadId.make("thread-ordinary-run-no-split");
+        yield* hNoSplit.createThread({ threadId: threadNoSplit, prismRole: "promachos" });
+        const startNoSplit = yield* hNoSplit.voice.startVoiceCall(sNoSplit, {
+          threadId: threadNoSplit,
+        });
+        const clientNoSplit = yield* connectClientVoiceWs(
+          `${hNoSplit.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startNoSplit.token)}`,
+        );
+        const connNoSplit = yield* hNoSplit.fakeGemini.nextConnection;
+        yield* Deferred.await(connNoSplit.setupDeferred);
+        yield* takeMatchingFrame(clientNoSplit.jsonFrames, (frame) => frame.type === "ready");
+
+        yield* connNoSplit.sendJson({
+          serverContent: {
+            inputTranscription: { text: "First half ", finished: false },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientNoSplit.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === false,
+        );
+
+        // Start/complete an ordinary freshContext: false run (ordinal 1).
+        const ordinaryUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 20, 25, 0));
+        const ordinaryRunId = RunId.make("run-ordinary-no-clear-1");
+        yield* hNoSplit.eventSink.write({
+          events: [
+            {
+              id: yield* hNoSplit.ids.allocate.event({
+                threadId: threadNoSplit,
+                commandId: CommandId.make("no-split:run1"),
+              }),
+              type: "run.created",
+              threadId: threadNoSplit,
+              runId: ordinaryRunId,
+              occurredAt: ordinaryUtc,
+              payload: {
+                id: ordinaryRunId,
+                threadId: threadNoSplit,
+                ordinal: 1,
+                status: "completed",
+                userMessageId: MessageId.make("msg-ordinary-1"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.4",
+                },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ProviderThreadId.make("pt-ordinary-1"),
+                rootNodeId: NodeId.make("node-ordinary-1"),
+                activeAttemptId: null,
+                requestedAt: ordinaryUtc,
+                startedAt: ordinaryUtc,
+                completedAt: ordinaryUtc,
+                checkpointId: null,
+                contextHandoffId: null,
+                freshContext: false,
+              },
+            },
+          ],
+        });
+
+        yield* connNoSplit.sendJson({
+          serverContent: {
+            inputTranscription: { text: "and second half.", finished: true },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientNoSplit.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === true,
+        );
+        yield* clientNoSplit.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientNoSplit.closed);
+
+        const noSplitTranscript = yield* hNoSplit.voice.getVoiceCallTranscript(sNoSplit, {
+          threadId: threadNoSplit,
+          callId: startNoSplit.callId,
+        });
+        assert.equal(noSplitTranscript.entries.length, 1);
+        assert.equal(noSplitTranscript.entries[0]!.text, "First half and second half.");
+
+        // 7. Whitespace-only partial (" ") before manual /clear MUST NOT latch pre-clear ordinal;
+        // post-clear final text MUST be stamped with the post-clear ordinal and delivered to forProvider.
+        const hWs = yield* makeHarness();
+        const sWs = yield* hWs.issueAuthSession(AuthStandardClientScopes, "ws-partial");
+        const threadWs = ThreadId.make("thread-whitespace-partial-clear");
+        yield* hWs.createThread({ threadId: threadWs, prismRole: "promachos" });
+        const startWs = yield* hWs.voice.startVoiceCall(sWs, { threadId: threadWs });
+        const clientWs = yield* connectClientVoiceWs(
+          `${hWs.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startWs.token)}`,
+        );
+        const connWs = yield* hWs.fakeGemini.nextConnection;
+        yield* Deferred.await(connWs.setupDeferred);
+        yield* takeMatchingFrame(clientWs.jsonFrames, (frame) => frame.type === "ready");
+
+        yield* connWs.sendJson({
+          serverContent: {
+            inputTranscription: { text: " ", finished: false },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientWs.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === false,
+        );
+
+        const wsClearUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 20, 30, 0));
+        const wsClearRunId = RunId.make("run-ws-clear-1");
+        yield* hWs.eventSink.write({
+          events: [
+            {
+              id: yield* hWs.ids.allocate.event({
+                threadId: threadWs,
+                commandId: CommandId.make("ws-clear:run1"),
+              }),
+              type: "run.created",
+              threadId: threadWs,
+              runId: wsClearRunId,
+              occurredAt: wsClearUtc,
+              payload: {
+                id: wsClearRunId,
+                threadId: threadWs,
+                ordinal: 1,
+                status: "completed",
+                userMessageId: MessageId.make("msg-ws-clear-1"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.4",
+                },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ProviderThreadId.make("pt-ws-clear-1"),
+                rootNodeId: NodeId.make("node-ws-clear-1"),
+                activeAttemptId: null,
+                requestedAt: wsClearUtc,
+                startedAt: wsClearUtc,
+                completedAt: wsClearUtc,
+                checkpointId: null,
+                contextHandoffId: null,
+                freshContext: true,
+              },
+            },
+          ],
+        });
+
+        yield* connWs.sendJson({
+          serverContent: {
+            inputTranscription: { text: "POST_CLEAR_FINAL_FACT", finished: true },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientWs.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === true,
+        );
+        yield* clientWs.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientWs.closed);
+
+        const wsTranscript = yield* hWs.voice.getVoiceCallTranscript(sWs, {
+          threadId: threadWs,
+          callId: startWs.callId,
+        });
+        assert.equal(wsTranscript.entries.length, 1);
+        assert.equal(wsTranscript.entries[0]!.text, "POST_CLEAR_FINAL_FACT");
+
+        const wsProviderCtx = yield* PromachosVoiceStore.forProvider(Option.some(hWs.voiceStore), {
+          threadId: threadWs,
+          providerThreadId: ProviderThreadId.make("pt-after-ws-clear"),
+          nativeThreadId: "native-after-ws-clear",
+        });
+        assert.deepEqual(wsProviderCtx.callIds, [startWs.callId]);
+        assert.include(wsProviderCtx.entries[0]!.text, "POST_CLEAR_FINAL_FACT");
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });
