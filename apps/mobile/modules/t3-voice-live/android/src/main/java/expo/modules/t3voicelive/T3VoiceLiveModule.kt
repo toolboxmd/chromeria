@@ -246,11 +246,18 @@ class T3VoiceLiveModule : Module() {
   }
 
   private fun attachEchoCancelerLocked(audioSessionId: Int): Boolean {
-    if (!AcousticEchoCanceler.isAvailable()) return false
-    val canceler = AcousticEchoCanceler.create(audioSessionId) ?: return false
-    canceler.enabled = true
-    aec = canceler
-    return canceler.enabled
+    val canceler = if (AcousticEchoCanceler.isAvailable()) {
+      AcousticEchoCanceler.create(audioSessionId)
+    } else {
+      null
+    }
+    var enabled = false
+    if (canceler != null) {
+      canceler.enabled = true
+      aec = canceler
+      enabled = canceler.enabled
+    }
+    return enabled
   }
 
   private fun createAudioTrackLocked(
@@ -497,9 +504,7 @@ class T3VoiceLiveModule : Module() {
     }
     if (chunk == null) {
       decayOutputMeter()
-      return true
-    }
-    if (chunk.generation == playbackGeneration.get()) {
+    } else if (chunk.generation == playbackGeneration.get()) {
       lastOutputLevel = computePcm16Rms(chunk.bytes, chunk.bytes.size)
       emitMeter(force = false)
       writeChunkToTrack(track, chunk)

@@ -1,4 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import {
+  VoiceInputController,
+  type PreparedVoiceTranscription,
+} from "@t3tools/client-runtime/voice-input";
+import { resetVoiceInputGlobalsForTests } from "../../../../packages/client-runtime/src/voice-input/controller";
 
 const expoAudioMock = vi.hoisted(() => ({
   AudioModule: {
@@ -13,6 +18,7 @@ vi.mock("expo-audio", () => expoAudioMock);
 import {
   acquireAudioSession,
   activateAudioSession,
+  createAudioRecordingSession,
   isAudioSessionOwner,
   isNativeDuplexAudioActive,
   releaseAudioSession,
@@ -130,5 +136,216 @@ describe("audioSession nativeDuplex mode", () => {
     ]);
 
     await releaseAudioSession(duplex);
+  });
+
+  it("completes dictation takeover after recording starts with delayed recorder.stop without deadlocking", async () => {
+    resetVoiceInputGlobalsForTests();
+    let finishRecorderStop!: () => void;
+    const stopGate = new Promise<void>((resolve) => {
+      finishRecorderStop = resolve;
+    });
+    const order: string[] = [];
+
+    const recorder = {
+      uri: "file:///dictation.m4a",
+      prepareToRecordAsync: vi.fn(async () => {}),
+      record: vi.fn(),
+      stop: vi.fn(async () => {
+        order.push("recorder_stop_started");
+        await stopGate;
+        order.push("recorder_stop_finished");
+      }),
+    };
+
+    let controller!: VoiceInputController;
+    const recordingSession = createAudioRecordingSession(() => {
+      order.push("dictation_cancelled");
+      controller.cancel();
+    });
+    controller = new VoiceInputController({
+      recorder,
+      getTranscriber: () => ({
+        prepare: async (): Promise<PreparedVoiceTranscription> => ({
+          locale: "en-US",
+          transcribe: async () => "hello",
+        }),
+      }),
+      requestPermission: async () => ({ granted: true, canAskAgain: true }),
+      configureRecording: () =>
+        recordingSession.configure(async () => ({ allowBluetoothRecording: false })),
+      releaseRecording: () => recordingSession.release(),
+      deleteRecording: vi.fn(),
+      readDraft: () => ({ ownerKey: "draft-1", text: "", selection: { start: 0, end: 0 } }),
+      commitDraft: vi.fn(),
+      onStateChange: vi.fn(),
+    });
+
+    await controller.start();
+    expect(controller.currentState.phase).toBe("recording");
+    expect(recorder.record).toHaveBeenCalledTimes(1);
+
+    const duplex = acquireAudioSession("nativeDuplex");
+    let duplexActivated = false;
+    const activatePromise = activateAudioSession(duplex).then((ok) => {
+      duplexActivated = ok;
+      order.push("duplex_activated");
+      return ok;
+    });
+
+    await vi.waitFor(() => expect(recorder.stop).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(duplexActivated).toBe(false);
+    expect(order).toEqual(["dictation_cancelled", "recorder_stop_started"]);
+
+    finishRecorderStop();
+    expect(await activatePromise).toBe(true);
+    expect(order).toEqual([
+      "dictation_cancelled",
+      "recorder_stop_started",
+      "recorder_stop_finished",
+      "duplex_activated",
+    ]);
+    expect(controller.currentState.phase).toBe("idle");
+
+    await releaseAudioSession(duplex);
+
+    // Subsequent audio activation must succeed (queue not deadlocked or poisoned).
+    const nextPlayback = acquireAudioSession("playback");
+    expect(await activateAudioSession(nextPlayback)).toBe(true);
+    await releaseAudioSession(nextPlayback);
+  });
+
+  it("completes dictation takeover while recording configuration is pending without starting the recorder or deadlocking", async () => {
+    resetVoiceInputGlobalsForTests();
+    let finishPreferences!: () => void;
+    const preferencesGate = new Promise<void>((resolve) => {
+      finishPreferences = resolve;
+    });
+    let preferencesEntered!: () => void;
+    const preferencesEnteredPromise = new Promise<void>((resolve) => {
+      preferencesEntered = resolve;
+    });
+
+    const recorder = {
+      uri: "file:///dictation.m4a",
+      prepareToRecordAsync: vi.fn(async () => {}),
+      record: vi.fn(),
+      stop: vi.fn(async () => {}),
+    };
+
+    let controller!: VoiceInputController;
+    const recordingSession = createAudioRecordingSession(() => {
+      controller.cancel();
+    });
+    controller = new VoiceInputController({
+      recorder,
+      getTranscriber: () => ({
+        prepare: async (): Promise<PreparedVoiceTranscription> => ({
+          locale: "en-US",
+          transcribe: async () => "hello",
+        }),
+      }),
+      requestPermission: async () => ({ granted: true, canAskAgain: true }),
+      configureRecording: () =>
+        recordingSession.configure(async () => {
+          preferencesEntered();
+          await preferencesGate;
+          return { allowBluetoothRecording: false };
+        }),
+      releaseRecording: () => recordingSession.release(),
+      deleteRecording: vi.fn(),
+      readDraft: () => ({ ownerKey: "draft-2", text: "", selection: { start: 0, end: 0 } }),
+      commitDraft: vi.fn(),
+      onStateChange: vi.fn(),
+    });
+
+    const startPromise = controller.start();
+    await preferencesEnteredPromise;
+    expect(controller.currentState.phase).toBe("preparing");
+
+    // Preempt while configureRecording is still pending.
+    const duplex = acquireAudioSession("nativeDuplex");
+    expect(await activateAudioSession(duplex)).toBe(true);
+    expect(controller.currentState.phase).toBe("idle");
+
+    // Unblock pending configuration; recorder must never prepare or start.
+    finishPreferences();
+    await startPromise;
+    expect(recorder.prepareToRecordAsync).not.toHaveBeenCalled();
+    expect(recorder.record).not.toHaveBeenCalled();
+    expect(controller.currentState.phase).toBe("idle");
+
+    await releaseAudioSession(duplex);
+
+    // Subsequent audio activation must succeed.
+    const nextPlayback = acquireAudioSession("playback");
+    expect(await activateAudioSession(nextPlayback)).toBe(true);
+    await releaseAudioSession(nextPlayback);
+  });
+
+  it("completes dictation takeover while activateAudioSession is in flight without deadlocking", async () => {
+    resetVoiceInputGlobalsForTests();
+    let finishSetAudioMode!: () => void;
+    const setModeGate = new Promise<void>((resolve) => {
+      finishSetAudioMode = resolve;
+    });
+    let setModeEntered!: () => void;
+    const setModeEnteredPromise = new Promise<void>((resolve) => {
+      setModeEntered = resolve;
+    });
+    expoAudioMock.setAudioModeAsync.mockImplementationOnce(async () => {
+      setModeEntered();
+      await setModeGate;
+    });
+
+    const recorder = {
+      uri: "file:///dictation.m4a",
+      prepareToRecordAsync: vi.fn(async () => {}),
+      record: vi.fn(),
+      stop: vi.fn(async () => {}),
+    };
+
+    let controller!: VoiceInputController;
+    const recordingSession = createAudioRecordingSession(() => {
+      controller.cancel();
+    });
+    controller = new VoiceInputController({
+      recorder,
+      getTranscriber: () => ({
+        prepare: async (): Promise<PreparedVoiceTranscription> => ({
+          locale: "en-US",
+          transcribe: async () => "hello",
+        }),
+      }),
+      requestPermission: async () => ({ granted: true, canAskAgain: true }),
+      configureRecording: () =>
+        recordingSession.configure(async () => ({ allowBluetoothRecording: false })),
+      releaseRecording: () => recordingSession.release(),
+      deleteRecording: vi.fn(),
+      readDraft: () => ({ ownerKey: "draft-3", text: "", selection: { start: 0, end: 0 } }),
+      commitDraft: vi.fn(),
+      onStateChange: vi.fn(),
+    });
+
+    const startPromise = controller.start();
+    await setModeEnteredPromise;
+    expect(controller.currentState.phase).toBe("preparing");
+
+    const duplex = acquireAudioSession("nativeDuplex");
+    const duplexActivatePromise = activateAudioSession(duplex);
+
+    finishSetAudioMode();
+    expect(await duplexActivatePromise).toBe(true);
+    await startPromise;
+    expect(recorder.prepareToRecordAsync).not.toHaveBeenCalled();
+    expect(recorder.record).not.toHaveBeenCalled();
+    expect(controller.currentState.phase).toBe("idle");
+
+    await releaseAudioSession(duplex);
+
+    const nextPlayback = acquireAudioSession("playback");
+    expect(await activateAudioSession(nextPlayback)).toBe(true);
+    await releaseAudioSession(nextPlayback);
   });
 });

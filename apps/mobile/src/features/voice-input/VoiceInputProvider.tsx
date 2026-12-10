@@ -30,11 +30,8 @@ import { createVoiceRecordingPermission } from "./voiceRecordingPermission";
 import { voiceRouteAtom } from "./voiceDestination";
 import { makePermissionStatusAtom } from "../../lib/permissionStatusAtom";
 import {
-  acquireAudioSession,
-  activateAudioSession,
-  isAudioSessionOwner,
+  createAudioRecordingSession,
   isNativeDuplexAudioActive,
-  releaseAudioSession,
   subscribeAudioSessionOwner,
 } from "../../lib/audioSession";
 
@@ -88,10 +85,10 @@ export const voiceInputAtom = Atom.make((get) => {
     Array<number>(VOICE_WAVEFORM_SAMPLE_COUNT).fill(0),
   );
   let keepAwakeSequence = 0;
-  let audioToken: ReturnType<typeof acquireAudioSession> | null = null;
-  let recordingReleased: Promise<void> = Promise.resolve();
-  let resolveRecordingReleased: (() => void) | null = null;
   let recordingMicrophoneOrder: ReadonlyArray<MicrophoneEntry> | null = null;
+  const recordingAudioSession = createAudioRecordingSession(() => {
+    session.controller.cancel();
+  });
   const permission = createVoiceRecordingPermission(() => {
     void session.controller.appMovedToBackground();
   });
@@ -132,23 +129,8 @@ export const voiceInputAtom = Atom.make((get) => {
       return transcriber === "checking" ? null : transcriber;
     },
     requestPermission: permission.requestPermission,
-    configureRecording: async () => {
-      resolveRecordingReleased?.();
-      recordingReleased = new Promise<void>((resolve) => {
-        resolveRecordingReleased = resolve;
-      });
-      const currentRelease = recordingReleased;
-      const token = acquireAudioSession("recording", () => {
-        session.controller.cancel();
-        return currentRelease;
-      });
-      if (!isAudioSessionOwner(token)) {
-        resolveRecordingReleased?.();
-        resolveRecordingReleased = null;
-        throw new Error("Microphone is currently in use by an active voice call.");
-      }
-      audioToken = token;
-      try {
+    configureRecording: () =>
+      recordingAudioSession.configure(async () => {
         const current = registry.get(mobilePreferencesAtom);
         const preferences = AsyncResult.isSuccess(current)
           ? current.value
@@ -162,27 +144,11 @@ export const voiceInputAtom = Atom.make((get) => {
           : null;
         const builtInMicFirst =
           Platform.OS === "ios" && recordingMicrophoneOrder?.[0]?.kind === "builtIn";
-        const activated = await activateAudioSession(token, {
+        return {
           allowBluetoothRecording: !builtInMicFirst,
-        });
-        if (!activated) {
-          throw new Error("Microphone is currently in use by an active voice call.");
-        }
-      } catch (error) {
-        audioToken = null;
-        await releaseAudioSession(token).catch(() => {});
-        resolveRecordingReleased?.();
-        resolveRecordingReleased = null;
-        throw error;
-      }
-    },
-    releaseRecording: async () => {
-      const token = audioToken;
-      audioToken = null;
-      if (token) await releaseAudioSession(token);
-      resolveRecordingReleased?.();
-      resolveRecordingReleased = null;
-    },
+        };
+      }),
+    releaseRecording: () => recordingAudioSession.release(),
     deleteRecording: (uri) => new File(uri).delete(),
     sampleRecording: () => {
       const status = recorder.getStatus();
