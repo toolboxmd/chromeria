@@ -478,6 +478,33 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
     }
   }
 
+  // Re-check host processes when forward-only scids appear so a mirror started by another live
+  // hub between listHost and listForwards is excluded before we inspect or signal the device.
+  const hasUnverifiedForwardScids = [...hostForwardScids].some((scid) => !ownedHostScids.has(scid));
+  if (hasUnverifiedForwardScids) {
+    const confirmHost = yield* listHost();
+    if (!confirmHost.ok) {
+      const carried = [...scids].filter((scid) => !excludedScids.has(scid));
+      const carriedForwards = [...hostForwardScids].filter(
+        (scid) => !excludedScids.has(scid) && !scids.has(scid),
+      );
+      return {
+        hostPids: [],
+        devicePids: [],
+        verified: false,
+        ...(carried.length > 0 ? { unconfirmedScids: carried } : {}),
+        ...(carriedForwards.length > 0 ? { unconfirmedForwardScids: carriedForwards } : {}),
+      };
+    }
+    if (confirmHost.inspection.hasUnresolvedLiveHubs) hostVerified = false;
+    for (const scid of confirmHost.inspection.excludedScids) {
+      excludedScids.add(scid);
+      hostForwardScids.delete(scid);
+      ownedHostScids.delete(scid);
+      scids.delete(scid);
+    }
+  }
+
   if (
     initialHostProcesses.length === 0 &&
     hostForwardScids.size === 0 &&
@@ -595,6 +622,32 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
   }
 
   if (remainingDeviceProcesses.length > 0) {
+    // Re-check host processes immediately before signaling on-device PIDs so a mirror launched by
+    // another live hub right after its adb forward was listed is never killed.
+    const preKillHost = yield* listHost();
+    if (!preKillHost.ok) {
+      hostVerified = false;
+      remainingDeviceProcesses = [];
+    } else {
+      if (preKillHost.inspection.hasUnresolvedLiveHubs) hostVerified = false;
+      for (const scid of preKillHost.inspection.excludedScids) {
+        excludedScids.add(scid);
+        hostForwardScids.delete(scid);
+        ownedHostScids.delete(scid);
+        scids.delete(scid);
+      }
+      remainingDeviceProcesses = remainingDeviceProcesses.filter((proc) => {
+        if (proc.scid !== undefined && excludedScids.has(proc.scid)) {
+          observedDevicePids.delete(proc.pid);
+          unconfirmedDevicePids.delete(proc.pid);
+          return false;
+        }
+        return true;
+      });
+    }
+  }
+
+  if (remainingDeviceProcesses.length > 0) {
     const targetDevicePids = [...new Set(remainingDeviceProcesses.map((proc) => proc.pid))];
     yield* run("adb", ["-s", serial, "shell", "kill", "-TERM", ...targetDevicePids.map(String)], {
       timeoutMs: COMMAND_TIMEOUT_MS,
@@ -683,21 +736,33 @@ export const makeLocalMirrorRunner = (
   hostPlatform: NodeJS.Platform,
   environment: NodeJS.ProcessEnv,
 ): DeviceHost.DeviceHostReady["run"] => {
+  const isWindows = hostPlatform === "win32";
+  const sep = isWindows ? "\\" : "/";
+  const joinPath = (base: string, ...parts: ReadonlyArray<string>) =>
+    [base.replace(/[\\/]+$/, ""), ...parts].join(sep);
+  const pathSep = isWindows ? ";" : ":";
   const sdkRoot = environment.ANDROID_HOME?.trim() || environment.ANDROID_SDK_ROOT?.trim();
-  const pathSep = hostPlatform === "win32" ? ";" : ":";
+  const home = environment.HOME?.trim() || environment.USERPROFILE?.trim() || "";
+  const localAppData =
+    environment.LOCALAPPDATA?.trim() || (home ? joinPath(home, "AppData", "Local") : "");
   const currentPath = environment.PATH ?? environment.Path ?? "";
   const extraPaths = [
-    ...(sdkRoot ? [`${sdkRoot}/platform-tools`] : []),
-    ...(environment.HOME
+    ...(sdkRoot ? [joinPath(sdkRoot, "platform-tools")] : []),
+    ...(home
       ? [
-          `${environment.HOME}/Library/Android/sdk/platform-tools`,
-          `${environment.HOME}/Android/Sdk/platform-tools`,
+          joinPath(home, "Library", "Android", "sdk", "platform-tools"),
+          joinPath(home, "Android", "Sdk", "platform-tools"),
         ]
       : []),
+    ...(isWindows && localAppData
+      ? [joinPath(localAppData, "Android", "Sdk", "platform-tools")]
+      : []),
   ];
+  const mergedPath = [...extraPaths, currentPath].filter(Boolean).join(pathSep);
   const env: NodeJS.ProcessEnv = {
     ...environment,
-    PATH: [...extraPaths, currentPath].filter(Boolean).join(pathSep),
+    PATH: mergedPath,
+    ...(isWindows && "Path" in environment ? { Path: mergedPath } : {}),
   };
   return (command, args, options) =>
     runner

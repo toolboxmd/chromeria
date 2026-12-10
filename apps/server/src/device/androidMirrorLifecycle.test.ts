@@ -26,11 +26,13 @@ import * as McpRequestReceipts from "../mcp/McpRequestReceipts.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceHost from "./DeviceHost.ts";
 import * as DeviceService from "./DeviceService.ts";
 import {
+  makeLocalMirrorRunner,
   parseDeviceScrcpyProcesses,
   parseHostScrcpyProcesses,
   parseScrcpyForwardPorts,
@@ -547,6 +549,188 @@ describe("stopAndroidMirror", () => {
         expect(unresolved).toEqual({ hostPids: [], devicePids: [], verified: false });
         expect(hostLines.has(4201)).toBe(true);
         expect(deviceProcs.has(9201)).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "does not kill another live hub's mirror started between host snapshot and forward or device scan",
+    () =>
+      Effect.gen(function* () {
+        // Case 1: other hub starts mirror (forward + adb + device PID 900) between listHost #1 and listForwards.
+        let psCalls = 0;
+        const hostLines = new Map<number, { ppid: number; cmd: string }>([
+          [
+            1000,
+            {
+              ppid: 1,
+              cmd: "node /t3/tools/expo-device-hub/0.26.1/node_modules/expo-device-hub/dist/server/cli.mjs --port 4100",
+            },
+          ],
+          [
+            2000,
+            {
+              ppid: 1,
+              cmd: "node /t3/tools/expo-device-hub/0.26.1/node_modules/expo-device-hub/dist/server/cli.mjs --port 4200",
+            },
+          ],
+        ]);
+        const deviceProcs = new Map<number, string>();
+        const forwards: Array<string> = [];
+        const killedDevicePids: Array<number> = [];
+
+        const run: DeviceHost.DeviceHostReady["run"] = (command, args) =>
+          Effect.sync(() => {
+            if (command === "ps") {
+              psCalls++;
+              return {
+                code: 0,
+                stdout: [...hostLines.entries()]
+                  .map(([pid, entry]) => `${pid} ${entry.ppid} ${entry.cmd}`)
+                  .join("\n"),
+                stderr: "",
+              };
+            }
+            if (command === "adb" && args[2] === "forward" && args[3] === "--list") {
+              if (psCalls === 1 && !hostLines.has(4299)) {
+                hostLines.set(4299, {
+                  ppid: 2000,
+                  cmd: `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-99999999.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=99999999`,
+                });
+                deviceProcs.set(
+                  900,
+                  "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-99999999.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=99999999",
+                );
+                forwards.push(`${TV_SERIAL} tcp:27299 localabstract:scrcpy_99999999`);
+              }
+              return { code: 0, stdout: forwards.join("\n"), stderr: "" };
+            }
+            if (command === "adb" && args[2] === "shell") {
+              if (args[3] === "kill") {
+                for (const pid of args
+                  .slice(4)
+                  .filter((arg) => /^\d+$/.test(arg))
+                  .map(Number)) {
+                  killedDevicePids.push(pid);
+                  deviceProcs.delete(pid);
+                }
+                return { code: 0, stdout: "", stderr: "" };
+              }
+              return {
+                code: 0,
+                stdout: [...deviceProcs.entries()].map(([pid, cmd]) => `${pid} ${cmd}`).join("\n"),
+                stderr: "",
+              };
+            }
+            return { code: 0, stdout: "", stderr: "" };
+          });
+
+        const summary = yield* stopAndroidMirror(run, TV_SERIAL, { ownerHubPort: 4100 });
+        expect(summary).toEqual({ hostPids: [], devicePids: [], verified: true });
+        expect(killedDevicePids).toEqual([]);
+        expect(deviceProcs.has(900)).toBe(true);
+
+        // Case 2: other hub creates forward first, then spawns adb + device PID 901 before device kill.
+        hostLines.delete(4299);
+        deviceProcs.clear();
+        forwards.length = 0;
+        forwards.push(`${TV_SERIAL} tcp:27300 localabstract:scrcpy_88888888`);
+        let deviceScans = 0;
+        const runDelayedAdb: DeviceHost.DeviceHostReady["run"] = (command, args) =>
+          Effect.sync(() => {
+            if (command === "ps") {
+              return {
+                code: 0,
+                stdout: [...hostLines.entries()]
+                  .map(([pid, entry]) => `${pid} ${entry.ppid} ${entry.cmd}`)
+                  .join("\n"),
+                stderr: "",
+              };
+            }
+            if (command === "adb" && args[2] === "forward" && args[3] === "--list") {
+              return { code: 0, stdout: forwards.join("\n"), stderr: "" };
+            }
+            if (command === "adb" && args[2] === "shell") {
+              if (args[3] === "kill") {
+                for (const pid of args
+                  .slice(4)
+                  .filter((arg) => /^\d+$/.test(arg))
+                  .map(Number)) {
+                  killedDevicePids.push(pid);
+                  deviceProcs.delete(pid);
+                }
+                return { code: 0, stdout: "", stderr: "" };
+              }
+              deviceScans++;
+              if (deviceScans === 1) {
+                hostLines.set(4300, {
+                  ppid: 2000,
+                  cmd: `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-88888888.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=88888888`,
+                });
+                deviceProcs.set(
+                  901,
+                  "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-88888888.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=88888888",
+                );
+              }
+              return {
+                code: 0,
+                stdout: [...deviceProcs.entries()].map(([pid, cmd]) => `${pid} ${cmd}`).join("\n"),
+                stderr: "",
+              };
+            }
+            return { code: 0, stdout: "", stderr: "" };
+          });
+
+        const delayedSummary = yield* stopAndroidMirror(runDelayedAdb, TV_SERIAL, {
+          ownerHubPort: 4100,
+        });
+        expect(delayedSummary).toEqual({ hostPids: [], devicePids: [], verified: true });
+        expect(killedDevicePids).toEqual([]);
+        expect(deviceProcs.has(901)).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "makeLocalMirrorRunner includes Windows LOCALAPPDATA and USERPROFILE Android SDK platform-tools",
+    () =>
+      Effect.gen(function* () {
+        const seenEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+        const runner = ProcessRunner.ProcessRunner.of({
+          run: (input) =>
+            Effect.sync(() => {
+              seenEnvs.push(input.env);
+              return {
+                code: 0 as never,
+                stdout: "",
+                stderr: "",
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              };
+            }),
+        });
+
+        const runWithLocalAppData = makeLocalMirrorRunner(runner, "win32", {
+          LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+          Path: "C:\\Windows\\System32",
+        });
+        yield* runWithLocalAppData("adb", ["devices"]);
+        expect(seenEnvs[0]?.PATH).toContain(
+          "C:\\Users\\alice\\AppData\\Local\\Android\\Sdk\\platform-tools",
+        );
+        expect(seenEnvs[0]?.Path).toContain(
+          "C:\\Users\\alice\\AppData\\Local\\Android\\Sdk\\platform-tools",
+        );
+
+        const runWithUserProfile = makeLocalMirrorRunner(runner, "win32", {
+          USERPROFILE: "C:\\Users\\bob",
+          PATH: "C:\\Windows\\System32",
+        });
+        yield* runWithUserProfile("adb", ["devices"]);
+        expect(seenEnvs[1]?.PATH).toContain(
+          "C:\\Users\\bob\\AppData\\Local\\Android\\Sdk\\platform-tools",
+        );
       }),
   );
 
@@ -1966,6 +2150,185 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         yield* Fiber.join(oldShotFiber);
         expect(replacementHost.mirrorState.hostProcesses.has(81)).toBe(true);
         expect(replacementHost.mirrorState.commands).toEqual([]);
+
+        // Case 3: queued screenshot waiting behind close's lifecycle lock retires after close and still stops PID 84.
+        const closeEnteredPs = yield* Deferred.make<void>();
+        const releaseClosePs = yield* Deferred.make<void>();
+        let gatedClosePs = false;
+        const queuedBase = makeFakeAndroidHost({
+          hostProcesses: [],
+          deviceProcesses: [[TV_SERIAL, []]],
+          onScreenshot: Effect.sync(() => {
+            queuedBase.mirrorState.hostProcesses.set(
+              84,
+              `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-84848485.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=84848485`,
+            );
+            return minimalPng;
+          }),
+        });
+        const queuedReady: DeviceHost.DeviceHostReady = {
+          ...queuedBase.ready,
+          run: (command, args, options) => {
+            if (command === "ps" && gatedClosePs) {
+              gatedClosePs = false;
+              return Deferred.succeed(closeEnteredPs, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseClosePs)),
+                Effect.andThen(queuedBase.ready.run(command, args, options)),
+              );
+            }
+            return queuedBase.ready.run(command, args, options);
+          },
+        };
+        const queuedHost: DeviceHost.DeviceHost["Service"] = {
+          ...queuedBase.host,
+          ensureReady: () => Effect.succeed(queuedReady),
+          ensureAgentReady: () => Effect.succeed({ ...queuedReady, agentDevice: null }),
+          current: Effect.succeed(queuedReady),
+        };
+        const queuedService = yield* DeviceService.makeWithHosts(
+          new Map([[queuedHost.id, queuedHost]]),
+        ).pipe(Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)));
+        const queuedThread = ThreadId.make("thread-queued-shot");
+        yield* queuedService.open(
+          {
+            threadId: queuedThread,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+        gatedClosePs = true;
+        const queuedCloseFiber = yield* Effect.forkChild(
+          queuedService.close({
+            threadId: queuedThread,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+          }),
+        );
+        yield* Deferred.await(closeEnteredPs);
+        // Screenshot queues on readiness's lifecycleLock while close is running, then runs after close retires the session.
+        const queuedShotFiber = yield* Effect.forkChild(
+          queuedService.screenshot({ hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL }),
+        );
+        yield* Deferred.succeed(releaseClosePs, undefined);
+        yield* Fiber.join(queuedCloseFiber);
+        yield* Fiber.join(queuedShotFiber);
+        expect(queuedBase.mirrorState.hostProcesses.has(84)).toBe(false);
+        expect(yield* queuedService.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(
+          false,
+        );
+
+        // Case 4: replacing the SSH host during readiness aborts the old screenshot without touching the new host.
+        const swapHostId = DeviceHostId.make("ssh:swap-during-resolve");
+        const swapOld = makeFakeAndroidHost({
+          id: swapHostId,
+          kind: "ssh",
+          label: "Swap Old",
+          onScreenshot: Effect.succeed(minimalPng),
+        });
+        const swapReplacement = makeFakeAndroidHost({
+          id: swapHostId,
+          kind: "ssh",
+          label: "Swap New",
+          hostProcesses: [
+            [
+              81,
+              `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-81818182.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=81818182`,
+            ],
+          ],
+        });
+        const swapMap = new Map<DeviceHostId, DeviceHost.DeviceHost["Service"]>();
+        let swapOnReady = false;
+        const swapOldWrapped: DeviceHost.DeviceHost["Service"] = {
+          ...swapOld.host,
+          current: Effect.sync(() => (swapOnReady ? null : swapOld.ready)),
+          ensureReady: () =>
+            Effect.sync(() => {
+              if (swapOnReady) swapMap.set(swapHostId, swapReplacement.host);
+              return swapOld.ready;
+            }),
+        };
+        swapMap.set(swapHostId, swapOldWrapped);
+        const swapService = yield* DeviceService.makeWithHosts(swapMap).pipe(
+          Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)),
+        );
+        yield* swapService.list;
+        swapOnReady = true;
+        const swapFailure = yield* swapService
+          .screenshot({ hostId: swapHostId, deviceId: TV_SERIAL })
+          .pipe(Effect.flip);
+        expect(swapFailure._tag).toBe("DeviceHostUnavailableError");
+        expect(swapReplacement.mirrorState.hostProcesses.has(81)).toBe(true);
+        expect(swapReplacement.mirrorState.commands).toEqual([]);
+
+        // Case 5: proxied Android panel stream handshake paused across closeIdleAgentSessions
+        // defers retirement until startup finishes, then ends the stream and stops PID 85.
+        const streamHost = makeFakeAndroidHost({
+          hostProcesses: [],
+          deviceProcesses: [[TV_SERIAL, []]],
+        });
+        const streamService = yield* DeviceService.makeWithHosts(
+          new Map([[streamHost.host.id, streamHost.host]]),
+        ).pipe(Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)));
+        const streamThread = ThreadId.make("thread-panel-stream-race");
+        yield* streamService.open(
+          {
+            threadId: streamThread,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+        const handshakeStarted = yield* Deferred.make<void>();
+        const releaseHandshake = yield* Deferred.make<void>();
+        const handshakeDone = yield* Deferred.make<void>();
+        const streamFiber = yield* Effect.forkChild(
+          streamService.trackAndroidMirrorStream!(
+            LOCAL_DEVICE_HOST_ID,
+            TV_SERIAL,
+            ({ sessionEnded, trackHandshake }) =>
+              Effect.gen(function* () {
+                yield* trackHandshake(
+                  Deferred.succeed(handshakeStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseHandshake)),
+                    Effect.andThen(
+                      Effect.sync(() => {
+                        streamHost.mirrorState.hostProcesses.set(
+                          85,
+                          `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-85858585.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=85858585`,
+                        );
+                      }),
+                    ),
+                  ),
+                );
+                yield* Deferred.succeed(handshakeDone, undefined);
+                yield* sessionEnded;
+              }),
+          ),
+        );
+        yield* Deferred.await(handshakeStarted);
+        const deferredIdle = yield* streamService.closeIdleAgentSessions(
+          streamThread,
+          Effect.succeed(true),
+        );
+        expect(deferredIdle.closedSessions).toEqual([]);
+        expect(yield* streamService.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(
+          true,
+        );
+        yield* Deferred.succeed(releaseHandshake, undefined);
+        yield* Deferred.await(handshakeDone);
+        const retiredAfterHandshake = yield* streamService.closeIdleAgentSessions(
+          streamThread,
+          Effect.succeed(true),
+        );
+        yield* Fiber.join(streamFiber);
+        expect(retiredAfterHandshake.closedSessions).toHaveLength(1);
+        expect(streamHost.mirrorState.hostProcesses.has(85)).toBe(false);
+        expect(yield* streamService.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(
+          false,
+        );
       }),
   );
 

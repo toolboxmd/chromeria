@@ -19,6 +19,7 @@ import {
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
   DeviceHostUnavailableError,
+  DeviceId,
   DeviceOperationError,
   OrchestratorMcpFailure,
   AuthSessionId,
@@ -806,6 +807,7 @@ const proxyWebSocket = Effect.fn("DeviceHubProxy.proxyWebSocket")(function* (
   recheck: Effect.Effect<void, ViewerAccessError> = Effect.void,
   invalidated: Effect.Effect<void, ViewerAccessError> = Effect.never,
   viewerInput?: ViewerInput,
+  trackHandshake?: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>,
 ) {
   yield* recheck;
   const incoming = NodeHttpServerRequest.toIncomingMessage(request);
@@ -821,7 +823,14 @@ const proxyWebSocket = Effect.fn("DeviceHubProxy.proxyWebSocket")(function* (
           ...(Object.keys(headers).length > 0 ? { headers: { ...headers } } : {}),
         }),
     ),
-    (socket) => Effect.sync(() => socket.close()),
+    (socket) =>
+      Effect.sync(() => {
+        if (socket.readyState === NodeWS.WebSocket.OPEN) {
+          socket.close();
+        } else {
+          socket.terminate();
+        }
+      }),
   );
   const upstream = yield* Socket.fromWebSocket(Effect.succeed(rawUpstream), {
     openTimeout: "10 seconds",
@@ -831,7 +840,8 @@ const proxyWebSocket = Effect.fn("DeviceHubProxy.proxyWebSocket")(function* (
     Effect.gen(function* () {
       // Open the hub before admitting source input. A synchronous client may
       // send its first frame as soon as its own upgrade completes.
-      const upstreamReader = yield* upstream.reader;
+      const openUpstream = trackHandshake ? trackHandshake(upstream.reader) : upstream.reader;
+      const upstreamReader = yield* openUpstream;
       const clientReader = yield* client.reader;
       const writeToClient = yield* client.writer;
       const flushClient = Effect.callback<void, Socket.SocketError>((resume) => {
@@ -1169,7 +1179,36 @@ const handler = Effect.gen(function* () {
   const upstreamHeaders =
     routed?.headers ??
     (ready.hub.token === undefined ? undefined : { authorization: `Bearer ${ready.hub.token}` });
+  const androidMirrorDevice =
+    peerTicket === undefined && screenshotDevice ? DeviceId.make(screenshotDevice) : undefined;
+  const hasStreamTracker =
+    Object.hasOwn(devices, "trackAndroidMirrorStream") &&
+    typeof devices.trackAndroidMirrorStream === "function";
+  const hasActivityTracker =
+    Object.hasOwn(devices, "trackAndroidMirrorActivity") &&
+    typeof devices.trackAndroidMirrorActivity === "function";
   if (upgrade) {
+    if (
+      androidMirrorDevice !== undefined &&
+      hubPath === "/vendor/serve-emu/ws" &&
+      hasStreamTracker
+    ) {
+      return yield* devices.trackAndroidMirrorStream!(
+        ready.hostId,
+        androidMirrorDevice,
+        ({ sessionEnded, trackHandshake }) =>
+          proxyWebSocket(
+            request,
+            upstreamUrl.replace(/^http/, "ws"),
+            routed?.protocols,
+            upstreamHeaders,
+            recheck,
+            Effect.raceFirst(invalidated, sessionEnded),
+            viewerInput,
+            trackHandshake,
+          ),
+      );
+    }
     return yield* proxyWebSocket(
       request,
       upstreamUrl.replace(/^http/, "ws"),
@@ -1178,6 +1217,17 @@ const handler = Effect.gen(function* () {
       recheck,
       invalidated,
       viewerInput,
+    );
+  }
+  if (
+    androidMirrorDevice !== undefined &&
+    hubPath === "/vendor/serve-emu/webrtc/offer" &&
+    hasActivityTracker
+  ) {
+    return yield* devices.trackAndroidMirrorActivity!(
+      ready.hostId,
+      androidMirrorDevice,
+      proxyHttp(request, upstreamUrl, upstreamHeaders, recheck, invalidated, viewerInput),
     );
   }
   return yield* proxyHttp(request, upstreamUrl, upstreamHeaders, recheck, invalidated, viewerInput);

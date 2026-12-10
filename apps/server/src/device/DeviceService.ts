@@ -320,6 +320,23 @@ export class DeviceService extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<DeviceMirrorStopResult>>;
     /** Whether `hostId` still has pending explicit-close or deferred idle mirror cleanups. */
     readonly hasPendingAndroidMirrorCleanup: (hostId: DeviceHostId) => Effect.Effect<boolean>;
+    /** Tracks a short Android hub operation (screenshot, WebRTC offer, WS handshake) that can lazily start scrcpy. */
+    readonly trackAndroidMirrorActivity?: <A, E, R>(
+      hostId: DeviceHostId,
+      deviceId: DeviceId,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
+    /** Tracks a proxied Android stream, tearing it down if its sessions retire and stopping any leftover mirror on exit. */
+    readonly trackAndroidMirrorStream?: <A, E, R>(
+      hostId: DeviceHostId,
+      deviceId: DeviceId,
+      run: (controls: {
+        readonly sessionEnded: Effect.Effect<void>;
+        readonly trackHandshake: <B, E2, R2>(
+          effect: Effect.Effect<B, E2, R2>,
+        ) => Effect.Effect<B, E2, R2>;
+      }) => Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
     readonly shutdown: (input: DeviceShutdownInput) => Effect.Effect<void, DeviceError>;
     readonly detail: (input: DeviceDetailInput) => Effect.Effect<DeviceDetail, DeviceError>;
     readonly action: (input: DeviceActionInput) => Effect.Effect<DeviceDetail, DeviceError>;
@@ -2188,60 +2205,165 @@ try {
     commandLock.withPermit,
   );
 
+  const cleanupUnusedAndroidMirrorOnHost = (
+    host: DeviceHost.DeviceHost["Service"],
+    hostId: DeviceHostId,
+    deviceId: DeviceId,
+  ) =>
+    lifecycleLock.withPermit(
+      Effect.gen(function* () {
+        if (hosts.get(hostId) !== host) return;
+        const { state } = yield* SynchronizedRef.get(stateRef);
+        if (
+          state.sessions.some(
+            (session) => session.hostId === hostId && session.deviceId === deviceId,
+          )
+        ) {
+          const hasDeferredForHost = [...deferredIdleCleanups.values()].some(
+            (entry) => entry.hostId === hostId && entry.host === host,
+          );
+          if (hasDeferredForHost) {
+            yield* publish((current) => current);
+          }
+          return;
+        }
+        const mirrorKey = `${hostId}\u0000${deviceId}`;
+        yield* stopUnusedAndroidMirrors([{ hostId, deviceId }], state.sessions);
+        if (pendingMirrorRetries.has(mirrorKey)) {
+          yield* publish((current) => current);
+        }
+      }),
+    );
+
+  const trackAndroidMirrorActivityForHost = <A, E, R>(
+    host: DeviceHost.DeviceHost["Service"],
+    hostId: DeviceHostId,
+    deviceId: DeviceId,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const tracker = getAndroidScreenshotTracker(host, deviceId);
+        tracker.inFlight++;
+        return tracker;
+      }),
+      () => effect,
+      (tracker) =>
+        Effect.gen(function* () {
+          tracker.inFlight = Math.max(0, tracker.inFlight - 1);
+          tracker.completions++;
+          if (tracker.inFlight > 0) return;
+          const requested = tracker.cleanupRequested;
+          tracker.cleanupRequested = false;
+          if (!requested) {
+            const { state } = yield* SynchronizedRef.get(stateRef);
+            const stillOpen = state.sessions.some(
+              (session) => session.hostId === hostId && session.deviceId === deviceId,
+            );
+            if (stillOpen) return;
+          }
+          yield* cleanupUnusedAndroidMirrorOnHost(host, hostId, deviceId);
+        }).pipe(Effect.ignore),
+    );
+
+  const trackAndroidMirrorActivity: NonNullable<
+    DeviceService["Service"]["trackAndroidMirrorActivity"]
+  > = Effect.fnUntraced(function* (hostId, deviceId, effect) {
+    const host = hosts.get(hostId);
+    if (host === undefined) return yield* effect;
+    const ready = yield* host.current;
+    if (yield* isUpstreamHost(host, ready)) return yield* effect;
+    return yield* trackAndroidMirrorActivityForHost(host, hostId, deviceId, effect);
+  });
+
+  const trackAndroidMirrorStream: NonNullable<
+    DeviceService["Service"]["trackAndroidMirrorStream"]
+  > = Effect.fnUntraced(function* (hostId, deviceId, run) {
+    const host = hosts.get(hostId);
+    if (host === undefined) {
+      return yield* run({
+        sessionEnded: Effect.never,
+        trackHandshake: (effect) => effect,
+      });
+    }
+    const ready = yield* host.current;
+    if (yield* isUpstreamHost(host, ready)) {
+      return yield* run({
+        sessionEnded: Effect.never,
+        trackHandshake: (effect) => effect,
+      });
+    }
+    const hadSessionAtStart = (yield* SynchronizedRef.get(stateRef)).state.sessions.some(
+      (session) => session.hostId === hostId && session.deviceId === deviceId,
+    );
+    const sessionEnded: Effect.Effect<void> = !hadSessionAtStart
+      ? Effect.never
+      : Effect.scoped(
+          Effect.gen(function* () {
+            const subscription = yield* PubSub.subscribe(statePubSub);
+            const checkGone = () =>
+              SynchronizedRef.get(stateRef).pipe(
+                Effect.map(
+                  ({ state }) =>
+                    !state.sessions.some(
+                      (session) => session.hostId === hostId && session.deviceId === deviceId,
+                    ),
+                ),
+              );
+            if (yield* checkGone()) return;
+            while (true) {
+              const next = yield* PubSub.take(subscription);
+              if (
+                !next.sessions.some(
+                  (session) => session.hostId === hostId && session.deviceId === deviceId,
+                )
+              ) {
+                return;
+              }
+            }
+          }),
+        );
+    return yield* Effect.acquireUseRelease(
+      Effect.void,
+      () =>
+        run({
+          sessionEnded,
+          trackHandshake: (effect) =>
+            trackAndroidMirrorActivityForHost(host, hostId, deviceId, effect),
+        }),
+      () =>
+        Effect.gen(function* () {
+          const { state } = yield* SynchronizedRef.get(stateRef);
+          const stillOpen = state.sessions.some(
+            (session) => session.hostId === hostId && session.deviceId === deviceId,
+          );
+          if (!stillOpen) {
+            yield* cleanupUnusedAndroidMirrorOnHost(host, hostId, deviceId);
+          }
+        }).pipe(Effect.ignore),
+    );
+  });
+
   const screenshot: DeviceService["Service"]["screenshot"] = Effect.fn("DeviceService.screenshot")(
     function* (input) {
-      const { ready, device } = yield* resolveDevice(input.hostId, input.deviceId);
+      const { host, ready, device } = yield* resolveDevice(input.hostId, input.deviceId);
       yield* recheckAction;
-      const host = hosts.get(ready.hostId);
+      if (hosts.get(ready.hostId) !== host) {
+        return yield* new DeviceHostUnavailableError({
+          hostId: host.id,
+          hostLabel: host.label,
+          reason: "Host configuration changed. Retry the operation.",
+        });
+      }
       const trackAndroidMirror =
-        device.platform === "android" &&
-        host !== undefined &&
-        !(yield* isUpstreamHost(host, ready));
-      const mirrorKey = `${ready.hostId}\u0000${device.id}`;
+        device.platform === "android" && !(yield* isUpstreamHost(host, ready));
       const bytes = yield* !trackAndroidMirror
         ? ready.devices.screenshot(device)
-        : Effect.acquireUseRelease(
-            Effect.sync(() => {
-              const tracker = getAndroidScreenshotTracker(host, device.id);
-              tracker.inFlight++;
-              return tracker;
-            }),
-            () => ready.devices.screenshot(device),
-            (tracker) =>
-              Effect.gen(function* () {
-                tracker.inFlight = Math.max(0, tracker.inFlight - 1);
-                tracker.completions++;
-                if (tracker.inFlight > 0) return;
-                if (!tracker.cleanupRequested) return;
-                tracker.cleanupRequested = false;
-                yield* lifecycleLock.withPermit(
-                  Effect.gen(function* () {
-                    if (hosts.get(ready.hostId) !== host) return;
-                    const { state } = yield* SynchronizedRef.get(stateRef);
-                    if (
-                      state.sessions.some(
-                        (session) =>
-                          session.hostId === ready.hostId && session.deviceId === device.id,
-                      )
-                    ) {
-                      const hasDeferredForHost = [...deferredIdleCleanups.values()].some(
-                        (entry) => entry.hostId === ready.hostId && entry.host === host,
-                      );
-                      if (hasDeferredForHost) {
-                        yield* publish((current) => current);
-                      }
-                      return;
-                    }
-                    yield* stopUnusedAndroidMirrors(
-                      [{ hostId: ready.hostId, deviceId: device.id }],
-                      state.sessions,
-                    );
-                    if (pendingMirrorRetries.has(mirrorKey)) {
-                      yield* publish((current) => current);
-                    }
-                  }),
-                );
-              }).pipe(Effect.ignore),
+        : trackAndroidMirrorActivityForHost(
+            host,
+            ready.hostId,
+            device.id,
+            ready.devices.screenshot(device),
           );
       const png = extractPng(bytes);
       if (png === undefined) {
@@ -2265,7 +2387,7 @@ try {
     const device =
       findDevice(state, host.id, deviceId) ?? findDevice(yield* refresh(ready), host.id, deviceId);
     if (!device) return yield* new DeviceNotFoundError({ hostId: host.id, deviceId });
-    return { ready, device };
+    return { host, ready, device };
   });
 
   const detail: DeviceService["Service"]["detail"] = Effect.fn("DeviceService.detail")(
@@ -3350,6 +3472,8 @@ try {
       closeIdleAgentSessions,
       retryPendingAndroidMirrors,
       hasPendingAndroidMirrorCleanup,
+      trackAndroidMirrorActivity,
+      trackAndroidMirrorStream,
       shutdown,
       detail,
       action,
