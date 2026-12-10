@@ -31,7 +31,7 @@ import {
   promachosTimelineRows,
   resolvePromachosTimelineDisclosures,
 } from "../promachos/promachosTimeline";
-import { presentAssistantReply } from "@t3tools/shared/noReply";
+import { presentAssistantReply, presentCodeViewAssistantReply } from "@t3tools/shared/noReply";
 import { useStreamingAssistantReplyHidden } from "../../state/entities";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext } from "./markdownFindContext";
@@ -854,7 +854,9 @@ const ConversationTimeline = memo(function ConversationTimeline({
     if (row?.kind !== "message" || row.message.role !== "assistant" || row.message.streaming) {
       return null;
     }
-    const presented = presentAssistantReply(row.message.text, { streaming: false });
+    const presented = promachos
+      ? presentAssistantReply(row.message.text, { streaming: false })
+      : presentCodeViewAssistantReply(row.message.text, { streaming: false });
     return presented.kind === "text" && presented.text.trim() ? presented.text : null;
   };
   const readFromHere =

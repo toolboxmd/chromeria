@@ -765,6 +765,23 @@ describe("ThreadFeed previews", () => {
           sourceThreadId: threadId,
         },
       },
+      {
+        type: "message",
+        id: MessageId.make("a4-stream"),
+        createdAt: timestamp,
+        message: {
+          id: MessageId.make("a4-stream"),
+          role: "assistant",
+          text: "[[no-re",
+          attachments: [],
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          runId: RunId.make("run-4-stream"),
+          streaming: true,
+          visibility: "local",
+          sourceThreadId: threadId,
+        },
+      },
     ];
 
     const renderMode = async (promachos: boolean) => {
@@ -809,13 +826,16 @@ describe("ThreadFeed previews", () => {
     const promachosText = await renderMode(true);
     expect(promachosText).toContain("Deploy finished.");
     expect(promachosText).not.toContain("[[no-reply]]");
+    expect(promachosText).not.toContain("[[no-re");
     // Only a3-user shows "No reply" in Promachos mode (a2-wake is hidden).
     expect(promachosText.match(/No reply/g)).toHaveLength(1);
 
     const codeText = await renderMode(false);
     expect(codeText).toContain("Deploy finished.");
-    expect(codeText).not.toContain("[[no-reply]]");
-    // Both a2-wake and a3-user show "No reply" in Code mode.
+    // Code mode keeps boundary markers unmodified while hiding streaming prefixes and rendering exact markers as No reply.
+    expect(codeText).toContain("[[no-reply]]");
+    expect(codeText).not.toContain("[[no-re\n");
+    expect(codeText).not.toContain("[[no-reNo reply");
     expect(codeText.match(/No reply/g)).toHaveLength(2);
   });
 });

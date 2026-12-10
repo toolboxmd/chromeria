@@ -1087,4 +1087,5 @@ packages/shared/src/serverSettings.test.ts
 apps/mobile-nitro/src/features/thread/Timeline.tsx
 apps/server/src/orchestration-v2/ThreadSearch.test.ts
 apps/server/src/orchestration-v2/ThreadSearch.ts
+packages/shared/src/threadFindText.test.ts
 packages/shared/src/threadFindText.ts

@@ -62,7 +62,7 @@ import {
   replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
-import { presentAssistantReply } from "@t3tools/shared/noReply";
+import { presentCodeViewAssistantReply } from "@t3tools/shared/noReply";
 import { proposedPlanTitle, stripDisplayedPlanMarkdown } from "@t3tools/shared/proposedPlanText";
 import { hostedThreadLink } from "@t3tools/shared/threadLinks";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -602,11 +602,12 @@ const AssistantMessage = memo(function AssistantMessage(props: {
       : noStreamingText,
   );
   const text = liveText ?? message.text;
-  const presented = presentAssistantReply(text, { streaming: message.streaming });
+  const presented = presentCodeViewAssistantReply(text, { streaming: message.streaming });
   const isNoReplyNote = presented.kind === "noReplyNote";
   const displayText = presented.kind === "text" ? presented.text : "";
   const attachments = message.attachments ?? [];
   const hasText = displayText.trim().length > 0;
+  if (presented.kind === "hidden" && attachments.length === 0) return null;
   if (!isNoReplyNote && !hasText && attachments.length === 0) return null;
   return (
     <View layout={props.showMeta ? ASSISTANT_OUTER_META : ASSISTANT_OUTER_COMPACT}>

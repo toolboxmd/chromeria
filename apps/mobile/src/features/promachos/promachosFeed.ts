@@ -90,7 +90,8 @@ function derivePromachosFeedRunFacts(
         const runId = entry.message.runId ?? projectedItem?.item.runId ?? null;
         factEntries.push({
           runId,
-          itemId: projectedItem?.item.id ?? entry.id,
+          itemId: projectedItem?.sourceItemId ?? projectedItem?.item.id ?? entry.id,
+          ordinal: projectedItem?.item.ordinal,
           isUserCreatedMessage: isUserCreatedFeedMessage(entry.message),
           isTurnStart:
             projectedItem?.item.type === "user_message" &&
@@ -103,7 +104,8 @@ function derivePromachosFeedRunFacts(
           const item = activity.projectedItem.item;
           factEntries.push({
             runId: item.runId ?? entry.runId,
-            itemId: item.id,
+            itemId: activity.projectedItem.sourceItemId,
+            ordinal: item.ordinal,
             isFailedSendToUser: isFailedSendToUserToolItem(item),
           });
         }
@@ -122,13 +124,9 @@ function derivePromachosFeedRunFacts(
         break;
     }
   }
-  const historyGapSeamItemIds =
-    options?.historyGaps && options.historyGaps.length > 0
-      ? new Set(options.historyGaps.map((gap) => gap.seamItemId))
-      : undefined;
   return deriveAssistantReplyRunFacts(factEntries, {
     hasMoreHistory: options?.hasMoreHistory,
-    historyGapSeamItemIds,
+    historyGaps: options?.historyGaps,
   });
 }
 

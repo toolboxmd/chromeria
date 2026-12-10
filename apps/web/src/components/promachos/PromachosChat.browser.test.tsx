@@ -977,20 +977,48 @@ it("hides wake no-reply markers in Promachos mode, shows muted No reply notes in
   expect(promachosScreen.container.querySelector('[data-message-id="a2-wake"]')).toBeNull();
   expect(promachosScreen.container.querySelectorAll('[data-no-reply-note="true"]')).toHaveLength(2);
 
-  // Code mode: all three marker rows render as muted "No reply" notes, and boundary marker is stripped.
+  // Code mode: all three exact-marker rows render as muted "No reply" notes, a streaming prefix
+  // renders nothing (no raw "[[no-re" flicker), and boundary markers stay unmodified in Code view.
+  const streamingPrefixEntries = deriveTimelineEntriesFromVisibleTurnItems({
+    visibleTurnItems: [
+      {
+        item: {
+          ...baseItem(RunId.make("run-5-stream"), 10),
+          status: "running",
+          id: TurnItemId.make("a5-stream"),
+          type: "assistant_message",
+          messageId: MessageId.make("a5-stream"),
+          text: "[[no-re",
+          streaming: true,
+        },
+        position: 9,
+        visibility: "local" as const,
+        sourceThreadId: threadId,
+        sourceItemId: TurnItemId.make("a5-stream"),
+      },
+    ],
+    optimisticMessages: [],
+  });
   const codeContainer = document.createElement("div");
   codeContainer.style.cssText =
     "height: 700px; width: 900px; display: flex; flex-direction: column;";
   await using codeScreen = await render(
     <MessagesTimeline
       {...commonProps}
+      timelineEntries={[...timelineEntries, ...streamingPrefixEntries]}
       presentation="standard"
       listRef={createRef<LegendListRef | null>()}
     />,
     { container: codeContainer },
   );
-  await expect.element(codeScreen.getByText("Nightly deploy succeeded.")).toBeVisible();
-  expect(codeScreen.container.textContent).not.toContain("[[no-reply]]");
+  await expect.element(codeScreen.getByText(/Nightly deploy succeeded\./)).toBeVisible();
+  expect(codeScreen.container.querySelector('[data-message-id="a1"]')?.textContent).toContain(
+    "[[no-reply]]",
+  );
+  expect(codeScreen.container.textContent).not.toContain("[[no-re\n");
+  expect(
+    codeScreen.container.querySelector('[data-message-id="a5-stream"]')?.textContent ?? "",
+  ).not.toContain("[[no-re");
   expect(
     codeScreen.container.querySelector('[data-message-id="a2-wake"] [data-no-reply-note="true"]'),
   ).not.toBeNull();

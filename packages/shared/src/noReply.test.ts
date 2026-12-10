@@ -6,6 +6,7 @@ import {
   isExactNoReplyMarker,
   isFailedSendToUserToolItem,
   presentAssistantReply,
+  presentCodeViewAssistantReply,
   type AssistantReplyPresentation,
   type PresentAssistantReplyOptions,
 } from "./noReply.ts";
@@ -79,16 +80,16 @@ describe("presentAssistantReply", () => {
       { kind: "text", text: "Only this stays." },
     ],
     [
-      "two standalone marker lines with nothing between hide on wake run",
+      "two standalone marker lines with nothing between stay text (only exact single marker hides)",
       `${NO_REPLY_MARKER}\n\n${NO_REPLY_MARKER}`,
       wake,
-      { kind: "hidden" },
+      { kind: "text", text: `${NO_REPLY_MARKER}\n\n${NO_REPLY_MARKER}` },
     ],
     [
-      "two standalone marker lines show noReplyNote on user run",
+      "two standalone marker lines on user run stay text",
       `${NO_REPLY_MARKER}\n\n${NO_REPLY_MARKER}`,
       { ...wake, runHasUser: true },
-      { kind: "noReplyNote" },
+      { kind: "text", text: `${NO_REPLY_MARKER}\n\n${NO_REPLY_MARKER}` },
     ],
     [
       "leading indentation of surviving body preserved after first-line strip",
@@ -141,6 +142,36 @@ describe("presentAssistantReply", () => {
       "```\nhello\n```\n[[no-reply]]",
       wake,
       { kind: "text", text: "```\nhello\n```" },
+    ],
+    [
+      "marker inside trailing indented code block stays",
+      `Here is the literal token:\n\n    ${NO_REPLY_MARKER}`,
+      wake,
+      { kind: "text", text: `Here is the literal token:\n\n    ${NO_REPLY_MARKER}` },
+    ],
+    [
+      "marker inside tab-indented code block stays",
+      `Here is the literal token:\n\n\t${NO_REPLY_MARKER}`,
+      wake,
+      { kind: "text", text: `Here is the literal token:\n\n\t${NO_REPLY_MARKER}` },
+    ],
+    [
+      "marker inside multi-line indented code block stays",
+      `    first()\n    ${NO_REPLY_MARKER}`,
+      wake,
+      { kind: "text", text: `    first()\n    ${NO_REPLY_MARKER}` },
+    ],
+    [
+      "marker inside leading indented code block stays",
+      `    ${NO_REPLY_MARKER}\n\nExplanation.`,
+      wake,
+      { kind: "text", text: `    ${NO_REPLY_MARKER}\n\nExplanation.` },
+    ],
+    [
+      "marker inside indented code block after heading stays",
+      `# Literal marker\n    ${NO_REPLY_MARKER}`,
+      wake,
+      { kind: "text", text: `# Literal marker\n    ${NO_REPLY_MARKER}` },
     ],
 
     // Streaming prefixes (wake run) and diverging chunks
@@ -273,6 +304,40 @@ describe("presentAssistantReply", () => {
   });
 });
 
+describe("presentCodeViewAssistantReply", () => {
+  it.each<[string, string, boolean, AssistantReplyPresentation]>([
+    ["completed exact marker becomes noReplyNote", NO_REPLY_MARKER, false, { kind: "noReplyNote" }],
+    [
+      "completed exact marker with ASCII whitespace becomes noReplyNote",
+      `  \n${NO_REPLY_MARKER}\t`,
+      false,
+      { kind: "noReplyNote" },
+    ],
+    [
+      "completed boundary marker stays unmodified in Code view",
+      `${NO_REPLY_MARKER}\nDeploy finished.\n${NO_REPLY_MARKER}`,
+      false,
+      { kind: "text", text: `${NO_REPLY_MARKER}\nDeploy finished.\n${NO_REPLY_MARKER}` },
+    ],
+    ["streaming empty text hides", "", true, { kind: "hidden" }],
+    ["streaming prefix hides raw marker", "  [[no-re", true, { kind: "hidden" }],
+    [
+      "streaming exact marker stays hidden until complete",
+      NO_REPLY_MARKER,
+      true,
+      { kind: "hidden" },
+    ],
+    [
+      "streaming diverging text stays unmodified",
+      `${NO_REPLY_MARKER}\nDeploy`,
+      true,
+      { kind: "text", text: `${NO_REPLY_MARKER}\nDeploy` },
+    ],
+  ])("%s", (_name, text, streaming, expected) => {
+    expect(presentCodeViewAssistantReply(text, { streaming })).toEqual(expected);
+  });
+});
+
 describe("isFailedSendToUserToolItem", () => {
   it("flags failed, cancelled, and isError send_to_user dynamic tools only", () => {
     expect(
@@ -364,17 +429,59 @@ describe("deriveAssistantReplyRunFacts", () => {
     });
   });
 
-  it("marks a run touching a mid-thread history gap as unknown unless a user message is visible", () => {
+  it("marks runs spanning, ending before, or starting mid-run after a history gap as unknown unless a user message is visible", () => {
     const facts = deriveAssistantReplyRunFacts(
       [
-        { runId: "run-gap", itemId: "seam-1" },
-        { runId: "run-gap-user", itemId: "seam-2", isUserCreatedMessage: true },
+        // Automated turn_start on the older side, gap inside the run, marker on the newer side:
+        // a person's steer could live in the gap, so this run must stay unknown.
+        {
+          runId: "run-mid-gap",
+          itemId: "start-1",
+          ordinal: 1,
+          isTurnStart: true,
+          isUserCreatedMessage: false,
+        },
+        { runId: "run-mid-gap", itemId: "marker-1", ordinal: 10 },
+        // Run ending right before a gap (not loaded through its end): must stay unknown.
+        {
+          runId: "run-before-gap",
+          itemId: "start-2",
+          ordinal: 11,
+          isTurnStart: true,
+          isUserCreatedMessage: false,
+        },
+        { runId: "run-before-gap", itemId: "marker-2", ordinal: 12 },
+        // Gap with visible user message: known true.
+        { runId: "run-gap-user", itemId: "seam-user", ordinal: 30, isUserCreatedMessage: true },
+        // Clean run starting with turn_start after the last gap (no gap inside or after): known false.
+        {
+          runId: "run-clean-after-gap",
+          itemId: "start-3",
+          ordinal: 50,
+          isTurnStart: true,
+          isUserCreatedMessage: false,
+        },
+        { runId: "run-clean-after-gap", itemId: "marker-3", ordinal: 51 },
       ],
-      { historyGapSeamItemIds: new Set(["seam-1", "seam-2"]) },
+      {
+        historyGaps: [
+          { seamItemId: "marker-1", ordinal: 10 },
+          { seamItemId: "seam-user", ordinal: 30 },
+          { seamItemId: "start-3", ordinal: 50 },
+        ],
+      },
     );
 
-    expect(facts.get("run-gap")).toEqual({
+    expect(facts.get("run-mid-gap")).toEqual({
       runHasUser: undefined,
+      runHasFailedSendToUser: false,
+    });
+    expect(facts.get("run-before-gap")).toEqual({
+      runHasUser: undefined,
+      runHasFailedSendToUser: false,
+    });
+    expect(facts.get("run-clean-after-gap")).toEqual({
+      runHasUser: false,
       runHasFailedSendToUser: false,
     });
     expect(facts.get("run-gap-user")).toEqual({

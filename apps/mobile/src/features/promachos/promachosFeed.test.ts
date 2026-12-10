@@ -440,7 +440,8 @@ describe("promachosFeedRows", () => {
 
   it("hides wake marker and streaming prefixes on phone, and keeps user, failed send_to_user, attachment, and cold-page markers", () => {
     const threadId = ThreadId.make("thread-phone-no-reply");
-    const t = (sec: number) => DateTime.makeUnsafe(`2026-12-10T12:00:0${sec}.000Z`);
+    const t = (sec: number) =>
+      DateTime.makeUnsafe(`2026-12-10T12:00:${String(sec).padStart(2, "0")}.000Z`);
     const baseItem = (runId: RunId, ordinal: number, sec: number) => ({
       threadId,
       runId,
@@ -459,7 +460,13 @@ describe("promachosFeedRows", () => {
 
     const runFeed = (
       items: ReadonlyArray<OrchestrationV2TurnItem>,
-      options?: { readonly hasMoreHistory?: boolean },
+      options?: {
+        readonly hasMoreHistory?: boolean;
+        readonly historyGaps?: ReadonlyArray<{
+          readonly seamItemId: string;
+          readonly ordinal: number;
+        }>;
+      },
     ) => {
       const feed = buildThreadFeed(
         items.map((item, position) => ({
@@ -479,6 +486,7 @@ describe("promachosFeedRows", () => {
       return promachosFeedRows(presented, {
         sourceFeed: feed,
         hasMoreHistory: options?.hasMoreHistory,
+        historyGaps: options?.historyGaps,
       });
     };
 
@@ -607,5 +615,65 @@ describe("promachosFeedRows", () => {
       MessageId.make("a-failed-send"),
       MessageId.make("a-attach"),
     ]);
+
+    // Mid-run history gap (automated turn_start before gap, marker at newer seam) and a run
+    // ending right before a gap stay visible (unknown) instead of hiding a possible steer.
+    const midGapRun = RunId.make("run-mid-gap");
+    const tailGapRun = RunId.make("run-tail-gap");
+    const gapKept = runFeed(
+      [
+        {
+          ...baseItem(midGapRun, 1, 1),
+          id: TurnItemId.make("u-mid-gap-start"),
+          type: "user_message",
+          createdBy: "system",
+          creationSource: "server",
+          messageId: MessageId.make("u-mid-gap-start"),
+          inputIntent: "turn_start",
+          text: "Scheduled wake",
+          attachments: [],
+        },
+        {
+          ...baseItem(midGapRun, 10, 10),
+          id: TurnItemId.make("a-mid-gap"),
+          type: "assistant_message",
+          messageId: MessageId.make("a-mid-gap"),
+          text: "[[no-reply]]",
+          streaming: false,
+        },
+        {
+          ...baseItem(tailGapRun, 11, 11),
+          id: TurnItemId.make("u-tail-gap-start"),
+          type: "user_message",
+          createdBy: "system",
+          creationSource: "server",
+          messageId: MessageId.make("u-tail-gap-start"),
+          inputIntent: "turn_start",
+          text: "Second wake",
+          attachments: [],
+        },
+        {
+          ...baseItem(tailGapRun, 12, 12),
+          id: TurnItemId.make("a-tail-gap"),
+          type: "assistant_message",
+          messageId: MessageId.make("a-tail-gap"),
+          text: "[[no-reply]]",
+          streaming: false,
+        },
+      ],
+      {
+        historyGaps: [
+          { seamItemId: "a-mid-gap", ordinal: 10 },
+          { seamItemId: "after-tail-gap", ordinal: 20 },
+        ],
+      },
+    );
+    const gapKeptIds = gapKept
+      .filter(
+        (entry): entry is Extract<ThreadFeedEntry, { readonly type: "message" }> =>
+          entry.type === "message" && entry.message.role === "assistant",
+      )
+      .map((entry) => entry.message.id);
+    expect(gapKeptIds).toEqual([MessageId.make("a-mid-gap"), MessageId.make("a-tail-gap")]);
   });
 });

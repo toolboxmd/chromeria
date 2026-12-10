@@ -73,7 +73,8 @@ export function derivePromachosTimelineRunFacts(
         const runId = entry.message.runId ?? projectedItem?.item.runId ?? null;
         factEntries.push({
           runId,
-          itemId: projectedItem?.item.id ?? entry.id,
+          itemId: projectedItem?.sourceItemId ?? projectedItem?.item.id ?? entry.id,
+          ordinal: projectedItem?.item.ordinal,
           isUserCreatedMessage: isUserCreatedTimelineMessage(entry.message, projectedItem),
           isTurnStart:
             projectedItem?.item.type === "user_message" &&
@@ -82,10 +83,12 @@ export function derivePromachosTimelineRunFacts(
         break;
       }
       case "work": {
-        const item = entry.entry.projectedItem?.item;
+        const projectedItem = entry.entry.projectedItem;
+        const item = projectedItem?.item;
         factEntries.push({
           runId: item?.runId ?? null,
-          itemId: item?.id ?? entry.id,
+          itemId: projectedItem?.sourceItemId ?? item?.id ?? entry.id,
+          ordinal: item?.ordinal,
           isFailedSendToUser: item !== undefined && isFailedSendToUserToolItem(item),
         });
         break;
@@ -93,7 +96,8 @@ export function derivePromachosTimelineRunFacts(
       case "event":
         factEntries.push({
           runId: entry.projectedItem.item.runId,
-          itemId: entry.projectedItem.item.id,
+          itemId: entry.projectedItem.sourceItemId,
+          ordinal: entry.projectedItem.item.ordinal,
         });
         break;
       case "html-render":
@@ -107,13 +111,9 @@ export function derivePromachosTimelineRunFacts(
         break;
     }
   }
-  const historyGapSeamItemIds =
-    options?.historyGaps && options.historyGaps.length > 0
-      ? new Set(options.historyGaps.map((gap) => gap.seamItemId))
-      : undefined;
   return deriveAssistantReplyRunFacts(factEntries, {
     hasMoreHistory: options?.hasMoreHistory,
-    historyGapSeamItemIds,
+    historyGaps: options?.historyGaps,
   });
 }
 
@@ -128,7 +128,8 @@ function deriveRunFactsFromTimelineRows(
         const runId = row.message.runId ?? row.projectedItem?.item.runId ?? null;
         factEntries.push({
           runId,
-          itemId: row.projectedItem?.item.id ?? row.id,
+          itemId: row.projectedItem?.sourceItemId ?? row.projectedItem?.item.id ?? row.id,
+          ordinal: row.projectedItem?.item.ordinal,
           isUserCreatedMessage: isUserCreatedTimelineMessage(row.message, row.projectedItem),
           isTurnStart:
             row.projectedItem?.item.type === "user_message" &&
@@ -138,20 +139,24 @@ function deriveRunFactsFromTimelineRows(
       }
       case "work":
         for (const entry of row.groupedEntries) {
-          const item = entry.projectedItem?.item;
+          const projectedItem = entry.projectedItem;
+          const item = projectedItem?.item;
           factEntries.push({
             runId: item?.runId ?? null,
-            itemId: item?.id ?? entry.id,
+            itemId: projectedItem?.sourceItemId ?? item?.id ?? entry.id,
+            ordinal: item?.ordinal,
             isFailedSendToUser: item !== undefined && isFailedSendToUserToolItem(item),
           });
         }
         break;
       case "work-live":
         for (const entry of [...row.groupedEntries, row.entry]) {
-          const item = entry.projectedItem?.item;
+          const projectedItem = entry.projectedItem;
+          const item = projectedItem?.item;
           factEntries.push({
             runId: item?.runId ?? null,
-            itemId: item?.id ?? entry.id,
+            itemId: projectedItem?.sourceItemId ?? item?.id ?? entry.id,
+            ordinal: item?.ordinal,
             isFailedSendToUser: item !== undefined && isFailedSendToUserToolItem(item),
           });
         }
@@ -159,7 +164,8 @@ function deriveRunFactsFromTimelineRows(
       case "event":
         factEntries.push({
           runId: row.projectedItem.item.runId,
-          itemId: row.projectedItem.item.id,
+          itemId: row.projectedItem.sourceItemId,
+          ordinal: row.projectedItem.item.ordinal,
         });
         break;
       case "turn-fold":
@@ -171,13 +177,9 @@ function deriveRunFactsFromTimelineRows(
         break;
     }
   }
-  const historyGapSeamItemIds =
-    options?.historyGaps && options.historyGaps.length > 0
-      ? new Set(options.historyGaps.map((gap) => gap.seamItemId))
-      : undefined;
   return deriveAssistantReplyRunFacts(factEntries, {
     hasMoreHistory: options?.hasMoreHistory,
-    historyGapSeamItemIds,
+    historyGaps: options?.historyGaps,
   });
 }
 

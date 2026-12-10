@@ -188,3 +188,19 @@ it("searches skill chip labels inside table cells as the chat renders them", () 
     ]),
   ).toEqual(["Design", "Use Design"]);
 });
+
+it("excludes exact and streaming-prefix no-reply markers while keeping boundary markers unmodified in Code find", () => {
+  expect(
+    searchableMessageSegments({ role: "assistant", text: "[[no-reply]]", streaming: false }),
+  ).toEqual([]);
+  expect(
+    searchableMessageSegments({ role: "assistant", text: "[[no-re", streaming: true }),
+  ).toEqual([]);
+  expect(
+    searchableMessageSegments({
+      role: "assistant",
+      text: "[[no-reply]]\nDeploy finished.\n[[no-reply]]",
+      streaming: false,
+    }),
+  ).toEqual(["[[no-reply]] Deploy finished. [[no-reply]]"]);
+});

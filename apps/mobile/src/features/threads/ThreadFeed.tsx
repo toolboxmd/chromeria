@@ -139,7 +139,7 @@ import {
   splitCodexArtifactTemplateMarkdown,
 } from "@t3tools/shared/codexMarkdownDirectives";
 import { CHAT_LIST_ANCHOR_OFFSET, resolveChatListAnchoredEndSpace } from "@t3tools/shared/chatList";
-import { presentAssistantReply } from "@t3tools/shared/noReply";
+import { presentAssistantReply, presentCodeViewAssistantReply } from "@t3tools/shared/noReply";
 import { imageMimeType } from "@t3tools/shared/image";
 import { videoMimeType } from "@t3tools/shared/video";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
@@ -3108,9 +3108,12 @@ function renderFeedEntryRow(
       );
     }
 
-    const assistantPresented = presentAssistantReply(renderedText, {
-      streaming: message.streaming,
-    });
+    const assistantPresented = props.promachos
+      ? presentAssistantReply(renderedText, { streaming: message.streaming })
+      : presentCodeViewAssistantReply(renderedText, { streaming: message.streaming });
+    if (assistantPresented.kind === "hidden" && attachments.length === 0) {
+      return null;
+    }
     const isNoReplyNote = assistantPresented.kind === "noReplyNote";
     const assistantText = assistantPresented.kind === "text" ? assistantPresented.text : "";
 

@@ -1,5 +1,5 @@
 import { shouldPreserveAssistantLineBreaks } from "./assistantInsights.ts";
-import { presentAssistantReply } from "./noReply.ts";
+import { presentCodeViewAssistantReply } from "./noReply.ts";
 import { THREAD_FIND_BLOCK_TAGS } from "./threadFindBlockTags.ts";
 import {
   matchInlineSkills,
@@ -312,9 +312,8 @@ export function searchableMessageSegments(
     return markdownThreadFindText(text, { userMessage: true, cwd, skills, theme });
   }
   if (message.role !== "assistant") return null;
-  const presented = presentAssistantReply(message.text, {
+  const presented = presentCodeViewAssistantReply(message.text, {
     streaming: message.streaming,
-    runHasUser: false,
   });
   if (presented.kind !== "text") return [];
   const text =

@@ -14,6 +14,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import {
   conversationPreviewText,
   nonNoReplyAssistantMessageCondition,
+  previewTextBeforeTruncateSql,
 } from "../promachos/conversationPreview.ts";
 import { checkedRunPassed, type CheckedRun, type CheckState } from "./state.ts";
 import { readCheckState } from "./store.ts";
@@ -178,7 +179,7 @@ export const listTaskRuns = Effect.fn("ScheduledTaskRuns.list")(
         ? []
         : yield* sql<{ readonly message_id: string; readonly text: string | null }>`
             SELECT sent.message_id, (
-              SELECT substr(json_extract(reply.payload_json, '$.text'), 1, 1000)
+              SELECT ${previewTextBeforeTruncateSql(sql, "reply", 1_000)}
               FROM orchestration_v2_projection_messages reply
               WHERE reply.run_id = sent.run_id
                 AND reply.role = 'assistant'
@@ -197,10 +198,11 @@ export const listTaskRuns = Effect.fn("ScheduledTaskRuns.list")(
           streaming: false,
           runHasUser: false,
         });
-        return [
-          row.message_id,
-          presented.kind === "text" ? conversationPreviewText(presented.text) : null,
-        ] as const;
+        const source =
+          presented.kind === "text"
+            ? Array.from(presented.text.slice(0, 2_000)).slice(0, 1_000).join("")
+            : null;
+        return [row.message_id, source === null ? null : conversationPreviewText(source)] as const;
       }),
     );
     const result: ScheduledTaskListRunsResult = {

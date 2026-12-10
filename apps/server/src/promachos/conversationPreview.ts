@@ -8,7 +8,12 @@ import {
 } from "@t3tools/contracts";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import { isAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContextReferences";
-import { NO_REPLY_MARKER, presentAssistantReply } from "@t3tools/shared/noReply";
+import {
+  isFailedSendToUserToolItem,
+  NO_REPLY_MARKER,
+  presentAssistantReply,
+  type PresentAssistantReplyOptions,
+} from "@t3tools/shared/noReply";
 import * as DateTime from "effect/DateTime";
 import type * as SqlClient from "effect/sql/SqlClient";
 
@@ -18,26 +23,108 @@ import { nonPlaceholderMessageCondition } from "../orchestration-v2/messageSearc
 export const CONVERSATION_PREVIEW_MAX_CHARS = 64;
 // Markdown is stripped from at most this much of the stored text.
 const PREVIEW_SOURCE_CHARS = 1_000;
+const NO_REPLY_PREVIEW_NOTE = "No reply";
 
 function previewMessageText(
   message: Pick<OrchestrationV2ConversationMessage, "role" | "text">,
+  options?: Omit<PresentAssistantReplyOptions, "streaming">,
 ): string | null {
   if (message.role !== "assistant") return message.text;
   const presented = presentAssistantReply(message.text, {
     streaming: false,
-    runHasUser: false,
+    ...options,
   });
-  return presented.kind === "text" ? presented.text : null;
+  if (presented.kind === "hidden") return null;
+  return presented.kind === "noReplyNote" ? NO_REPLY_PREVIEW_NOTE : presented.text;
+}
+
+function truncatePreviewSource(text: string): string {
+  // Characters, as SQLite's substr counts them.
+  return Array.from(text.slice(0, PREVIEW_SOURCE_CHARS * 2))
+    .slice(0, PREVIEW_SOURCE_CHARS)
+    .join("");
 }
 
 /**
  * SQL predicate excluding assistant messages whose complete text is the exact no-reply marker
- * (ASCII whitespace trimmed). Shared by preview, scheduled-run history, and message search.
+ * (ASCII whitespace trimmed). Shared by scheduled-run history and message search.
  */
 export const nonNoReplyAssistantMessageCondition = (sql: SqlClient.SqlClient, row: string) =>
   sql.literal(`NOT (
     ${row}.role = 'assistant'
     AND trim(coalesce(json_extract(${row}.payload_json, '$.text'), ''), char(32, 9, 10, 13, 12, 11)) = '${NO_REPLY_MARKER}'
+  )`);
+
+/**
+ * Selects the full text when an assistant message starts or ends with `NO_REPLY_MARKER` so JS
+ * can strip boundary markers before truncating to `maxChars`; otherwise truncates in SQL.
+ */
+export const previewTextBeforeTruncateSql = (
+  sql: SqlClient.SqlClient,
+  row: string,
+  maxChars: number = PREVIEW_SOURCE_CHARS,
+) =>
+  sql.literal(`CASE
+    WHEN ${row}.role = 'assistant'
+      AND (
+        substr(ltrim(coalesce(json_extract(${row}.payload_json, '$.text'), ''), char(32, 9, 10, 13, 12, 11)), 1, ${NO_REPLY_MARKER.length}) = '${NO_REPLY_MARKER}'
+        OR substr(rtrim(coalesce(json_extract(${row}.payload_json, '$.text'), ''), char(32, 9, 10, 13, 12, 11)), -${NO_REPLY_MARKER.length}) = '${NO_REPLY_MARKER}'
+      )
+    THEN json_extract(${row}.payload_json, '$.text')
+    ELSE substr(json_extract(${row}.payload_json, '$.text'), 1, ${maxChars})
+  END`);
+
+/**
+ * Excludes only hideable exact-marker assistant messages: non-null run, no attachments, no
+ * user-created message in the run, and no failed `send_to_user` tool call in the run.
+ */
+const nonHideableNoReplyAssistantMessageCondition = (sql: SqlClient.SqlClient, row: string) =>
+  sql.literal(`NOT (
+    ${row}.role = 'assistant'
+    AND trim(coalesce(json_extract(${row}.payload_json, '$.text'), ''), char(32, 9, 10, 13, 12, 11)) = '${NO_REPLY_MARKER}'
+    AND ${row}.run_id IS NOT NULL
+    AND coalesce(json_array_length(json_extract(${row}.payload_json, '$.attachments')), 0) = 0
+    AND NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_messages u
+      WHERE u.run_id = ${row}.run_id
+        AND u.role = 'user'
+        AND COALESCE(json_extract(u.payload_json, '$.createdBy'), 'user') = 'user'
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_turn_items ti
+      WHERE ti.run_id = ${row}.run_id
+        AND (
+          (
+            ti.type = 'user_message'
+            AND COALESCE(json_extract(ti.payload_json, '$.createdBy'), 'user') = 'user'
+          )
+          OR (
+            ti.type = 'assistant_message'
+            AND json_extract(ti.payload_json, '$.messageId') = ${row}.message_id
+            AND coalesce(json_array_length(json_extract(ti.payload_json, '$.attachments')), 0) > 0
+          )
+          OR (
+            ti.type = 'dynamic_tool'
+            AND (
+              lower(coalesce(json_extract(ti.payload_json, '$.toolName'), '')) = 'send_to_user'
+              OR lower(coalesce(json_extract(ti.payload_json, '$.toolName'), '')) GLOB '*[_.:/ -]send_to_user'
+            )
+            AND (
+              ti.status IN ('failed', 'cancelled')
+              OR json_extract(ti.payload_json, '$.output.isError') = 1
+              OR json_extract(ti.payload_json, '$.output.is_error') = 1
+              OR (
+                typeof(json_extract(ti.payload_json, '$.output')) = 'text'
+                AND json_valid(json_extract(ti.payload_json, '$.output'))
+                AND (
+                  json_extract(json_extract(ti.payload_json, '$.output'), '$.isError') = 1
+                  OR json_extract(json_extract(ti.payload_json, '$.output'), '$.is_error') = 1
+                )
+              )
+            )
+          )
+        )
+    )
   )`);
 
 /**
@@ -48,12 +135,13 @@ export const nonNoReplyAssistantMessageCondition = (sql: SqlClient.SqlClient, ro
  */
 function isConversationPreviewMessage(
   message: Pick<OrchestrationV2ConversationMessage, "role" | "createdBy" | "streaming" | "text">,
+  replyOptions?: Omit<PresentAssistantReplyOptions, "streaming">,
 ): boolean {
   if (message.streaming) return false;
   if (message.role !== "assistant" && !(message.role === "user" && message.createdBy === "user"))
     return false;
   if (isAttachmentOnlyBootstrapPrompt(message.text)) return false;
-  return previewMessageText(message) !== null;
+  return previewMessageText(message, replyOptions) !== null;
 }
 
 // A rolled-back run left the conversation; a queued or unstarted cancelled one never reached it,
@@ -70,15 +158,46 @@ function leftConversation(
 }
 
 export function conversationPreviewFromProjection(
-  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages" | "runs">,
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages" | "runs"> & {
+    readonly turnItems?: OrchestrationV2ThreadProjection["turnItems"] | undefined;
+  },
 ): OrchestrationV2LatestVisibleMessageSummary | null {
   // As in search's predicate: no list shows a subagent thread.
   if (projection.thread.lineage.relationshipToParent === "subagent") return null;
-  const { messages, runs } = projection;
+  const { messages, runs, turnItems } = projection;
   const leftRunIds = new Set(runs.filter(leftConversation).map((run) => run.id));
+  const runsWithUser = new Set<string>();
+  const runsWithFailedSendToUser = new Set<string>();
+  const attachedAssistantMessageIds = new Set<string>();
+  for (const message of messages) {
+    if (message.runId !== null && message.role === "user" && message.createdBy === "user") {
+      runsWithUser.add(message.runId);
+    }
+  }
+  if (turnItems !== undefined) {
+    for (const item of turnItems) {
+      if (item.runId !== null && item.type === "user_message" && item.createdBy === "user") {
+        runsWithUser.add(item.runId);
+      }
+      if (item.runId !== null && isFailedSendToUserToolItem(item)) {
+        runsWithFailedSendToUser.add(item.runId);
+      }
+      if (item.type === "assistant_message" && (item.attachments?.length ?? 0) > 0) {
+        attachedAssistantMessageIds.add(item.messageId);
+      }
+    }
+  }
+  const replyOptionsFor = (
+    message: OrchestrationV2ConversationMessage,
+  ): Omit<PresentAssistantReplyOptions, "streaming"> => ({
+    runHasUser: message.runId === null ? undefined : runsWithUser.has(message.runId),
+    runHasFailedSendToUser: message.runId !== null && runsWithFailedSendToUser.has(message.runId),
+    hasAttachments:
+      (message.attachments?.length ?? 0) > 0 || attachedAssistantMessageIds.has(message.id),
+  });
   let latest: OrchestrationV2ConversationMessage | null = null;
   for (const message of messages) {
-    if (!isConversationPreviewMessage(message)) continue;
+    if (!isConversationPreviewMessage(message, replyOptionsFor(message))) continue;
     if (message.runId !== null && leftRunIds.has(message.runId)) continue;
     if (
       latest === null ||
@@ -89,13 +208,9 @@ export function conversationPreviewFromProjection(
       latest = message;
   }
   if (latest === null) return null;
-  const normalized = previewMessageText(latest);
+  const normalized = previewMessageText(latest, replyOptionsFor(latest));
   if (normalized === null) return null;
-  // Characters, as SQLite's substr counts them.
-  const source = Array.from(normalized.slice(0, PREVIEW_SOURCE_CHARS * 2))
-    .slice(0, PREVIEW_SOURCE_CHARS)
-    .join("");
-  const text = conversationPreviewText(source);
+  const text = conversationPreviewText(truncatePreviewSource(normalized));
   return text === null
     ? null
     : { id: latest.id, role: latest.role, text, updatedAt: latest.updatedAt };
@@ -124,7 +239,7 @@ const previewMessageCondition = (sql: SqlClient.SqlClient, row: string) => sql`
   )
 `)}
   AND ${nonPlaceholderMessageCondition(sql, row)}
-  AND ${nonNoReplyAssistantMessageCondition(sql, row)}
+  AND ${nonHideableNoReplyAssistantMessageCondition(sql, row)}
 `;
 
 /**
@@ -135,7 +250,7 @@ export const latestPreviewMessageSql = (sql: SqlClient.SqlClient) => sql`(
   SELECT json_object(
     'id', message.message_id,
     'role', message.role,
-    'text', substr(json_extract(message.payload_json, '$.text'), 1, ${PREVIEW_SOURCE_CHARS}),
+    'text', ${previewTextBeforeTruncateSql(sql, "message")},
     'updatedAt', message.updated_at
   )
   FROM orchestration_v2_projection_messages message
@@ -164,9 +279,11 @@ export function conversationPreviewFromRow(
     readonly text: string | null;
     readonly updatedAt: string;
   };
+  // Hideable exact markers were excluded by `latestPreviewMessageSql`; any surviving exact
+  // marker belongs to a protected run and renders as the "No reply" note.
   const normalized = previewMessageText({ role: row.role, text: row.text ?? "" });
   if (normalized === null) return null;
-  const text = conversationPreviewText(normalized);
+  const text = conversationPreviewText(truncatePreviewSource(normalized));
   return text === null
     ? null
     : {

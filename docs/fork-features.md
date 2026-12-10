@@ -1806,6 +1806,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/promachos/PromachosClientCommands.ts",
     "apps/server/src/promachos/conversationPreview.test.ts",
     "apps/server/src/promachos/conversationPreview.ts",
+    "apps/server/src/promachos/noReplyVoice.test.ts",
     "apps/server/src/promachos/PromachosHome.test.ts",
     "apps/server/src/promachos/PromachosHome.ts",
     "apps/server/src/promachos/PromachosLaunch.ts",
@@ -1923,6 +1924,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile-nitro/src/features/thread/Timeline.tsx",
     "apps/server/src/orchestration-v2/ThreadSearch.test.ts",
     "apps/server/src/orchestration-v2/ThreadSearch.ts",
+    "packages/shared/src/threadFindText.test.ts",
     "packages/shared/src/threadFindText.ts"
   ],
   "sharedFiles": [

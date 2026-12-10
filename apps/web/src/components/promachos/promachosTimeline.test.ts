@@ -1059,7 +1059,13 @@ describe("Promachos V2 timeline", () => {
 
     const buildRows = (
       items: ReadonlyArray<OrchestrationV2TurnItem>,
-      options?: { readonly hasMoreHistory?: boolean },
+      options?: {
+        readonly hasMoreHistory?: boolean;
+        readonly historyGaps?: ReadonlyArray<{
+          readonly seamItemId: string;
+          readonly ordinal: number;
+        }>;
+      },
     ) => {
       const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
         visibleTurnItems: items.map((item, position) => ({
@@ -1085,10 +1091,12 @@ describe("Promachos V2 timeline", () => {
       });
       const runFacts = derivePromachosTimelineRunFacts(timelineEntries, {
         hasMoreHistory: options?.hasMoreHistory,
+        historyGaps: options?.historyGaps,
       });
       return promachosTimelineRows(projected, {
         runFacts,
         hasMoreHistory: options?.hasMoreHistory,
+        historyGaps: options?.historyGaps,
       });
     };
 
@@ -1211,6 +1219,69 @@ describe("Promachos V2 timeline", () => {
       MessageId.make("user-reply"),
       MessageId.make("failed-send-reply"),
       MessageId.make("attach-reply"),
+    ]);
+
+    // 4. Mid-run history gap (automated turn_start on older side, marker at newer seam) and a
+    // run ending before a gap are both kept as unknown instead of hiding a possible user steer.
+    const midGapRun = RunId.make("run-mid-gap");
+    const tailGapRun = RunId.make("run-tail-gap");
+    const gapRows = buildRows(
+      [
+        {
+          ...itemBase(midGapRun, 1, 1),
+          id: TurnItemId.make("mid-gap-start"),
+          type: "user_message",
+          createdBy: "system",
+          creationSource: "server",
+          messageId: MessageId.make("mid-gap-start"),
+          inputIntent: "turn_start",
+          text: "Scheduled wake",
+          attachments: [],
+        },
+        {
+          ...itemBase(midGapRun, 10, 10),
+          id: TurnItemId.make("mid-gap-marker"),
+          type: "assistant_message",
+          messageId: MessageId.make("mid-gap-marker"),
+          text: NO_REPLY_MARKER,
+          streaming: false,
+        },
+        {
+          ...itemBase(tailGapRun, 11, 11),
+          id: TurnItemId.make("tail-gap-start"),
+          type: "user_message",
+          createdBy: "system",
+          creationSource: "server",
+          messageId: MessageId.make("tail-gap-start"),
+          inputIntent: "turn_start",
+          text: "Second wake",
+          attachments: [],
+        },
+        {
+          ...itemBase(tailGapRun, 12, 12),
+          id: TurnItemId.make("tail-gap-marker"),
+          type: "assistant_message",
+          messageId: MessageId.make("tail-gap-marker"),
+          text: NO_REPLY_MARKER,
+          streaming: false,
+        },
+      ],
+      {
+        historyGaps: [
+          { seamItemId: "mid-gap-marker", ordinal: 10 },
+          { seamItemId: "after-tail-gap", ordinal: 20 },
+        ],
+      },
+    );
+    const gapAssistantIds = gapRows
+      .filter(
+        (row): row is Extract<MessagesTimelineRow, { kind: "message" }> =>
+          row.kind === "message" && row.message.role === "assistant",
+      )
+      .map((row) => row.message.id);
+    expect(gapAssistantIds).toEqual([
+      MessageId.make("mid-gap-marker"),
+      MessageId.make("tail-gap-marker"),
     ]);
   });
 });

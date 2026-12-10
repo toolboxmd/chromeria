@@ -6,7 +6,7 @@ import {
   readAloudHighlightRoot,
 } from "../../speech/readAloudHighlight";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
-import { presentAssistantReply } from "@t3tools/shared/noReply";
+import { presentAssistantReply, presentCodeViewAssistantReply } from "@t3tools/shared/noReply";
 import { MessageId, TurnItemId } from "@t3tools/contracts";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import { agentWorkingDirectories } from "@t3tools/client-runtime/workspace-basename-lookup";
@@ -48,9 +48,10 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     row.projectedItem?.item.id,
   );
   const text = liveText ?? row.message.text;
-  const presented = presentAssistantReply(text, {
-    streaming: Boolean(row.message.streaming),
-  });
+  const presented = ctx.promachos
+    ? presentAssistantReply(text, { streaming: Boolean(row.message.streaming) })
+    : presentCodeViewAssistantReply(text, { streaming: Boolean(row.message.streaming) });
+  if (presented.kind === "hidden") return null;
   const isNoReplyNote = presented.kind === "noReplyNote";
   const displayText = presented.kind === "text" ? presented.text : "";
   const effectiveMessage =
@@ -243,9 +244,12 @@ export function AssistantMetaTimelineRow({
 }: {
   row: Extract<TimelineRow, { kind: "assistant-meta" }>;
 }) {
-  const presented = presentAssistantReply(row.message.text, {
-    streaming: Boolean(row.message.streaming),
-  });
+  const ctx = use(TimelineRowCtx);
+  const presented = ctx.promachos
+    ? presentAssistantReply(row.message.text, { streaming: Boolean(row.message.streaming) })
+    : presentCodeViewAssistantReply(row.message.text, {
+        streaming: Boolean(row.message.streaming),
+      });
   const displayText = presented.kind === "text" ? presented.text : "";
   const effectiveMessage =
     displayText === row.message.text ? row.message : { ...row.message, text: displayText };

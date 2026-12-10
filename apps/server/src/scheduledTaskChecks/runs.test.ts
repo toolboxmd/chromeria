@@ -413,11 +413,21 @@ it.effect(
         completedAt: "2026-11-23T08:01:00.000Z",
         replies: ["[[no-reply]]\nNightly report posted.\n[[no-reply]]"],
       });
+      yield* insertSend({
+        messageId: `scheduled-task-message:${taskId}:4:scheduled`,
+        threadId: "thread:open",
+        task: taskId,
+        status: "completed",
+        requestedAt: "2026-11-24T08:00:00.000Z",
+        completedAt: "2026-11-24T08:01:00.000Z",
+        replies: [`[[no-reply]]${"\n".repeat(1_050)}Build failed.`],
+      });
 
       const result = yield* listTaskRuns(taskId);
       assert.deepStrictEqual(
         result.runs.map((entry) => [entry.id, entry.summary]),
         [
+          [`scheduled-task-message:${taskId}:4:scheduled`, "Build failed."],
           [`scheduled-task-message:${taskId}:3:scheduled`, "Nightly report posted."],
           [`scheduled-task-message:${taskId}:2:scheduled`, "Found 2 regressions."],
           [`scheduled-task-message:${taskId}:1:scheduled`, null],

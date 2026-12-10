@@ -7,7 +7,9 @@ export const NO_REPLY_MARKER = "[[no-reply]]";
 /** ASCII whitespace shared with SQLite `trim(x, char(32, 9, 10, 13, 12, 11))`. */
 const ASCII_WS_LEAD = /^[ \t\n\r\f\v]+/;
 const ASCII_WS_TRIM = /^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g;
-const FENCE_OPEN = /^[ \t]{0,3}(`{3,}|~{3,})/;
+const FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})/;
+const ATX_HEADING = /^[ ]{0,3}#{1,6}(?:[ \t]|$)/;
+const THEMATIC_BREAK = /^[ ]{0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})$/;
 
 export interface PresentAssistantReplyOptions {
   readonly streaming?: boolean | undefined;
@@ -54,24 +56,33 @@ function splitLineSpans(text: string): ReadonlyArray<LineSpan> {
   return spans;
 }
 
-function isLineInsideOpenFence(
+function indentColumns(line: string): number {
+  let cols = 0;
+  for (let index = 0; index < line.length; index += 1) {
+    const code = line.charCodeAt(index);
+    if (code === 32 /* space */) {
+      cols += 1;
+    } else if (code === 9 /* \t */) {
+      cols += 4 - (cols % 4);
+    } else {
+      break;
+    }
+  }
+  return cols;
+}
+
+function isLineInCodeBlockFlags(
   lines: ReadonlyArray<LineSpan>,
   text: string,
-  targetIndex: number,
-): boolean {
+): ReadonlyArray<boolean> {
+  const inCode: boolean[] = new Array<boolean>(lines.length).fill(false);
   let fence: { readonly char: string; readonly length: number } | null = null;
-  for (let index = 0; index < targetIndex; index += 1) {
+  let canStartIndentedCode = true;
+  let inIndentedCode = false;
+
+  for (let index = 0; index < lines.length; index += 1) {
     const line = text.slice(lines[index]!.start, lines[index]!.end);
-    if (fence === null) {
-      const match = FENCE_OPEN.exec(line);
-      if (match !== null) {
-        const marker = match[1]!;
-        const rest = line.slice(match[0].length);
-        if (marker[0] !== "`" || !rest.includes("`")) {
-          fence = { char: marker[0]!, length: marker.length };
-        }
-      }
-    } else {
+    if (fence !== null) {
       const closeMatch = FENCE_OPEN.exec(line);
       if (
         closeMatch !== null &&
@@ -80,10 +91,62 @@ function isLineInsideOpenFence(
         trimAsciiWhitespace(line.slice(closeMatch[0].length)) === ""
       ) {
         fence = null;
+        canStartIndentedCode = true;
+      } else {
+        inCode[index] = true;
+      }
+      continue;
+    }
+
+    if (trimAsciiWhitespace(line) === "") {
+      canStartIndentedCode = true;
+      continue;
+    }
+
+    if (indentColumns(line) >= 4 && (canStartIndentedCode || inIndentedCode)) {
+      inIndentedCode = true;
+      inCode[index] = true;
+      canStartIndentedCode = false;
+      continue;
+    }
+
+    inIndentedCode = false;
+    const openMatch = FENCE_OPEN.exec(line);
+    if (openMatch !== null) {
+      const marker = openMatch[1]!;
+      const rest = line.slice(openMatch[0].length);
+      if (marker[0] !== "`" || !rest.includes("`")) {
+        fence = { char: marker[0]!, length: marker.length };
+        canStartIndentedCode = false;
+        continue;
       }
     }
+
+    canStartIndentedCode = ATX_HEADING.test(line) || THEMATIC_BREAK.test(line);
   }
-  return fence !== null;
+  return inCode;
+}
+
+/**
+ * Classifies an assistant reply for Code view, copy, and in-thread find:
+ * hides streaming marker prefixes until they diverge or complete, renders exact
+ * markers as `noReplyNote`, and leaves all other text unmodified (no stripping).
+ */
+export function presentCodeViewAssistantReply(
+  text: string,
+  options: { readonly streaming?: boolean | undefined } = {},
+): AssistantReplyPresentation {
+  if (options.streaming) {
+    const leadTrimmed = text.replace(ASCII_WS_LEAD, "");
+    if (NO_REPLY_MARKER.startsWith(leadTrimmed)) {
+      return { kind: "hidden" };
+    }
+    return { kind: "text", text };
+  }
+  if (isExactNoReplyMarker(text)) {
+    return { kind: "noReplyNote" };
+  }
+  return { kind: "text", text };
 }
 
 /**
@@ -125,12 +188,15 @@ export function presentAssistantReply(
     return { kind: "text", text };
   }
 
+  const inCode = isLineInCodeBlockFlags(lines, text);
   const stripFirst =
+    !inCode[firstNonBlank] &&
     trimAsciiWhitespace(text.slice(lines[firstNonBlank]!.start, lines[firstNonBlank]!.end)) ===
-    NO_REPLY_MARKER;
+      NO_REPLY_MARKER;
   const stripLast =
+    !inCode[lastNonBlank] &&
     trimAsciiWhitespace(text.slice(lines[lastNonBlank]!.start, lines[lastNonBlank]!.end)) ===
-      NO_REPLY_MARKER && !isLineInsideOpenFence(lines, text, lastNonBlank);
+      NO_REPLY_MARKER;
 
   if (!stripFirst && !stripLast) {
     return { kind: "text", text };
@@ -158,8 +224,9 @@ export function presentAssistantReply(
     }
   }
 
+  // Only an exact single marker hides or becomes `noReplyNote`; two marker lines stay text.
   if (keepStart > keepEnd) {
-    return canHide ? { kind: "hidden" } : { kind: "noReplyNote" };
+    return { kind: "text", text };
   }
 
   return {
@@ -189,9 +256,15 @@ export interface AssistantReplyRunFacts {
   readonly runHasFailedSendToUser: boolean;
 }
 
+export interface AssistantReplyHistoryGap {
+  readonly seamItemId: string;
+  readonly ordinal: number;
+}
+
 export interface AssistantReplyRunFactEntry {
   readonly runId: string | null;
   readonly itemId?: string | undefined;
+  readonly ordinal?: number | undefined;
   readonly isUserCreatedMessage?: boolean | undefined;
   readonly isTurnStart?: boolean | undefined;
   readonly isFailedSendToUser?: boolean | undefined;
@@ -200,23 +273,21 @@ export interface AssistantReplyRunFactEntry {
 
 /**
  * Derives per-run facts needed by `presentAssistantReply` from ordered timeline/feed entries.
- * When earlier history or a mid-thread gap precedes a run without its `turn_start` item on the
- * page, `runHasUser` stays `undefined` (unknown) unless a user-created message is visible in it.
+ * Any run clipped by `hasMoreHistory`, containing or directly adjacent to a history gap, or
+ * carrying a deferred fold stays `runHasUser: undefined` unless a user message is visible in it.
  */
 export function deriveAssistantReplyRunFacts(
   entries: ReadonlyArray<AssistantReplyRunFactEntry>,
   options?: {
     readonly hasMoreHistory?: boolean | undefined;
-    readonly historyGapSeamItemIds?: ReadonlySet<string> | undefined;
+    readonly historyGaps?: ReadonlyArray<AssistantReplyHistoryGap> | undefined;
   },
 ): ReadonlyMap<string, AssistantReplyRunFacts> {
   const seenRuns = new Set<string>();
   const runsWithUser = new Set<string>();
-  const runsWithTurnStart = new Set<string>();
   const runsWithFailedSendToUser = new Set<string>();
-  const runsAfterGap = new Set<string>();
-  const deferredFoldRuns = new Set<string>();
-  const gapSeams = options?.historyGapSeamItemIds;
+  const incompleteRuns = new Set<string>();
+  const firstEntryOfRun = new Map<string, AssistantReplyRunFactEntry>();
 
   let earliestRunId: string | null = null;
   for (const entry of entries) {
@@ -224,12 +295,59 @@ export function deriveAssistantReplyRunFacts(
     if (runId === null) continue;
     if (earliestRunId === null) earliestRunId = runId;
     seenRuns.add(runId);
+    if (!firstEntryOfRun.has(runId)) firstEntryOfRun.set(runId, entry);
     if (entry.isUserCreatedMessage) runsWithUser.add(runId);
-    if (entry.isTurnStart) runsWithTurnStart.add(runId);
     if (entry.isFailedSendToUser) runsWithFailedSendToUser.add(runId);
-    if (entry.isDeferredFold) deferredFoldRuns.add(runId);
-    if (entry.itemId !== undefined && gapSeams?.has(entry.itemId)) {
-      runsAfterGap.add(runId);
+    if (entry.isDeferredFold) incompleteRuns.add(runId);
+  }
+
+  if (options?.hasMoreHistory === true && earliestRunId !== null) {
+    if (firstEntryOfRun.get(earliestRunId)?.isTurnStart !== true) {
+      incompleteRuns.add(earliestRunId);
+    }
+  }
+
+  if (options?.historyGaps && options.historyGaps.length > 0) {
+    for (const gap of options.historyGaps) {
+      let gapIndex = entries.findIndex(
+        (entry) => entry.itemId !== undefined && entry.itemId === gap.seamItemId,
+      );
+      if (gapIndex === -1) {
+        gapIndex = entries.findIndex(
+          (entry) => entry.ordinal !== undefined && entry.ordinal >= gap.ordinal,
+        );
+      }
+      if (gapIndex === -1) gapIndex = entries.length;
+
+      const runsBeforeGap = new Set<string>();
+      let lastRunBeforeGap: string | null = null;
+      for (let i = 0; i < gapIndex; i += 1) {
+        const runId = entries[i]!.runId;
+        if (runId !== null) {
+          runsBeforeGap.add(runId);
+          lastRunBeforeGap = runId;
+        }
+      }
+      if (lastRunBeforeGap !== null) {
+        incompleteRuns.add(lastRunBeforeGap);
+      }
+
+      let firstRunAfterGap: string | null = null;
+      for (let i = gapIndex; i < entries.length; i += 1) {
+        const runId = entries[i]!.runId;
+        if (runId === null) continue;
+        if (firstRunAfterGap === null) firstRunAfterGap = runId;
+        if (runsBeforeGap.has(runId)) {
+          incompleteRuns.add(runId);
+        }
+      }
+      if (
+        firstRunAfterGap !== null &&
+        !runsBeforeGap.has(firstRunAfterGap) &&
+        firstEntryOfRun.get(firstRunAfterGap)?.isTurnStart !== true
+      ) {
+        incompleteRuns.add(firstRunAfterGap);
+      }
     }
   }
 
@@ -237,10 +355,7 @@ export function deriveAssistantReplyRunFacts(
   for (const runId of seenRuns) {
     const runHasUser = runsWithUser.has(runId)
       ? true
-      : deferredFoldRuns.has(runId) ||
-          ((options?.hasMoreHistory === true && runId === earliestRunId) || runsAfterGap.has(runId)
-            ? !runsWithTurnStart.has(runId)
-            : false)
+      : incompleteRuns.has(runId)
         ? undefined
         : false;
     facts.set(runId, {
