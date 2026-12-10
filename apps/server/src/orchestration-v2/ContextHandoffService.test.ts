@@ -696,6 +696,13 @@ it.effect(
                   freshContextOrdinal: NonNegativeInt.make(3),
                 },
                 {
+                  id: "e-ord-null",
+                  speaker: "user" as const,
+                  text: "OUTAGE_UNKNOWN_BOUNDARY_SECRET",
+                  timestamp: startedAt,
+                  freshContextOrdinal: null,
+                },
+                {
                   id: "e-ord-4",
                   speaker: "user" as const,
                   text: "ORDINAL_4_POST_CLEAR_FACT",
@@ -821,6 +828,7 @@ it.effect(
         assert.include(selectedMessages[0]!.text, "ORDINAL_4_POST_CLEAR_FACT");
         assert.include(selectedMessages[0]!.text, "Voice chat");
         assert.notInclude(selectedMessages[0]!.text, "ORDINAL_3_PRE_CLEAR_SECRET");
+        assert.notInclude(selectedMessages[0]!.text, "OUTAGE_UNKNOWN_BOUNDARY_SECRET");
         assert.notInclude(selectedMessages[0]!.text, "PRE_CLEAR_TITLE_SECRET_MARKER");
         assert.notInclude(selectedMessages[0]!.text, "PRE_ONLY_SECRET_OMITTED");
       }).pipe(Effect.provide(layerWithVoice));

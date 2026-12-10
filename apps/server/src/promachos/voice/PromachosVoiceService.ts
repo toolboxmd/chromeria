@@ -1127,14 +1127,22 @@ const make = Effect.gen(function* () {
         let callEnding = false;
         let unexpectedResumeAttempted = false;
 
+        type SpeakerBufferPosition =
+          | { readonly state: "empty" }
+          | {
+              readonly state: "known";
+              readonly ordinal: number;
+              readonly freshContextBoundary: number;
+            }
+          | { readonly state: "unknown" };
+
         const entries: PromachosVoiceTranscriptEntry[] = [];
-        const unresolvedEntryIds = new Set<string>();
         const speakerBuffers: Record<
           "user" | "assistant",
-          { text: string; ordinal: number | null; freshContextBoundary: number | null }
+          { text: string; position: SpeakerBufferPosition }
         > = {
-          user: { text: "", ordinal: null, freshContextBoundary: null },
-          assistant: { text: "", ordinal: null, freshContextBoundary: null },
+          user: { text: "", position: { state: "empty" } },
+          assistant: { text: "", position: { state: "empty" } },
         };
 
         const finalizedRef = yield* Ref.make(false);
@@ -1165,62 +1173,29 @@ const make = Effect.gen(function* () {
         >();
         const cancelledToolIds = new Set<string>();
 
-        const resolveUnresolvedEntriesWithPosition = (
-          position: PromachosVoiceStore.PromachosVoiceThreadContextPosition,
-        ) => {
-          if (unresolvedEntryIds.size === 0) return;
-          const resolvedOrdinal = NonNegativeInt.make(position.startedOrdinal);
-          for (let i = 0; i < entries.length; i += 1) {
-            const entry = entries[i]!;
-            if (unresolvedEntryIds.has(entry.id)) {
-              entries[i] = {
-                ...entry,
-                freshContextOrdinal: resolvedOrdinal,
-              };
+        const computeCallAfterRunOrdinal = (): number => {
+          let maxOrdinal = Math.max(initialAfterRunOrdinal, lastSpeechAfterRunOrdinal);
+          for (const entry of entries) {
+            if (
+              typeof entry.freshContextOrdinal === "number" &&
+              entry.freshContextOrdinal > maxOrdinal
+            ) {
+              maxOrdinal = entry.freshContextOrdinal;
             }
           }
-          if (position.startedOrdinal > lastSpeechAfterRunOrdinal) {
-            lastSpeechAfterRunOrdinal = position.startedOrdinal;
-          }
-          unresolvedEntryIds.clear();
+          return maxOrdinal;
         };
-
-        const ensureUnresolvedEntriesResolved = Effect.fnUntraced(
-          function* (): Effect.fn.Return<boolean> {
-            if (unresolvedEntryIds.size === 0) return true;
-            const positionResult = yield* readThreadContextPosition();
-            if (positionResult._tag === "Failure") {
-              yield* Effect.logWarning(
-                "Failed to resolve thread context position for deferred Promachos voice transcript entries.",
-                {
-                  callId: binding.callId,
-                  threadId: binding.threadId,
-                  cause: positionResult.failure,
-                },
-              );
-              return false;
-            }
-            resolveUnresolvedEntriesWithPosition(positionResult.success);
-            return true;
-          },
-        );
 
         const checkpoint = Effect.fnUntraced(function* (
           includeRunOrdinal = false,
         ): Effect.fn.Return<boolean> {
-          if (unresolvedEntryIds.size > 0) {
-            const resolved = yield* ensureUnresolvedEntriesResolved();
-            if (!resolved) {
-              return false;
-            }
-          }
           const writeOnce = () =>
             store.checkpointEntries({
               callId: binding.callId,
               entries,
               voice: currentVoice,
               language: currentLanguage,
-              ...(includeRunOrdinal ? { afterRunOrdinal: lastSpeechAfterRunOrdinal } : {}),
+              ...(includeRunOrdinal ? { afterRunOrdinal: computeCallAfterRunOrdinal() } : {}),
             });
           const result = yield* writeOnce().pipe(
             Effect.catch(() => writeOnce()),
@@ -1237,80 +1212,73 @@ const make = Effect.gen(function* () {
           return true;
         });
 
-        const flushSpeakerBuffer = Effect.fnUntraced(function* (
-          speaker: "user" | "assistant",
-          explicitOrdinal?: number,
-        ) {
+        const flushSpeakerBuffer = Effect.fnUntraced(function* (speaker: "user" | "assistant") {
           const buffer = speakerBuffers[speaker];
           const text = buffer.text.trim();
-          const bufferedOrdinal = buffer.ordinal;
+          const bufferedPosition = buffer.position;
           buffer.text = "";
-          buffer.ordinal = null;
-          buffer.freshContextBoundary = null;
+          buffer.position = { state: "empty" };
           if (text.length === 0) return;
           const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
-          let entryOrdinal: number | null = explicitOrdinal ?? bufferedOrdinal;
-          if (entryOrdinal === null) {
-            const positionResult = yield* readThreadContextPosition();
-            if (positionResult._tag === "Success") {
-              entryOrdinal = positionResult.success.startedOrdinal;
-              resolveUnresolvedEntriesWithPosition(positionResult.success);
-            }
-          }
           entrySeq += 1;
           const entryId = `${binding.callId}:e${entrySeq}`;
-          if (entryOrdinal === null) {
-            // Never coerce a failed context-position lookup to 0 and never falsely acknowledge
-            // final: true; keep the entry in memory so it resolves once storage recovers.
+
+          if (bufferedPosition.state === "known") {
+            const entryOrdinal = bufferedPosition.ordinal;
+            if (entryOrdinal > lastSpeechAfterRunOrdinal) {
+              lastSpeechAfterRunOrdinal = entryOrdinal;
+            }
             entries.push({
               id: entryId,
               speaker,
               text,
               timestamp: nowIso,
+              freshContextOrdinal: NonNegativeInt.make(entryOrdinal),
             });
-            unresolvedEntryIds.add(entryId);
-            yield* sendFrame({
-              type: "error",
-              code: "transcript_persistence_failed",
-              message:
-                "Could not resolve thread context position for voice transcript utterance; will retry on the next update or call end.",
-              fatal: false,
-            });
+            // Checkpoint utterance + current started run ordinal BEFORE acknowledging final: true
+            // so any acknowledged utterance (and its post-clear boundary ordinal) survives crashes.
+            // If checkpointing fails even after retry, keep the entry in memory for later flush and
+            // emit a non-fatal persistence warning instead of falsely acknowledging final: true.
+            const persisted = yield* checkpoint(true);
+            if (persisted) {
+              yield* sendFrame({
+                type: "transcript",
+                speaker,
+                text,
+                final: true,
+                entryId,
+                timestamp: nowIso,
+              });
+            } else {
+              yield* sendFrame({
+                type: "error",
+                code: "transcript_persistence_failed",
+                message:
+                  "Could not persist voice transcript utterance; will retry on the next update or call end.",
+                fatal: false,
+              });
+            }
             return;
           }
-          if (entryOrdinal > lastSpeechAfterRunOrdinal) {
-            lastSpeechAfterRunOrdinal = entryOrdinal;
-          }
+
+          // Position lookup failed: persist with freshContextOrdinal: null so it stays in the
+          // receipt, includes when minOrdinal === 0, and fails closed across /clear (minOrdinal > 0).
+          // Emit transcript_persistence_failed instead of acknowledging final: true.
           entries.push({
             id: entryId,
             speaker,
             text,
             timestamp: nowIso,
-            freshContextOrdinal: NonNegativeInt.make(entryOrdinal),
+            freshContextOrdinal: null,
           });
-          // Checkpoint utterance + current started run ordinal BEFORE acknowledging final: true
-          // so any acknowledged utterance (and its post-clear boundary ordinal) survives crashes.
-          // If checkpointing fails even after retry, keep the entry in memory for later flush and
-          // emit a non-fatal persistence warning instead of falsely acknowledging final: true.
-          const persisted = yield* checkpoint(true);
-          if (persisted) {
-            yield* sendFrame({
-              type: "transcript",
-              speaker,
-              text,
-              final: true,
-              entryId,
-              timestamp: nowIso,
-            });
-          } else {
-            yield* sendFrame({
-              type: "error",
-              code: "transcript_persistence_failed",
-              message:
-                "Could not persist voice transcript utterance; will retry on the next update or call end.",
-              fatal: false,
-            });
-          }
+          yield* checkpoint(true);
+          yield* sendFrame({
+            type: "error",
+            code: "transcript_persistence_failed",
+            message:
+              "Could not resolve thread context position for voice transcript utterance; saved to transcript without context boundary confirmation.",
+            fatal: false,
+          });
         });
 
         const appendSpeakerChunk = Effect.fnUntraced(function* (
@@ -1332,10 +1300,13 @@ const make = Effect.gen(function* () {
             );
             // Never coerce a failed context-position read to 0 and never merge an unknown-position
             // chunk into a buffer whose context position is already known.
-            if (buffer.text.trim().length > 0 && buffer.freshContextBoundary !== null) {
-              yield* flushSpeakerBuffer(speaker, buffer.ordinal ?? buffer.freshContextBoundary);
+            if (buffer.text.trim().length > 0 && buffer.position.state === "known") {
+              yield* flushSpeakerBuffer(speaker);
             }
             buffer.text += text;
+            if (buffer.position.state === "empty" && buffer.text.trim().length > 0) {
+              buffer.position = { state: "unknown" };
+            }
             if (emitPartial) {
               const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
               yield* sendFrame({
@@ -1350,23 +1321,27 @@ const make = Effect.gen(function* () {
           }
 
           const position = positionResult.success;
-          resolveUnresolvedEntriesWithPosition(position);
 
-          // Split ONLY when a manual /clear boundary advanced while non-whitespace text was
-          // buffered (never on ordinary freshContext: false runs).
+          // Always split when transitioning from an unknown-position buffer to a known-position
+          // chunk, OR when a manual /clear boundary advanced while known-position text was
+          // buffered (never split on ordinary freshContext: false runs).
           if (
             buffer.text.trim().length > 0 &&
-            buffer.freshContextBoundary !== null &&
-            position.freshContextBoundaryOrdinal > buffer.freshContextBoundary
+            (buffer.position.state === "unknown" ||
+              (buffer.position.state === "known" &&
+                position.freshContextBoundaryOrdinal > buffer.position.freshContextBoundary))
           ) {
-            yield* flushSpeakerBuffer(speaker, buffer.ordinal ?? buffer.freshContextBoundary);
+            yield* flushSpeakerBuffer(speaker);
           }
           buffer.text += text;
-          // Only latch ordinal & boundary once non-whitespace text enters the buffer so a
+          // Only latch ordinal & boundary once non-whitespace text enters an empty buffer so a
           // leading whitespace-only partial never pins post-clear speech to a pre-clear ordinal.
-          if (buffer.ordinal === null && buffer.text.trim().length > 0) {
-            buffer.ordinal = position.startedOrdinal;
-            buffer.freshContextBoundary = position.freshContextBoundaryOrdinal;
+          if (buffer.position.state === "empty" && buffer.text.trim().length > 0) {
+            buffer.position = {
+              state: "known",
+              ordinal: position.startedOrdinal,
+              freshContextBoundary: position.freshContextBoundaryOrdinal,
+            };
           }
           if (emitPartial) {
             const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
@@ -1932,7 +1907,6 @@ const make = Effect.gen(function* () {
 
           yield* flushSpeakerBuffer("user");
           yield* flushSpeakerBuffer("assistant");
-          yield* ensureUnresolvedEntriesResolved();
 
           yield* sendFrame({ type: "playback_flush", reason: "ended" });
 
@@ -1948,7 +1922,7 @@ const make = Effect.gen(function* () {
           const endedAtMs = yield* Clock.currentTimeMillis;
           const endedAt = formatIsoFromMs(endedAtMs);
           const durationSeconds = Math.max(0, Math.round((endedAtMs - startedAtMs) / 1000));
-          const afterRunOrdinal = lastSpeechAfterRunOrdinal;
+          const afterRunOrdinal = computeCallAfterRunOrdinal();
 
           // Do not generate a title or emit a 0s chat receipt when the call never became ready
           // and captured zero transcript entries.

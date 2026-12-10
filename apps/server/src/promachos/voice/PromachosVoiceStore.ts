@@ -248,9 +248,15 @@ export function filterVoiceCallEntriesForContextBoundary(input: {
   if (input.minOrdinal <= 0) {
     return { title: input.title, entries: input.entries, excludedAny: false };
   }
-  const eligible = input.entries.filter(
-    (entry) => (entry.freshContextOrdinal ?? input.afterRunOrdinal) >= input.minOrdinal,
-  );
+  const eligible = input.entries.filter((entry) => {
+    // Entries captured during a context-position lookup outage carry explicit null and
+    // must fail closed across any manual /clear boundary (never falling back to call ordinal).
+    if (entry.freshContextOrdinal === null) {
+      return false;
+    }
+    const effectiveOrdinal = entry.freshContextOrdinal ?? input.afterRunOrdinal;
+    return effectiveOrdinal >= input.minOrdinal;
+  });
   const excludedAny = eligible.length < input.entries.length;
   return {
     title: excludedAny ? NEUTRAL_VOICE_CALL_CONTEXT_TITLE : input.title,

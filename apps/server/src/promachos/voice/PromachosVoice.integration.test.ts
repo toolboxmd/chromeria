@@ -4294,10 +4294,10 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         assert.include(busyOnceProviderCtx.entries[0]!.text, "POST_CLEAR_FINAL_FACT");
         assert.notInclude(busyOnceProviderCtx.entries[0]!.text, "PENDING_BEFORE_CLEAR");
 
-        // 9. Round 8 #1b: when SQLITE_BUSY persists across the entire post-clear final chunk,
-        // the server isolates PENDING_BEFORE_CLEAR at ordinal 0, emits transcript_persistence_failed
-        // instead of a bogus final: true for POST_CLEAR_RECOVERED_FACT, and resolves the post-clear
-        // fact once storage recovers before/at finalization.
+        // 9. Round 9 fail-closed contract: sustained SQLITE_BUSY across the post-clear final chunk
+        // isolates PENDING_BEFORE_CLEAR_SUSTAINED at ordinal 0, records the outage entry as
+        // freshContextOrdinal: null with transcript_persistence_failed (no final: true), and
+        // excludes it across /clear (minOrdinal > 0) while keeping both entries in the receipt.
         let failPositionGate = false;
         const hBusySustained = yield* makeHarness({
           wrapVoiceStore: (base) => ({
@@ -4385,7 +4385,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         failPositionGate = true;
         yield* connBusySustained.sendJson({
           serverContent: {
-            inputTranscription: { text: "POST_CLEAR_RECOVERED_FACT", finished: true },
+            inputTranscription: { text: "OUTAGE_UNCERTAIN_FACT", finished: true },
           },
         });
         const seenFramesDuringBusy: Array<Record<string, unknown>> = [];
@@ -4402,7 +4402,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
               frame.type === "transcript" &&
               frame.final === true &&
               typeof frame.text === "string" &&
-              frame.text.includes("POST_CLEAR_RECOVERED_FACT"),
+              frame.text.includes("OUTAGE_UNCERTAIN_FACT"),
           ),
         );
 
@@ -4419,7 +4419,9 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         );
         assert.equal(busySustainedTranscript.entries.length, 2);
         assert.equal(busySustainedTranscript.entries[0]!.text, "PENDING_BEFORE_CLEAR_SUSTAINED");
-        assert.equal(busySustainedTranscript.entries[1]!.text, "POST_CLEAR_RECOVERED_FACT");
+        assert.equal(busySustainedTranscript.entries[0]!.freshContextOrdinal, 0);
+        assert.equal(busySustainedTranscript.entries[1]!.text, "OUTAGE_UNCERTAIN_FACT");
+        assert.isNull(busySustainedTranscript.entries[1]!.freshContextOrdinal);
 
         const busySustainedProviderCtx = yield* PromachosVoiceStore.forProvider(
           Option.some(hBusySustained.voiceStore),
@@ -4429,13 +4431,8 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
             nativeThreadId: "native-after-busy-sustained",
           },
         );
-        assert.deepEqual(busySustainedProviderCtx.callIds, [startBusySustained.callId]);
-        assert.include(busySustainedProviderCtx.entries[0]!.text, 'Voice call "Voice chat"');
-        assert.include(busySustainedProviderCtx.entries[0]!.text, "POST_CLEAR_RECOVERED_FACT");
-        assert.notInclude(
-          busySustainedProviderCtx.entries[0]!.text,
-          "PENDING_BEFORE_CLEAR_SUSTAINED",
-        );
+        assert.deepEqual(busySustainedProviderCtx.callIds, []);
+        assert.deepEqual(busySustainedProviderCtx.entries, []);
 
         // 10. Round 8 #2: concurrent manual /clear interleaving during the first meaningful
         // partial's atomic context-position lookup can never latch an impossible (0, 1) pair:
@@ -4678,6 +4675,392 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
           "POST_CLEAR_AFTER_SNAPSHOT_FACT",
         );
         assert.notInclude(interleaveAfterProviderCtx.entries[0]!.text, "PRE_CLEAR_SNAPSHOT_PREFIX");
+
+        // 11. Round 9 #1: pre-clear speech during a getThreadContextPosition outage (completed and
+        // partial) emits transcript_persistence_failed (no final: true), never merges or promotes
+        // across /clear on recovery, stays excluded from post-clear forProvider, and stays in receipt.
+        let failPreClearOutage = false;
+        const hPreClearOutage = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            getThreadContextPosition: (tid, maxOrdinal) => {
+              if (failPreClearOutage) {
+                return Effect.fail(
+                  new PromachosVoiceStore.PromachosVoiceStoreError({
+                    operation: "getThreadContextPosition",
+                    cause: new Error("SQLITE_BUSY: pre-clear position outage"),
+                  }),
+                );
+              }
+              return base.getThreadContextPosition(tid, maxOrdinal);
+            },
+          }),
+        });
+        const sPreClearOutage = yield* hPreClearOutage.issueAuthSession(
+          AuthStandardClientScopes,
+          "pre-clear-outage",
+        );
+        const threadPreClearOutage = ThreadId.make("thread-pre-clear-outage");
+        yield* hPreClearOutage.createThread({
+          threadId: threadPreClearOutage,
+          prismRole: "promachos",
+        });
+        const startPreClearOutage = yield* hPreClearOutage.voice.startVoiceCall(sPreClearOutage, {
+          threadId: threadPreClearOutage,
+        });
+        const clientPreClearOutage = yield* connectClientVoiceWs(
+          `${hPreClearOutage.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startPreClearOutage.token)}`,
+        );
+        const connPreClearOutage = yield* hPreClearOutage.fakeGemini.nextConnection;
+        yield* Deferred.await(connPreClearOutage.setupDeferred);
+        yield* takeMatchingFrame(
+          clientPreClearOutage.jsonFrames,
+          (frame) => frame.type === "ready",
+        );
+
+        failPreClearOutage = true;
+        yield* connPreClearOutage.sendJson({
+          serverContent: {
+            inputTranscription: { text: "PRE_CLEAR_OUTAGE_COMPLETED", finished: true },
+          },
+        });
+        const completedOutageFrames: Array<Record<string, unknown>> = [];
+        for (;;) {
+          const frame = yield* Queue.take(clientPreClearOutage.jsonFrames);
+          completedOutageFrames.push(frame);
+          if (frame.type === "error" && frame.code === "transcript_persistence_failed") {
+            break;
+          }
+        }
+        assert.isFalse(
+          completedOutageFrames.some(
+            (frame) =>
+              frame.type === "transcript" &&
+              frame.final === true &&
+              typeof frame.text === "string" &&
+              frame.text.includes("PRE_CLEAR_OUTAGE_COMPLETED"),
+          ),
+        );
+
+        yield* connPreClearOutage.sendJson({
+          serverContent: {
+            inputTranscription: { text: "PRE_CLEAR_OUTAGE_PARTIAL", finished: false },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientPreClearOutage.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === false,
+        );
+
+        const preClearOutageUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 20, 55, 0));
+        const preClearOutageRunId = RunId.make("run-pre-clear-outage-1");
+        yield* hPreClearOutage.eventSink.write({
+          events: [
+            {
+              id: yield* hPreClearOutage.ids.allocate.event({
+                threadId: threadPreClearOutage,
+                commandId: CommandId.make("pre-clear-outage:run1"),
+              }),
+              type: "run.created",
+              threadId: threadPreClearOutage,
+              runId: preClearOutageRunId,
+              occurredAt: preClearOutageUtc,
+              payload: {
+                id: preClearOutageRunId,
+                threadId: threadPreClearOutage,
+                ordinal: 1,
+                status: "completed",
+                userMessageId: MessageId.make("msg-pre-clear-outage-1"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.4",
+                },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ProviderThreadId.make("pt-pre-clear-outage-1"),
+                rootNodeId: NodeId.make("node-pre-clear-outage-1"),
+                activeAttemptId: null,
+                requestedAt: preClearOutageUtc,
+                startedAt: preClearOutageUtc,
+                completedAt: preClearOutageUtc,
+                checkpointId: null,
+                contextHandoffId: null,
+                freshContext: true,
+              },
+            },
+          ],
+        });
+
+        failPreClearOutage = false;
+        yield* connPreClearOutage.sendJson({
+          serverContent: {
+            inputTranscription: { text: "POST_CLEAR_KNOWN_AFTER_OUTAGE", finished: true },
+          },
+        });
+        const postOutageFrames: Array<Record<string, unknown>> = [];
+        for (;;) {
+          const frame = yield* Queue.take(clientPreClearOutage.jsonFrames);
+          postOutageFrames.push(frame);
+          if (
+            frame.type === "transcript" &&
+            frame.final === true &&
+            frame.text === "POST_CLEAR_KNOWN_AFTER_OUTAGE"
+          ) {
+            break;
+          }
+        }
+        assert.isTrue(
+          postOutageFrames.some(
+            (frame) => frame.type === "error" && frame.code === "transcript_persistence_failed",
+          ),
+        );
+        assert.isFalse(
+          postOutageFrames.some(
+            (frame) =>
+              frame.type === "transcript" &&
+              frame.final === true &&
+              typeof frame.text === "string" &&
+              frame.text.includes("PRE_CLEAR_OUTAGE_PARTIAL"),
+          ),
+        );
+
+        yield* clientPreClearOutage.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientPreClearOutage.closed);
+
+        const preClearOutageTranscript = yield* hPreClearOutage.voice.getVoiceCallTranscript(
+          sPreClearOutage,
+          {
+            threadId: threadPreClearOutage,
+            callId: startPreClearOutage.callId,
+          },
+        );
+        assert.equal(preClearOutageTranscript.entries.length, 3);
+        assert.equal(preClearOutageTranscript.entries[0]!.text, "PRE_CLEAR_OUTAGE_COMPLETED");
+        assert.isNull(preClearOutageTranscript.entries[0]!.freshContextOrdinal);
+        assert.equal(preClearOutageTranscript.entries[1]!.text, "PRE_CLEAR_OUTAGE_PARTIAL");
+        assert.isNull(preClearOutageTranscript.entries[1]!.freshContextOrdinal);
+        assert.equal(preClearOutageTranscript.entries[2]!.text, "POST_CLEAR_KNOWN_AFTER_OUTAGE");
+        assert.equal(preClearOutageTranscript.entries[2]!.freshContextOrdinal, 1);
+
+        const preClearOutageProviderCtx = yield* PromachosVoiceStore.forProvider(
+          Option.some(hPreClearOutage.voiceStore),
+          {
+            threadId: threadPreClearOutage,
+            providerThreadId: ProviderThreadId.make("pt-after-pre-clear-outage"),
+            nativeThreadId: "native-after-pre-clear-outage",
+          },
+        );
+        assert.deepEqual(preClearOutageProviderCtx.callIds, [startPreClearOutage.callId]);
+        assert.include(preClearOutageProviderCtx.entries[0]!.text, 'Voice call "Voice chat"');
+        assert.include(preClearOutageProviderCtx.entries[0]!.text, "POST_CLEAR_KNOWN_AFTER_OUTAGE");
+        assert.notInclude(preClearOutageProviderCtx.entries[0]!.text, "PRE_CLEAR_OUTAGE_COMPLETED");
+        assert.notInclude(preClearOutageProviderCtx.entries[0]!.text, "PRE_CLEAR_OUTAGE_PARTIAL");
+
+        // 12. Round 9 #2: known post-clear speech (freshContextOrdinal: 1) followed by a
+        // getThreadContextPosition outage lasting through hangup MUST still persist call
+        // freshContextOrdinal >= 1 so forProvider recovers/includes it after storage recovers.
+        let failHangupOutage = false;
+        const hHangupOutage = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            getThreadContextPosition: (tid, maxOrdinal) => {
+              if (failHangupOutage) {
+                return Effect.fail(
+                  new PromachosVoiceStore.PromachosVoiceStoreError({
+                    operation: "getThreadContextPosition",
+                    cause: new Error("SQLITE_BUSY: hangup position outage"),
+                  }),
+                );
+              }
+              return base.getThreadContextPosition(tid, maxOrdinal);
+            },
+          }),
+        });
+        const sHangupOutage = yield* hHangupOutage.issueAuthSession(
+          AuthStandardClientScopes,
+          "hangup-outage",
+        );
+        const threadHangupOutage = ThreadId.make("thread-hangup-outage");
+        yield* hHangupOutage.createThread({
+          threadId: threadHangupOutage,
+          prismRole: "promachos",
+        });
+        const startHangupOutage = yield* hHangupOutage.voice.startVoiceCall(sHangupOutage, {
+          threadId: threadHangupOutage,
+        });
+        const clientHangupOutage = yield* connectClientVoiceWs(
+          `${hHangupOutage.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startHangupOutage.token)}`,
+        );
+        const connHangupOutage = yield* hHangupOutage.fakeGemini.nextConnection;
+        yield* Deferred.await(connHangupOutage.setupDeferred);
+        yield* takeMatchingFrame(clientHangupOutage.jsonFrames, (frame) => frame.type === "ready");
+
+        const hangupClearUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 21, 0, 0));
+        const hangupClearRunId = RunId.make("run-hangup-outage-1");
+        yield* hHangupOutage.eventSink.write({
+          events: [
+            {
+              id: yield* hHangupOutage.ids.allocate.event({
+                threadId: threadHangupOutage,
+                commandId: CommandId.make("hangup-outage:run1"),
+              }),
+              type: "run.created",
+              threadId: threadHangupOutage,
+              runId: hangupClearRunId,
+              occurredAt: hangupClearUtc,
+              payload: {
+                id: hangupClearRunId,
+                threadId: threadHangupOutage,
+                ordinal: 1,
+                status: "completed",
+                userMessageId: MessageId.make("msg-hangup-outage-1"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.4",
+                },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ProviderThreadId.make("pt-hangup-outage-1"),
+                rootNodeId: NodeId.make("node-hangup-outage-1"),
+                activeAttemptId: null,
+                requestedAt: hangupClearUtc,
+                startedAt: hangupClearUtc,
+                completedAt: hangupClearUtc,
+                checkpointId: null,
+                contextHandoffId: null,
+                freshContext: true,
+              },
+            },
+          ],
+        });
+
+        yield* connHangupOutage.sendJson({
+          serverContent: {
+            inputTranscription: { text: "POST_CLEAR_SURVIVES_HANGUP_OUTAGE", finished: true },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientHangupOutage.jsonFrames,
+          (frame) =>
+            frame.type === "transcript" &&
+            frame.final === true &&
+            frame.text === "POST_CLEAR_SURVIVES_HANGUP_OUTAGE",
+        );
+
+        failHangupOutage = true;
+        yield* clientHangupOutage.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientHangupOutage.closed);
+        failHangupOutage = false;
+
+        const hangupOutageTranscript = yield* hHangupOutage.voice.getVoiceCallTranscript(
+          sHangupOutage,
+          {
+            threadId: threadHangupOutage,
+            callId: startHangupOutage.callId,
+          },
+        );
+        assert.isTrue((hangupOutageTranscript.freshContextOrdinal ?? 0) >= 1);
+        assert.equal(hangupOutageTranscript.entries.length, 1);
+        assert.equal(hangupOutageTranscript.entries[0]!.freshContextOrdinal, 1);
+
+        const hangupOutageProviderCtx = yield* PromachosVoiceStore.forProvider(
+          Option.some(hHangupOutage.voiceStore),
+          {
+            threadId: threadHangupOutage,
+            providerThreadId: ProviderThreadId.make("pt-after-hangup-outage"),
+            nativeThreadId: "native-after-hangup-outage",
+          },
+        );
+        assert.deepEqual(hangupOutageProviderCtx.callIds, [startHangupOutage.callId]);
+        assert.include(
+          hangupOutageProviderCtx.entries[0]!.text,
+          "POST_CLEAR_SURVIVES_HANGUP_OUTAGE",
+        );
+
+        // 13. Round 9 #3: outage speech (freshContextOrdinal: null) on a thread with NO manual
+        // /clear (minOrdinal === 0) MUST still be included in forProvider.
+        let failNoClearOutage = false;
+        const hNoClearOutage = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            getThreadContextPosition: (tid, maxOrdinal) => {
+              if (failNoClearOutage) {
+                return Effect.fail(
+                  new PromachosVoiceStore.PromachosVoiceStoreError({
+                    operation: "getThreadContextPosition",
+                    cause: new Error("SQLITE_BUSY: no-clear outage"),
+                  }),
+                );
+              }
+              return base.getThreadContextPosition(tid, maxOrdinal);
+            },
+          }),
+        });
+        const sNoClearOutage = yield* hNoClearOutage.issueAuthSession(
+          AuthStandardClientScopes,
+          "no-clear-outage",
+        );
+        const threadNoClearOutage = ThreadId.make("thread-no-clear-outage");
+        yield* hNoClearOutage.createThread({
+          threadId: threadNoClearOutage,
+          prismRole: "promachos",
+        });
+        const startNoClearOutage = yield* hNoClearOutage.voice.startVoiceCall(sNoClearOutage, {
+          threadId: threadNoClearOutage,
+        });
+        const clientNoClearOutage = yield* connectClientVoiceWs(
+          `${hNoClearOutage.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startNoClearOutage.token)}`,
+        );
+        const connNoClearOutage = yield* hNoClearOutage.fakeGemini.nextConnection;
+        yield* Deferred.await(connNoClearOutage.setupDeferred);
+        yield* takeMatchingFrame(clientNoClearOutage.jsonFrames, (frame) => frame.type === "ready");
+
+        failNoClearOutage = true;
+        yield* connNoClearOutage.sendJson({
+          serverContent: {
+            inputTranscription: { text: "OUTAGE_SPEECH_NO_CLEAR", finished: true },
+          },
+        });
+        const noClearOutageFrames: Array<Record<string, unknown>> = [];
+        for (;;) {
+          const frame = yield* Queue.take(clientNoClearOutage.jsonFrames);
+          noClearOutageFrames.push(frame);
+          if (frame.type === "error" && frame.code === "transcript_persistence_failed") {
+            break;
+          }
+        }
+        assert.isFalse(
+          noClearOutageFrames.some(
+            (frame) =>
+              frame.type === "transcript" &&
+              frame.final === true &&
+              typeof frame.text === "string" &&
+              frame.text.includes("OUTAGE_SPEECH_NO_CLEAR"),
+          ),
+        );
+        failNoClearOutage = false;
+        yield* clientNoClearOutage.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientNoClearOutage.closed);
+
+        const noClearOutageTranscript = yield* hNoClearOutage.voice.getVoiceCallTranscript(
+          sNoClearOutage,
+          {
+            threadId: threadNoClearOutage,
+            callId: startNoClearOutage.callId,
+          },
+        );
+        assert.equal(noClearOutageTranscript.entries.length, 1);
+        assert.equal(noClearOutageTranscript.entries[0]!.text, "OUTAGE_SPEECH_NO_CLEAR");
+        assert.isNull(noClearOutageTranscript.entries[0]!.freshContextOrdinal);
+
+        const noClearOutageProviderCtx = yield* PromachosVoiceStore.forProvider(
+          Option.some(hNoClearOutage.voiceStore),
+          {
+            threadId: threadNoClearOutage,
+            providerThreadId: ProviderThreadId.make("pt-after-no-clear-outage"),
+            nativeThreadId: "native-after-no-clear-outage",
+          },
+        );
+        assert.deepEqual(noClearOutageProviderCtx.callIds, [startNoClearOutage.callId]);
+        assert.include(noClearOutageProviderCtx.entries[0]!.text, "OUTAGE_SPEECH_NO_CLEAR");
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });
