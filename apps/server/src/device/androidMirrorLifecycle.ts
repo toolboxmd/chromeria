@@ -13,9 +13,9 @@ const SERVE_EMU_CLASSPATH_TOKEN =
   /^CLASSPATH=\/data\/local\/tmp\/serve-emu-scrcpy-([0-9a-fA-F]{1,16})\.jar$/;
 const SCID_TOKEN = /^scid=([0-9a-fA-F]{1,16})$/;
 const FORWARD_LINE = /^(\S+)\s+(tcp:\d+)\s+localabstract:scrcpy_([0-9a-fA-F]{1,16})$/;
-const HUB_PROCESS_MARKER = /(?:^|[\\/])expo-device-hub(?:[\\/]|$)/;
+const HUB_PROCESS_MARKER = /(?:^|[\\/])expo-device-hub(?:[\\/"]|$)/;
 const WINDOWS_LIST_PROCESSES_SCRIPT =
-  "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $(if ($_.Name -eq 'adb.exe' -or $_.Name -eq 'node.exe') { $_.CommandLine } else { $_.Name })\" }";
+  "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $(if ($_.Name -eq 'adb.exe' -or $_.CommandLine -like '*expo-device-hub*') { $_.CommandLine } else { $_.Name })\" }";
 
 // Inspects /proc directly so older and newer Android shells return full cmdlines without ps truncation,
 // and emits the serve-emu CLASSPATH from /proc/<pid>/environ so standalone scrcpy sessions are skipped.

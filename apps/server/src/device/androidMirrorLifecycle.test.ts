@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   DeviceHostId,
   DeviceId,
+  DeviceOperationError,
   EnvironmentId,
   LOCAL_DEVICE_HOST_ID,
   ProviderInstanceId,
@@ -581,7 +582,7 @@ describe("stopAndroidMirror", () => {
             1000,
             {
               ppid: 1,
-              cmd: '"C:\\Program Files\\nodejs\\node.exe" C:\\t3\\expo-device-hub\\dist\\server\\cli.mjs --port 4100',
+              cmd: '"C:\\Users\\alice\\AppData\\Local\\Programs\\Chromeria\\Chromeria.exe" C:\\t3\\expo-device-hub\\dist\\server\\cli.mjs --port 4100',
             },
           ],
           [
@@ -707,6 +708,13 @@ describe("stopAndroidMirror", () => {
         expect(deviceProcs.has(8204)).toBe(true);
         expect(commands.some((entry) => entry.command === "ps")).toBe(false);
         expect(commands.some((entry) => entry.command === "kill")).toBe(false);
+        expect(
+          commands.some(
+            (entry) =>
+              entry.command === "powershell.exe" &&
+              entry.args.some((arg) => arg.includes("*expo-device-hub*")),
+          ),
+        ).toBe(true);
 
         // Cold local hub (no ownerHubPort/ownerHubPid): still skips live non-hub parent (pwsh.exe PID 3000)
         // while stopping an orphan whose parent PID (778) is dead.
@@ -1654,12 +1662,26 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
           `${TV_SERIAL} tcp:27299 localabstract:scrcpy_1d08dd3d`,
         ]);
 
-        // Even if the forward also disappears externally before retry, the remembered scid still
-        // forces a device scan and stops the surviving com.genymobile.scrcpy.Server process.
+        // Even if the forward disappears and the device is reopened before closing again,
+        // the remembered scid stays preserved until verified clean so the second close stops 8888.
         mirrorState.forwards.length = 0;
         deviceShellFails = false;
-        const retried = yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID);
-        expect(retried).toEqual([
+        const reopenThread = ThreadId.make("thread-reopen-after-timeout");
+        yield* service.open(
+          {
+            threadId: reopenThread,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+        const secondClose = yield* service.close({
+          threadId: reopenThread,
+          hostId: LOCAL_DEVICE_HOST_ID,
+          deviceId: TV_SERIAL,
+        });
+        expect(secondClose.stoppedMirrors).toEqual([
           {
             hostId: LOCAL_DEVICE_HOST_ID,
             deviceId: TV_SERIAL,
@@ -1805,6 +1827,202 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         yield* Fiber.join(shotFiber);
         expect(mirrorState.hostProcesses.has(5950)).toBe(false);
         expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.has(9950)).toBe(false);
+        expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "re-scans when a screenshot finishes mid-close and isolates cleanup when an SSH host is replaced",
+    () =>
+      Effect.gen(function* () {
+        const minimalPng = new Uint8Array([
+          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+          0x44, 0xae, 0x42, 0x60, 0x82,
+        ]);
+
+        // Case 1: screenshot finishes during stopAndroidMirror's initial ps snapshot, spawning PID 84.
+        const shotStarted = yield* Deferred.make<void>();
+        const releaseShot = yield* Deferred.make<void>();
+        const shotSpawnedMirror = yield* Deferred.make<void>();
+        const firstPsHit = yield* Deferred.make<void>();
+        const allowPsReturn = yield* Deferred.make<void>();
+        let psCalls = 0;
+        const midClose = makeFakeAndroidHost({
+          hostProcesses: [],
+          deviceProcesses: [[TV_SERIAL, []]],
+          onScreenshot: Effect.gen(function* () {
+            yield* Deferred.succeed(shotStarted, undefined);
+            yield* Deferred.await(releaseShot);
+            midClose.mirrorState.hostProcesses.set(
+              84,
+              `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-84848484.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=84848484`,
+            );
+            yield* Deferred.succeed(shotSpawnedMirror, undefined);
+            return minimalPng;
+          }),
+        });
+        const wrappedMidReady: DeviceHost.DeviceHostReady = {
+          ...midClose.ready,
+          run: (command, args, options) => {
+            if (command === "ps" && psCalls === 0) {
+              psCalls++;
+              return Effect.gen(function* () {
+                const emptySnapshot = yield* midClose.ready.run(command, args, options);
+                yield* Deferred.succeed(firstPsHit, undefined);
+                yield* Deferred.await(allowPsReturn);
+                return emptySnapshot;
+              });
+            }
+            return midClose.ready.run(command, args, options);
+          },
+        };
+        const wrappedMidHost: DeviceHost.DeviceHost["Service"] = {
+          ...midClose.host,
+          ensureReady: () => Effect.succeed(wrappedMidReady),
+          ensureAgentReady: () => Effect.succeed({ ...wrappedMidReady, agentDevice: null }),
+          current: Effect.succeed(wrappedMidReady),
+        };
+        const settingsLayer = yield* makeSettingsLayer;
+        const midService = yield* DeviceService.makeWithHosts(
+          new Map([[wrappedMidHost.id, wrappedMidHost]]),
+        ).pipe(Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)));
+
+        const midThread = ThreadId.make("thread-mid-close-shot");
+        yield* midService.open(
+          {
+            threadId: midThread,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+        const midShotFiber = yield* Effect.forkChild(
+          midService.screenshot({ hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL }),
+        );
+        yield* Deferred.await(shotStarted);
+        const midCloseFiber = yield* Effect.forkChild(
+          midService.close({
+            threadId: midThread,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+          }),
+        );
+        yield* Deferred.await(firstPsHit);
+        // Complete the screenshot while close is paused after taking its empty ps snapshot.
+        yield* Deferred.succeed(releaseShot, undefined);
+        yield* Deferred.await(shotSpawnedMirror);
+        yield* Deferred.succeed(allowPsReturn, undefined);
+        const closedMid = yield* Fiber.join(midCloseFiber);
+        yield* Fiber.join(midShotFiber);
+        expect(midClose.mirrorState.hostProcesses.has(84)).toBe(false);
+        expect(closedMid.closedSessions).toHaveLength(1);
+        expect(yield* midService.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
+
+        // Case 2: an old SSH host's screenshot finishing after host replacement never touches the new host.
+        const sshHostId = DeviceHostId.make("ssh:screenshot-replaced");
+        const oldShotStarted = yield* Deferred.make<void>();
+        const releaseOldShot = yield* Deferred.make<void>();
+        const oldHost = makeFakeAndroidHost({
+          id: sshHostId,
+          kind: "ssh",
+          label: "Old SSH",
+          hostProcesses: [],
+          deviceProcesses: [[TV_SERIAL, []]],
+          onScreenshot: Effect.gen(function* () {
+            yield* Deferred.succeed(oldShotStarted, undefined);
+            yield* Deferred.await(releaseOldShot);
+            return minimalPng;
+          }),
+        });
+        const replacementHost = makeFakeAndroidHost({
+          id: sshHostId,
+          kind: "ssh",
+          label: "Replacement SSH",
+          hostProcesses: [
+            [
+              81,
+              `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-81818181.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=81818181`,
+            ],
+          ],
+        });
+        const hostMap = new Map([[sshHostId, oldHost.host]]);
+        const sshService = yield* DeviceService.makeWithHosts(hostMap).pipe(
+          Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)),
+        );
+        const sshThread = ThreadId.make("thread-old-ssh-shot");
+        yield* sshService.open(
+          { threadId: sshThread, hostId: sshHostId, deviceId: TV_SERIAL, platform: "android" },
+          { openedByAgent: true },
+        );
+        const oldShotFiber = yield* Effect.forkChild(
+          sshService.screenshot({ hostId: sshHostId, deviceId: TV_SERIAL }),
+        );
+        yield* Deferred.await(oldShotStarted);
+        yield* sshService.close({ threadId: sshThread, hostId: sshHostId, deviceId: TV_SERIAL });
+
+        hostMap.set(sshHostId, replacementHost.host);
+        yield* Deferred.succeed(releaseOldShot, undefined);
+        yield* Fiber.join(oldShotFiber);
+        expect(replacementHost.mirrorState.hostProcesses.has(81)).toBe(true);
+        expect(replacementHost.mirrorState.commands).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "defers idle session retirement when releaseAgentSession fails transiently and retries once it recovers",
+    () =>
+      Effect.gen(function* () {
+        let releaseFails = true;
+        let releaseAttempts = 0;
+        const base = makeFakeAndroidHost({
+          hostProcesses: [],
+          deviceProcesses: [[TV_SERIAL, []]],
+        });
+        const readyWithRelease: DeviceHost.DeviceHostReady = {
+          ...base.ready,
+          releaseAgentSession: () =>
+            Effect.suspend(() => {
+              releaseAttempts++;
+              return releaseFails
+                ? Effect.fail(
+                    new DeviceOperationError({
+                      operation: "release agent session",
+                      reason: "command_failed",
+                      cause: "agent-device daemon unavailable",
+                    }),
+                  )
+                : Effect.void;
+            }),
+        };
+        const hostWithRelease: DeviceHost.DeviceHost["Service"] = {
+          ...base.host,
+          ensureReady: () => Effect.succeed(readyWithRelease),
+          ensureAgentReady: () => Effect.succeed({ ...readyWithRelease, agentDevice: null }),
+          current: Effect.succeed(readyWithRelease),
+        };
+        const settingsLayer = yield* makeSettingsLayer;
+        const service = yield* DeviceService.makeWithHosts(
+          new Map([[hostWithRelease.id, hostWithRelease]]),
+        ).pipe(Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)));
+
+        const threadId = ThreadId.make("thread-release-agent-retry");
+        yield* service.open(
+          { threadId, hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL, platform: "android" },
+          { openedByAgent: true },
+        );
+
+        const failedAttempt = yield* service.closeIdleAgentSessions(threadId, Effect.succeed(true));
+        expect(failedAttempt.closedSessions).toEqual([]);
+        expect(releaseAttempts).toBe(1);
+        expect(yield* service.sessionsForThread(threadId)).toHaveLength(1);
+        expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+
+        releaseFails = false;
+        const recovered = yield* service.closeIdleAgentSessions(threadId, Effect.succeed(true));
+        expect(recovered.closedSessions).toHaveLength(1);
+        expect(releaseAttempts).toBe(2);
+        expect(yield* service.sessionsForThread(threadId)).toEqual([]);
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
       }),
   );

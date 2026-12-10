@@ -509,9 +509,28 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       readonly host: DeviceHost.DeviceHost["Service"];
     }
   >();
-  // Tracks cold-hub Android screenshot calls that can lazily start scrcpy while close runs.
-  const inFlightAndroidScreenshots = new Map<string, number>();
-  const screenshotPostCloseCleanup = new Set<string>();
+  // Tracks cold-hub Android screenshot calls per host instance so an old SSH host's screenshot
+  // cannot clean up a replacement host and a screenshot finishing mid-close cannot escape cleanup.
+  const androidScreenshotState = new WeakMap<
+    DeviceHost.DeviceHost["Service"],
+    Map<DeviceId, { inFlight: number; completions: number; cleanupRequested: boolean }>
+  >();
+  const getAndroidScreenshotTracker = (
+    host: DeviceHost.DeviceHost["Service"],
+    deviceId: DeviceId,
+  ) => {
+    let byDevice = androidScreenshotState.get(host);
+    if (byDevice === undefined) {
+      byDevice = new Map();
+      androidScreenshotState.set(host, byDevice);
+    }
+    let entry = byDevice.get(deviceId);
+    if (entry === undefined) {
+      entry = { inFlight: 0, completions: 0, cleanupRequested: false };
+      byDevice.set(deviceId, entry);
+    }
+    return entry;
+  };
   const inFlightAgentOpensByThread = new Map<ThreadId, number>();
   const trackAgentOpen = <A, E, R>(
     threadId: ThreadId,
@@ -1457,7 +1476,6 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                   const published = openedAs === undefined ? session : { ...session, openedAs };
                   const mirrorKey = `${published.hostId}\u0000${published.deviceId}`;
                   pendingMirrorRetries.delete(mirrorKey);
-                  unconfirmedMirrorScids.delete(mirrorKey);
                   const keepsUserOwnership =
                     replaced !== undefined && !agentOwnedSessions.has(replaced);
                   if (openedByAgent) {
@@ -1615,17 +1633,49 @@ try {
     if (savedScids !== undefined && savedScids.host !== host) {
       unconfirmedMirrorScids.delete(mirrorKey);
     }
-    const stopped = yield* stopAndroidMirror(run, deviceId, {
-      ...(hostId === LOCAL_DEVICE_HOST_ID ? { hostPlatform } : {}),
-      ...(ownerHubPort === undefined ? {} : { ownerHubPort }),
-      ...(ownerHubPid === undefined ? {} : { ownerHubPid }),
-      ...(knownScids !== undefined && knownScids.size > 0 ? { knownScids } : {}),
-      ...(knownForwardScids !== undefined && knownForwardScids.size > 0
-        ? { knownForwardScids }
-        : {}),
-    });
-    const screenshotInFlight = (inFlightAndroidScreenshots.get(mirrorKey) ?? 0) > 0;
-    if (screenshotInFlight) screenshotPostCloseCleanup.add(mirrorKey);
+    const screenshotTracker = getAndroidScreenshotTracker(host, deviceId);
+    const hadScreenshotBefore = screenshotTracker.inFlight > 0;
+    const completedBefore = screenshotTracker.completions;
+    if (hadScreenshotBefore) screenshotTracker.cleanupRequested = true;
+    const runStop = (
+      hostScids: ReadonlySet<string> | undefined,
+      forwardScids: ReadonlySet<string> | undefined,
+    ) =>
+      stopAndroidMirror(run, deviceId, {
+        ...(hostId === LOCAL_DEVICE_HOST_ID ? { hostPlatform } : {}),
+        ...(ownerHubPort === undefined ? {} : { ownerHubPort }),
+        ...(ownerHubPid === undefined ? {} : { ownerHubPid }),
+        ...(hostScids !== undefined && hostScids.size > 0 ? { knownScids: hostScids } : {}),
+        ...(forwardScids !== undefined && forwardScids.size > 0
+          ? { knownForwardScids: forwardScids }
+          : {}),
+      });
+    let stopped = yield* runStop(knownScids, knownForwardScids);
+    const stoppedHostPids = new Set<number>(stopped.hostPids);
+    const stoppedDevicePids = new Set<number>(stopped.devicePids);
+    let completedAfter = screenshotTracker.completions;
+    let screenshotInFlight = screenshotTracker.inFlight > 0;
+    // If a screenshot completed while stopAndroidMirror was inspecting, re-scan once so any
+    // lazily started scrcpy process is caught before close reports verified.
+    if (!screenshotInFlight && (hadScreenshotBefore || completedAfter !== completedBefore)) {
+      const rescanCompletedBefore = completedAfter;
+      const rescanHostScids = new Set(knownScids ?? []);
+      for (const scid of stopped.unconfirmedScids ?? []) rescanHostScids.add(scid);
+      const rescanForwardScids = new Set(knownForwardScids ?? []);
+      for (const scid of stopped.unconfirmedForwardScids ?? []) {
+        if (!rescanHostScids.has(scid)) rescanForwardScids.add(scid);
+      }
+      const rescan = yield* runStop(
+        rescanHostScids.size > 0 ? rescanHostScids : undefined,
+        rescanForwardScids.size > 0 ? rescanForwardScids : undefined,
+      );
+      for (const pid of rescan.hostPids) stoppedHostPids.add(pid);
+      for (const pid of rescan.devicePids) stoppedDevicePids.add(pid);
+      stopped = rescan;
+      screenshotInFlight =
+        screenshotTracker.inFlight > 0 || screenshotTracker.completions !== rescanCompletedBefore;
+    }
+    if (screenshotInFlight) screenshotTracker.cleanupRequested = true;
     const verified = stopped.verified && !screenshotInFlight;
     if (verified) {
       unconfirmedMirrorScids.delete(mirrorKey);
@@ -1647,13 +1697,13 @@ try {
       });
     }
     const result =
-      stopped.hostPids.length === 0 && stopped.devicePids.length === 0
+      stoppedHostPids.size === 0 && stoppedDevicePids.size === 0
         ? undefined
         : {
             hostId,
             deviceId,
-            hostPids: [...stopped.hostPids],
-            devicePids: [...stopped.devicePids],
+            hostPids: [...stoppedHostPids],
+            devicePids: [...stoppedDevicePids],
           };
     return { result, verified };
   });
@@ -1675,7 +1725,6 @@ try {
         )
       ) {
         pendingMirrorRetries.delete(key);
-        unconfirmedMirrorScids.delete(key);
         continue;
       }
       const host = hosts.get(candidate.hostId);
@@ -1731,7 +1780,6 @@ try {
                 )
               ) {
                 pendingMirrorRetries.delete(key);
-                unconfirmedMirrorScids.delete(key);
                 continue;
               }
               const { result, verified } = yield* stopMirrorForHostDevice(
@@ -2042,16 +2090,31 @@ try {
                 session.hostId,
                 session.deviceId,
               ).pipe(Effect.provideService(Digest.Digest, digest));
-              yield* ready.releaseAgentSession(name, session.deviceId).pipe(
-                Effect.catch((cause) =>
-                  Effect.logWarning("Could not release agent-device session on run end", {
-                    threadId,
-                    hostId: session.hostId,
-                    deviceId: session.deviceId,
-                    cause,
-                  }),
-                ),
-              );
+              const agentSessionReleased = yield* ready
+                .releaseAgentSession(name, session.deviceId)
+                .pipe(
+                  Effect.as(true),
+                  Effect.catch((cause) =>
+                    Effect.logWarning(
+                      "Deferring retirement of idle agent session after agent-device release failed",
+                      {
+                        threadId,
+                        hostId: session.hostId,
+                        deviceId: session.deviceId,
+                        cause,
+                      },
+                    ).pipe(Effect.as(false)),
+                  ),
+                );
+              if (!agentSessionReleased) {
+                deferredHosts.add(session.hostId);
+                deferredIdleCleanups.set(`${threadId}\u0000${session.hostId}`, {
+                  threadId,
+                  hostId: session.hostId,
+                  host,
+                });
+                continue;
+              }
             }
             const commandRetired = yield* retireCommandSession(session).pipe(
               Effect.as(true),
@@ -2139,23 +2202,21 @@ try {
         ? ready.devices.screenshot(device)
         : Effect.acquireUseRelease(
             Effect.sync(() => {
-              inFlightAndroidScreenshots.set(
-                mirrorKey,
-                (inFlightAndroidScreenshots.get(mirrorKey) ?? 0) + 1,
-              );
+              const tracker = getAndroidScreenshotTracker(host, device.id);
+              tracker.inFlight++;
+              return tracker;
             }),
             () => ready.devices.screenshot(device),
-            () =>
+            (tracker) =>
               Effect.gen(function* () {
-                const remaining = (inFlightAndroidScreenshots.get(mirrorKey) ?? 1) - 1;
-                if (remaining > 0) {
-                  inFlightAndroidScreenshots.set(mirrorKey, remaining);
-                  return;
-                }
-                inFlightAndroidScreenshots.delete(mirrorKey);
-                if (!screenshotPostCloseCleanup.delete(mirrorKey)) return;
+                tracker.inFlight = Math.max(0, tracker.inFlight - 1);
+                tracker.completions++;
+                if (tracker.inFlight > 0) return;
+                if (!tracker.cleanupRequested) return;
+                tracker.cleanupRequested = false;
                 yield* lifecycleLock.withPermit(
                   Effect.gen(function* () {
+                    if (hosts.get(ready.hostId) !== host) return;
                     const { state } = yield* SynchronizedRef.get(stateRef);
                     if (
                       state.sessions.some(
