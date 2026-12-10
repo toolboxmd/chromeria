@@ -1,5 +1,6 @@
 import type * as Tool from "effect/ai/Tool";
 import {
+  DeviceCloseResult,
   OrchestratorMcpFailure,
   type DeviceError,
   type DeviceHostId,
@@ -18,12 +19,15 @@ import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as DeviceService from "../../../device/DeviceService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import { threadWorkspaceRoot } from "../../../project/threadWorkspaceRoot.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { DeviceScreenshotToolkit, DeviceStandardToolkit, DeviceToolkit } from "./tools.ts";
+
+const decodeDeviceCloseResult = Schema.decodeUnknownOption(DeviceCloseResult);
 
 function agentDeviceTargetArgs(device: DeviceSummary): ReadonlyArray<string> {
   return device.platform === "ios"
@@ -425,7 +429,10 @@ const handlers = {
                   deviceId: target.id,
                   platform: target.platform,
                 },
-                { workspaceRoot: yield* threadWorkspaceRoot(scope.thread.threadId) },
+                {
+                  workspaceRoot: yield* threadWorkspaceRoot(scope.thread.threadId),
+                  openedByAgent: true,
+                },
               )
               .pipe(
                 Effect.mapError((error) =>
@@ -481,7 +488,13 @@ const handlers = {
                 : agentDeviceTargetArgs({ ...device, id: agent.agentDeviceId })),
               ...agent.args,
             ];
-            const launcher = yield* devices.agentLauncher({ ...opened, targetArgs });
+            const launcher = yield* devices.agentLauncher({
+              ...opened,
+              ...(session.toolSessionId === undefined
+                ? {}
+                : { toolSessionId: session.toolSessionId }),
+              targetArgs,
+            });
             if (Option.isNone(launcher)) {
               return yield* new DeviceToolUnavailableError({
                 reason:
@@ -566,8 +579,18 @@ const handlers = {
       Effect.gen(function* () {
         const scope = yield* requireDeviceAccess;
         const devices = yield* DeviceService.DeviceService;
-        if (Option.isSome(yield* externalReplay())) return {};
-        const requestedHostId = yield* resolveHostId((yield* devices.state).hosts, input.hostId);
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const normalizeCloseResult = (value: unknown) =>
+          Option.getOrElse(decodeDeviceCloseResult(value), () => ({
+            closedSessions: [],
+            stoppedMirrors: [],
+          }));
+        const previous = yield* externalReplay<unknown>();
+        if (Option.isSome(previous)) {
+          return normalizeCloseResult(previous.value);
+        }
+        const deviceState = yield* devices.state;
+        const requestedHostId = yield* resolveHostId(deviceState.hosts, input.hostId);
         const deviceId = input.deviceId;
         const open =
           deviceId === undefined
@@ -579,16 +602,69 @@ const handlers = {
                   hostId: requestedHostId,
                 })
                 .pipe(mapLocateErrors);
-        const hostId = Option.isSome(open) ? open.value.hostId : requestedHostId;
-        yield* externalDispatch(
-          devices.close({
-            threadId: scope.thread.threadId,
-            ...(hostId === undefined ? {} : { hostId }),
-            ...(deviceId === undefined ? {} : { deviceId }),
-            ...(input.shutdown === undefined ? {} : { shutdown: input.shutdown }),
-          }),
+        const locatedHostId =
+          Option.isSome(open) || deviceId === undefined || requestedHostId !== undefined
+            ? undefined
+            : Option.getOrUndefined(
+                yield* devices
+                  .locateDevice({ deviceId })
+                  .pipe(
+                    Effect.catchTags({ DeviceListFailedError: () => Effect.succeedNone }),
+                    mapLocateErrors,
+                  ),
+              )?.hostId;
+        let resolvedUnopenedHostId: DeviceHostId | undefined = requestedHostId;
+        if (Option.isNone(open) && deviceId !== undefined && requestedHostId === undefined) {
+          const candidateHosts = new Set<DeviceHostId>();
+          if (locatedHostId !== undefined) candidateHosts.add(locatedHostId);
+          for (const session of deviceState.sessions) {
+            if (session.deviceId === deviceId || session.openedAs === deviceId) {
+              candidateHosts.add(session.hostId);
+            }
+          }
+          if (candidateHosts.size > 1) {
+            const namedHosts = [...candidateHosts].map((id) => ({
+              id,
+              label: deviceState.hosts.find((host) => host.id === id)?.label,
+            }));
+            return yield* new DeviceToolUnavailableError({
+              reason: `Device ${deviceId} is on more than one host: ${namedHosts.map(hostName).join(", ")}. Pass hostId.`,
+            });
+          }
+          if (candidateHosts.size === 1) {
+            resolvedUnopenedHostId = [...candidateHosts][0];
+          }
+        }
+        const hostId = Option.isSome(open) ? open.value.hostId : resolvedUnopenedHostId;
+        const isSessionIdle = (session: { readonly threadId: ThreadId }) =>
+          threads.getThreadShell(session.threadId).pipe(
+            Effect.option,
+            Effect.map((shell) => {
+              const thread = Option.getOrUndefined(shell);
+              return (
+                Option.isSome(shell) &&
+                (!thread ||
+                  thread.archivedAt !== null ||
+                  (thread.activeRunId === null &&
+                    thread.activityRunStatus === null &&
+                    thread.status !== "queued" &&
+                    !backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])))
+              );
+            }),
+          );
+        return normalizeCloseResult(
+          yield* externalDispatch(
+            devices.close(
+              {
+                threadId: scope.thread.threadId,
+                ...(hostId === undefined ? {} : { hostId }),
+                ...(deviceId === undefined ? {} : { deviceId }),
+                ...(input.shutdown === undefined ? {} : { shutdown: input.shutdown }),
+              },
+              { isSessionIdle },
+            ),
+          ),
         );
-        return {};
       }).pipe(Effect.mapError(toolError)),
     "external-unknown",
   ),

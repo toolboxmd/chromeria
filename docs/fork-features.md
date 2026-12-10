@@ -4783,3 +4783,40 @@ sources and reasons.
   ]
 }
 ```
+
+## device-mirror-lifecycle
+
+```json
+{
+  "id": "device-mirror-lifecycle",
+  "purpose": "Retire agent-opened device sessions and stop unused Android scrcpy mirrors (host adb and on-device com.genymobile.scrcpy.Server) when the opening run/thread becomes idle or when device_close is called (including from a later run for an orphaned mirror), and report stopped sessions and mirror PIDs from device_close.",
+  "issues": ["https://github.com/toolboxmd/chromeria/issues/1231"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1236"],
+  "newFiles": [
+    "apps/server/src/device/DeviceMirrorLifecycleReactor.test.ts",
+    "apps/server/src/device/DeviceMirrorLifecycleReactor.ts",
+    "apps/server/src/device/androidMirrorLifecycle.test.ts",
+    "apps/server/src/device/androidMirrorLifecycle.ts"
+  ],
+  "upstreamFiles": [],
+  "sharedFiles": [
+    "apps/server/src/device/DeviceCommands.registered.test.ts",
+    "apps/server/src/device/DeviceHubProxy.ts",
+    "apps/server/src/device/DeviceService.ts",
+    "apps/server/src/mcp/McpDeviceToolkit.test.ts",
+    "apps/server/src/mcp/toolkits/device/handlers.ts",
+    "apps/server/src/mcp/toolkits/device/tools.ts",
+    "apps/server/src/peer/PeerToolRouting.test.ts",
+    "apps/server/src/server.ts",
+    "apps/server/src/ws.ts",
+    "packages/contracts/src/device.ts"
+  ],
+  "keywords": [
+    "stopAndroidMirror",
+    "DeviceMirrorLifecycleReactor",
+    "closeIdleAgentSessions",
+    "stoppedMirrors",
+    "1231"
+  ]
+}
+```

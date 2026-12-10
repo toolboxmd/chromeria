@@ -1,6 +1,7 @@
 import * as McpRouting from "../../McpRouting.ts";
 import {
   OrchestratorMcpFailure,
+  DeviceCloseResult,
   DeviceToolCloseInput,
   DeviceToolError,
   DeviceToolListResult,
@@ -96,7 +97,7 @@ const DeviceCloseTool = Tool.make("device_close", {
   description:
     "Remove a device from this thread's Device panel. `shutdown=true` also turns it off.",
   parameters: McpRouting.parameters(DeviceToolCloseInput),
-  success: Schema.Record(Schema.String, Schema.Never),
+  success: DeviceCloseResult,
   failure: DeviceToolFailure,
   dependencies,
 })
