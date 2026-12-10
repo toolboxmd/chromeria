@@ -599,16 +599,38 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           });
           const VOICE_ENVELOPE_RESERVE_BYTES = 256;
           let remainingBytes = Math.max(0, historyBudget - reservedHeaderCost);
-          let chargedLatestNonConversation = false;
-          for (let index = input.deltaItems.length - 1; index >= 0; index -= 1) {
-            if (remainingBytes <= VOICE_ENVELOPE_RESERVE_BYTES) break;
+          const visited = new Set<number>();
+
+          const isExpandableVoiceReceiptAt = (index: number): boolean => {
+            const item = input.deltaItems[index];
+            return (
+              item !== undefined &&
+              item.type === "system_notice" &&
+              item.voiceCallReceipt !== undefined &&
+              item.voiceCallReceipt.entryCount > 0
+            );
+          };
+
+          const isUserCandidateAt = (index: number): boolean =>
+            baseByIndex[index]?.kind === "user_message" || isExpandableVoiceReceiptAt(index);
+
+          // Visits an item once, reserving budget only if selectable (matching selectHistory).
+          // Returns true when the index resolved to an existing selectable/candidate user message
+          // (or false when a voice receipt could not be loaded from store so latest/earliest scans
+          // can fall through to the next candidate).
+          const tryVisitIndex = Effect.fnUntraced(function* (index: number) {
+            if (index < 0 || index >= input.deltaItems.length || visited.has(index)) {
+              return false;
+            }
+            visited.add(index);
             const item = input.deltaItems[index]!;
             if (item.type === "system_notice" && item.voiceCallReceipt !== undefined) {
-              if (item.voiceCallReceipt.entryCount === 0) continue;
+              if (item.voiceCallReceipt.entryCount === 0) return false;
+              if (remainingBytes <= VOICE_ENVELOPE_RESERVE_BYTES) return false;
               const found = yield* promachosVoiceStore.value
                 .getCall(input.sourceThreadId, item.voiceCallReceipt.callId)
                 .pipe(Effect.orElseSucceed(() => Option.none()));
-              if (Option.isNone(found) || found.value.entries.length === 0) continue;
+              if (Option.isNone(found) || found.value.entries.length === 0) return false;
               const textBudget = Math.min(remainingBytes - VOICE_ENVELOPE_RESERVE_BYTES, 8 * 1024);
               const text = PromachosVoiceStore.formatVoiceCallTranscriptForContext({
                 title: found.value.title,
@@ -617,7 +639,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
                 entries: found.value.entries,
                 maxBytes: textBudget,
               });
-              if (text.length === 0) continue;
+              if (text.length === 0) return false;
               const voiceMessage: OrchestrationV2HistoricalMessage = {
                 role: "user",
                 text,
@@ -630,23 +652,59 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
               };
               const cost = messageSelectionCost(voiceMessage);
               if (voiceMessage.text.length > remainingBytes || cost > remainingBytes) {
-                continue;
+                return true;
               }
               remainingBytes -= cost;
               expandedVoiceByIndex.set(index, voiceMessage);
-            } else {
-              const message = baseByIndex[index];
-              if (message === null || message === undefined) continue;
-              const isConversation = conversationKinds.has(message.kind);
-              if (!isConversation && chargedLatestNonConversation) continue;
-              if (message.text.length > remainingBytes) continue;
-              const cost = messageSelectionCost(message);
-              if (cost > remainingBytes) continue;
-              remainingBytes -= cost;
-              if (!isConversation) {
-                chargedLatestNonConversation = true;
-              }
+              return true;
             }
+            const message = baseByIndex[index];
+            if (message === null || message === undefined) return false;
+            if (message.text.length > remainingBytes) return true;
+            const cost = messageSelectionCost(message);
+            if (cost > remainingBytes) return true;
+            remainingBytes -= cost;
+            return true;
+          });
+
+          // Match handoffBudget.selectHistory priority order exactly:
+          // 1. Latest user_message (ordinary user message OR expanded voice receipt)
+          for (let index = input.deltaItems.length - 1; index >= 0; index -= 1) {
+            if (!isUserCandidateAt(index)) continue;
+            if (yield* tryVisitIndex(index)) break;
+          }
+          // 2. Latest assistant_message
+          const latestAssistantIndex = baseByIndex.findLastIndex(
+            (message) => message?.kind === "assistant_message",
+          );
+          if (latestAssistantIndex >= 0) {
+            yield* tryVisitIndex(latestAssistantIndex);
+          }
+          // 3. Earliest user_message (ordinary user message OR expanded voice receipt)
+          if (remainingBytes > VOICE_ENVELOPE_RESERVE_BYTES) {
+            for (let index = 0; index < input.deltaItems.length; index += 1) {
+              if (!isUserCandidateAt(index)) continue;
+              if (visited.has(index)) break;
+              if (yield* tryVisitIndex(index)) break;
+            }
+          }
+          // 4. Latest non-conversation activity item
+          const latestNonConversationIndex = baseByIndex.findLastIndex(
+            (message) => message !== null && !conversationKinds.has(message.kind),
+          );
+          if (latestNonConversationIndex >= 0) {
+            yield* tryVisitIndex(latestNonConversationIndex);
+          }
+          // 5. Remaining conversation items newest-to-oldest until remainingBytes is spent
+          for (let index = input.deltaItems.length - 1; index >= 0; index -= 1) {
+            if (remainingBytes <= VOICE_ENVELOPE_RESERVE_BYTES) break;
+            if (visited.has(index)) continue;
+            const base = baseByIndex[index];
+            const isConversation =
+              (base !== null && base !== undefined && conversationKinds.has(base.kind)) ||
+              isExpandableVoiceReceiptAt(index);
+            if (!isConversation) continue;
+            yield* tryVisitIndex(index);
           }
         }
         // Preserve exact chronological source order across ordinary messages and expanded voice calls.

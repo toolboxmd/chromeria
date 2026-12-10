@@ -693,19 +693,20 @@ const make = Effect.gen(function* () {
           if (yield* isCallLive(call.callId)) {
             continue;
           }
-          const markPendingOnce = store.markReceiptPending({
-            callId: call.callId,
-            title: recoveredTitle,
-            endedAt: call.endedAt,
-            durationSeconds: computedDuration,
-            endReason: call.endReason,
-            afterRunOrdinal: call.afterRunOrdinal,
-            entries: call.entries,
-            voice: call.voice,
-            language: call.language,
-          });
-          const markResult = yield* markPendingOnce.pipe(
-            Effect.catch(() => markPendingOnce),
+          const markPendingOnce = () =>
+            store.markReceiptPending({
+              callId: call.callId,
+              title: recoveredTitle,
+              endedAt: call.endedAt,
+              durationSeconds: computedDuration,
+              endReason: call.endReason,
+              afterRunOrdinal: call.afterRunOrdinal,
+              entries: call.entries,
+              voice: call.voice,
+              language: call.language,
+            });
+          const markResult = yield* markPendingOnce().pipe(
+            Effect.catch(() => markPendingOnce()),
             Effect.result,
           );
           if (markResult._tag === "Failure") {
@@ -1139,22 +1140,36 @@ const make = Effect.gen(function* () {
         >();
         const cancelledToolIds = new Set<string>();
 
-        const checkpoint = Effect.fnUntraced(function* (updateRunOrdinal = false) {
+        const checkpoint = Effect.fnUntraced(function* (
+          updateRunOrdinal = false,
+        ): Effect.fn.Return<boolean> {
           if (updateRunOrdinal) {
             const currentOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
             if (currentOrdinal > lastSpeechAfterRunOrdinal) {
               lastSpeechAfterRunOrdinal = currentOrdinal;
             }
           }
-          yield* store
-            .checkpointEntries({
+          const writeOnce = () =>
+            store.checkpointEntries({
               callId: binding.callId,
               entries,
               voice: currentVoice,
               language: currentLanguage,
               ...(updateRunOrdinal ? { afterRunOrdinal: lastSpeechAfterRunOrdinal } : {}),
-            })
-            .pipe(Effect.ignore);
+            });
+          const result = yield* writeOnce().pipe(
+            Effect.catch(() => writeOnce()),
+            Effect.result,
+          );
+          if (result._tag === "Failure") {
+            yield* Effect.logWarning("Failed to checkpoint Promachos voice transcript entries.", {
+              callId: binding.callId,
+              threadId: binding.threadId,
+              cause: result.failure,
+            });
+            return false;
+          }
+          return true;
         });
 
         const flushSpeakerBuffer = Effect.fnUntraced(function* (speaker: "user" | "assistant") {
@@ -1163,6 +1178,10 @@ const make = Effect.gen(function* () {
           else pendingAssistantText = "";
           if (text.length === 0) return;
           const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
+          const entryOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
+          if (entryOrdinal > lastSpeechAfterRunOrdinal) {
+            lastSpeechAfterRunOrdinal = entryOrdinal;
+          }
           entrySeq += 1;
           const entryId = `${binding.callId}:e${entrySeq}`;
           entries.push({
@@ -1170,18 +1189,31 @@ const make = Effect.gen(function* () {
             speaker,
             text,
             timestamp: nowIso,
+            freshContextOrdinal: NonNegativeInt.make(entryOrdinal),
           });
           // Checkpoint utterance + current started run ordinal BEFORE acknowledging final: true
           // so any acknowledged utterance (and its post-clear boundary ordinal) survives crashes.
-          yield* checkpoint(true);
-          yield* sendFrame({
-            type: "transcript",
-            speaker,
-            text,
-            final: true,
-            entryId,
-            timestamp: nowIso,
-          });
+          // If checkpointing fails even after retry, keep the entry in memory for later flush and
+          // emit a non-fatal persistence warning instead of falsely acknowledging final: true.
+          const persisted = yield* checkpoint(true);
+          if (persisted) {
+            yield* sendFrame({
+              type: "transcript",
+              speaker,
+              text,
+              final: true,
+              entryId,
+              timestamp: nowIso,
+            });
+          } else {
+            yield* sendFrame({
+              type: "error",
+              code: "transcript_persistence_failed",
+              message:
+                "Could not persist voice transcript utterance; will retry on the next update or call end.",
+              fatal: false,
+            });
+          }
         });
 
         const closeCurrentUpstream = Effect.fnUntraced(function* () {
@@ -1807,19 +1839,20 @@ const make = Effect.gen(function* () {
 
           // Persist ended transcript as receipt_pending BEFORE writing the chat receipt event so
           // a failed event write or restart preserves the transcript for production recovery.
-          const markPendingOnce = store.markReceiptPending({
-            callId: binding.callId,
-            title,
-            endedAt,
-            durationSeconds,
-            endReason: reason,
-            afterRunOrdinal,
-            entries,
-            voice: currentVoice,
-            language: currentLanguage,
-          });
-          const pendingPersistResult = yield* markPendingOnce.pipe(
-            Effect.catch(() => markPendingOnce),
+          const markPendingOnce = () =>
+            store.markReceiptPending({
+              callId: binding.callId,
+              title,
+              endedAt,
+              durationSeconds,
+              endReason: reason,
+              afterRunOrdinal,
+              entries,
+              voice: currentVoice,
+              language: currentLanguage,
+            });
+          const pendingPersistResult = yield* markPendingOnce().pipe(
+            Effect.catch(() => markPendingOnce()),
             Effect.result,
           );
 

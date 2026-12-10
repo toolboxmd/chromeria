@@ -115,6 +115,7 @@ export const PromachosVoiceTranscriptEntry = Schema.Struct({
   speaker: PromachosVoiceSpeaker,
   text: Schema.String,
   timestamp: IsoDateTime,
+  freshContextOrdinal: Schema.optional(NonNegativeInt),
 });
 export type PromachosVoiceTranscriptEntry = typeof PromachosVoiceTranscriptEntry.Type;
 

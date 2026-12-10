@@ -22,6 +22,13 @@ import * as Layer from "effect/Layer";
 
 import * as PromachosVoiceStore from "../promachos/voice/PromachosVoiceStore.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
+import {
+  DEFAULT_HANDOFF_TOKEN_CAP,
+  handoffByteCap,
+  handoffCoverage,
+  historicalMessage,
+  selectHistory,
+} from "@t3tools/provider-core/server/handoffBudget";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
 
@@ -490,7 +497,7 @@ it.effect("portable fork history stops at /clear (freshContext) and drops ancest
 );
 
 it.effect(
-  "fork delta retains older spoken voice facts when the latest assistant reply is near-cap (63,600 chars) or oversized (262,144 chars) and dropped by selectHistory",
+  "fork delta retains older spoken voice facts when the latest assistant reply is 62,360 chars (latest-user priority), near-cap (63,600 chars), or oversized (262,144 chars)",
   () =>
     Effect.gen(function* () {
       const sourceThreadId = ThreadId.make("thread:fork-voice-near-cap-source");
@@ -572,7 +579,7 @@ it.effect(
           },
         };
 
-        for (const replySize of [63_600, 262_144] as const) {
+        for (const replySize of [62_360, 63_600, 262_144] as const) {
           getCallCount = 0;
           const unselectableAssistantItem: OrchestrationV2TurnItem = {
             id: TurnItemId.make(`assistant-reply-${replySize}`),
@@ -594,6 +601,10 @@ it.effect(
             streaming: false,
             text: "A".repeat(replySize),
           };
+          const deltaItems: ReadonlyArray<OrchestrationV2TurnItem> = [
+            voiceReceiptItem,
+            unselectableAssistantItem,
+          ];
           const handoff = yield* service.prepareForkDelta({
             sourceThreadId,
             targetThreadId,
@@ -604,7 +615,7 @@ it.effect(
             fromProviderInstanceId: ProviderInstanceId.make("codex"),
             toProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
             coveredRunOrdinals: { from: 1, to: 2 },
-            deltaItems: [voiceReceiptItem, unselectableAssistantItem],
+            deltaItems,
             createdAt: now,
           });
           assert.equal(getCallCount, 1);
@@ -613,11 +624,33 @@ it.effect(
               message.text.includes("OLDER_SPOKEN_FACT_SURVIVES_NEAR_CAP"),
             ) ?? false,
           );
-          assert.isFalse(
-            handoff.history?.messages.some(
-              (message) => message.itemId === unselectableAssistantItem.id,
-            ) ?? false,
+          // Compare directly against selectHistory on the expanded messages for parity.
+          const expandedVoiceMsg = handoff.history?.messages.find(
+            (message) => message.itemId === voiceReceiptItem.id,
           );
+          assert.isTrue(expandedVoiceMsg !== undefined);
+          if (expandedVoiceMsg !== undefined) {
+            const directSelected = selectHistory({
+              messages: [expandedVoiceMsg, historicalMessage(unselectableAssistantItem)!],
+              coverage: handoffCoverage({
+                threadId: sourceThreadId,
+                coveredRunOrdinals: { from: 1, to: 2 },
+                items: deltaItems,
+              }),
+              budget: handoffByteCap(DEFAULT_HANDOFF_TOKEN_CAP),
+            });
+            assert.deepEqual(
+              handoff.history?.messages.map((message) => message.itemId),
+              directSelected.messages.map((message) => message.itemId),
+            );
+          }
+          if (replySize >= 63_600) {
+            assert.isFalse(
+              handoff.history?.messages.some(
+                (message) => message.itemId === unselectableAssistantItem.id,
+              ) ?? false,
+            );
+          }
         }
       }).pipe(Effect.provide(layerWithVoice));
     }),

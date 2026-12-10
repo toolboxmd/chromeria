@@ -809,7 +809,21 @@ export const layer = Layer.effect(
             const parsed = yield* decodeEntries(row.entries_json).pipe(
               Effect.orElseSucceed(() => [] as ReadonlyArray<PromachosVoiceTranscriptEntry>),
             );
-            if (parsed.every((entry) => entry.text.trim().length === 0)) continue;
+            // Respect per-entry freshContextOrdinal (falling back to the call's after_run_ordinal
+            // on older rows) so a mid-call manual /clear only replays post-boundary utterances to
+            // providers while getVoiceCallTranscript keeps the full call transcript intact.
+            const eligibleEntries =
+              minOrdinal === 0
+                ? parsed
+                : parsed.filter(
+                    (entry) => (entry.freshContextOrdinal ?? row.after_run_ordinal) >= minOrdinal,
+                  );
+            if (
+              eligibleEntries.length === 0 ||
+              eligibleEntries.every((entry) => entry.text.trim().length === 0)
+            ) {
+              continue;
+            }
 
             // Once we have at least one newer call, stop if the remaining budget cannot hold
             // another meaningful header + utterance instead of emitting a truncated stub.
@@ -822,7 +836,7 @@ export const layer = Layer.effect(
               title: row.title,
               startedAt: row.started_at,
               durationSeconds: row.duration_seconds,
-              entries: parsed,
+              entries: eligibleEntries,
               maxBytes: remainingBytes,
             });
             if (text.length === 0) {

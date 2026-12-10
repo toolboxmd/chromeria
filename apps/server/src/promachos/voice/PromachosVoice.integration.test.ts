@@ -3689,6 +3689,24 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
           yield* Deferred.await(connB.setupDeferred);
           yield* takeMatchingFrame(clientB.jsonFrames, (frame) => frame.type === "ready");
 
+          // Speak ONE fact BEFORE the mid-call manual /clear boundary (ordinal 0).
+          yield* connB.sendJson({
+            serverContent: {
+              inputTranscription: {
+                text: "Before clear: MIDCALL_PRE_CLEAR_SECRET.",
+                finished: true,
+              },
+            },
+          });
+          yield* takeMatchingFrame(
+            clientB.jsonFrames,
+            (frame) =>
+              frame.type === "transcript" &&
+              frame.final === true &&
+              typeof frame.text === "string" &&
+              frame.text.includes("MIDCALL_PRE_CLEAR_SECRET"),
+          );
+
           // Manual /clear (freshContext: true) run completes at ordinal 1 WHILE Call B is open!
           const nowUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 20, 12, 0));
           const clearRunId = RunId.make("run-manual-clear-1");
@@ -3755,7 +3773,18 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
             databasePath: dbPath,
             seedProjects: false,
           }).pipe(Scope.provide(scope2));
+          const s2 = yield* h2.issueAuthSession(AuthStandardClientScopes, "post-clear-read");
 
+          // User-visible transcript RPC MUST retain BOTH pre-clear and post-clear utterances!
+          const fullCallB = yield* h2.voice.getVoiceCallTranscript(s2, {
+            threadId: threadClear,
+            callId: postClearCallId,
+          });
+          assert.equal(fullCallB.entries.length, 2);
+          assert.include(fullCallB.entries[0]!.text, "MIDCALL_PRE_CLEAR_SECRET");
+          assert.include(fullCallB.entries[1]!.text, "POST_CLEAR_SPEECH_SURVIVES_RESTART");
+
+          // Provider context MUST replay ONLY the post-clear utterance and NEVER either pre-clear fact!
           const unseenAfterRestart = yield* PromachosVoiceStore.forProvider(
             Option.some(h2.voiceStore),
             {
@@ -3765,13 +3794,99 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
             },
           );
           assert.deepEqual(unseenAfterRestart.callIds, [postClearCallId]);
-          assert.include(unseenAfterRestart.entries[0]!.text, "POST_CLEAR_SPEECH_SURVIVES_RESTART");
-          assert.notInclude(
-            unseenAfterRestart.entries.map((entry) => entry.text).join("\n"),
-            "PRE_CLEAR_SPEECH_MUST_BE_EXCLUDED",
-          );
+          const providerText = unseenAfterRestart.entries.map((entry) => entry.text).join("\n");
+          assert.include(providerText, "POST_CLEAR_SPEECH_SURVIVES_RESTART");
+          assert.notInclude(providerText, "MIDCALL_PRE_CLEAR_SECRET");
+          assert.notInclude(providerText, "PRE_CLEAR_SPEECH_MUST_BE_EXCLUDED");
           yield* Scope.close(scope2, Exit.void);
         }
+
+        // 4. Failed checkpointEntries (SQLITE_BUSY) MUST NOT emit final: true; instead emit
+        // non-fatal transcript_persistence_failed error and retain the entry for the next flush.
+        let failCheckpoint = true;
+        let checkpointAttempts = 0;
+        let checkpointSuccesses = 0;
+        const hCkFail = yield* makeHarness({
+          wrapVoiceStore: (base) => ({
+            ...base,
+            checkpointEntries: (input) => {
+              checkpointAttempts += 1;
+              if (failCheckpoint) {
+                return Effect.fail(
+                  new PromachosVoiceStore.PromachosVoiceStoreError({
+                    operation: "checkpointEntries",
+                    cause: new Error("SQLITE_BUSY: database is locked"),
+                  }),
+                );
+              }
+              return base.checkpointEntries(input).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    checkpointSuccesses += 1;
+                  }),
+                ),
+              );
+            },
+          }),
+        });
+        const sCk = yield* hCkFail.issueAuthSession(AuthStandardClientScopes, "ck-fail");
+        const threadCk = ThreadId.make("thread-checkpoint-fail-no-final");
+        yield* hCkFail.createThread({ threadId: threadCk, prismRole: "promachos" });
+        const startCk = yield* hCkFail.voice.startVoiceCall(sCk, { threadId: threadCk });
+        const clientCk = yield* connectClientVoiceWs(
+          `${hCkFail.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startCk.token)}`,
+        );
+        const connCk = yield* hCkFail.fakeGemini.nextConnection;
+        yield* Deferred.await(connCk.setupDeferred);
+        yield* takeMatchingFrame(clientCk.jsonFrames, (frame) => frame.type === "ready");
+
+        // Utterance 1 arrives while SQLite checkpointing is failing -> expect non-fatal error, NOT final: true!
+        yield* connCk.sendJson({
+          serverContent: {
+            inputTranscription: { text: "Utterance during SQLite busy.", finished: true },
+          },
+        });
+        const framesDuringBusy: Array<Record<string, unknown>> = [];
+        while (true) {
+          const frame = yield* Queue.take(clientCk.jsonFrames);
+          framesDuringBusy.push(frame);
+          if (frame.type === "error" && frame.code === "transcript_persistence_failed") {
+            assert.equal(frame.fatal, false);
+            break;
+          }
+        }
+        assert.isFalse(
+          framesDuringBusy.some((frame) => frame.type === "transcript" && frame.final === true),
+        );
+        // Retried once before emitting persistence error.
+        assert.isAtLeast(checkpointAttempts, 2);
+        assert.equal(checkpointSuccesses, 0);
+
+        // Storage recovers -> Utterance 2 succeeds checkpointing and acknowledges final: true AFTER persistence,
+        // flushing BOTH entries cleanly.
+        failCheckpoint = false;
+        yield* connCk.sendJson({
+          serverContent: {
+            inputTranscription: { text: "Utterance after storage recovered.", finished: true },
+          },
+        });
+        const finalFrameAfterRecovery = yield* takeMatchingFrame(
+          clientCk.jsonFrames,
+          (frame) => frame.type === "transcript" && frame.final === true,
+        );
+        assert.equal(checkpointSuccesses, 1);
+        assert.include(String(finalFrameAfterRecovery.text), "Utterance after storage recovered.");
+
+        yield* clientCk.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientCk.closed);
+
+        const ckTranscript = yield* hCkFail.voice.getVoiceCallTranscript(sCk, {
+          threadId: threadCk,
+          callId: startCk.callId,
+        });
+        assert.equal(ckTranscript.entries.length, 2);
+        assert.include(ckTranscript.entries[0]!.text, "Utterance during SQLite busy.");
+        assert.include(ckTranscript.entries[1]!.text, "Utterance after storage recovered.");
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });
