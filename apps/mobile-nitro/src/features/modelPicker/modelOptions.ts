@@ -36,6 +36,35 @@ export type ProviderGroup = {
 
 type Provider = ServerConfig["providers"][number];
 
+const workspaceCatalogConfigCache = new WeakMap<ServerConfig, Map<string, ServerConfig>>();
+
+/** Projects each provider's workspace-scoped catalog for `workspaceRoot` when available. */
+export function withWorkspaceCatalogConfig(
+  config: ServerConfig | null,
+  workspaceRoot: string | null | undefined,
+): ServerConfig | null {
+  if (config === null || !workspaceRoot) return config;
+  let byWorkspace = workspaceCatalogConfigCache.get(config);
+  const cached = byWorkspace?.get(workspaceRoot);
+  if (cached !== undefined) return cached;
+  let changed = false;
+  const providers = config.providers.map((provider) => {
+    const models = provider.workspaceSnapshots?.find(
+      (snapshot) => snapshot.cwd === workspaceRoot,
+    )?.models;
+    if (models === undefined || models === provider.models) return provider;
+    changed = true;
+    return { ...provider, models };
+  });
+  const projected = changed ? { ...config, providers } : config;
+  if (byWorkspace === undefined) {
+    byWorkspace = new Map();
+    workspaceCatalogConfigCache.set(config, byWorkspace);
+  }
+  byWorkspace.set(workspaceRoot, projected);
+  return projected;
+}
+
 /** A saved selection can name a model by an alias, such as Antigravity's default. */
 function findSelectedModel(provider: Provider | undefined, model: string) {
   return (
