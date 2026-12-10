@@ -379,3 +379,98 @@ it.effect("lists a command task's runs without a thread, with what each reported
     ]);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect(
+  "treats exact no-reply marker replies as no reply and strips standalone first/last marker lines",
+  () =>
+    Effect.gen(function* () {
+      yield* insertTask("2026-11-20T12:00:00.000Z");
+      yield* insertThread("thread:open", { settledOverride: null });
+      yield* insertSend({
+        messageId: `scheduled-task-message:${taskId}:1:scheduled`,
+        threadId: "thread:open",
+        task: taskId,
+        status: "completed",
+        requestedAt: "2026-11-21T08:00:00.000Z",
+        completedAt: "2026-11-21T08:01:00.000Z",
+        replies: [`${" ".repeat(1200)}[[no-reply]]\n`],
+      });
+      yield* insertSend({
+        messageId: `scheduled-task-message:${taskId}:2:scheduled`,
+        threadId: "thread:open",
+        task: taskId,
+        status: "completed",
+        requestedAt: "2026-11-22T08:00:00.000Z",
+        completedAt: "2026-11-22T08:01:00.000Z",
+        replies: ["Found 2 regressions.", "[[no-reply]]"],
+      });
+      yield* insertSend({
+        messageId: `scheduled-task-message:${taskId}:3:scheduled`,
+        threadId: "thread:open",
+        task: taskId,
+        status: "completed",
+        requestedAt: "2026-11-23T08:00:00.000Z",
+        completedAt: "2026-11-23T08:01:00.000Z",
+        replies: ["[[no-reply]]\nNightly report posted.\n[[no-reply]]"],
+      });
+      yield* insertSend({
+        messageId: `scheduled-task-message:${taskId}:4:scheduled`,
+        threadId: "thread:open",
+        task: taskId,
+        status: "completed",
+        requestedAt: "2026-11-24T08:00:00.000Z",
+        completedAt: "2026-11-24T08:01:00.000Z",
+        replies: [`[[no-reply]]${"\n".repeat(1_050)}Build failed.`],
+      });
+      // Mid-text marker sitting right at the 1,000-char boundary must NOT be stripped due to truncation.
+      yield* insertSend({
+        messageId: `scheduled-task-message:${taskId}:5:scheduled`,
+        threadId: "thread:open",
+        task: taskId,
+        status: "completed",
+        requestedAt: "2026-11-25T08:00:00.000Z",
+        completedAt: "2026-11-25T08:01:00.000Z",
+        replies: [`A${" ".repeat(986)}\n[[no-reply]]\nB`],
+      });
+      // Failed send_to_user (nested MCP error) protects an exact marker as "No reply" instead of null.
+      const failedSendMsgId = `scheduled-task-message:${taskId}:6:scheduled`;
+      yield* insertSend({
+        messageId: failedSendMsgId,
+        threadId: "thread:open",
+        task: taskId,
+        status: "completed",
+        requestedAt: "2026-11-26T08:00:00.000Z",
+        completedAt: "2026-11-26T08:01:00.000Z",
+        replies: ["[[no-reply]]"],
+      });
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_turn_items (
+          turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json
+        ) VALUES (
+          'ti-failed-send', 'thread:open', ${`run:${failedSendMsgId}`}, 1, 'dynamic_tool', 'completed',
+          '2026-11-26T08:00:30.000Z',
+          ${JSON.stringify({
+            type: "dynamic_tool",
+            toolName: "t3-code · send_to_user complete",
+            output: {
+              content: [{ type: "text", text: JSON.stringify({ error: "delivery failed" }) }],
+            },
+          })}
+        )
+      `;
+
+      const result = yield* listTaskRuns(taskId);
+      assert.deepStrictEqual(
+        result.runs.map((entry) => [entry.id, entry.summary]),
+        [
+          [failedSendMsgId, "No reply"],
+          [`scheduled-task-message:${taskId}:5:scheduled`, "A [[no-reply]]"],
+          [`scheduled-task-message:${taskId}:4:scheduled`, "Build failed."],
+          [`scheduled-task-message:${taskId}:3:scheduled`, "Nightly report posted."],
+          [`scheduled-task-message:${taskId}:2:scheduled`, "Found 2 regressions."],
+          [`scheduled-task-message:${taskId}:1:scheduled`, null],
+        ],
+      );
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

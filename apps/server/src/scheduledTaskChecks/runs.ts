@@ -7,10 +7,14 @@ import {
   type ScheduledTaskListRunsResult,
   type ScheduledTaskRunRecord,
 } from "@t3tools/contracts";
+import { isExactNoReplyMarker, presentAssistantReply } from "@t3tools/shared/noReply";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { conversationPreviewText } from "../promachos/conversationPreview.ts";
+import {
+  conversationPreviewText,
+  loadMarkerRunFactsFromSql,
+} from "../promachos/conversationPreview.ts";
 import { checkedRunPassed, type CheckedRun, type CheckState } from "./state.ts";
 import { readCheckState } from "./store.ts";
 
@@ -168,27 +172,69 @@ export const listTaskRuns = Effect.fn("ScheduledTaskRuns.list")(
       ]),
     );
     const messageIds = drafts.flatMap((run) => run.messageIds);
-    // The newest finished assistant message of the provider run each message started.
-    const replies =
+    // Finished assistant replies of the provider run each scheduled message started, newest first.
+    const replyRows =
       messageIds.length === 0
         ? []
-        : yield* sql<{ readonly message_id: string; readonly text: string | null }>`
-            SELECT sent.message_id, (
-              SELECT substr(json_extract(reply.payload_json, '$.text'), 1, 1000)
-              FROM orchestration_v2_projection_messages reply
-              WHERE reply.run_id = sent.run_id AND reply.role = 'assistant' AND reply.streaming = 0
-              ORDER BY reply.created_at DESC, reply.message_id DESC
-              LIMIT 1
-            ) AS text
+        : yield* sql<{
+            readonly sent_message_id: string;
+            readonly reply_message_id: string;
+            readonly run_id: string | null;
+            readonly text: string | null;
+            readonly has_attachments: number;
+          }>`
+            SELECT
+              sent.message_id AS sent_message_id,
+              reply.message_id AS reply_message_id,
+              reply.run_id AS run_id,
+              json_extract(reply.payload_json, '$.text') AS text,
+              CASE
+                WHEN coalesce(json_array_length(json_extract(reply.payload_json, '$.attachments')), 0) > 0
+                THEN 1 ELSE 0
+              END AS has_attachments
             FROM orchestration_v2_projection_messages sent
+            INNER JOIN orchestration_v2_projection_messages reply
+              ON reply.run_id = sent.run_id
+              AND reply.role = 'assistant'
+              AND reply.streaming = 0
+              AND json_valid(reply.payload_json)
             WHERE sent.message_id IN ${sql.in(messageIds)}
+            ORDER BY sent.message_id ASC, reply.created_at DESC, reply.message_id DESC
           `;
-    const summaries = new Map(
-      replies.map((row) => [
-        row.message_id,
-        row.text === null ? null : conversationPreviewText(row.text),
-      ]),
-    );
+    const markerRunIds: string[] = [];
+    const markerAssistantMessageIds: string[] = [];
+    for (const row of replyRows) {
+      if (isExactNoReplyMarker(row.text ?? "")) {
+        if (row.run_id !== null) markerRunIds.push(row.run_id);
+        markerAssistantMessageIds.push(row.reply_message_id);
+      }
+    }
+    const runFacts =
+      markerRunIds.length > 0
+        ? yield* loadMarkerRunFactsFromSql(sql, markerRunIds, markerAssistantMessageIds)
+        : null;
+    const summaries = new Map<string, string | null>();
+    for (const row of replyRows) {
+      if (summaries.has(row.sent_message_id)) continue;
+      const text = row.text ?? "";
+      const presented = presentAssistantReply(text, {
+        streaming: false,
+        runHasUser:
+          row.run_id === null ? undefined : (runFacts?.runsWithUser.has(row.run_id) ?? false),
+        runHasFailedSendToUser:
+          row.run_id !== null && (runFacts?.runsWithFailedSendToUser.has(row.run_id) ?? false),
+        hasAttachments:
+          row.has_attachments === 1 ||
+          (runFacts?.attachedAssistantMessageIds.has(row.reply_message_id) ?? false),
+      });
+      if (presented.kind === "hidden") continue;
+      if (presented.kind === "noReplyNote") {
+        summaries.set(row.sent_message_id, "No reply");
+        continue;
+      }
+      const source = Array.from(presented.text.slice(0, 2_000)).slice(0, 1_000).join("");
+      summaries.set(row.sent_message_id, conversationPreviewText(source));
+    }
     const result: ScheduledTaskListRunsResult = {
       runs: drafts.map(({ threadId, messageIds: sent, fallback, ...run }) => ({
         ...run,

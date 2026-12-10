@@ -257,11 +257,13 @@ function PromachosConversationList({
                 <span className="min-w-0 flex-1 truncate text-muted-foreground text-sm">
                   {latest === null
                     ? resolve(PREVIEW[status])
-                    : latest.role === "user"
-                      ? gt({
-                          context: "Promachos conversation preview of the user's own message",
-                        })`You: ${{ text: latest.text }}`
-                      : latest.text}
+                    : latest.noReply
+                      ? gt`No reply`
+                      : latest.role === "user"
+                        ? gt({
+                            context: "Promachos conversation preview of the user's own message",
+                          })`You: ${{ text: latest.text }}`
+                        : latest.text}
                 </span>
                 {dot ? (
                   <span

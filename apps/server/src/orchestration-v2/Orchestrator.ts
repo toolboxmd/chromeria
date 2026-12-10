@@ -292,6 +292,7 @@ import {
   type ActiveThreadListEntry,
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
+  type ThreadShellOptions,
   isSteerTurnItem,
 } from "./ProjectionStore.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
@@ -721,6 +722,7 @@ export interface OrchestratorV2Shape {
   >;
   readonly getThreadShell: (
     threadId: ThreadId,
+    options?: ThreadShellOptions,
   ) => Effect.Effect<OrchestrationV2ThreadShell | null, OrchestratorV2Error>;
   readonly findGuestShareThreadId: (
     shareId: GuestShareId,
@@ -23485,9 +23487,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           Effect.map(Effect.mapError(shellProjectionError)),
         );
     }),
-    getThreadShell: Effect.fn("OrchestratorV2.getThreadShell")(function (threadId) {
+    getThreadShell: Effect.fn("OrchestratorV2.getThreadShell")(function (threadId, options) {
       return projectionStore
-        .getThreadShell(threadId)
+        .getThreadShell(threadId, options)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
     }),
     findGuestShareThreadId: Effect.fn("OrchestratorV2.findGuestShareThreadId")(function (shareId) {

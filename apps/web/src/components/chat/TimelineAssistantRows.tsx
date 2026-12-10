@@ -6,6 +6,7 @@ import {
   readAloudHighlightRoot,
 } from "../../speech/readAloudHighlight";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
+import { presentAssistantReply, presentCodeViewAssistantReply } from "@t3tools/shared/noReply";
 import { MessageId, TurnItemId } from "@t3tools/contracts";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import { agentWorkingDirectories } from "@t3tools/client-runtime/workspace-basename-lookup";
@@ -47,57 +48,71 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     row.projectedItem?.item.id,
   );
   const text = liveText ?? row.message.text;
+  const presented = ctx.promachos
+    ? presentAssistantReply(text, { streaming: Boolean(row.message.streaming) })
+    : presentCodeViewAssistantReply(text, { streaming: Boolean(row.message.streaming) });
+  if (presented.kind === "hidden") return null;
+  const isNoReplyNote = presented.kind === "noReplyNote";
+  const displayText = presented.kind === "text" ? presented.text : "";
+  const effectiveMessage =
+    displayText === row.message.text ? row.message : { ...row.message, text: displayText };
   const readAloudId = `${ctx.routeThreadKey}:${row.message.id}`;
   const messageText =
-    !row.message.streaming && !row.suppressEmptyResponse && text.trim().length === 0
+    !row.message.streaming && !row.suppressEmptyResponse && displayText.trim().length === 0
       ? gt`(empty response)`
-      : text;
+      : displayText;
 
   return (
     <>
       <div className={cn("relative min-w-0 px-1 py-0.5", ctx.promachos && "@container")}>
         <MessageAuthorHeading>{APP_BASE_NAME}</MessageAuthorHeading>
-        <div
-          data-thread-find-text="true"
-          ref={readAloudHighlightRoot(readAloudId)}
-          onMouseMove={(event) => hoverReadAloudWord(readAloudId, event.nativeEvent)}
-          onMouseLeave={() => clearReadAloudHover(readAloudId)}
-          onClick={(event) => {
-            const reading = jumpReadAloudOnClick(readAloudId, text, event.nativeEvent);
-            if (reading)
-              void reading.then(() => toastReadAloudError(readAloudId, gt`Could not read aloud`));
-          }}
-        >
-          <AssistantCitationSource
-            messageId={row.message.id}
-            {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
-            itemKey={row.id}
-            request={ctx.citationRequest}
-            listRef={ctx.listRef}
+        {isNoReplyNote ? (
+          <p data-no-reply-note="true" className="text-muted-foreground text-xs italic">
+            {gt`No reply`}
+          </p>
+        ) : (
+          <div
+            data-thread-find-text="true"
+            ref={readAloudHighlightRoot(readAloudId)}
+            onMouseMove={(event) => hoverReadAloudWord(readAloudId, event.nativeEvent)}
+            onMouseLeave={() => clearReadAloudHover(readAloudId)}
+            onClick={(event) => {
+              const reading = jumpReadAloudOnClick(readAloudId, displayText, event.nativeEvent);
+              if (reading)
+                void reading.then(() => toastReadAloudError(readAloudId, gt`Could not read aloud`));
+            }}
           >
-            <ChatMarkdown
-              {...(ctx.promachos ? PROMACHOS_BUBBLE_MARKDOWN : {})}
-              text={messageText}
-              renderInsights
-              previewMarkdownFences
-              cwd={ctx.markdownCwd}
-              agentDirectories={() =>
-                ctx.threadRef && row.projectedItem
-                  ? agentWorkingDirectories(readThreadTurnItems(ctx.threadRef), row.projectedItem)
-                  : []
-              }
-              threadRef={ctx.threadRef ?? undefined}
-              isStreaming={Boolean(row.message.streaming)}
-              streamingId={row.message.id}
-              lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
-              skills={ctx.skills}
-              headingLevelOffset={MESSAGE_HEADING_LEVEL}
-              onUseArtifactTemplate={ctx.onUseArtifactTemplate}
-              onRunShellCommand={ctx.onRunShellCommand}
-              onImageExpand={ctx.onImageExpand}
-            />
-          </AssistantCitationSource>
-        </div>
+            <AssistantCitationSource
+              messageId={row.message.id}
+              {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
+              itemKey={row.id}
+              request={ctx.citationRequest}
+              listRef={ctx.listRef}
+            >
+              <ChatMarkdown
+                {...(ctx.promachos ? PROMACHOS_BUBBLE_MARKDOWN : {})}
+                text={messageText}
+                renderInsights
+                previewMarkdownFences
+                cwd={ctx.markdownCwd}
+                agentDirectories={() =>
+                  ctx.threadRef && row.projectedItem
+                    ? agentWorkingDirectories(readThreadTurnItems(ctx.threadRef), row.projectedItem)
+                    : []
+                }
+                threadRef={ctx.threadRef ?? undefined}
+                isStreaming={Boolean(row.message.streaming)}
+                streamingId={row.message.id}
+                lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
+                skills={ctx.skills}
+                headingLevelOffset={MESSAGE_HEADING_LEVEL}
+                onUseArtifactTemplate={ctx.onUseArtifactTemplate}
+                onRunShellCommand={ctx.onRunShellCommand}
+                onImageExpand={ctx.onImageExpand}
+              />
+            </AssistantCitationSource>
+          </div>
+        )}
         {!row.showAssistantMeta && row.projectedItem?.item.status === "interrupted" ? (
           <div className="mt-1.5 flex">
             <AssistantStatusBadge status="interrupted" />
@@ -108,8 +123,8 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             <PromachosAssistantMeta
               at={row.message.updatedAt}
               reply={
-                row.projectedItem
-                  ? { message: row.message, itemId: row.projectedItem.sourceItemId }
+                !isNoReplyNote && row.projectedItem
+                  ? { message: effectiveMessage, itemId: row.projectedItem.sourceItemId }
                   : undefined
               }
             />
@@ -118,7 +133,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
           <AssistantMessageMeta
             className="mt-1.5"
             projectedItem={row.projectedItem}
-            message={row.message}
+            message={effectiveMessage}
             showCopyButton={row.showAssistantCopyButton}
             copyStreaming={row.assistantCopyStreaming}
           />
@@ -229,12 +244,21 @@ export function AssistantMetaTimelineRow({
 }: {
   row: Extract<TimelineRow, { kind: "assistant-meta" }>;
 }) {
+  const ctx = use(TimelineRowCtx);
+  const presented = ctx.promachos
+    ? presentAssistantReply(row.message.text, { streaming: Boolean(row.message.streaming) })
+    : presentCodeViewAssistantReply(row.message.text, {
+        streaming: Boolean(row.message.streaming),
+      });
+  const displayText = presented.kind === "text" ? presented.text : "";
+  const effectiveMessage =
+    displayText === row.message.text ? row.message : { ...row.message, text: displayText };
   return (
     <div className="px-1">
       <AssistantMessageMeta
         className="mt-0.5"
         projectedItem={row.projectedItem}
-        message={row.message}
+        message={effectiveMessage}
         showCopyButton={row.showAssistantCopyButton}
         copyStreaming={row.assistantCopyStreaming}
         alwaysVisible

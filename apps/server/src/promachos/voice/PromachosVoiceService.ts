@@ -2086,7 +2086,13 @@ const make = Effect.gen(function* () {
         yield* sendFrame({ type: "state", state: "listening" });
 
         // 3. Cursor-tracked thread event narration fiber.
-        const narrationState = createNarrationState(initialEventCursor);
+        const initialTurnItems = yield* projections
+          .getThreadRecords(binding.threadId, ["turnItems"])
+          .pipe(
+            Effect.map((records) => records.turnItems),
+            Effect.orElseSucceed(() => undefined),
+          );
+        const narrationState = createNarrationState(initialEventCursor, initialTurnItems);
         const narrationFiber = yield* eventSink
           .stream({ threadId: binding.threadId, afterSequence: initialEventCursor })
           .pipe(

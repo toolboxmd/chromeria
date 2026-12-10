@@ -1083,3 +1083,10 @@ apps/web/src/components/settings/StorageSettings.tsx
 apps/web/src/components/settings/scopedSettings.test.ts
 apps/web/src/components/settings/scopedSettings.ts
 packages/shared/src/serverSettings.test.ts
+
+# Promachos no-reply marker readers (#1259)
+apps/mobile-nitro/src/features/thread/Timeline.tsx
+apps/server/src/orchestration-v2/ThreadSearch.test.ts
+apps/server/src/orchestration-v2/ThreadSearch.ts
+packages/shared/src/threadFindText.test.ts
+packages/shared/src/threadFindText.ts

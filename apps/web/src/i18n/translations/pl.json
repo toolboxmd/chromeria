@@ -12499,6 +12499,7 @@
   "7ac4455553fe632a": "Kontynuuj",
   "dbdefddd97dbdbac": "Przenieś wątek",
   "2eb5dc55455e0d27": "(pusta odpowiedź)",
+  "5602d61816870977": "Brak odpowiedzi",
   "afe99176d9110617": "Forkuj z tej odpowiedzi",
   "11fc20f20336b19a": "Odpowiedz na tę odpowiedź",
   "f6958f38dc87c712": "Forkuj z tej odpowiedzi",
@@ -12564,9 +12565,6 @@
       }
     ]
   ],
-  "167b72483c48fc40": "Plik jest niedostępny.",
-  "e544353b2d8a5979": "Otwieranie…",
-  "b7fc3c8b11777d62": ["Otwórz ", ["name"]],
   "6c7a46304d5a10a9": ["Osiągnięto limit użycia. Ponów po ", ["resetTime"], "."],
   "1879b8ed43369156": "Osiągnięto limit użycia.",
   "f6d3932712b66fe8": [["label"], ", wywołanie narzędzia nie powiodło się"],
@@ -12654,8 +12652,6 @@
       "c": "”"
     }
   ],
-  "cc58d74d2f63d6fc": "View device",
-  "f9e08a2beb1ea60a": "View browser",
   "91aadfc843c600de": "Zweryfikuj konto Google",
   "a2aaca7ff8310186": "Otwórz czat",
   "3a02a2fef4bc8115": "Aktywność",
@@ -12685,6 +12681,11 @@
     }
   ],
   "e9b38212eb281365": "Kompaktowanie…",
+  "167b72483c48fc40": "Plik jest niedostępny.",
+  "e544353b2d8a5979": "Otwieranie…",
+  "b7fc3c8b11777d62": ["Otwórz ", ["name"]],
+  "cc58d74d2f63d6fc": "View device",
+  "f9e08a2beb1ea60a": "View browser",
   "a78b9776c0784943": "Agent",
   "4a6f2a7f22f6edd4": "Wysiłek",
   "2021121537d174f1": "Wysiłek rozumowania",

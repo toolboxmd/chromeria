@@ -72,11 +72,13 @@ export function PromachosConversationRow(props: {
           <Text numberOfLines={1} className="min-w-0 flex-1 text-base text-foreground-secondary">
             {latest === null
               ? m(PREVIEW[status])
-              : latest.role === "user"
-                ? gt({
-                    context: "Promachos conversation preview of the user's own message",
-                  })`You: ${{ text: latest.text }}`
-                : latest.text}
+              : latest.noReply
+                ? m(msg("No reply"))
+                : latest.role === "user"
+                  ? gt({
+                      context: "Promachos conversation preview of the user's own message",
+                    })`You: ${{ text: latest.text }}`
+                  : latest.text}
           </Text>
           {unread ? <View className="size-2.5 rounded-full bg-primary" /> : null}
         </View>

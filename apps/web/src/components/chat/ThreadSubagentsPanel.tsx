@@ -508,7 +508,9 @@ function SubagentRowItem(props: {
   const preview = formatCompactPreview(
     (subagent ? subagentDetailPreview(subagent) : null) ??
       (childShell?.latestVisibleMessage?.role === "assistant"
-        ? childShell.latestVisibleMessage.text
+        ? childShell.latestVisibleMessage.noReply
+          ? gt`No reply`
+          : childShell.latestVisibleMessage.text
         : null),
   );
   const timing = toSubagentElapsedInput(row);

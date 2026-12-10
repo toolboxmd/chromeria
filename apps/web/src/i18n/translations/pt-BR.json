@@ -11546,6 +11546,7 @@
   "7ac4455553fe632a": "Continuar",
   "dbdefddd97dbdbac": "Mover thread",
   "2eb5dc55455e0d27": "(resposta vazia)",
+  "5602d61816870977": "Sem resposta",
   "afe99176d9110617": "Criar fork a partir desta resposta",
   "11fc20f20336b19a": "Responder a esta resposta",
   "f6958f38dc87c712": "Criar fork a partir desta resposta",
@@ -11611,9 +11612,6 @@
       }
     ]
   ],
-  "167b72483c48fc40": "O arquivo não está disponível.",
-  "e544353b2d8a5979": "Abrindo…",
-  "b7fc3c8b11777d62": ["Abrir ", ["name"]],
   "6c7a46304d5a10a9": ["Limite de uso atingido. Tente novamente após ", ["resetTime"], "."],
   "1879b8ed43369156": "Limite de uso atingido.",
   "f6d3932712b66fe8": [["label"], ", falha na chamada de ferramenta"],
@@ -11701,8 +11699,6 @@
       "c": "”"
     }
   ],
-  "cc58d74d2f63d6fc": "Ver dispositivo",
-  "f9e08a2beb1ea60a": "Ver navegador",
   "91aadfc843c600de": "Verificar conta Google",
   "a2aaca7ff8310186": "Abrir chat",
   "3a02a2fef4bc8115": "Atividade",
@@ -11732,6 +11728,11 @@
     }
   ],
   "e9b38212eb281365": "Compactando…",
+  "167b72483c48fc40": "O arquivo não está disponível.",
+  "e544353b2d8a5979": "Abrindo…",
+  "b7fc3c8b11777d62": ["Abrir ", ["name"]],
+  "cc58d74d2f63d6fc": "Ver dispositivo",
+  "f9e08a2beb1ea60a": "Ver navegador",
   "a78b9776c0784943": "Agente",
   "4a6f2a7f22f6edd4": "Esforço",
   "2021121537d174f1": "Esforço de raciocínio",

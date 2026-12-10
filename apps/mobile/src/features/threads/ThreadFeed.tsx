@@ -139,6 +139,7 @@ import {
   splitCodexArtifactTemplateMarkdown,
 } from "@t3tools/shared/codexMarkdownDirectives";
 import { CHAT_LIST_ANCHOR_OFFSET, resolveChatListAnchoredEndSpace } from "@t3tools/shared/chatList";
+import { presentAssistantReply, presentCodeViewAssistantReply } from "@t3tools/shared/noReply";
 import { imageMimeType } from "@t3tools/shared/image";
 import { videoMimeType } from "@t3tools/shared/video";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
@@ -3107,7 +3108,16 @@ function renderFeedEntryRow(
       );
     }
 
-    if (renderedText.trim().length === 0 && attachments.length === 0) {
+    const assistantPresented = props.promachos
+      ? presentAssistantReply(renderedText, { streaming: message.streaming })
+      : presentCodeViewAssistantReply(renderedText, { streaming: message.streaming });
+    if (assistantPresented.kind === "hidden" && attachments.length === 0) {
+      return null;
+    }
+    const isNoReplyNote = assistantPresented.kind === "noReplyNote";
+    const assistantText = assistantPresented.kind === "text" ? assistantPresented.text : "";
+
+    if (!isNoReplyNote && assistantText.trim().length === 0 && attachments.length === 0) {
       return null;
     }
 
@@ -3121,14 +3131,18 @@ function renderFeedEntryRow(
             : showAssistantMeta && !(message.runId && props.failedRunIds.has(message.runId))
               ? "mb-5 px-1"
               : "mb-1 px-1",
-          hasWideBlock && "w-full",
+          hasWideBlock && !isNoReplyNote && "w-full",
         )}
         {...(enterAnimated ? { entering: FadeIn.duration(220) } : {})}
       >
-        {renderedText.trim().length > 0 ? (
+        {isNoReplyNote ? (
+          <Text className="text-sm italic text-foreground-tertiary">
+            {props.m(msg("No reply"))}
+          </Text>
+        ) : assistantText.trim().length > 0 ? (
           <MarkdownImageAvailableWidthContext value={props.markdownContentWidth}>
             <AssistantMarkdownContent
-              markdown={renderedText}
+              markdown={assistantText}
               environmentId={props.environmentId}
               citationSource={{ threadId: props.threadId, messageId: message.id }}
               onCiteAssistantText={props.onCiteAssistantText}
@@ -3152,20 +3166,24 @@ function renderFeedEntryRow(
         />
         {showAssistantMeta ? (
           <View className="mt-1 flex-row items-center gap-1">
-            <CopyTextButton
-              accessibilityLabel={m(msg("Copy message"))}
-              text={renderedText}
-              onBeforeCopy={props.onCancelPendingWorkRowCopy}
-              tintColor={iconSubtleColor}
-              buttonSize={props.replyActionSize.button}
-              iconSize={props.replyActionSize.icon}
-            />
-            <AssistantShareButton
-              text={renderedText}
-              iconColor={iconSubtleColor}
-              buttonSize={props.replyActionSize.button}
-              iconSize={props.replyActionSize.icon}
-            />
+            {!isNoReplyNote && assistantText.trim().length > 0 ? (
+              <>
+                <CopyTextButton
+                  accessibilityLabel={m(msg("Copy message"))}
+                  text={assistantText}
+                  onBeforeCopy={props.onCancelPendingWorkRowCopy}
+                  tintColor={iconSubtleColor}
+                  buttonSize={props.replyActionSize.button}
+                  iconSize={props.replyActionSize.icon}
+                />
+                <AssistantShareButton
+                  text={assistantText}
+                  iconColor={iconSubtleColor}
+                  buttonSize={props.replyActionSize.button}
+                  iconSize={props.replyActionSize.icon}
+                />
+              </>
+            ) : null}
             {message.projectedItem ? (
               <AssistantForkButton
                 environmentId={props.environmentId}
@@ -3176,12 +3194,14 @@ function renderFeedEntryRow(
                 sourceTitle={props.threadTitle}
               />
             ) : null}
-            <ReadAloudButton
-              id={readAloudId}
-              text={renderedText}
-              buttonSize={props.replyActionSize.button}
-              iconSize={props.replyActionSize.icon}
-            />
+            {!isNoReplyNote && assistantText.trim().length > 0 ? (
+              <ReadAloudButton
+                id={readAloudId}
+                text={assistantText}
+                buttonSize={props.replyActionSize.button}
+                iconSize={props.replyActionSize.icon}
+              />
+            ) : null}
             <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
               {props.formatMessageTime(message.updatedAt)}
             </Text>
@@ -3497,7 +3517,13 @@ function useThreadFeedPresentation(
     ),
     messages,
   );
-  return promachos ? promachosFeedRows(rows) : rows;
+  return promachos
+    ? promachosFeedRows(rows, {
+        sourceFeed: props.feed,
+        hasMoreHistory: props.historyControls?.hasMoreHistory,
+        historyGaps: props.historyControls?.gaps,
+      })
+    : rows;
 }
 
 type DisclosureLayout = {

@@ -2,6 +2,7 @@ import { delegatedChildIsWorking } from "@t3tools/client-runtime/state/models";
 import type * as DateTime from "effect/DateTime";
 import { msg } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import {
   subagentChildTarget,
   type ThreadRelationshipShellInput,
@@ -278,6 +279,27 @@ export function useAssistantMessageText(
     ref === null || itemId === undefined
       ? EMPTY_ASSISTANT_MESSAGE_TEXT_ATOM
       : environmentThreadDetails.assistantMessageTextAtom(ref, itemId),
+  );
+}
+
+const isStreamingNoReplyPrefix = (text: string | null): boolean | null =>
+  text === null
+    ? null
+    : presentAssistantReply(text, { streaming: true, runHasUser: false }).kind === "hidden";
+
+/**
+ * True while a hideable streaming assistant message is still a prefix of the no-reply marker.
+ * Uses a boolean selector so the timeline re-renders at most once if the stream diverges.
+ */
+export function useStreamingAssistantReplyHidden(
+  ref: ScopedThreadRef | null,
+  itemId: string | undefined,
+): boolean | null {
+  return useAtomValue(
+    ref === null || itemId === undefined
+      ? EMPTY_ASSISTANT_MESSAGE_TEXT_ATOM
+      : environmentThreadDetails.assistantMessageTextAtom(ref, itemId),
+    isStreamingNoReplyPrefix,
   );
 }
 

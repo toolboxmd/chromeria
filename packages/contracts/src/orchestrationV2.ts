@@ -2881,6 +2881,7 @@ export const OrchestrationV2LatestVisibleMessageSummary = Schema.Struct({
   id: MessageId,
   role: OrchestrationV2ConversationMessage.fields.role,
   text: Schema.String,
+  noReply: Schema.optional(Schema.Literal(true)),
   updatedAt: Schema.DateTimeUtc,
 });
 export type OrchestrationV2LatestVisibleMessageSummary =
