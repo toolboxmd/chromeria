@@ -2,7 +2,7 @@ import { AudioModule, setAudioModeAsync, setIsAudioActiveAsync } from "expo-audi
 
 type AudioSessionToken = {
   readonly kind: "playback" | "recording" | "nativeDuplex";
-  readonly onCancel?: () => void;
+  readonly onCancel?: () => void | Promise<void>;
   readonly onRelease?: () => void;
   released: boolean;
 };
@@ -61,7 +61,7 @@ export function disposeAudioPlayer(player: {
 
 export function acquireAudioSession(
   kind: AudioSessionToken["kind"],
-  onCancel?: () => void,
+  onCancel?: () => void | Promise<void>,
   onRelease?: () => void,
 ) {
   const token: AudioSessionToken = { kind, onCancel, onRelease, released: false };
@@ -75,7 +75,18 @@ export function acquireAudioSession(
   AudioModule.setAudioSessionOwner?.(true);
   owner = token;
   notifyListeners();
-  if (previous && !previous.released) previous.onCancel?.();
+  if (previous && !previous.released) {
+    const cancelResult = previous.onCancel?.();
+    if (cancelResult !== undefined) {
+      // Queue async preemption cleanup (e.g. dictation recorder stop) before the successor activates.
+      void enqueue(() =>
+        Promise.resolve(cancelResult).then(
+          () => {},
+          () => {},
+        ),
+      );
+    }
+  }
   return token;
 }
 

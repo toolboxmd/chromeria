@@ -532,8 +532,8 @@ class T3VoiceLiveModule : Module() {
   private fun isPlaybackActive(): Boolean =
     running.get() && !Thread.currentThread().isInterrupted
 
-  private fun writeSliceLocked(track: AudioTrack, chunk: QueuedAudioChunk, offset: Int): Int {
-    return synchronized(playbackWriteLock) {
+  private fun writeSliceLocked(track: AudioTrack, chunk: QueuedAudioChunk, offset: Int): Int =
+    synchronized(playbackWriteLock) {
       if (!running.get() || chunk.generation != playbackGeneration.get()) {
         -1
       } else {
@@ -549,17 +549,15 @@ class T3VoiceLiveModule : Module() {
         }
       }
     }
-  }
 
-  private fun sleepPlaybackBackoff(): Boolean {
-    return try {
+  private fun sleepPlaybackBackoff(): Boolean =
+    try {
       Thread.sleep(5)
       true
     } catch (_: InterruptedException) {
       Thread.currentThread().interrupt()
       false
     }
-  }
 
   private fun computePcm16Rms(bytes: ByteArray, length: Int): Float {
     val sampleCount = length / 2

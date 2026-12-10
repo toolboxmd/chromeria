@@ -89,6 +89,8 @@ export const voiceInputAtom = Atom.make((get) => {
   );
   let keepAwakeSequence = 0;
   let audioToken: ReturnType<typeof acquireAudioSession> | null = null;
+  let recordingReleased: Promise<void> = Promise.resolve();
+  let resolveRecordingReleased: (() => void) | null = null;
   let recordingMicrophoneOrder: ReadonlyArray<MicrophoneEntry> | null = null;
   const permission = createVoiceRecordingPermission(() => {
     void session.controller.appMovedToBackground();
@@ -131,10 +133,18 @@ export const voiceInputAtom = Atom.make((get) => {
     },
     requestPermission: permission.requestPermission,
     configureRecording: async () => {
+      resolveRecordingReleased?.();
+      recordingReleased = new Promise<void>((resolve) => {
+        resolveRecordingReleased = resolve;
+      });
+      const currentRelease = recordingReleased;
       const token = acquireAudioSession("recording", () => {
         session.controller.cancel();
+        return currentRelease;
       });
       if (!isAudioSessionOwner(token)) {
+        resolveRecordingReleased?.();
+        resolveRecordingReleased = null;
         throw new Error("Microphone is currently in use by an active voice call.");
       }
       audioToken = token;
@@ -161,12 +171,17 @@ export const voiceInputAtom = Atom.make((get) => {
       } catch (error) {
         audioToken = null;
         await releaseAudioSession(token).catch(() => {});
+        resolveRecordingReleased?.();
+        resolveRecordingReleased = null;
         throw error;
       }
     },
     releaseRecording: async () => {
-      if (audioToken) await releaseAudioSession(audioToken);
+      const token = audioToken;
       audioToken = null;
+      if (token) await releaseAudioSession(token);
+      resolveRecordingReleased?.();
+      resolveRecordingReleased = null;
     },
     deleteRecording: (uri) => new File(uri).delete(),
     sampleRecording: () => {

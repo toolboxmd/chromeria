@@ -186,7 +186,9 @@ export class PromachosVoiceCallController {
 
   private sessionSeq = 0;
   private socket: PromachosVoiceSocketLike | null = null;
-  private audioSession: PromachosVoiceAudioSessionHandle | null = null;
+  private duplexLease: PromachosVoiceAudioSessionHandle | null = null;
+  private duplexLeaseRefCount = 0;
+  private activeCallHasLease = false;
   private nativeSubs: Array<{ remove(): void }> = [];
   private activeNativeOwnerSeq: number | null = null;
   private pendingNativeStartSeq: number | null = null;
@@ -228,6 +230,49 @@ export class PromachosVoiceCallController {
   dismissErrorBanner(): void {
     if (this.snapshot.errorBanner === null) return;
     this.setSnapshot({ errorBanner: null });
+  }
+
+  private async acquireDuplexLease(): Promise<
+    { readonly ok: true } | { readonly ok: false; readonly code: string; readonly message: string }
+  > {
+    if (this.duplexLease !== null) {
+      this.duplexLeaseRefCount += 1;
+      return { ok: true };
+    }
+    const handle = this.deps.acquireNativeDuplexSession();
+    if (!handle.acquire()) {
+      return {
+        ok: false,
+        code: "audio_session_busy",
+        message: m(msg("Could not claim audio session for voice call.")),
+      };
+    }
+    const activated = await handle.activate();
+    if (!activated) {
+      await handle.release().catch(() => {});
+      return {
+        ok: false,
+        code: "audio_session_failed",
+        message: m(msg("Could not activate audio session for voice call.")),
+      };
+    }
+    if (this.duplexLease === null) {
+      this.duplexLease = handle;
+    } else {
+      await handle.release().catch(() => {});
+    }
+    this.duplexLeaseRefCount += 1;
+    return { ok: true };
+  }
+
+  private async releaseDuplexLease(): Promise<void> {
+    if (this.duplexLeaseRefCount <= 0) return;
+    this.duplexLeaseRefCount -= 1;
+    if (this.duplexLeaseRefCount === 0 && this.duplexLease !== null) {
+      const lease = this.duplexLease;
+      this.duplexLease = null;
+      await lease.release().catch(() => {});
+    }
   }
 
   private enqueueNativeLifecycle<T>(operation: () => Promise<T>): Promise<T> {
@@ -305,41 +350,27 @@ export class PromachosVoiceCallController {
       return;
     }
 
-    // 2. Acquire nativeDuplex audio session ownership BEFORE startVoiceCall RPC.
-    const localAudioSession = this.deps.acquireNativeDuplexSession();
-    const acquired = localAudioSession.acquire();
-    if (!acquired) {
+    // 2. Acquire controller-owned nativeDuplex lease BEFORE startVoiceCall RPC.
+    // Activating the lease also awaits any preempted dictation recorder's async release.
+    const leaseResult = await this.acquireDuplexLease();
+    if (!leaseResult.ok) {
       if (seq !== this.sessionSeq) return;
       this.setSnapshot({
         phase: "idle",
-        errorBanner: {
-          code: "audio_session_busy",
-          message: m(msg("Could not claim audio session for voice call.")),
-        },
+        errorBanner: { code: leaseResult.code, message: leaseResult.message },
       });
       return;
     }
-
-    const activated = await localAudioSession.activate();
     if (seq !== this.sessionSeq) {
-      await localAudioSession.release().catch(() => {});
+      await this.releaseDuplexLease();
       return;
     }
-    if (!activated) {
-      await localAudioSession.release().catch(() => {});
-      this.setSnapshot({
-        phase: "idle",
-        errorBanner: {
-          code: "audio_session_failed",
-          message: m(msg("Could not activate audio session for voice call.")),
-        },
-      });
-      return;
-    }
+    this.activeCallHasLease = true;
 
     const wsBaseUrl = this.deps.resolveWsBaseUrl(request.environmentId);
     if (!wsBaseUrl) {
-      await localAudioSession.release().catch(() => {});
+      this.activeCallHasLease = false;
+      await this.releaseDuplexLease();
       this.setSnapshot({
         phase: "idle",
         errorBanner: {
@@ -352,7 +383,8 @@ export class PromachosVoiceCallController {
 
     const nativeModule = this.deps.getNativeModule();
     if (!nativeModule) {
-      await localAudioSession.release().catch(() => {});
+      this.activeCallHasLease = false;
+      await this.releaseDuplexLease();
       this.setSnapshot({
         phase: "idle",
         errorBanner: {
@@ -362,8 +394,6 @@ export class PromachosVoiceCallController {
       });
       return;
     }
-
-    this.audioSession = localAudioSession;
 
     // 3. Call promachos.startVoiceCall RPC with any pending nextCallOverrides.
     const rpcInput: PromachosStartVoiceCallInput = {
@@ -382,11 +412,6 @@ export class PromachosVoiceCallController {
       started = await this.deps.startVoiceCallRpc(request.environmentId, rpcInput);
     } catch (error) {
       if (seq !== this.sessionSeq) {
-        // Stale startRpc resolved/rejected after a newer call or hangup: only dispose our local handle.
-        if (this.audioSession === localAudioSession) {
-          this.audioSession = null;
-        }
-        await localAudioSession.release().catch(() => {});
         return;
       }
       const err = errorMessageOf(error, m(msg("Could not start voice call.")));
@@ -399,11 +424,6 @@ export class PromachosVoiceCallController {
     }
 
     if (seq !== this.sessionSeq) {
-      // Stale startRpc resolved after hangup/replacement: never tear down the replacement call!
-      if (this.audioSession === localAudioSession) {
-        this.audioSession = null;
-      }
-      await localAudioSession.release().catch(() => {});
       return;
     }
 
@@ -427,15 +447,16 @@ export class PromachosVoiceCallController {
       speed: effectiveSpeed,
     });
 
-    // 4. Subscribe to native events BEFORE start() so startup errors are never missed,
-    // and serialize native start/stop so stale calls never clobber a replacement call.
-    this.attachNativeListeners(nativeModule, seq);
+    // 4. Serialize native listener attachment + start() after any prior call's native cleanup,
+    // holding a native-lifecycle lease ref so failed redials never release duplex ownership early.
     this.pendingNativeStartSeq = seq;
+    this.duplexLeaseRefCount += 1;
     let nativeStartResult: { aecEnabled: boolean } | null = null;
     try {
       nativeStartResult = await this.enqueueNativeLifecycle(async () => {
         try {
           if (seq !== this.sessionSeq) return null;
+          this.attachNativeListeners(nativeModule, seq);
           const res = await nativeModule.start({
             inputSampleRate: started.inputSampleRate,
             outputSampleRate: started.outputSampleRate,
@@ -443,6 +464,7 @@ export class PromachosVoiceCallController {
             muted: this.snapshot.muted,
           });
           if (seq !== this.sessionSeq) {
+            this.detachNativeListeners();
             // Stale start resolved after hangup/replacement: stop ONLY if no newer call owns the native engine.
             if (this.activeNativeOwnerSeq === null) {
               await nativeModule.stop().catch(() => {});
@@ -455,14 +477,11 @@ export class PromachosVoiceCallController {
           if (this.pendingNativeStartSeq === seq) {
             this.pendingNativeStartSeq = null;
           }
+          await this.releaseDuplexLease();
         }
       });
     } catch (error) {
       if (seq !== this.sessionSeq) {
-        if (this.audioSession === localAudioSession) {
-          this.audioSession = null;
-          await localAudioSession.release().catch(() => {});
-        }
         return;
       }
       const err = errorMessageOf(error, m(msg("Could not start native audio engine.")));
@@ -475,10 +494,6 @@ export class PromachosVoiceCallController {
     }
 
     if (seq !== this.sessionSeq || nativeStartResult === null) {
-      if (this.audioSession === localAudioSession) {
-        this.audioSession = null;
-        await localAudioSession.release().catch(() => {});
-      }
       return;
     }
 
@@ -561,7 +576,7 @@ export class PromachosVoiceCallController {
   }
 
   async endCall(): Promise<void> {
-    if (this.snapshot.phase === "idle" && this.socket === null && this.audioSession === null) {
+    if (this.snapshot.phase === "idle" && this.socket === null && !this.activeCallHasLease) {
       return;
     }
     const preserveTranscriptWarning =
@@ -984,10 +999,10 @@ export class PromachosVoiceCallController {
     const retiringSeq = this.sessionSeq;
     const nextSeq = ++this.sessionSeq;
 
-    // Capture retiring call's handles synchronously before any await so a replacement call's
-    // handles are never released or stopped by this retiring teardown.
-    const retiringAudioSession = this.audioSession;
-    this.audioSession = null;
+    // Capture retiring call's ownership flags synchronously before any await so a replacement
+    // call's lease or native engine is never released or stopped by this retiring teardown.
+    const releaseCallLease = this.activeCallHasLease;
+    this.activeCallHasLease = false;
     const retiringNativeOwner = this.activeNativeOwnerSeq === retiringSeq ? retiringSeq : null;
     if (retiringNativeOwner !== null) {
       this.activeNativeOwnerSeq = null;
@@ -1111,13 +1126,13 @@ export class PromachosVoiceCallController {
           }
         });
       } else if (hadPendingNativeStart) {
-        // Hold retiringAudioSession until the pending nativeModule.start() + stale stop() finishes,
-        // so dictation cannot claim the shared iOS AVAudioSession before native cleanup completes.
+        // Wait for the pending nativeModule.start() + stale stop() cleanup (which also holds its
+        // own lease ref) before finishing teardown.
         await this.nativeLifecycleTail;
       }
     } finally {
-      if (retiringAudioSession) {
-        await retiringAudioSession.release().catch(() => {});
+      if (releaseCallLease) {
+        await this.releaseDuplexLease();
       }
     }
   }

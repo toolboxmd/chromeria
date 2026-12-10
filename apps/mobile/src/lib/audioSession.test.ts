@@ -92,4 +92,43 @@ describe("audioSession nativeDuplex mode", () => {
 
     await releaseAudioSession(duplex2);
   });
+
+  it("awaits an active recording owner's async preemption stop before nativeDuplex activates", async () => {
+    let finishRecorderStop!: () => void;
+    const stopPromise = new Promise<void>((resolve) => {
+      finishRecorderStop = resolve;
+    });
+    const order: string[] = [];
+
+    const recording = acquireAudioSession("recording", () => {
+      order.push("dictation_cancel_started");
+      return stopPromise.then(() => {
+        order.push("dictation_recorder_stopped");
+      });
+    });
+    expect(isAudioSessionOwner(recording)).toBe(true);
+
+    const duplex = acquireAudioSession("nativeDuplex");
+    let activated = false;
+    const activatePromise = activateAudioSession(duplex).then((ok) => {
+      activated = ok;
+      order.push("duplex_activated");
+      return ok;
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(activated).toBe(false);
+    expect(order).toEqual(["dictation_cancel_started"]);
+
+    finishRecorderStop();
+    expect(await activatePromise).toBe(true);
+    expect(order).toEqual([
+      "dictation_cancel_started",
+      "dictation_recorder_stopped",
+      "duplex_activated",
+    ]);
+
+    await releaseAudioSession(duplex);
+  });
 });

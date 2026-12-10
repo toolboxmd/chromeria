@@ -444,14 +444,13 @@ describe("PromachosVoiceCallController", () => {
       startedAt: "2026-12-10T06:20:00.000Z",
     });
 
-    // Now stale call 1 RPC resolves -> must NOT tear down call 2!
+    // Now stale call 1 RPC resolves -> must NOT tear down call 2 or release the shared duplex lease!
     resolveFirst(makeStartResult({ callId: CALL_ID_1 }));
     await firstStart;
 
     expect(controller.getSnapshot().phase).toBe("listening");
     expect(controller.getSnapshot().callId).toBe(CALL_ID_2);
-    expect(audioHandles[0]!.release).toHaveBeenCalled();
-    expect(audioHandles[1]!.release).not.toHaveBeenCalled();
+    expect(audioHandles[audioHandles.length - 1]!.release).not.toHaveBeenCalled();
   });
 
   it("surfaces busy, mic denial, and transcript_persistence_failed in a persistent dismissible error banner", async () => {
@@ -511,8 +510,9 @@ describe("PromachosVoiceCallController", () => {
     await endA;
     await startB;
 
-    expect(audioHandles[0]!.release).toHaveBeenCalledTimes(1);
-    expect(audioHandles[1]!.release).not.toHaveBeenCalled();
+    // Controller holds a single ref-counted duplex lease across overlapping calls A -> B.
+    expect(audioHandles).toHaveLength(1);
+    expect(audioHandles[0]!.release).not.toHaveBeenCalled();
     expect(controller.getSnapshot().phase).toBe("connecting");
   });
 
@@ -543,10 +543,7 @@ describe("PromachosVoiceCallController", () => {
     });
 
     const startA = controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(native.start).toHaveBeenCalledTimes(1));
 
     // Hang up call A while its native.start is still pending, then start call B.
     const endA = controller.endCall();
@@ -690,10 +687,7 @@ describe("PromachosVoiceCallController", () => {
     );
 
     const startPromise = controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(native.start).toHaveBeenCalledTimes(1));
 
     // Hang up while native.start is still pending: audioSession must NOT be released yet!
     const endPromise = controller.endCall();
@@ -818,5 +812,103 @@ describe("PromachosVoiceCallController", () => {
     expect(controller.getSnapshot().language).toBe("pl");
     expect(controller.getSnapshot().nextCallOverrides).toEqual({ voice: "Kore", language: "pl" });
     expect(controller.getSnapshot().deferredSettingsNotice).toBe("Applies on next call");
+  });
+
+  it("keeps duplex lease held when a redial RPC fails while call A's native.start cleanup is still pending", async () => {
+    let resolveStartA!: (value: {
+      aecEnabled: boolean;
+      inputSampleRate: number;
+      outputSampleRate: number;
+    }) => void;
+    let rpcCalls = 0;
+    const { controller, native, audioHandles } = createHarness({
+      startVoiceCallRpc: async () => {
+        rpcCalls += 1;
+        if (rpcCalls === 1) return makeStartResult({ callId: CALL_ID_1 });
+        throw { code: "busy", detail: "Server busy" };
+      },
+    });
+    native.start = vi.fn(
+      () =>
+        new Promise<{
+          aecEnabled: boolean;
+          inputSampleRate: number;
+          outputSampleRate: number;
+        }>((resolve) => {
+          resolveStartA = resolve;
+        }),
+    );
+
+    const startA = controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    await vi.waitFor(() => expect(native.start).toHaveBeenCalledTimes(1));
+
+    // End call A while its native.start is pending, then start call B whose RPC fails.
+    const endA = controller.endCall();
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    expect(controller.getSnapshot().errorBanner?.code).toBe("busy");
+
+    // Duplex lease MUST remain held until A's pending native.start + stale native.stop completes!
+    expect(audioHandles).toHaveLength(1);
+    expect(audioHandles[0]!.release).not.toHaveBeenCalled();
+
+    // Resolve A's native.start -> stale native.stop runs -> ONLY THEN duplex lease releases.
+    resolveStartA({ aecEnabled: true, inputSampleRate: 16_000, outputSampleRate: 24_000 });
+    await startA;
+    await endA;
+
+    expect(native.stop).toHaveBeenCalledTimes(1);
+    expect(audioHandles[0]!.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not attach call B's native listeners until call A's native lifecycle cleanup finishes", async () => {
+    let resolveStartA!: (value: {
+      aecEnabled: boolean;
+      inputSampleRate: number;
+      outputSampleRate: number;
+    }) => void;
+    let startCalls = 0;
+    const { controller, native, sockets } = createHarness();
+    native.start = vi.fn(() => {
+      startCalls += 1;
+      if (startCalls === 1) {
+        return new Promise<{
+          aecEnabled: boolean;
+          inputSampleRate: number;
+          outputSampleRate: number;
+        }>((resolve) => {
+          resolveStartA = resolve;
+        });
+      }
+      return Promise.resolve({
+        aecEnabled: true,
+        inputSampleRate: 16_000,
+        outputSampleRate: 24_000,
+      });
+    });
+
+    const startA = controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    await vi.waitFor(() => expect(native.start).toHaveBeenCalledTimes(1));
+
+    // End call A during native startup, then start call B whose RPC completes while A is still in nativeLifecycleTail.
+    const endA = controller.endCall();
+    const startB = controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Emit capture_read_failed from retiring call A before A finishes -> call B must NOT be torn down!
+    native.emit("onError", { code: "capture_read_failed", message: "Stale error from call A" });
+    expect(controller.getSnapshot().phase).toBe("connecting");
+    expect(controller.getSnapshot().errorBanner).toBeNull();
+
+    // Once A finishes and stops, B attaches its own listeners, starts its native engine, and opens WS.
+    resolveStartA({ aecEnabled: true, inputSampleRate: 16_000, outputSampleRate: 24_000 });
+    await startA;
+    await endA;
+    await startB;
+
+    expect(controller.getSnapshot().phase).toBe("connecting");
+    expect(controller.getSnapshot().errorBanner).toBeNull();
+    expect(sockets).toHaveLength(1);
   });
 });
