@@ -1,5 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
   DeviceHostId,
   DeviceId,
   DeviceOperationError,
@@ -10,15 +13,21 @@ import {
   type DeviceSummary,
 } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeWS from "@effect/platform-node/NodeWS";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import { HttpClient, HttpClientResponse, HttpRouter, HttpServer } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 import { McpSchema, McpServer } from "effect/ai";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -30,6 +39,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceHost from "./DeviceHost.ts";
+import * as DeviceHubProxy from "./DeviceHubProxy.ts";
 import * as DeviceService from "./DeviceService.ts";
 import {
   makeLocalMirrorRunner,
@@ -2288,7 +2298,7 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
           streamService.trackAndroidMirrorStream!(
             LOCAL_DEVICE_HOST_ID,
             TV_SERIAL,
-            ({ sessionEnded, trackHandshake }) =>
+            ({ sessionEnded, trackHandshake, confirmStartup }) =>
               Effect.gen(function* () {
                 yield* trackHandshake(
                   Deferred.succeed(handshakeStarted, undefined).pipe(
@@ -2303,6 +2313,7 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
                     ),
                   ),
                 );
+                confirmStartup();
                 yield* Deferred.succeed(handshakeDone, undefined);
                 yield* sessionEnded;
               }),
@@ -2974,5 +2985,553 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
       });
       expect(mirrorState.hostProcesses.has(5601)).toBe(true);
     }),
+  );
+
+  it.effect(
+    "DeviceHubProxy closes rawUpstream before trackAndroidMirrorStream releases and tracks confirmStartup accurately",
+    () =>
+      Effect.gen(function* () {
+        let sendInitialFrame = true;
+        const confirmedStates: boolean[] = [];
+        const hubConnected = Promise.withResolvers<void>();
+        let currentSessionEnded = yield* Deferred.make<void>();
+        let currentUpstreamClosed = Promise.withResolvers<void>();
+        let currentCleanupDone = yield* Deferred.make<void>();
+
+        const hub = yield* Effect.acquireRelease(
+          Effect.sync(() => new NodeWS.WebSocketServer({ host: "127.0.0.1", port: 0 })),
+          (server) =>
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  for (const client of server.clients) client.terminate();
+                  server.close(() => resolve());
+                }),
+            ),
+        );
+        if (!hub.address()) {
+          yield* Effect.promise(
+            () => new Promise<void>((resolve) => hub.once("listening", resolve)),
+          );
+        }
+        const address = hub.address();
+        if (typeof address !== "object" || !address) throw new Error("Missing hub port");
+        let secondConnected = Promise.withResolvers<void>();
+        let connectionCount = 0;
+        hub.on("connection", (socket) => {
+          connectionCount++;
+          const closed = currentUpstreamClosed;
+          socket.once("close", closed.resolve);
+          if (sendInitialFrame) {
+            socket.send(Uint8Array.of(0x01, 0x02));
+          }
+          if (connectionCount === 1) {
+            hubConnected.resolve();
+          } else {
+            secondConnected.resolve();
+          }
+        });
+
+        const services = yield* Layer.build(
+          HttpRouter.serve(DeviceHubProxy.layer, { disableListenLog: true }).pipe(
+            Layer.provideMerge(NodeHttpServer.layerTest),
+            Layer.provide(
+              Layer.mock(SessionStore.SessionStore, {
+                cookieName: "test",
+                legacyCookieName: undefined,
+                awaitInvalidation: () => Effect.never,
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
+                authenticateWebSocketUpgrade: () =>
+                  Effect.succeed({
+                    sessionId: AuthSessionId.make("test"),
+                    subject: "test",
+                    method: "bearer-access-token",
+                    scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                  }),
+              } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]),
+            ),
+            Layer.provide(
+              Layer.mock(DeviceService.DeviceService)({
+                currentReadiness: () =>
+                  Effect.succeed({
+                    hostId: LOCAL_DEVICE_HOST_ID,
+                    hub: { origin: `http://127.0.0.1:${address.port}` },
+                  } as DeviceService.DeviceReadiness),
+                trackAndroidMirrorStream: (_hostId, _deviceId, run) => {
+                  let confirmed = false;
+                  const ended = currentSessionEnded;
+                  const upstreamClosed = currentUpstreamClosed.promise;
+                  const cleanupDone = currentCleanupDone;
+                  return Effect.acquireUseRelease(
+                    Effect.void,
+                    () =>
+                      run({
+                        sessionEnded: Deferred.await(ended),
+                        trackHandshake: (effect) => effect,
+                        confirmStartup: () => {
+                          confirmed = true;
+                        },
+                      }),
+                    // Awaiting upstreamClosed INSIDE trackAndroidMirrorStream's release proves
+                    // rawUpstream is closed before release runs (outer-scope release would deadlock).
+                    () =>
+                      Effect.promise(() => upstreamClosed).pipe(
+                        Effect.andThen(
+                          Effect.sync(() => {
+                            confirmedStates.push(confirmed);
+                          }),
+                        ),
+                        Effect.andThen(Deferred.succeed(cleanupDone, undefined)),
+                      ),
+                  );
+                },
+              }),
+            ),
+          ),
+        );
+        const origin = HttpServer.formatAddress(
+          Context.get(services, HttpServer.HttpServer).address,
+        ).replace(/^http/, "ws");
+
+        // Subcase A: hub sends a frame after 101 -> confirmStartup called, and rawUpstream closes before cleanup.
+        const firstFrame = Promise.withResolvers<void>();
+        const client1 = yield* Effect.acquireRelease(
+          Effect.sync(
+            () =>
+              new WebSocket(
+                `${origin}/api/device-hub/vendor/serve-emu/ws?device=${encodeURIComponent(OTHER_SERIAL)}&wsTicket=test`,
+              ),
+          ),
+          (socket) => Effect.sync(() => socket.close()),
+        );
+        client1.addEventListener("message", () => firstFrame.resolve(), { once: true });
+        yield* Effect.promise(() => hubConnected.promise);
+        yield* Effect.promise(() => firstFrame.promise);
+        yield* Deferred.succeed(currentSessionEnded, undefined);
+        yield* Deferred.await(currentCleanupDone);
+        expect(confirmedStates).toEqual([true]);
+
+        // Subcase B: hub accepts 101 but router.ensure never sends a frame before sessionEnded ->
+        // confirmStartup stays false and rawUpstream still closes before cleanup.
+        sendInitialFrame = false;
+        currentSessionEnded = yield* Deferred.make<void>();
+        currentUpstreamClosed = Promise.withResolvers<void>();
+        currentCleanupDone = yield* Deferred.make<void>();
+        secondConnected = Promise.withResolvers<void>();
+        const client2Opened = Promise.withResolvers<void>();
+        const client2 = yield* Effect.acquireRelease(
+          Effect.sync(
+            () =>
+              new WebSocket(
+                `${origin}/api/device-hub/vendor/serve-emu/ws?device=${encodeURIComponent(OTHER_SERIAL)}&wsTicket=test`,
+              ),
+          ),
+          (socket) => Effect.sync(() => socket.close()),
+        );
+        client2.addEventListener("open", () => client2Opened.resolve(), { once: true });
+        yield* Effect.promise(() => secondConnected.promise);
+        yield* Effect.promise(() => client2Opened.promise);
+        yield* Deferred.succeed(currentSessionEnded, undefined);
+        yield* Deferred.await(currentCleanupDone);
+        expect(confirmedStates).toEqual([true, false]);
+      }),
+  );
+
+  it.effect(
+    "DeviceHubProxy wraps every device-scoped serve-emu HTTP route in trackAndroidMirrorActivity and skips fleet listing",
+    () =>
+      Effect.gen(function* () {
+        const tracked: Array<{ readonly hostId: string; readonly deviceId: string }> = [];
+        const unexpectedOperation = Effect.die("Unexpected device operation");
+        const client = HttpClient.make((request) =>
+          Effect.succeed(HttpClientResponse.fromWeb(request, new Response("ok", { status: 200 }))),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(
+          DeviceHubProxy.layer.pipe(
+            Layer.provideMerge(
+              Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+                authenticateWebSocketUpgrade: () =>
+                  Effect.succeed({
+                    sessionId: AuthSessionId.make("test"),
+                    subject: "test",
+                    method: "bearer-access-token",
+                    scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                  }),
+              }),
+            ),
+            Layer.provideMerge(
+              Layer.mock(DeviceService.DeviceService)({
+                currentReadiness: () =>
+                  Effect.succeed({
+                    hostId: LOCAL_DEVICE_HOST_ID,
+                    nodePath: "node",
+                    hub: { origin: "http://hub.test", token: "hub-token" },
+                    devices: {
+                      list: unexpectedOperation,
+                      boot: () => unexpectedOperation,
+                      attach: () => unexpectedOperation,
+                      shutdown: () => unexpectedOperation,
+                      screenshot: () => unexpectedOperation,
+                    },
+                    run: () => unexpectedOperation,
+                    helpers: { serveSimAxSettings: null, serveSimCli: null },
+                  }),
+                trackAndroidMirrorActivity: (hostId, deviceId, effect) =>
+                  Effect.sync(() => {
+                    tracked.push({ hostId, deviceId });
+                  }).pipe(Effect.andThen(effect)),
+              }),
+            ),
+            Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, client)),
+            Layer.provideMerge(
+              Layer.mock(SessionStore.SessionStore, {
+                cookieName: "test",
+                legacyCookieName: undefined,
+                awaitInvalidation: () => Effect.never,
+              }),
+            ),
+          ),
+          { disableLogger: true },
+        );
+        yield* Effect.ensuring(
+          Effect.promise(async () => {
+            const apiRes = await handler(
+              new Request(
+                `http://proxy.test/api/device-hub/vendor/serve-emu/api?device=${encodeURIComponent(OTHER_SERIAL)}`,
+                { method: "GET" },
+              ),
+            );
+            expect(apiRes.status).toBe(200);
+            const closeRes = await handler(
+              new Request(
+                `http://proxy.test/api/device-hub/vendor/serve-emu/webrtc/close?device=${encodeURIComponent(OTHER_SERIAL)}`,
+                { method: "POST" },
+              ),
+            );
+            expect(closeRes.status).toBe(200);
+            const offerRes = await handler(
+              new Request(
+                `http://proxy.test/api/device-hub/vendor/serve-emu/webrtc/offer?device=${encodeURIComponent(OTHER_SERIAL)}`,
+                { method: "POST" },
+              ),
+            );
+            expect(offerRes.status).toBe(200);
+            const fleetRes = await handler(
+              new Request("http://proxy.test/api/device-hub/vendor/serve-emu/api/devices", {
+                method: "GET",
+              }),
+            );
+            expect(fleetRes.status).toBe(200);
+          }),
+          Effect.promise(dispose),
+        );
+        expect(tracked).toEqual([
+          { hostId: LOCAL_DEVICE_HOST_ID, deviceId: OTHER_SERIAL },
+          { hostId: LOCAL_DEVICE_HOST_ID, deviceId: OTHER_SERIAL },
+          { hostId: LOCAL_DEVICE_HOST_ID, deviceId: OTHER_SERIAL },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "queues a deferred re-check when an unconfirmed Android WS stream aborts during router.ensure and stops the delayed mirror",
+    () =>
+      Effect.gen(function* () {
+        const { host, mirrorState } = makeFakeAndroidHost({
+          hostProcesses: [],
+          deviceProcesses: [[TV_SERIAL, []]],
+        });
+        const settingsLayer = yield* makeSettingsLayer;
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]])).pipe(
+          Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)),
+        );
+        const threadId = ThreadId.make("thread-unconfirmed-ws-ensure");
+        yield* service.open(
+          { threadId, hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL, platform: "android" },
+          { openedByAgent: true },
+        );
+
+        // Stream exits on sessionEnded without confirmStartup (simulating hub still in router.ensure).
+        const streamReady = yield* Deferred.make<void>();
+        const streamFiber = yield* Effect.forkChild(
+          service.trackAndroidMirrorStream!(LOCAL_DEVICE_HOST_ID, TV_SERIAL, ({ sessionEnded }) =>
+            Deferred.succeed(streamReady, undefined).pipe(Effect.andThen(sessionEnded)),
+          ),
+        );
+        yield* Deferred.await(streamReady);
+        yield* service.closeIdleAgentSessions(threadId, Effect.succeed(true));
+        yield* Fiber.join(streamFiber);
+
+        expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+        // An immediate reactor wakeup at t=0 must NOT clear the deferred check prematurely.
+        expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([]);
+        expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+
+        // Hub's router.ensure finishes 2s later and spawns scrcpy PID 91.
+        mirrorState.hostProcesses.set(
+          91,
+          `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-91919191.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=91919191`,
+        );
+        yield* TestClock.adjust("5 seconds");
+        const stopped = yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID);
+        expect(stopped).toEqual([
+          { hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL, hostPids: [91], devicePids: [] },
+        ]);
+        expect(mirrorState.hostProcesses.has(91)).toBe(false);
+        expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
+
+        // Clean expiry when no delayed mirror ever spawns: clears after keepCheckingUntilMs (15s).
+        const thread2 = ThreadId.make("thread-unconfirmed-ws-expiry");
+        yield* service.open(
+          {
+            threadId: thread2,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+        const streamReady2 = yield* Deferred.make<void>();
+        const streamFiber2 = yield* Effect.forkChild(
+          service.trackAndroidMirrorStream!(LOCAL_DEVICE_HOST_ID, TV_SERIAL, ({ sessionEnded }) =>
+            Deferred.succeed(streamReady2, undefined).pipe(Effect.andThen(sessionEnded)),
+          ),
+        );
+        yield* Deferred.await(streamReady2);
+        yield* service.closeIdleAgentSessions(thread2, Effect.succeed(true));
+        yield* Fiber.join(streamFiber2);
+        expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+        yield* TestClock.adjust("5 seconds");
+        expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([]);
+        expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+        yield* TestClock.adjust("15 seconds");
+        expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([]);
+        expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "stops an Android mirror warmed by boot or attach when open fails or is interrupted before session publication",
+    () =>
+      Effect.gen(function* () {
+        const settingsLayer = yield* makeSettingsLayer;
+
+        // Subcase A: boot warms emulator-5554 and spawns scrcpy PID 92, then post-boot refresh fails.
+        let listCalls = 0;
+        const avdId = DeviceId.make("Pixel_8");
+        const bootFailHost = makeFakeAndroidHost({
+          hostProcesses: [],
+          deviceProcesses: [[OTHER_SERIAL, []]],
+          devicesList: () => [
+            {
+              id: avdId,
+              platform: "android",
+              name: "Pixel_8",
+              version: "15",
+              booted: false,
+              physical: false,
+            },
+          ],
+        });
+        const bootFailReady: DeviceHost.DeviceHostReady = {
+          ...bootFailHost.ready,
+          run: (command, args, options) =>
+            command === "node" && args[0] === "-e"
+              ? Effect.succeed({ code: 0, stdout: " V..... libx264 H.264", stderr: "" })
+              : bootFailHost.ready.run(command, args, options),
+          devices: {
+            ...bootFailHost.ready.devices,
+            list: Effect.suspend(() => {
+              listCalls++;
+              if (listCalls >= 2) {
+                return Effect.fail(
+                  new DeviceOperationError({
+                    operation: "list devices",
+                    reason: "command_failed",
+                    cause: "adb listing failed after boot",
+                  }),
+                );
+              }
+              return bootFailHost.ready.devices.list;
+            }),
+            boot: () =>
+              Effect.sync(() => {
+                bootFailHost.mirrorState.hostProcesses.set(
+                  92,
+                  `adb -s ${OTHER_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-92929292.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=92929292`,
+                );
+                return OTHER_SERIAL;
+              }),
+          },
+        };
+        const wrappedBootFailHost: DeviceHost.DeviceHost["Service"] = {
+          ...bootFailHost.host,
+          ensureReady: () => Effect.succeed(bootFailReady),
+          ensureAgentReady: () => Effect.succeed({ ...bootFailReady, agentDevice: null }),
+          current: Effect.succeed(bootFailReady),
+        };
+        const bootFailService = yield* DeviceService.makeWithHosts(
+          new Map([[wrappedBootFailHost.id, wrappedBootFailHost]]),
+        ).pipe(Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)));
+        const failedOpen = yield* bootFailService
+          .open(
+            {
+              threadId: ThreadId.make("thread-boot-refresh-fail"),
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: avdId,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          )
+          .pipe(Effect.flip);
+        expect(failedOpen._tag).toBe("DeviceOperationError");
+        expect(bootFailHost.mirrorState.hostProcesses.has(92)).toBe(false);
+
+        // Subcase B: open is interrupted mid-boot after the AVD booted & spawned scrcpy PID 93.
+        const bootStarted = yield* Deferred.make<void>();
+        let avdBooted = false;
+        const interruptHost = makeFakeAndroidHost({
+          hostProcesses: [],
+          deviceProcesses: [[OTHER_SERIAL, []]],
+          devicesList: () => [
+            {
+              id: avdId,
+              platform: "android",
+              name: "Pixel_8",
+              version: "15",
+              booted: false,
+              physical: false,
+            },
+          ],
+        });
+        const interruptReady: DeviceHost.DeviceHostReady = {
+          ...interruptHost.ready,
+          run: (command, args, options) =>
+            command === "node" && args[0] === "-e"
+              ? Effect.succeed({ code: 0, stdout: " V..... libx264 H.264", stderr: "" })
+              : interruptHost.ready.run(command, args, options),
+          devices: {
+            ...interruptHost.ready.devices,
+            list: Effect.sync(() => ({
+              devices: avdBooted
+                ? [
+                    {
+                      id: OTHER_SERIAL,
+                      platform: "android" as const,
+                      name: "Pixel_8",
+                      version: "15",
+                      booted: true,
+                      physical: false,
+                    },
+                  ]
+                : [
+                    {
+                      id: avdId,
+                      platform: "android" as const,
+                      name: "Pixel_8",
+                      version: "15",
+                      booted: false,
+                      physical: false,
+                    },
+                  ],
+              detail: undefined,
+            })),
+            boot: () =>
+              Effect.sync(() => {
+                avdBooted = true;
+                interruptHost.mirrorState.hostProcesses.set(
+                  93,
+                  `adb -s ${OTHER_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-93939393.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=93939393`,
+                );
+              }).pipe(
+                Effect.andThen(Deferred.succeed(bootStarted, undefined)),
+                Effect.andThen(Effect.never),
+              ),
+          },
+        };
+        const wrappedInterruptHost: DeviceHost.DeviceHost["Service"] = {
+          ...interruptHost.host,
+          ensureReady: () => Effect.succeed(interruptReady),
+          ensureAgentReady: () => Effect.succeed({ ...interruptReady, agentDevice: null }),
+          current: Effect.succeed(interruptReady),
+        };
+        const interruptService = yield* DeviceService.makeWithHosts(
+          new Map([[wrappedInterruptHost.id, wrappedInterruptHost]]),
+        ).pipe(Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)));
+        const openFiber = yield* Effect.forkChild(
+          interruptService.open(
+            {
+              threadId: ThreadId.make("thread-boot-interrupted"),
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: avdId,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          ),
+        );
+        yield* Deferred.await(bootStarted);
+        yield* Fiber.interrupt(openFiber);
+        expect(interruptHost.mirrorState.hostProcesses.has(93)).toBe(false);
+
+        // Subcase C: failed attach on a device held by an active user session leaves its mirror running.
+        let failAttach = false;
+        const activeHost = makeFakeAndroidHost({
+          hostProcesses: [
+            [
+              94,
+              `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-94949494.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=94949494`,
+            ],
+          ],
+          deviceProcesses: [[TV_SERIAL, []]],
+        });
+        const activeReady: DeviceHost.DeviceHostReady = {
+          ...activeHost.ready,
+          devices: {
+            ...activeHost.ready.devices,
+            attach: () =>
+              failAttach
+                ? Effect.fail(
+                    new DeviceOperationError({
+                      operation: "attach",
+                      reason: "command_failed",
+                      cause: "attach failed",
+                    }),
+                  )
+                : Effect.void,
+          },
+        };
+        const wrappedActiveHost: DeviceHost.DeviceHost["Service"] = {
+          ...activeHost.host,
+          ensureReady: () => Effect.succeed(activeReady),
+          ensureAgentReady: () => Effect.succeed({ ...activeReady, agentDevice: null }),
+          current: Effect.succeed(activeReady),
+        };
+        const activeService = yield* DeviceService.makeWithHosts(
+          new Map([[wrappedActiveHost.id, wrappedActiveHost]]),
+        ).pipe(Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)));
+        yield* activeService.open({
+          threadId: ThreadId.make("thread-user-panel-active"),
+          hostId: LOCAL_DEVICE_HOST_ID,
+          deviceId: TV_SERIAL,
+          platform: "android",
+        });
+        failAttach = true;
+        const failedAttach = yield* activeService
+          .open(
+            {
+              threadId: ThreadId.make("thread-agent-attach-fail"),
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: TV_SERIAL,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          )
+          .pipe(Effect.flip);
+        expect(failedAttach._tag).toBe("DeviceOperationError");
+        expect(activeHost.mirrorState.hostProcesses.has(94)).toBe(true);
+      }),
   );
 });
