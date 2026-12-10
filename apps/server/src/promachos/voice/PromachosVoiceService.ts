@@ -1109,8 +1109,13 @@ const make = Effect.gen(function* () {
         let unexpectedResumeAttempted = false;
 
         const entries: PromachosVoiceTranscriptEntry[] = [];
-        let pendingUserText = "";
-        let pendingAssistantText = "";
+        const speakerBuffers: Record<
+          "user" | "assistant",
+          { text: string; ordinal: number | null }
+        > = {
+          user: { text: "", ordinal: null },
+          assistant: { text: "", ordinal: null },
+        };
 
         const finalizedRef = yield* Ref.make(false);
         const endTrigger = yield* Deferred.make<PromachosVoiceCallEndReason>();
@@ -1141,21 +1146,15 @@ const make = Effect.gen(function* () {
         const cancelledToolIds = new Set<string>();
 
         const checkpoint = Effect.fnUntraced(function* (
-          updateRunOrdinal = false,
+          includeRunOrdinal = false,
         ): Effect.fn.Return<boolean> {
-          if (updateRunOrdinal) {
-            const currentOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
-            if (currentOrdinal > lastSpeechAfterRunOrdinal) {
-              lastSpeechAfterRunOrdinal = currentOrdinal;
-            }
-          }
           const writeOnce = () =>
             store.checkpointEntries({
               callId: binding.callId,
               entries,
               voice: currentVoice,
               language: currentLanguage,
-              ...(updateRunOrdinal ? { afterRunOrdinal: lastSpeechAfterRunOrdinal } : {}),
+              ...(includeRunOrdinal ? { afterRunOrdinal: lastSpeechAfterRunOrdinal } : {}),
             });
           const result = yield* writeOnce().pipe(
             Effect.catch(() => writeOnce()),
@@ -1172,13 +1171,19 @@ const make = Effect.gen(function* () {
           return true;
         });
 
-        const flushSpeakerBuffer = Effect.fnUntraced(function* (speaker: "user" | "assistant") {
-          const text = (speaker === "user" ? pendingUserText : pendingAssistantText).trim();
-          if (speaker === "user") pendingUserText = "";
-          else pendingAssistantText = "";
+        const flushSpeakerBuffer = Effect.fnUntraced(function* (
+          speaker: "user" | "assistant",
+          explicitOrdinal?: number,
+        ) {
+          const buffer = speakerBuffers[speaker];
+          const text = buffer.text.trim();
+          const bufferedOrdinal = buffer.ordinal;
+          buffer.text = "";
+          buffer.ordinal = null;
           if (text.length === 0) return;
           const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
-          const entryOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
+          const entryOrdinal =
+            explicitOrdinal ?? bufferedOrdinal ?? (yield* maxRunOrdinalForThread(binding.threadId));
           if (entryOrdinal > lastSpeechAfterRunOrdinal) {
             lastSpeechAfterRunOrdinal = entryOrdinal;
           }
@@ -1216,6 +1221,39 @@ const make = Effect.gen(function* () {
           }
         });
 
+        const appendSpeakerChunk = Effect.fnUntraced(function* (
+          speaker: "user" | "assistant",
+          text: string,
+          emitPartial: boolean,
+        ) {
+          if (text.length === 0) return;
+          const buffer = speakerBuffers[speaker];
+          const currentOrdinal = yield* maxRunOrdinalForThread(binding.threadId);
+          // If a manual /clear boundary advanced while a partial utterance was buffered, flush
+          // the pre-clear prefix with its original ordinal before starting the post-clear chunk.
+          if (
+            buffer.text.trim().length > 0 &&
+            buffer.ordinal !== null &&
+            currentOrdinal > buffer.ordinal
+          ) {
+            yield* flushSpeakerBuffer(speaker, buffer.ordinal);
+          }
+          if (buffer.ordinal === null) {
+            buffer.ordinal = currentOrdinal;
+          }
+          buffer.text += text;
+          if (emitPartial) {
+            const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
+            yield* sendFrame({
+              type: "transcript",
+              speaker,
+              text: buffer.text.trim(),
+              final: false,
+              timestamp: nowIso,
+            });
+          }
+        });
+
         const closeCurrentUpstream = Effect.fnUntraced(function* () {
           // Atomically transition upstreamSlot to "closed" so no racing replacement connection
           // can install itself after teardown begins.
@@ -1233,9 +1271,9 @@ const make = Effect.gen(function* () {
           );
           for (const event of remaining) {
             if (event.type === "input_transcription" && event.text.length > 0) {
-              pendingUserText += event.text;
+              yield* appendSpeakerChunk("user", event.text, false);
             } else if (event.type === "output_transcription" && event.text.length > 0) {
-              pendingAssistantText += event.text;
+              yield* appendSpeakerChunk("assistant", event.text, false);
             }
           }
           yield* Scope.close(current.scope, Exit.void).pipe(Effect.ignore);
@@ -1312,15 +1350,7 @@ const make = Effect.gen(function* () {
             case "input_transcription": {
               yield* touchActivity;
               if (event.text.length > 0) {
-                pendingUserText += event.text;
-                const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
-                yield* sendFrame({
-                  type: "transcript",
-                  speaker: "user",
-                  text: pendingUserText.trim(),
-                  final: false,
-                  timestamp: nowIso,
-                });
+                yield* appendSpeakerChunk("user", event.text, true);
               }
               if (event.finished) {
                 yield* flushSpeakerBuffer("user");
@@ -1331,18 +1361,10 @@ const make = Effect.gen(function* () {
               yield* touchActivity;
               if (event.text.length > 0) {
                 // Flush any completed user input before assistant begins speaking.
-                if (pendingUserText.trim().length > 0) {
+                if (speakerBuffers.user.text.trim().length > 0) {
                   yield* flushSpeakerBuffer("user");
                 }
-                pendingAssistantText += event.text;
-                const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
-                yield* sendFrame({
-                  type: "transcript",
-                  speaker: "assistant",
-                  text: pendingAssistantText.trim(),
-                  final: false,
-                  timestamp: nowIso,
-                });
+                yield* appendSpeakerChunk("assistant", event.text, true);
               }
               if (event.finished) {
                 yield* flushSpeakerBuffer("assistant");
@@ -1460,7 +1482,7 @@ const make = Effect.gen(function* () {
         const snapshotCallEntriesForReconnect = Effect.fnUntraced(function* () {
           const snapshot: PromachosVoiceTranscriptEntry[] = [...entries];
           const nowIso = formatIsoFromMs(yield* Clock.currentTimeMillis);
-          const pendingUser = pendingUserText.trim();
+          const pendingUser = speakerBuffers.user.text.trim();
           if (pendingUser.length > 0) {
             snapshot.push({
               id: `${binding.callId}:pending-user`,
@@ -1469,7 +1491,7 @@ const make = Effect.gen(function* () {
               timestamp: nowIso,
             });
           }
-          const pendingAssistant = pendingAssistantText.trim();
+          const pendingAssistant = speakerBuffers.assistant.text.trim();
           if (pendingAssistant.length > 0) {
             snapshot.push({
               id: `${binding.callId}:pending-assistant`,
@@ -1511,8 +1533,8 @@ const make = Effect.gen(function* () {
             return { attached: false, contextRestored: false };
           }
           const snapshotFinalizedCount = entries.length;
-          const snapshotPendingUser = pendingUserText.trim();
-          const snapshotPendingAssistant = pendingAssistantText.trim();
+          const snapshotPendingUser = speakerBuffers.user.text.trim();
+          const snapshotPendingAssistant = speakerBuffers.assistant.text.trim();
           const currentCallEntries = params.carryCallEntries
             ? yield* snapshotCallEntriesForReconnect()
             : undefined;
@@ -1575,9 +1597,9 @@ const make = Effect.gen(function* () {
               );
               for (const ev of remainingEvents) {
                 if (ev.type === "input_transcription" && ev.text.length > 0) {
-                  pendingUserText += ev.text;
+                  yield* appendSpeakerChunk("user", ev.text, false);
                 } else if (ev.type === "output_transcription" && ev.text.length > 0) {
-                  pendingAssistantText += ev.text;
+                  yield* appendSpeakerChunk("assistant", ev.text, false);
                 }
               }
               yield* Scope.close(detached.prev.scope, Exit.void).pipe(Effect.ignore);

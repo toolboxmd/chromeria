@@ -9,6 +9,7 @@ import {
   IsoDateTime,
   MessageId,
   NodeId,
+  NonNegativeInt,
   type OrchestrationV2AppThread,
   type OrchestrationV2CheckpointScope,
   type OrchestrationV2ExecutionNode,
@@ -40,6 +41,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -2218,6 +2220,146 @@ describe("Promachos voice cross-provider appContext continuity (#1224)", () => {
               msg.text.includes("OMEGA_EMPTY_SKIP_77"),
             ) ?? false,
           );
+
+          // (d) Spanning call across a manual /clear boundary (ordinal 4) keeps its full title in
+          // getCall, while BOTH PromachosVoiceStore.forProvider AND ContextHandoffService.prepareForkDelta
+          // strip pre-clear entries AND replace the header with neutral "Voice chat".
+          const clearRunId = RunId.make("run-spanning-clear-4");
+          yield* projectionStore.apply({
+            id: yield* ids.allocate.event({
+              threadId: sourceThreadId,
+              commandId: CommandId.make("cont:spanning-clear-4"),
+            }),
+            type: "run.created",
+            threadId: sourceThreadId,
+            runId: clearRunId,
+            occurredAt: now,
+            payload: {
+              id: clearRunId,
+              threadId: sourceThreadId,
+              ordinal: 4,
+              status: "completed",
+              userMessageId: MessageId.make("msg-spanning-clear-4"),
+              modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              providerThreadId: ProviderThreadId.make("pt-spanning-clear-4"),
+              rootNodeId: NodeId.make("node-spanning-clear-4"),
+              activeAttemptId: null,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+              freshContext: true,
+            },
+          });
+
+          const spanningCallId = PromachosVoiceCallId.make("voice:spanning-title-guard");
+          const spanningStart = IsoDateTime.make("2026-12-09T19:50:00.000Z");
+          const spanningEnd = IsoDateTime.make("2026-12-09T19:51:30.000Z");
+          yield* voiceStore.createCall({
+            callId: spanningCallId,
+            threadId: sourceThreadId,
+            model: "gemini-4-live",
+            voice: "Puck",
+            language: "auto",
+            startedAt: spanningStart,
+            afterRunOrdinal: 3,
+          });
+          yield* voiceStore.finalizeCall({
+            callId: spanningCallId,
+            title: "SECRET_PRE_CLEAR_TITLE_LEAK",
+            endedAt: spanningEnd,
+            durationSeconds: 90,
+            endReason: "hangup",
+            afterRunOrdinal: 4,
+            receiptTurnItemId: TurnItemId.make(`voice-call:${spanningCallId}`),
+            entries: [
+              {
+                id: "e-span-pre",
+                speaker: "user",
+                text: "SPANNING_PRE_CLEAR_ENTRY",
+                timestamp: spanningStart,
+                freshContextOrdinal: NonNegativeInt.make(3),
+              },
+              {
+                id: "e-span-post",
+                speaker: "user",
+                text: "SPANNING_POST_CLEAR_ENTRY",
+                timestamp: spanningEnd,
+                freshContextOrdinal: NonNegativeInt.make(4),
+              },
+            ],
+          });
+
+          // getCall (user-visible transcript RPC) keeps the full title and both entries.
+          const fullSpanning = yield* voiceStore.getCall(sourceThreadId, spanningCallId);
+          assert.isTrue(Option.isSome(fullSpanning));
+          if (Option.isSome(fullSpanning)) {
+            assert.equal(fullSpanning.value.title, "SECRET_PRE_CLEAR_TITLE_LEAK");
+            assert.equal(fullSpanning.value.entries.length, 2);
+          }
+
+          // forProvider strips pre-clear entry AND replaces title with neutral "Voice chat".
+          const providerSpanning = yield* PromachosVoiceStore.forProvider(Option.some(voiceStore), {
+            threadId: sourceThreadId,
+            providerThreadId: ProviderThreadId.make("pt-span-next"),
+            nativeThreadId: "native-span-next",
+          });
+          assert.deepEqual(providerSpanning.callIds, [spanningCallId]);
+          const providerSpanningText = providerSpanning.entries.map((e) => e.text).join("\n");
+          assert.include(providerSpanningText, "SPANNING_POST_CLEAR_ENTRY");
+          assert.include(providerSpanningText, "Voice chat");
+          assert.notInclude(providerSpanningText, "SPANNING_PRE_CLEAR_ENTRY");
+          assert.notInclude(providerSpanningText, "SECRET_PRE_CLEAR_TITLE_LEAK");
+
+          // prepareForkDelta against real SQLite boundary lookup ALSO strips pre-clear entry and title.
+          const spanningReceiptItem = {
+            id: TurnItemId.make(`voice-call:${spanningCallId}`),
+            threadId: sourceThreadId,
+            runId: clearRunId,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 50,
+            status: "completed" as const,
+            title: "SECRET_PRE_CLEAR_TITLE_LEAK",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "system_notice" as const,
+            message: "SECRET_PRE_CLEAR_TITLE_LEAK · 01:30",
+            voiceCallReceipt: {
+              callId: spanningCallId,
+              title: "SECRET_PRE_CLEAR_TITLE_LEAK",
+              durationSeconds: 90,
+              startedAt: spanningStart,
+              endedAt: spanningEnd,
+              entryCount: 2,
+            },
+          };
+          const forkSpanning = yield* handoffService.prepareForkDelta({
+            sourceThreadId,
+            targetThreadId,
+            targetRunId: RunId.make("run-fork-spanning-clear-4"),
+            transferId: ContextTransferId.make("transfer-fork-spanning-clear-4"),
+            fromProviderThreadIds: [ProviderThreadId.make("pt-span-src")],
+            toProviderThreadId: ProviderThreadId.make("pt-span-dst"),
+            fromProviderInstanceId: ProviderInstanceId.make("codex"),
+            toProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+            coveredRunOrdinals: { from: 4, to: 4 },
+            deltaItems: [spanningReceiptItem],
+            createdAt: now,
+          });
+          const forkSpanningText = (forkSpanning.history?.messages ?? [])
+            .map((msg) => msg.text)
+            .join("\n");
+          assert.include(forkSpanningText, "SPANNING_POST_CLEAR_ENTRY");
+          assert.include(forkSpanningText, "Voice chat");
+          assert.notInclude(forkSpanningText, "SPANNING_PRE_CLEAR_ENTRY");
+          assert.notInclude(forkSpanningText, "SECRET_PRE_CLEAR_TITLE_LEAK");
         }).pipe(Effect.provide(layerAll));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );

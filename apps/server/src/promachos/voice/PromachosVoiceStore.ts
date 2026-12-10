@@ -222,6 +222,38 @@ export function formatVoiceCallTranscriptForContext(input: {
   return `${headerPrefix}${kept.join("\n")}`;
 }
 
+const NEUTRAL_VOICE_CALL_CONTEXT_TITLE = "Voice chat" as const;
+
+/**
+ * Filters a call's transcript entries against a manual `/clear` (freshContext) boundary.
+ * When any pre-boundary entry is excluded, replaces the header title with a neutral
+ * boundary-safe title ("Voice chat") so pre-clear titles never leak into provider context
+ * or fork handoffs while the user-visible chat receipt keeps the full generated title.
+ */
+export function filterVoiceCallEntriesForContextBoundary(input: {
+  readonly title: string;
+  readonly afterRunOrdinal: number;
+  readonly entries: ReadonlyArray<PromachosVoiceTranscriptEntry>;
+  readonly minOrdinal: number;
+}): {
+  readonly title: string;
+  readonly entries: ReadonlyArray<PromachosVoiceTranscriptEntry>;
+  readonly excludedAny: boolean;
+} {
+  if (input.minOrdinal <= 0) {
+    return { title: input.title, entries: input.entries, excludedAny: false };
+  }
+  const eligible = input.entries.filter(
+    (entry) => (entry.freshContextOrdinal ?? input.afterRunOrdinal) >= input.minOrdinal,
+  );
+  const excludedAny = eligible.length < input.entries.length;
+  return {
+    title: excludedAny ? NEUTRAL_VOICE_CALL_CONTEXT_TITLE : input.title,
+    entries: eligible,
+    excludedAny,
+  };
+}
+
 function voiceCallAppContextKey(callId: PromachosVoiceCallId): string {
   return `promachos_voice_${callId.replace(/[^\w.-]/g, "_")}`;
 }
@@ -324,6 +356,10 @@ export class PromachosVoiceStore extends Context.Service<
     readonly listPendingReceipts: (
       query?: ThreadId | PromachosVoicePendingReceiptQuery,
     ) => Effect.Effect<ReadonlyArray<PromachosVoicePendingReceipt>, PromachosVoiceStoreError>;
+    readonly getFreshContextBoundaryOrdinal: (
+      threadId: ThreadId,
+      maxOrdinal?: number,
+    ) => Effect.Effect<number, PromachosVoiceStoreError>;
     readonly listUnseenForProvider: (input: {
       readonly threadId: ThreadId;
       readonly providerThreadId: ProviderThreadId;
@@ -526,6 +562,7 @@ export const layer = Layer.effect(
         voice: row.voice,
         language: row.language,
         endReason: decodeEndReason(row.end_reason),
+        freshContextOrdinal: NonNegativeInt.make(Math.max(0, Math.floor(row.after_run_ordinal))),
         entries,
       } satisfies PromachosVoiceCallTranscript);
     });
@@ -665,20 +702,17 @@ export const layer = Layer.effect(
       return pending;
     });
 
-    const listUnseenForProvider: PromachosVoiceStore["Service"]["listUnseenForProvider"] =
-      Effect.fn("PromachosVoiceStore.listUnseenForProvider")(function* (input) {
-        const nativeKey = input.nativeThreadId ?? "";
-        const maxBytes = input.maxBytes ?? DEFAULT_PROMACHOS_VOICE_APP_CONTEXT_MAX_BYTES;
-        if (maxBytes <= 0) {
-          return { callIds: [], entries: [] };
-        }
-
-        // Mirrors McpAppModelContext's /clear (freshContext) boundary query with split lookups:
-        // older SQLite (Node 22 ships 3.51.0) rejects outer columns in a subquery's ORDER BY.
-        const boundaryRows = yield* sql<{ readonly min_ordinal: number }>`
+    const getFreshContextBoundaryOrdinal: PromachosVoiceStore["Service"]["getFreshContextBoundaryOrdinal"] =
+      Effect.fn("PromachosVoiceStore.getFreshContextBoundaryOrdinal")(
+        function* (threadId, maxOrdinal) {
+          // Mirrors McpAppModelContext's /clear (freshContext) boundary query with split lookups:
+          // older SQLite (Node 22 ships 3.51.0) rejects outer columns in a subquery's ORDER BY.
+          const maxOrdinalParam = maxOrdinal ?? null;
+          const boundaryRows = yield* sql<{ readonly min_ordinal: number }>`
           SELECT COALESCE(MAX(b.ordinal), 0) AS min_ordinal
           FROM orchestration_v2_projection_runs AS b
-          WHERE b.thread_id = ${input.threadId}
+          WHERE b.thread_id = ${threadId}
+            AND (${maxOrdinalParam} IS NULL OR b.ordinal <= ${maxOrdinalParam})
             AND json_extract(b.payload_json, '$.freshContext') = 1
             AND b.status <> 'queued'
             AND b.status <> 'rolled_back'
@@ -717,7 +751,19 @@ export const layer = Layer.effect(
               END
             ) IS NULL
         `.pipe(NodeSqliteClient.readOnly, Effect.mapError(fail("listUnseenForProvider.boundary")));
-        const minOrdinal = boundaryRows[0]?.min_ordinal ?? 0;
+          return boundaryRows[0]?.min_ordinal ?? 0;
+        },
+      );
+
+    const listUnseenForProvider: PromachosVoiceStore["Service"]["listUnseenForProvider"] =
+      Effect.fn("PromachosVoiceStore.listUnseenForProvider")(function* (input) {
+        const nativeKey = input.nativeThreadId ?? "";
+        const maxBytes = input.maxBytes ?? DEFAULT_PROMACHOS_VOICE_APP_CONTEXT_MAX_BYTES;
+        if (maxBytes <= 0) {
+          return { callIds: [], entries: [] };
+        }
+
+        const minOrdinal = yield* getFreshContextBoundaryOrdinal(input.threadId);
 
         // Read newest unseen calls in small keyset-paginated batches and stop as soon as the
         // bounded byte budget is filled, avoiding full-history transcript decoding.
@@ -810,17 +856,17 @@ export const layer = Layer.effect(
               Effect.orElseSucceed(() => [] as ReadonlyArray<PromachosVoiceTranscriptEntry>),
             );
             // Respect per-entry freshContextOrdinal (falling back to the call's after_run_ordinal
-            // on older rows) so a mid-call manual /clear only replays post-boundary utterances to
-            // providers while getVoiceCallTranscript keeps the full call transcript intact.
-            const eligibleEntries =
-              minOrdinal === 0
-                ? parsed
-                : parsed.filter(
-                    (entry) => (entry.freshContextOrdinal ?? row.after_run_ordinal) >= minOrdinal,
-                  );
+            // on older rows) and replace the header with a neutral boundary-safe title whenever
+            // any pre-clear entry was excluded.
+            const filtered = filterVoiceCallEntriesForContextBoundary({
+              title: row.title,
+              afterRunOrdinal: row.after_run_ordinal,
+              entries: parsed,
+              minOrdinal,
+            });
             if (
-              eligibleEntries.length === 0 ||
-              eligibleEntries.every((entry) => entry.text.trim().length === 0)
+              filtered.entries.length === 0 ||
+              filtered.entries.every((entry) => entry.text.trim().length === 0)
             ) {
               continue;
             }
@@ -833,10 +879,10 @@ export const layer = Layer.effect(
             }
 
             const text = formatVoiceCallTranscriptForContext({
-              title: row.title,
+              title: filtered.title,
               startedAt: row.started_at,
               durationSeconds: row.duration_seconds,
-              entries: eligibleEntries,
+              entries: filtered.entries,
               maxBytes: remainingBytes,
             });
             if (text.length === 0) {
@@ -918,6 +964,7 @@ export const layer = Layer.effect(
       finalizeCall,
       getCall,
       listPendingReceipts,
+      getFreshContextBoundaryOrdinal,
       listUnseenForProvider,
       markDelivered,
       registerPendingReceiptRecoverer,

@@ -597,6 +597,9 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
             candidateItemIds,
             historyBudget,
           });
+          const forkBoundaryOrdinal = yield* promachosVoiceStore.value
+            .getFreshContextBoundaryOrdinal(input.sourceThreadId, input.coveredRunOrdinals.to)
+            .pipe(Effect.orElseSucceed(() => 0));
           const VOICE_ENVELOPE_RESERVE_BYTES = 256;
           let remainingBytes = Math.max(0, historyBudget - reservedHeaderCost);
           const visited = new Set<number>();
@@ -616,8 +619,8 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
 
           // Visits an item once, reserving budget only if selectable (matching selectHistory).
           // Returns true when the index resolved to an existing selectable/candidate user message
-          // (or false when a voice receipt could not be loaded from store so latest/earliest scans
-          // can fall through to the next candidate).
+          // (or false when a voice receipt could not be loaded or had zero surviving entries so
+          // latest/earliest scans can fall through to the next candidate).
           const tryVisitIndex = Effect.fnUntraced(function* (index: number) {
             if (index < 0 || index >= input.deltaItems.length || visited.has(index)) {
               return false;
@@ -631,12 +634,24 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
                 .getCall(input.sourceThreadId, item.voiceCallReceipt.callId)
                 .pipe(Effect.orElseSucceed(() => Option.none()));
               if (Option.isNone(found) || found.value.entries.length === 0) return false;
+              const filtered = PromachosVoiceStore.filterVoiceCallEntriesForContextBoundary({
+                title: found.value.title,
+                afterRunOrdinal: found.value.freshContextOrdinal ?? 0,
+                entries: found.value.entries,
+                minOrdinal: forkBoundaryOrdinal,
+              });
+              if (
+                filtered.entries.length === 0 ||
+                filtered.entries.every((entry) => entry.text.trim().length === 0)
+              ) {
+                return false;
+              }
               const textBudget = Math.min(remainingBytes - VOICE_ENVELOPE_RESERVE_BYTES, 8 * 1024);
               const text = PromachosVoiceStore.formatVoiceCallTranscriptForContext({
-                title: found.value.title,
+                title: filtered.title,
                 startedAt: found.value.startedAt,
                 durationSeconds: found.value.durationSeconds,
-                entries: found.value.entries,
+                entries: filtered.entries,
                 maxBytes: textBudget,
               });
               if (text.length === 0) return false;

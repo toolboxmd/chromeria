@@ -210,6 +210,7 @@ export const PromachosVoiceCallTranscript = Schema.Struct({
   voice: TrimmedNonEmptyString,
   language: TrimmedNonEmptyString,
   endReason: Schema.NullOr(PromachosVoiceCallEndReason),
+  freshContextOrdinal: Schema.optional(NonNegativeInt),
   entries: Schema.Array(PromachosVoiceTranscriptEntry),
 });
 export type PromachosVoiceCallTranscript = typeof PromachosVoiceCallTranscript.Type;

@@ -3887,6 +3887,128 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         assert.equal(ckTranscript.entries.length, 2);
         assert.include(ckTranscript.entries[0]!.text, "Utterance during SQLite busy.");
         assert.include(ckTranscript.entries[1]!.text, "Utterance after storage recovered.");
+
+        // 5. Partial utterance buffered BEFORE manual /clear (finished: false) splits at its
+        // original ordinal when post-clear speech arrives: receipt keeps both, provider sees ONLY
+        // the post-clear fact with neutral header "Voice chat" (no pre-clear text or title leak).
+        const hPartial = yield* makeHarness({
+          configOverrides: {
+            titleGenerator: () => Effect.succeed("PRE_CLEAR_PARTIAL_TITLE_SECRET"),
+          },
+        });
+        const sPartial = yield* hPartial.issueAuthSession(
+          AuthStandardClientScopes,
+          "partial-clear",
+        );
+        const threadPartial = ThreadId.make("thread-partial-spans-clear");
+        yield* hPartial.createThread({ threadId: threadPartial, prismRole: "promachos" });
+        const startPartial = yield* hPartial.voice.startVoiceCall(sPartial, {
+          threadId: threadPartial,
+        });
+        const clientPartial = yield* connectClientVoiceWs(
+          `${hPartial.wsOrigin}${PROMACHOS_VOICE_WS_PATH}?token=${encodeURIComponent(startPartial.token)}`,
+        );
+        const connPartial = yield* hPartial.fakeGemini.nextConnection;
+        yield* Deferred.await(connPartial.setupDeferred);
+        yield* takeMatchingFrame(clientPartial.jsonFrames, (frame) => frame.type === "ready");
+
+        // Send partial pre-clear chunk (finished: false) and observe partial transcript frame.
+        yield* connPartial.sendJson({
+          serverContent: {
+            inputTranscription: { text: "PENDING_BEFORE_CLEAR", finished: false },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientPartial.jsonFrames,
+          (frame) =>
+            frame.type === "transcript" &&
+            frame.final === false &&
+            typeof frame.text === "string" &&
+            frame.text.includes("PENDING_BEFORE_CLEAR"),
+        );
+
+        // Execute manual /clear (freshContext: true, ordinal 1) while partial chunk is buffered!
+        const partialClearUtc = DateTime.makeUnsafe(Date.UTC(2026, 11, 9, 20, 20, 0));
+        const partialClearRunId = RunId.make("run-partial-clear-1");
+        yield* hPartial.eventSink.write({
+          events: [
+            {
+              id: yield* hPartial.ids.allocate.event({
+                threadId: threadPartial,
+                commandId: CommandId.make("partial-clear:run1"),
+              }),
+              type: "run.created",
+              threadId: threadPartial,
+              runId: partialClearRunId,
+              occurredAt: partialClearUtc,
+              payload: {
+                id: partialClearRunId,
+                threadId: threadPartial,
+                ordinal: 1,
+                status: "completed",
+                userMessageId: MessageId.make("msg-partial-clear-1"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-5.4",
+                },
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                providerThreadId: ProviderThreadId.make("pt-partial-clear-1"),
+                rootNodeId: NodeId.make("node-partial-clear-1"),
+                activeAttemptId: null,
+                requestedAt: partialClearUtc,
+                startedAt: partialClearUtc,
+                completedAt: partialClearUtc,
+                checkpointId: null,
+                contextHandoffId: null,
+                freshContext: true,
+              },
+            },
+          ],
+        });
+
+        // Send post-clear final chunk -> pre-clear prefix splits at ordinal 0, post-clear at ordinal 1!
+        yield* connPartial.sendJson({
+          serverContent: {
+            inputTranscription: { text: "POST_CLEAR_FINAL_FACT", finished: true },
+          },
+        });
+        yield* takeMatchingFrame(
+          clientPartial.jsonFrames,
+          (frame) =>
+            frame.type === "transcript" &&
+            frame.final === true &&
+            typeof frame.text === "string" &&
+            frame.text.includes("POST_CLEAR_FINAL_FACT"),
+        );
+
+        yield* clientPartial.sendJson({ type: "hangup" });
+        yield* Deferred.await(clientPartial.closed);
+
+        // User-visible receipt keeps full title and BOTH entries.
+        const partialReceiptTranscript = yield* hPartial.voice.getVoiceCallTranscript(sPartial, {
+          threadId: threadPartial,
+          callId: startPartial.callId,
+        });
+        assert.equal(partialReceiptTranscript.title, "PRE_CLEAR_PARTIAL_TITLE_SECRET");
+        assert.equal(partialReceiptTranscript.entries.length, 2);
+        assert.include(partialReceiptTranscript.entries[0]!.text, "PENDING_BEFORE_CLEAR");
+        assert.include(partialReceiptTranscript.entries[1]!.text, "POST_CLEAR_FINAL_FACT");
+
+        // First provider read contains ONLY post-clear fact and NEVER pre-clear prefix or title!
+        const partialProviderCtx = yield* PromachosVoiceStore.forProvider(
+          Option.some(hPartial.voiceStore),
+          {
+            threadId: threadPartial,
+            providerThreadId: ProviderThreadId.make("pt-after-partial-clear"),
+            nativeThreadId: "native-after-partial-clear",
+          },
+        );
+        assert.deepEqual(partialProviderCtx.callIds, [startPartial.callId]);
+        const partialProviderText = partialProviderCtx.entries.map((e) => e.text).join("\n");
+        assert.include(partialProviderText, "POST_CLEAR_FINAL_FACT");
+        assert.include(partialProviderText, "Voice chat");
+        assert.notInclude(partialProviderText, "PENDING_BEFORE_CLEAR");
+        assert.notInclude(partialProviderText, "PRE_CLEAR_PARTIAL_TITLE_SECRET");
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });
