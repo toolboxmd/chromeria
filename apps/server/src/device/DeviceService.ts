@@ -531,8 +531,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       readonly host: DeviceHost.DeviceHost["Service"];
     }
   >();
-  // serve-emu allows 30s for JAR push plus copy/forward/spawn before scrcpy appears.
-  const ANDROID_STARTUP_CONFIRM_WINDOW_MS = 60_000;
+  // serve-emu allows 30s each for locate/fingerprint/push plus copy/forward before scrcpy spawns.
+  const ANDROID_STARTUP_CONFIRM_WINDOW_MS = 120_000;
   interface AndroidMirrorActivityTracker {
     inFlight: number;
     completions: number;
@@ -573,6 +573,23 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     }
     return entry;
   };
+  const pruneAndroidDeviceTracker = (
+    host: DeviceHost.DeviceHost["Service"],
+    deviceId: DeviceId,
+    now: number,
+  ) => {
+    const hostActivity = androidScreenshotState.get(host);
+    if (hostActivity === undefined) return;
+    const entry = hostActivity.byDevice.get(deviceId);
+    if (
+      entry !== undefined &&
+      entry.inFlight === 0 &&
+      !entry.cleanupRequested &&
+      entry.unconfirmedStartupUntilMs <= now
+    ) {
+      hostActivity.byDevice.delete(deviceId);
+    }
+  };
   const markUnconfirmedAndroidStartup = (
     host: DeviceHost.DeviceHost["Service"],
     deviceId: DeviceId | undefined,
@@ -595,7 +612,12 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       return;
     }
     const entry = hostActivity.byDevice.get(deviceId);
-    if (entry !== undefined) entry.unconfirmedStartupUntilMs = 0;
+    if (entry !== undefined) {
+      entry.unconfirmedStartupUntilMs = 0;
+      if (entry.inFlight === 0 && !entry.cleanupRequested) {
+        hostActivity.byDevice.delete(deviceId);
+      }
+    }
   };
   const inFlightAgentOpensByThread = new Map<ThreadId, number>();
   const trackAgentOpen = <A, E, R>(
@@ -1861,6 +1883,7 @@ try {
             screenshotTracker.unconfirmedStartupUntilMs,
             hostWideTracker.unconfirmedStartupUntilMs,
           );
+    pruneAndroidDeviceTracker(host, deviceId, yield* Clock.currentTimeMillis);
     return { result, verified, unconfirmedStartupUntilMs };
   });
 
@@ -2441,6 +2464,7 @@ try {
       Effect.gen(function* () {
         if (hosts.get(hostId) !== host) return;
         const { state } = yield* SynchronizedRef.get(stateRef);
+        const now = yield* Clock.currentTimeMillis;
         const candidateIds = new Set<DeviceId>();
         for (const device of state.devices) {
           if (device.hostId === hostId && device.platform === "android") {
@@ -2449,7 +2473,15 @@ try {
         }
         const hostActivity = androidScreenshotState.get(host);
         if (hostActivity !== undefined) {
-          for (const id of hostActivity.byDevice.keys()) {
+          for (const [id, entry] of hostActivity.byDevice.entries()) {
+            if (
+              entry.inFlight === 0 &&
+              !entry.cleanupRequested &&
+              entry.unconfirmedStartupUntilMs <= now
+            ) {
+              hostActivity.byDevice.delete(id);
+              continue;
+            }
             candidateIds.add(id);
           }
         }
@@ -2496,10 +2528,11 @@ try {
       () => effect,
       (tracker, exit) =>
         Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
           tracker.inFlight = Math.max(0, tracker.inFlight - 1);
           tracker.completions++;
           if (Exit.isFailure(exit)) {
-            const deadline = (yield* Clock.currentTimeMillis) + ANDROID_STARTUP_CONFIRM_WINDOW_MS;
+            const deadline = now + ANDROID_STARTUP_CONFIRM_WINDOW_MS;
             tracker.unconfirmedStartupUntilMs = Math.max(
               tracker.unconfirmedStartupUntilMs,
               deadline,
@@ -2514,9 +2547,13 @@ try {
               const stillOpen = state.sessions.some(
                 (session) => session.hostId === hostId && session.deviceId === deviceId,
               );
-              if (stillOpen) return;
+              if (stillOpen) {
+                pruneAndroidDeviceTracker(host, deviceId, now);
+                return;
+              }
             }
             yield* cleanupUnusedAndroidMirrorOnHost(host, hostId, deviceId);
+            pruneAndroidDeviceTracker(host, deviceId, yield* Clock.currentTimeMillis);
             return;
           }
           yield* cleanupUnusedAndroidMirrorsOnHost(host, hostId, { wakeDeferred: requested });
@@ -2555,27 +2592,37 @@ try {
     const matchesSession = (session: DeviceSession) =>
       session.hostId === hostId &&
       (deviceId !== undefined ? session.deviceId === deviceId : session.platform === "android");
-    const hadSessionAtStart = (yield* SynchronizedRef.get(stateRef)).state.sessions.some(
-      matchesSession,
-    );
-    const sessionEnded: Effect.Effect<void> = !hadSessionAtStart
-      ? Effect.never
-      : Effect.scoped(
-          Effect.gen(function* () {
-            const subscription = yield* PubSub.subscribe(statePubSub);
-            const checkGone = () =>
-              SynchronizedRef.get(stateRef).pipe(
-                Effect.map(({ state }) => !state.sessions.some(matchesSession)),
-              );
-            if (yield* checkGone()) return;
-            while (true) {
-              const next = yield* PubSub.take(subscription);
-              if (!next.sessions.some(matchesSession)) {
-                return;
+    const initialSessions = (yield* SynchronizedRef.get(stateRef)).state.sessions;
+    const initialDeviceIds =
+      deviceId !== undefined
+        ? initialSessions.some(matchesSession)
+          ? [deviceId]
+          : []
+        : [...new Set(initialSessions.filter(matchesSession).map((session) => session.deviceId))];
+    // For a selectorless WS, any initially-open Android device retiring may be the one serve-emu selected.
+    const anyInitialDeviceEnded = (sessions: ReadonlyArray<DeviceSession>) =>
+      initialDeviceIds.some(
+        (id) => !sessions.some((session) => session.hostId === hostId && session.deviceId === id),
+      );
+    const sessionEnded: Effect.Effect<void> =
+      initialDeviceIds.length === 0
+        ? Effect.never
+        : Effect.scoped(
+            Effect.gen(function* () {
+              const subscription = yield* PubSub.subscribe(statePubSub);
+              const checkGone = () =>
+                SynchronizedRef.get(stateRef).pipe(
+                  Effect.map(({ state }) => anyInitialDeviceEnded(state.sessions)),
+                );
+              if (yield* checkGone()) return;
+              while (true) {
+                const next = yield* PubSub.take(subscription);
+                if (anyInitialDeviceEnded(next.sessions)) {
+                  return;
+                }
               }
-            }
-          }),
-        );
+            }),
+          );
     let startupConfirmed = false;
     return yield* Effect.acquireUseRelease(
       Effect.void,

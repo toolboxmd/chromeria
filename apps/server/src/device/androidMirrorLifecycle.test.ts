@@ -3232,6 +3232,13 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
               }),
             );
             expect(fleetRes.status).toBe(200);
+            const overlongRes = await handler(
+              new Request(
+                `http://proxy.test/api/device-hub/vendor/serve-emu/api?device=${"a".repeat(257)}`,
+                { method: "GET" },
+              ),
+            );
+            expect(overlongRes.status).toBe(400);
           }),
           Effect.promise(dispose),
         );
@@ -3297,7 +3304,7 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         expect(mirrorState.hostProcesses.has(91)).toBe(false);
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
 
-        // Clean expiry when no delayed mirror ever spawns: clears after the 60s cold-start window.
+        // Clean expiry when no delayed mirror ever spawns: clears after the 120s cold-start window.
         const thread2 = ThreadId.make("thread-unconfirmed-ws-expiry");
         yield* service.open(
           {
@@ -3318,7 +3325,7 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         yield* service.closeIdleAgentSessions(thread2, Effect.succeed(true));
         yield* Fiber.join(streamFiber2);
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
-        for (const delay of ["5 seconds", "15 seconds", "30 seconds"] as const) {
+        for (const delay of ["5 seconds", "15 seconds", "30 seconds", "60 seconds"] as const) {
           yield* TestClock.adjust(delay);
           expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([]);
           expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
@@ -3328,7 +3335,7 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
 
         // Interrupted device-scoped HTTP request while session is open still keeps deferred cleanup
-        // after closeIdleAgentSessions retires the session, catching a late mirror at 25s.
+        // even if the session retires 61s later (within serve-emu's 120s cold-start budget).
         const thread3 = ThreadId.make("thread-interrupted-http-device");
         yield* service.open(
           {
@@ -3349,21 +3356,18 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         );
         yield* Deferred.await(httpStarted);
         yield* Fiber.interrupt(httpFiber);
+        yield* TestClock.adjust("61 seconds");
         const retiredAfterHttp = yield* service.closeIdleAgentSessions(
           thread3,
           Effect.succeed(true),
         );
         expect(retiredAfterHttp.closedSessions).toHaveLength(1);
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
-        yield* TestClock.adjust("5 seconds");
-        expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([]);
-        yield* TestClock.adjust("15 seconds");
-        expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([]);
         mirrorState.hostProcesses.set(
           95,
           `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-95959595.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=95959595`,
         );
-        yield* TestClock.adjust("30 seconds");
+        yield* TestClock.adjust("5 seconds");
         expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([
           { hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL, hostPids: [95], devicePids: [] },
         ]);
@@ -3408,6 +3412,103 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         ]);
         expect(mirrorState.hostProcesses.has(96)).toBe(false);
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
+
+        // Two open Android devices + selectorless WS: retiring Device A ends the selectorless WS
+        // even while Device B stays open, and cleans up Device A's late mirror without touching B.
+        const twoDeviceHost = makeFakeAndroidHost({
+          hostProcesses: [
+            [
+              99,
+              `adb -s ${OTHER_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-99999999.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=99999999`,
+            ],
+          ],
+          deviceProcesses: [
+            [TV_SERIAL, []],
+            [OTHER_SERIAL, []],
+          ],
+          devicesList: () => [
+            {
+              id: TV_SERIAL,
+              platform: "android",
+              name: "TCL TV",
+              version: "14",
+              booted: true,
+              physical: true,
+            },
+            {
+              id: OTHER_SERIAL,
+              platform: "android",
+              name: "Pixel_8",
+              version: "15",
+              booted: true,
+              physical: false,
+            },
+          ],
+        });
+        const twoDeviceService = yield* DeviceService.makeWithHosts(
+          new Map([[twoDeviceHost.host.id, twoDeviceHost.host]]),
+        ).pipe(Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)));
+        const threadA = ThreadId.make("thread-selectorless-ws-a");
+        const threadB = ThreadId.make("thread-selectorless-ws-b");
+        yield* twoDeviceService.open(
+          {
+            threadId: threadA,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+        yield* twoDeviceService.open(
+          {
+            threadId: threadB,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: OTHER_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+        const selectorlessWsReady = yield* Deferred.make<void>();
+        const selectorlessWsFiber = yield* Effect.forkChild(
+          twoDeviceService.trackAndroidMirrorStream!(
+            LOCAL_DEVICE_HOST_ID,
+            undefined,
+            ({ sessionEnded }) =>
+              Deferred.succeed(selectorlessWsReady, undefined).pipe(Effect.andThen(sessionEnded)),
+          ),
+        );
+        yield* Deferred.await(selectorlessWsReady);
+        yield* twoDeviceService.closeIdleAgentSessions(threadA, Effect.succeed(true));
+        yield* Fiber.join(selectorlessWsFiber);
+        expect(yield* twoDeviceService.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(
+          true,
+        );
+        twoDeviceHost.mirrorState.hostProcesses.set(
+          98,
+          `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-98989898.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=98989898`,
+        );
+        yield* TestClock.adjust("5 seconds");
+        expect(yield* twoDeviceService.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([
+          { hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL, hostPids: [98], devicePids: [] },
+        ]);
+        expect(twoDeviceHost.mirrorState.hostProcesses.has(98)).toBe(false);
+        expect(twoDeviceHost.mirrorState.hostProcesses.has(99)).toBe(true);
+
+        // Settled bogus/historical device selectors are pruned and never re-scanned on later
+        // selectorless requests.
+        for (const ghost of ["ghost-1", "ghost-2", "ghost-3"]) {
+          yield* service.trackAndroidMirrorActivity!(
+            LOCAL_DEVICE_HOST_ID,
+            DeviceId.make(ghost),
+            Effect.void,
+          );
+        }
+        mirrorState.commands.length = 0;
+        yield* service.trackAndroidMirrorActivity!(LOCAL_DEVICE_HOST_ID, undefined, Effect.void);
+        const scannedGhostArgs = mirrorState.commands.filter((cmd) =>
+          cmd.args.some((arg) => arg.startsWith("ghost-")),
+        );
+        expect(scannedGhostArgs).toEqual([]);
       }),
   );
 

@@ -538,6 +538,8 @@ export const layerApi = HttpApiBuilder.group(
   }),
 );
 
+const decodeDeviceIdOption = Schema.decodeUnknownOption(DeviceId);
+
 const ALLOWED_PATHS: ReadonlyArray<RegExp> = [
   /^\/api\/devices$/,
   /^\/vendor\/serve-sim\/api$/,
@@ -1221,8 +1223,17 @@ const handler = Effect.gen(function* () {
     peerTicket === undefined &&
     hubPath.startsWith("/vendor/serve-emu/") &&
     hubPath !== "/vendor/serve-emu/api/devices";
+  const parsedAndroidMirrorDevice =
+    isServeEmuDeviceRoute && screenshotDevice !== null
+      ? decodeDeviceIdOption(screenshotDevice)
+      : undefined;
+  if (parsedAndroidMirrorDevice !== undefined && Option.isNone(parsedAndroidMirrorDevice)) {
+    return HttpServerResponse.text("Invalid device selector", { status: 400 });
+  }
   const androidMirrorDevice =
-    isServeEmuDeviceRoute && screenshotDevice ? DeviceId.make(screenshotDevice) : undefined;
+    parsedAndroidMirrorDevice !== undefined && Option.isSome(parsedAndroidMirrorDevice)
+      ? parsedAndroidMirrorDevice.value
+      : undefined;
   const hasStreamTracker =
     Object.hasOwn(devices, "trackAndroidMirrorStream") &&
     typeof devices.trackAndroidMirrorStream === "function";
