@@ -179,6 +179,18 @@ describe("presentAssistantReply", () => {
       wake,
       { kind: "text", text: `Example\n=======\n    ${NO_REPLY_MARKER}` },
     ],
+    [
+      "marker inside indented code block after GFM table stays",
+      `H | B\n--|--\n    ${NO_REPLY_MARKER}`,
+      wake,
+      { kind: "text", text: `H | B\n--|--\n    ${NO_REPLY_MARKER}` },
+    ],
+    [
+      "standalone marker after blank line following GFM table strips",
+      `H | B\n--|--\n\n${NO_REPLY_MARKER}`,
+      wake,
+      { kind: "text", text: "H | B\n--|--" },
+    ],
 
     // Streaming prefixes (wake run) and diverging chunks
     [

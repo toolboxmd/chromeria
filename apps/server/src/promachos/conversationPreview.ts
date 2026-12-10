@@ -30,6 +30,8 @@ export const CONVERSATION_PREVIEW_MAX_CHARS = 64;
 const PREVIEW_SOURCE_CHARS = 1_000;
 // Recent candidate messages fetched per thread before scanning older history for hidden wakes.
 const PREVIEW_CANDIDATE_BATCH_SIZE = 8;
+// Upper bound on candidate pages per thread so long silent-wake histories stay bounded.
+export const MAX_PREVIEW_CANDIDATE_PAGES = 8;
 
 type PreviewCandidateClassification =
   | { readonly kind: "hidden" }
@@ -281,8 +283,69 @@ type SqlPreviewCandidateRow = {
 };
 
 /**
- * Loads the newest visible preview message per thread from SQLite using bounded indexed batches
- * of full candidate messages, classifying markers exclusively in JS via `presentAssistantReply`.
+ * Builds one indexed keyset page of candidate preview messages for a thread.
+ * Uses a SQLite row-value cursor so older pages seek `(thread_id, created_at, message_id)` directly.
+ */
+export function buildPreviewCandidatePageSql(
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly threadId: ThreadId;
+    readonly beforeCreatedAt: string | null;
+    readonly beforeMessageId: string | null;
+  },
+) {
+  return sql<SqlPreviewCandidateRow>`
+    SELECT
+      message.message_id,
+      message.run_id,
+      message.role,
+      json_extract(message.payload_json, '$.text') AS text,
+      CASE
+        WHEN coalesce(json_array_length(json_extract(message.payload_json, '$.attachments')), 0) > 0
+        THEN 1 ELSE 0
+      END AS has_attachments,
+      message.created_at,
+      message.updated_at
+    FROM orchestration_v2_projection_messages message
+    WHERE message.thread_id = ${input.threadId}
+      AND message.streaming = 0
+      AND json_valid(message.payload_json)
+      AND (
+        message.role = 'assistant'
+        OR (
+          message.role = 'user'
+          AND COALESCE(json_extract(message.payload_json, '$.createdBy'), 'user') = 'user'
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_threads AS subagent_threads
+        WHERE subagent_threads.thread_id = message.thread_id
+          AND json_valid(subagent_threads.payload_json)
+          AND json_extract(subagent_threads.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+      )
+      AND ${nonPlaceholderMessageCondition(sql, "message")}
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runs run
+        WHERE run.run_id = message.run_id
+          AND (
+            coalesce(json_extract(run.payload_json, '$.userMessageId'), '') LIKE 'keep-warm:%'
+            OR run.status IN ('rolled_back', 'queued')
+            OR (run.status = 'cancelled' AND json_extract(run.payload_json, '$.startedAt') IS NULL)
+          )
+      )
+      ${
+        input.beforeCreatedAt === null
+          ? sql``
+          : sql`AND (message.created_at, message.message_id) < (${input.beforeCreatedAt}, ${input.beforeMessageId})`
+      }
+    ORDER BY message.created_at DESC, message.message_id DESC
+    LIMIT ${PREVIEW_CANDIDATE_BATCH_SIZE}
+  `;
+}
+
+/**
+ * Loads the newest visible preview message per thread from SQLite using bounded indexed keyset
+ * pages of full candidate messages, classifying markers exclusively in JS via `presentAssistantReply`.
  */
 export const loadLatestConversationPreviewsFromSql = Effect.fn(
   "ConversationPreview.loadLatestFromSql",
@@ -302,58 +365,11 @@ export const loadLatestConversationPreviewsFromSql = Effect.fn(
     beforeMessageId: null,
   }));
 
-  while (pending.length > 0) {
+  for (let page = 0; page < MAX_PREVIEW_CANDIDATE_PAGES && pending.length > 0; page += 1) {
     const batches = yield* Effect.forEach(pending, (entry) =>
-      sql<SqlPreviewCandidateRow>`
-          SELECT
-            message.message_id,
-            message.run_id,
-            message.role,
-            json_extract(message.payload_json, '$.text') AS text,
-            CASE
-              WHEN coalesce(json_array_length(json_extract(message.payload_json, '$.attachments')), 0) > 0
-              THEN 1 ELSE 0
-            END AS has_attachments,
-            message.created_at,
-            message.updated_at
-          FROM orchestration_v2_projection_messages message
-          WHERE message.thread_id = ${entry.threadId}
-            AND message.streaming = 0
-            AND json_valid(message.payload_json)
-            AND (
-              message.role = 'assistant'
-              OR (
-                message.role = 'user'
-                AND COALESCE(json_extract(message.payload_json, '$.createdBy'), 'user') = 'user'
-              )
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM orchestration_v2_projection_threads AS subagent_threads
-              WHERE subagent_threads.thread_id = message.thread_id
-                AND json_valid(subagent_threads.payload_json)
-                AND json_extract(subagent_threads.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-            )
-            AND ${nonPlaceholderMessageCondition(sql, "message")}
-            AND NOT EXISTS (
-              SELECT 1 FROM orchestration_v2_projection_runs run
-              WHERE run.run_id = message.run_id
-                AND (
-                  coalesce(json_extract(run.payload_json, '$.userMessageId'), '') LIKE 'keep-warm:%'
-                  OR run.status IN ('rolled_back', 'queued')
-                  OR (run.status = 'cancelled' AND json_extract(run.payload_json, '$.startedAt') IS NULL)
-                )
-            )
-            ${
-              entry.beforeCreatedAt === null
-                ? sql``
-                : sql`AND (
-                    message.created_at < ${entry.beforeCreatedAt}
-                    OR (message.created_at = ${entry.beforeCreatedAt} AND message.message_id < ${entry.beforeMessageId})
-                  )`
-            }
-          ORDER BY message.created_at DESC, message.message_id DESC
-          LIMIT ${PREVIEW_CANDIDATE_BATCH_SIZE}
-        `.pipe(Effect.map((rows) => ({ threadId: entry.threadId, rows }))),
+      buildPreviewCandidatePageSql(sql, entry).pipe(
+        Effect.map((rows) => ({ threadId: entry.threadId, rows })),
+      ),
     );
 
     const markerRunIds: string[] = [];
@@ -373,6 +389,7 @@ export const loadLatestConversationPreviewsFromSql = Effect.fn(
         : EMPTY_MARKER_RUN_FACTS;
 
     const nextPending: Array<PendingCursor> = [];
+    const hasMorePageBudget = page + 1 < MAX_PREVIEW_CANDIDATE_PAGES;
     for (const batch of batches) {
       let matched = false;
       for (const row of batch.rows) {
@@ -404,7 +421,11 @@ export const loadLatestConversationPreviewsFromSql = Effect.fn(
       }
       if (!matched) {
         const lastRow = batch.rows[batch.rows.length - 1];
-        if (batch.rows.length === PREVIEW_CANDIDATE_BATCH_SIZE && lastRow !== undefined) {
+        if (
+          hasMorePageBudget &&
+          batch.rows.length === PREVIEW_CANDIDATE_BATCH_SIZE &&
+          lastRow !== undefined
+        ) {
           nextPending.push({
             threadId: batch.threadId,
             beforeCreatedAt: lastRow.created_at,

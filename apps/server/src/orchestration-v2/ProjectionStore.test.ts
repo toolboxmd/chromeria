@@ -8692,6 +8692,15 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           const sqlShell = (yield* projectionStore.getShellSnapshot()).threads.find(
             (thread) => thread.id === threadId,
           );
+          const singleShellWithPreview = yield* projectionStore.getThreadShell(threadId, {
+            includeLatestVisibleMessage: true,
+          });
+          const singleShellDefault = yield* projectionStore.getThreadShell(threadId);
+          assert.isNull(singleShellDefault?.latestVisibleMessage ?? null);
+          assert.deepStrictEqual(
+            singleShellWithPreview?.latestVisibleMessage ?? null,
+            sqlShell?.latestVisibleMessage ?? null,
+          );
           const memoryShell = ProjectionStore.threadShellFromProjection(
             yield* projectionStore.getThreadProjection(threadId),
           );

@@ -34,7 +34,7 @@ import {
   scoreThreadSearch,
   type ThreadSearchSubject,
 } from "@t3tools/shared/paletteSearch";
-import { presentAssistantReply } from "@t3tools/shared/noReply";
+import { NO_REPLY_MARKER, presentAssistantReply } from "@t3tools/shared/noReply";
 import { threadSearchPullRequests } from "@t3tools/shared/threadPullRequests";
 import {
   unaccentedMessageSearchText,
@@ -431,6 +431,12 @@ export const messageHitsQuery = (
       -- Answers to an agent's question show inside its question card, where
       -- neither find nor a jump can reach them.
       AND messages.message_id NOT LIKE 'async-answer:%'
+      -- Skip exact marker-only assistant rows before the hit limit so silent wakes
+      -- cannot exhaust the candidate budget; JS still classifies every returned row.
+      AND NOT (
+        messages.role = 'assistant'
+        AND trim(coalesce(${messageSearchText(sql)}, ''), char(32, 9, 10, 13, 12, 11)) COLLATE BINARY = ${NO_REPLY_MARKER}
+      )
       -- Nor can they reach a rolled-back turn, or a message of a stopped turn
       -- that no shown item carries, such as a queued prompt that never ran.
       AND NOT EXISTS (

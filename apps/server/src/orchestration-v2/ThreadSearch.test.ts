@@ -873,6 +873,65 @@ it.layer(layerTest)("ThreadSearch.searchThreads", (it) => {
           })),
           [{ threadId: strippedThread, snippet: "Canary deployment verified." }],
         );
+
+        // 2,000 trailing exact-marker rows must not exhaust the SQL hit limit and hide an older real reply.
+        const sql = yield* SqlClient.SqlClient;
+        const buriedThread = ThreadId.make("thread:no-reply-buried");
+        yield* projections.apply(thread(buriedThread, project, { title: "Buried reply" }));
+        yield* projections.apply(
+          message(buriedThread, "buried-real", "assistant", "This reply confirms the deploy."),
+        );
+        yield* sql.withTransaction(
+          Effect.forEach(
+            Array.from({ length: 2_000 }, (_, index) => index),
+            (index) =>
+              sql`
+                INSERT INTO orchestration_v2_projection_messages (
+                  message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json
+                ) VALUES (
+                  ${`buried-marker-${index}`},
+                  ${buriedThread},
+                  NULL,
+                  NULL,
+                  'assistant',
+                  0,
+                  '2026-04-06T12:10:00.000Z',
+                  '2026-04-06T12:10:00.000Z',
+                  ${JSON.stringify({
+                    id: `buried-marker-${index}`,
+                    threadId: buriedThread,
+                    runId: null,
+                    nodeId: null,
+                    role: "assistant",
+                    text: "[[no-reply]]",
+                    createdBy: "agent",
+                    creationSource: "provider",
+                    streaming: false,
+                    createdAt: "2026-04-06T12:10:00.000Z",
+                    updatedAt: "2026-04-06T12:10:00.000Z",
+                  })}
+                )
+              `,
+            { discard: true },
+          ),
+        );
+        const ftsMatches = yield* sql<{ readonly count: number }>`
+          SELECT count(*) AS count
+          FROM orchestration_v2_message_search
+          WHERE orchestration_v2_message_search MATCH '"reply"'
+        `;
+        assert.isAtLeast(ftsMatches[0]?.count ?? 0, 2_001);
+        const replyHits = yield* search.search({ query: "reply", projectIds: [project] });
+        assert.deepEqual(
+          replyHits.matches.map((match) => ({
+            threadId: match.threadId,
+            snippet: match.snippet,
+          })),
+          [
+            { threadId: userThread, snippet: "Why did it send [[no-reply]]?" },
+            { threadId: buriedThread, snippet: "This reply confirms the deploy." },
+          ],
+        );
       }),
   );
 });

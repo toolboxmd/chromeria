@@ -19,10 +19,12 @@ import { NO_REPLY_MARKER } from "@t3tools/shared/noReply";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
+  buildPreviewCandidatePageSql,
   CONVERSATION_PREVIEW_MAX_CHARS,
   conversationPreviewFromProjection,
   conversationPreviewText,
   loadLatestConversationPreviewsFromSql,
+  MAX_PREVIEW_CANDIDATE_PAGES,
 } from "./conversationPreview.ts";
 
 describe("conversationPreviewText", () => {
@@ -495,6 +497,58 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
         const sqlUser = yield* querySqlPreview(userMarkerMessages);
         assert.strictEqual(jsUser?.text, NO_REPLY_MARKER);
         assert.deepStrictEqual(sqlUser, jsUser);
+
+        // Exceeding MAX_PREVIEW_CANDIDATE_PAGES stops scanning and falls back to an empty preview.
+        const beyondPageCap: Array<PreviewTestMessage> = [
+          { id: "m0", role: "assistant", text: "Ancient reply past cap.", sec: 1 },
+          ...Array.from({ length: MAX_PREVIEW_CANDIDATE_PAGES * 8 + 4 }, (_, idx) => ({
+            id: `cap-${String(idx + 1).padStart(3, "0")}`,
+            role: "assistant" as const,
+            text: NO_REPLY_MARKER,
+            sec: idx + 2,
+          })),
+        ];
+        const sqlBeyondCap = yield* querySqlPreview(beyondPageCap);
+        assert.isNull(sqlBeyondCap);
       }),
+  );
+
+  effectIt.effect(
+    "seeks the (thread_id, created_at, message_id) index on both first and keyset-paged SQL preview queries",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        for (const cursor of [
+          {
+            beforeCreatedAt: null,
+            beforeMessageId: null,
+            expectedSearch:
+              "SEARCH message USING INDEX orchestration_v2_projection_messages_thread_created_idx (thread_id=?)",
+          },
+          {
+            beforeCreatedAt: "2026-12-10T10:00:08.000Z",
+            beforeMessageId: "w8",
+            expectedSearch:
+              "SEARCH message USING INDEX orchestration_v2_projection_messages_thread_created_idx (thread_id=? AND (created_at,message_id)<(?,?))",
+          },
+        ]) {
+          const plan = yield* sql<{ readonly detail: string }>`
+            EXPLAIN QUERY PLAN ${buildPreviewCandidatePageSql(sql, {
+              threadId,
+              beforeCreatedAt: cursor.beforeCreatedAt,
+              beforeMessageId: cursor.beforeMessageId,
+            })}
+          `;
+          const details = plan.map((row) => row.detail);
+          assert.isTrue(
+            details.some((detail) => detail.includes(cursor.expectedSearch)),
+            details.join("\n"),
+          );
+          assert.isFalse(
+            details.some((detail) => detail.includes("TEMP B-TREE")),
+            details.join("\n"),
+          );
+        }
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 });

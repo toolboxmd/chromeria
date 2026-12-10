@@ -633,6 +633,14 @@ export interface ShellSnapshotOptions {
   readonly threadIds?: ReadonlyArray<ThreadId>;
 }
 
+export interface ThreadShellOptions {
+  /**
+   * Populate `latestVisibleMessage` by reading candidate messages for the thread.
+   * Callers that only inspect thread status/metadata omit this so they never scan messages.
+   */
+  readonly includeLatestVisibleMessage?: boolean;
+}
+
 /** What a shell subscriber's trims read from an active thread, without building its shell. */
 export interface ActiveShellIndexEntry extends Pick<
   OrchestrationV2ThreadShell,
@@ -809,6 +817,7 @@ export interface ProjectionStoreV2Shape {
   >;
   readonly getThreadShell: (
     threadId: ThreadId,
+    options?: ThreadShellOptions,
   ) => Effect.Effect<OrchestrationV2ThreadShell | null, ProjectionStoreV2Error>;
   readonly hasProviderThread: (
     threadId: ThreadId,
@@ -12448,7 +12457,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       };
     }, Effect.mapError(shellSnapshotReadError));
 
-    const getThreadShell: ProjectionStoreV2Shape["getThreadShell"] = (threadId) =>
+    const getThreadShell: ProjectionStoreV2Shape["getThreadShell"] = (threadId, options) =>
       sql
         .withTransaction(
           Effect.gen(function* () {
@@ -12503,7 +12512,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ),
               ),
               pendingDelegatedChildQuery(sql, threadIds),
-              loadLatestConversationPreviewsFromSql(sql, [threadId]),
+              options?.includeLatestVisibleMessage === true
+                ? loadLatestConversationPreviewsFromSql(sql, [threadId])
+                : Effect.succeed(
+                    new Map<ThreadId, OrchestrationV2ThreadShell["latestVisibleMessage"]>(),
+                  ),
             ]);
             const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
               runRows,
@@ -13315,7 +13328,7 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
       }),
       readShellSnapshot: (options) =>
         service.getShellSnapshot(options).pipe(Effect.map(Effect.succeed)),
-      getThreadShell: Effect.fn("ProjectionStore.getThreadShell")(function* (threadId) {
+      getThreadShell: Effect.fn("ProjectionStore.getThreadShell")(function* (threadId, options) {
         const existing = (yield* Ref.get(replayState)).projections;
         if (!existing.has(threadId)) {
           return null;
@@ -13330,7 +13343,12 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
               ),
             ),
           );
-        return shell.deletedAt === null ? shell : null;
+        if (shell.deletedAt !== null) {
+          return null;
+        }
+        return options?.includeLatestVisibleMessage === true
+          ? shell
+          : { ...shell, latestVisibleMessage: null };
       }),
       findGuestShareThreadId: Effect.fn("ProjectionStore.findGuestShareThreadId")(
         function* (shareId) {

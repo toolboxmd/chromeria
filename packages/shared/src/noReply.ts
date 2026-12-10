@@ -1,4 +1,5 @@
 import type { Root } from "mdast";
+import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 
@@ -11,7 +12,9 @@ export const NO_REPLY_MARKER = "[[no-reply]]";
 /** ASCII whitespace shared across marker checks. */
 const ASCII_WS_LEAD = /^[ \t\n\r\f\v]+/;
 const ASCII_WS_TRIM = /^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g;
-const markdownCodeParser = unified().use(remarkParse);
+// Match the chat markdown pipeline's GFM parser so GFM block boundaries (e.g. tables before
+// indented code) classify code blocks identically to the renderer.
+const markdownCodeParser = unified().use(remarkParse).use(remarkGfm);
 
 export interface PresentAssistantReplyOptions {
   readonly streaming?: boolean | undefined;
