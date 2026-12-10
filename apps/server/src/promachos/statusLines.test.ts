@@ -228,8 +228,6 @@ const parseFailure = (result: { readonly content: ReadonlyArray<unknown> }) => {
 it.effect("enforces 140-char status line limit while keeping 4,000-char plain messages", () =>
   Effect.gen(function* () {
     const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
-    yield* mcpSessions.recoversSendToUserResults(scope.thread!.providerInstanceId);
-    yield* mcpSessions.beginCodeModeExecute(threadId, "exec-limits");
 
     const plainMax = "a".repeat(SEND_TO_USER_MAX_LENGTH);
     const plainOk = yield* callSendToUser({ message: plainMax });
@@ -258,7 +256,6 @@ it.effect("enforces 140-char status line limit while keeping 4,000-char plain me
         status: { kind: "done" },
       }),
     ).toEqual({ statusLine: { kind: "done", text: statusMax } });
-    yield* mcpSessions.endCodeModeExecute(threadId, "exec-limits");
 
     const statusTooLong = yield* callSendToUser({
       message: `${statusMax}b`,
@@ -363,8 +360,6 @@ it.effect("resolves known job references at the boundary and rejects unknown job
     expect(longScheduledTaskId.length).toBeGreaterThan(2_048);
     expect(longScheduledTaskId.length).toBeLessThanOrEqual(SEND_TO_USER_STATUS_JOB_MAX_LENGTH);
     const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
-    yield* mcpSessions.recoversSendToUserResults(scope.thread!.providerInstanceId);
-    yield* mcpSessions.beginCodeModeExecute(threadId, "exec-jobs");
     const longScheduledArgs = {
       message: "New scheduled task: Thread-bound check",
       status: { kind: "changed", job: longScheduledTaskId },
@@ -397,7 +392,6 @@ it.effect("resolves known job references at the boundary and rejects unknown job
     expect(yield* mcpSessions.takeToolResult(threadId, "send_to_user", longScheduledArgs)).toEqual({
       statusLine: expectedLongStatusLine,
     });
-    yield* mcpSessions.endCodeModeExecute(threadId, "exec-jobs");
 
     // An existing schedule id longer than the shared round-trip boundary is rejected before
     // acknowledgment rather than acknowledged and dropped by compaction/parsing.

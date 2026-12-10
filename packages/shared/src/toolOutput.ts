@@ -27,8 +27,10 @@ export const SEND_TO_USER_TOOL_NAME = "send_to_user";
 // 4,000 UTF-16 units stay inside MAX_PARSED_BYTES even as 3-byte characters.
 export const SEND_TO_USER_MAX_LENGTH = 4_000;
 export const SEND_TO_USER_STATUS_MAX_LENGTH = 140;
-// Covers every scheduler-issued clientRequestId-derived id (~2,700 chars) while staying well under
-// MAX_PARSED_BYTES (16 KiB) even with 3-byte UTF-8 characters and JSON escaping.
+// Single round-trip bound shared by send_to_user validation and compaction: stays well under
+// MAX_PARSED_BYTES (16 KiB) even with 3-byte UTF-8 characters and JSON escaping. Longer ids
+// (for example a 256-char multibyte clientRequestId paired with a long legacy thread id) are
+// rejected before acknowledgment so the caller can post the status without `job`.
 export const SEND_TO_USER_STATUS_JOB_MAX_LENGTH = 4_096;
 
 export const SEND_TO_USER_STATUS_KINDS = [
@@ -208,7 +210,7 @@ function readStatusLineJob(value: unknown): StatusLineJob | undefined {
   return { kind: value.kind, id: Array.from(value.id).join("") };
 }
 
-export function readStatusLine(value: unknown): StatusLine | undefined {
+function readStatusLine(value: unknown): StatusLine | undefined {
   if (!Predicate.isObject(value) || !isStatusLineKind(value.kind)) return undefined;
   if (
     typeof value.text !== "string" ||

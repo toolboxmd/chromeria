@@ -1923,9 +1923,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/native/voiceTranscription.android.ts",
     "apps/mobile/src/native/voiceTranscription.android.test.ts",
     "apps/server/src/mcp/toolkits/message/handlers.ts",
-    "apps/server/src/mcp/toolkits/message/tools.ts",
-    "packages/provider-core/src/server/McpProviderSessions.ts",
-    "packages/provider-opencode/src/server/toolItems.ts"
+    "apps/server/src/mcp/toolkits/message/tools.ts"
   ],
   "sharedFiles": [
     "apps/mobile/src/features/threads/ThreadFeed.tsx",

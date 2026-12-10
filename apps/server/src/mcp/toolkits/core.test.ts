@@ -397,27 +397,6 @@ it.effect("captures send_to_user results for providers that drop MCP outputs", (
     const server = yield* McpServer.McpServer;
     const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
     const draft = "### Status\n\nAll checks passed.";
-
-    // Providers that never consume MpcProviderSessions captures (e.g. Claude, Codex) must not
-    // accumulate send_to_user entries across turns.
-    for (let turn = 0; turn < 100; turn += 1) {
-      const msg = `Turn ${turn} note`;
-      const res = yield* server
-        .callTool({ name: "send_to_user", arguments: { message: msg } })
-        .pipe(
-          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-          Effect.provideService(McpSchema.McpServerClient, client),
-        );
-      expect(res.isError).not.toBe(true);
-    }
-    expect(
-      yield* mcpSessions.takeToolResult(threadId, "send_to_user", { message: "Turn 0 note" }),
-    ).toBe(undefined);
-    expect(
-      yield* mcpSessions.takeToolResult(threadId, "send_to_user", { message: "Turn 99 note" }),
-    ).toBe(undefined);
-
-    yield* mcpSessions.recoversToolResultImages(scope.thread!.providerInstanceId);
     const result = yield* server
       .callTool({ name: "send_to_user", arguments: { message: draft } })
       .pipe(
