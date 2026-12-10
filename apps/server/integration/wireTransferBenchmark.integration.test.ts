@@ -118,6 +118,18 @@ import * as GitWorkflowService from "../src/git/GitWorkflowService.ts";
 import * as GuestShareService from "../src/guest/GuestShareService.ts";
 import * as ServerHttp from "../src/http.ts";
 import * as IssueService from "../src/issue/IssueService.ts";
+import * as AuthSessions from "../src/persistence/AuthSessions.ts";
+import * as DeviceHubProxy from "../src/device/DeviceHubProxy.ts";
+import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
+import * as IssueLinks from "../src/issueLinks/IssueLinks.ts";
+import * as ForkIssueService from "../src/issues/IssueService.ts";
+import * as PeerAuthority from "../src/peer/PeerAuthority.ts";
+import * as PendingRequestService from "../src/childThreads/PendingRequestService.ts";
+import * as ServerBrowserStream from "../src/preview/ServerBrowserStream.ts";
+import * as RemoteDelegation from "../src/peer/RemoteDelegation.ts";
+import * as ResetRedemptions from "../src/prism/ResetRedemptions.ts";
+import * as SpectrumReportService from "../src/spectrum/ReportService.ts";
+import * as VcsDriverRegistry from "../src/vcs/VcsDriverRegistry.ts";
 import * as IssueTrackerConnections from "../src/issue/IssueTrackerConnections.ts";
 import * as Keybindings from "../src/keybindings.ts";
 import * as AgentMcpServers from "../src/mcp/AgentMcpServers.ts";
@@ -1369,6 +1381,19 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         Layer.mock(IssueService.IssueService)({}),
         Layer.mock(AgentMcpServers.AgentMcpServers)({}),
         Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+        // Chromeria (toolboxmd fork) services the server routes require.
+        Layer.mock(AuthSessions.AuthSessionRepository)({}),
+        Layer.mock(DeviceHubProxy.DeviceViewers)({}),
+        Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+        Layer.mock(IssueLinks.IssueLinks)({}),
+        Layer.mock(ForkIssueService.IssueService)({}),
+        Layer.mock(PeerAuthority.PeerAuthority)({}),
+        Layer.mock(PendingRequestService.PendingRequests)({}),
+        Layer.mock(ServerBrowserStream.PreviewViewers)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ResetRedemptions.ResetRedemptions)({}),
+        Layer.mock(SpectrumReportService.SpectrumReportService)({}),
+        Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({}),
         Layer.mock(IssueTrackerConnections.IssueTrackerConnections)({}),
         Layer.mock(PullRequestSyncReactor.PullRequestSyncReactor)({}),
         Layer.mock(RelayClient.RelayClient)({}),
