@@ -10,20 +10,21 @@ private let meterEmitIntervalSeconds: TimeInterval = 0.05
 
 public final class T3VoiceLiveModule: Module {
   private let engineQueue = DispatchQueue(label: "com.t3tools.voicelive.engine")
+  private let muteLock = NSLock()
   private var engine: AVAudioEngine?
   private var playerNode: AVAudioPlayerNode?
   private var timePitch: AVAudioUnitTimePitch?
   private var playbackFormat: AVAudioFormat?
-  private var inputConverter: AVAudioConverter?
-  private var inputTargetFormat: AVAudioFormat?
+  private var activeInputSampleRate: Double = defaultInputSampleRate
   private var isRunning = false
-  private var isMuted = false
+  private var mutedFlag = false
   private var currentPlaybackRate: Float = 1.0
   private var lastInputLevel: Float = 0.0
   private var lastOutputLevel: Float = 0.0
   private var lastMeterEmitTime: TimeInterval = 0
   private var routeObserver: NSObjectProtocol?
   private var interruptionObserver: NSObjectProtocol?
+  private var configChangeObserver: NSObjectProtocol?
 
   public func definition() -> ModuleDefinition {
     Name("T3VoiceLive")
@@ -82,8 +83,8 @@ public final class T3VoiceLiveModule: Module {
     }
 
     Function("setMuted") { (muted: Bool) in
+      self.setMutedAtomic(muted)
       self.engineQueue.async {
-        self.isMuted = muted
         if muted {
           self.lastInputLevel = 0.0
           self.emitMeterLocked(force: true)
@@ -96,6 +97,18 @@ public final class T3VoiceLiveModule: Module {
         self.stopEngineLocked()
       }
     }
+  }
+
+  private func getMutedAtomic() -> Bool {
+    muteLock.lock()
+    defer { muteLock.unlock() }
+    return mutedFlag
+  }
+
+  private func setMutedAtomic(_ value: Bool) {
+    muteLock.lock()
+    mutedFlag = value
+    muteLock.unlock()
   }
 
   private func clampRate(_ rate: Float) -> Float {
@@ -113,7 +126,8 @@ public final class T3VoiceLiveModule: Module {
       stopEngineLocked()
     }
 
-    isMuted = muted
+    setMutedAtomic(muted)
+    activeInputSampleRate = inputSampleRate
     currentPlaybackRate = clampRate(playbackRate)
     lastInputLevel = 0.0
     lastOutputLevel = 0.0
@@ -142,6 +156,7 @@ public final class T3VoiceLiveModule: Module {
       channels: 1,
       interleaved: false
     ) else {
+      try? session.setActive(false, options: .notifyOthersOnDeactivation)
       throw NSError(
         domain: "T3VoiceLive",
         code: -1,
@@ -154,86 +169,81 @@ public final class T3VoiceLiveModule: Module {
     audioEngine.connect(player, to: pitchUnit, format: outFormat)
     audioEngine.connect(pitchUnit, to: audioEngine.mainMixerNode, format: outFormat)
 
-    var aecEnabled = false
-    let inputNode = audioEngine.inputNode
-    do {
-      try inputNode.setVoiceProcessingEnabled(true)
-      aecEnabled = true
-    } catch {
-      // iOS Simulator or devices without a hardware mic route may reject VPIO; continue safely.
-      aecEnabled = false
-    }
-
-    let hwFormat = inputNode.outputFormat(forBus: 0)
-    let targetFormat = AVAudioFormat(
-      commonFormat: .pcmFormatInt16,
-      sampleRate: inputSampleRate,
-      channels: 1,
-      interleaved: true
-    )
-
-    if hwFormat.sampleRate > 0, hwFormat.channelCount > 0, let targetFormat {
-      let converter = AVAudioConverter(from: hwFormat, to: targetFormat)
-      inputConverter = converter
-      inputTargetFormat = targetFormat
-
-      let tapFrames = AVAudioFrameCount(max(256, Int(hwFormat.sampleRate * 0.02)))
-      inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: hwFormat) { [weak self] buffer, _ in
-        self?.handleInputBuffer(buffer)
-      }
-    }
-
-    audioEngine.prepare()
-    try audioEngine.start()
-    player.play()
-
     engine = audioEngine
     playerNode = player
     timePitch = pitchUnit
     playbackFormat = outFormat
-    isRunning = true
 
-    registerNotificationsLocked()
+    do {
+      var aecEnabled = false
+      do {
+        try audioEngine.inputNode.setVoiceProcessingEnabled(true)
+        aecEnabled = true
+      } catch {
+        // Devices without VPIO support may still provide standard capture; verify format below.
+        aecEnabled = false
+      }
 
-    return [
-      "aecEnabled": aecEnabled,
-      "inputSampleRate": Int(inputSampleRate),
-      "outputSampleRate": Int(outputSampleRate),
-    ]
+      try installInputTapLocked(audioEngine: audioEngine, inputSampleRate: inputSampleRate)
+
+      audioEngine.prepare()
+      try audioEngine.start()
+      player.play()
+      isRunning = true
+
+      registerNotificationsLocked(audioEngine: audioEngine)
+
+      return [
+        "aecEnabled": aecEnabled,
+        "inputSampleRate": Int(inputSampleRate),
+        "outputSampleRate": Int(outputSampleRate),
+      ]
+    } catch {
+      stopEngineLocked()
+      throw error
+    }
   }
 
-  private func stopEngineLocked() {
-    unregisterNotificationsLocked()
-    isRunning = false
+  private func installInputTapLocked(
+    audioEngine: AVAudioEngine,
+    inputSampleRate: Double
+  ) throws {
+    let inputNode = audioEngine.inputNode
+    inputNode.removeTap(onBus: 0)
 
-    if let audioEngine = engine {
-      audioEngine.inputNode.removeTap(onBus: 0)
-      playerNode?.stop()
-      audioEngine.stop()
-      audioEngine.reset()
+    let hwFormat = inputNode.outputFormat(forBus: 0)
+    guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+      throw NSError(
+        domain: "T3VoiceLive",
+        code: -2,
+        userInfo: [NSLocalizedDescriptionKey: "Microphone input is unavailable on this device."]
+      )
     }
 
-    engine = nil
-    playerNode = nil
-    timePitch = nil
-    playbackFormat = nil
-    inputConverter = nil
-    inputTargetFormat = nil
-    lastInputLevel = 0.0
-    lastOutputLevel = 0.0
+    guard let targetFormat = AVAudioFormat(
+      commonFormat: .pcmFormatInt16,
+      sampleRate: inputSampleRate,
+      channels: 1,
+      interleaved: true
+    ), let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
+      throw NSError(
+        domain: "T3VoiceLive",
+        code: -3,
+        userInfo: [NSLocalizedDescriptionKey: "Failed to configure microphone PCM16 converter."]
+      )
+    }
 
-    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-  }
-
-  private func handleInputBuffer(_ buffer: AVAudioPCMBuffer) {
-    engineQueue.async { [weak self] in
-      guard let self, self.isRunning else { return }
-      if self.isMuted {
-        self.lastInputLevel = 0.0
-        self.emitMeterLocked(force: false)
-        return
-      }
-      guard let converter = self.inputConverter, let targetFormat = self.inputTargetFormat else {
+    let tapFrames = AVAudioFrameCount(max(256, Int(hwFormat.sampleRate * 0.02)))
+    // Convert synchronously inside the tap closure because AVAudioEngine reuses `buffer`
+    // immediately after the tap closure returns. Only owned Data/Float values cross queues.
+    inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: hwFormat) { [weak self] buffer, _ in
+      guard let self else { return }
+      if self.getMutedAtomic() {
+        self.engineQueue.async { [weak self] in
+          guard let self, self.isRunning else { return }
+          self.lastInputLevel = 0.0
+          self.emitMeterLocked(force: false)
+        }
         return
       }
 
@@ -266,16 +276,64 @@ public final class T3VoiceLiveModule: Module {
       let sampleCount = Int(outputBuffer.frameLength)
       let samples = channelData[0]
       let rms = self.computeInt16Rms(samples: samples, count: sampleCount)
-      self.lastInputLevel = rms
-
       let byteCount = sampleCount * MemoryLayout<Int16>.size
-      let data = Data(bytes: samples, count: byteCount)
-      self.sendEvent("onAudioChunk", [
-        "pcmBase64": data.base64EncodedString(),
-        "rms": Double(rms),
-      ])
-      self.emitMeterLocked(force: false)
+      let pcmData = Data(bytes: samples, count: byteCount)
+
+      self.engineQueue.async { [weak self] in
+        guard let self, self.isRunning else { return }
+        if self.getMutedAtomic() {
+          self.lastInputLevel = 0.0
+          self.emitMeterLocked(force: false)
+          return
+        }
+        self.lastInputLevel = rms
+        self.sendEvent("onAudioChunk", [
+          "pcmBase64": pcmData.base64EncodedString(),
+          "rms": Double(rms),
+        ])
+        self.emitMeterLocked(force: false)
+      }
     }
+  }
+
+  private func reconfigureCaptureAndRestartLocked() {
+    guard isRunning, let audioEngine = engine else { return }
+    do {
+      try AVAudioSession.sharedInstance().setActive(true, options: [])
+      try installInputTapLocked(audioEngine: audioEngine, inputSampleRate: activeInputSampleRate)
+      audioEngine.prepare()
+      if !audioEngine.isRunning {
+        try audioEngine.start()
+      }
+      playerNode?.play()
+    } catch {
+      stopEngineLocked()
+      sendEvent("onError", [
+        "code": "route_recovery_failed",
+        "message": error.localizedDescription,
+      ])
+    }
+  }
+
+  private func stopEngineLocked() {
+    unregisterNotificationsLocked()
+    isRunning = false
+
+    if let audioEngine = engine {
+      audioEngine.inputNode.removeTap(onBus: 0)
+      playerNode?.stop()
+      audioEngine.stop()
+      audioEngine.reset()
+    }
+
+    engine = nil
+    playerNode = nil
+    timePitch = nil
+    playbackFormat = nil
+    lastInputLevel = 0.0
+    lastOutputLevel = 0.0
+
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
   }
 
   private func enqueuePlaybackLocked(pcm16Data: Data) {
@@ -350,9 +408,20 @@ public final class T3VoiceLiveModule: Module {
     ])
   }
 
-  private func registerNotificationsLocked() {
+  private func registerNotificationsLocked(audioEngine: AVAudioEngine) {
     unregisterNotificationsLocked()
     let center = NotificationCenter.default
+
+    configChangeObserver = center.addObserver(
+      forName: .AVAudioEngineConfigurationChange,
+      object: audioEngine,
+      queue: nil
+    ) { [weak self] _ in
+      guard let self else { return }
+      self.engineQueue.async {
+        self.reconfigureCaptureAndRestartLocked()
+      }
+    }
 
     routeObserver = center.addObserver(
       forName: AVAudioSession.routeChangeNotification,
@@ -365,16 +434,9 @@ public final class T3VoiceLiveModule: Module {
       self.engineQueue.async {
         guard self.isRunning else { return }
         self.sendEvent("onRouteChange", ["reason": self.routeChangeReasonName(reason)])
-        if let audioEngine = self.engine, !audioEngine.isRunning {
-          do {
-            try audioEngine.start()
-            self.playerNode?.play()
-          } catch {
-            self.sendEvent("onError", [
-              "code": "route_recovery_failed",
-              "message": error.localizedDescription,
-            ])
-          }
+        if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable ||
+          reason == .routeConfigurationChange || !(self.engine?.isRunning ?? false) {
+          self.reconfigureCaptureAndRestartLocked()
         }
       }
     }
@@ -402,18 +464,7 @@ public final class T3VoiceLiveModule: Module {
         case .ended:
           let shouldResume = options.contains(.shouldResume)
           if shouldResume {
-            do {
-              try AVAudioSession.sharedInstance().setActive(true, options: [])
-              if let audioEngine = self.engine, !audioEngine.isRunning {
-                try audioEngine.start()
-              }
-              self.playerNode?.play()
-            } catch {
-              self.sendEvent("onError", [
-                "code": "interruption_recovery_failed",
-                "message": error.localizedDescription,
-              ])
-            }
+            self.reconfigureCaptureAndRestartLocked()
           }
           self.sendEvent("onInterruption", [
             "kind": "ended",
@@ -428,6 +479,10 @@ public final class T3VoiceLiveModule: Module {
 
   private func unregisterNotificationsLocked() {
     let center = NotificationCenter.default
+    if let observer = configChangeObserver {
+      center.removeObserver(observer)
+      configChangeObserver = nil
+    }
     if let observer = routeObserver {
       center.removeObserver(observer)
       routeObserver = nil

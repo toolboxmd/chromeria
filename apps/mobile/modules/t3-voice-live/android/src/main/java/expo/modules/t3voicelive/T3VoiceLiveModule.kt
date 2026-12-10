@@ -21,6 +21,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -30,31 +31,49 @@ private const val DEFAULT_OUTPUT_SAMPLE_RATE = 24_000
 private const val MIN_PLAYBACK_RATE = 0.75f
 private const val MAX_PLAYBACK_RATE = 2.0f
 private const val METER_EMIT_INTERVAL_MS = 50L
+private const val THREAD_JOIN_TIMEOUT_MS = 500L
+
+private data class QueuedAudioChunk(
+  val generation: Long,
+  val bytes: ByteArray
+)
 
 class T3VoiceLiveModule : Module() {
   private val lock = Any()
+  private val playbackWriteLock = Any()
   private val running = AtomicBoolean(false)
   private val muted = AtomicBoolean(false)
-  private val playbackQueue = LinkedBlockingQueue<ByteArray>()
+  private val playbackGeneration = AtomicLong(0L)
+  private val playbackQueue = LinkedBlockingQueue<QueuedAudioChunk>()
   private val playbackRate = AtomicReference(1.0f)
 
   private var audioRecord: AudioRecord? = null
   private var audioTrack: AudioTrack? = null
   private var aec: AcousticEchoCanceler? = null
   private var audioFocusRequest: AudioFocusRequest? = null
+  private var legacyFocusHeld = false
   private var previousAudioMode: Int? = null
+  private var previousSpeakerphoneOn: Boolean? = null
   private var captureThread: Thread? = null
   private var playbackThread: Thread? = null
 
-  @Volatile private var lastInputLevel = 0f
-  @Volatile private var lastOutputLevel = 0f
-  @Volatile private var lastMeterEmitMs = 0L
+  @Volatile
+  private var lastInputLevel = 0f
+
+  @Volatile
+  private var lastOutputLevel = 0f
+
+  @Volatile
+  private var lastMeterEmitMs = 0L
 
   private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
     if (!running.get()) return@OnAudioFocusChangeListener
     when (focusChange) {
       AudioManager.AUDIOFOCUS_LOSS,
       AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+        synchronized(lock) {
+          stopLocked()
+        }
         sendEvent("onInterruption", mapOf("kind" to "began", "shouldResume" to false))
       }
       AudioManager.AUDIOFOCUS_GAIN -> {
@@ -75,8 +94,10 @@ class T3VoiceLiveModule : Module() {
     )
 
     AsyncFunction("start") { options: Map<String, Any>? ->
-      val inputRate = (options?.get("inputSampleRate") as? Number)?.toInt() ?: DEFAULT_INPUT_SAMPLE_RATE
-      val outputRate = (options?.get("outputSampleRate") as? Number)?.toInt() ?: DEFAULT_OUTPUT_SAMPLE_RATE
+      val inputRate =
+        (options?.get("inputSampleRate") as? Number)?.toInt() ?: DEFAULT_INPUT_SAMPLE_RATE
+      val outputRate =
+        (options?.get("outputSampleRate") as? Number)?.toInt() ?: DEFAULT_OUTPUT_SAMPLE_RATE
       val rate = (options?.get("playbackRate") as? Number)?.toFloat() ?: 1.0f
       val initialMuted = (options?.get("muted") as? Boolean) ?: false
       synchronized(lock) {
@@ -98,7 +119,8 @@ class T3VoiceLiveModule : Module() {
         return@Function
       }
       if (bytes.size >= 2) {
-        playbackQueue.offer(bytes)
+        val gen = playbackGeneration.get()
+        playbackQueue.offer(QueuedAudioChunk(gen, bytes))
       }
     }
 
@@ -152,113 +174,167 @@ class T3VoiceLiveModule : Module() {
     muted.set(initialMuted)
     val clampedRate = clampRate(initialRate)
     playbackRate.set(clampedRate)
+    playbackGeneration.incrementAndGet()
     playbackQueue.clear()
     lastInputLevel = 0f
     lastOutputLevel = 0f
     lastMeterEmitMs = 0L
 
     previousAudioMode = audioManager.mode
-    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-    routeCommunicationSpeaker(audioManager)
-
-    val focusAttrs = AudioAttributes.Builder()
-      .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-      .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-      .build()
-    val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-      .setAudioAttributes(focusAttrs)
-      .setOnAudioFocusChangeListener(focusChangeListener)
-      .build()
-    audioManager.requestAudioFocus(focusReq)
-    audioFocusRequest = focusReq
-
-    val minRecBuf = AudioRecord.getMinBufferSize(
-      inputSampleRate,
-      AudioFormat.CHANNEL_IN_MONO,
-      AudioFormat.ENCODING_PCM_16BIT
-    )
-    val chunkBytes = (inputSampleRate / 50) * 2 // 20 ms mono PCM16
-    val recBufSize = maxOf(minRecBuf * 2, chunkBytes * 4)
-
-    val record = AudioRecord(
-      MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-      inputSampleRate,
-      AudioFormat.CHANNEL_IN_MONO,
-      AudioFormat.ENCODING_PCM_16BIT,
-      recBufSize
-    )
-    if (record.state != AudioRecord.STATE_INITIALIZED) {
-      record.release()
-      stopLocked()
-      throw IllegalStateException("AudioRecord failed to initialize.")
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+      @Suppress("DEPRECATION")
+      previousSpeakerphoneOn = audioManager.isSpeakerphoneOn
     }
-    audioRecord = record
 
-    var aecEnabled = false
-    if (AcousticEchoCanceler.isAvailable()) {
-      val canceler = AcousticEchoCanceler.create(record.audioSessionId)
-      if (canceler != null) {
-        canceler.enabled = true
-        aecEnabled = canceler.enabled
-        aec = canceler
+    try {
+      audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+      routeCommunicationSpeaker(audioManager)
+
+      val focusAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+
+      val focusGranted = requestVoiceAudioFocus(audioManager, focusAttrs)
+      if (!focusGranted) {
+        throw IllegalStateException("Audio focus was not granted for voice call.")
       }
-    }
 
-    val minPlayBuf = AudioTrack.getMinBufferSize(
-      outputSampleRate,
-      AudioFormat.CHANNEL_OUT_MONO,
-      AudioFormat.ENCODING_PCM_16BIT
-    )
-    val playBufSize = maxOf(minPlayBuf * 2, (outputSampleRate / 10) * 2)
-    val track = AudioTrack.Builder()
-      .setAudioAttributes(focusAttrs)
-      .setAudioFormat(
-        AudioFormat.Builder()
-          .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-          .setSampleRate(outputSampleRate)
-          .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-          .build()
+      val minRecBuf = AudioRecord.getMinBufferSize(
+        inputSampleRate,
+        AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT
       )
-      .setBufferSizeInBytes(playBufSize)
-      .setTransferMode(AudioTrack.MODE_STREAM)
-      .build()
-    if (track.state != AudioTrack.STATE_INITIALIZED) {
-      track.release()
+      val chunkBytes = (inputSampleRate / 50) * 2 // 20 ms mono PCM16
+      val recBufSize = maxOf(minRecBuf * 2, chunkBytes * 4)
+
+      val record = AudioRecord(
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+        inputSampleRate,
+        AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT,
+        recBufSize
+      )
+      if (record.state != AudioRecord.STATE_INITIALIZED) {
+        record.release()
+        throw IllegalStateException("AudioRecord failed to initialize.")
+      }
+      audioRecord = record
+
+      var aecEnabled = false
+      if (AcousticEchoCanceler.isAvailable()) {
+        val canceler = AcousticEchoCanceler.create(record.audioSessionId)
+        if (canceler != null) {
+          canceler.enabled = true
+          aecEnabled = canceler.enabled
+          aec = canceler
+        }
+      }
+
+      val minPlayBuf = AudioTrack.getMinBufferSize(
+        outputSampleRate,
+        AudioFormat.CHANNEL_OUT_MONO,
+        AudioFormat.ENCODING_PCM_16BIT
+      )
+      val playBufSize = maxOf(minPlayBuf * 2, (outputSampleRate / 10) * 2)
+      val track = AudioTrack.Builder()
+        .setAudioAttributes(focusAttrs)
+        .setAudioFormat(
+          AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(outputSampleRate)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .build()
+        )
+        .setBufferSizeInBytes(playBufSize)
+        .setTransferMode(AudioTrack.MODE_STREAM)
+        .build()
+      if (track.state != AudioTrack.STATE_INITIALIZED) {
+        track.release()
+        throw IllegalStateException("AudioTrack failed to initialize.")
+      }
+      audioTrack = track
+      applyPlaybackRateLocked(track, clampedRate)
+
+      running.set(true)
+      record.startRecording()
+      track.play()
+
+      captureThread = Thread({ runCaptureLoop(record, chunkBytes) }, "T3VoiceLiveCapture").apply {
+        isDaemon = true
+        start()
+      }
+      playbackThread = Thread({ runPlaybackLoop(track) }, "T3VoiceLivePlayback").apply {
+        isDaemon = true
+        start()
+      }
+
+      return mapOf(
+        "aecEnabled" to aecEnabled,
+        "inputSampleRate" to inputSampleRate,
+        "outputSampleRate" to outputSampleRate
+      )
+    } catch (error: Throwable) {
       stopLocked()
-      throw IllegalStateException("AudioTrack failed to initialize.")
+      throw error
     }
-    audioTrack = track
-    applyPlaybackRateLocked(track, clampedRate)
+  }
 
-    running.set(true)
-    record.startRecording()
-    track.play()
-
-    captureThread = Thread({ runCaptureLoop(record, chunkBytes) }, "T3VoiceLiveCapture").apply {
-      isDaemon = true
-      start()
+  private fun requestVoiceAudioFocus(
+    audioManager: AudioManager,
+    focusAttrs: AudioAttributes
+  ): Boolean {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+        .setAudioAttributes(focusAttrs)
+        .setOnAudioFocusChangeListener(focusChangeListener)
+        .build()
+      val result = audioManager.requestAudioFocus(focusReq)
+      val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+      if (granted) {
+        audioFocusRequest = focusReq
+      }
+      return granted
     }
-    playbackThread = Thread({ runPlaybackLoop(track) }, "T3VoiceLivePlayback").apply {
-      isDaemon = true
-      start()
-    }
-
-    return mapOf(
-      "aecEnabled" to aecEnabled,
-      "inputSampleRate" to inputSampleRate,
-      "outputSampleRate" to outputSampleRate
+    @Suppress("DEPRECATION")
+    val result = audioManager.requestAudioFocus(
+      focusChangeListener,
+      AudioManager.STREAM_VOICE_CALL,
+      AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
     )
+    val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    legacyFocusHeld = granted
+    return granted
   }
 
   private fun stopLocked() {
     running.set(false)
+    playbackGeneration.incrementAndGet()
     playbackQueue.clear()
 
     val rec = audioRecord
-    audioRecord = null
+    val track = audioTrack
+
+    // Stop active I/O first so worker threads unblock from read/write promptly.
     try {
       rec?.stop()
     } catch (_: Throwable) {}
+    try {
+      track?.pause()
+      track?.flush()
+      track?.stop()
+    } catch (_: Throwable) {}
+
+    val capThread = captureThread
+    val playThread = playbackThread
+    captureThread = null
+    playbackThread = null
+    capThread?.interrupt()
+    playThread?.interrupt()
+    joinThreadSafely(capThread)
+    joinThreadSafely(playThread)
+
+    audioRecord = null
     try {
       rec?.release()
     } catch (_: Throwable) {}
@@ -269,29 +345,32 @@ class T3VoiceLiveModule : Module() {
       canceler?.release()
     } catch (_: Throwable) {}
 
-    val track = audioTrack
     audioTrack = null
-    try {
-      track?.pause()
-      track?.flush()
-      track?.stop()
-    } catch (_: Throwable) {}
-    try {
-      track?.release()
-    } catch (_: Throwable) {}
-
-    captureThread?.interrupt()
-    playbackThread?.interrupt()
-    captureThread = null
-    playbackThread = null
+    synchronized(playbackWriteLock) {
+      try {
+        track?.release()
+      } catch (_: Throwable) {}
+    }
 
     val context = appContext.reactContext
     if (context != null) {
       val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-      audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-      audioFocusRequest = null
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        audioFocusRequest = null
+      } else if (legacyFocusHeld) {
+        @Suppress("DEPRECATION")
+        audioManager.abandonAudioFocus(focusChangeListener)
+        legacyFocusHeld = false
+      }
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         audioManager.clearCommunicationDevice()
+      } else {
+        previousSpeakerphoneOn?.let {
+          @Suppress("DEPRECATION")
+          audioManager.isSpeakerphoneOn = it
+        }
+        previousSpeakerphoneOn = null
       }
       previousAudioMode?.let { audioManager.mode = it }
       previousAudioMode = null
@@ -301,15 +380,27 @@ class T3VoiceLiveModule : Module() {
     lastOutputLevel = 0f
   }
 
+  private fun joinThreadSafely(thread: Thread?) {
+    if (thread == null || thread === Thread.currentThread()) return
+    try {
+      thread.join(THREAD_JOIN_TIMEOUT_MS)
+    } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
+    }
+  }
+
   private fun flushPlaybackLocked() {
+    playbackGeneration.incrementAndGet()
     playbackQueue.clear()
     val track = audioTrack ?: return
     if (!running.get()) return
-    try {
-      track.pause()
-      track.flush()
-      track.play()
-    } catch (_: Throwable) {}
+    synchronized(playbackWriteLock) {
+      try {
+        track.pause()
+        track.flush()
+        track.play()
+      } catch (_: Throwable) {}
+    }
     lastOutputLevel = 0f
     emitMeter(force = true)
   }
@@ -344,7 +435,16 @@ class T3VoiceLiveModule : Module() {
     val buffer = ByteArray(chunkBytes)
     while (running.get() && !Thread.currentThread().isInterrupted) {
       val read = record.read(buffer, 0, buffer.size)
-      if (read <= 0) continue
+      if (read < 0) {
+        if (running.get()) {
+          sendEvent(
+            "onError",
+            mapOf("code" to "capture_read_failed", "message" to "AudioRecord read error: $read")
+          )
+        }
+        break
+      }
+      if (read == 0) continue
       if (muted.get()) {
         lastInputLevel = 0f
         emitMeter(force = false)
@@ -373,12 +473,40 @@ class T3VoiceLiveModule : Module() {
         }
         continue
       }
-      lastOutputLevel = computePcm16Rms(chunk, chunk.size)
+      if (chunk.generation != playbackGeneration.get()) continue
+
+      lastOutputLevel = computePcm16Rms(chunk.bytes, chunk.bytes.size)
       emitMeter(force = false)
-      try {
-        track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
-      } catch (_: Throwable) {
-        if (!running.get()) break
+
+      var offset = 0
+      while (offset < chunk.bytes.size && running.get() && !Thread.currentThread().isInterrupted) {
+        if (chunk.generation != playbackGeneration.get()) break
+        val written = synchronized(playbackWriteLock) {
+          if (!running.get() || chunk.generation != playbackGeneration.get()) {
+            -1
+          } else {
+            try {
+              track.write(
+                chunk.bytes,
+                offset,
+                chunk.bytes.size - offset,
+                AudioTrack.WRITE_NON_BLOCKING
+              )
+            } catch (_: Throwable) {
+              -1
+            }
+          }
+        }
+        if (written < 0) break
+        if (written == 0) {
+          try {
+            Thread.sleep(5)
+          } catch (_: InterruptedException) {
+            break
+          }
+        } else {
+          offset += written
+        }
       }
     }
   }

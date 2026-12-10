@@ -483,4 +483,191 @@ describe("PromachosVoiceCallController", () => {
       message: "Could not save voice transcript.",
     });
   });
+
+  it("releases only call A's audio handle when call A's deferred native stop resolves after call B starts", async () => {
+    let resolveStopA!: () => void;
+    let stopCalls = 0;
+    const { controller, native, audioHandles, sockets } = createHarness();
+    native.stop = vi.fn(() => {
+      stopCalls += 1;
+      if (stopCalls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveStopA = resolve;
+        });
+      }
+      return Promise.resolve();
+    });
+
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    sockets[0]!.open();
+
+    // Begin hanging up call A (native.stop stays pending), then start call B immediately.
+    const endA = controller.endCall();
+    await Promise.resolve();
+    const startB = controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+
+    // Resolve call A's deferred native stop.
+    resolveStopA();
+    await endA;
+    await startB;
+
+    expect(audioHandles[0]!.release).toHaveBeenCalledTimes(1);
+    expect(audioHandles[1]!.release).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().phase).toBe("connecting");
+  });
+
+  it("does not stop call B when a stale nativeModule.start() from call A resolves after call B starts", async () => {
+    let resolveStartA!: (value: {
+      aecEnabled: boolean;
+      inputSampleRate: number;
+      outputSampleRate: number;
+    }) => void;
+    let startCalls = 0;
+    const { controller, native } = createHarness();
+    native.start = vi.fn(() => {
+      startCalls += 1;
+      if (startCalls === 1) {
+        return new Promise<{
+          aecEnabled: boolean;
+          inputSampleRate: number;
+          outputSampleRate: number;
+        }>((resolve) => {
+          resolveStartA = resolve;
+        });
+      }
+      return Promise.resolve({
+        aecEnabled: true,
+        inputSampleRate: 16_000,
+        outputSampleRate: 24_000,
+      });
+    });
+
+    const startA = controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Hang up call A while its native.start is still pending, then start call B.
+    const endA = controller.endCall();
+    const startB = controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+
+    // Resolve A's stale native.start; B's serialized start runs next and must NOT be stopped.
+    resolveStartA({ aecEnabled: true, inputSampleRate: 16_000, outputSampleRate: 24_000 });
+    await startA;
+    await endA;
+    await startB;
+
+    expect(controller.getSnapshot().phase).toBe("connecting");
+    expect(native.start).toHaveBeenCalledTimes(2);
+    // Only the stale A start (when activeNativeOwnerSeq was null) may be stopped, never B.
+    expect(native.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("retires a superseded deferred voice override when a later voice change is applied immediately", async () => {
+    const rpcInputs: PromachosStartVoiceCallInput[] = [];
+    const { controller, sockets } = createHarness({
+      startVoiceCallRpc: async (_envId, input) => {
+        rpcInputs.push(input);
+        return makeStartResult({
+          callId: rpcInputs.length === 1 ? CALL_ID_1 : CALL_ID_2,
+          voice: input.voice ?? "Puck",
+          language: input.language ?? "auto",
+        });
+      },
+    });
+
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    const ws1 = sockets[0]!;
+    ws1.open();
+    ws1.receiveJson({
+      type: "ready",
+      callId: CALL_ID_1,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T06:20:00.000Z",
+    });
+
+    // Request Kore -> deferred
+    controller.updateSettings({ voice: "Kore" });
+    ws1.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: false,
+      note: "Applies on next call",
+    });
+    expect(controller.getSnapshot().nextCallOverrides).toEqual({ voice: "Kore" });
+
+    // Request Fenrir -> applied immediately, must retire deferred Kore!
+    controller.updateSettings({ voice: "Fenrir" });
+    ws1.receiveJson({
+      type: "settings_applied",
+      voice: "Fenrir",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: true,
+    });
+    expect(controller.getSnapshot().activeServerVoice).toBe("Fenrir");
+    expect(controller.getSnapshot().voice).toBe("Fenrir");
+    expect(controller.getSnapshot().nextCallOverrides).toEqual({});
+    expect(controller.getSnapshot().deferredSettingsNotice).toBeNull();
+
+    // Redial sends Fenrir (or default), NOT stale Kore.
+    await controller.endCall();
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    expect(rpcInputs[1]?.voice).toBe("Fenrir");
+  });
+
+  it("preserves transcript_persistence_failed warnings across local endCall and during the hangup flush window", async () => {
+    const { controller, sockets } = createHarness();
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    const ws = sockets[0]!;
+    ws.open();
+    ws.receiveJson({
+      type: "ready",
+      callId: CALL_ID_1,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T06:20:00.000Z",
+    });
+
+    // Local hangup sends hangup frame, transitions to idle, and keeps retiring socket listening briefly.
+    await controller.endCall();
+    expect(controller.getSnapshot().phase).toBe("idle");
+
+    // Server emits transcript_persistence_failed during hangup flush -> still reaches errorBanner!
+    ws.receiveJson({
+      type: "error",
+      code: "transcript_persistence_failed",
+      message: "Transcript failed to save on hangup.",
+      fatal: false,
+    });
+    expect(controller.getSnapshot().errorBanner).toEqual({
+      code: "transcript_persistence_failed",
+      message: "Transcript failed to save on hangup.",
+    });
+
+    // Server sends ended -> closes retiring socket cleanly while keeping banner visible.
+    ws.receiveJson({
+      type: "ended",
+      callId: CALL_ID_1,
+      title: "Voice chat",
+      durationSeconds: 10,
+      endReason: "hangup",
+    });
+    expect(ws.readyState).toBe(3);
+    expect(controller.getSnapshot().errorBanner?.code).toBe("transcript_persistence_failed");
+  });
 });

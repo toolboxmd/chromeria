@@ -157,7 +157,10 @@ import { PromachosDictationBar } from "../promachos/PromachosDictationBar";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { uuidv4 } from "../../lib/uuid";
 import { resolvePromachosVoiceCallButtonState } from "../promachos/voice/promachosComposerVoice";
-import { usePromachosVoiceCall } from "../promachos/voice/promachosVoiceClient";
+import {
+  promachosVoiceCallController,
+  useIsPromachosVoiceCallActive,
+} from "../promachos/voice/promachosVoiceClient";
 import {
   PROMACHOS_DICTATION_AUTO_SEND_IDLE,
   PROMACHOS_DICTATION_BAR_HEIGHT_LARGE,
@@ -632,7 +635,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     autoSend: promachosAutoSend,
     canSendAfterDictation,
   });
-  const promachosVoiceCall = usePromachosVoiceCall();
+  const isPromachosVoiceCallActive = useIsPromachosVoiceCallActive();
   const selectWorkspaceDetail = useSelectWorkspaceDetail();
   const promachosVoiceButton = resolvePromachosVoiceCallButtonState({
     promachos,
@@ -643,7 +646,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     canOperateThread: props.canOperateThread,
     connectionState: props.connectionState,
     geminiCredential: props.serverConfig?.settings.cloudSpeechCredentials?.gemini,
-    isCallActive: promachosVoiceCall.isActive,
+    isCallActive: isPromachosVoiceCallActive,
   });
   const promachosVoiceButtonLabel =
     promachosVoiceButton.reason === "missing_api_key"
@@ -659,7 +662,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     if (promachosVoiceButton.disabled) return;
     const originatingDraftKey = props.isDraft ? composerDraftKey : undefined;
     const voiceDefaults = props.serverConfig?.settings.promachosVoice;
-    void promachosVoiceCall.controller.startCall({
+    void promachosVoiceCallController.startCall({
       environmentId: props.environmentId,
       ...(props.isDraft
         ? {

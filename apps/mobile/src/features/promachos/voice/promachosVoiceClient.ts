@@ -16,7 +16,6 @@ import { requestRecordingPermissionsAsync } from "expo-audio";
 import { useSyncExternalStore } from "react";
 
 import { getT3VoiceLiveModule } from "../../../../modules/t3-voice-live/src";
-import { connectionAtomRuntime } from "../../../connection/runtime";
 import {
   acquireAudioSession,
   activateAudioSession,
@@ -24,27 +23,49 @@ import {
   releaseAudioSession,
 } from "../../../lib/audioSession";
 import { appAtomRegistry } from "../../../state/atom-registry";
-import { environmentSession } from "../../../state/session";
 import {
   PromachosVoiceCallController,
   type PromachosVoiceAudioSessionHandle,
 } from "./promachosVoiceCallController";
 
-const startVoiceCallCommand = createEnvironmentRpcCommand(connectionAtomRuntime, {
-  label: "promachos.startVoiceCall",
-  tag: PROMACHOS_VOICE_WS_METHODS.startVoiceCall,
-});
+type StartVoiceCallCommand = ReturnType<
+  typeof createEnvironmentRpcCommand<never, never, typeof PROMACHOS_VOICE_WS_METHODS.startVoiceCall>
+>;
+type GetVoiceCallTranscriptCommand = ReturnType<
+  typeof createEnvironmentRpcCommand<
+    never,
+    never,
+    typeof PROMACHOS_VOICE_WS_METHODS.getVoiceCallTranscript
+  >
+>;
 
-const getVoiceCallTranscriptCommand = createEnvironmentRpcCommand(connectionAtomRuntime, {
-  label: "promachos.getVoiceCallTranscript",
-  tag: PROMACHOS_VOICE_WS_METHODS.getVoiceCallTranscript,
-});
+let cachedCommands: {
+  readonly startVoiceCall: StartVoiceCallCommand;
+  readonly getVoiceCallTranscript: GetVoiceCallTranscriptCommand;
+} | null = null;
+
+async function getVoiceCommands() {
+  if (cachedCommands !== null) return cachedCommands;
+  const { connectionAtomRuntime } = await import("../../../connection/runtime");
+  cachedCommands = {
+    startVoiceCall: createEnvironmentRpcCommand(connectionAtomRuntime, {
+      label: "promachos.startVoiceCall",
+      tag: PROMACHOS_VOICE_WS_METHODS.startVoiceCall,
+    }) as unknown as StartVoiceCallCommand,
+    getVoiceCallTranscript: createEnvironmentRpcCommand(connectionAtomRuntime, {
+      label: "promachos.getVoiceCallTranscript",
+      tag: PROMACHOS_VOICE_WS_METHODS.getVoiceCallTranscript,
+    }) as unknown as GetVoiceCallTranscriptCommand,
+  };
+  return cachedCommands;
+}
 
 async function runStartVoiceCallRpc(
   environmentId: EnvironmentId,
   input: PromachosStartVoiceCallInput,
 ): Promise<PromachosStartVoiceCallResult> {
-  const result = await runAtomCommand(appAtomRegistry, startVoiceCallCommand, {
+  const { startVoiceCall } = await getVoiceCommands();
+  const result = await runAtomCommand(appAtomRegistry, startVoiceCall, {
     environmentId,
     input,
   });
@@ -58,7 +79,8 @@ export async function fetchPromachosVoiceCallTranscript(
   environmentId: EnvironmentId,
   input: PromachosGetVoiceCallTranscriptInput,
 ): Promise<PromachosVoiceCallTranscript> {
-  const result = await runAtomCommand(appAtomRegistry, getVoiceCallTranscriptCommand, {
+  const { getVoiceCallTranscript } = await getVoiceCommands();
+  const result = await runAtomCommand(appAtomRegistry, getVoiceCallTranscript, {
     environmentId,
     input,
   });
@@ -68,9 +90,12 @@ export async function fetchPromachosVoiceCallTranscript(
   return result.value;
 }
 
+let cachedSessionModule: typeof import("../../../state/session") | null = null;
+
 function resolveEnvironmentWsBaseUrl(environmentId: EnvironmentId): string | null {
+  if (cachedSessionModule === null) return null;
   const prepared = appAtomRegistry.get(
-    environmentSession.preparedConnectionValueAtom(environmentId),
+    cachedSessionModule.environmentSession.preparedConnectionValueAtom(environmentId),
   );
   if (Option.isNone(prepared)) return null;
   const { socketUrl, httpBaseUrl } = prepared.value;
@@ -113,6 +138,8 @@ function createNativeDuplexAudioSessionHandle(): PromachosVoiceAudioSessionHandl
 
 export const promachosVoiceCallController = new PromachosVoiceCallController({
   requestMicrophonePermission: async () => {
+    // Warm the lazy session module while requesting mic permission so resolveWsBaseUrl is synchronous.
+    cachedSessionModule ??= await import("../../../state/session");
     const response = await requestRecordingPermissionsAsync();
     return response.granted;
   },
@@ -132,4 +159,11 @@ export function usePromachosVoiceCall() {
     isActive: snapshot.phase !== "idle",
     controller: promachosVoiceCallController,
   };
+}
+
+const getIsVoiceCallActive = () => promachosVoiceCallController.getSnapshot().phase !== "idle";
+
+/** Narrow boolean subscription so composers never re-render on 20 Hz call meter ticks. */
+export function useIsPromachosVoiceCallActive(): boolean {
+  return useSyncExternalStore(promachosVoiceCallController.subscribe, getIsVoiceCallActive);
 }

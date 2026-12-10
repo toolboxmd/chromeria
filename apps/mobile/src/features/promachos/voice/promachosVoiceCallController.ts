@@ -40,6 +40,7 @@ export interface PromachosVoiceDeferredOverrides {
 }
 
 export interface PromachosVoiceCallSnapshot {
+  readonly sessionSeq: number;
   readonly phase: PromachosVoiceCallPhase;
   readonly viewMode: PromachosVoiceViewMode;
   readonly environmentId: EnvironmentId | null;
@@ -103,6 +104,7 @@ export interface PromachosVoiceControllerDeps {
   readonly resolveWsBaseUrl: (environmentId: EnvironmentId) => string | null;
   readonly createWebSocket?: (url: string) => PromachosVoiceSocketLike;
   readonly now?: () => number;
+  readonly hangupGraceMs?: number;
 }
 
 interface InFlightSettingEntry {
@@ -113,10 +115,12 @@ interface InFlightSettingEntry {
 }
 
 const WS_OPEN = 1;
+const DEFAULT_HANGUP_GRACE_MS = 1_500;
 const DEFAULT_DEFERRED_NOTICE = msg("Applies on next call");
 
 function createInitialSnapshot(): PromachosVoiceCallSnapshot {
   return {
+    sessionSeq: 0,
     phase: "idle",
     viewMode: "island",
     environmentId: null,
@@ -184,7 +188,8 @@ export class PromachosVoiceCallController {
   private socket: PromachosVoiceSocketLike | null = null;
   private audioSession: PromachosVoiceAudioSessionHandle | null = null;
   private nativeSubs: Array<{ remove(): void }> = [];
-  private nativeStarted = false;
+  private activeNativeOwnerSeq: number | null = null;
+  private nativeLifecycleTail: Promise<void> = Promise.resolve();
 
   private inFlightSettings: InFlightSettingEntry[] = [];
   private speedRevision = 0;
@@ -224,6 +229,15 @@ export class PromachosVoiceCallController {
     this.setSnapshot({ errorBanner: null });
   }
 
+  private enqueueNativeLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.nativeLifecycleTail.then(operation, operation);
+    this.nativeLifecycleTail = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
+
   async startCall(request: PromachosVoiceStartRequest): Promise<void> {
     // End any previous active call cleanly first so sequence increments cleanly.
     if (this.snapshot.phase !== "idle") {
@@ -245,6 +259,7 @@ export class PromachosVoiceCallController {
     const initialSpeed = clampPromachosVoiceSpeed(request.defaults?.speed ?? this.snapshot.speed);
 
     this.setSnapshot({
+      sessionSeq: seq,
       phase: "connecting",
       viewMode: "island",
       environmentId: request.environmentId,
@@ -411,18 +426,33 @@ export class PromachosVoiceCallController {
       speed: effectiveSpeed,
     });
 
-    // 4. Start native full-duplex AEC audio engine.
-    let nativeStartResult: { aecEnabled: boolean };
+    // 4. Start native full-duplex AEC audio engine (serialized so stale stops/starts never clobber a newer call).
+    let nativeStartResult: { aecEnabled: boolean } | null = null;
     try {
-      nativeStartResult = await nativeModule.start({
-        inputSampleRate: started.inputSampleRate,
-        outputSampleRate: started.outputSampleRate,
-        playbackRate: effectiveSpeed,
-        muted: this.snapshot.muted,
+      nativeStartResult = await this.enqueueNativeLifecycle(async () => {
+        if (seq !== this.sessionSeq) return null;
+        const res = await nativeModule.start({
+          inputSampleRate: started.inputSampleRate,
+          outputSampleRate: started.outputSampleRate,
+          playbackRate: effectiveSpeed,
+          muted: this.snapshot.muted,
+        });
+        if (seq !== this.sessionSeq) {
+          // Stale start resolved after hangup/replacement: stop ONLY if no newer call owns the native engine.
+          if (this.activeNativeOwnerSeq === null) {
+            await nativeModule.stop().catch(() => {});
+          }
+          return null;
+        }
+        this.activeNativeOwnerSeq = seq;
+        return res;
       });
     } catch (error) {
       if (seq !== this.sessionSeq) {
-        // Dispose only this stale native engine if not replaced.
+        if (this.audioSession === localAudioSession) {
+          this.audioSession = null;
+        }
+        await localAudioSession.release().catch(() => {});
         return;
       }
       const err = errorMessageOf(error, m(msg("Could not start native audio engine.")));
@@ -434,12 +464,14 @@ export class PromachosVoiceCallController {
       return;
     }
 
-    if (seq !== this.sessionSeq) {
-      await nativeModule.stop().catch(() => {});
+    if (seq !== this.sessionSeq || nativeStartResult === null) {
+      if (this.audioSession === localAudioSession) {
+        this.audioSession = null;
+      }
+      await localAudioSession.release().catch(() => {});
       return;
     }
 
-    this.nativeStarted = true;
     this.setSnapshot({ aecEnabled: nativeStartResult.aecEnabled });
     this.attachNativeListeners(nativeModule, seq);
 
@@ -523,8 +555,14 @@ export class PromachosVoiceCallController {
     if (this.snapshot.phase === "idle" && this.socket === null && this.audioSession === null) {
       return;
     }
+    const preserveTranscriptWarning =
+      this.snapshot.errorBanner?.code === "transcript_persistence_failed";
     this.sendControlFrame({ type: "hangup" });
-    await this.teardownSession({ preserveErrorBanner: false, preserveNextCallOverrides: true });
+    await this.teardownSession({
+      preserveErrorBanner: preserveTranscriptWarning,
+      preserveNextCallOverrides: true,
+      allowHangupGraceClose: true,
+    });
   }
 
   toggleMute(): void {
@@ -687,6 +725,19 @@ export class PromachosVoiceCallController {
           errorBanner: { code: event.code, message: event.message },
         });
       }),
+      nativeModule.addListener("onInterruption", (event) => {
+        if (seq !== this.sessionSeq) return;
+        if (event.kind === "began") {
+          void this.teardownSession({
+            preserveErrorBanner: false,
+            preserveNextCallOverrides: true,
+            errorBanner: {
+              code: "audio_interrupted",
+              message: m(msg("Voice call ended because another app took audio focus.")),
+            },
+          });
+        }
+      }),
     ];
   }
 
@@ -794,11 +845,13 @@ export class PromachosVoiceCallController {
         if (parsed.appliedImmediately) {
           nextActiveVoice = parsed.voice;
           nextActiveLanguage = parsed.language;
-          if (!hasNewerVoiceInFlight && nextOverrides.voice === parsed.voice) {
+          if (!hasNewerVoiceInFlight && completed?.voice !== undefined) {
+            // An accepted update for the latest voice request supersedes any older deferred voice.
             const { voice: _v, ...rest } = nextOverrides;
             nextOverrides = rest;
           }
-          if (!hasNewerLanguageInFlight && nextOverrides.language === parsed.language) {
+          if (!hasNewerLanguageInFlight && completed?.language !== undefined) {
+            // An accepted update for the latest language request supersedes any older deferred language.
             const { language: _l, ...rest } = nextOverrides;
             nextOverrides = rest;
           }
@@ -903,8 +956,19 @@ export class PromachosVoiceCallController {
     readonly preserveErrorBanner: boolean;
     readonly preserveNextCallOverrides: boolean;
     readonly errorBanner?: PromachosVoiceErrorBanner;
+    readonly allowHangupGraceClose?: boolean;
   }): Promise<void> {
-    this.sessionSeq += 1;
+    const retiringSeq = this.sessionSeq;
+    const nextSeq = ++this.sessionSeq;
+
+    // Capture retiring call's handles synchronously before any await so a replacement call's
+    // handles are never released or stopped by this retiring teardown.
+    const retiringAudioSession = this.audioSession;
+    this.audioSession = null;
+    const retiringNativeOwner = this.activeNativeOwnerSeq === retiringSeq ? retiringSeq : null;
+    if (retiringNativeOwner !== null) {
+      this.activeNativeOwnerSeq = null;
+    }
 
     // Fold any unacknowledged in-flight voice/language settings into nextCallOverrides
     // so mid-queue disconnects never lose the user's chosen voice/language for the redial.
@@ -927,13 +991,59 @@ export class PromachosVoiceCallController {
     const ws = this.socket;
     this.socket = null;
     if (ws) {
-      ws.onopen = null;
-      ws.onmessage = null;
-      ws.onerror = null;
-      ws.onclose = null;
-      try {
-        ws.close(1000, "client_hangup");
-      } catch {}
+      if (options.allowHangupGraceClose && ws.readyState === WS_OPEN) {
+        // Keep the retiring socket open briefly so server hangup flush can still deliver
+        // a transcript_persistence_failed warning before closing.
+        let graceTimer: ReturnType<typeof setTimeout> | null = null;
+        const finishRetiringSocket = () => {
+          if (graceTimer !== null) {
+            clearTimeout(graceTimer);
+            graceTimer = null;
+          }
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          try {
+            ws.close(1000, "client_hangup");
+          } catch {}
+        };
+        ws.onopen = null;
+        ws.onerror = null;
+        ws.onclose = () => {
+          if (graceTimer !== null) {
+            clearTimeout(graceTimer);
+            graceTimer = null;
+          }
+          ws.onmessage = null;
+          ws.onclose = null;
+        };
+        ws.onmessage = (event) => {
+          if (typeof event.data !== "string") return;
+          try {
+            const frame = JSON.parse(event.data) as PromachosVoiceServerFrame;
+            if (frame.type === "error" && frame.code === "transcript_persistence_failed") {
+              this.setSnapshot({
+                errorBanner: { code: frame.code, message: frame.message },
+              });
+            } else if (frame.type === "ended") {
+              finishRetiringSocket();
+            }
+          } catch {}
+        };
+        graceTimer = setTimeout(
+          finishRetiringSocket,
+          this.deps.hangupGraceMs ?? DEFAULT_HANGUP_GRACE_MS,
+        );
+      } else {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        try {
+          ws.close(1000, "client_hangup");
+        } catch {}
+      }
     }
 
     const nextErrorBanner =
@@ -944,6 +1054,7 @@ export class PromachosVoiceCallController {
           : null;
 
     this.setSnapshot({
+      sessionSeq: nextSeq,
       phase: "idle",
       viewMode: "island",
       callId: null,
@@ -961,17 +1072,20 @@ export class PromachosVoiceCallController {
       errorBanner: nextErrorBanner,
     });
 
-    if (this.nativeStarted) {
-      this.nativeStarted = false;
-      try {
-        await this.deps.getNativeModule()?.stop();
-      } catch {}
+    const nativeModule = this.deps.getNativeModule();
+    if (retiringNativeOwner !== null && nativeModule) {
+      nativeModule.flushPlayback();
+      await this.enqueueNativeLifecycle(async () => {
+        if (this.activeNativeOwnerSeq === null) {
+          try {
+            await nativeModule.stop();
+          } catch {}
+        }
+      });
     }
 
-    const audioSession = this.audioSession;
-    this.audioSession = null;
-    if (audioSession) {
-      await audioSession.release().catch(() => {});
+    if (retiringAudioSession) {
+      await retiringAudioSession.release().catch(() => {});
     }
   }
 }

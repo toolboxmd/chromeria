@@ -1,4 +1,4 @@
-import { requireOptionalNativeModule } from "expo";
+import * as Expo from "expo";
 
 export interface T3VoiceLiveSubscription {
   remove(): void;
@@ -62,12 +62,17 @@ export interface T3VoiceLiveNativeModule {
   ): T3VoiceLiveSubscription;
 }
 
-const nativeModule = requireOptionalNativeModule<T3VoiceLiveNativeModule>("T3VoiceLive");
-
-export function isT3VoiceLiveAvailable(): boolean {
-  return nativeModule !== null;
-}
+let cachedModule: T3VoiceLiveNativeModule | null | undefined;
 
 export function getT3VoiceLiveModule(): T3VoiceLiveNativeModule | null {
-  return nativeModule;
+  if (cachedModule !== undefined) return cachedModule;
+  const loader = (Expo as { requireOptionalNativeModule?: <T>(name: string) => T | null })
+    .requireOptionalNativeModule;
+  cachedModule =
+    typeof loader === "function" ? loader<T3VoiceLiveNativeModule>("T3VoiceLive") : null;
+  return cachedModule;
+}
+
+export function isT3VoiceLiveAvailable(): boolean {
+  return getT3VoiceLiveModule() !== null;
 }

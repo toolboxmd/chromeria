@@ -1,5 +1,5 @@
 import { useGT } from "gt-react-native";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Modal, Pressable, ScrollView, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { scheduleOnRN } from "react-native-worklets";
@@ -108,11 +108,24 @@ export function PromachosVoiceCallOverlay() {
   const insets = useSafeAreaInsets();
   const speedFormat = new Intl.NumberFormat(useFormattingLocale());
   const { snapshot, isActive, controller } = usePromachosVoiceCall();
-  const [picker, setPicker] = useState<"voice" | "speed" | "language" | null>(null);
+  const [pickerState, setPickerState] = useState<{
+    readonly sessionSeq: number;
+    readonly kind: "voice" | "speed" | "language";
+  } | null>(null);
+  const picker =
+    isActive && pickerState !== null && pickerState.sessionSeq === snapshot.sessionSeq
+      ? pickerState.kind
+      : null;
+  const openPicker = (kind: "voice" | "speed" | "language") =>
+    setPickerState({ sessionSeq: snapshot.sessionSeq, kind });
+  const closePicker = () => setPickerState(null);
   const elapsedSeconds = useElapsedSeconds(snapshot.startedAtMs, isActive);
 
   const expandToFullscreen = () => controller.setViewMode("fullscreen");
-  const panGesture = createExpandPanGesture(expandToFullscreen);
+  const panGesture = useMemo(
+    () => createExpandPanGesture(() => controller.setViewMode("fullscreen")),
+    [controller],
+  );
 
   if (!isActive && snapshot.errorBanner === null) {
     return null;
@@ -229,17 +242,17 @@ export function PromachosVoiceCallOverlay() {
                 <ListActionRow
                   label={gt({ context: "Promachos voice call speaker voice" })`Voice`}
                   detail={snapshot.voice}
-                  onPress={() => setPicker("voice")}
+                  onPress={() => openPicker("voice")}
                 />
                 <ListActionRow
                   label={gt`Playback speed`}
                   detail={gt`${{ speed: speedFormat.format(snapshot.speed) }}×`}
-                  onPress={() => setPicker("speed")}
+                  onPress={() => openPicker("speed")}
                 />
                 <ListActionRow
                   label={gt`Language`}
                   detail={languageDisplayName(snapshot.language, gt`Auto`)}
-                  onPress={() => setPicker("language")}
+                  onPress={() => openPicker("language")}
                 />
               </ListSection>
             </View>
@@ -267,12 +280,12 @@ export function PromachosVoiceCallOverlay() {
 
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={gt`Show chat`}
-              onPress={() => controller.setViewMode("island")}
+              accessibilityLabel={gt`Voice call settings`}
+              onPress={() => openPicker("voice")}
               className="size-14 items-center justify-center rounded-full bg-subtle active:opacity-70"
             >
               <SymbolView
-                name="bubble.left.and.bubble.right"
+                name="slider.horizontal.3"
                 size={21}
                 tintColorClassName="accent-icon"
                 type="monochrome"
@@ -304,7 +317,7 @@ export function PromachosVoiceCallOverlay() {
                     ? gt`Playback speed`
                     : gt`Language`
               }
-              onClose={() => setPicker(null)}
+              onClose={closePicker}
             >
               <ScrollView
                 contentInsetAdjustmentBehavior="automatic"
@@ -320,7 +333,7 @@ export function PromachosVoiceCallOverlay() {
                         separated={index > 0}
                         onPress={() => {
                           controller.updateSettings({ voice });
-                          setPicker(null);
+                          closePicker();
                         }}
                       />
                     ))}
@@ -335,7 +348,7 @@ export function PromachosVoiceCallOverlay() {
                         separated={index > 0}
                         onPress={() => {
                           controller.updateSettings({ speed });
-                          setPicker(null);
+                          closePicker();
                         }}
                       />
                     ))}
@@ -350,7 +363,7 @@ export function PromachosVoiceCallOverlay() {
                         separated={index > 0}
                         onPress={() => {
                           controller.updateSettings({ language: item.code });
-                          setPicker(null);
+                          closePicker();
                         }}
                       />
                     ))}
