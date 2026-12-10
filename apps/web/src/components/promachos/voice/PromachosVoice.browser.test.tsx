@@ -800,4 +800,142 @@ describe("Promachos real-time voice call UI", () => {
     expect(onOpenThread).toHaveBeenCalledWith(THREAD_ID, ENV_ID);
     controller.hangup();
   });
+
+  it("allows reselecting the original Voice and Language in the controlled pickers after a deferred reply so redial uses Puck and Auto", async () => {
+    setupMocks();
+    const sockets = [createFakeSocket(), createFakeSocket()];
+    let sockIdx = 0;
+    const audios = [createFakeAudio(), createFakeAudio()];
+    let audioIdx = 0;
+
+    const started: PromachosStartVoiceCallResult = {
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      wsPath: "/ws/promachos-voice",
+      token: "tok-picker-cancel",
+      expiresAt: "2026-12-10T06:00:00.000Z",
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+    };
+    const startRpc = vi.fn().mockResolvedValue(started);
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-picker-cancel",
+      createSocket: () => sockets[sockIdx++]!.socket,
+      startAudio: async () => audios[audioIdx++]!.session,
+    });
+
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+      language: "auto",
+    });
+    sockets[0]!.receiveJson({
+      type: "ready",
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T05:00:00.000Z",
+    });
+    controller.setExpanded(true);
+
+    await using screen = await render(
+      <div className="relative h-[640px] w-[720px]">
+        <PromachosVoiceCallOverlay
+          currentEnvironmentId={ENV_ID}
+          currentThreadId={THREAD_ID}
+          controller={controller}
+        />
+      </div>,
+    );
+
+    // 1. Voice: Puck -> Kore -> deferred reply (active still Puck) -> click Puck in picker.
+    await userEvent.click(screen.getByRole("combobox", { name: "Call voice" }));
+    await userEvent.click(page.getByRole("option", { name: "Kore" }));
+    sockets[0]!.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: false,
+      note: "Voice change will apply on the next call.",
+    });
+    await expect
+      .element(screen.getByText("Voice change will apply on the next call."))
+      .toBeVisible();
+    await expect
+      .element(screen.getByRole("combobox", { name: "Call voice" }))
+      .toHaveTextContent("Kore");
+
+    await userEvent.click(screen.getByRole("combobox", { name: "Call voice" }));
+    await userEvent.click(page.getByRole("option", { name: "Puck" }));
+    sockets[0]!.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: true,
+    });
+    await expect
+      .element(screen.getByRole("combobox", { name: "Call voice" }))
+      .toHaveTextContent("Puck");
+
+    // 2. Language: Auto -> Polish -> deferred reply (active still auto) -> click Auto in picker.
+    await userEvent.click(screen.getByRole("combobox", { name: "Call language" }));
+    await userEvent.click(page.getByRole("option", { name: "Polish" }));
+    sockets[0]!.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: false,
+      note: "Language change will apply on the next call.",
+    });
+    await expect
+      .element(screen.getByText("Language change will apply on the next call."))
+      .toBeVisible();
+    await expect
+      .element(screen.getByRole("combobox", { name: "Call language" }))
+      .toHaveTextContent("Polish");
+
+    await userEvent.click(screen.getByRole("combobox", { name: "Call language" }));
+    await userEvent.click(page.getByRole("option", { name: "Auto" }));
+    sockets[0]!.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: true,
+    });
+    await expect
+      .element(screen.getByRole("combobox", { name: "Call language" }))
+      .toHaveTextContent("Auto");
+
+    // 3. Hang up and redial -> must send Puck and auto (neither Kore nor pl).
+    await userEvent.click(screen.getByRole("button", { name: "End voice call" }));
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+      language: "auto",
+    });
+    expect(startRpc).toHaveBeenLastCalledWith(
+      ENV_ID,
+      expect.objectContaining({
+        voice: "Puck",
+        language: "auto",
+      }),
+    );
+    controller.hangup();
+  });
 });

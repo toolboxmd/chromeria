@@ -844,4 +844,129 @@ describe("PromachosVoiceController", () => {
     expect(controller.getSnapshot().speed).toBe(2.0);
     controller.hangup();
   });
+
+  it("preserves newer pre-connect speed when startVoiceCall RPC resolves with the old speed", async () => {
+    const fakeSock = createFakeSocket();
+    const fakeAudio = createFakeAudio();
+    let resolveRpc!: (value: PromachosStartVoiceCallResult) => void;
+    const startRpc = vi.fn(
+      () =>
+        new Promise<PromachosStartVoiceCallResult>((resolve) => {
+          resolveRpc = resolve;
+        }),
+    );
+
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-preconnect-speed",
+      createSocket: () => fakeSock.socket,
+      startAudio: async () => fakeAudio.session,
+    });
+
+    const startPromise = controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      speed: 1.0,
+    });
+    await vi.waitFor(() => expect(startRpc).toHaveBeenCalledTimes(1));
+
+    // User selects 2x while startVoiceCall RPC is still in flight.
+    controller.updateSettings({ speed: 2.0 });
+    expect(controller.getSnapshot().speed).toBe(2.0);
+    expect(fakeAudio.setSpeed).toHaveBeenLastCalledWith(2.0);
+    fakeAudio.setSpeed.mockClear();
+
+    // RPC resolves with old 1x speed -> must NOT roll back snapshot or audio to 1x!
+    resolveRpc({
+      ...STARTED_RESULT,
+      speed: 1.0,
+    });
+    expect(await startPromise).toBe(true);
+    expect(controller.getSnapshot().speed).toBe(2.0);
+    expect(fakeAudio.setSpeed).toHaveBeenLastCalledWith(2.0);
+
+    // Once ready arrives, 2x is flushed to the server.
+    fakeSock.receiveJson({
+      type: "ready",
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T05:00:00.000Z",
+    });
+    expect(controller.getSnapshot().speed).toBe(2.0);
+    expect(fakeSock.sent).toContain(JSON.stringify({ type: "update_settings", speed: 2.0 }));
+    controller.hangup();
+  });
+
+  it("cancels a deferred voice/language override when reselecting the original value even if disconnect occurs before ack", async () => {
+    const sockets = [createFakeSocket(), createFakeSocket()];
+    let sockIdx = 0;
+    const audios = [createFakeAudio(), createFakeAudio()];
+    let audioIdx = 0;
+
+    const startRpc = vi.fn().mockResolvedValue(STARTED_RESULT);
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-cancel",
+      createSocket: () => sockets[sockIdx++]!.socket,
+      startAudio: async () => audios[audioIdx++]!.session,
+    });
+
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+      language: "auto",
+    });
+    sockets[0]!.receiveJson({
+      type: "ready",
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+      startedAt: "2026-12-10T05:00:00.000Z",
+    });
+
+    // Defer Kore + pl -> snapshot keeps Kore + pl visible for the controlled pickers.
+    controller.updateSettings({ voice: "Kore", language: "pl" });
+    sockets[0]!.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      appliedImmediately: false,
+    });
+    expect(controller.getSnapshot().voice).toBe("Kore");
+    expect(controller.getSnapshot().language).toBe("pl");
+
+    // Reselect Puck + auto (in-flight), then disconnect before server ack.
+    controller.updateSettings({ voice: "Puck", language: "auto" });
+    expect(controller.getSnapshot().notice).toBeNull();
+    sockets[0]!.socket.onclose?.({ code: 1006, reason: "Dropped" } as CloseEvent);
+
+    // Redial must request Puck + auto (not Kore + pl).
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      voice: "Puck",
+      language: "auto",
+    });
+    expect(startRpc).toHaveBeenLastCalledWith(
+      ENV_ID,
+      expect.objectContaining({
+        voice: "Puck",
+        language: "auto",
+      }),
+    );
+    controller.hangup();
+  });
 });
