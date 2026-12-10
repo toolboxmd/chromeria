@@ -452,13 +452,13 @@ export function PromachosVoiceCallOverlay() {
           className="mx-3 px-3.5 pt-3 pb-2"
           style={{ borderRadius: 32 }}
         >
+          {/* Row 1: 44px avatar + dedicated centered live waveform + 44px action buttons */}
           <View className="flex-row items-center gap-2.5">
-            {/* Avatar + live waveform + status (tapping expands to fullscreen) */}
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={gt`Expand voice call`}
               onPress={expandToFullscreen}
-              className="min-w-0 flex-1 flex-row items-center gap-2.5 active:opacity-80"
+              className="min-w-0 flex-1 flex-row items-center gap-3 active:opacity-80"
             >
               <View
                 className={cn(
@@ -475,21 +475,9 @@ export function PromachosVoiceCallOverlay() {
                   type="monochrome"
                 />
               </View>
-              <View className="min-w-0 flex-1">
-                <Text
-                  className="text-sm font-t3-bold text-foreground"
-                  numberOfLines={1}
-                >{gt`Promachos`}</Text>
-                <View className="flex-row items-center gap-2">
-                  <Text className="text-xs text-foreground-muted" numberOfLines={1}>
-                    {phaseLabel}
-                  </Text>
-                  <Text className="font-mono text-xs text-foreground-tertiary">
-                    {formatVoiceCallDuration(elapsedSeconds)}
-                  </Text>
-                </View>
+              <View className="min-w-0 flex-1 items-center justify-center">
+                <LiveCallWaveform level={level} speaking={snapshot.phase === "speaking"} />
               </View>
-              <LiveCallWaveform level={level} speaking={snapshot.phase === "speaking"} />
             </Pressable>
 
             {/* Settings (opens full-screen call view) */}
@@ -543,13 +531,32 @@ export function PromachosVoiceCallOverlay() {
             </Pressable>
           </View>
 
-          {/* Bottom drag / tap handle */}
+          {/* Row 2: full-width status/timer + drag/tap handle (prevents crowding on 375pt widths) */}
           <Pressable
+            testID="voice-call-island-status"
             accessibilityRole="button"
             accessibilityLabel={gt`Expand voice call`}
             onPress={expandToFullscreen}
-            className="mt-2 items-center py-0.5"
+            className="mt-2 items-center gap-1.5 pt-0.5 active:opacity-80"
           >
+            <View className="min-w-0 max-w-full flex-row items-center justify-center gap-1.5 px-2">
+              <Text
+                className="shrink text-xs font-t3-bold text-foreground"
+                numberOfLines={1}
+              >{gt`Promachos`}</Text>
+              <Text className="text-xs text-foreground-tertiary" accessibilityElementsHidden>
+                ·
+              </Text>
+              <Text className="shrink text-xs text-foreground-muted" numberOfLines={1}>
+                {phaseLabel}
+              </Text>
+              <Text className="text-xs text-foreground-tertiary" accessibilityElementsHidden>
+                ·
+              </Text>
+              <Text className="shrink-0 font-mono text-xs text-foreground-tertiary">
+                {formatVoiceCallDuration(elapsedSeconds)}
+              </Text>
+            </View>
             <View className="h-1 w-10 rounded-full bg-foreground/25" />
           </Pressable>
         </GlassSurface>

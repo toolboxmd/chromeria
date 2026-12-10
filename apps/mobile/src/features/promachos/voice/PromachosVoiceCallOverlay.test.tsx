@@ -392,29 +392,29 @@ describe("PromachosVoiceCallOverlay", () => {
     expect(container.querySelector('[data-testid="voice-call-picker"]')).toBeNull();
   });
 
-  it("renders the floating island inside GlassSurface using useBarInset clearance, 44px controls, and waveform icon", async () => {
+  it("renders the floating island inside GlassSurface using useBarInset clearance and expands from the status row", async () => {
     mocks.snapshot = { ...mocks.snapshot, viewMode: "island" };
     await renderOverlay();
 
     const island = container.querySelector<HTMLElement>('[data-testid="voice-call-island"]');
     expect(island).not.toBeNull();
     expect(island?.getAttribute("data-glass-surface")).toBe("true");
-    expect(island?.getAttribute("data-fallback-classname")).toBe("bg-grouped-card");
     // Positioned below useBarInset() (91) + 12 = 103px.
     const wrapper = island?.parentElement;
     expect(wrapper?.style.paddingTop).toBe("103px");
     expect(container.querySelector('[data-symbol="waveform"]')).not.toBeNull();
     expect(container.querySelector('[data-symbol="speaker.wave.2"]')).toBeNull();
 
-    // Floating island action buttons use explicit 44px touch targets.
-    const settingsButton = container.querySelector<HTMLElement>(
-      'button[aria-label="Voice call settings"]',
+    // Row 2 carries the status/timer cleanly separated from the waveform row and expands on press.
+    const statusRow = container.querySelector<HTMLButtonElement>(
+      '[data-testid="voice-call-island-status"]',
     );
-    const muteButton = container.querySelector<HTMLElement>('button[aria-label="Mute microphone"]');
-    const endButton = container.querySelector<HTMLElement>('button[aria-label="End voice call"]');
-    expect(settingsButton?.getAttribute("data-classname")).toContain("size-[44px]");
-    expect(muteButton?.getAttribute("data-classname")).toContain("size-[44px]");
-    expect(endButton?.getAttribute("data-classname")).toContain("size-[44px]");
+    expect(statusRow?.textContent).toContain("Promachos");
+    expect(statusRow?.textContent).toContain("Listening");
+    await act(async () => {
+      statusRow?.click();
+    });
+    expect(mocks.controller.setViewMode).toHaveBeenCalledWith("fullscreen");
 
     // Scaled Android toolbar inset (e.g. 104px) shifts both the floating island and error-banner-only view.
     mocks.barInset = 104;
