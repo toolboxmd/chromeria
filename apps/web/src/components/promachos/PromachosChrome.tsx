@@ -92,14 +92,20 @@ function lineTime(input: string, locale: string, today: string, yesterday: strin
   return `${at.toLocaleDateString(locale, { month: "short", day: "numeric" })} ${time}`;
 }
 
-/** A centered gray line between groups: the time they start, or an event without a message. */
+/** A gray line between groups: centered timestamps, or left-aligned events without a message. */
 export function PromachosLine(
   props: { kind: "time"; at: string } | { kind: "notice"; label: string },
 ) {
   const gt = useGT();
   const locale = useLocale();
   return (
-    <div className="flex min-w-0 max-w-full items-center justify-center py-2 text-muted-foreground/80 text-xs">
+    <div
+      className={
+        props.kind === "time"
+          ? "flex min-w-0 max-w-full items-center justify-center py-2 text-muted-foreground/80 text-xs"
+          : "flex min-w-0 max-w-full items-center justify-start px-4 py-2 text-muted-foreground/80 text-xs"
+      }
+    >
       <span className="min-w-0 truncate">
         {props.kind === "time"
           ? lineTime(
@@ -142,7 +148,7 @@ function PromachosNoticeRowContent({
 }) {
   return (
     <div
-      className="flex min-w-0 max-w-full items-center justify-center py-1 text-muted-foreground/80 text-xs"
+      className="flex min-w-0 max-w-full items-center justify-start px-1 py-1 text-muted-foreground/80 text-xs"
       data-promachos-notice-line=""
       data-promachos-notice-tone={notice.tone}
     >
@@ -150,14 +156,14 @@ function PromachosNoticeRowContent({
         <button
           type="button"
           onClick={onOpen}
-          className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-0.5 text-muted-foreground/85 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full px-3 py-0.5 text-muted-foreground/85 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <PromachosNoticeIndicator tone={notice.tone} />
           <span className="min-w-0 truncate">{notice.label}</span>
           <ChevronRightIcon aria-hidden="true" className="size-3 shrink-0 opacity-60" />
         </button>
       ) : (
-        <div className="inline-flex min-w-0 max-w-full items-center gap-1.5 px-2.5 py-0.5">
+        <div className="inline-flex min-w-0 max-w-full items-center gap-1.5 px-3 py-0.5">
           <PromachosNoticeIndicator tone={notice.tone} />
           <span className="min-w-0 truncate">{notice.label}</span>
         </div>
@@ -263,7 +269,7 @@ function PromachosVoiceReceiptNoticeLine({
   return (
     <>
       <div
-        className="flex min-w-0 max-w-full items-center justify-center py-1 text-muted-foreground/80 text-xs"
+        className="flex min-w-0 max-w-full items-center justify-start px-1 py-1 text-muted-foreground/80 text-xs"
         data-promachos-notice-line=""
         data-promachos-notice-tone={notice.tone}
       >
@@ -271,7 +277,7 @@ function PromachosVoiceReceiptNoticeLine({
           type="button"
           data-promachos-voice-receipt="true"
           onClick={() => setOpen(true)}
-          className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-0.5 text-muted-foreground/85 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full px-3 py-0.5 text-muted-foreground/85 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <AudioLinesIcon aria-hidden="true" className="size-3 shrink-0 opacity-75" />
           <span className="min-w-0 truncate">{receiptLabel}</span>
