@@ -715,7 +715,18 @@ describe("PromachosVoiceController", () => {
     const audios = [createFakeAudio(), createFakeAudio(), createFakeAudio()];
     let audioIdx = 0;
 
-    const startRpc = vi.fn().mockResolvedValue(STARTED_RESULT);
+    const startRpc = vi
+      .fn<
+        (
+          envId: EnvironmentId,
+          input: { readonly voice?: string | undefined; readonly language?: string | undefined },
+        ) => Promise<PromachosStartVoiceCallResult>
+      >()
+      .mockImplementation(async (_envId, input) => ({
+        ...STARTED_RESULT,
+        voice: input.voice ?? STARTED_RESULT.voice,
+        language: input.language ?? STARTED_RESULT.language,
+      }));
     const controller = new PromachosVoiceController({
       startRpc,
       resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-retry",
@@ -723,11 +734,12 @@ describe("PromachosVoiceController", () => {
       startAudio: async () => audios[audioIdx++]!.session,
     });
 
-    // Call 1: defer Kore and hang up.
+    // Call 1: defer Kore and pl, then hang up.
     await controller.startCall({
       environmentId: ENV_ID,
       threadId: THREAD_ID,
       voice: "Puck",
+      language: "auto",
     });
     sockets[0]!.receiveJson({
       type: "ready",
@@ -741,7 +753,7 @@ describe("PromachosVoiceController", () => {
       outputSampleRate: 24_000,
       startedAt: "2026-12-10T05:00:00.000Z",
     });
-    controller.updateSettings({ voice: "Kore" });
+    controller.updateSettings({ voice: "Kore", language: "pl" });
     sockets[0]!.receiveJson({
       type: "settings_applied",
       voice: "Puck",
@@ -751,23 +763,34 @@ describe("PromachosVoiceController", () => {
     });
     controller.hangup();
 
-    // Call 2 (first redial): RPC succeeds with Kore, then socket drops with 1006 BEFORE ready.
+    // Call 2 (first redial): RPC succeeds with Kore/pl; before ready, toggle Kore->Aoede->Kore
+    // and pl->de->pl, then drop with 1006 BEFORE ready.
     await controller.startCall({
       environmentId: ENV_ID,
       threadId: THREAD_ID,
       voice: "Puck",
+      language: "auto",
     });
-    expect(startRpc).toHaveBeenLastCalledWith(ENV_ID, expect.objectContaining({ voice: "Kore" }));
+    expect(startRpc).toHaveBeenLastCalledWith(
+      ENV_ID,
+      expect.objectContaining({ voice: "Kore", language: "pl" }),
+    );
+    controller.updateSettings({ voice: "Aoede", language: "de" });
+    controller.updateSettings({ voice: "Kore", language: "pl" });
     sockets[1]!.socket.onclose?.({ code: 1006, reason: "Handshake failed" } as CloseEvent);
     expect(controller.getSnapshot().phase).toBe("idle");
 
-    // Call 3 (retry): must STILL request Kore since call 2 never reached ready!
+    // Call 3 (retry): must STILL request Kore and pl since call 2 never reached ready!
     await controller.startCall({
       environmentId: ENV_ID,
       threadId: THREAD_ID,
       voice: "Puck",
+      language: "auto",
     });
-    expect(startRpc).toHaveBeenLastCalledWith(ENV_ID, expect.objectContaining({ voice: "Kore" }));
+    expect(startRpc).toHaveBeenLastCalledWith(
+      ENV_ID,
+      expect.objectContaining({ voice: "Kore", language: "pl" }),
+    );
 
     // Once call 3 reaches ready, the deferred override is consumed.
     sockets[2]!.receiveJson({
@@ -777,7 +800,7 @@ describe("PromachosVoiceController", () => {
       model: "gemini-4-live",
       voice: "Kore",
       speed: 1.0,
-      language: "auto",
+      language: "pl",
       inputSampleRate: 16_000,
       outputSampleRate: 24_000,
       startedAt: "2026-12-10T05:01:00.000Z",

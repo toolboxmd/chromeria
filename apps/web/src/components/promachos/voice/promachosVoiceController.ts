@@ -438,9 +438,6 @@ export class PromachosVoiceController {
         options.onMaterializedThread?.(started.threadId);
       }
 
-      this.activeServerVoice = started.voice;
-      this.activeServerLanguage = started.language;
-
       const pending = this.readPendingSettings();
       const resolvedVoice = pending?.voice ?? started.voice;
       const resolvedSpeed = pending?.speed ?? started.speed;
