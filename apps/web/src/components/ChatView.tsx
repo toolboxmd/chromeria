@@ -4368,6 +4368,7 @@ export default function ChatView(props: ChatViewProps) {
                               <ChatComposer
                                 inlineCardHost={promachosCardHost.composerHost}
                                 promachos={promachosChat}
+                                onOpenThread={onOpenRelatedThreadStable}
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={viewMultipleModelSelections}

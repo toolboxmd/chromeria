@@ -4,6 +4,7 @@ import {
   PROMACHOS_COMPOSER_SURFACE_CLASS_NAME,
   PromachosInlineCard,
 } from "../promachos/PromachosChat";
+import { PromachosComposerCallButton } from "../promachos/voice/PromachosComposerCallButton";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
 import type { ComposerAttachmentInsertion } from "../composerAttachmentInsertion";
@@ -441,6 +442,7 @@ export interface ChatComposerHandle {
 export interface ChatComposerProps {
   inlineCardHost?: HTMLElement | null;
   promachos?: boolean;
+  onOpenThread?: ((threadId: ThreadId, environmentId?: EnvironmentId) => void) | undefined;
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
   canOperateThread: boolean;
@@ -4374,44 +4376,64 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   isEditingQueuedMessage={isEditingQueuedMessage}
                   onInterrupt={handleInterruptPrimaryActionStable}
                 >
-                  <button
-                    type="button"
-                    data-chat-composer-transition-actions="true"
-                    className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground hover:bg-message-action-hover disabled:opacity-64"
-                    disabled={collapsedComposerPrimaryActionDisabled}
-                    aria-label={collapsedComposerPrimaryActionLabel}
-                    aria-busy={composerSendHeld || isSendBusy || undefined}
-                    onPointerDown={(event) => event.preventDefault()}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      if (showResumeAction) onResume();
-                      else if (props.resumeCompactionTokens !== null && !props.keepFullHistory)
-                        expandMobileComposer();
-                      else submitComposer();
-                    }}
-                  >
-                    {composerSendHeld || isSendBusy ? (
-                      <Spinner size="sm" aria-hidden="true" />
-                    ) : showResumeAction ? (
-                      <PlayIcon className="size-4 fill-current" aria-hidden="true" />
-                    ) : (
-                      <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        aria-hidden="true"
-                      >
-                        <path
-                          d="M8 3L8 13M8 3L4 7M8 3L12 7"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      </svg>
-                    )}
-                  </button>
+                  {props.promachos === true &&
+                  !hasMessageToSend &&
+                  !showResumeAction &&
+                  !composerSendHeld &&
+                  !isSendBusy ? (
+                    <PromachosComposerCallButton
+                      environmentId={environmentId}
+                      threadId={activeThreadId}
+                      isLocalDraftThread={routeKind === "draft"}
+                      threadTitle={activeThread?.title}
+                      projectId={activeThread?.projectId}
+                      modelSelection={selectedModelSelection}
+                      runtimeMode={runtimeMode}
+                      interactionMode={activeThread?.interactionMode}
+                      canOperateThread={canOperateThread}
+                      isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
+                      onOpenThread={props.onOpenThread}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      data-chat-composer-transition-actions="true"
+                      className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground hover:bg-message-action-hover disabled:opacity-64"
+                      disabled={collapsedComposerPrimaryActionDisabled}
+                      aria-label={collapsedComposerPrimaryActionLabel}
+                      aria-busy={composerSendHeld || isSendBusy || undefined}
+                      onPointerDown={(event) => event.preventDefault()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        if (showResumeAction) onResume();
+                        else if (props.resumeCompactionTokens !== null && !props.keepFullHistory)
+                          expandMobileComposer();
+                        else submitComposer();
+                      }}
+                    >
+                      {composerSendHeld || isSendBusy ? (
+                        <Spinner size="sm" aria-hidden="true" />
+                      ) : showResumeAction ? (
+                        <PlayIcon className="size-4 fill-current" aria-hidden="true" />
+                      ) : (
+                        <svg
+                          width="16"
+                          height="16"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          aria-hidden="true"
+                        >
+                          <path
+                            d="M8 3L8 13M8 3L4 7M8 3L12 7"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                      )}
+                    </button>
+                  )}
                 </CollapsedComposerStopAction>
               </div>
             ) : null}
@@ -4680,6 +4702,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   </div>
                   <ComposerFooterPrimaryActions
                     plainSend={props.promachos === true}
+                    emptyPrimaryAction={
+                      props.promachos === true ? (
+                        <PromachosComposerCallButton
+                          environmentId={environmentId}
+                          threadId={activeThreadId}
+                          isLocalDraftThread={routeKind === "draft"}
+                          threadTitle={activeThread?.title}
+                          projectId={activeThread?.projectId}
+                          modelSelection={selectedModelSelection}
+                          runtimeMode={runtimeMode}
+                          interactionMode={activeThread?.interactionMode}
+                          canOperateThread={canOperateThread}
+                          isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
+                          onOpenThread={props.onOpenThread}
+                        />
+                      ) : undefined
+                    }
                     // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}
                     compact={isComposerPrimaryActionsCompact}

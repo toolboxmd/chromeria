@@ -5,15 +5,22 @@ import {
   type PromachosNoticeTone,
 } from "@t3tools/client-runtime/promachos/items";
 import { promachosStatusText } from "@t3tools/client-runtime/promachos/status";
-import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  ScopedThreadRef,
+  ThreadId,
+  VoiceCallReceipt,
+} from "@t3tools/contracts";
 import { useGT, useLocale } from "gt-react";
-import { CheckIcon, ChevronRightIcon } from "lucide-react";
-import type { MouseEvent } from "react";
+import { AudioLinesIcon, CheckIcon, ChevronRightIcon } from "lucide-react";
+import { useState, type MouseEvent } from "react";
 
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { environmentThreadDetails } from "../../state/threads";
 import { ActivityShimmerOverlay } from "../chat/TimelineRowParts";
 import { useSubagentOpen } from "../chat/useSubagentOpen";
+import { formatVoiceCallDuration } from "./voice/promachosVoiceRpc";
+import { PromachosVoiceTranscriptSheet } from "./voice/PromachosVoiceTranscriptSheet";
 
 /** The chat's centered name pill: the conversation's title. */
 export function PromachosTitlePill({
@@ -240,6 +247,50 @@ function PromachosDirectNoticeLine({
   );
 }
 
+function PromachosVoiceReceiptNoticeLine({
+  notice,
+  receipt,
+  parentRef,
+}: {
+  notice: PromachosNotice;
+  receipt: VoiceCallReceipt;
+  parentRef: ScopedThreadRef;
+}) {
+  const gt = useGT();
+  const [open, setOpen] = useState(false);
+  const receiptTitle = receipt.title.trim() || gt`Voice chat`;
+  const receiptLabel = `${receiptTitle} · ${formatVoiceCallDuration(receipt.durationSeconds)}`;
+  return (
+    <>
+      <div
+        className="flex min-w-0 max-w-full items-center justify-center py-1 text-muted-foreground/80 text-xs"
+        data-promachos-notice-line=""
+        data-promachos-notice-tone={notice.tone}
+      >
+        <button
+          type="button"
+          data-promachos-voice-receipt="true"
+          onClick={() => setOpen(true)}
+          className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-0.5 text-muted-foreground/85 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <AudioLinesIcon aria-hidden="true" className="size-3 shrink-0 opacity-75" />
+          <span className="min-w-0 truncate">{receiptLabel}</span>
+          <ChevronRightIcon aria-hidden="true" className="size-3 shrink-0 opacity-60" />
+        </button>
+      </div>
+      {open ? (
+        <PromachosVoiceTranscriptSheet
+          open={open}
+          onOpenChange={setOpen}
+          receipt={receipt}
+          environmentId={parentRef.environmentId}
+          threadId={parentRef.threadId}
+        />
+      ) : null}
+    </>
+  );
+}
+
 /** Compact, column-fitted inline status line for Promachos mode (clickable when a child thread resolves). */
 export function PromachosNoticeLine({
   notice,
@@ -250,6 +301,15 @@ export function PromachosNoticeLine({
   parentRef: ScopedThreadRef | null;
   onOpenThread?: ((threadId: ThreadId, environmentId?: EnvironmentId) => void) | undefined;
 }) {
+  if (notice.voiceCallReceipt !== undefined && parentRef !== null) {
+    return (
+      <PromachosVoiceReceiptNoticeLine
+        notice={notice}
+        receipt={notice.voiceCallReceipt}
+        parentRef={parentRef}
+      />
+    );
+  }
   if (notice.target !== undefined && parentRef !== null) {
     return (
       <PromachosLinkedNoticeLine
