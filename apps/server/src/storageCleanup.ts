@@ -1268,6 +1268,7 @@ const make = Effect.gen(function* () {
           target: string;
           storedGitDir: string | null;
           gitlinkSha: string;
+          insideNestedGitlink: boolean;
         }> = [];
         for (const repository of [root, ...paths]) {
           const index = yield* inspect(
@@ -1294,7 +1295,13 @@ const make = Effect.gen(function* () {
                 candidateGitDir !== null && (yield* fs.exists(path.join(candidateGitDir, "HEAD")))
                   ? candidateGitDir
                   : null;
-              unchecked.push({ subRoot: submodule, target: submodule, storedGitDir, gitlinkSha });
+              unchecked.push({
+                subRoot: submodule,
+                target: submodule,
+                storedGitDir,
+                gitlinkSha,
+                insideNestedGitlink: false,
+              });
             }
           }
         }
@@ -1312,6 +1319,8 @@ const make = Effect.gen(function* () {
               readonly trackedDirPrefixes: ReadonlySet<string>;
               readonly trackedFileInodes: ReadonlySet<string>;
               readonly trackedDirInodes: ReadonlySet<string>;
+              readonly nestedGitlinks: ReadonlySet<string>;
+              readonly nestedGitlinkInodes: ReadonlySet<string>;
               readonly workTree: string;
             }
             const ignoreContexts = new Map<string, StoredSubmoduleIgnoreContext | null>();
@@ -1350,6 +1359,8 @@ const make = Effect.gen(function* () {
               const trackedDirPrefixes = new Set<string>();
               const trackedRawFiles: string[] = [];
               const trackedRawDirs = new Set<string>();
+              const nestedGitlinks = new Set<string>();
+              const nestedRawGitlinks: string[] = [];
               const gitignorePaths: string[] = [];
               for (const line of tree.stdout.split("\0")) {
                 if (line === "") continue;
@@ -1363,6 +1374,10 @@ const make = Effect.gen(function* () {
                 trackedRawFiles.push(raw);
                 const normalizedRaw = raw.normalize("NFC").toLowerCase();
                 trackedFiles.add(normalizedRaw);
+                if (mode === "160000") {
+                  nestedGitlinks.add(normalizedRaw);
+                  nestedRawGitlinks.push(raw);
+                }
                 let slash = normalizedRaw.indexOf("/");
                 while (slash !== -1) {
                   trackedDirPrefixes.add(normalizedRaw.slice(0, slash));
@@ -1387,6 +1402,7 @@ const make = Effect.gen(function* () {
               const trackedDirInodes = new Set<string>();
               const existingTrackedDirs = new Set<string>();
               const trackedFileInodes = new Set<string>();
+              const nestedGitlinkInodes = new Set<string>();
               const inodeScanOk = yield* Effect.tryPromise({
                 try: async () => {
                   for (const dir of trackedRawDirs) {
@@ -1394,6 +1410,15 @@ const make = Effect.gen(function* () {
                       const st = await NodeFSP.lstat(path.join(subRoot, dir));
                       existingTrackedDirs.add(dir);
                       trackedDirInodes.add(`${st.dev}:${st.ino}`);
+                    } catch (error) {
+                      const code = (error as NodeJS.ErrnoException).code;
+                      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+                    }
+                  }
+                  for (const gitlink of nestedRawGitlinks) {
+                    try {
+                      const st = await NodeFSP.lstat(path.join(subRoot, gitlink));
+                      nestedGitlinkInodes.add(`${st.dev}:${st.ino}`);
                     } catch (error) {
                       const code = (error as NodeJS.ErrnoException).code;
                       if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
@@ -1459,10 +1484,34 @@ const make = Effect.gen(function* () {
                 trackedDirPrefixes,
                 trackedFileInodes,
                 trackedDirInodes,
+                nestedGitlinks,
+                nestedGitlinkInodes,
                 workTree: tempWorkTree,
               };
               ignoreContexts.set(cacheKey, ctx);
               return ctx;
+            });
+            const isNestedGitlinkDir = Effect.fnUntraced(function* (
+              storedGitDir: string | null,
+              gitlinkSha: string,
+              subRoot: string,
+              target: string,
+              relInSub: string,
+            ) {
+              if (storedGitDir === null || relInSub === "") return false;
+              const ctx = yield* loadIgnoreContext(storedGitDir, gitlinkSha, subRoot);
+              if (ctx === null) return true;
+              const cleanRel = relInSub.replace(/\/+$/, "").normalize("NFC").toLowerCase();
+              if (ctx.nestedGitlinks.has(cleanRel)) return true;
+              const targetInode = yield* Effect.tryPromise({
+                try: async () => {
+                  const st = await NodeFSP.lstat(target);
+                  return `${st.dev}:${st.ino}`;
+                },
+                catch: () => null,
+              }).pipe(Effect.orElseSucceed(() => null));
+              if (targetInode === null) return true;
+              return ctx.nestedGitlinkInodes.has(targetInode);
             });
             const isIgnoredInStoredSubmodule = Effect.fnUntraced(function* (
               storedGitDir: string | null,
@@ -1511,7 +1560,8 @@ const make = Effect.gen(function* () {
             });
             while (unchecked.length > 0) {
               if (inspected > 10_000) return true;
-              const { subRoot, target, storedGitDir, gitlinkSha } = unchecked.pop()!;
+              const { subRoot, target, storedGitDir, gitlinkSha, insideNestedGitlink } =
+                unchecked.pop()!;
               const relInSub = path.relative(subRoot, target).split(path.sep).join("/");
               const relFromRoot = path.relative(root, target).split(path.sep).join("/");
               const isDir =
@@ -1519,6 +1569,7 @@ const make = Effect.gen(function* () {
                 (yield* fs.stat(target)).type === "Directory";
               if (!isDir) {
                 if (
+                  !insideNestedGitlink &&
                   compiledRegenerable !== null &&
                   relInSub !== "" &&
                   matchesCompiledRegenerablePath(relFromRoot, compiledRegenerable) &&
@@ -1536,10 +1587,16 @@ const make = Effect.gen(function* () {
                 if (relFromRoot) deinitPaths.push(relFromRoot);
                 continue;
               }
+              const childInsideNestedGitlink =
+                insideNestedGitlink ||
+                (compiledRegenerable !== null &&
+                  relInSub !== "" &&
+                  (yield* isNestedGitlinkDir(storedGitDir, gitlinkSha, subRoot, target, relInSub)));
               if (relInSub !== "") {
                 if (
                   compiledRegenerable !== null
-                    ? matchesCompiledRegenerablePath(`${relFromRoot}/`, compiledRegenerable) &&
+                    ? !childInsideNestedGitlink &&
+                      matchesCompiledRegenerablePath(`${relFromRoot}/`, compiledRegenerable) &&
                       (yield* isIgnoredInStoredSubmodule(
                         storedGitDir,
                         gitlinkSha,
@@ -1560,6 +1617,7 @@ const make = Effect.gen(function* () {
                   target: path.join(target, name),
                   storedGitDir,
                   gitlinkSha,
+                  insideNestedGitlink: childInsideNestedGitlink,
                 });
             }
             return false;

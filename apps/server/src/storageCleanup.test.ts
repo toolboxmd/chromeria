@@ -4360,4 +4360,41 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         }),
       ),
   );
+
+  it.live(
+    "does not apply an outer deinitialized submodule's ignore rules inside a deinitialized nested child submodule",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, worktree, submodule, child, command, setThreads } =
+            yield* submoduleCleanupFixture();
+          // Outer module ignores build/, while nested child tracks build/design.md.
+          yield* fs.makeDirectory(`${child}/build`, { recursive: true });
+          yield* fs.writeFileString(`${child}/build/design.md`, "child tracked v1\n");
+          yield* command(child, ["add", "-f", "build/design.md"]);
+          yield* command(child, ["commit", "-m", "track build/design.md"]);
+          yield* command(child, ["push", "origin", "HEAD:child-tracked-build"]);
+          yield* fs.writeFileString(`${submodule}/.gitignore`, "build/\n");
+          yield* command(submodule, ["add", "-f", ".gitignore", "child"]);
+          yield* command(submodule, ["commit", "-m", "outer ignores build and bumps child"]);
+          yield* command(submodule, ["push", "origin", "HEAD:outer-ignores-build"]);
+          yield* command(worktree, ["commit", "-am", "bump outer"]);
+
+          // Deinitialize BOTH child and outer module, then recreate module/child/build/design.md.
+          yield* command(submodule, ["submodule", "deinit", "-f", "child"]);
+          yield* command(worktree, ["submodule", "deinit", "-f", "module"]);
+          yield* fs.makeDirectory(`${child}/build`, { recursive: true });
+          yield* fs.writeFileString(`${child}/build/design.md`, "child local rewrite\n");
+
+          setThreads([shell({ branch: "feature", worktreePath: worktree })]);
+          const report = yield* service.runNow;
+          const entry = report.entries.find((e) => e.path === worktree);
+          expect(entry?.outcome).toBe("kept");
+          expect(entry?.reason).toContain("module/child/build/design.md");
+          expect(yield* fs.readFileString(`${child}/build/design.md`)).toBe(
+            "child local rewrite\n",
+          );
+        }),
+      ),
+  );
 });
