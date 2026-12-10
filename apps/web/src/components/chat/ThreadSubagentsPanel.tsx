@@ -332,7 +332,9 @@ function SubagentRowLayout(props: {
 function RemoteSubagentRow(props: {
   readonly row: ThreadSubagentOverviewRow;
   readonly subagent: OrchestrationV2Subagent & {
-    readonly remoteChild: NonNullable<OrchestrationV2Subagent["remoteChild"]>;
+    readonly remoteChild: NonNullable<OrchestrationV2Subagent["remoteChild"]> & {
+      readonly threadId: ThreadId;
+    };
   };
 }) {
   const ctx = use(PanelCtx)!;
@@ -451,9 +453,16 @@ function SubagentRowItem(props: {
   );
   const [phaseOpen, setPhaseOpen] = useState<ReadonlyMap<number, boolean>>(() => new Map());
 
-  if (subagent?.remoteChild !== undefined) {
+  // Fork: a remote task opens here once its launch there is attached.
+  if (subagent?.remoteChild?.threadId !== undefined) {
     return (
-      <RemoteSubagentRow row={row} subagent={{ ...subagent, remoteChild: subagent.remoteChild }} />
+      <RemoteSubagentRow
+        row={row}
+        subagent={{
+          ...subagent,
+          remoteChild: { ...subagent.remoteChild, threadId: subagent.remoteChild.threadId },
+        }}
+      />
     );
   }
 

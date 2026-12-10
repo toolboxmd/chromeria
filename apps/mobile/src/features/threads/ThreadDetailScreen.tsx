@@ -1,3 +1,7 @@
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
+import { ScopedVariables } from "uniwind";
+// oxlint-disable-next-line t3code/no-mobile-uniwind-theme-escape-hatches -- ScopedVariables needs resolved colors for the approval card.
+import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { ChildThreadApprovals } from "./ChildThreadApprovals";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
@@ -15,6 +19,15 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { AsyncResult, Atom } from "effect/reactivity";
 import * as Dialog from "../../components/ui/Dialog";
+import { AppText as Text } from "../../components/ui/AppText";
+import { Button as RetryStopButton } from "../../components/ui/Button";
+import { resourcesFromToolItem, type ToolResource } from "@t3tools/shared/toolOutput";
+import { useRefreshAssetUrl } from "../../state/assets";
+import { downloadAndShareAttachment } from "../../lib/attachmentDownload";
+import { AppText } from "../../components/ui/AppText";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
+import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
@@ -103,6 +116,7 @@ import {
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -110,7 +124,9 @@ import {
 import { useGT, useMessages, plural, part } from "gt-react-native";
 import { m } from "../../i18n/messages";
 import {
+  Pressable,
   AppState,
+  ScrollView,
   Keyboard,
   Platform,
   useWindowDimensions,
@@ -136,6 +152,7 @@ import Animated, {
   useSharedValue,
   withTiming,
 } from "react-native-reanimated";
+import { SafeAreaView } from "react-native-safe-area-context";
 import { useBarOverlap } from "../../components/ui/useBarInset";
 import {
   useWorkspaceContentWidth,
@@ -168,13 +185,18 @@ import {
 import { editPendingThreadMessage } from "../../state/edit-pending-thread-message";
 import { environmentCatalog } from "../../connection/catalog";
 import { useThreadDevicePreviewCount } from "../../state/device";
+import { SiteHoldChatCards } from "../browser/SiteHoldBanner";
 import { ThreadBrowserFloat } from "../browser/ThreadBrowserFloat";
 import { previewEnvironment, useThreadServerBrowserTabCount } from "../../state/preview";
 import { useHtmlRenderTheme } from "./HtmlRenderWebView";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import {
+  dismissMissedThreadMessageJumpQuote,
   finishThreadMessageJump,
+  missedThreadMessageJumpQuote,
+  requestThreadMessageJump,
+  threadMessageJumpStep,
   pendingThreadMessageJump,
   subscribeThreadMessageJump,
 } from "./threadMessageJump";
@@ -235,7 +257,7 @@ import {
 import { ComposerPopoverHost } from "./ComposerPopoverHost";
 import { ThreadFeed, type ThreadFeedHistoryControls } from "./ThreadFeed";
 import { WorkspaceMutationIdProvider } from "./WorkspaceMutationIdProvider";
-import { useThreadTurnSubagents } from "./ThreadAgentsSheet";
+import { useThreadTurnSubagents, usePendingRemoteTasks } from "./ThreadAgentsSheet";
 import { ComposerQueuedEditBanner } from "./ComposerQueuedEdit";
 import { useThreadQueuedCount } from "./ThreadQueueControl";
 import { ThreadGuestShareBar } from "./ThreadGuestShareBar";
@@ -243,11 +265,26 @@ import { ThreadSideChatsRow } from "./ThreadSideChatsRow";
 import { ReadAloudBar } from "../read-aloud/ReadAloudBar";
 import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-scroll-position";
-import { useOpenLinkedThread } from "./useOpenLinkedThread";
+import { useOpenLinkedThread, useOpenLinkedThreadRead } from "./useOpenLinkedThread";
 import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
 import type { OrchestrationV2ProviderSession } from "@t3tools/contracts";
 import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input";
 import { McpServerIconsProvider } from "./McpServerIconsContext";
+import { PromachosChatScope } from "../promachos/PromachosChatScope";
+import { PromachosChatContext } from "../promachos/PromachosChatContext";
+import { PromachosDictationNotice } from "../promachos/PromachosDictationNotice";
+import { PromachosReplyPill } from "../promachos/PromachosReplyPill";
+import { PromachosScrollEdgeFade } from "../promachos/PromachosScrollEdgeFade";
+import { AssistantCitationSheet } from "../../components/AssistantCitationSheet";
+import { clearPromachosDictationNotice } from "../promachos/promachosDictation";
+import {
+  activePromachosReply,
+  leavePromachosReplyThread,
+  promachosReplySendable,
+  setPromachosReply,
+  usePromachosReply,
+} from "../promachos/promachosReply";
+import { usePromachosChatModels, usePromachosDraftModels } from "../promachos/promachosHome";
 
 export interface ThreadDetailScreenProps {
   readonly draftMode?: {
@@ -365,6 +402,7 @@ export interface ThreadDetailScreenProps {
 
 // iOS questions overlay the controls; Android questions stack with child approvals.
 const ComposerPanels = Platform.OS === "android" ? Animated.ScrollView : Animated.View;
+const EMPTY_SCOPED_VARIABLES = {};
 
 // A child, so focus and app state changes do not re-render the thread body.
 // The native stack keeps covered screens mounted, so gate on focus too.
@@ -396,6 +434,24 @@ function ColumnWidth(props: { readonly width: number | null; readonly children: 
     </WorkspaceSettledContentWidthContext>
   );
 }
+function waitsForTransportRetry(thread: {
+  readonly transportRecovery?: { readonly runId: string } | null | undefined;
+  readonly latestRun?: { readonly runId: string } | null | undefined;
+  readonly runtime?: { readonly status: string } | null | undefined;
+  readonly archivedAt?: string | null | undefined;
+  readonly deletedAt?: string | null | undefined;
+  readonly settledOverride?: string | null | undefined;
+}): boolean {
+  if (!thread.transportRecovery || thread.transportRecovery.runId !== thread.latestRun?.runId)
+    return false;
+  return (
+    thread.runtime?.status === "failed" &&
+    !thread.archivedAt &&
+    !thread.deletedAt &&
+    thread.settledOverride !== "settled"
+  );
+}
+
 const USAGE_LIMITS_PANEL_GAP = 12;
 const FEED_END_GAP = 12;
 const USAGE_LIMITS_PANEL_MIN_HEIGHT = 44;
@@ -404,6 +460,63 @@ const USER_INPUT_TOGGLE_TIMING = {
   duration: USER_INPUT_TOGGLE_DURATION_MS,
   easing: Easing.out(Easing.cubic),
 };
+
+function ToolArtifactButton({
+  environmentId,
+  resource,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly resource: Extract<ToolResource, { _tag: string }>;
+}) {
+  const gt = useGT();
+  const reference = resource._tag === "peer-attachment" ? resource.reference : resource;
+  const operation = useRef<AbortController | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Abort the native artifact download when its button unmounts.
+  useEffect(() => () => operation.current?.abort(), []);
+  const refresh = useRefreshAssetUrl(environmentId, resource);
+  const [pending, setPending] = useState(false);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      disabled={pending}
+      onPress={() => {
+        const controller = new AbortController();
+        operation.current?.abort();
+        operation.current = controller;
+        setPending(true);
+        void (async () => {
+          const url = await refresh();
+          if (controller.signal.aborted) return;
+          if (url === null)
+            throw new Error(gt`This artifact is unavailable to the current connection.`);
+          await downloadAndShareAttachment({
+            url,
+            attachment: { name: reference.name, mimeType: reference.mimeType },
+            signal: controller.signal,
+          });
+        })()
+          .catch((error: unknown) => {
+            if (!controller.signal.aborted)
+              Dialog.alert(
+                gt`Could not save artifact`,
+                error instanceof Error ? error.message : gt`The artifact is unavailable.`,
+              );
+          })
+          .finally(() => {
+            if (operation.current === controller) {
+              operation.current = null;
+              setPending(false);
+            }
+          });
+      }}
+      className="px-3 py-2"
+    >
+      <AppText numberOfLines={1}>
+        {pending ? gt`Saving…` : gt`Save ${{ name: reference.name }}`}
+      </AppText>
+    </Pressable>
+  );
+}
 
 // A scheduled wake can happen without a newer server update, so the tracker
 // is told when one takes effect. The shell's updatedAt ticks while a run
@@ -466,6 +579,7 @@ function ThreadDetailBody(
   },
 ) {
   const gt = useGT();
+  const theme = useUniwindTheme();
   const messages = useMessages();
   const usesNativeWorkspaceColumns = useNativeWorkspaceColumnsSupported();
   const deviceType = useDeviceType();
@@ -479,7 +593,55 @@ function ThreadDetailBody(
   if (sidebarSearchActive && composerOwnsKeyboard) setComposerOwnsKeyboard(false);
   const navigation = useNavigation();
   const openLinkedThread = useOpenLinkedThread();
+  const openLinkedRead = useOpenLinkedThreadRead();
   const openInspector = useOpenThreadInspector();
+  const promachosProject = {
+    environmentId: props.environmentId,
+    projectId: props.selectedThread.projectId,
+  };
+  const promachosChatModels = usePromachosChatModels(promachosProject);
+  const promachosDraftModels = usePromachosDraftModels(promachosProject);
+  const promachosChat = (props.draftMode ? promachosDraftModels : promachosChatModels) !== null;
+  const promachosCardVariables = useMemo(
+    () =>
+      promachosChat
+        ? {
+            "--color-primary": theme["--color-foreground"],
+            "--color-primary-foreground": theme["--color-screen"],
+            "--color-primary-text": theme["--color-foreground"],
+          }
+        : EMPTY_SCOPED_VARIABLES,
+    [promachosChat, theme],
+  );
+  const toolResources = useMemo(() => {
+    const resources = new Map<string, ToolResource>();
+    for (const entry of props.selectedThreadFeed) {
+      if (entry.type !== "activity-group") continue;
+      for (const activity of entry.activities) {
+        const item = activity.projectedItem.item;
+        if (item.type !== "dynamic_tool" || item.status !== "completed") continue;
+        for (const resource of resourcesFromToolItem(item))
+          resources.set(JSON.stringify(resource), resource);
+      }
+    }
+    return [...resources.values()];
+  }, [props.selectedThreadFeed]);
+  const openToolResource = (resource: Exclude<ToolResource, { _tag: string }>) => {
+    Keyboard.dismiss();
+    if (resource.type === "device")
+      navigation.navigate("ThreadDevicePreview", {
+        environmentId: props.environmentId,
+        threadId: props.selectedThread.id,
+        resource,
+      });
+    else
+      navigation.navigate("ThreadBrowserPreview", {
+        environmentId: props.environmentId,
+        threadId: props.selectedThread.id,
+        tabId: resource.tabId,
+        resource,
+      });
+  };
   const { session: voiceInputSession } = useGlobalVoiceInput();
   const reportedModelSelection = useThreadReportedModelSelection(props.selectedThreadDetailRef);
   const deviceSupportEnabled =
@@ -568,6 +730,9 @@ function ThreadDetailBody(
     ? (preferences.value.toolCallVisibility ?? "showAll")
     : "showAll";
   const queuedCount = useThreadQueuedCount(props.selectedThreadDetailRef);
+  const pendingRemoteTask = usePendingRemoteTasks(props.selectedThreadDetailRef)[0];
+  const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
+  const [viewingRemoteInput, setViewingRemoteInput] = useState(false);
   const turnSubagents = useThreadTurnSubagents(props.selectedThreadDetailRef);
   const agentsSegment = resolveSubagentPillSegment(turnSubagents, messages);
   const defaultComposerEditorRef = useRef<ComposerEditorHandle>(null);
@@ -977,6 +1142,32 @@ function ThreadDetailBody(
     if (props.creationState?.kind === "failed") {
       return null;
     }
+    const remoteInput = pendingRemoteTask;
+    if (remoteInput && contentPresentationKind === "ready")
+      return {
+        kind: "child-input",
+        label: gt`Remote task needs input`,
+        accessibilityLabel: gt`Open request from ${{ title: remoteInput.title ?? gt`remote task` }}`,
+        onPress: () => {
+          Keyboard.dismiss();
+          const route = resolveSubagentOpen(
+            subagentChildTarget(remoteInput),
+            remoteInput.remoteChild,
+            props.environmentId,
+            (id) => connectedEnvironmentIds.includes(id),
+          );
+          if (route?.kind === "direct") {
+            openLinkedThread({
+              environmentId: route.target.environmentId ?? props.environmentId,
+              threadId: route.target.threadId,
+            });
+          } else if (route?.kind === "source") {
+            setViewingRemoteInput(true);
+          } else if (route?.kind === "linked") {
+            openLinkedRead(route.target, route.target, remoteInput.title);
+          }
+        },
+      };
     const childInput = childThreadInputs[0];
     if (childInput && contentPresentationKind === "ready") {
       return {
@@ -1057,13 +1248,16 @@ function ThreadDetailBody(
       historyForJump.hasDeferredTurnWork);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- requests earlier history from the server until the jump target message loads, or ends the jump
   useEffect(() => {
-    if (jumpMessageId === null || jumpMessageLoaded || contentPresentationKind !== "ready") return;
-    if (historyForJump?.loading) return;
-    if (!jumpHistoryUnloaded || historyForJump?.error !== null) {
-      finishThreadMessageJump(selectedThreadKey);
-      return;
-    }
-    loadEarlierForJump();
+    if (jumpMessageId === null) return;
+    const step = threadMessageJumpStep({
+      messageLoaded: jumpMessageLoaded,
+      contentReady: contentPresentationKind === "ready",
+      historyLoading: historyForJump?.loading === true,
+      historyUnloaded: jumpHistoryUnloaded,
+      historyFailed: historyForJump?.error !== null,
+    });
+    if (step === "miss") finishThreadMessageJump(selectedThreadKey, "missed");
+    else if (step === "load") loadEarlierForJump();
   }, [
     contentPresentationKind,
     historyForJump?.error,
@@ -1334,6 +1528,10 @@ function ThreadDetailBody(
       scope.abort();
       if (composerHeightSettle.current !== null) clearTimeout(composerHeightSettle.current);
       finishThreadMessageJump(selectedThreadKey);
+      // Fork: a reply and a missed quote belong to the visit that made them.
+      dismissMissedThreadMessageJumpQuote();
+      leavePromachosReplyThread(selectedThreadKey);
+      clearPromachosDictationNotice(selectedThreadKey);
     };
   }, [selectedThreadKey]);
   const handleToggleUserInputCollapsed = () => {
@@ -1458,6 +1656,9 @@ function ThreadDetailBody(
             );
           }
         : undefined;
+    if (scope.aborted || stillSendable?.() === false) {
+      return null;
+    }
     let dismissingKeyboard = false;
     const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
       if (
@@ -1559,6 +1760,33 @@ function ThreadDetailBody(
     composerEditorRef.current?.focus();
   };
 
+  // Fork: a right swipe on a Promachos bubble replies to it; the quote waits in a pill above
+  // the composer rather than in the text box (toolboxmd/chromeria#1206).
+  // A queued-run edit saves only its own text, so no reply shows or starts during one.
+  const replyCitation = activePromachosReply(usePromachosReply(selectedThreadKey), {
+    editingQueuedRun: props.queuedRunEdit !== null,
+  });
+  const missedQuote = useSyncExternalStore(subscribeThreadMessageJump, () =>
+    missedThreadMessageJumpQuote(selectedThreadKey),
+  );
+  const canReplyToBubble = canCiteAssistantText && props.queuedRunEdit === null;
+  const handleReplyToBubble = (citation: AssistantCitation) => {
+    if (!canReplyToBubble || props.composerDraftKey === null) return;
+    const draft = getComposerDraftSnapshot(props.composerDraftKey).text;
+    // The same measure the send takes, so a swipe is not refused for text the send would accept.
+    const approvalRedirect =
+      props.activePendingApprovals.length > 0 && props.activePendingUserInput === null;
+    if (!promachosReplySendable(citation, draft, { approvalRedirect })) {
+      Dialog.alert(
+        gt`Could not add quote`,
+        gt`This quote would make the message too long to send. Shorten the draft or select less text.`,
+      );
+      return;
+    }
+    setPromachosReply(selectedThreadKey, citation);
+    composerEditorRef.current?.focus();
+  };
+
   const handleUseArtifactTemplate = (template: CodexArtifactTemplate) => {
     const draftMessage =
       props.composerDraftKey === null ? "" : getComposerDraftSnapshot(props.composerDraftKey).text;
@@ -1649,7 +1877,50 @@ function ThreadDetailBody(
   return (
     <View className="flex-1" onLayout={handleScreenLayout}>
       <ThreadViewEffects threadRef={props.selectedThreadDetailRef} />
+      {missedQuote ? (
+        <AssistantCitationSheet
+          citation={missedQuote}
+          onClose={dismissMissedThreadMessageJumpQuote}
+        />
+      ) : null}
+      {viewingRemoteInput && pendingRemoteTask ? (
+        <RemoteTaskViewer
+          environmentId={props.environmentId}
+          task={pendingRemoteTask}
+          onClose={() => setViewingRemoteInput(false)}
+        />
+      ) : null}
       {!usesNativeWorkspaceColumns ? <NativeLayoutObserver onChange={setScreenMetrics} /> : null}
+      {showContent && toolResources.length > 0 ? (
+        <SafeAreaView edges={Platform.OS === "ios" ? ["top"] : []} style={{ flexShrink: 0 }}>
+          <View className="h-12 shrink-0 border-b border-secondary-border">
+            <ScrollView
+              horizontal
+              accessibilityLabel={gt`Resources returned by tools`}
+              showsHorizontalScrollIndicator={false}
+            >
+              {toolResources.map((item) =>
+                "_tag" in item ? (
+                  <ToolArtifactButton
+                    key={JSON.stringify(item)}
+                    environmentId={props.environmentId}
+                    resource={item}
+                  />
+                ) : (
+                  <Pressable
+                    key={JSON.stringify(item)}
+                    accessibilityRole="button"
+                    onPress={() => openToolResource(item)}
+                    className="px-3 py-2"
+                  >
+                    <AppText>{item.type === "device" ? gt`View device` : gt`View browser`}</AppText>
+                  </Pressable>
+                ),
+              )}
+            </ScrollView>
+          </View>
+        </SafeAreaView>
+      ) : null}
       {props.draftMode ? (
         props.draftMode.content(
           navigationHeaderHeight,
@@ -1686,89 +1957,109 @@ function ThreadDetailBody(
             <WorkspaceMutationIdProvider threadRef={props.selectedThreadDetailRef}>
               <ColumnWidth width={columnWidth}>
                 <McpServerIconsProvider environmentId={props.environmentId}>
-                  <ThreadFeed
-                    toolCallVisibility={toolCallVisibility}
-                    windowsHost={props.serverConfig?.environment.platform.os === "windows"}
+                  <PromachosChatScope
                     environmentId={props.environmentId}
+                    projectId={props.selectedThread.projectId}
                     threadId={props.selectedThread.id}
-                    detailRef={props.selectedThreadDetailRef}
-                    workspaceRoot={props.threadCwd}
-                    feed={props.selectedThreadFeed}
-                    pendingHandoff={props.pendingHandoff}
-                    statusLines={statusLines}
-                    footer={
-                      props.missingWorkspace ? (
-                        <MissingWorkspaceCard
-                          thread={props.selectedThread}
-                          workspace={props.missingWorkspace}
-                        />
-                      ) : null
-                    }
-                    worktreeSetup={props.worktreeSetup}
-                    preparingWorktree={
-                      props.creationState?.kind === "preparing" &&
-                      props.creationState.preparingWorktree &&
-                      !props.worktreeSetup
-                    }
-                    queuedMessages={props.queuedMessages}
-                    dispatchingMessageId={props.dispatchingMessageId}
-                    // A native subagent has no composer to edit a pending message in;
-                    // Cancel on the edit banner would discard it.
-                    onEditPendingMessage={
-                      isProviderSubagent || pendingMessageEditBlocked
-                        ? null
-                        : handleEditPendingMessage
-                    }
-                    contentPresentation={props.contentPresentation}
-                    syncing={props.syncing}
-                    threadTitle={props.selectedThread.title}
-                    latestRun={props.activityRun}
-                    activeWorkStartedAt={props.activeWorkStartedAt}
-                    runlessWorkActive={props.runlessWorkActive ?? false}
-                    listRef={listRef}
-                    freeze={freeze}
-                    anchorMessageId={anchorMessageId}
-                    resumePosition={resumePosition}
-                    jumpToMessageId={jumpMessageLoaded ? jumpMessageId : null}
-                    onJumpedToMessage={() => finishThreadMessageJump(selectedThreadKey)}
-                    contentInsetEndAdjustment={combinedContentInsetEndAdjustment}
-                    keyboardOffset={composerKeyboardOffset}
-                    sendingWithKeyboard={sendingWithKeyboard}
-                    fitShortFeedToViewport={questionInFlow && !isKeyboardVisible}
-                    contentBottomInset={
-                      questionInFlow
-                        ? 0
-                        : estimatedOverlayHeight +
-                          (showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : FEED_END_GAP)
-                    }
-                    contentMaxWidth={contentMaxWidth}
-                    historyControls={props.historyControls}
-                    contentSideInsets={deriveContentSideInsets(nativeMetrics)}
-                    layoutVariant={layoutVariant}
-                    usesAutomaticContentInsets={props.usesAutomaticContentInsets}
-                    onHeaderMaterialVisibilityChange={props.onHeaderMaterialVisibilityChange}
-                    onIsAtEndChange={setIsAtEnd}
-                    skills={selectedProviderSkills}
-                    onCiteAssistantText={canCiteAssistantText ? handleCiteAssistantText : undefined}
-                    onAttachPreviewFile={
-                      props.canOperateThread &&
-                      !isProviderSubagent &&
-                      !composerSlotHidden &&
-                      !props.isSavingQueuedEdit &&
-                      props.composerDraftKey !== null
-                        ? props.onAttachPreviewFile
-                        : undefined
-                    }
-                    onUseArtifactTemplate={handleUseArtifactTemplate}
-                  />
+                    onReplyToBubble={canReplyToBubble ? handleReplyToBubble : null}
+                  >
+                    <ThreadFeed
+                      toolCallVisibility={toolCallVisibility}
+                      windowsHost={props.serverConfig?.environment.platform.os === "windows"}
+                      environmentId={props.environmentId}
+                      threadId={props.selectedThread.id}
+                      detailRef={props.selectedThreadDetailRef}
+                      workspaceRoot={props.threadCwd}
+                      feed={props.selectedThreadFeed}
+                      pendingHandoff={props.pendingHandoff}
+                      statusLines={statusLines}
+                      footer={
+                        props.missingWorkspace ? (
+                          <MissingWorkspaceCard
+                            thread={props.selectedThread}
+                            workspace={props.missingWorkspace}
+                          />
+                        ) : null
+                      }
+                      worktreeSetup={props.worktreeSetup}
+                      preparingWorktree={
+                        props.creationState?.kind === "preparing" &&
+                        props.creationState.preparingWorktree &&
+                        !props.worktreeSetup
+                      }
+                      queuedMessages={props.queuedMessages}
+                      dispatchingMessageId={props.dispatchingMessageId}
+                      // A native subagent has no composer to edit a pending message in;
+                      // Cancel on the edit banner would discard it.
+                      onEditPendingMessage={
+                        isProviderSubagent || pendingMessageEditBlocked
+                          ? null
+                          : handleEditPendingMessage
+                      }
+                      contentPresentation={props.contentPresentation}
+                      syncing={props.syncing}
+                      threadTitle={props.selectedThread.title}
+                      latestRun={props.activityRun}
+                      activeWorkStartedAt={props.activeWorkStartedAt}
+                      runlessWorkActive={props.runlessWorkActive ?? false}
+                      listRef={listRef}
+                      freeze={freeze}
+                      anchorMessageId={anchorMessageId}
+                      resumePosition={resumePosition}
+                      jumpToMessageId={jumpMessageLoaded ? jumpMessageId : null}
+                      onJumpedToMessage={() => finishThreadMessageJump(selectedThreadKey)}
+                      onMissedJump={() => finishThreadMessageJump(selectedThreadKey, "missed")}
+                      contentInsetEndAdjustment={combinedContentInsetEndAdjustment}
+                      keyboardOffset={composerKeyboardOffset}
+                      sendingWithKeyboard={sendingWithKeyboard}
+                      fitShortFeedToViewport={questionInFlow && !isKeyboardVisible}
+                      contentBottomInset={
+                        questionInFlow
+                          ? 0
+                          : estimatedOverlayHeight +
+                            (showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : FEED_END_GAP)
+                      }
+                      contentMaxWidth={contentMaxWidth}
+                      historyControls={props.historyControls}
+                      contentSideInsets={deriveContentSideInsets(nativeMetrics)}
+                      layoutVariant={layoutVariant}
+                      usesAutomaticContentInsets={props.usesAutomaticContentInsets}
+                      onHeaderMaterialVisibilityChange={props.onHeaderMaterialVisibilityChange}
+                      onIsAtEndChange={setIsAtEnd}
+                      skills={selectedProviderSkills}
+                      onCiteAssistantText={
+                        canCiteAssistantText ? handleCiteAssistantText : undefined
+                      }
+                      onAttachPreviewFile={
+                        props.canOperateThread &&
+                        !isProviderSubagent &&
+                        !composerSlotHidden &&
+                        !props.isSavingQueuedEdit &&
+                        props.composerDraftKey !== null
+                          ? props.onAttachPreviewFile
+                          : undefined
+                      }
+                      onUseArtifactTemplate={handleUseArtifactTemplate}
+                    />
+                  </PromachosChatScope>
                 </McpServerIconsProvider>
               </ColumnWidth>
             </WorkspaceMutationIdProvider>
           </RenderErrorBoundary>
+          {promachosChat && Platform.OS === "ios" ? (
+            <PromachosScrollEdgeFade
+              edge="top"
+              height={navigationHeaderHeight > 0 ? navigationHeaderHeight + 36 : 0}
+            />
+          ) : null}
         </View>
       ) : (
         <View className="flex-1" />
       )}
+
+      {showContent && promachosChat ? (
+        <PromachosDictationNotice threadKey={selectedThreadKey} top={navigationHeaderHeight + 8} />
+      ) : null}
 
       {showContent ? (
         <ThreadBrowserFloat
@@ -1839,6 +2130,13 @@ function ThreadDetailBody(
               {/* No paddingTop here: the overlay's measured height becomes the
                 list's bottom inset, so any padding above the pill/composer
                 pushes the resting content floor up by the same amount. */}
+              {promachosChat && Platform.OS === "ios" && !questionInFlow && !composerSlotHidden ? (
+                <PromachosScrollEdgeFade
+                  edge="bottom"
+                  height={estimatedOverlayHeight + controlInsets.bottom + 36}
+                  offset={-controlInsets.bottom}
+                />
+              ) : null}
               <View onLayout={handleComposerOverlayLayout} className="w-full">
                 <View className="w-full self-center" style={{ maxWidth: contentMaxWidth }}>
                   <FloatingWorkingControl
@@ -1889,6 +2187,21 @@ function ThreadDetailBody(
                     keyboardShouldPersistTaps="handled"
                     nestedScrollEnabled
                   >
+                    {replyCitation !== null ? (
+                      <Animated.View
+                        className="shrink-0"
+                        entering={FadeInDown.duration(180)}
+                        exiting={FadeOut.duration(120)}
+                      >
+                        <PromachosReplyPill
+                          reply={replyCitation}
+                          onPress={() =>
+                            requestThreadMessageJump(selectedThreadKey, replyCitation.messageId)
+                          }
+                          onDismiss={() => setPromachosReply(selectedThreadKey, null)}
+                        />
+                      </Animated.View>
+                    ) : null}
                     {props.queuedRunEdit !== null ? (
                       <Animated.View
                         className="shrink-0"
@@ -1904,25 +2217,55 @@ function ThreadDetailBody(
                         />
                       </Animated.View>
                     ) : null}
-                    <View
-                      // With the composer closed, the card pads the home indicator itself.
-                      style={
-                        threadHandoffClosesComposer(props.selectedThread.handoff)
-                          ? { paddingBottom: composerBottomInset }
-                          : undefined
-                      }
-                    >
-                      <ThreadHandoffCard thread={props.selectedThread} />
-                    </View>
-                    <UsageLimitRecoveryCard
-                      key={props.selectedThread.latestRun?.runId}
-                      thread={props.selectedThread}
-                      environmentId={props.environmentId}
-                    />
-                    <ChildThreadApprovals
-                      threadRef={props.selectedThreadDetailRef}
-                      maxHeight={pendingUserInputMaxHeight}
-                    />
+                    <PromachosChatContext value={promachosChat}>
+                      <ScopedVariables variables={promachosCardVariables}>
+                        <View
+                          // With the composer closed, the card pads the home indicator itself.
+                          style={
+                            threadHandoffClosesComposer(props.selectedThread.handoff)
+                              ? { paddingBottom: composerBottomInset }
+                              : undefined
+                          }
+                        >
+                          <ThreadHandoffCard thread={props.selectedThread} />
+                        </View>
+                        <UsageLimitRecoveryCard
+                          key={props.selectedThread.latestRun?.runId}
+                          thread={props.selectedThread}
+                          environmentId={props.environmentId}
+                        />
+                        {props.selectedThread.transportRecovery &&
+                        waitsForTransportRetry(props.selectedThread) ? (
+                          <View className="mx-3 mb-2 rounded-xl border border-warning-foreground/25 bg-screen p-3">
+                            <Text
+                              accessibilityRole="alert"
+                              className="text-sm text-warning-foreground"
+                            >
+                              {gt`Waiting to retry the connection. Next retry ${{
+                                time: new Date(
+                                  props.selectedThread.transportRecovery.retryAt,
+                                ).toLocaleString(),
+                              }}. Send a message or press Stop to cancel.`}
+                            </Text>
+                            <RetryStopButton
+                              label={gt`Stop retrying`}
+                              disabled={!props.canOperateThread}
+                              onPress={props.onStopThread}
+                            />
+                          </View>
+                        ) : null}
+                        <ChildThreadApprovals
+                          threadRef={props.selectedThreadDetailRef}
+                          maxHeight={pendingUserInputMaxHeight}
+                        />
+                        <SiteHoldChatCards
+                          environmentId={props.environmentId}
+                          threadId={props.selectedThread.id}
+                          enabled={serverBrowserEnabled}
+                          onOpen={openBrowserPreview}
+                        />
+                      </ScopedVariables>
+                    </PromachosChatContext>
                     <ThreadGuestShareBar
                       threadRef={props.selectedThreadDetailRef}
                       canOperateThread={props.canOperateThread}
@@ -2003,65 +2346,69 @@ function ThreadDetailBody(
                       threadId={props.selectedThread.id}
                     />
                     {props.activePendingApproval || props.activePendingUserInput ? (
-                      <Animated.View
-                        className="shrink-0 gap-3 px-4 pb-3"
-                        style={
-                          activeUserInputRequestId !== null
-                            ? { paddingBottom: composerBottomInset }
-                            : undefined
-                        }
-                        onLayout={
-                          Platform.OS === "ios"
-                            ? (event) => userInputPanelsTop.set(event.nativeEvent.layout.y)
-                            : undefined
-                        }
-                        entering={FadeInDown.duration(220)}
-                        exiting={FadeOut.duration(140)}
-                      >
-                        {props.activePendingApproval ? (
-                          <Animated.ScrollView
-                            key={props.activePendingApproval.requestId}
-                            style={approvalHeightStyle}
-                            keyboardShouldPersistTaps="handled"
-                            nestedScrollEnabled
-                          >
-                            <PendingApprovalCard
-                              canOperateThread={props.canOperateThread}
-                              approval={props.activePendingApproval}
-                              respondingApprovalId={props.respondingApprovalId}
-                              onRespond={props.onRespondToApproval}
-                            />
-                          </Animated.ScrollView>
-                        ) : null}
-                        {props.activePendingUserInput ? (
-                          <PendingUserInputCard
-                            environmentId={props.environmentId}
-                            threadId={props.selectedThread.id}
-                            workspaceRoot={props.threadCwd}
-                            canOperateThread={props.canOperateThread}
-                            pendingUserInput={props.activePendingUserInput}
-                            maxHeight={pendingUserInputMaxHeight}
-                            collapsed={userInputCollapsed}
-                            onToggleCollapsed={handleToggleUserInputCollapsed}
-                            onStopThread={props.onStopThread}
-                            cardProgress={userInputCardProgress}
-                            cardCoverage={userInputCardCoverage}
-                            onLayout={
-                              Platform.OS === "ios"
-                                ? (event) => userInputCardTop.set(event.nativeEvent.layout.y)
+                      <PromachosChatContext value={promachosChat}>
+                        <ScopedVariables variables={promachosCardVariables}>
+                          <Animated.View
+                            className="shrink-0 gap-3 px-4 pb-3"
+                            style={
+                              activeUserInputRequestId !== null
+                                ? { paddingBottom: composerBottomInset }
                                 : undefined
                             }
-                            onInputFocusChange={handleOwnedInputFocusChange}
-                            drafts={props.activePendingUserInputDrafts}
-                            answers={props.activePendingUserInputAnswers}
-                            respondingUserInputId={props.respondingUserInputId}
-                            onSelectOption={props.onSelectUserInputOption}
-                            onChangeCustomAnswer={props.onChangeUserInputCustomAnswer}
-                            onSubmit={props.onSubmitUserInput}
-                            onDismiss={props.onDismissUserInput}
-                          />
-                        ) : null}
-                      </Animated.View>
+                            onLayout={
+                              Platform.OS === "ios"
+                                ? (event) => userInputPanelsTop.set(event.nativeEvent.layout.y)
+                                : undefined
+                            }
+                            entering={FadeInDown.duration(220)}
+                            exiting={FadeOut.duration(140)}
+                          >
+                            {props.activePendingApproval ? (
+                              <Animated.ScrollView
+                                key={props.activePendingApproval.requestId}
+                                style={approvalHeightStyle}
+                                keyboardShouldPersistTaps="handled"
+                                nestedScrollEnabled
+                              >
+                                <PendingApprovalCard
+                                  canOperateThread={props.canOperateThread}
+                                  approval={props.activePendingApproval}
+                                  respondingApprovalId={props.respondingApprovalId}
+                                  onRespond={props.onRespondToApproval}
+                                />
+                              </Animated.ScrollView>
+                            ) : null}
+                            {props.activePendingUserInput ? (
+                              <PendingUserInputCard
+                                environmentId={props.environmentId}
+                                threadId={props.selectedThread.id}
+                                workspaceRoot={props.threadCwd}
+                                canOperateThread={props.canOperateThread}
+                                pendingUserInput={props.activePendingUserInput}
+                                maxHeight={pendingUserInputMaxHeight}
+                                collapsed={userInputCollapsed}
+                                onToggleCollapsed={handleToggleUserInputCollapsed}
+                                onStopThread={props.onStopThread}
+                                cardProgress={userInputCardProgress}
+                                cardCoverage={userInputCardCoverage}
+                                onLayout={
+                                  Platform.OS === "ios"
+                                    ? (event) => userInputCardTop.set(event.nativeEvent.layout.y)
+                                    : undefined
+                                }
+                                onInputFocusChange={handleOwnedInputFocusChange}
+                                drafts={props.activePendingUserInputDrafts}
+                                answers={props.activePendingUserInputAnswers}
+                                respondingUserInputId={props.respondingUserInputId}
+                                onSelectOption={props.onSelectUserInputOption}
+                                onChangeCustomAnswer={props.onChangeUserInputCustomAnswer}
+                                onSubmit={props.onSubmitUserInput}
+                                onDismiss={props.onDismissUserInput}
+                              />
+                            ) : null}
+                          </Animated.View>
+                        </ScopedVariables>
+                      </PromachosChatContext>
                     ) : null}
                   </ComposerPanels>
                 </View>

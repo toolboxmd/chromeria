@@ -25,6 +25,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
+import * as SqlClient from "effect/sql/SqlClient";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
@@ -109,6 +110,7 @@ const makeLaptop = Effect.gen(function* () {
   return {
     links: Context.get(linking, PeerLinks.PeerLinks),
     settings: Context.get(linking, ServerSettings.ServerSettingsService),
+    sql: Context.get(linking, SqlClient.SqlClient),
     relay: Context.get(relay, PeerThreadRelay.PeerThreadRelay),
     /** The status of each answer the relay got, once its headers arrived. */
     answered,
@@ -242,6 +244,11 @@ it.effect("tells a client why a linked environment's thread cannot be read", () 
       yield* b.auth.revokeSession(session);
       expect(yield* reasonOf()).toEqual({ reason: "rejected", label: "Box" });
 
+      // Pairing-code links never expire; session-approved or upstream-issued ones last 30 days.
+      yield* a.sql`UPDATE peer_environment_links SET expires_at = ${(yield* DateTime.now).pipe(
+        DateTime.add({ days: 30 }),
+        DateTime.formatIso,
+      )}`;
       yield* Ref.set(b.bearers, []);
       yield* TestClock.adjust(Duration.days(31));
       expect(yield* reasonOf()).toEqual({ reason: "expired", label: "Box" });
