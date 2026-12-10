@@ -3792,7 +3792,8 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
             dispatchedCommands,
           } = yield* submoduleCleanupFixture();
           // Ignored files inside submodules are invisible to the parent checkout's git status,
-          // so only submoduleRemoval detects them.
+          // so only submoduleRemoval detects them. Also verify parent + submodule unsaved files
+          // are merged into the same wake and fingerprint.
           const subExclude = (yield* command(submodule, [
             "rev-parse",
             "--git-path",
@@ -3805,15 +3806,17 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           ])).stdout.trim();
           yield* fs.writeFileString(subExclude, "note1.txt\n");
           yield* fs.writeFileString(childExclude, "note2.txt\n");
+          yield* fs.writeFileString(`${worktree}/.env`, "parent secret\n");
           yield* fs.writeFileString(`${submodule}/note1.txt`, "draft 1\n");
           yield* fs.writeFileString(`${child}/note2.txt`, "draft 2\n");
 
-          // Sweep 1: age-eligible -> Wake #1 lists unsaved files from both submodules.
+          // Sweep 1: age-eligible -> Wake #1 lists parent + both submodules' unsaved files.
           yield* service.runNow;
           expect(dispatchedCommands).toHaveLength(1);
           const wake1 = dispatchedCommands[0];
           expect(wake1?.type).toBe("message.dispatch");
           if (wake1?.type === "message.dispatch") {
+            expect(wake1.text).toContain(".env");
             expect(wake1.text).toContain("module/note1.txt");
             expect(wake1.text).toContain("module/child/note2.txt");
           }
@@ -3829,20 +3832,63 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
             }),
           ]);
 
-          // Sweep 2 (+24h): continues the wake cycle for submodule-only unsaved files.
+          // Sweep 2 (+24h): continues the wake cycle when parent + submodule files are unchanged.
           yield* TestClock.adjust("24 hours");
           yield* service.runNow;
           expect(dispatchedCommands.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(
             2,
           );
 
-          // Editing the 2nd submodule's file changes the fingerprint and suppresses Wake #3.
+          // Editing the 2nd submodule's file (with parent .env unchanged) changes the fingerprint
+          // and suppresses Wake #3.
           yield* fs.writeFileString(`${child}/note2.txt`, "draft 2 updated\n");
           yield* TestClock.adjust("24 hours");
           yield* service.runNow;
           expect(dispatchedCommands.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(
             2,
           );
+        }),
+      ),
+  );
+
+  it.live(
+    "protects local files in an uninitialized submodule and removes a deinitialized submodule with only regenerable output",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, repo, worktree, submodule, child, command, setThreads } =
+            yield* submoduleCleanupFixture();
+          // Deinitialize nested child and leave only regenerable dist/output inside it.
+          yield* command(submodule, ["submodule", "deinit", "child"]);
+          yield* fs.makeDirectory(`${child}/dist`, { recursive: true });
+          yield* fs.writeFileString(`${child}/dist/output`, "built artifact\n");
+
+          // Also create a second worktree whose submodule has never been initialized.
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          const uninitWorktree = `${worktree}-uninit`;
+          yield* command(repo, ["worktree", "add", "-b", "uninit-sub", uninitWorktree, "main"]);
+          yield* fs.writeFileString(`${uninitWorktree}/module/.env`, "only copy\n");
+
+          setThreads([
+            shell({ branch: "feature", worktreePath: worktree }),
+            shell({
+              id: ThreadId.make("t-uninit"),
+              branch: "uninit-sub",
+              worktreePath: uninitWorktree,
+            }),
+          ]);
+
+          const report = yield* service.runNow;
+          // Worktree with only regenerable dist/output inside deinitialized submodule is removed.
+          expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+            outcome: "removed",
+          });
+          // Worktree with local file inside never-initialized submodule is kept intact.
+          expect(report.entries.find((entry) => entry.path === uninitWorktree)).toMatchObject({
+            outcome: "kept",
+            reason: "Submodule has local files",
+          });
+          expect(yield* fs.readFileString(`${uninitWorktree}/module/.env`)).toBe("only copy\n");
         }),
       ),
   );

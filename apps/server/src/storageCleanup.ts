@@ -1241,11 +1241,11 @@ const make = Effect.gen(function* () {
         }
       }
       const force = stored || paths.length > 0;
-      if (force && rules.worktreeKeepWhen !== "tracked-changes") {
+      if (rules.worktreeKeepWhen !== "tracked-changes") {
         const root = rootForRel;
-        // Git status and foreach omit files inside deinitialized gitlink directories.
+        // Git status and foreach omit files inside uninitialized or deinitialized gitlink directories.
         const populatedPaths = new Set(paths.map(pathKey));
-        const unchecked: string[] = [];
+        const unchecked: Array<{ subRoot: string; target: string }> = [];
         for (const repository of [root, ...paths]) {
           const index = yield* inspect(
             ["-C", repository, "ls-files", "--stage", "-z"],
@@ -1259,31 +1259,52 @@ const make = Effect.gen(function* () {
             if (!inside(root, submodule))
               return { force: false, reason: "submodules could not be inspected" };
             if (!populatedPaths.has(pathKey(submodule)) && (yield* fs.exists(submodule)))
-              unchecked.push(submodule);
+              unchecked.push({ subRoot: submodule, target: submodule });
           }
         }
+        const compiledRegenerable =
+          rules.worktreeKeepWhen === "any-local-files"
+            ? compileRegenerablePatterns(rules.regenerableIgnoredPaths)
+            : null;
         let inspected = unchecked.length;
         const deinitPaths: string[] = [];
         let foundDeinitFile = false;
         while (unchecked.length > 0) {
           if (inspected > 10_000)
             return { force: false, reason: "submodule inspection exceeded the limit" };
-          const target = unchecked.pop()!;
-          if (
-            (yield* fs.realPath(target)) !== path.resolve(target) ||
-            (yield* fs.stat(target)).type !== "Directory"
-          ) {
+          const { subRoot, target } = unchecked.pop()!;
+          const relInSub = path.relative(subRoot, target).split(path.sep).join("/");
+          const isDir =
+            (yield* fs.realPath(target)) === path.resolve(target) &&
+            (yield* fs.stat(target)).type === "Directory";
+          if (!isDir) {
+            if (
+              compiledRegenerable !== null &&
+              relInSub !== "" &&
+              matchesCompiledRegenerablePath(relInSub, compiledRegenerable)
+            ) {
+              continue;
+            }
             foundDeinitFile = true;
             const relFile = path.relative(root, target).split(path.sep).join("/");
             if (relFile) deinitPaths.push(relFile);
             continue;
           }
-          if (path.basename(target) === "node_modules") continue;
+          if (relInSub !== "") {
+            if (
+              compiledRegenerable !== null
+                ? matchesCompiledRegenerablePath(`${relInSub}/`, compiledRegenerable)
+                : path.basename(target) === "node_modules"
+            ) {
+              continue;
+            }
+          }
           const names = yield* fs.readDirectory(target);
           inspected += names.length;
-          for (const name of names) unchecked.push(path.join(target, name));
+          for (const name of names) unchecked.push({ subRoot, target: path.join(target, name) });
         }
         if (foundDeinitFile) {
+          deinitPaths.sort();
           if (firstSubReason === null) firstSubReason = "submodule has local files";
           subDigest.update("deinitialized-submodule\0");
           for (const relFile of deinitPaths) subPaths.push(relFile);
@@ -1308,6 +1329,30 @@ const make = Effect.gen(function* () {
       unsaved: undefined,
     })),
   );
+
+  const mergeWithSubmoduleUnsaved = Effect.fnUntraced(function* (
+    checkoutPath: string,
+    rules: WorktreeCleanupRules,
+    parent: {
+      readonly paths: readonly string[];
+      readonly complete: boolean;
+      readonly statusDigest: string;
+    },
+  ) {
+    const submodules = yield* submoduleRemoval(checkoutPath, rules);
+    if (submodules.unsaved === undefined) return parent;
+    const mergedPaths = Array.from(new Set([...parent.paths, ...submodules.unsaved.paths]));
+    const mergedDigest = NodeCrypto.createHash("sha256")
+      .update(parent.statusDigest)
+      .update("\0")
+      .update(submodules.unsaved.statusDigest)
+      .digest("hex");
+    return {
+      paths: mergedPaths,
+      complete: parent.complete && submodules.unsaved.complete,
+      statusDigest: mergedDigest,
+    };
+  });
 
   const cleanupGit = Effect.fn("StorageCleanup.cleanupGit")(function* (
     cwd: string,
@@ -1550,8 +1595,10 @@ const make = Effect.gen(function* () {
         if (yield* branchChanged(checkoutPath, undefined, mergedHead))
           return { keep: "repository or branch changed", force: false, bytes: null, unsaved: null };
         const localChanges = yield* inspectLocalChanges(checkoutPath, rules, nestedCheckouts);
-        if (localChanges !== null)
-          return { keep: localChanges.reason, force: false, bytes: null, unsaved: localChanges };
+        if (localChanges !== null) {
+          const merged = yield* mergeWithSubmoduleUnsaved(checkoutPath, rules, localChanges);
+          return { keep: localChanges.reason, force: false, bytes: null, unsaved: merged };
+        }
         const unshipped = yield* unshippedReason;
         if (unshipped !== null)
           return { keep: unshipped, force: false, bytes: null, unsaved: null };
@@ -2219,11 +2266,7 @@ const make = Effect.gen(function* () {
               );
               const unsaved =
                 changes !== null
-                  ? {
-                      paths: changes.paths,
-                      complete: changes.complete,
-                      statusDigest: changes.statusDigest,
-                    }
+                  ? yield* mergeWithSubmoduleUnsaved(checkout.worktreePath, settings, changes)
                   : (yield* submoduleRemoval(checkout.worktreePath, settings)).unsaved;
               if (unsaved === undefined) continue;
               if (!unsaved.complete) allComplete = false;
@@ -2258,11 +2301,7 @@ const make = Effect.gen(function* () {
           const changes = yield* inspectLocalChanges(worktreePath, settings);
           const unsaved =
             changes !== null
-              ? {
-                  paths: changes.paths,
-                  complete: changes.complete,
-                  statusDigest: changes.statusDigest,
-                }
+              ? yield* mergeWithSubmoduleUnsaved(worktreePath, settings, changes)
               : (yield* submoduleRemoval(worktreePath, settings)).unsaved;
           if (unsaved === undefined) {
             clearWake(worktreeKey);
@@ -2518,15 +2557,16 @@ const make = Effect.gen(function* () {
         // A full status walks the whole checkout, so only a removable worktree pays for it.
         const changes = yield* inspectLocalChanges(worktreePath, settings);
         if (changes !== null) {
+          const merged = yield* mergeWithSubmoduleUnsaved(worktreePath, settings, changes);
           yield* maybeWakeForUnsaved({
             worktreeKey,
             worktreePath,
             thread,
             deleted,
             checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
-            targets: [{ worktreePath, paths: changes.paths, statusDigest: changes.statusDigest }],
-            paths: changes.paths,
-            complete: changes.complete,
+            targets: [{ worktreePath, paths: merged.paths, statusDigest: merged.statusDigest }],
+            paths: merged.paths,
+            complete: merged.complete,
           });
           return keep(changes.reason);
         }
@@ -2552,6 +2592,7 @@ const make = Effect.gen(function* () {
               return keep("commit changed since check");
             const finalChanges = yield* inspectLocalChanges(worktreePath, settings);
             if (finalChanges !== null) {
+              const merged = yield* mergeWithSubmoduleUnsaved(worktreePath, settings, finalChanges);
               yield* maybeWakeForUnsaved({
                 worktreeKey,
                 worktreePath,
@@ -2561,12 +2602,12 @@ const make = Effect.gen(function* () {
                 targets: [
                   {
                     worktreePath,
-                    paths: finalChanges.paths,
-                    statusDigest: finalChanges.statusDigest,
+                    paths: merged.paths,
+                    statusDigest: merged.statusDigest,
                   },
                 ],
-                paths: finalChanges.paths,
-                complete: finalChanges.complete,
+                paths: merged.paths,
+                complete: merged.complete,
               });
               return keep(finalChanges.reason);
             }
