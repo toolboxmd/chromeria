@@ -170,14 +170,17 @@ export function PromachosVoiceCallOverlay({
     controller.getSnapshot,
   );
   const dragCleanupRef = useRef<(() => void) | null>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- removes active window pointer drag listeners if the call bar unmounts mid-drag
-  useEffect(
-    () => () => {
-      dragCleanupRef.current?.();
-    },
-    [],
-  );
   const active = call.phase !== "idle" && call.phase !== "ended";
+  const dragSessionKey = active && !call.expanded ? (call.callId ?? "starting") : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- removes active window pointer drag listeners when the floating handle hides, the call changes, or the overlay unmounts
+  useEffect(() => {
+    if (dragSessionKey === null) {
+      dragCleanupRef.current?.();
+    }
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, [dragSessionKey]);
 
   // Surface post-connect fatal errors (e.g. WS 1006 close, fatal server error frame) visibly
   // even after the controller returns to `idle`.
@@ -571,6 +574,7 @@ export function PromachosVoiceCallOverlay({
             dragCleanupRef.current?.();
             const startY = event.clientY;
             const pointerId = event.pointerId;
+            const dragCallId = call.callId;
             const target = event.currentTarget;
             try {
               target.setPointerCapture?.(pointerId);
@@ -592,8 +596,20 @@ export function PromachosVoiceCallOverlay({
                 // ignore release errors
               }
             };
+            const isSameActiveCall = () => {
+              const current = controller.getSnapshot();
+              return (
+                current.phase !== "idle" &&
+                current.phase !== "ended" &&
+                current.callId === dragCallId
+              );
+            };
             const onMove = (moveEvent: PointerEvent) => {
               if (moveEvent.pointerId !== pointerId) return;
+              if (!isSameActiveCall()) {
+                cleanup();
+                return;
+              }
               if (moveEvent.clientY - startY >= 24) {
                 cleanup();
                 controller.setExpanded(true);
@@ -601,7 +617,7 @@ export function PromachosVoiceCallOverlay({
             };
             const onEnd = (endEvent: PointerEvent) => {
               if (endEvent.pointerId !== pointerId) return;
-              if (endEvent.clientY - startY >= 24) {
+              if (isSameActiveCall() && endEvent.clientY - startY >= 24) {
                 controller.setExpanded(true);
               }
               cleanup();

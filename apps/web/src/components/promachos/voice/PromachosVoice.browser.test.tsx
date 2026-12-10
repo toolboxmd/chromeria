@@ -1110,4 +1110,88 @@ describe("Promachos real-time voice call UI", () => {
     expect(controller.getSnapshot().expanded).toBe(false);
     controller.hangup();
   });
+
+  it("cleans up drag-handle window listeners when a call closes remotely while the overlay stays mounted and a new call redials", async () => {
+    setupMocks();
+    const sockets = [createFakeSocket(), createFakeSocket()];
+    let sockIdx = 0;
+    const audios = [createFakeAudio(), createFakeAudio()];
+    let audioIdx = 0;
+    let callIdx = 0;
+
+    const startRpc = vi.fn().mockImplementation(async () => ({
+      callId: PromachosVoiceCallId.make(`call-remote-close-${++callIdx}`),
+      threadId: THREAD_ID,
+      wsPath: "/ws/promachos-voice",
+      token: `tok-remote-${callIdx}`,
+      expiresAt: "2026-12-10T06:00:00.000Z",
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+    }));
+
+    const controller = new PromachosVoiceController({
+      startRpc,
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-remote",
+      createSocket: () => sockets[sockIdx++]!.socket,
+      startAudio: async () => audios[audioIdx++]!.session,
+    });
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+
+    await using screen = await render(
+      <div className="relative h-[640px] w-[720px]">
+        <PromachosVoiceCallOverlay
+          currentEnvironmentId={ENV_ID}
+          currentThreadId={THREAD_ID}
+          controller={controller}
+        />
+      </div>,
+    );
+
+    const handle = screen.getByRole("button", { name: "Expand voice call view" });
+    await expect.element(handle).toBeVisible();
+    const handleEl = handle.element();
+    const rect = handleEl.getBoundingClientRect();
+
+    // Start dragging the handle, then deliver remote socket close (1000) while overlay stays mounted.
+    handleEl.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        pointerId: 21,
+        button: 0,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2,
+      }),
+    );
+    sockets[0]!.socket.onclose?.({ code: 1000, reason: "Remote hangup" } as CloseEvent);
+    await expect.element(handle).not.toBeInTheDocument();
+
+    // Redial a new call on the still-mounted overlay, then move/release the old held pointer.
+    await controller.startCall({ environmentId: ENV_ID, threadId: THREAD_ID });
+    await expect
+      .element(screen.getByRole("button", { name: "Expand voice call view" }))
+      .toBeVisible();
+
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        pointerId: 21,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2 + 40,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        pointerId: 21,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2 + 40,
+      }),
+    );
+    expect(controller.getSnapshot().expanded).toBe(false);
+    controller.hangup();
+  });
 });
