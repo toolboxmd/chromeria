@@ -4202,9 +4202,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     payload: { ...item, status: "cancelled" as const, completedAt: now, updatedAt: now },
   });
 
-  // Fork: a restart cut the run before the provider read a wake it had accepted. The local
-  // standalone results that wake still owes (not read, not replaced) become fresh results, and
-  // the mailbox plans them as it plans any result. Run group and linked-environment results stay.
+  // Fork: a restart cut or a turn end came before the provider read a wake it had accepted.
+  // The local standalone results that wake still owes (not read, not replaced) become fresh
+  // results, and the mailbox plans them as it plans any result. Run group and
+  // linked-environment results stay.
   const returnUnreadWakeResults = Effect.fn("Orchestrator.returnUnreadWakeResults")(function* (
     threadId: ThreadId,
     messageId: MessageId,
