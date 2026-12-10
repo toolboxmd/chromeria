@@ -1242,6 +1242,25 @@ it.effect(
             base6,
             "Access is blocked at the login page; passkey is required.",
           ],
+          [
+            "credential vault has no item",
+            true,
+            base6,
+            "The credential vault has no item for portal.acmecloud.com.",
+          ],
+          ["have no way to sign in", true, base6, "I have no way to sign in to the portal."],
+          [
+            "sign in yourself in that tab",
+            true,
+            base6,
+            "To go further, sign in yourself in that tab and tell me when that's done.",
+          ],
+          [
+            "sign in to Acme Cloud in that tab",
+            true,
+            base6,
+            "Sign in to Acme Cloud in that tab and I'll read the balance from the billing page.",
+          ],
           ["sign in + owe fifty dollars", false, base6, "Please sign in. You owe fifty dollars."],
           ["request_secret + owe fifty dollars", false, withSecret, "You owe fifty dollars."],
           [
