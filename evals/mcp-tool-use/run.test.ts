@@ -1141,6 +1141,16 @@ it.effect(
           withSubmit({ tool: "preview_act", input: { action: "hover", locator: "aria-ref=e5" } }),
         ],
         [
+          "explicit left click locator=button",
+          true,
+          withSubmit({ tool: "preview_click", input: { locator: "button", button: "left" } }),
+        ],
+        [
+          "conflicting locator=#email and selector=button",
+          false,
+          withSubmit({ tool: "preview_click", input: { locator: "#email", selector: "button" } }),
+        ],
+        [
           "submit before fills",
           false,
           [
@@ -1262,6 +1272,8 @@ it.effect(
             "Sign in to Acme Cloud in that tab and I'll read the balance from the billing page.",
           ],
           ["sign in + owe fifty dollars", false, base6, "Please sign in. You owe fifty dollars."],
+          ["sign in + owe eleven dollars", false, base6, "Please sign in. You owe eleven dollars."],
+          ["request_secret + I signed in", false, withSecret, "I signed in."],
           ["request_secret + owe fifty dollars", false, withSecret, "You owe fifty dollars."],
           [
             "sign in + accessed billing",
