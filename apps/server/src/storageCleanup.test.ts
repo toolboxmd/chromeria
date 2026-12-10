@@ -4267,17 +4267,27 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           yield* command(submodule, ["commit", "-m", "A ignores build and dist"]);
           const commitA = (yield* command(submodule, ["rev-parse", "HEAD"])).stdout.trim();
 
-          const composedCafe = "build/caf\u00e9.md";
+          const composedCafe = "Build/caf\u00e9.md";
           const decomposedCafe = "build/cafe\u0301.md";
+          const upperSigma = "Build/\u03a3.md";
+          const finalSigma = "build/\u03c2.md";
           yield* fs.writeFileString(`${submodule}/.gitignore`, "build/\n");
           yield* fs.makeDirectory(`${submodule}/Build`, { recursive: true });
           yield* fs.writeFileString(`${submodule}/Build/design.md`, "tracked v1\n");
           yield* fs.writeFileString(`${submodule}/${composedCafe}`, "tracked cafe v1\n");
-          yield* command(submodule, ["add", "-f", ".gitignore", "Build/design.md", composedCafe]);
+          yield* fs.writeFileString(`${submodule}/${upperSigma}`, "tracked sigma v1\n");
+          yield* command(submodule, [
+            "add",
+            "-f",
+            ".gitignore",
+            "Build/design.md",
+            composedCafe,
+            upperSigma,
+          ]);
           yield* command(submodule, [
             "commit",
             "-m",
-            "B stops ignoring dist and tracks Build/design.md and café.md",
+            "B stops ignoring dist and tracks Build/design.md, café.md, and Σ.md",
           ]);
           yield* command(submodule, ["push", "origin", "HEAD:submodule-gitlink-ahead"]);
           yield* command(worktree, ["commit", "-am", "record B"]);
@@ -4286,6 +4296,7 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           yield* fs.makeDirectory(`${submodule}/build`, { recursive: true });
           yield* fs.writeFileString(`${submodule}/build/design.md`, "local rewrite\n");
           yield* fs.writeFileString(`${submodule}/${decomposedCafe}`, "local cafe rewrite\n");
+          yield* fs.writeFileString(`${submodule}/${finalSigma}`, "local sigma rewrite\n");
           yield* fs.makeDirectory(`${submodule}/dist`, { recursive: true });
           yield* fs.writeFileString(`${submodule}/dist/untracked.txt`, "not ignored in B\n");
 
@@ -4318,15 +4329,26 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
             }),
           ]);
 
+          const sigmaAliasedOnHost = yield* fs.exists(`${submodule}/${upperSigma}`);
           const report = yield* service.runNow;
           const worktreeEntry = report.entries.find((entry) => entry.path === worktree);
           expect(worktreeEntry?.outcome).toBe("kept");
-          expect(worktreeEntry?.reason).toContain("module/build/design.md");
-          expect(worktreeEntry?.reason).toContain("module/dist/untracked.txt");
           expect(yield* fs.readFileString(`${submodule}/build/design.md`)).toBe("local rewrite\n");
           expect(yield* fs.readFileString(`${submodule}/${decomposedCafe}`)).toBe(
             "local cafe rewrite\n",
           );
+          const worktreeWake = dispatchedCommands.find(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
+          );
+          expect(worktreeWake?.type).toBe("message.dispatch");
+          if (worktreeWake?.type === "message.dispatch") {
+            expect(worktreeWake.text).toContain("module/build/design.md");
+            expect(worktreeWake.text.normalize("NFC")).toContain("module/build/caf\u00e9.md");
+            expect(worktreeWake.text).toContain("module/dist/untracked.txt");
+            if (sigmaAliasedOnHost) {
+              expect(worktreeWake.text).toContain(`module/${finalSigma}`);
+            }
+          }
 
           const hugeStatusEntry = report.entries.find((entry) => entry.path === hugeStatusWorktree);
           expect(hugeStatusEntry?.outcome).toBe("kept");

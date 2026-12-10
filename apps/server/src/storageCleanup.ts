@@ -1310,14 +1310,17 @@ const make = Effect.gen(function* () {
             interface StoredSubmoduleIgnoreContext {
               readonly trackedFiles: ReadonlySet<string>;
               readonly trackedDirPrefixes: ReadonlySet<string>;
+              readonly trackedFileInodes: ReadonlySet<string>;
+              readonly trackedDirInodes: ReadonlySet<string>;
               readonly workTree: string;
             }
             const ignoreContexts = new Map<string, StoredSubmoduleIgnoreContext | null>();
             const loadIgnoreContext = Effect.fnUntraced(function* (
               storedGitDir: string,
               gitlinkSha: string,
+              subRoot: string,
             ) {
-              const cacheKey = `${storedGitDir}\0${gitlinkSha}`;
+              const cacheKey = `${storedGitDir}\0${gitlinkSha}\0${subRoot}`;
               const cached = ignoreContexts.get(cacheKey);
               if (cached !== undefined) return cached;
               if (!/^[0-9a-f]{40,64}$/i.test(gitlinkSha)) {
@@ -1345,6 +1348,8 @@ const make = Effect.gen(function* () {
               }
               const trackedFiles = new Set<string>();
               const trackedDirPrefixes = new Set<string>();
+              const trackedRawFiles: string[] = [];
+              const trackedRawDirs = new Set<string>();
               const gitignorePaths: string[] = [];
               for (const line of tree.stdout.split("\0")) {
                 if (line === "") continue;
@@ -1355,12 +1360,18 @@ const make = Effect.gen(function* () {
                 }
                 const mode = line.slice(0, line.indexOf(" "));
                 const raw = line.slice(tab + 1);
+                trackedRawFiles.push(raw);
                 const normalizedRaw = raw.normalize("NFC").toLowerCase();
                 trackedFiles.add(normalizedRaw);
                 let slash = normalizedRaw.indexOf("/");
                 while (slash !== -1) {
                   trackedDirPrefixes.add(normalizedRaw.slice(0, slash));
                   slash = normalizedRaw.indexOf("/", slash + 1);
+                }
+                let rawSlash = raw.indexOf("/");
+                while (rawSlash !== -1) {
+                  trackedRawDirs.add(raw.slice(0, rawSlash));
+                  rawSlash = raw.indexOf("/", rawSlash + 1);
                 }
                 if (raw === ".gitignore" || raw.endsWith("/.gitignore")) {
                   // Never materialize a symlink .gitignore target as literal ignore rules.
@@ -1370,6 +1381,44 @@ const make = Effect.gen(function* () {
                   }
                   gitignorePaths.push(raw);
                 }
+              }
+              // Resolve on-disk inodes for tracked directories and files so filesystem-level
+              // aliases (case-folding, APFS NFC/NFD, Greek Σ/ς, etc.) always match tracked paths.
+              const trackedDirInodes = new Set<string>();
+              const existingTrackedDirs = new Set<string>();
+              const trackedFileInodes = new Set<string>();
+              const inodeScanOk = yield* Effect.tryPromise({
+                try: async () => {
+                  for (const dir of trackedRawDirs) {
+                    try {
+                      const st = await NodeFSP.lstat(path.join(subRoot, dir));
+                      existingTrackedDirs.add(dir);
+                      trackedDirInodes.add(`${st.dev}:${st.ino}`);
+                    } catch (error) {
+                      const code = (error as NodeJS.ErrnoException).code;
+                      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+                    }
+                  }
+                  for (const file of trackedRawFiles) {
+                    const lastSlash = file.lastIndexOf("/");
+                    if (lastSlash !== -1 && !existingTrackedDirs.has(file.slice(0, lastSlash))) {
+                      continue;
+                    }
+                    try {
+                      const st = await NodeFSP.lstat(path.join(subRoot, file));
+                      trackedFileInodes.add(`${st.dev}:${st.ino}`);
+                    } catch (error) {
+                      const code = (error as NodeJS.ErrnoException).code;
+                      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+                    }
+                  }
+                  return true;
+                },
+                catch: () => false,
+              }).pipe(Effect.orElseSucceed(() => false));
+              if (!inodeScanOk) {
+                ignoreContexts.set(cacheKey, null);
+                return null;
               }
               // Materialize only the gitlink commit's regular .gitignore files in a temp worktree
               // so Git evaluates .gitignore > info/exclude > global excludes in exact native
@@ -1408,6 +1457,8 @@ const make = Effect.gen(function* () {
               const ctx: StoredSubmoduleIgnoreContext = {
                 trackedFiles,
                 trackedDirPrefixes,
+                trackedFileInodes,
+                trackedDirInodes,
                 workTree: tempWorkTree,
               };
               ignoreContexts.set(cacheKey, ctx);
@@ -1416,14 +1467,29 @@ const make = Effect.gen(function* () {
             const isIgnoredInStoredSubmodule = Effect.fnUntraced(function* (
               storedGitDir: string | null,
               gitlinkSha: string,
+              subRoot: string,
+              target: string,
               relInSub: string,
             ) {
               if (storedGitDir === null) return false;
-              const ctx = yield* loadIgnoreContext(storedGitDir, gitlinkSha);
+              const ctx = yield* loadIgnoreContext(storedGitDir, gitlinkSha, subRoot);
               if (ctx === null) return false;
               const cleanRel = relInSub.replace(/\/+$/, "").normalize("NFC").toLowerCase();
               if (ctx.trackedFiles.has(cleanRel)) return false;
               if (relInSub.endsWith("/") && ctx.trackedDirPrefixes.has(cleanRel)) return false;
+              const targetInode = yield* Effect.tryPromise({
+                try: async () => {
+                  const st = await NodeFSP.lstat(target);
+                  return `${st.dev}:${st.ino}`;
+                },
+                catch: () => null,
+              }).pipe(Effect.orElseSucceed(() => null));
+              if (targetInode === null) return false;
+              if (relInSub.endsWith("/")) {
+                if (ctx.trackedDirInodes.has(targetInode)) return false;
+              } else if (ctx.trackedFileInodes.has(targetInode)) {
+                return false;
+              }
               const check = yield* git
                 .execute({
                   operation: "StorageCleanup.submoduleCheckIgnore",
@@ -1456,7 +1522,13 @@ const make = Effect.gen(function* () {
                   compiledRegenerable !== null &&
                   relInSub !== "" &&
                   matchesCompiledRegenerablePath(relFromRoot, compiledRegenerable) &&
-                  (yield* isIgnoredInStoredSubmodule(storedGitDir, gitlinkSha, relInSub))
+                  (yield* isIgnoredInStoredSubmodule(
+                    storedGitDir,
+                    gitlinkSha,
+                    subRoot,
+                    target,
+                    relInSub,
+                  ))
                 ) {
                   continue;
                 }
@@ -1468,7 +1540,13 @@ const make = Effect.gen(function* () {
                 if (
                   compiledRegenerable !== null
                     ? matchesCompiledRegenerablePath(`${relFromRoot}/`, compiledRegenerable) &&
-                      (yield* isIgnoredInStoredSubmodule(storedGitDir, gitlinkSha, `${relInSub}/`))
+                      (yield* isIgnoredInStoredSubmodule(
+                        storedGitDir,
+                        gitlinkSha,
+                        subRoot,
+                        target,
+                        `${relInSub}/`,
+                      ))
                     : path.basename(target) === "node_modules"
                 ) {
                   continue;
