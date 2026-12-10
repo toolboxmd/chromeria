@@ -1,3 +1,4 @@
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
 import { createRuntimeCommand } from "@t3tools/client-runtime/state/runtime";
 import * as Effect from "effect/Effect";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
@@ -128,3 +129,9 @@ export const usageLimitsShowUsedAtom = Atom.make((get): boolean | null => {
   if (!AsyncResult.isSuccess(preferences) || preferences.waiting) return null;
   return preferences.value.usageLimitsShowUsed === true;
 });
+
+export const mobileThreadSortOrderAtom = Atom.make(
+  (get) =>
+    AsyncResult.getOrElse(get(mobilePreferencesAtom), () => null)?.threadSortOrder ??
+    DEFAULT_CLIENT_SETTINGS.sidebarThreadSortOrder,
+);
