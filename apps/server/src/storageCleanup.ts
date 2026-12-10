@@ -1982,7 +1982,16 @@ const make = Effect.gen(function* () {
         const force =
           submodules.force || (yield* nestedGitlinksOnly(checkoutPath, nestedCheckouts));
         if (phase === "remove" && rules.worktreeKeepWhen === "tracked-changes" && !force)
-          yield* cleanupGit(checkoutPath, ["clean", "-ffdx"], "git clean");
+          yield* cleanupGit(
+            checkoutPath,
+            [
+              `--git-dir=${path.join(checkoutPath, ".git")}`,
+              `--work-tree=${checkoutPath}`,
+              "clean",
+              "-ffdx",
+            ],
+            "git clean",
+          );
         const finalLocalChanges =
           force || rules.worktreeKeepWhen === "any-local-files"
             ? yield* inspectLocalChanges(checkoutPath, rules, nestedCheckouts)
@@ -3090,7 +3099,16 @@ const make = Effect.gen(function* () {
             const repository = yield* worktreeRepository(worktreePath);
             // Forced removal already discards local files; do not widen its final-check window.
             if (settings.worktreeKeepWhen === "tracked-changes" && !submodules.force)
-              yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
+              yield* cleanupGit(
+                worktreePath,
+                [
+                  `--git-dir=${path.join(worktreePath, ".git")}`,
+                  `--work-tree=${worktreePath}`,
+                  "clean",
+                  "-ffdx",
+                ],
+                "git clean",
+              );
             const adminDir = yield* worktreeAdminDir(worktreePath);
             const beforeDeleteResult: {
               reason: string | null;

@@ -4690,15 +4690,23 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
             const decoy = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
               prefix: "cleanup-decoy-",
             });
-            const { service, fs, repo, worktree, command, setThreads, dispatchedCommands } =
-              yield* cleanupFixture({
-                ...DEFAULT_SERVER_SETTINGS.storageCleanup,
-                worktreeKeepWhen: "any-local-files",
-                worktreeOnMerge: true,
-                worktreeOnDelete: true,
-                worktreeAfterDays: 1,
-                worktreeSettledAfterDays: null,
-              });
+            const {
+              service,
+              fs,
+              repo,
+              worktree,
+              command,
+              setSettings,
+              setThreads,
+              dispatchedCommands,
+            } = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeKeepWhen: "any-local-files",
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeAfterDays: 1,
+              worktreeSettledAfterDays: null,
+            });
             yield* fs.writeFileString(`${repo}/.git/info/exclude`, ".env\n");
             yield* fs.writeFileString(`${worktree}/.env`, "CORE_WORKTREE_SECRET=1\n");
             yield* command(repo, ["merge", "--ff-only", "feature"]);
@@ -4723,6 +4731,22 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
               (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
             );
             expect(wake?.type).toBe("message.dispatch");
+
+            // Also verify tracked-changes mode binds git clean to the worktree and never wipes decoy.
+            yield* fs.writeFileString(`${decoy}/unrelated.txt`, "keep me\n");
+            setSettings({
+              storageCleanup: {
+                ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+                worktreeKeepWhen: "tracked-changes",
+                worktreeOnMerge: true,
+                worktreeOnDelete: true,
+                worktreeAfterDays: 1,
+                worktreeSettledAfterDays: null,
+              },
+            });
+            const cleaned = yield* service.runNow;
+            expect(cleaned.entries.find((e) => e.path === worktree)?.outcome).toBe("removed");
+            expect(yield* fs.readFileString(`${decoy}/unrelated.txt`)).toBe("keep me\n");
           }),
         );
 
