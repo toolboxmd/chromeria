@@ -3852,22 +3852,69 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
   );
 
   it.live(
-    "protects local files in an uninitialized submodule and removes a deinitialized submodule with only regenerable output",
+    "protects local files in uninitialized gitlinks (with or without .gitmodules), names them in the report, wakes past deep node_modules, and removes deinitialized regenerable output",
     () =>
       runCleanupTest(
         Effect.gen(function* () {
-          const { service, fs, repo, worktree, submodule, child, command, setThreads } =
-            yield* submoduleCleanupFixture();
+          const {
+            service,
+            fs,
+            repo,
+            worktree,
+            submodule,
+            child,
+            command,
+            setThreads,
+            dispatchedCommands,
+          } = yield* submoduleCleanupFixture();
           // Deinitialize nested child and leave only regenerable dist/output inside it.
           yield* command(submodule, ["submodule", "deinit", "child"]);
           yield* fs.makeDirectory(`${child}/dist`, { recursive: true });
           yield* fs.writeFileString(`${child}/dist/output`, "built artifact\n");
 
-          // Also create a second worktree whose submodule has never been initialized.
+          // Create a second worktree whose submodule has never been initialized (with .gitmodules).
           yield* command(repo, ["merge", "--ff-only", "feature"]);
           const uninitWorktree = `${worktree}-uninit`;
           yield* command(repo, ["worktree", "add", "-b", "uninit-sub", uninitWorktree, "main"]);
           yield* fs.writeFileString(`${uninitWorktree}/module/.env`, "only copy\n");
+
+          // Create a third worktree with a gitlink in the index but NO .gitmodules and NO .git/modules.
+          const orphanGitlinkWorktree = `${worktree}-gitlink`;
+          yield* command(repo, [
+            "worktree",
+            "add",
+            "-b",
+            "orphan-gitlink",
+            orphanGitlinkWorktree,
+            "main",
+          ]);
+          yield* command(orphanGitlinkWorktree, ["rm", ".gitmodules"]);
+          yield* command(orphanGitlinkWorktree, ["commit", "-m", "drop gitmodules"]);
+          yield* command(repo, ["merge", "--ff-only", "orphan-gitlink"]);
+          yield* fs.writeFileString(`${orphanGitlinkWorktree}/module/.env`, "gitlink secret\n");
+
+          // Create a fourth worktree with a tracked edit in an initialized submodule plus a 17-level
+          // ignored node_modules tree inside that submodule; wake must still fire (not incomplete).
+          const deepSubWorktree = `${worktree}-deep-sub`;
+          yield* command(repo, ["worktree", "add", "-b", "deep-sub", deepSubWorktree, "feature"]);
+          yield* command(deepSubWorktree, [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "module",
+          ]);
+          const deepExclude = (yield* command(`${deepSubWorktree}/module`, [
+            "rev-parse",
+            "--git-path",
+            "info/exclude",
+          ])).stdout.trim();
+          yield* fs.writeFileString(deepExclude, "node_modules/\n");
+          const deepDir = `${deepSubWorktree}/module/node_modules/${Array.from({ length: 17 }, (_, i) => `d${i}`).join("/")}`;
+          yield* fs.makeDirectory(deepDir, { recursive: true });
+          yield* fs.writeFileString(`${deepDir}/pkg.json`, "{}\n");
+          yield* fs.writeFileString(`${deepSubWorktree}/module/tracked.txt`, "edited source\n");
 
           setThreads([
             shell({ branch: "feature", worktreePath: worktree }),
@@ -3876,6 +3923,16 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
               branch: "uninit-sub",
               worktreePath: uninitWorktree,
             }),
+            shell({
+              id: ThreadId.make("t-gitlink"),
+              branch: "orphan-gitlink",
+              worktreePath: orphanGitlinkWorktree,
+            }),
+            shell({
+              id: ThreadId.make("t-deep-sub"),
+              branch: "deep-sub",
+              worktreePath: deepSubWorktree,
+            }),
           ]);
 
           const report = yield* service.runNow;
@@ -3883,12 +3940,30 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
             outcome: "removed",
           });
-          // Worktree with local file inside never-initialized submodule is kept intact.
+          // Worktree with local file inside never-initialized submodule is kept and names the path.
           expect(report.entries.find((entry) => entry.path === uninitWorktree)).toMatchObject({
             outcome: "kept",
-            reason: "Submodule has local files",
+            reason: "Submodule has local files (module/.env)",
           });
           expect(yield* fs.readFileString(`${uninitWorktree}/module/.env`)).toBe("only copy\n");
+          // Worktree with gitlink but no .gitmodules is also kept and names the path.
+          expect(
+            report.entries.find((entry) => entry.path === orphanGitlinkWorktree),
+          ).toMatchObject({
+            outcome: "kept",
+            reason: "Submodule has local files (module/.env)",
+          });
+          expect(yield* fs.readFileString(`${orphanGitlinkWorktree}/module/.env`)).toBe(
+            "gitlink secret\n",
+          );
+          // Deep ignored node_modules inside edited submodule does not suppress the wake.
+          const deepWake = dispatchedCommands.find(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "t-deep-sub",
+          );
+          expect(deepWake?.type).toBe("message.dispatch");
+          if (deepWake?.type === "message.dispatch") {
+            expect(deepWake.text).toContain("module/tracked.txt");
+          }
         }),
       ),
   );

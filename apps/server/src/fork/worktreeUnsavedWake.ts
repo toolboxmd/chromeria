@@ -20,6 +20,10 @@ import * as Schema from "effect/Schema";
 
 import type * as EventSink from "../orchestration-v2/EventSink.ts";
 import type * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import {
+  compileRegenerablePatterns,
+  matchesCompiledRegenerablePath,
+} from "./regenerableIgnoredPaths.ts";
 
 const UNSAVED_WAKE_INTERVAL_MS = 86_400_000;
 const UNSAVED_WAKE_MAX_ATTEMPTS = 3;
@@ -128,7 +132,9 @@ export interface FingerprintEntry {
 
 const computeUnsavedFilesFingerprint = Effect.fn("WorktreeUnsavedWake.fingerprint")(function* (
   targets: ReadonlyArray<FingerprintEntry>,
+  extraRegenerablePatterns?: ReadonlyArray<string>,
 ) {
+  const compiledRegenerable = compileRegenerablePatterns(extraRegenerablePatterns);
   const hash = NodeCrypto.createHash("sha256");
   let count = 0;
   let complete = true;
@@ -139,7 +145,6 @@ const computeUnsavedFilesFingerprint = Effect.fn("WorktreeUnsavedWake.fingerprin
       complete = false;
       return;
     }
-    count++;
     const normalizedRel = rel.replace(/\/+$/, "");
     const fullPath = `${root}/${normalizedRel}`;
     let stat: Awaited<ReturnType<typeof NodeFSP.lstat>>;
@@ -148,6 +153,7 @@ const computeUnsavedFilesFingerprint = Effect.fn("WorktreeUnsavedWake.fingerprin
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT") {
+        count++;
         hash.update(`missing\0${normalizedRel}\n`);
         return;
       }
@@ -155,10 +161,15 @@ const computeUnsavedFilesFingerprint = Effect.fn("WorktreeUnsavedWake.fingerprin
       return;
     }
     if (stat.isSymbolicLink()) {
+      count++;
       hash.update(`symlink\0${normalizedRel}\0${stat.mtimeMs}\n`);
       return;
     }
     if (stat.isDirectory()) {
+      if (depth > 0 && matchesCompiledRegenerablePath(`${normalizedRel}/`, compiledRegenerable)) {
+        return;
+      }
+      count++;
       hash.update(`dir\0${normalizedRel}\n`);
       let names: string[];
       try {
@@ -173,6 +184,7 @@ const computeUnsavedFilesFingerprint = Effect.fn("WorktreeUnsavedWake.fingerprin
       }
       return;
     }
+    count++;
     hash.update(`file\0${normalizedRel}\0${stat.size}\0${stat.mtimeMs}\n`);
   };
 
@@ -208,6 +220,7 @@ export interface HandleUnsavedWorktreeWakeInput {
   readonly threadId: ThreadId;
   readonly paths: ReadonlyArray<string>;
   readonly targets: ReadonlyArray<FingerprintEntry>;
+  readonly regenerableIgnoredPaths?: ReadonlyArray<string>;
   readonly now: DateTime.Utc;
   readonly verifyIdleForDispatch: Effect.Effect<Pick<
     OrchestrationV2ThreadShell,
@@ -237,13 +250,14 @@ export const handleUnsavedWorktreeWake = Effect.fn("WorktreeUnsavedWake.handle")
     threadId,
     paths,
     targets,
+    regenerableIgnoredPaths,
     now,
     verifyIdleForDispatch,
     engine,
     eventSink,
     ids,
   } = input;
-  const fp = yield* computeUnsavedFilesFingerprint(targets);
+  const fp = yield* computeUnsavedFilesFingerprint(targets, regenerableIgnoredPaths);
   if (!fp.complete) {
     return { outcome: "incomplete", dirty: false };
   }

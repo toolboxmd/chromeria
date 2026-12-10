@@ -1153,7 +1153,7 @@ const make = Effect.gen(function* () {
   });
 
   const submoduleRemoval = Effect.fn("StorageCleanup.submoduleRemoval")(
-    function* (cwd: string, rules: WorktreeCleanupRules) {
+    function* (cwd: string, rules: WorktreeCleanupRules, nestedCheckouts?: ReadonlySet<string>) {
       const inspect = (args: string[], maxOutputBytes = 64 * 1024) =>
         git.execute({
           operation: "StorageCleanup.submodules",
@@ -1166,61 +1166,65 @@ const make = Effect.gen(function* () {
         return { force: false, reason: "submodule inspection exceeded the limit" };
       const modules = path.join(admin.stdout.replace(/\n$/, ""), "modules");
       const stored = yield* fs.exists(modules);
-      if (!stored && !(yield* fs.exists(path.join(cwd, ".gitmodules"))))
-        return { force: false, reason: null };
-      const populated = yield* inspect([
-        "submodule",
-        "foreach",
-        "--recursive",
-        "--quiet",
-        'printf "%s\\0" "$toplevel/$sm_path"',
-      ]);
-      if (populated.stdoutTruncated || populated.stderrTruncated)
-        return { force: false, reason: "submodule inspection exceeded the limit" };
-      const paths = populated.stdout.split("\0").filter(Boolean);
-      const pending = [modules];
-      for (const submodule of paths) {
-        const directory = yield* inspect(["-C", submodule, "rev-parse", "--absolute-git-dir"]);
-        if (directory.stdoutTruncated || directory.stderrTruncated)
+      const hasGitmodules = yield* fs.exists(path.join(cwd, ".gitmodules"));
+      let paths: string[] = [];
+      if (stored || hasGitmodules) {
+        const populated = yield* inspect([
+          "submodule",
+          "foreach",
+          "--recursive",
+          "--quiet",
+          'printf "%s\\0" "$toplevel/$sm_path"',
+        ]);
+        if (populated.stdoutTruncated || populated.stderrTruncated)
           return { force: false, reason: "submodule inspection exceeded the limit" };
-        pending.push(directory.stdout.replace(/\n$/, ""));
-      }
-      const visited = new Set<string>();
-      while (pending.length > 0) {
-        const directory = pending.pop()!;
-        if (!(yield* fs.exists(directory))) continue;
-        const canonical = yield* fs.realPath(directory);
-        if (visited.has(canonical)) continue;
-        visited.add(canonical);
-        if (visited.size > 10_000)
-          return { force: false, reason: "submodule inspection exceeded the limit" };
-        if ((yield* fs.stat(directory)).type !== "Directory")
-          return { force: false, reason: "submodule repository could not be inspected" };
-        if (yield* fs.exists(path.join(directory, "HEAD"))) {
-          const unpushed = yield* inspect([
-            "--git-dir",
-            directory,
-            "--work-tree",
-            cwd,
-            "rev-list",
-            "--max-count=1",
-            "HEAD",
-            // Checkpoint refs hold workspace snapshots, not commits a user could lose.
-            "--exclude=refs/t3/*",
-            "--all",
-            "--reflog",
-            "--not",
-            "--remotes",
-          ]);
-          if (unpushed.stdoutTruncated || unpushed.stderrTruncated)
+        paths = populated.stdout.split("\0").filter(Boolean);
+        const pending = [modules];
+        for (const submodule of paths) {
+          const directory = yield* inspect(["-C", submodule, "rev-parse", "--absolute-git-dir"]);
+          if (directory.stdoutTruncated || directory.stderrTruncated)
             return { force: false, reason: "submodule inspection exceeded the limit" };
-          if (unpushed.stdout.trim() !== "")
-            return { force: false, reason: "submodule has commits not on a remote-tracking ref" };
-          pending.push(path.join(directory, "modules"));
-        } else {
-          for (const name of yield* fs.readDirectory(directory))
-            pending.push(path.join(directory, name));
+          pending.push(directory.stdout.replace(/\n$/, ""));
         }
+        const visited = new Set<string>();
+        while (pending.length > 0) {
+          const directory = pending.pop()!;
+          if (!(yield* fs.exists(directory))) continue;
+          const canonical = yield* fs.realPath(directory);
+          if (visited.has(canonical)) continue;
+          visited.add(canonical);
+          if (visited.size > 10_000)
+            return { force: false, reason: "submodule inspection exceeded the limit" };
+          if ((yield* fs.stat(directory)).type !== "Directory")
+            return { force: false, reason: "submodule repository could not be inspected" };
+          if (yield* fs.exists(path.join(directory, "HEAD"))) {
+            const unpushed = yield* inspect([
+              "--git-dir",
+              directory,
+              "--work-tree",
+              cwd,
+              "rev-list",
+              "--max-count=1",
+              "HEAD",
+              // Checkpoint refs hold workspace snapshots, not commits a user could lose.
+              "--exclude=refs/t3/*",
+              "--all",
+              "--reflog",
+              "--not",
+              "--remotes",
+            ]);
+            if (unpushed.stdoutTruncated || unpushed.stderrTruncated)
+              return { force: false, reason: "submodule inspection exceeded the limit" };
+            if (unpushed.stdout.trim() !== "")
+              return { force: false, reason: "submodule has commits not on a remote-tracking ref" };
+            pending.push(path.join(directory, "modules"));
+          } else {
+            for (const name of yield* fs.readDirectory(directory))
+              pending.push(path.join(directory, name));
+          }
+        }
+      } else if (rules.worktreeKeepWhen === "tracked-changes") {
+        return { force: false, reason: null };
       }
       // Check files after walking stored history to shorten the gap before forced removal.
       const rootForRel = yield* fs.realPath(cwd);
@@ -1255,7 +1259,9 @@ const make = Effect.gen(function* () {
             return { force: false, reason: "submodule inspection exceeded the limit" };
           for (const entry of index.stdout.split("\0")) {
             if (!entry.startsWith("160000 ")) continue;
-            const submodule = path.resolve(repository, entry.slice(entry.indexOf("\t") + 1));
+            const relEntry = entry.slice(entry.indexOf("\t") + 1);
+            if (repository === root && nestedCheckouts?.has(relEntry)) continue;
+            const submodule = path.resolve(repository, relEntry);
             if (!inside(root, submodule))
               return { force: false, reason: "submodules could not be inspected" };
             if (!populatedPaths.has(pathKey(submodule)) && (yield* fs.exists(submodule)))
@@ -1305,7 +1311,16 @@ const make = Effect.gen(function* () {
         }
         if (foundDeinitFile) {
           deinitPaths.sort();
-          if (firstSubReason === null) firstSubReason = "submodule has local files";
+          if (firstSubReason === null) {
+            const shown = deinitPaths.slice(0, 3);
+            const suffix =
+              shown.length === 0
+                ? ""
+                : deinitPaths.length > shown.length
+                  ? ` (${shown.join(", ")}, +${deinitPaths.length - shown.length} more)`
+                  : ` (${shown.join(", ")})`;
+            firstSubReason = `submodule has local files${suffix}`;
+          }
           subDigest.update("deinitialized-submodule\0");
           for (const relFile of deinitPaths) subPaths.push(relFile);
         }
@@ -1338,10 +1353,16 @@ const make = Effect.gen(function* () {
       readonly complete: boolean;
       readonly statusDigest: string;
     },
+    nestedCheckouts?: ReadonlySet<string>,
   ) {
-    const submodules = yield* submoduleRemoval(checkoutPath, rules);
+    const submodules = yield* submoduleRemoval(checkoutPath, rules, nestedCheckouts);
     if (submodules.unsaved === undefined) return parent;
-    const mergedPaths = Array.from(new Set([...parent.paths, ...submodules.unsaved.paths]));
+    const subPaths = submodules.unsaved.paths;
+    const filteredParentPaths = parent.paths.filter((item) => {
+      const prefix = `${item.replace(/\/+$/, "")}/`;
+      return !subPaths.some((subItem) => subItem.startsWith(prefix));
+    });
+    const mergedPaths = Array.from(new Set([...filteredParentPaths, ...subPaths]));
     const mergedDigest = NodeCrypto.createHash("sha256")
       .update(parent.statusDigest)
       .update("\0")
@@ -1596,7 +1617,12 @@ const make = Effect.gen(function* () {
           return { keep: "repository or branch changed", force: false, bytes: null, unsaved: null };
         const localChanges = yield* inspectLocalChanges(checkoutPath, rules, nestedCheckouts);
         if (localChanges !== null) {
-          const merged = yield* mergeWithSubmoduleUnsaved(checkoutPath, rules, localChanges);
+          const merged = yield* mergeWithSubmoduleUnsaved(
+            checkoutPath,
+            rules,
+            localChanges,
+            nestedCheckouts,
+          );
           return { keep: localChanges.reason, force: false, bytes: null, unsaved: merged };
         }
         const unshipped = yield* unshippedReason;
@@ -1613,7 +1639,7 @@ const make = Effect.gen(function* () {
         if (yield* settingsChanged)
           return { keep: "settings changed since check", force: false, bytes, unsaved: null };
         // Before anything is deleted: a submodule may be the reason this checkout stays whole.
-        const submodules = yield* submoduleRemoval(checkoutPath, rules);
+        const submodules = yield* submoduleRemoval(checkoutPath, rules, nestedCheckouts);
         if (submodules.reason !== null)
           return {
             keep: submodules.reason,
@@ -1760,7 +1786,7 @@ const make = Effect.gen(function* () {
     const maybeWakeForUnsaved = Effect.fnUntraced(function* (input: {
       readonly worktreeKey: string;
       readonly worktreePath: string;
-      readonly thread: Pick<OrchestrationV2ThreadShell, "id" | "archivedAt">;
+      readonly thread: Pick<OrchestrationV2ThreadShell, "id" | "archivedAt" | "projectId">;
       readonly deleted: boolean;
       readonly checkBlocked: Effect.Effect<string | null>;
       readonly targets: ReadonlyArray<FingerprintEntry>;
@@ -1796,6 +1822,8 @@ const make = Effect.gen(function* () {
         threadId: input.thread.id,
         paths: input.paths,
         targets: input.targets,
+        regenerableIgnoredPaths: resolveWorktreeCleanup(serverSettings, input.thread.projectId)
+          .regenerableIgnoredPaths,
         now: DateTime.makeUnsafe(now),
         verifyIdleForDispatch,
         engine,
@@ -2266,8 +2294,14 @@ const make = Effect.gen(function* () {
               );
               const unsaved =
                 changes !== null
-                  ? yield* mergeWithSubmoduleUnsaved(checkout.worktreePath, settings, changes)
-                  : (yield* submoduleRemoval(checkout.worktreePath, settings)).unsaved;
+                  ? yield* mergeWithSubmoduleUnsaved(
+                      checkout.worktreePath,
+                      settings,
+                      changes,
+                      nestedCheckouts,
+                    )
+                  : (yield* submoduleRemoval(checkout.worktreePath, settings, nestedCheckouts))
+                      .unsaved;
               if (unsaved === undefined) continue;
               if (!unsaved.complete) allComplete = false;
               targets.push({
