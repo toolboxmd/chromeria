@@ -421,6 +421,19 @@ type ThreadListV2ShelfHeaderProps = {
 const TRIAGE_MENU_ACTION_IDS = new Set(["select", "settle", "snooze", "unsettle", "unsnooze"]);
 
 const SHELF_COPY = {
+  promachos: {
+    label: msg({ context: "thread list section" })`Promachos`,
+    count: ({ count }: { count: number }) =>
+      msg`${plural(
+        { count },
+        {
+          one: part`${{ count }} Promachos thread`,
+          other: part`${{ count }} Promachos threads`,
+        },
+      )}`,
+    collapse: msg("Collapses the Promachos threads."),
+    expand: msg("Expands the Promachos threads."),
+  },
   working: {
     label: msg({ context: "thread list section" })`Working`,
     count: ({ count }: { count: number }) =>
@@ -502,6 +515,12 @@ function ThreadListV2ShelfHeader(
     </Pressable>
   );
 }
+
+export const ThreadListV2PromachosShelfHeader = memo(function ThreadListV2PromachosShelfHeader(
+  props: ThreadListV2ShelfHeaderProps,
+) {
+  return <ThreadListV2ShelfHeader {...props} kind="promachos" />;
+});
 
 export const ThreadListV2WorkingShelfHeader = memo(function ThreadListV2WorkingShelfHeader(
   props: ThreadListV2ShelfHeaderProps,

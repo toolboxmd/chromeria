@@ -1,5 +1,6 @@
 // @effect-diagnostics globalDate:off -- the hold re-reads the list's sections at the wall clock, like the list.
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedProjectRef } from "@t3tools/contracts";
+import type { SidebarThreadSortOrder } from "@t3tools/contracts/settings";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import { deadlineStore, minuteTick } from "../clock.ts";
@@ -25,6 +26,11 @@ export function createPendingThreadOrderHold(input: {
   /** The environments whose server config is loaded, keyed by id. */
   readonly serverConfigsAtom: Atom.Atom<ReadonlyMap<EnvironmentId, unknown>>;
   readonly queuedThreadKeysAtom?: Atom.Atom<ReadonlySet<string>>;
+  /** Chromeria (toolboxmd fork): the list's sort order and Promachos home refs. */
+  readonly sectionOptionsAtom?: Atom.Atom<{
+    readonly threadSortOrder?: SidebarThreadSortOrder;
+    readonly promachosHomeRefs?: ReadonlyArray<ScopedProjectRef>;
+  }>;
   readonly label: string;
 }) {
   const { registry } = input;
@@ -72,7 +78,11 @@ export function createPendingThreadOrderHold(input: {
       const loaded = new Set(registry.get(input.serverConfigsAtom).keys());
       const threads = registry.get(input.threadsAtom);
       const nowMs = Date.now();
+      const sectionOptions = input.sectionOptionsAtom
+        ? registry.get(input.sectionOptionsAtom)
+        : undefined;
       const ordered = getThreadListV2OrderedSection({
+        ...sectionOptions,
         threads,
         section: current.section,
         now: new Date(nowMs).toISOString(),
@@ -100,6 +110,7 @@ export function createPendingThreadOrderHold(input: {
       ...(input.queuedThreadKeysAtom
         ? [registry.subscribe(input.queuedThreadKeysAtom, refresh)]
         : []),
+      ...(input.sectionOptionsAtom ? [registry.subscribe(input.sectionOptionsAtom, refresh)] : []),
       minuteTick.subscribe(refresh),
     );
     armWake(nextSnoozeWakeAfter(registry.get(input.threadsAtom), Date.now()));

@@ -1,3 +1,5 @@
+import { useAtomValue } from "@effect/atom-react";
+import { isThreadVisibleInNavigation } from "@t3tools/client-runtime/state/models";
 import {
   buildBoringProjectFolderScopes,
   resolveProjectFolderNewThreadProject,
@@ -29,6 +31,7 @@ import {
   threadListV2LayoutTime,
   type ThreadListV2Item,
 } from "./threadListV2";
+import { mobileThreadSortOrderAtom } from "../../state/preferences";
 import { computeThreadMoveAvailability } from "./threadOrder";
 
 /**
@@ -165,7 +168,12 @@ function observeInbox(
  * its own memo boundary to preserve the list's identity during unrelated navigation renders.
  */
 export function useThreadListV2(input: {
+  /** Candidates for the list; navigation visibility and search decide which are shown. */
   readonly threads: LayoutInput["threads"];
+  /** The threads navigation tracks: inbox returns and move availability read these. */
+  readonly navigationThreads: LayoutInput["threads"];
+  /** The Promachos home's projects, whose threads sit in his shelf. */
+  readonly promachosHomeRefs: LayoutInput["promachosHomeRefs"];
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly environmentId: EnvironmentId | null;
   readonly projectRefs: LayoutInput["projectRefs"];
@@ -186,14 +194,16 @@ export function useThreadListV2(input: {
   readonly workingShelfEnabled: boolean;
   readonly workingShelfExpanded: boolean;
   readonly projectFolders?: ThreadListV2ProjectFolders | null;
+  readonly promachosShelfExpanded: boolean;
   readonly snoozedShelfExpanded: boolean;
   readonly settledShelfExpanded: boolean;
   readonly selectedThreadKey: string | null;
 }) {
   // Rows hold resolved text, so two builds of an unchanged row compare equal; a language switch rebuilds them.
   const messages = useMessages();
-  const { threads, workingShelfEnabled, projectFolders = null } = input;
+  const { threads, navigationThreads, workingShelfEnabled, projectFolders = null } = input;
   const activeReorderDisabled = workingShelfEnabled || projectFolders !== null;
+  const threadSortOrder = useAtomValue(mobileThreadSortOrderAtom);
   const layoutTime = useMemo(
     () => threadListV2LayoutTime({ threads, now: input.now, searchQuery: input.searchQuery }),
     [threads, input.now, input.searchQuery],
@@ -205,14 +215,20 @@ export function useThreadListV2(input: {
   );
   const inbox = useMemo(
     () =>
-      observeInbox(workingShelfEnabled && projectFolders === null ? threads : null, inboxVersion),
-    [threads, workingShelfEnabled, projectFolders, inboxVersion],
+      observeInbox(
+        workingShelfEnabled && projectFolders === null ? navigationThreads : null,
+        inboxVersion,
+      ),
+    [navigationThreads, workingShelfEnabled, projectFolders, inboxVersion],
   );
   // Section order does not depend on reorder permissions, so host readiness updates skip re-sorting.
   const orderedReorderSections = useMemo(
     () => ({
       pinned: getThreadListV2OrderedSection({
-        threads,
+        // Search must not offer moves against rows default navigation does not show.
+        threads: navigationThreads,
+        threadSortOrder,
+        promachosHomeRefs: input.promachosHomeRefs,
         section: "pinned",
         pendingOrder: input.pendingOrder,
         now: layoutTime,
@@ -223,7 +239,9 @@ export function useThreadListV2(input: {
       active: activeReorderDisabled
         ? []
         : getThreadListV2OrderedSection({
-            threads,
+            threads: navigationThreads,
+            threadSortOrder,
+            promachosHomeRefs: input.promachosHomeRefs,
             section: "active",
             pendingOrder: input.pendingOrder,
             now: layoutTime,
@@ -233,7 +251,9 @@ export function useThreadListV2(input: {
           }),
     }),
     [
-      threads,
+      navigationThreads,
+      threadSortOrder,
+      input.promachosHomeRefs,
       input.pendingOrder,
       layoutTime,
       input.settlementEnvironmentIds,
@@ -260,7 +280,8 @@ export function useThreadListV2(input: {
       ordered.length === 0
         ? []
         : computeThreadMoveAvailability({
-            allThreads: threads,
+            allThreads: navigationThreads,
+            threadSortOrder,
             section,
             pendingOrder: input.pendingOrder,
             reorderableEnvironmentIds: reorderableEnvironmentIdsForMask(ordered, reorderMask),
@@ -273,7 +294,8 @@ export function useThreadListV2(input: {
         : sectionAvailability("active", orderedReorderSections.active, activeReorderMask)),
     ]);
   }, [
-    threads,
+    navigationThreads,
+    threadSortOrder,
     input.pendingOrder,
     orderedReorderSections,
     pinnedReorderMask,
@@ -303,7 +325,13 @@ export function useThreadListV2(input: {
     () =>
       buildThreadListV2Items({
         pendingOrder: input.pendingOrder,
-        threads: threads.filter((thread) => thread.archivedAt === null),
+        threadSortOrder,
+        promachosHomeRefs: input.promachosHomeRefs,
+        promachosShelfExpanded: input.promachosShelfExpanded,
+        threads:
+          input.searchQuery.trim().length === 0
+            ? navigationThreads
+            : threads.filter((thread) => isThreadVisibleInNavigation(thread, input.searchQuery)),
         environmentId: input.environmentId,
         projectRefs: input.projectRefs,
         searchQuery: input.searchQuery,
@@ -341,8 +369,12 @@ export function useThreadListV2(input: {
         ),
       }),
     [
+      input.promachosShelfExpanded,
+      input.promachosHomeRefs,
       input.pendingOrder,
+      threadSortOrder,
       threads,
+      navigationThreads,
       input.environmentId,
       input.projectRefs,
       input.searchQuery,
@@ -400,6 +432,9 @@ export function useThreadListV2(input: {
     );
     return buildThreadListV2ListItems({
       items: layout.items,
+      promachosCount: layout.promachosCount,
+      promachosShelfExpanded: input.promachosShelfExpanded || input.searchQuery.trim().length > 0,
+      promachosShelfHeaderIndex: layout.promachosShelfHeaderIndex,
       pendingTasks,
       projectFolders: layout.projectFolders,
       workingCount: layout.workingCount,
@@ -424,6 +459,8 @@ export function useThreadListV2(input: {
   }, [
     layout,
     pendingTasks,
+    input.promachosShelfExpanded,
+    input.searchQuery,
     input.workingShelfExpanded,
     input.snoozedShelfExpanded,
     input.settledShelfExpanded,
