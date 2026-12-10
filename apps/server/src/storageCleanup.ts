@@ -1286,6 +1286,40 @@ const make = Effect.gen(function* () {
           if (index.stdoutTruncated || index.stderrTruncated)
             return { force: false, reason: "submodule inspection exceeded the limit" };
           const parentGitDir = repoGitDirs.get(repository) ?? null;
+          const submoduleNamesByPath = new Map<string, string>();
+          const gitmodulesFile = path.join(repository, ".gitmodules");
+          if (parentGitDir !== null && (yield* fs.exists(gitmodulesFile))) {
+            const parsed = yield* git
+              .execute({
+                operation: "StorageCleanup.submoduleNames",
+                cwd: repository,
+                args: [
+                  "config",
+                  "--file",
+                  gitmodulesFile,
+                  "--null",
+                  "--get-regexp",
+                  "^submodule\\..*\\.path$",
+                ],
+                allowNonZeroExit: true,
+                maxOutputBytes: 1024 * 1024,
+              })
+              .pipe(
+                Effect.orElseSucceed(() => ({ exitCode: 1, stdout: "", stdoutTruncated: false })),
+              );
+            if (parsed.exitCode === 0 && !parsed.stdoutTruncated) {
+              for (const raw of parsed.stdout.split("\0")) {
+                const nl = raw.indexOf("\n");
+                if (nl === -1) continue;
+                const key = raw.slice(0, nl);
+                const val = raw.slice(nl + 1).replace(/\/+$/, "");
+                if (key.startsWith("submodule.") && key.endsWith(".path") && val !== "") {
+                  const subName = key.slice("submodule.".length, -".path".length);
+                  submoduleNamesByPath.set(val, subName);
+                }
+              }
+            }
+          }
           for (const entry of index.stdout.split("\0")) {
             if (!entry.startsWith("160000 ")) continue;
             const tabIdx = entry.indexOf("\t");
@@ -1297,12 +1331,25 @@ const make = Effect.gen(function* () {
             if (!inside(root, submodule))
               return { force: false, reason: "submodules could not be inspected" };
             if (!populatedPaths.has(pathKey(submodule)) && (yield* fs.exists(submodule))) {
-              const candidateGitDir =
-                parentGitDir !== null ? path.join(parentGitDir, "modules", relEntry) : null;
-              const storedGitDir =
-                candidateGitDir !== null && (yield* fs.exists(path.join(candidateGitDir, "HEAD")))
-                  ? candidateGitDir
-                  : null;
+              const modulesBase = parentGitDir !== null ? path.join(parentGitDir, "modules") : null;
+              const subName = submoduleNamesByPath.get(relEntry);
+              const candidateDirs =
+                modulesBase !== null
+                  ? [
+                      ...(subName !== undefined && subName !== relEntry
+                        ? [path.resolve(modulesBase, subName)]
+                        : []),
+                      path.resolve(modulesBase, relEntry),
+                    ]
+                  : [];
+              let storedGitDir: string | null = null;
+              for (const candidate of candidateDirs) {
+                if (modulesBase === null || !inside(modulesBase, candidate)) continue;
+                if (yield* fs.exists(path.join(candidate, "HEAD"))) {
+                  storedGitDir = candidate;
+                  break;
+                }
+              }
               unchecked.push({
                 subRoot: submodule,
                 target: submodule,

@@ -4710,7 +4710,8 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
             yield* fs.writeFileString(`${repo}/.git/info/exclude`, ".env\n");
             yield* fs.writeFileString(`${worktree}/.env`, "CORE_WORKTREE_SECRET=1\n");
             yield* command(repo, ["merge", "--ff-only", "feature"]);
-            yield* command(repo, ["config", "core.worktree", decoy]);
+            yield* command(repo, ["config", "extensions.worktreeConfig", "true"]);
+            yield* command(worktree, ["config", "--worktree", "core.worktree", decoy]);
             setThreads([
               shell({
                 branch: "feature",
@@ -4868,6 +4869,62 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
             expect(entry?.outcome).not.toBe("removed");
             expect(yield* fs.readFileString(`${worktree}/.env`)).toBe("RACE_ROOT=1\n");
             expect(yield* fs.exists(`${worktree}/.git`)).toBe(true);
+          }),
+        );
+
+        // 4) Deinitialized submodule whose name ("engine") differs from its path ("vendor/lib")
+        //    with only ignored build/ output must resolve modules/engine and be removed.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const { service, fs, repo, worktree, command, setThreads, dispatchedCommands } =
+              yield* cleanupFixture({
+                ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+                worktreeKeepWhen: "any-local-files",
+                worktreeOnMerge: true,
+                worktreeOnDelete: true,
+                worktreeAfterDays: 1,
+                worktreeSettledAfterDays: null,
+              });
+            const subOrigin = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-sub-named-" });
+            yield* command(subOrigin, ["init", "-b", "main"]);
+            yield* command(subOrigin, ["config", "user.email", "cleanup@example.test"]);
+            yield* command(subOrigin, ["config", "user.name", "Cleanup test"]);
+            yield* fs.writeFileString(`${subOrigin}/.gitignore`, "build/\n");
+            yield* fs.writeFileString(`${subOrigin}/lib.txt`, "v1\n");
+            yield* command(subOrigin, ["add", "."]);
+            yield* command(subOrigin, ["commit", "-m", "initial"]);
+
+            yield* command(worktree, [
+              "-c",
+              "protocol.file.allow=always",
+              "submodule",
+              "add",
+              "--name",
+              "engine",
+              subOrigin,
+              "vendor/lib",
+            ]);
+            yield* command(worktree, ["commit", "-am", "add named submodule"]);
+            yield* command(repo, ["merge", "--ff-only", "feature"]);
+            yield* command(worktree, ["submodule", "deinit", "-f", "vendor/lib"]);
+            yield* fs.makeDirectory(`${worktree}/vendor/lib/build`, { recursive: true });
+            yield* fs.writeFileString(`${worktree}/vendor/lib/build/out.js`, "compiled\n");
+
+            setThreads([
+              shell({
+                branch: "feature",
+                worktreePath: worktree,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const report = yield* service.runNow;
+            expect(report.entries.find((e) => e.path === worktree)?.outcome).toBe("removed");
+            expect(yield* fs.exists(worktree)).toBe(false);
+            expect(dispatchedCommands).toHaveLength(0);
           }),
         );
       }),
