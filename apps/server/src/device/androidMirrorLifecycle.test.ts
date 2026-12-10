@@ -3310,6 +3310,11 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
           { hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL, hostPids: [91], devicePids: [] },
         ]);
         expect(mirrorState.hostProcesses.has(91)).toBe(false);
+        // Remains active through the 180s unconfirmed window in case a replacement mirror spawns,
+        // then clears cleanly once the window expires.
+        expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+        yield* TestClock.adjust("130 seconds");
+        expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([]);
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
 
         // Clean expiry when no delayed mirror ever spawns: clears after the 180s cold-start window.
@@ -3386,6 +3391,9 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
           { hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL, hostPids: [95], devicePids: [] },
         ]);
         expect(mirrorState.hostProcesses.has(95)).toBe(false);
+        expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+        yield* TestClock.adjust("50 seconds");
+        expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([]);
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
 
         // Interrupted selectorless /vendor/serve-emu/health while session is open also retains
@@ -3425,6 +3433,9 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
           { hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL, hostPids: [96], devicePids: [] },
         ]);
         expect(mirrorState.hostProcesses.has(96)).toBe(false);
+        expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+        yield* TestClock.adjust("175 seconds");
+        expect(yield* service.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID)).toEqual([]);
         expect(yield* service.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
 
         // Two open Android devices + selectorless WS through DeviceHubProxy:
@@ -3924,7 +3935,128 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         expect(warmupTimeoutHost.mirrorState.hostProcesses.has(97)).toBe(false);
         expect(
           yield* warmupTimeoutService.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID),
+        ).toBe(true);
+        yield* TestClock.adjust("130 seconds");
+        expect(
+          yield* warmupTimeoutService.retryPendingAndroidMirrors(LOCAL_DEVICE_HOST_ID),
+        ).toEqual([]);
+        expect(
+          yield* warmupTimeoutService.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID),
         ).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "DeviceHubProxy preserves upstream EAS preview URL and auth for a single-session selectorless Android WebSocket without querying api.expo.dev",
+    () =>
+      Effect.gen(function* () {
+        const previewHub = yield* Effect.acquireRelease(
+          Effect.sync(() => new NodeWS.WebSocketServer({ host: "127.0.0.1", port: 0 })),
+          (server) =>
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  for (const client of server.clients) client.terminate();
+                  server.close(() => resolve());
+                }),
+            ),
+        );
+        if (!previewHub.address()) {
+          yield* Effect.promise(
+            () => new Promise<void>((resolve) => previewHub.once("listening", resolve)),
+          );
+        }
+        const previewAddress = previewHub.address();
+        if (typeof previewAddress !== "object" || !previewAddress) {
+          throw new Error("Missing preview hub port");
+        }
+        const seenProtocol = Promise.withResolvers<string | undefined>();
+        const seenUrl = Promise.withResolvers<string | undefined>();
+        previewHub.on("connection", (socket, req) => {
+          seenProtocol.resolve(req.headers["sec-websocket-protocol"]);
+          seenUrl.resolve(req.url);
+          socket.send(Uint8Array.of(0x42));
+        });
+
+        const forbiddenApiClient = HttpClient.make((request) =>
+          Effect.die(`Unexpected HTTP request to ${request.url}`),
+        );
+        const easHostId = DeviceHostId.make("eas");
+        const services = yield* Layer.build(
+          HttpRouter.serve(
+            DeviceHubProxy.layer.pipe(
+              Layer.provide(Layer.succeed(HttpClient.HttpClient, forbiddenApiClient)),
+            ),
+            { disableListenLog: true },
+          ).pipe(
+            Layer.provideMerge(NodeHttpServer.layerTest),
+            Layer.provide(
+              Layer.mock(SessionStore.SessionStore, {
+                cookieName: "test",
+                legacyCookieName: undefined,
+                awaitInvalidation: () => Effect.never,
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
+                authenticateWebSocketUpgrade: () =>
+                  Effect.succeed({
+                    sessionId: AuthSessionId.make("test"),
+                    subject: "test",
+                    method: "bearer-access-token",
+                    scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                  }),
+              } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]),
+            ),
+            Layer.provide(
+              Layer.mock(DeviceService.DeviceService)({
+                currentReadiness: () =>
+                  Effect.succeed({
+                    hostId: easHostId,
+                    hub: { origin: "https://api.expo.dev" },
+                    upstream: (hubPath: string) =>
+                      Effect.succeed({
+                        url: `http://127.0.0.1:${previewAddress.port}${hubPath}`,
+                        headers: { authorization: "Bearer eas-preview-secret" },
+                        protocols: ["serve-emu.token.eas-preview-secret"],
+                      }),
+                  } as unknown as DeviceService.DeviceReadiness),
+                trackAndroidMirrorStream: () =>
+                  Effect.die("Upstream cloud host must skip local serve-emu mirror tracking"),
+                trackAndroidMirrorActivity: () =>
+                  Effect.die("Upstream cloud host must skip local serve-emu mirror activity"),
+              }),
+            ),
+          ),
+        );
+        const proxyOrigin = HttpServer.formatAddress(
+          Context.get(services, HttpServer.HttpServer).address,
+        ).replace(/^http/, "ws");
+        const receivedFrame = Promise.withResolvers<number[]>();
+        const client = yield* Effect.acquireRelease(
+          Effect.sync(
+            () =>
+              new WebSocket(
+                `${proxyOrigin}/api/device-hub/vendor/serve-emu/ws?hostId=eas&wsTicket=test`,
+              ),
+          ),
+          (socket) => Effect.sync(() => socket.close()),
+        );
+        client.binaryType = "arraybuffer";
+        client.addEventListener("error", () => receivedFrame.reject(new Error("EAS WS failed")), {
+          once: true,
+        });
+        client.addEventListener(
+          "message",
+          ({ data }) => receivedFrame.resolve(Array.from(new Uint8Array(data as ArrayBuffer))),
+          { once: true },
+        );
+        const [protocol, url, frame] = yield* Effect.promise(() =>
+          Promise.all([seenProtocol.promise, seenUrl.promise, receivedFrame.promise]),
+        );
+        expect(protocol).toBe("serve-emu.token.eas-preview-secret");
+        expect(url).toBe("/vendor/serve-emu/ws");
+        expect(frame).toEqual([0x42]);
       }),
   );
 });

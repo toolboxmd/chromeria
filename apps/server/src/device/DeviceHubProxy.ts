@@ -1248,8 +1248,11 @@ const handler = Effect.gen(function* () {
   const hasActivityTracker =
     Object.hasOwn(devices, "trackAndroidMirrorActivity") &&
     typeof devices.trackAndroidMirrorActivity === "function";
+  // Upstream-routed cloud hosts (EAS/Simlock) own their own preview origin and auth; never
+  // query ready.hub.origin for serve-emu defaultSerial or track local scrcpy mirrors for them.
+  const trackLocalServeEmuMirror = isServeEmuDeviceRoute && ready.upstream === undefined;
   if (upgrade) {
-    if (isServeEmuDeviceRoute && hubPath === "/vendor/serve-emu/ws" && hasStreamTracker) {
+    if (trackLocalServeEmuMirror && hubPath === "/vendor/serve-emu/ws" && hasStreamTracker) {
       let wsDevice = androidMirrorDevice;
       let wsUpstreamUrl = upstreamUrl;
       if (wsDevice === undefined) {
@@ -1314,7 +1317,7 @@ const handler = Effect.gen(function* () {
       viewerInput,
     );
   }
-  if (isServeEmuDeviceRoute && hasActivityTracker) {
+  if (trackLocalServeEmuMirror && hasActivityTracker) {
     return yield* devices.trackAndroidMirrorActivity!(
       ready.hostId,
       androidMirrorDevice,

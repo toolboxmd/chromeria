@@ -894,9 +894,186 @@ describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
           yield* TestClock.adjust("5 seconds");
           yield* Deferred.await(bStopped);
           expect(hostProcesses.has(7702)).toBe(false);
+          expect(yield* rawDevices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+          for (const delay of [
+            "15 seconds",
+            "30 seconds",
+            "60 seconds",
+            "60 seconds",
+            "60 seconds",
+          ] as const) {
+            yield* TestClock.adjust(delay);
+          }
           expect(yield* rawDevices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(
             false,
           );
+        }),
+      ),
+  );
+
+  it.effect(
+    "stops a staged replacement mirror that starts after an interrupted stream-mode switch and old PID cleanup",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const threadA = ThreadId.make("thread-replacement-mirror");
+          const oldPid = 7801;
+          const replacementPid = 7802;
+          const hostProcesses = new Map<number, string>([
+            [
+              oldPid,
+              `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-78017801.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=78017801`,
+            ],
+          ]);
+          const replacementStopped = yield* Deferred.make<void>();
+          const run: DeviceHost.DeviceHostReady["run"] = (command, args) =>
+            Effect.sync(() => {
+              if (command === "ps") {
+                const lines = [...hostProcesses.entries()].map(
+                  ([pid, cmd]) => `${String(pid).padStart(5)} ${cmd}`,
+                );
+                return { code: 0, stdout: lines.join("\n"), stderr: "" };
+              }
+              if (command === "kill") {
+                for (const pid of args.filter((arg) => /^\d+$/.test(arg)).map(Number)) {
+                  hostProcesses.delete(pid);
+                  if (pid === replacementPid) {
+                    Deferred.doneUnsafe(replacementStopped, Effect.void);
+                  }
+                }
+                return { code: 0, stdout: "", stderr: "" };
+              }
+              if (command === "adb" && args[0] === "forward" && args[1] === "--list") {
+                return { code: 0, stdout: "", stderr: "" };
+              }
+              if (command === "adb" && args[0] === "-s" && args[2] === "shell") {
+                return { code: 0, stdout: "", stderr: "" };
+              }
+              return { code: 0, stdout: "", stderr: "" };
+            });
+
+          const ready: DeviceHost.DeviceHostReady = {
+            nodePath: process.execPath,
+            hub: { origin: "http://hub.test" },
+            devices: {
+              list: Effect.succeed({
+                devices: [
+                  {
+                    id: TV_SERIAL,
+                    name: "TCL Smart TV Pro",
+                    platform: "android",
+                    version: "14",
+                    booted: true,
+                    physical: true,
+                  },
+                ],
+                detail: undefined,
+              }),
+              boot: (device) => Effect.succeed(device.id),
+              attach: () => Effect.void,
+              shutdown: () => Effect.void,
+              screenshot: () => Effect.succeed(new Uint8Array()),
+            },
+            run,
+            helpers: { serveSimAxSettings: null, serveSimCli: null },
+          };
+          const host: DeviceHost.DeviceHost["Service"] = {
+            id: LOCAL_DEVICE_HOST_ID,
+            label: "This machine",
+            summary: Effect.succeed({
+              id: LOCAL_DEVICE_HOST_ID,
+              kind: "local",
+              label: "This machine",
+              platforms: [{ platform: "android", available: true }],
+              hubInstalled: true,
+              agentDeviceInstalled: true,
+            }),
+            platformAvailability: () => Effect.succeed({ platform: "android", available: true }),
+            ensureReady: () => Effect.succeed(ready),
+            ensureAgentReady: () => Effect.succeed({ ...ready, agentDevice: null }),
+            current: Effect.succeed(ready),
+            stopAgent: Effect.void,
+            stop: Effect.void,
+          };
+          const settingsLayer = ServerSettings.layerTest({
+            enableDeviceSupport: true,
+            enableAgentDeviceAccess: true,
+          });
+          const rawDevices = yield* DeviceService.makeWithHosts(new Map([[host.id, host]])).pipe(
+            Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)),
+          );
+          const scheduled = yield* Deferred.make<void>();
+          const devices: DeviceService.DeviceService["Service"] = {
+            ...rawDevices,
+            hasPendingAndroidMirrorCleanup: (hostId) =>
+              rawDevices
+                .hasPendingAndroidMirrorCleanup(hostId)
+                .pipe(
+                  Effect.tap((pending) =>
+                    pending ? Deferred.succeed(scheduled, undefined) : Effect.void,
+                  ),
+                ),
+          };
+          const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+            [threadA, McpToolAccessTestkit.liveThreadShell(threadA)],
+          ]);
+          const reactor = yield* DeviceMirrorLifecycleReactor.DeviceMirrorLifecycleReactor.pipe(
+            Effect.provide(
+              DeviceMirrorLifecycleReactor.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    Layer.succeed(DeviceService.DeviceService, devices),
+                    Layer.mock(Orchestrator.OrchestratorV2)({
+                      streamDomainEvents: Stream.empty,
+                    }),
+                    Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                      getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          yield* reactor.start();
+          yield* devices.open(
+            {
+              threadId: threadA,
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: TV_SERIAL,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          );
+
+          // Simulate an interrupted PUT /vendor/serve-emu/api/stream-mode staging a replacement.
+          const switchStarted = yield* Deferred.make<void>();
+          const switchFiber = yield* Effect.forkChild(
+            devices.trackAndroidMirrorActivity!(
+              LOCAL_DEVICE_HOST_ID,
+              TV_SERIAL,
+              Deferred.succeed(switchStarted, undefined).pipe(Effect.andThen(Effect.never)),
+            ),
+          );
+          yield* Deferred.await(switchStarted);
+          yield* Fiber.interrupt(switchFiber);
+
+          // Retire the session: old PID 7801 stops immediately, while the 180s startup window stays
+          // queued so the staged replacement cannot survive retirement.
+          shells.set(threadA, idleShell(threadA));
+          yield* reactor.handle(makeRunEndedEvent(threadA, "completed"));
+          yield* Deferred.await(scheduled);
+          expect(hostProcesses.has(oldPid)).toBe(false);
+          expect(yield* rawDevices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+
+          // Staged replacement scrcpy spawns after old PID exited; reactor stops it with no external event.
+          hostProcesses.set(
+            replacementPid,
+            `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-78027802.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=78027802`,
+          );
+          yield* TestClock.adjust("5 seconds");
+          yield* Deferred.await(replacementStopped);
+          expect(hostProcesses.has(replacementPid)).toBe(false);
         }),
       ),
   );

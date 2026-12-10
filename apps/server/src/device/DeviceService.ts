@@ -1873,16 +1873,10 @@ try {
             hostPids: [...stoppedHostPids],
             devicePids: [...stoppedDevicePids],
           };
-    if (verified && result !== undefined) {
-      screenshotTracker.unconfirmedStartupUntilMs = 0;
-    }
-    const unconfirmedStartupUntilMs =
-      verified && result !== undefined
-        ? 0
-        : Math.max(
-            screenshotTracker.unconfirmedStartupUntilMs,
-            hostWideTracker.unconfirmedStartupUntilMs,
-          );
+    const unconfirmedStartupUntilMs = Math.max(
+      screenshotTracker.unconfirmedStartupUntilMs,
+      hostWideTracker.unconfirmedStartupUntilMs,
+    );
     pruneAndroidDeviceTracker(host, deviceId, yield* Clock.currentTimeMillis);
     return { result, verified, unconfirmedStartupUntilMs };
   });
@@ -1903,11 +1897,8 @@ try {
       pendingMirrorRetries.set(key, { hostId, deviceId, host });
       return;
     }
-    if (outcome.result !== undefined) {
-      pendingMirrorRetries.delete(key);
-      unconfirmedMirrorScids.delete(key);
-      return;
-    }
+    // Keep checking until keepUntil even when an old PID was stopped: an interrupted stream-mode
+    // switch can stage a replacement scrcpy mirror after the old process exits.
     const keepUntil = Math.max(
       outcome.unconfirmedStartupUntilMs,
       pendingMirrorRetries.get(key)?.keepCheckingUntilMs ?? 0,
@@ -2000,7 +1991,7 @@ try {
                   outcome.unconfirmedStartupUntilMs,
                   entry.keepCheckingUntilMs ?? 0,
                 );
-                if (outcome.result === undefined && keepUntil > now) {
+                if (keepUntil > now) {
                   pendingMirrorRetries.set(key, {
                     ...entry,
                     retryAfterMs: Math.min(keepUntil, now + 15_000),
