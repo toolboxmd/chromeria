@@ -101,14 +101,6 @@ function formatDomainEvent(
 ): string | null {
   if (event.type === "run.updated") {
     const status = event.payload.status;
-    if (
-      status === "queued" ||
-      status === "preparing" ||
-      status === "starting" ||
-      status === "running"
-    ) {
-      state.observedRunStarts.add(event.payload.id);
-    }
     const prev = state.seenRunStatuses.get(event.payload.id);
     if (prev === status) return null;
     state.seenRunStatuses.set(event.payload.id, status);

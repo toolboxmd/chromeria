@@ -36,7 +36,6 @@ import {
 } from "@t3tools/shared/paletteSearch";
 import { presentAssistantReply } from "@t3tools/shared/noReply";
 import { threadSearchPullRequests } from "@t3tools/shared/threadPullRequests";
-import { nonNoReplyAssistantMessageCondition } from "../promachos/conversationPreview.ts";
 import {
   unaccentedMessageSearchText,
   indexedMessageCondition,
@@ -432,7 +431,6 @@ export const messageHitsQuery = (
       -- Answers to an agent's question show inside its question card, where
       -- neither find nor a jump can reach them.
       AND messages.message_id NOT LIKE 'async-answer:%'
-      AND ${nonNoReplyAssistantMessageCondition(sql, "messages")}
       -- Nor can they reach a rolled-back turn, or a message of a stopped turn
       -- that no shown item carries, such as a queued prompt that never ran.
       AND NOT EXISTS (

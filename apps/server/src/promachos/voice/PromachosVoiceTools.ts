@@ -11,7 +11,7 @@ import {
   RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts";
-import { presentAssistantReply } from "@t3tools/shared/noReply";
+import { isStreamingNoReplyPrefix, presentAssistantReply } from "@t3tools/shared/noReply";
 import { deriveVoiceTurnItemRunFacts } from "./PromachosVoiceNarration.ts";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -375,6 +375,7 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
         for (let index = visibleSinceBoundary.length - 1; index >= 0; index -= 1) {
           const item = visibleSinceBoundary[index]!;
           if (item.type !== "assistant_message") continue;
+          if (item.streaming && isStreamingNoReplyPrefix(item.text)) continue;
           const facts = item.runId === null ? undefined : runFacts.get(item.runId);
           const hasAttachments = (item.attachments?.length ?? 0) > 0;
           const presented = presentAssistantReply(item.text, {

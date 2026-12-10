@@ -140,8 +140,7 @@ import {
 import { readableSearchText } from "./messageSearchIndex.ts";
 import {
   conversationPreviewFromProjection,
-  conversationPreviewFromRow,
-  latestPreviewMessageSql,
+  loadLatestConversationPreviewsFromSql,
 } from "../promachos/conversationPreview.ts";
 import {
   isFoldableTurnItemCandidate,
@@ -1601,7 +1600,6 @@ type ShellThreadRow = {
   readonly pending_link_request_payload_json: string | null;
   readonly latest_user_message_at: string | null;
   readonly latest_user_authored_message_at: string | null;
-  readonly latest_preview_message_json: string | null;
   readonly has_actionable_proposed_plan: number;
 };
 
@@ -10899,7 +10897,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_authored_message_at,
-              ${latestPreviewMessageSql(sql)} AS latest_preview_message_json,
               EXISTS (
                 SELECT 1
                 FROM orchestration_v2_projection_plans plan
@@ -11570,6 +11567,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ThreadId,
           ReadonlyArray<OrchestrationV2Subagent>
         >;
+        readonly latestPreviewByThreadId: ReadonlyMap<
+          ThreadId,
+          OrchestrationV2ThreadShell["latestVisibleMessage"]
+        >;
       }) {
         const {
           row,
@@ -11579,6 +11580,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           providerThreadsByThreadId,
           pendingTurnItemsByThreadId,
           pendingChildTasksByThreadId,
+          latestPreviewByThreadId,
         } = input;
         const thread = yield* decodeThreadPayload(row.payload_json);
         const latestUserAuthoredMessageAt =
@@ -11740,7 +11742,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ? null
               : DateTime.makeUnsafe(row.latest_user_message_at),
           latestUserAuthoredMessageAt,
-          latestVisibleMessage: conversationPreviewFromRow(row.latest_preview_message_json),
+          latestVisibleMessage: latestPreviewByThreadId.get(thread.id) ?? null,
           hasActionableProposedPlan: row.has_actionable_proposed_plan === 1,
           pendingBackgroundTasks,
           runningSubagentCount,
@@ -11812,6 +11814,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         providerThreadRows,
         pendingTurnItemRows,
         pendingChildRows,
+        latestPreviewByThreadId,
       ] = yield* Effect.all([
         readForThreadIds(selectShellRunRows, forkSourceIds),
         readForThreadIds(selectShellRunItemCounts, forkSourceIds),
@@ -11834,6 +11837,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ),
         ),
         readForThreadIds((ids) => pendingDelegatedChildQuery(sql, ids)),
+        loadLatestConversationPreviewsFromSql(sql, [...targetThreadIds]),
       ]);
       return {
         targetThreadIds,
@@ -11845,6 +11849,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         providerThreadRows,
         pendingTurnItemRows,
         pendingChildRows,
+        latestPreviewByThreadId,
       };
     });
 
@@ -11858,6 +11863,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       providerThreadRows,
       pendingTurnItemRows,
       pendingChildRows,
+      latestPreviewByThreadId,
     }: Effect.Success<ReturnType<typeof readShellSnapshotRows>>) {
       const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
         runRows,
@@ -11879,6 +11885,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           providerThreadsByThreadId,
           pendingTurnItemsByThreadId,
           pendingChildTasksByThreadId,
+          latestPreviewByThreadId,
         }),
       );
       const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));
@@ -12132,6 +12139,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             providerThreadsByThreadId,
             pendingTurnItemsByThreadId,
             pendingChildTasksByThreadId,
+            latestPreviewByThreadId: new Map(),
           }).pipe(
             Effect.map((state): AgentAwarenessThread => ({
               id: state.thread.id,
@@ -12476,6 +12484,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               providerThreadRows,
               pendingTurnItemRows,
               pendingChildRows,
+              latestPreviewByThreadId,
             ] = yield* Effect.all([
               forkSourceIds.length === 0
                 ? Effect.succeed([] as ReadonlyArray<ShellRunRow>)
@@ -12494,6 +12503,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ),
               ),
               pendingDelegatedChildQuery(sql, threadIds),
+              loadLatestConversationPreviewsFromSql(sql, [threadId]),
             ]);
             const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
               runRows,
@@ -12519,6 +12529,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 providerThreadsByThreadId,
                 pendingTurnItemsByThreadId,
                 pendingChildTasksByThreadId,
+                latestPreviewByThreadId,
               }),
             );
             const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));

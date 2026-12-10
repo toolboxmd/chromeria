@@ -114,7 +114,11 @@ describe("Promachos voice no-reply marker readers", () => {
     };
   };
 
-  const makeRunCompletedEvent = (sequence: number, runId: RunId) => ({
+  const makeRunStatusEvent = (
+    sequence: number,
+    runId: RunId,
+    status: "waiting" | "running" | "completed",
+  ) => ({
     sequence,
     commandId: null,
     event: {
@@ -127,16 +131,19 @@ describe("Promachos voice no-reply marker readers", () => {
         threadId,
         ordinal: sequence,
         provider: "codex",
-        status: "completed" as const,
+        status,
         requestedAt: now,
         startedAt: now,
-        completedAt: now,
+        completedAt: status === "completed" ? now : null,
         updatedAt: now,
         userMessageId: null,
         failure: null,
       } as never,
     },
   });
+
+  const makeRunCompletedEvent = (sequence: number, runId: RunId) =>
+    makeRunStatusEvent(sequence, runId, "completed");
 
   const makeTurnItemEvent = (sequence: number, item: OrchestrationV2TurnItem) => ({
     sequence,
@@ -305,13 +312,20 @@ describe("Promachos voice no-reply marker readers", () => {
       "[Thread update] The agent run completed.",
     );
 
-    // 6. Mid-run call start without snapshot treats unknown run as protected; seeded snapshot knows it.
+    // 6. Mid-run call start without snapshot keeps unknown run unknown across waiting -> running updates.
     const unseededState = createNarrationState(10);
     const preCallRun = RunId.make("run-pre-call");
     assert.strictEqual(
+      formatThreadEventForNarration(makeRunStatusEvent(11, preCallRun, "waiting"), unseededState),
+      "[Thread update] The agent run is waiting for user input or approval.",
+    );
+    assert.isNull(
+      formatThreadEventForNarration(makeRunStatusEvent(12, preCallRun, "running"), unseededState),
+    );
+    assert.strictEqual(
       formatThreadEventForNarration(
         makeTurnItemEvent(
-          11,
+          13,
           makeTurnItem({
             id: TurnItemId.make("item-unknown-marker"),
             runId: preCallRun,
@@ -324,6 +338,10 @@ describe("Promachos voice no-reply marker readers", () => {
         unseededState,
       ),
       "[Thread reply from Promachos agent] No reply.",
+    );
+    assert.strictEqual(
+      formatThreadEventForNarration(makeRunCompletedEvent(14, preCallRun), unseededState),
+      "[Thread update] The agent run completed.",
     );
 
     const seededState = createNarrationState(10, [
@@ -532,6 +550,44 @@ describe("Promachos voice no-reply marker readers", () => {
           call: { id: "tc-status-failed-send", name: "get_status", args: {} },
         }).pipe(Effect.provide(failedSendLayer));
         assert.strictEqual(failedSendStatus.response.latestAssistantMessage, "No reply");
+
+        // Case D: user run with streaming prefix ("[[no-re" or "[[no-reply]]\n") hides the raw prefix in get_status.
+        const run6 = RunId.make("run-6-user-stream");
+        for (const prefix of ["[[no-re", `${NO_REPLY_MARKER}\n`]) {
+          const userStreamLayer = makeTestLayer([
+            makeTurnItem({
+              id: TurnItemId.make("a1"),
+              runId: run1,
+              ordinal: 1,
+              type: "assistant_message",
+              text: "Earlier reply.",
+              streaming: false,
+            }),
+            makeTurnItem({
+              id: TurnItemId.make("u6"),
+              runId: run6,
+              ordinal: 2,
+              type: "user_message",
+              createdBy: "user",
+              text: "Any news?",
+            }),
+            makeTurnItem({
+              id: TurnItemId.make("a6"),
+              runId: run6,
+              ordinal: 3,
+              type: "assistant_message",
+              text: prefix,
+              streaming: true,
+              status: "running",
+            }),
+          ]);
+          const streamStatus = yield* executePromachosVoiceToolCall({
+            threadId,
+            sessionScopes: [AuthOrchestrationReadScope],
+            call: { id: "tc-status-user-stream", name: "get_status", args: {} },
+          }).pipe(Effect.provide(userStreamLayer));
+          assert.strictEqual(streamStatus.response.latestAssistantMessage, "Earlier reply.");
+        }
       }),
   );
 });

@@ -173,6 +173,12 @@ describe("presentAssistantReply", () => {
       wake,
       { kind: "text", text: `# Literal marker\n    ${NO_REPLY_MARKER}` },
     ],
+    [
+      "marker inside indented code block after Setext heading stays",
+      `Example\n=======\n    ${NO_REPLY_MARKER}`,
+      wake,
+      { kind: "text", text: `Example\n=======\n    ${NO_REPLY_MARKER}` },
+    ],
 
     // Streaming prefixes (wake run) and diverging chunks
     [
@@ -328,6 +334,24 @@ describe("presentCodeViewAssistantReply", () => {
       { kind: "hidden" },
     ],
     [
+      "streaming exact marker with trailing newline stays hidden until complete",
+      `${NO_REPLY_MARKER}\n`,
+      true,
+      { kind: "hidden" },
+    ],
+    [
+      "streaming exact marker with CRLF stays hidden until complete",
+      `${NO_REPLY_MARKER}\r\n`,
+      true,
+      { kind: "hidden" },
+    ],
+    [
+      "streaming exact marker with trailing space stays hidden until complete",
+      `${NO_REPLY_MARKER}   `,
+      true,
+      { kind: "hidden" },
+    ],
+    [
       "streaming diverging text stays unmodified",
       `${NO_REPLY_MARKER}\nDeploy`,
       true,
@@ -360,6 +384,23 @@ describe("isFailedSendToUserToolItem", () => {
         toolName: "send_to_user",
         status: "completed",
         output: { isError: true, content: [{ type: "text", text: "Denied" }] },
+      }),
+    ).toBe(true);
+    expect(
+      isFailedSendToUserToolItem({
+        type: "dynamic_tool",
+        toolName: "t3-code · send_to_user complete",
+        status: "failed",
+      }),
+    ).toBe(true);
+    expect(
+      isFailedSendToUserToolItem({
+        type: "dynamic_tool",
+        toolName: "send_to_user",
+        status: "completed",
+        output: {
+          content: [{ type: "text", text: JSON.stringify({ error: "delivery failed" }) }],
+        },
       }),
     ).toBe(true);
     expect(

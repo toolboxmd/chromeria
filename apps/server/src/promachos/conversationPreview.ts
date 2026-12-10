@@ -1,6 +1,7 @@
 import {
   isKeepWarmPingMessage,
   MessageId,
+  ThreadId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2LatestVisibleMessageSummary,
   type OrchestrationV2Run,
@@ -9,12 +10,16 @@ import {
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import { isAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContextReferences";
 import {
+  isExactNoReplyMarker,
   isFailedSendToUserToolItem,
-  NO_REPLY_MARKER,
   presentAssistantReply,
   type PresentAssistantReplyOptions,
 } from "@t3tools/shared/noReply";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 
 import { nonPlaceholderMessageCondition } from "../orchestration-v2/messageSearchIndex.ts";
@@ -23,19 +28,28 @@ import { nonPlaceholderMessageCondition } from "../orchestration-v2/messageSearc
 export const CONVERSATION_PREVIEW_MAX_CHARS = 64;
 // Markdown is stripped from at most this much of the stored text.
 const PREVIEW_SOURCE_CHARS = 1_000;
-const NO_REPLY_PREVIEW_NOTE = "No reply";
+// Recent candidate messages fetched per thread before scanning older history for hidden wakes.
+const PREVIEW_CANDIDATE_BATCH_SIZE = 8;
 
-function previewMessageText(
+type PreviewCandidateClassification =
+  | { readonly kind: "hidden" }
+  | { readonly kind: "noReplyNote" }
+  | { readonly kind: "text"; readonly text: string };
+
+function classifyPreviewMessage(
   message: Pick<OrchestrationV2ConversationMessage, "role" | "text">,
   options?: Omit<PresentAssistantReplyOptions, "streaming">,
-): string | null {
-  if (message.role !== "assistant") return message.text;
+): PreviewCandidateClassification {
+  if (message.role !== "assistant") {
+    return { kind: "text", text: message.text };
+  }
   const presented = presentAssistantReply(message.text, {
     streaming: false,
     ...options,
   });
-  if (presented.kind === "hidden") return null;
-  return presented.kind === "noReplyNote" ? NO_REPLY_PREVIEW_NOTE : presented.text;
+  if (presented.kind === "hidden") return { kind: "hidden" };
+  if (presented.kind === "noReplyNote") return { kind: "noReplyNote" };
+  return { kind: "text", text: presented.text };
 }
 
 function truncatePreviewSource(text: string): string {
@@ -45,104 +59,133 @@ function truncatePreviewSource(text: string): string {
     .join("");
 }
 
-/**
- * SQL predicate excluding assistant messages whose complete text is the exact no-reply marker
- * (ASCII whitespace trimmed). Shared by scheduled-run history and message search.
- */
-export const nonNoReplyAssistantMessageCondition = (sql: SqlClient.SqlClient, row: string) =>
-  sql.literal(`NOT (
-    ${row}.role = 'assistant'
-    AND trim(coalesce(json_extract(${row}.payload_json, '$.text'), ''), char(32, 9, 10, 13, 12, 11)) = '${NO_REPLY_MARKER}'
-  )`);
-
-/**
- * Selects the full text when an assistant message starts or ends with `NO_REPLY_MARKER` so JS
- * can strip boundary markers before truncating to `maxChars`; otherwise truncates in SQL.
- */
-export const previewTextBeforeTruncateSql = (
-  sql: SqlClient.SqlClient,
-  row: string,
-  maxChars: number = PREVIEW_SOURCE_CHARS,
-) =>
-  sql.literal(`CASE
-    WHEN ${row}.role = 'assistant'
-      AND (
-        substr(ltrim(coalesce(json_extract(${row}.payload_json, '$.text'), ''), char(32, 9, 10, 13, 12, 11)), 1, ${NO_REPLY_MARKER.length}) = '${NO_REPLY_MARKER}'
-        OR substr(rtrim(coalesce(json_extract(${row}.payload_json, '$.text'), ''), char(32, 9, 10, 13, 12, 11)), -${NO_REPLY_MARKER.length}) = '${NO_REPLY_MARKER}'
-      )
-    THEN json_extract(${row}.payload_json, '$.text')
-    ELSE substr(json_extract(${row}.payload_json, '$.text'), 1, ${maxChars})
-  END`);
-
-/**
- * Excludes only hideable exact-marker assistant messages: non-null run, no attachments, no
- * user-created message in the run, and no failed `send_to_user` tool call in the run.
- */
-const nonHideableNoReplyAssistantMessageCondition = (sql: SqlClient.SqlClient, row: string) =>
-  sql.literal(`NOT (
-    ${row}.role = 'assistant'
-    AND trim(coalesce(json_extract(${row}.payload_json, '$.text'), ''), char(32, 9, 10, 13, 12, 11)) = '${NO_REPLY_MARKER}'
-    AND ${row}.run_id IS NOT NULL
-    AND coalesce(json_array_length(json_extract(${row}.payload_json, '$.attachments')), 0) = 0
-    AND NOT EXISTS (
-      SELECT 1 FROM orchestration_v2_projection_messages u
-      WHERE u.run_id = ${row}.run_id
-        AND u.role = 'user'
-        AND COALESCE(json_extract(u.payload_json, '$.createdBy'), 'user') = 'user'
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM orchestration_v2_projection_turn_items ti
-      WHERE ti.run_id = ${row}.run_id
-        AND (
-          (
-            ti.type = 'user_message'
-            AND COALESCE(json_extract(ti.payload_json, '$.createdBy'), 'user') = 'user'
-          )
-          OR (
-            ti.type = 'assistant_message'
-            AND json_extract(ti.payload_json, '$.messageId') = ${row}.message_id
-            AND coalesce(json_array_length(json_extract(ti.payload_json, '$.attachments')), 0) > 0
-          )
-          OR (
-            ti.type = 'dynamic_tool'
-            AND (
-              lower(coalesce(json_extract(ti.payload_json, '$.toolName'), '')) = 'send_to_user'
-              OR lower(coalesce(json_extract(ti.payload_json, '$.toolName'), '')) GLOB '*[_.:/ -]send_to_user'
-            )
-            AND (
-              ti.status IN ('failed', 'cancelled')
-              OR json_extract(ti.payload_json, '$.output.isError') = 1
-              OR json_extract(ti.payload_json, '$.output.is_error') = 1
-              OR (
-                typeof(json_extract(ti.payload_json, '$.output')) = 'text'
-                AND json_valid(json_extract(ti.payload_json, '$.output'))
-                AND (
-                  json_extract(json_extract(ti.payload_json, '$.output'), '$.isError') = 1
-                  OR json_extract(json_extract(ti.payload_json, '$.output'), '$.is_error') = 1
-                )
-              )
-            )
-          )
-        )
-    )
-  )`);
-
-/**
- * The newest message a conversation list may quote: a finished assistant message or one the user
- * wrote. The same messages search indexes, so wakes, compaction prompts and attachment
- * placeholders never show. System notices are excluded by run in `leftConversation` and
- * `latestPreviewMessageSql`.
- */
-function isConversationPreviewMessage(
-  message: Pick<OrchestrationV2ConversationMessage, "role" | "createdBy" | "streaming" | "text">,
-  replyOptions?: Omit<PresentAssistantReplyOptions, "streaming">,
-): boolean {
-  if (message.streaming) return false;
-  if (message.role !== "assistant" && !(message.role === "user" && message.createdBy === "user"))
-    return false;
-  if (isAttachmentOnlyBootstrapPrompt(message.text)) return false;
-  return previewMessageText(message, replyOptions) !== null;
+function buildPreviewSummary(
+  candidate: {
+    readonly id: MessageId;
+    readonly role: OrchestrationV2ConversationMessage["role"];
+    readonly updatedAt: DateTime.Utc;
+  },
+  classified: Exclude<PreviewCandidateClassification, { readonly kind: "hidden" }>,
+): OrchestrationV2LatestVisibleMessageSummary | null {
+  if (classified.kind === "noReplyNote") {
+    return {
+      id: candidate.id,
+      role: candidate.role,
+      text: "",
+      noReply: true,
+      updatedAt: candidate.updatedAt,
+    };
+  }
+  const text = conversationPreviewText(truncatePreviewSource(classified.text));
+  return text === null
+    ? null
+    : { id: candidate.id, role: candidate.role, text, updatedAt: candidate.updatedAt };
 }
+
+export interface SqlMarkerRunFacts {
+  readonly runsWithUser: ReadonlySet<string>;
+  readonly runsWithFailedSendToUser: ReadonlySet<string>;
+  readonly attachedAssistantMessageIds: ReadonlySet<string>;
+}
+
+const decodeJsonPayload = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
+const EMPTY_MARKER_RUN_FACTS: SqlMarkerRunFacts = {
+  runsWithUser: new Set(),
+  runsWithFailedSendToUser: new Set(),
+  attachedAssistantMessageIds: new Set(),
+};
+
+/**
+ * Loads run facts needed by `presentAssistantReply` for candidate exact-marker runs only,
+ * evaluating `isFailedSendToUserToolItem` in JS so SQL never duplicates tool/output parsing.
+ */
+export const loadMarkerRunFactsFromSql = Effect.fn("ConversationPreview.loadMarkerRunFactsFromSql")(
+  function* (
+    sql: SqlClient.SqlClient,
+    runIds: ReadonlyArray<string>,
+    assistantMessageIds: ReadonlyArray<string>,
+  ) {
+    const uniqueRunIds = [...new Set(runIds)];
+    const uniqueMessageIds = [...new Set(assistantMessageIds)];
+    if (uniqueRunIds.length === 0) return EMPTY_MARKER_RUN_FACTS;
+
+    const [userMessageRuns, turnItemRows] = yield* Effect.all([
+      sql<{ readonly run_id: string }>`
+        SELECT DISTINCT run_id
+        FROM orchestration_v2_projection_messages
+        WHERE run_id IN ${sql.in(uniqueRunIds)}
+          AND role = 'user'
+          AND json_valid(payload_json)
+          AND COALESCE(json_extract(payload_json, '$.createdBy'), 'user') = 'user'
+          AND json_extract(payload_json, '$.scheduledTaskId') IS NULL
+          AND json_extract(payload_json, '$.senderThreadId') IS NULL
+          AND json_extract(payload_json, '$.idleCompaction') IS NULL
+      `,
+      sql<{
+        readonly run_id: string | null;
+        readonly type: string;
+        readonly status: string;
+        readonly payload_json: string;
+      }>`
+        SELECT run_id, type, status, payload_json
+        FROM orchestration_v2_projection_turn_items
+        WHERE run_id IN ${sql.in(uniqueRunIds)}
+          AND type IN ('user_message', 'dynamic_tool', 'assistant_message')
+          AND json_valid(payload_json)
+      `,
+    ]);
+
+    const runsWithUser = new Set(userMessageRuns.map((row) => row.run_id));
+    const runsWithFailedSendToUser = new Set<string>();
+    const attachedAssistantMessageIds = new Set<string>();
+    const messageIdSet = new Set(uniqueMessageIds);
+
+    for (const row of turnItemRows) {
+      if (row.run_id === null) continue;
+      const decoded = decodeJsonPayload(row.payload_json);
+      if (Option.isNone(decoded) || !Predicate.isObject(decoded.value)) continue;
+      const payload = decoded.value;
+      if (row.type === "user_message") {
+        if (
+          (payload.createdBy === undefined || payload.createdBy === "user") &&
+          payload.scheduledTaskId === undefined &&
+          payload.senderThreadId === undefined &&
+          payload.idleCompaction === undefined
+        ) {
+          runsWithUser.add(row.run_id);
+        }
+      } else if (row.type === "dynamic_tool") {
+        if (
+          isFailedSendToUserToolItem({
+            type: "dynamic_tool",
+            toolName: typeof payload.toolName === "string" ? payload.toolName : null,
+            status: row.status,
+            output: payload.output,
+          })
+        ) {
+          runsWithFailedSendToUser.add(row.run_id);
+        }
+      } else if (row.type === "assistant_message") {
+        const messageId = typeof payload.messageId === "string" ? payload.messageId : null;
+        if (
+          messageId !== null &&
+          messageIdSet.has(messageId) &&
+          Array.isArray(payload.attachments) &&
+          payload.attachments.length > 0
+        ) {
+          attachedAssistantMessageIds.add(messageId);
+        }
+      }
+    }
+
+    return {
+      runsWithUser,
+      runsWithFailedSendToUser,
+      attachedAssistantMessageIds,
+    } satisfies SqlMarkerRunFacts;
+  },
+);
 
 // A rolled-back run left the conversation; a queued or unstarted cancelled one never reached it,
 // and a keep-warm ping's reply is not conversation.
@@ -170,7 +213,14 @@ export function conversationPreviewFromProjection(
   const runsWithFailedSendToUser = new Set<string>();
   const attachedAssistantMessageIds = new Set<string>();
   for (const message of messages) {
-    if (message.runId !== null && message.role === "user" && message.createdBy === "user") {
+    if (
+      message.runId !== null &&
+      message.role === "user" &&
+      message.createdBy === "user" &&
+      message.scheduledTaskId === undefined &&
+      message.senderThreadId === undefined &&
+      message.idleCompaction === undefined
+    ) {
       runsWithUser.add(message.runId);
     }
   }
@@ -187,112 +237,189 @@ export function conversationPreviewFromProjection(
       }
     }
   }
-  const replyOptionsFor = (
-    message: OrchestrationV2ConversationMessage,
-  ): Omit<PresentAssistantReplyOptions, "streaming"> => ({
-    runHasUser: message.runId === null ? undefined : runsWithUser.has(message.runId),
-    runHasFailedSendToUser: message.runId !== null && runsWithFailedSendToUser.has(message.runId),
-    hasAttachments:
-      (message.attachments?.length ?? 0) > 0 || attachedAssistantMessageIds.has(message.id),
-  });
+
   let latest: OrchestrationV2ConversationMessage | null = null;
+  let latestClassified: Exclude<
+    PreviewCandidateClassification,
+    { readonly kind: "hidden" }
+  > | null = null;
   for (const message of messages) {
-    if (!isConversationPreviewMessage(message, replyOptionsFor(message))) continue;
+    if (message.streaming) continue;
+    if (message.role !== "assistant" && !(message.role === "user" && message.createdBy === "user"))
+      continue;
+    if (isAttachmentOnlyBootstrapPrompt(message.text)) continue;
     if (message.runId !== null && leftRunIds.has(message.runId)) continue;
+    const classified = classifyPreviewMessage(message, {
+      runHasUser: message.runId === null ? undefined : runsWithUser.has(message.runId),
+      runHasFailedSendToUser: message.runId !== null && runsWithFailedSendToUser.has(message.runId),
+      hasAttachments:
+        (message.attachments?.length ?? 0) > 0 || attachedAssistantMessageIds.has(message.id),
+    });
+    if (classified.kind === "hidden") continue;
     if (
       latest === null ||
       DateTime.toEpochMillis(message.createdAt) > DateTime.toEpochMillis(latest.createdAt) ||
       (DateTime.toEpochMillis(message.createdAt) === DateTime.toEpochMillis(latest.createdAt) &&
         message.id > latest.id)
-    )
+    ) {
       latest = message;
+      latestClassified = classified;
+    }
   }
-  if (latest === null) return null;
-  const normalized = previewMessageText(latest, replyOptionsFor(latest));
-  if (normalized === null) return null;
-  const text = conversationPreviewText(truncatePreviewSource(normalized));
-  return text === null
-    ? null
-    : { id: latest.id, role: latest.role, text, updatedAt: latest.updatedAt };
+  if (latest === null || latestClassified === null) return null;
+  return buildPreviewSummary(latest, latestClassified);
 }
 
-/**
- * Mirrors `isConversationPreviewMessage` and the subagent check in `conversationPreviewFromProjection`.
- * Search's own condition also drops archived, delegated and other unlisted threads, which lists show.
- */
-const previewMessageCondition = (sql: SqlClient.SqlClient, row: string) => sql`
-  ${sql.literal(`
-  ${row}.streaming = 0
-  AND json_valid(${row}.payload_json)
-  AND (
-    ${row}.role = 'assistant'
-    OR (
-      ${row}.role = 'user'
-      AND COALESCE(json_extract(${row}.payload_json, '$.createdBy'), 'user') = 'user'
-    )
-  )
-  AND NOT EXISTS (
-    SELECT 1 FROM orchestration_v2_projection_threads AS subagent_threads
-    WHERE subagent_threads.thread_id = ${row}.thread_id
-      AND json_valid(subagent_threads.payload_json)
-      AND json_extract(subagent_threads.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-  )
-`)}
-  AND ${nonPlaceholderMessageCondition(sql, row)}
-  AND ${nonHideableNoReplyAssistantMessageCondition(sql, row)}
-`;
+type SqlPreviewCandidateRow = {
+  readonly message_id: string;
+  readonly run_id: string | null;
+  readonly role: OrchestrationV2ConversationMessage["role"];
+  readonly text: string | null;
+  readonly has_attachments: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+};
 
 /**
- * A shell query column: the newest preview message of thread `t` as JSON, read through the
- * messages' (thread_id, created_at) index. Decode it with `conversationPreviewFromRow`.
+ * Loads the newest visible preview message per thread from SQLite using bounded indexed batches
+ * of full candidate messages, classifying markers exclusively in JS via `presentAssistantReply`.
  */
-export const latestPreviewMessageSql = (sql: SqlClient.SqlClient) => sql`(
-  SELECT json_object(
-    'id', message.message_id,
-    'role', message.role,
-    'text', ${previewTextBeforeTruncateSql(sql, "message")},
-    'updatedAt', message.updated_at
-  )
-  FROM orchestration_v2_projection_messages message
-  WHERE message.thread_id = t.thread_id
-    AND ${previewMessageCondition(sql, "message")}
-    AND NOT EXISTS (
-      SELECT 1 FROM orchestration_v2_projection_runs run
-      WHERE run.run_id = message.run_id
-        AND (
-          coalesce(json_extract(run.payload_json, '$.userMessageId'), '') LIKE 'keep-warm:%'
-          OR run.status IN ('rolled_back', 'queued')
-          OR (run.status = 'cancelled' AND json_extract(run.payload_json, '$.startedAt') IS NULL)
-        )
-    )
-  ORDER BY message.created_at DESC, message.message_id DESC
-  LIMIT 1
-)`;
+export const loadLatestConversationPreviewsFromSql = Effect.fn(
+  "ConversationPreview.loadLatestFromSql",
+)(function* (sql: SqlClient.SqlClient, threadIds: ReadonlyArray<ThreadId>) {
+  const resolved = new Map<ThreadId, OrchestrationV2LatestVisibleMessageSummary | null>();
+  if (threadIds.length === 0) return resolved;
 
-export function conversationPreviewFromRow(
-  json: string | null,
-): OrchestrationV2LatestVisibleMessageSummary | null {
-  if (json === null) return null;
-  const row = JSON.parse(json) as {
-    readonly id: string;
-    readonly role: OrchestrationV2ConversationMessage["role"];
-    readonly text: string | null;
-    readonly updatedAt: string;
+  type PendingCursor = {
+    readonly threadId: ThreadId;
+    readonly beforeCreatedAt: string | null;
+    readonly beforeMessageId: string | null;
   };
-  // Hideable exact markers were excluded by `latestPreviewMessageSql`; any surviving exact
-  // marker belongs to a protected run and renders as the "No reply" note.
-  const normalized = previewMessageText({ role: row.role, text: row.text ?? "" });
-  if (normalized === null) return null;
-  const text = conversationPreviewText(truncatePreviewSource(normalized));
-  return text === null
-    ? null
-    : {
-        id: MessageId.make(row.id),
-        role: row.role,
-        text,
-        updatedAt: DateTime.makeUnsafe(row.updatedAt),
-      };
-}
+
+  let pending: Array<PendingCursor> = [...new Set(threadIds)].map((threadId) => ({
+    threadId,
+    beforeCreatedAt: null,
+    beforeMessageId: null,
+  }));
+
+  while (pending.length > 0) {
+    const batches = yield* Effect.forEach(pending, (entry) =>
+      sql<SqlPreviewCandidateRow>`
+          SELECT
+            message.message_id,
+            message.run_id,
+            message.role,
+            json_extract(message.payload_json, '$.text') AS text,
+            CASE
+              WHEN coalesce(json_array_length(json_extract(message.payload_json, '$.attachments')), 0) > 0
+              THEN 1 ELSE 0
+            END AS has_attachments,
+            message.created_at,
+            message.updated_at
+          FROM orchestration_v2_projection_messages message
+          WHERE message.thread_id = ${entry.threadId}
+            AND message.streaming = 0
+            AND json_valid(message.payload_json)
+            AND (
+              message.role = 'assistant'
+              OR (
+                message.role = 'user'
+                AND COALESCE(json_extract(message.payload_json, '$.createdBy'), 'user') = 'user'
+              )
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_threads AS subagent_threads
+              WHERE subagent_threads.thread_id = message.thread_id
+                AND json_valid(subagent_threads.payload_json)
+                AND json_extract(subagent_threads.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+            )
+            AND ${nonPlaceholderMessageCondition(sql, "message")}
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runs run
+              WHERE run.run_id = message.run_id
+                AND (
+                  coalesce(json_extract(run.payload_json, '$.userMessageId'), '') LIKE 'keep-warm:%'
+                  OR run.status IN ('rolled_back', 'queued')
+                  OR (run.status = 'cancelled' AND json_extract(run.payload_json, '$.startedAt') IS NULL)
+                )
+            )
+            ${
+              entry.beforeCreatedAt === null
+                ? sql``
+                : sql`AND (
+                    message.created_at < ${entry.beforeCreatedAt}
+                    OR (message.created_at = ${entry.beforeCreatedAt} AND message.message_id < ${entry.beforeMessageId})
+                  )`
+            }
+          ORDER BY message.created_at DESC, message.message_id DESC
+          LIMIT ${PREVIEW_CANDIDATE_BATCH_SIZE}
+        `.pipe(Effect.map((rows) => ({ threadId: entry.threadId, rows }))),
+    );
+
+    const markerRunIds: string[] = [];
+    const markerAssistantMessageIds: string[] = [];
+    for (const batch of batches) {
+      for (const row of batch.rows) {
+        if (row.role === "assistant" && isExactNoReplyMarker(row.text ?? "")) {
+          if (row.run_id !== null) markerRunIds.push(row.run_id);
+          markerAssistantMessageIds.push(row.message_id);
+        }
+      }
+    }
+
+    const runFacts =
+      markerRunIds.length > 0
+        ? yield* loadMarkerRunFactsFromSql(sql, markerRunIds, markerAssistantMessageIds)
+        : EMPTY_MARKER_RUN_FACTS;
+
+    const nextPending: Array<PendingCursor> = [];
+    for (const batch of batches) {
+      let matched = false;
+      for (const row of batch.rows) {
+        const text = row.text ?? "";
+        const classified = classifyPreviewMessage(
+          { role: row.role, text },
+          {
+            runHasUser: row.run_id === null ? undefined : runFacts.runsWithUser.has(row.run_id),
+            runHasFailedSendToUser:
+              row.run_id !== null && runFacts.runsWithFailedSendToUser.has(row.run_id),
+            hasAttachments:
+              row.has_attachments === 1 || runFacts.attachedAssistantMessageIds.has(row.message_id),
+          },
+        );
+        if (classified.kind === "hidden") continue;
+        resolved.set(
+          batch.threadId,
+          buildPreviewSummary(
+            {
+              id: MessageId.make(row.message_id),
+              role: row.role,
+              updatedAt: DateTime.makeUnsafe(row.updated_at),
+            },
+            classified,
+          ),
+        );
+        matched = true;
+        break;
+      }
+      if (!matched) {
+        const lastRow = batch.rows[batch.rows.length - 1];
+        if (batch.rows.length === PREVIEW_CANDIDATE_BATCH_SIZE && lastRow !== undefined) {
+          nextPending.push({
+            threadId: batch.threadId,
+            beforeCreatedAt: lastRow.created_at,
+            beforeMessageId: lastRow.message_id,
+          });
+        } else {
+          resolved.set(batch.threadId, null);
+        }
+      }
+    }
+    pending = nextPending;
+  }
+
+  return resolved;
+});
 
 // A link target may hold one level of parentheses, as in `https://x.dev/a_(b)`.
 const LINK_TARGET = String.raw`\((?:[^()\s]|\([^()\s]*\))*(?:\s+"[^"]*")?\)`;

@@ -1,15 +1,17 @@
+import type { Root } from "mdast";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
+
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
 import { compactDynamicToolOutput } from "./toolOutput.ts";
 
 /** Exact whole-message marker an agent emits when a turn needs no visible reply. */
 export const NO_REPLY_MARKER = "[[no-reply]]";
 
-/** ASCII whitespace shared with SQLite `trim(x, char(32, 9, 10, 13, 12, 11))`. */
+/** ASCII whitespace shared across marker checks. */
 const ASCII_WS_LEAD = /^[ \t\n\r\f\v]+/;
 const ASCII_WS_TRIM = /^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g;
-const FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})/;
-const ATX_HEADING = /^[ ]{0,3}#{1,6}(?:[ \t]|$)/;
-const THEMATIC_BREAK = /^[ ]{0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})$/;
+const markdownCodeParser = unified().use(remarkParse);
 
 export interface PresentAssistantReplyOptions {
   readonly streaming?: boolean | undefined;
@@ -36,6 +38,12 @@ export function isExactNoReplyMarker(text: string): boolean {
   return trimAsciiWhitespace(text) === NO_REPLY_MARKER;
 }
 
+/** True while streaming text could still finish as an exact `NO_REPLY_MARKER` (incl. trailing whitespace). */
+export function isStreamingNoReplyPrefix(text: string): boolean {
+  const leadTrimmed = text.replace(ASCII_WS_LEAD, "");
+  return isExactNoReplyMarker(text) || NO_REPLY_MARKER.startsWith(leadTrimmed);
+}
+
 interface LineSpan {
   readonly start: number;
   readonly end: number;
@@ -46,9 +54,14 @@ function splitLineSpans(text: string): ReadonlyArray<LineSpan> {
   let start = 0;
   for (let index = 0; index < text.length; index += 1) {
     const code = text.charCodeAt(index);
-    if (code === 10 /* \n */) {
-      const end = index > start && text.charCodeAt(index - 1) === 13 /* \r */ ? index - 1 : index;
-      spans.push({ start, end });
+    if (code === 13 /* \r */) {
+      spans.push({ start, end: index });
+      if (text.charCodeAt(index + 1) === 10 /* \n */) {
+        index += 1;
+      }
+      start = index + 1;
+    } else if (code === 10 /* \n */) {
+      spans.push({ start, end: index });
       start = index + 1;
     }
   }
@@ -56,89 +69,59 @@ function splitLineSpans(text: string): ReadonlyArray<LineSpan> {
   return spans;
 }
 
-function indentColumns(line: string): number {
-  let cols = 0;
-  for (let index = 0; index < line.length; index += 1) {
-    const code = line.charCodeAt(index);
-    if (code === 32 /* space */) {
-      cols += 1;
-    } else if (code === 9 /* \t */) {
-      cols += 4 - (cols % 4);
-    } else {
-      break;
-    }
-  }
-  return cols;
+interface MdastNodeLike {
+  readonly type: string;
+  readonly position?:
+    | {
+        readonly start?: { readonly line?: number | undefined } | undefined;
+        readonly end?: { readonly line?: number | undefined } | undefined;
+      }
+    | undefined;
+  readonly children?: ReadonlyArray<unknown> | undefined;
 }
 
-function isLineInCodeBlockFlags(
-  lines: ReadonlyArray<LineSpan>,
-  text: string,
-): ReadonlyArray<boolean> {
-  const inCode: boolean[] = new Array<boolean>(lines.length).fill(false);
-  let fence: { readonly char: string; readonly length: number } | null = null;
-  let canStartIndentedCode = true;
-  let inIndentedCode = false;
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = text.slice(lines[index]!.start, lines[index]!.end);
-    if (fence !== null) {
-      const closeMatch = FENCE_OPEN.exec(line);
-      if (
-        closeMatch !== null &&
-        closeMatch[1]![0] === fence.char &&
-        closeMatch[1]!.length >= fence.length &&
-        trimAsciiWhitespace(line.slice(closeMatch[0].length)) === ""
-      ) {
-        fence = null;
-        canStartIndentedCode = true;
-      } else {
-        inCode[index] = true;
-      }
-      continue;
+function collectCodeLineRanges(
+  node: MdastNodeLike,
+  ranges: Array<readonly [number, number]>,
+): void {
+  if (node.type === "code") {
+    const startLine = node.position?.start?.line;
+    const endLine = node.position?.end?.line;
+    if (startLine !== undefined && endLine !== undefined) {
+      ranges.push([startLine, endLine]);
     }
-
-    if (trimAsciiWhitespace(line) === "") {
-      canStartIndentedCode = true;
-      continue;
-    }
-
-    if (indentColumns(line) >= 4 && (canStartIndentedCode || inIndentedCode)) {
-      inIndentedCode = true;
-      inCode[index] = true;
-      canStartIndentedCode = false;
-      continue;
-    }
-
-    inIndentedCode = false;
-    const openMatch = FENCE_OPEN.exec(line);
-    if (openMatch !== null) {
-      const marker = openMatch[1]!;
-      const rest = line.slice(openMatch[0].length);
-      if (marker[0] !== "`" || !rest.includes("`")) {
-        fence = { char: marker[0]!, length: marker.length };
-        canStartIndentedCode = false;
-        continue;
-      }
-    }
-
-    canStartIndentedCode = ATX_HEADING.test(line) || THEMATIC_BREAK.test(line);
+    return;
   }
-  return inCode;
+  if (node.children === undefined) return;
+  for (const child of node.children) {
+    if (typeof child === "object" && child !== null && "type" in child) {
+      collectCodeLineRanges(child as MdastNodeLike, ranges);
+    }
+  }
+}
+
+function isLineInsideMarkdownCodeBlock(
+  codeLineRanges: ReadonlyArray<readonly [number, number]>,
+  lineIndex: number,
+): boolean {
+  const lineNumber = lineIndex + 1;
+  for (const [startLine, endLine] of codeLineRanges) {
+    if (lineNumber >= startLine && lineNumber <= endLine) return true;
+  }
+  return false;
 }
 
 /**
  * Classifies an assistant reply for Code view, copy, and in-thread find:
- * hides streaming marker prefixes until they diverge or complete, renders exact
- * markers as `noReplyNote`, and leaves all other text unmodified (no stripping).
+ * hides streaming marker prefixes (including trailing-whitespace variants) until they diverge
+ * or complete, renders exact markers as `noReplyNote`, and leaves all other text unmodified.
  */
 export function presentCodeViewAssistantReply(
   text: string,
   options: { readonly streaming?: boolean | undefined } = {},
 ): AssistantReplyPresentation {
   if (options.streaming) {
-    const leadTrimmed = text.replace(ASCII_WS_LEAD, "");
-    if (NO_REPLY_MARKER.startsWith(leadTrimmed)) {
+    if (isStreamingNoReplyPrefix(text)) {
       return { kind: "hidden" };
     }
     return { kind: "text", text };
@@ -166,11 +149,8 @@ export function presentAssistantReply(
     return canHide ? { kind: "hidden" } : { kind: "noReplyNote" };
   }
 
-  if (options.streaming) {
-    const leadTrimmed = text.replace(ASCII_WS_LEAD, "");
-    if (NO_REPLY_MARKER.startsWith(leadTrimmed)) {
-      return canHide ? { kind: "hidden" } : { kind: "text", text };
-    }
+  if (options.streaming && isStreamingNoReplyPrefix(text)) {
+    return canHide ? { kind: "hidden" } : { kind: "text", text };
   }
 
   const lines = splitLineSpans(text);
@@ -188,15 +168,24 @@ export function presentAssistantReply(
     return { kind: "text", text };
   }
 
-  const inCode = isLineInCodeBlockFlags(lines, text);
-  const stripFirst =
-    !inCode[firstNonBlank] &&
+  const firstMatches =
     trimAsciiWhitespace(text.slice(lines[firstNonBlank]!.start, lines[firstNonBlank]!.end)) ===
-      NO_REPLY_MARKER;
-  const stripLast =
-    !inCode[lastNonBlank] &&
+    NO_REPLY_MARKER;
+  const lastMatches =
     trimAsciiWhitespace(text.slice(lines[lastNonBlank]!.start, lines[lastNonBlank]!.end)) ===
-      NO_REPLY_MARKER;
+    NO_REPLY_MARKER;
+
+  if (!firstMatches && !lastMatches) {
+    return { kind: "text", text };
+  }
+
+  // Only invoke remark-parse on multi-line messages with a boundary marker candidate.
+  const tree: Root = markdownCodeParser.parse(text);
+  const codeLineRanges: Array<readonly [number, number]> = [];
+  collectCodeLineRanges(tree, codeLineRanges);
+
+  const stripFirst = firstMatches && !isLineInsideMarkdownCodeBlock(codeLineRanges, firstNonBlank);
+  const stripLast = lastMatches && !isLineInsideMarkdownCodeBlock(codeLineRanges, lastNonBlank);
 
   if (!stripFirst && !stripLast) {
     return { kind: "text", text };

@@ -21,9 +21,8 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
   CONVERSATION_PREVIEW_MAX_CHARS,
   conversationPreviewFromProjection,
-  conversationPreviewFromRow,
   conversationPreviewText,
-  latestPreviewMessageSql,
+  loadLatestConversationPreviewsFromSql,
 } from "./conversationPreview.ts";
 
 describe("conversationPreviewText", () => {
@@ -157,7 +156,8 @@ describe("conversationPreviewText", () => {
 
 describe("no-reply marker in JS and SQL conversation previews", () => {
   const threadId = ThreadId.make("thread-preview-no-reply");
-  const t = (sec: number) => DateTime.makeUnsafe(`2026-12-10T10:00:0${sec}.000Z`);
+  const t = (sec: number) =>
+    DateTime.makeUnsafe(`2026-12-10T10:00:${String(sec).padStart(2, "0")}.000Z`);
 
   type PreviewTestMessage = {
     readonly id: string;
@@ -268,7 +268,7 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
         )
       `;
       for (const msg of messages) {
-        const iso = `2026-12-10T10:00:0${msg.sec}.000Z`;
+        const iso = `2026-12-10T10:00:${String(msg.sec).padStart(2, "0")}.000Z`;
         const runId = msg.runId === undefined ? `run-${msg.id}` : msg.runId;
         yield* sql`
           INSERT INTO orchestration_v2_projection_messages (
@@ -298,12 +298,8 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
           )
         `;
       }
-      const [row] = yield* sql<{ readonly preview: string | null }>`
-        SELECT ${latestPreviewMessageSql(sql)} AS preview
-        FROM orchestration_v2_projection_threads t
-        WHERE t.thread_id = ${threadId}
-      `;
-      return conversationPreviewFromRow(row?.preview ?? null);
+      const previews = yield* loadLatestConversationPreviewsFromSql(sql, [threadId]);
+      return previews.get(threadId) ?? null;
     }).pipe(Effect.provide(SqlitePersistence.layerMemory));
 
   effectIt.effect(
@@ -363,6 +359,37 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
         assert.strictEqual(jsTwo?.text, `${NO_REPLY_MARKER} ${NO_REPLY_MARKER}`);
         assert.deepStrictEqual(sqlTwo, jsTwo);
 
+        const midMarkerAtTruncationBoundary = [
+          {
+            id: "m1",
+            role: "assistant" as const,
+            text: `A${" ".repeat(986)}\n${NO_REPLY_MARKER}\nB`,
+            sec: 1,
+          },
+        ];
+        const jsMid = conversationPreviewFromProjection(
+          makeProjection(midMarkerAtTruncationBoundary),
+        );
+        const sqlMid = yield* querySqlPreview(midMarkerAtTruncationBoundary);
+        assert.strictEqual(jsMid?.text, `A ${NO_REPLY_MARKER}`);
+        assert.deepStrictEqual(sqlMid, jsMid);
+
+        // Exceeds one SQL candidate batch (8 rows) of consecutive hidden wakes.
+        const manyHiddenWakes: Array<PreviewTestMessage> = [
+          { id: "m0", role: "assistant", text: "Older real reply.", sec: 1 },
+          ...Array.from({ length: 10 }, (_, idx) => ({
+            id: `w${idx + 1}`,
+            role: "assistant" as const,
+            text: NO_REPLY_MARKER,
+            sec: idx + 2,
+          })),
+        ];
+        const jsPaged = conversationPreviewFromProjection(makeProjection(manyHiddenWakes));
+        const sqlPaged = yield* querySqlPreview(manyHiddenWakes);
+        assert.strictEqual(jsPaged?.id, MessageId.make("m0"));
+        assert.strictEqual(jsPaged?.text, "Older real reply.");
+        assert.deepStrictEqual(sqlPaged, jsPaged);
+
         const userProtectedMessages = [
           { id: "u1", runId: "run-user", role: "user" as const, text: "Any alerts left?", sec: 1 },
           {
@@ -385,9 +412,11 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
         );
         const sqlUserProtected = yield* querySqlPreview(userProtectedMessages);
         assert.strictEqual(jsUserProtected?.id, MessageId.make("a1"));
-        assert.strictEqual(jsUserProtected?.text, "No reply");
+        assert.strictEqual(jsUserProtected?.noReply, true);
+        assert.strictEqual(jsUserProtected?.text, "");
         assert.deepStrictEqual(sqlUserProtected, jsUserProtected);
 
+        // Provider-labelled failed send_to_user ("t3-code · send_to_user complete").
         const failedSendMessages = [
           { id: "a1", runId: "run-old", role: "assistant" as const, text: "Old reply.", sec: 1 },
           {
@@ -402,7 +431,7 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
           {
             id: "t-fail",
             runId: "run-fail",
-            toolName: "mcp__t3-code__send_to_user",
+            toolName: "t3-code · send_to_user complete",
             status: "failed",
           },
         ];
@@ -411,8 +440,28 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
         );
         const sqlFailedSend = yield* querySqlPreview(failedSendMessages, failedSendTools);
         assert.strictEqual(jsFailedSend?.id, MessageId.make("a2"));
-        assert.strictEqual(jsFailedSend?.text, "No reply");
+        assert.strictEqual(jsFailedSend?.noReply, true);
         assert.deepStrictEqual(sqlFailedSend, jsFailedSend);
+
+        // Completed send_to_user whose nested MCP text block contains {"error":"delivery failed"}.
+        const nestedErrorTools: ReadonlyArray<PreviewTestTool> = [
+          {
+            id: "t-nested-err",
+            runId: "run-fail",
+            toolName: "send_to_user",
+            status: "completed",
+            output: {
+              content: [{ type: "text", text: JSON.stringify({ error: "delivery failed" }) }],
+            },
+          },
+        ];
+        const jsNestedErr = conversationPreviewFromProjection(
+          makeProjection(failedSendMessages, nestedErrorTools),
+        );
+        const sqlNestedErr = yield* querySqlPreview(failedSendMessages, nestedErrorTools);
+        assert.strictEqual(jsNestedErr?.id, MessageId.make("a2"));
+        assert.strictEqual(jsNestedErr?.noReply, true);
+        assert.deepStrictEqual(sqlNestedErr, jsNestedErr);
 
         const attachedMessages: ReadonlyArray<PreviewTestMessage> = [
           { id: "a1", runId: "run-old", role: "assistant" as const, text: "Old reply.", sec: 1 },
@@ -436,7 +485,7 @@ describe("no-reply marker in JS and SQL conversation previews", () => {
         const jsAttached = conversationPreviewFromProjection(makeProjection(attachedMessages));
         const sqlAttached = yield* querySqlPreview(attachedMessages);
         assert.strictEqual(jsAttached?.id, MessageId.make("a2"));
-        assert.strictEqual(jsAttached?.text, "No reply");
+        assert.strictEqual(jsAttached?.noReply, true);
         assert.deepStrictEqual(sqlAttached, jsAttached);
 
         const userMarkerMessages = [
