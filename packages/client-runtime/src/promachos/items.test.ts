@@ -463,6 +463,63 @@ describe("promachosNoticeForTurnItem", () => {
       }),
     ).toBe(false);
   });
+
+  it("classifies completed send_to_user status lines as notices with kind tones and delegated task targets", () => {
+    const cases = [
+      { kind: "started", tone: "running" },
+      { kind: "needs_you", tone: "warning" },
+      { kind: "failed", tone: "failed" },
+      { kind: "done", tone: "completed" },
+      { kind: "changed", tone: "neutral" },
+    ] as const;
+
+    for (const { kind, tone } of cases) {
+      const item: OrchestrationV2TurnItem = {
+        ...base,
+        type: "dynamic_tool",
+        toolName: "mcp__t3-code__send_to_user",
+        input: { message: `Status ${kind}`, status: { kind } },
+        output: { statusLine: { kind, text: `Subagent: Status ${kind}` } },
+      };
+      expect(promachosTurnItemDisposition(item), kind).toBe("notice");
+      expect(promachosNoticeForTurnItem(item), kind).toEqual({
+        label: `Subagent: Status ${kind}`,
+        tone,
+      });
+    }
+
+    const withDelegatedTask: OrchestrationV2TurnItem = {
+      ...base,
+      type: "dynamic_tool",
+      toolName: "mcp__t3-code__send_to_user",
+      input: { message: "Fade fix is live", status: { kind: "done", job: "task-9" } },
+      output: {
+        statusLine: {
+          kind: "done",
+          text: "Fade fix is live",
+          job: { kind: "delegated_task", id: "task-9" },
+        },
+      },
+    };
+    expect(promachosNoticeForTurnItem(withDelegatedTask)).toEqual({
+      label: "Fade fix is live",
+      tone: "completed",
+      target: { subagentId: NodeId.make("task-9") },
+    });
+
+    const runningStatus: OrchestrationV2TurnItem = {
+      ...withDelegatedTask,
+      status: "running",
+    };
+    expect(promachosTurnItemDisposition(runningStatus)).toBe("hide");
+    expect(promachosNoticeForTurnItem(runningStatus)).toBeNull();
+
+    const erroredStatus: OrchestrationV2TurnItem = {
+      ...withDelegatedTask,
+      output: { isError: true, statusLine: { kind: "done", text: "Ignored" } },
+    };
+    expect(promachosTurnItemDisposition(erroredStatus)).toBe("hide");
+  });
 });
 
 describe("promachosStartsTimeGroup", () => {

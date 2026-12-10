@@ -9,7 +9,9 @@ import {
   resourcesFromToolItem,
   mcpToolResultOutput,
   SEND_TO_USER_MAX_LENGTH,
+  SEND_TO_USER_STATUS_MAX_LENGTH,
   sentMessageFromToolItem,
+  statusLineFromToolItem,
   toolOutputImages,
   toolOutputIndicatesFailure,
 } from "./toolOutput.ts";
@@ -420,6 +422,57 @@ describe("compactDynamicToolOutput", () => {
       compactT3McpToolOutput("t3-code.preview_recording_stop", { isError: true, id: "ignored" }),
     ).toEqual({ isError: true });
     expect(compactT3McpToolOutput("other.send_to_user", output)).toBeUndefined();
+  });
+
+  it("keeps a send_to_user statusLine up to 140 chars and rejects malformed or error outputs", () => {
+    const longest = "界".repeat(SEND_TO_USER_STATUS_MAX_LENGTH);
+    const withJob = {
+      kind: "done" as const,
+      text: longest,
+      job: {
+        kind: "pull_request" as const,
+        id: "https://github.com/toolboxmd/chromeria/pull/1259",
+      },
+    };
+    const withoutJob = { kind: "changed" as const, text: "New schedule: daily 08:00" };
+    for (const statusLine of [withJob, withoutJob]) {
+      const json = JSON.stringify({ statusLine, message: "Status line shown." });
+      expect(compactDynamicToolOutput([{ type: "text", text: json }])).toEqual({ statusLine });
+      expect(
+        statusLineFromToolItem({ toolName: "mcp__t3-code__send_to_user", output: json }),
+      ).toEqual(statusLine);
+      expect(statusLineFromToolItem({ toolName: "execute", output: json })).toEqual(statusLine);
+      expect(
+        sentMessageFromToolItem({ toolName: "mcp__t3-code__send_to_user", output: json }),
+      ).toBe(undefined);
+    }
+    expect(
+      compactT3McpToolOutput("t3-code.send_to_user", { statusLine: withJob, message: "ok" }),
+    ).toEqual({ statusLine: withJob });
+    expect(
+      statusLineFromToolItem({
+        toolName: "other.send_to_user",
+        output: { statusLine: withoutJob },
+      }),
+    ).toBe(undefined);
+    expect(
+      statusLineFromToolItem({
+        toolName: "mcp__t3-code__send_to_user",
+        output: { isError: true, statusLine: withoutJob },
+      }),
+    ).toBe(undefined);
+    for (const invalid of [
+      { kind: "done", text: `${longest}界` },
+      { kind: "done", text: "   " },
+      { kind: "shipped", text: "Invalid kind" },
+      { kind: "done", text: "Bad job kind", job: { kind: "issue", id: "123" } },
+      { kind: "done", text: "Blank job id", job: { kind: "delegated_task", id: "  " } },
+      { kind: "done", text: "Long task id", job: { kind: "delegated_task", id: "x".repeat(257) } },
+    ]) {
+      expect(compactDynamicToolOutput({ statusLine: invalid }), JSON.stringify(invalid)).toBe(
+        undefined,
+      );
+    }
   });
 
   it("keeps explicit envelope failure while dropping error text and arbitrary output", () => {

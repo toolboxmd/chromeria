@@ -46,7 +46,11 @@ import { TestClock } from "effect/testing";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
-import { htmlRenderFromToolItem, sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
+import {
+  htmlRenderFromToolItem,
+  sentMessageFromToolItem,
+  statusLineFromToolItem,
+} from "@t3tools/shared/toolOutput";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
@@ -4588,6 +4592,114 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         "keep",
       );
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "reconstructs two send_to_user status lines from one Code Mode execute without duplicating a returned status",
+    () =>
+      Effect.gen(function* () {
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+        const server = "t3-code-c26f2f1fb6fbbcc2";
+        const firstStatus = {
+          kind: "started" as const,
+          text: "Review started",
+          job: { kind: "delegated_task" as const, id: "task:review-1" },
+        };
+        const secondStatus = {
+          kind: "done" as const,
+          text: "Build is live in TestFlight 43",
+        };
+        const calls = [
+          {
+            input: {
+              message: firstStatus.text,
+              status: { kind: firstStatus.kind, job: firstStatus.job.id },
+            },
+            output: { statusLine: firstStatus },
+          },
+          {
+            input: { message: secondStatus.text, status: { kind: secondStatus.kind } },
+            output: { statusLine: secondStatus },
+          },
+        ];
+        yield* Effect.forEach(calls, ({ input, output }) =>
+          mcpSessions.recordToolResult(threadId, "send_to_user", input, output),
+        );
+        const tool = {
+          sessionID: SESSION,
+          assistantMessageID: "msg_assistant",
+          id: "call-execute-status-lines",
+        };
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.tool.input.started", { ...tool, name: "execute" }),
+          event("session.tool.called", { ...tool, input: { code: "<script>" }, executed: true }),
+          event(
+            "session.tool.success",
+            {
+              ...tool,
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    structuredContent: { statusLine: secondStatus },
+                    note: "keep",
+                  }),
+                },
+                { type: "file", uri: "data:image/png;base64,iVBORw0KGgo=", mime: "image/png" },
+              ],
+              metadata: {
+                toolCalls: calls.map(({ input }) => ({
+                  tool: `${server}.send_to_user`,
+                  status: "completed",
+                  input,
+                })),
+                truncated: false,
+              },
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const collected = Array.from(yield* Fiber.join(events));
+        const shown = collected.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool"
+            ? [statusLineFromToolItem(event.turnItem)].filter((line) => line !== undefined)
+            : [],
+        );
+        assert.deepEqual(shown, [firstStatus, secondStatus]);
+        const executeItem = collected.findLast(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "dynamic_tool" &&
+            event.turnItem.toolName === "execute",
+        );
+        assert.deepEqual(
+          executeItem?.type === "turn_item.updated" && executeItem.turnItem.type === "dynamic_tool"
+            ? toolOutputImages(executeItem.turnItem.output)
+            : [],
+          [{ mimeType: "image/png", data: "iVBORw0KGgo=" }],
+        );
+        assert.include(
+          JSON.stringify(
+            executeItem?.type === "turn_item.updated" &&
+              executeItem.turnItem.type === "dynamic_tool"
+              ? executeItem.turnItem.output
+              : null,
+          ),
+          "keep",
+        );
+      }).pipe(Effect.scoped),
   );
 
   it.effect("stores a shell command that exits non-zero as failed", () =>

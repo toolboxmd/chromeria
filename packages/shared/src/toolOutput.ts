@@ -26,11 +26,41 @@ import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
 export const SEND_TO_USER_TOOL_NAME = "send_to_user";
 // 4,000 UTF-16 units stay inside MAX_PARSED_BYTES even as 3-byte characters.
 export const SEND_TO_USER_MAX_LENGTH = 4_000;
+export const SEND_TO_USER_STATUS_MAX_LENGTH = 140;
+
+export const SEND_TO_USER_STATUS_KINDS = [
+  "started",
+  "needs_you",
+  "failed",
+  "done",
+  "changed",
+] as const;
+export type StatusLineKind = (typeof SEND_TO_USER_STATUS_KINDS)[number];
+
+export const STATUS_LINE_JOB_KINDS = [
+  "delegated_task",
+  "run_group",
+  "pull_request",
+  "scheduled_task",
+] as const;
+export type StatusLineJobKind = (typeof STATUS_LINE_JOB_KINDS)[number];
+
+export interface StatusLineJob {
+  readonly kind: StatusLineJobKind;
+  readonly id: string;
+}
+
+export interface StatusLine {
+  readonly kind: StatusLineKind;
+  readonly text: string;
+  readonly job?: StatusLineJob;
+}
 
 const MAX_PARSED_BYTES = 16_384;
 const MAX_METADATA_BYTES = 8_192;
 const MAX_RESOURCE_METADATA_BYTES = 16_384;
 const MAX_ID_LENGTH = 256;
+const MAX_URL_LENGTH = 2_048;
 const MAX_THREADS = 100;
 const MAX_PULL_REQUEST_ITEMS = 100;
 const MAX_RESOURCES = 32;
@@ -80,6 +110,7 @@ interface CompactToolOutput {
   guides?: Array<{ outcome: "started" | "running" | "failed" }>;
   checks?: Array<{ rerun: boolean }>;
   sentMessage?: string;
+  statusLine?: StatusLine;
 }
 
 function readResult(value: unknown, budget: ResultReadBudget, depth = 0): ResultEnvelope {
@@ -148,6 +179,44 @@ function boundedId(value: unknown): string | undefined {
     return undefined;
   }
   return Array.from(value).join("");
+}
+
+function isStatusLineKind(value: unknown): value is StatusLineKind {
+  return (
+    typeof value === "string" &&
+    (SEND_TO_USER_STATUS_KINDS as ReadonlyArray<string>).includes(value)
+  );
+}
+
+function isStatusLineJobKind(value: unknown): value is StatusLineJobKind {
+  return (
+    typeof value === "string" && (STATUS_LINE_JOB_KINDS as ReadonlyArray<string>).includes(value)
+  );
+}
+
+function readStatusLineJob(value: unknown): StatusLineJob | undefined {
+  if (!Predicate.isObject(value) || !isStatusLineJobKind(value.kind)) return undefined;
+  const maxLength = value.kind === "pull_request" ? MAX_URL_LENGTH : MAX_ID_LENGTH;
+  if (typeof value.id !== "string" || value.id.length > maxLength || value.id.trim() === "") {
+    return undefined;
+  }
+  return { kind: value.kind, id: Array.from(value.id).join("") };
+}
+
+export function readStatusLine(value: unknown): StatusLine | undefined {
+  if (!Predicate.isObject(value) || !isStatusLineKind(value.kind)) return undefined;
+  if (
+    typeof value.text !== "string" ||
+    value.text.trim() === "" ||
+    value.text.length > SEND_TO_USER_STATUS_MAX_LENGTH
+  ) {
+    return undefined;
+  }
+  if (value.job === undefined) {
+    return { kind: value.kind, text: value.text };
+  }
+  const job = readStatusLineJob(value.job);
+  return job === undefined ? undefined : { kind: value.kind, text: value.text, job };
 }
 
 // All or nothing: a partial list would make the summary report wrong counts.
@@ -284,6 +353,8 @@ export function compactDynamicToolOutput(
     ) {
       output.sentMessage = data.sentMessage;
     }
+    const statusLine = readStatusLine(data.statusLine);
+    if (statusLine !== undefined) output.statusLine = statusLine;
     const htmlRender = readHtmlRenderReference(data.htmlRender);
     if (htmlRender !== undefined) output.htmlRender = htmlRender;
     const mcpApp = readMcpAppReference(data[MCP_APP_OUTPUT_KEY]);
@@ -515,6 +586,21 @@ export function sentMessageFromToolItem(item: {
   }
   const output = compactDynamicToolOutput(item.output);
   return output?.isError ? undefined : output?.sentMessage;
+}
+
+/** The status line `send_to_user` posted with `status`, shown as one quiet line in Promachos mode. */
+export function statusLineFromToolItem(item: {
+  readonly toolName: string | null | undefined;
+  readonly output?: unknown;
+}): StatusLine | undefined {
+  if (
+    item.toolName !== OPENCODE_CODE_MODE_TOOL_NAME &&
+    resolveT3McpToolId(item.toolName) !== SEND_TO_USER_TOOL_NAME
+  ) {
+    return undefined;
+  }
+  const output = compactDynamicToolOutput(item.output);
+  return output?.isError ? undefined : output?.statusLine;
 }
 
 /** The thread-owned file `preview_recording_stop` stored for the agent. */

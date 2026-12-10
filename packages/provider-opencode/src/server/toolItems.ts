@@ -6,9 +6,12 @@ import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivity";
 import {
   MAX_TOOL_OUTPUT_IMAGES,
+  readStatusLine,
   readToolOutputImage,
   SEND_TO_USER_TOOL_NAME,
   sentMessageFromToolItem,
+  statusLineFromToolItem,
+  type StatusLine,
   type ToolOutputImage,
 } from "@t3tools/shared/toolOutput";
 
@@ -183,11 +186,25 @@ export function openCodeCodeModeSentMessages(
   return openCodeCodeModeToolCalls(completedMetadata, mcpServerName, SEND_TO_USER_TOOL_NAME);
 }
 
+export function statusLineDedupeKey(statusLine: StatusLine): string {
+  return JSON.stringify([
+    statusLine.kind,
+    statusLine.text,
+    statusLine.job?.kind ?? null,
+    statusLine.job?.id ?? null,
+  ]);
+}
+
 const MAX_JSON_STRING_UNWRAP_DEPTH = 4;
+
+interface SeenSendToUserOutputs {
+  readonly sentMessages: ReadonlySet<string>;
+  readonly statusLines: ReadonlySet<string>;
+}
 
 function stripSentMessageFromJsonText(
   text: string,
-  seen: ReadonlySet<string>,
+  seen: SeenSendToUserOutputs,
   depth = 0,
 ): { readonly changed: false } | { readonly changed: true; readonly text: string | undefined } {
   if (depth >= MAX_JSON_STRING_UNWRAP_DEPTH) return { changed: false };
@@ -216,7 +233,11 @@ function stripSentMessageFromJsonText(
   }
 }
 
-function stripSentMessageFromValue(value: unknown, seen: ReadonlySet<string>, depth = 0): unknown {
+function stripSentMessageFromValue(
+  value: unknown,
+  seen: SeenSendToUserOutputs,
+  depth = 0,
+): unknown {
   if (typeof value !== "object" || value === null) return value;
   if (Array.isArray(value)) {
     const next = value
@@ -250,9 +271,16 @@ function stripSentMessageFromValue(value: unknown, seen: ReadonlySet<string>, de
   let changed = false;
   const entries: Array<readonly [string, unknown]> = [];
   for (const [key, entry] of Object.entries(record)) {
-    if (key === "sentMessage" && typeof entry === "string" && seen.has(entry)) {
+    if (key === "sentMessage" && typeof entry === "string" && seen.sentMessages.has(entry)) {
       changed = true;
       continue;
+    }
+    if (key === "statusLine" && seen.statusLines.size > 0) {
+      const parsedStatus = readStatusLine(entry);
+      if (parsedStatus !== undefined && seen.statusLines.has(statusLineDedupeKey(parsedStatus))) {
+        changed = true;
+        continue;
+      }
     }
     const isEnvelopeKey = key === "structuredContent" || key === "result" || key === "content";
     // compactDynamicToolOutput decodes JSON strings under these keys, so suppression must too.
@@ -274,16 +302,26 @@ function stripSentMessageFromValue(value: unknown, seen: ReadonlySet<string>, de
   return entries.length === 0 ? undefined : Object.fromEntries(entries);
 }
 
-/** Remove a duplicate returned sentMessage from Code Mode text output while preserving other fields/images. */
+/** Remove duplicate returned sentMessage / statusLine payloads from Code Mode text output while preserving other fields/images. */
 export function stripOpenCodeReturnedSentMessage(
   toolName: string,
   output: string | undefined,
   seenSentMessages: ReadonlySet<string>,
+  seenStatusLines: ReadonlySet<string> = new Set(),
 ): string | undefined {
-  if (output === undefined || seenSentMessages.size === 0) return output;
-  const returned = sentMessageFromToolItem({ toolName, output });
-  if (returned === undefined || !seenSentMessages.has(returned)) return output;
-  const stripped = stripSentMessageFromJsonText(output, seenSentMessages);
+  if (output === undefined || (seenSentMessages.size === 0 && seenStatusLines.size === 0)) {
+    return output;
+  }
+  const returnedMessage = sentMessageFromToolItem({ toolName, output });
+  const returnedStatus = statusLineFromToolItem({ toolName, output });
+  const matchesMessage = returnedMessage !== undefined && seenSentMessages.has(returnedMessage);
+  const matchesStatus =
+    returnedStatus !== undefined && seenStatusLines.has(statusLineDedupeKey(returnedStatus));
+  if (!matchesMessage && !matchesStatus) return output;
+  const stripped = stripSentMessageFromJsonText(output, {
+    sentMessages: seenSentMessages,
+    statusLines: seenStatusLines,
+  });
   return stripped.changed ? stripped.text : output;
 }
 
