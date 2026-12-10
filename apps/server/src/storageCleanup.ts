@@ -1224,20 +1224,20 @@ const make = Effect.gen(function* () {
       }
       // Check files after walking stored history to shorten the gap before forced removal.
       const rootForRel = yield* fs.realPath(cwd);
+      const subPaths: string[] = [];
+      let subComplete = true;
+      let firstSubReason: string | null = null;
+      const subDigest = NodeCrypto.createHash("sha256");
       for (const submodule of paths) {
         const changes = yield* inspectLocalChanges(submodule, rules);
         if (changes !== null) {
+          if (firstSubReason === null) firstSubReason = `submodule ${changes.reason}`;
+          if (!changes.complete) subComplete = false;
           const relSub = path.relative(rootForRel, submodule).split(path.sep).join("/");
-          const prefixed = changes.paths.map((item) => (relSub ? `${relSub}/${item}` : item));
-          return {
-            force: false,
-            reason: `submodule ${changes.reason}`,
-            unsaved: {
-              paths: prefixed,
-              complete: changes.complete,
-              statusDigest: changes.statusDigest,
-            },
-          };
+          subDigest.update(`${relSub}\0${changes.statusDigest}\0`);
+          for (const item of changes.paths) {
+            subPaths.push(relSub ? `${relSub}/${item}` : item);
+          }
         }
       }
       const force = stored || paths.length > 0;
@@ -1263,6 +1263,8 @@ const make = Effect.gen(function* () {
           }
         }
         let inspected = unchecked.length;
+        const deinitPaths: string[] = [];
+        let foundDeinitFile = false;
         while (unchecked.length > 0) {
           if (inspected > 10_000)
             return { force: false, reason: "submodule inspection exceeded the limit" };
@@ -1271,22 +1273,32 @@ const make = Effect.gen(function* () {
             (yield* fs.realPath(target)) !== path.resolve(target) ||
             (yield* fs.stat(target)).type !== "Directory"
           ) {
+            foundDeinitFile = true;
             const relFile = path.relative(root, target).split(path.sep).join("/");
-            return {
-              force: false,
-              reason: "submodule has local files",
-              unsaved: {
-                paths: relFile ? [relFile] : [],
-                complete: true,
-                statusDigest: "deinitialized-submodule",
-              },
-            };
+            if (relFile) deinitPaths.push(relFile);
+            continue;
           }
           if (path.basename(target) === "node_modules") continue;
           const names = yield* fs.readDirectory(target);
           inspected += names.length;
           for (const name of names) unchecked.push(path.join(target, name));
         }
+        if (foundDeinitFile) {
+          if (firstSubReason === null) firstSubReason = "submodule has local files";
+          subDigest.update("deinitialized-submodule\0");
+          for (const relFile of deinitPaths) subPaths.push(relFile);
+        }
+      }
+      if (firstSubReason !== null) {
+        return {
+          force: false,
+          reason: firstSubReason,
+          unsaved: {
+            paths: subPaths,
+            complete: subComplete,
+            statusDigest: subDigest.digest("hex"),
+          },
+        };
       }
       return { force, reason: null };
     },
@@ -2205,17 +2217,25 @@ const make = Effect.gen(function* () {
                 settings,
                 nestedCheckouts,
               );
-              if (changes === null) continue;
-              if (!changes.complete) allComplete = false;
+              const unsaved =
+                changes !== null
+                  ? {
+                      paths: changes.paths,
+                      complete: changes.complete,
+                      statusDigest: changes.statusDigest,
+                    }
+                  : (yield* submoduleRemoval(checkout.worktreePath, settings)).unsaved;
+              if (unsaved === undefined) continue;
+              if (!unsaved.complete) allComplete = false;
               targets.push({
                 worktreePath: checkout.worktreePath,
-                paths: changes.paths,
-                statusDigest: changes.statusDigest,
+                paths: unsaved.paths,
+                statusDigest: unsaved.statusDigest,
               });
               const relCheckout = multiple
                 ? path.relative(taskFolder.root, checkout.worktreePath).split(path.sep).join("/")
                 : "";
-              for (const item of changes.paths) {
+              for (const item of unsaved.paths) {
                 aggregatedPaths.push(relCheckout ? `${relCheckout}/${item}` : item);
               }
             }
@@ -2236,7 +2256,15 @@ const make = Effect.gen(function* () {
             return;
           }
           const changes = yield* inspectLocalChanges(worktreePath, settings);
-          if (changes === null) {
+          const unsaved =
+            changes !== null
+              ? {
+                  paths: changes.paths,
+                  complete: changes.complete,
+                  statusDigest: changes.statusDigest,
+                }
+              : (yield* submoduleRemoval(worktreePath, settings)).unsaved;
+          if (unsaved === undefined) {
             clearWake(worktreeKey);
           } else {
             yield* maybeWakeForUnsaved({
@@ -2245,9 +2273,9 @@ const make = Effect.gen(function* () {
               thread,
               deleted,
               checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
-              targets: [{ worktreePath, paths: changes.paths, statusDigest: changes.statusDigest }],
-              paths: changes.paths,
-              complete: changes.complete,
+              targets: [{ worktreePath, paths: unsaved.paths, statusDigest: unsaved.statusDigest }],
+              paths: unsaved.paths,
+              complete: unsaved.complete,
             });
           }
         });

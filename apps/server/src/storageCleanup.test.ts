@@ -3774,4 +3774,76 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
       }),
     ),
   );
+
+  it.effect(
+    "aggregates unsaved files across multiple submodules and continues their wake cycle",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-07-10T12:00:00.000Z"));
+          const {
+            service,
+            fs,
+            worktree,
+            submodule,
+            child,
+            command,
+            setThreads,
+            dispatchedCommands,
+          } = yield* submoduleCleanupFixture();
+          // Ignored files inside submodules are invisible to the parent checkout's git status,
+          // so only submoduleRemoval detects them.
+          const subExclude = (yield* command(submodule, [
+            "rev-parse",
+            "--git-path",
+            "info/exclude",
+          ])).stdout.trim();
+          const childExclude = (yield* command(child, [
+            "rev-parse",
+            "--git-path",
+            "info/exclude",
+          ])).stdout.trim();
+          yield* fs.writeFileString(subExclude, "note1.txt\n");
+          yield* fs.writeFileString(childExclude, "note2.txt\n");
+          yield* fs.writeFileString(`${submodule}/note1.txt`, "draft 1\n");
+          yield* fs.writeFileString(`${child}/note2.txt`, "draft 2\n");
+
+          // Sweep 1: age-eligible -> Wake #1 lists unsaved files from both submodules.
+          yield* service.runNow;
+          expect(dispatchedCommands).toHaveLength(1);
+          const wake1 = dispatchedCommands[0];
+          expect(wake1?.type).toBe("message.dispatch");
+          if (wake1?.type === "message.dispatch") {
+            expect(wake1.text).toContain("module/note1.txt");
+            expect(wake1.text).toContain("module/child/note2.txt");
+          }
+
+          // Simulate Wake #1 refreshing thread activity so the worktree is no longer age-due.
+          const recent = DateTime.makeUnsafe("2026-07-10T12:05:00.000Z");
+          setThreads([
+            shell({
+              branch: "feature",
+              worktreePath: worktree,
+              updatedAt: recent,
+              latestRunCompletedAt: recent,
+            }),
+          ]);
+
+          // Sweep 2 (+24h): continues the wake cycle for submodule-only unsaved files.
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(
+            2,
+          );
+
+          // Editing the 2nd submodule's file changes the fingerprint and suppresses Wake #3.
+          yield* fs.writeFileString(`${child}/note2.txt`, "draft 2 updated\n");
+          yield* TestClock.adjust("24 hours");
+          yield* service.runNow;
+          expect(dispatchedCommands.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(
+            2,
+          );
+        }),
+      ),
+  );
 });
