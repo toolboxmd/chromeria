@@ -830,3 +830,169 @@ it("renders PromachosNoticeLine as plain text in read-only timelines and routes 
   // Does not mount RemoteTaskViewer dialog querying the fork's parentThreadId.
   expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
+
+it("hides wake no-reply markers in Promachos mode, shows muted No reply notes in Code mode and guarded runs, and strips boundary markers", async () => {
+  const threadId = ThreadId.make("thread-no-reply-render");
+  const at = DateTime.makeUnsafe("2026-12-10T12:00:00.000Z");
+  const run1 = RunId.make("run-1-stripped");
+  const run2 = RunId.make("run-2-wake-hidden");
+  const run3 = RunId.make("run-3-user-marker");
+  const run4 = RunId.make("run-4-failed-send");
+  const baseItem = (runId: RunId, ordinal: number) => ({
+    threadId,
+    runId,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal,
+    status: "completed" as const,
+    title: null,
+    startedAt: at,
+    completedAt: at,
+    updatedAt: at,
+  });
+
+  const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+    visibleTurnItems: [
+      {
+        ...baseItem(run1, 1),
+        id: TurnItemId.make("u1"),
+        type: "user_message" as const,
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+        messageId: MessageId.make("u1"),
+        inputIntent: "turn_start" as const,
+        text: "Check the nightly deploy",
+        attachments: [],
+      },
+      {
+        ...baseItem(run1, 2),
+        id: TurnItemId.make("a1"),
+        type: "assistant_message" as const,
+        messageId: MessageId.make("a1"),
+        text: "[[no-reply]]\nNightly deploy succeeded.\n[[no-reply]]",
+        streaming: false,
+      },
+      {
+        ...baseItem(run2, 3),
+        id: TurnItemId.make("a2-wake"),
+        type: "assistant_message" as const,
+        messageId: MessageId.make("a2-wake"),
+        text: "  [[no-reply]]  ",
+        streaming: false,
+      },
+      {
+        ...baseItem(run3, 4),
+        id: TurnItemId.make("u3"),
+        type: "user_message" as const,
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+        messageId: MessageId.make("u3"),
+        inputIntent: "turn_start" as const,
+        text: "Anything else?",
+        attachments: [],
+      },
+      {
+        ...baseItem(run3, 5),
+        id: TurnItemId.make("a3-user"),
+        type: "assistant_message" as const,
+        messageId: MessageId.make("a3-user"),
+        text: "[[no-reply]]",
+        streaming: false,
+      },
+      {
+        ...baseItem(run4, 6),
+        status: "failed" as const,
+        id: TurnItemId.make("t4-failed-send"),
+        type: "dynamic_tool" as const,
+        toolName: "mcp__t3-code__send_to_user",
+        input: { message: "Alert" },
+      },
+      {
+        ...baseItem(run4, 7),
+        id: TurnItemId.make("a4-failed-send"),
+        type: "assistant_message" as const,
+        messageId: MessageId.make("a4-failed-send"),
+        text: "[[no-reply]]",
+        streaming: false,
+      },
+    ].map((item, position) => ({
+      item,
+      position,
+      visibility: "local" as const,
+      sourceThreadId: threadId,
+      sourceItemId: item.id,
+    })),
+    optimisticMessages: [],
+  });
+
+  const commonProps = {
+    timelineEntries,
+    isWorking: false,
+    latestRun: {
+      runId: run4,
+      status: "completed" as const,
+      startedAt: "2026-12-10T12:00:00.000Z",
+      completedAt: "2026-12-10T12:00:00.000Z",
+    },
+    turnDiffSummaries: [],
+    runs: [],
+    routeThreadKey: `environment-local:${threadId}`,
+    onOpenThread: () => {},
+    onForkFromRun: async () => {},
+    supportsConversationRollback: false,
+    onRevertToTurnCount: () => {},
+    isRevertingCheckpoint: false,
+    onImageExpand: () => {},
+    activeThreadEnvironmentId: "environment-local" as never,
+    markdownCwd: undefined,
+    resolvedTheme: "light" as const,
+    timestampFormat: "24-hour" as const,
+    workspaceRoot: undefined,
+    anchorMessageId: null,
+    onAnchorReady: () => {},
+    onAnchorSizeChanged: () => {},
+    contentInsetEndAdjustment: 0,
+    emptyPlaceholderInset: 0,
+    liveFollowEnabled: true,
+    onIsAtEndChange: () => {},
+  };
+
+  // Promachos mode: wake marker (a2-wake) is hidden; user marker (a3-user) and failed send_to_user (a4-failed-send) show muted "No reply"; stripped reply shows only clean text.
+  const promachosContainer = document.createElement("div");
+  promachosContainer.style.cssText =
+    "height: 700px; width: 900px; display: flex; flex-direction: column;";
+  await using promachosScreen = await render(
+    <MessagesTimeline
+      {...commonProps}
+      presentation="promachos"
+      listRef={createRef<LegendListRef | null>()}
+    />,
+    { container: promachosContainer },
+  );
+  await expect.element(promachosScreen.getByText("Nightly deploy succeeded.")).toBeVisible();
+  expect(promachosScreen.container.textContent).not.toContain("[[no-reply]]");
+  expect(promachosScreen.container.querySelector('[data-message-id="a2-wake"]')).toBeNull();
+  expect(promachosScreen.container.querySelectorAll('[data-no-reply-note="true"]')).toHaveLength(2);
+
+  // Code mode: all three marker rows render as muted "No reply" notes, and boundary marker is stripped.
+  const codeContainer = document.createElement("div");
+  codeContainer.style.cssText =
+    "height: 700px; width: 900px; display: flex; flex-direction: column;";
+  await using codeScreen = await render(
+    <MessagesTimeline
+      {...commonProps}
+      presentation="standard"
+      listRef={createRef<LegendListRef | null>()}
+    />,
+    { container: codeContainer },
+  );
+  await expect.element(codeScreen.getByText("Nightly deploy succeeded.")).toBeVisible();
+  expect(codeScreen.container.textContent).not.toContain("[[no-reply]]");
+  expect(
+    codeScreen.container.querySelector('[data-message-id="a2-wake"] [data-no-reply-note="true"]'),
+  ).not.toBeNull();
+  expect(codeScreen.container.querySelectorAll('[data-no-reply-note="true"]')).toHaveLength(3);
+});

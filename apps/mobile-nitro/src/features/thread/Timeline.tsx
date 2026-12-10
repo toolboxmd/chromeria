@@ -62,6 +62,7 @@ import {
   replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import { proposedPlanTitle, stripDisplayedPlanMarkdown } from "@t3tools/shared/proposedPlanText";
 import { hostedThreadLink } from "@t3tools/shared/threadLinks";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -589,6 +590,7 @@ const AssistantMessage = memo(function AssistantMessage(props: {
   readonly showMeta: boolean;
 }) {
   const theme = useTheme();
+  const m = useMessages();
   const { threadRef, canQuote, onQuote } = useActions();
   const { message } = props.entry;
   const embedWidth = useTimelineEmbedWidth();
@@ -600,13 +602,20 @@ const AssistantMessage = memo(function AssistantMessage(props: {
       : noStreamingText,
   );
   const text = liveText ?? message.text;
+  const presented = presentAssistantReply(text, { streaming: message.streaming });
+  const isNoReplyNote = presented.kind === "noReplyNote";
+  const displayText = presented.kind === "text" ? presented.text : "";
   const attachments = message.attachments ?? [];
-  const hasText = text.trim().length > 0;
-  if (!hasText && attachments.length === 0) return null;
+  const hasText = displayText.trim().length > 0;
+  if (!isNoReplyNote && !hasText && attachments.length === 0) return null;
   return (
     <View layout={props.showMeta ? ASSISTANT_OUTER_META : ASSISTANT_OUTER_COMPACT}>
-      {hasText ? (
-        <MessageMarkdown threadRef={threadRef} text={text} streaming={message.streaming} />
+      {isNoReplyNote ? (
+        <Text fontSize={13} color={theme.secondary}>
+          {m(msg("No reply"))}
+        </Text>
+      ) : hasText ? (
+        <MessageMarkdown threadRef={threadRef} text={displayText} streaming={message.streaming} />
       ) : null}
       {attachments.map((attachment) =>
         isImageAttachment(attachment) ? (
@@ -631,15 +640,15 @@ const AssistantMessage = memo(function AssistantMessage(props: {
       )}
       {props.showMeta ? (
         <View layout={ASSISTANT_META_LAYOUT}>
-          <CopyButton text={message.text} size={30} />
-          {canQuote && hasText ? (
+          {!isNoReplyNote && hasText ? <CopyButton text={displayText} size={30} /> : null}
+          {canQuote && !isNoReplyNote && hasText ? (
             <Pressable
               onPress={() =>
                 openQuoteAssistantMessageSheet({
                   environmentId: threadRef.environmentId,
                   threadId: threadRef.threadId,
                   messageId: message.id,
-                  markdown: message.text,
+                  markdown: displayText,
                   onCite: onQuote,
                 })
               }

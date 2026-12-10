@@ -3,6 +3,7 @@ import type {
   OrchestrationV2StoredEvent,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 
 const MAX_NARRATION_TEXT_CHARS = 600;
 
@@ -16,6 +17,9 @@ export interface PromachosVoiceNarrationState {
   cursor: number;
   readonly seenItemStates: Map<string, string>;
   readonly seenRunStatuses: Map<string, string>;
+  readonly runsWithUserMessage: Set<string>;
+  readonly runsWithRealReply: Set<string>;
+  readonly runsWithMarkerOnlyReply: Set<string>;
 }
 
 export function createNarrationState(initialCursor: number): PromachosVoiceNarrationState {
@@ -23,6 +27,9 @@ export function createNarrationState(initialCursor: number): PromachosVoiceNarra
     cursor: initialCursor,
     seenItemStates: new Map(),
     seenRunStatuses: new Map(),
+    runsWithUserMessage: new Set(),
+    runsWithRealReply: new Set(),
+    runsWithMarkerOnlyReply: new Set(),
   };
 }
 
@@ -52,6 +59,13 @@ function formatDomainEvent(
     state.seenRunStatuses.set(event.payload.id, status);
     switch (status) {
       case "completed":
+        if (
+          state.runsWithMarkerOnlyReply.has(event.payload.id) &&
+          !state.runsWithRealReply.has(event.payload.id) &&
+          !state.runsWithUserMessage.has(event.payload.id)
+        ) {
+          return null;
+        }
         return "[Thread update] The agent run completed.";
       case "failed":
         return "[Thread update] The agent run failed.";
@@ -76,11 +90,32 @@ function formatTurnItemForNarration(
   if (state.seenItemStates.get(item.id) === dedupeKey) return null;
 
   switch (item.type) {
+    case "user_message": {
+      if (item.createdBy === "user" && item.runId !== null) {
+        state.runsWithUserMessage.add(item.runId);
+      }
+      return null;
+    }
+
     case "assistant_message": {
       if (item.status !== "completed") return null;
-      const text = item.text.trim();
+      const presented = presentAssistantReply(item.text, {
+        streaming: false,
+        runHasUser: false,
+      });
+      if (presented.kind !== "text") {
+        state.seenItemStates.set(item.id, dedupeKey);
+        if (item.runId !== null) {
+          state.runsWithMarkerOnlyReply.add(item.runId);
+        }
+        return null;
+      }
+      const text = presented.text.trim();
       if (text.length === 0) return null;
       state.seenItemStates.set(item.id, dedupeKey);
+      if (item.runId !== null) {
+        state.runsWithRealReply.add(item.runId);
+      }
       return `[Thread reply from Promachos agent] ${excerpt(text)}`;
     }
 

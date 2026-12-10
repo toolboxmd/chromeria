@@ -11652,6 +11652,7 @@
   "7ac4455553fe632a": "Weiter",
   "dbdefddd97dbdbac": "Thread verschieben",
   "2eb5dc55455e0d27": "(leere Antwort)",
+  "5602d61816870977": "Keine Antwort",
   "afe99176d9110617": "Ab dieser Antwort forken",
   "11fc20f20336b19a": "Auf diese Antwort antworten",
   "f6958f38dc87c712": "Ab dieser Antwort forken",
@@ -11717,9 +11718,6 @@
       }
     ]
   ],
-  "167b72483c48fc40": "Die Datei ist nicht verfügbar.",
-  "e544353b2d8a5979": "Wird geöffnet…",
-  "b7fc3c8b11777d62": [["name"], " öffnen"],
   "6c7a46304d5a10a9": ["Nutzungslimit erreicht. Versuche es nach ", ["resetTime"], " erneut."],
   "1879b8ed43369156": "Nutzungslimit erreicht.",
   "f6d3932712b66fe8": [["label"], ", Tool-Aufruf fehlgeschlagen"],
@@ -11807,8 +11805,6 @@
       "c": "“ wird gelesen"
     }
   ],
-  "cc58d74d2f63d6fc": "Gerät ansehen",
-  "f9e08a2beb1ea60a": "Browser ansehen",
   "91aadfc843c600de": "Google-Konto bestätigen",
   "a2aaca7ff8310186": "Chat öffnen",
   "3a02a2fef4bc8115": "Aktivität",
@@ -11838,6 +11834,11 @@
     }
   ],
   "e9b38212eb281365": "Wird komprimiert…",
+  "167b72483c48fc40": "Die Datei ist nicht verfügbar.",
+  "e544353b2d8a5979": "Wird geöffnet…",
+  "b7fc3c8b11777d62": [["name"], " öffnen"],
+  "cc58d74d2f63d6fc": "Gerät ansehen",
+  "f9e08a2beb1ea60a": "Browser ansehen",
   "a78b9776c0784943": "Agent",
   "4a6f2a7f22f6edd4": "Aufwand",
   "2021121537d174f1": "Denkaufwand",

@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import { isAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContextReferences";
+import { NO_REPLY_MARKER, presentAssistantReply } from "@t3tools/shared/noReply";
 import * as DateTime from "effect/DateTime";
 import type * as SqlClient from "effect/sql/SqlClient";
 
@@ -17,6 +18,27 @@ import { nonPlaceholderMessageCondition } from "../orchestration-v2/messageSearc
 export const CONVERSATION_PREVIEW_MAX_CHARS = 64;
 // Markdown is stripped from at most this much of the stored text.
 const PREVIEW_SOURCE_CHARS = 1_000;
+
+function previewMessageText(
+  message: Pick<OrchestrationV2ConversationMessage, "role" | "text">,
+): string | null {
+  if (message.role !== "assistant") return message.text;
+  const presented = presentAssistantReply(message.text, {
+    streaming: false,
+    runHasUser: false,
+  });
+  return presented.kind === "text" ? presented.text : null;
+}
+
+/**
+ * SQL predicate excluding assistant messages whose complete text is the exact no-reply marker
+ * (ASCII whitespace trimmed). Shared by preview, scheduled-run history, and message search.
+ */
+export const nonNoReplyAssistantMessageCondition = (sql: SqlClient.SqlClient, row: string) =>
+  sql.literal(`NOT (
+    ${row}.role = 'assistant'
+    AND trim(coalesce(json_extract(${row}.payload_json, '$.text'), ''), char(32, 9, 10, 13, 12, 11)) = '${NO_REPLY_MARKER}'
+  )`);
 
 /**
  * The newest message a conversation list may quote: a finished assistant message or one the user
@@ -30,7 +52,8 @@ function isConversationPreviewMessage(
   if (message.streaming) return false;
   if (message.role !== "assistant" && !(message.role === "user" && message.createdBy === "user"))
     return false;
-  return !isAttachmentOnlyBootstrapPrompt(message.text);
+  if (isAttachmentOnlyBootstrapPrompt(message.text)) return false;
+  return previewMessageText(message) !== null;
 }
 
 // A rolled-back run left the conversation; a queued or unstarted cancelled one never reached it,
@@ -66,8 +89,10 @@ export function conversationPreviewFromProjection(
       latest = message;
   }
   if (latest === null) return null;
+  const normalized = previewMessageText(latest);
+  if (normalized === null) return null;
   // Characters, as SQLite's substr counts them.
-  const source = Array.from(latest.text.slice(0, PREVIEW_SOURCE_CHARS * 2))
+  const source = Array.from(normalized.slice(0, PREVIEW_SOURCE_CHARS * 2))
     .slice(0, PREVIEW_SOURCE_CHARS)
     .join("");
   const text = conversationPreviewText(source);
@@ -99,6 +124,7 @@ const previewMessageCondition = (sql: SqlClient.SqlClient, row: string) => sql`
   )
 `)}
   AND ${nonPlaceholderMessageCondition(sql, row)}
+  AND ${nonNoReplyAssistantMessageCondition(sql, row)}
 `;
 
 /**
@@ -138,7 +164,9 @@ export function conversationPreviewFromRow(
     readonly text: string | null;
     readonly updatedAt: string;
   };
-  const text = conversationPreviewText(row.text ?? "");
+  const normalized = previewMessageText({ role: row.role, text: row.text ?? "" });
+  if (normalized === null) return null;
+  const text = conversationPreviewText(normalized);
   return text === null
     ? null
     : {

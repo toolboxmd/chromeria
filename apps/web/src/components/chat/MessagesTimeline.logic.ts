@@ -22,6 +22,7 @@ import {
 import * as Equal from "effect/Equal";
 import { shallow } from "zustand/vanilla/shallow";
 import { claudeResumeCompactionAge } from "@t3tools/shared/claudeCompaction";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import {
   IDLE_COMPACTING_LABELS,
   IDLE_COMPACTION_TITLES,
@@ -1672,7 +1673,13 @@ export function liveAnswerPreview(entries: ReadonlyArray<TimelineEntry>): string
     const entry = entries[index]!;
     const text =
       entry.kind === "message" && entry.message.role === "assistant"
-        ? entry.message.text
+        ? (() => {
+            const presented = presentAssistantReply(entry.message.text, {
+              streaming: entry.message.streaming,
+              runHasUser: false,
+            });
+            return presented.kind === "text" ? presented.text : "";
+          })()
         : entry.kind === "work" && entry.entry.itemType === "reasoning"
           ? (entry.entry.detail ?? "")
           : "";

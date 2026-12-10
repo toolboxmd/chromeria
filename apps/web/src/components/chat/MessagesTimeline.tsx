@@ -26,9 +26,13 @@ import {
   PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
 } from "../promachos/PromachosChat";
 import {
+  assistantReplyOptionsForTimelineRow,
+  derivePromachosTimelineRunFacts,
   promachosTimelineRows,
   resolvePromachosTimelineDisclosures,
 } from "../promachos/promachosTimeline";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
+import { useStreamingAssistantReplyHidden } from "../../state/entities";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext } from "./markdownFindContext";
 import { ChatCanvasTimelineContext } from "./ChatCanvasContext";
@@ -783,11 +787,44 @@ const ConversationTimeline = memo(function ConversationTimeline({
     toolCallVisibility,
     revealedMessageId,
   });
+  const promachosReplyRunFacts = promachos
+    ? derivePromachosTimelineRunFacts(timelineEntries, {
+        hasMoreHistory: historyControls?.hasMoreHistory,
+        historyGaps: historyControls?.gaps,
+      })
+    : undefined;
+  const streamingAssistantRow = promachos
+    ? projectedRows.findLast(
+        (row): row is Extract<MessagesTimelineRow, { kind: "message" }> =>
+          row.kind === "message" && row.message.role === "assistant" && row.message.streaming,
+      )
+    : undefined;
+  const streamingAssistantCanHide =
+    streamingAssistantRow !== undefined &&
+    promachosReplyRunFacts !== undefined &&
+    (() => {
+      const opts = assistantReplyOptionsForTimelineRow(
+        streamingAssistantRow,
+        promachosReplyRunFacts,
+      );
+      return opts.runHasUser === false && !opts.runHasFailedSendToUser && !opts.hasAttachments;
+    })();
+  const streamingAssistantHidden = useStreamingAssistantReplyHidden(
+    streamingAssistantCanHide ? citationThreadRef : null,
+    streamingAssistantCanHide ? streamingAssistantRow?.projectedItem?.item.id : undefined,
+  );
   const rawRows = promachos
     ? promachosTimelineRows(projectedRows, {
         labelForLiveWork: (entry, active) =>
           liveWorkEntryLabel(entry, workspaceRoot, active, m, windowsHost),
         subagentFallbackLabel: gt`Subagent`,
+        runFacts: promachosReplyRunFacts,
+        hasMoreHistory: historyControls?.hasMoreHistory,
+        historyGaps: historyControls?.gaps,
+        isStreamingMessageHidden:
+          streamingAssistantRow !== undefined && streamingAssistantCanHide
+            ? (row) => (row.id === streamingAssistantRow.id ? streamingAssistantHidden : null)
+            : undefined,
       })
     : projectedRows;
   const rows = useStableRows(rawRows, listIdentityKey);
@@ -814,12 +851,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const row = rows.find(
       (candidate) => candidate.kind === "message" && candidate.message.id === messageId,
     );
-    return row?.kind === "message" &&
-      row.message.role === "assistant" &&
-      !row.message.streaming &&
-      row.message.text.trim()
-      ? row.message.text
-      : null;
+    if (row?.kind !== "message" || row.message.role !== "assistant" || row.message.streaming) {
+      return null;
+    }
+    const presented = presentAssistantReply(row.message.text, { streaming: false });
+    return presented.kind === "text" && presented.text.trim() ? presented.text : null;
   };
   const readFromHere =
     readAloudSettings.provider === "off"

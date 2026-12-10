@@ -437,4 +437,175 @@ describe("promachosFeedRows", () => {
     expect(receiptRow).toBeDefined();
     expect(getPromachosVoiceCallReceipt(receiptRow!)).toEqual(receipt);
   });
+
+  it("hides wake marker and streaming prefixes on phone, and keeps user, failed send_to_user, attachment, and cold-page markers", () => {
+    const threadId = ThreadId.make("thread-phone-no-reply");
+    const t = (sec: number) => DateTime.makeUnsafe(`2026-12-10T12:00:0${sec}.000Z`);
+    const baseItem = (runId: RunId, ordinal: number, sec: number) => ({
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal,
+      status: "completed" as const,
+      title: null,
+      startedAt: t(sec),
+      completedAt: t(sec),
+      updatedAt: t(sec),
+    });
+
+    const runFeed = (
+      items: ReadonlyArray<OrchestrationV2TurnItem>,
+      options?: { readonly hasMoreHistory?: boolean },
+    ) => {
+      const feed = buildThreadFeed(
+        items.map((item, position) => ({
+          item,
+          position,
+          visibility: "local" as const,
+          sourceThreadId: threadId,
+          sourceItemId: item.id,
+        })),
+      );
+      const presented = deriveThreadFeedPresentation(
+        feed,
+        null,
+        promachosRunIds(feed),
+        promachosWorkGroupIds(feed),
+      );
+      return promachosFeedRows(presented, {
+        sourceFeed: feed,
+        hasMoreHistory: options?.hasMoreHistory,
+      });
+    };
+
+    // Wake marker is hidden (no bubble, no time header).
+    expect(
+      runFeed([
+        {
+          ...baseItem(RunId.make("run-wake"), 1, 1),
+          id: TurnItemId.make("wake-1"),
+          type: "assistant_message",
+          messageId: MessageId.make("wake-1"),
+          text: "  [[no-reply]]\n",
+          streaming: false,
+        },
+      ]),
+    ).toEqual([]);
+
+    // Streaming prefixes suppress typing row; diverging stream shows typing row.
+    for (const prefix of ["", "[", "[[no-", "[[no-reply]]"]) {
+      const streaming = runFeed([
+        {
+          ...baseItem(RunId.make("run-stream"), 1, 1),
+          status: "running",
+          id: TurnItemId.make("stream-1"),
+          type: "assistant_message",
+          messageId: MessageId.make("stream-1"),
+          text: prefix,
+          streaming: true,
+        },
+      ]);
+      expect(streaming.map((entry) => entry.id)).not.toContain(PROMACHOS_TYPING_ROW_ID);
+    }
+    const diverged = runFeed([
+      {
+        ...baseItem(RunId.make("run-stream"), 1, 1),
+        status: "running",
+        id: TurnItemId.make("stream-2"),
+        type: "assistant_message",
+        messageId: MessageId.make("stream-2"),
+        text: "[Status] All good",
+        streaming: true,
+      },
+    ]);
+    expect(diverged.map((entry) => entry.id)).toContain(PROMACHOS_TYPING_ROW_ID);
+
+    // Cold-page split, user run, collapsed failed send_to_user, and attachments are kept.
+    const coldRun = RunId.make("run-cold");
+    const userRun = RunId.make("run-user");
+    const failedSendRun = RunId.make("run-failed-send");
+    const attachRun = RunId.make("run-attach");
+    const kept = runFeed(
+      [
+        {
+          ...baseItem(coldRun, 1, 1),
+          id: TurnItemId.make("a-cold"),
+          type: "assistant_message",
+          messageId: MessageId.make("a-cold"),
+          text: "[[no-reply]]",
+          streaming: false,
+        },
+        {
+          ...baseItem(userRun, 2, 2),
+          id: TurnItemId.make("u-user"),
+          type: "user_message",
+          createdBy: "user",
+          creationSource: "mobile",
+          messageId: MessageId.make("u-user"),
+          inputIntent: "turn_start",
+          text: "Ping",
+          attachments: [],
+        },
+        {
+          ...baseItem(userRun, 3, 3),
+          id: TurnItemId.make("a-user"),
+          type: "assistant_message",
+          messageId: MessageId.make("a-user"),
+          text: "[[no-reply]]",
+          streaming: false,
+        },
+        {
+          ...baseItem(failedSendRun, 4, 4),
+          status: "failed",
+          id: TurnItemId.make("t-failed-send"),
+          type: "dynamic_tool",
+          toolName: "mcp__t3-code__send_to_user",
+          input: { message: "Update" },
+        },
+        {
+          ...baseItem(failedSendRun, 5, 5),
+          id: TurnItemId.make("a-failed-send"),
+          type: "assistant_message",
+          messageId: MessageId.make("a-failed-send"),
+          text: "[[no-reply]]",
+          streaming: false,
+        },
+        {
+          ...baseItem(attachRun, 6, 6),
+          id: TurnItemId.make("a-attach"),
+          type: "assistant_message",
+          messageId: MessageId.make("a-attach"),
+          text: "[[no-reply]]",
+          attachments: [
+            {
+              type: "image",
+              id: "att-1",
+              name: "shot.png",
+              mimeType: "image/png",
+              sizeBytes: 64,
+            },
+          ],
+          streaming: false,
+        },
+      ],
+      { hasMoreHistory: true },
+    );
+
+    const keptIds = kept
+      .filter(
+        (entry): entry is Extract<ThreadFeedEntry, { readonly type: "message" }> =>
+          entry.type === "message" && entry.message.role === "assistant",
+      )
+      .map((entry) => entry.message.id);
+    expect(keptIds).toEqual([
+      MessageId.make("a-cold"),
+      MessageId.make("a-user"),
+      MessageId.make("a-failed-send"),
+      MessageId.make("a-attach"),
+    ]);
+  });
 });

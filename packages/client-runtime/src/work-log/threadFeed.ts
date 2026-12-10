@@ -89,6 +89,7 @@ import {
   sentMessageFromToolItem,
   mcpAppFromToolItem,
 } from "@t3tools/shared/toolOutput";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import * as DateTime from "effect/DateTime";
 import { mFallback, msg, plural, part, type M, type Msg } from "gt-i18n";
 import { runStopReasonLabel } from "../contractLabels.ts";
@@ -2078,7 +2079,13 @@ function liveAnswerPreview(feed: ReadonlyArray<ThreadFeedEntry>): string | null 
     const texts =
       entry.type === "message"
         ? entry.message.role === "assistant"
-          ? [entry.message.text]
+          ? (() => {
+              const presented = presentAssistantReply(entry.message.text, {
+                streaming: entry.message.streaming,
+                runHasUser: false,
+              });
+              return presented.kind === "text" ? [presented.text] : [];
+            })()
           : []
         : entry.type === "activity-group"
           ? entry.activities

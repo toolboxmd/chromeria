@@ -11521,6 +11521,7 @@
   "7ac4455553fe632a": "Continuar",
   "dbdefddd97dbdbac": "Mover hilo",
   "2eb5dc55455e0d27": "(respuesta vacía)",
+  "5602d61816870977": "Sin respuesta",
   "afe99176d9110617": "Bifurcar desde esta respuesta",
   "11fc20f20336b19a": "Responder a esta respuesta",
   "f6958f38dc87c712": "Bifurcar desde esta respuesta",
@@ -11586,9 +11587,6 @@
       }
     ]
   ],
-  "167b72483c48fc40": "El archivo no está disponible.",
-  "e544353b2d8a5979": "Abriendo…",
-  "b7fc3c8b11777d62": ["Abrir ", ["name"]],
   "6c7a46304d5a10a9": [
     "Se alcanzó el límite de uso. Vuelve a intentarlo después de ",
     ["resetTime"],
@@ -11680,8 +11678,6 @@
       "c": "”"
     }
   ],
-  "cc58d74d2f63d6fc": "Ver dispositivo",
-  "f9e08a2beb1ea60a": "Ver navegador",
   "91aadfc843c600de": "Verificar cuenta de Google",
   "a2aaca7ff8310186": "Abrir chat",
   "3a02a2fef4bc8115": "Actividad",
@@ -11711,6 +11707,11 @@
     }
   ],
   "e9b38212eb281365": "Compactando…",
+  "167b72483c48fc40": "El archivo no está disponible.",
+  "e544353b2d8a5979": "Abriendo…",
+  "b7fc3c8b11777d62": ["Abrir ", ["name"]],
+  "cc58d74d2f63d6fc": "Ver dispositivo",
+  "f9e08a2beb1ea60a": "Ver navegador",
   "a78b9776c0784943": "Agente",
   "4a6f2a7f22f6edd4": "Esfuerzo",
   "2021121537d174f1": "Esfuerzo de razonamiento",

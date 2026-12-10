@@ -13,7 +13,9 @@ import { MediaVideoPlayer } from "../components/MediaVideoPlayer";
 import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import { acquireAudioSession, activateAudioSession, releaseAudioSession } from "./audioSession";
 import { ThreadFeed } from "../features/threads/ThreadFeed";
+import { PromachosChatContext } from "../features/promachos/PromachosChatContext";
 import type { ThreadFeedEntry } from "@t3tools/client-runtime/work-log/thread-feed";
+import { RunId } from "@t3tools/contracts";
 import type { MarkdownImageRenderer } from "../native/SelectableMarkdownText";
 import type { FilePreviewItem, FilePreviewSource } from "../components/ui/FilePreviewModal.types";
 
@@ -666,5 +668,154 @@ describe("ThreadFeed previews", () => {
     } finally {
       await act(async () => root.unmount());
     }
+  });
+
+  it("hides wake no-reply markers in Promachos mode, shows muted No reply notes in Code mode and user runs, and strips boundary markers", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const threadId = ThreadId.make("thread-phone-no-reply-render");
+    const timestamp = "2026-12-10T12:00:00.000Z";
+    const run1 = RunId.make("run-1");
+    const run2 = RunId.make("run-2-wake");
+    const run3 = RunId.make("run-3-user");
+    const feed: ReadonlyArray<ThreadFeedEntry> = [
+      {
+        type: "message",
+        id: MessageId.make("u1"),
+        createdAt: timestamp,
+        message: {
+          id: MessageId.make("u1"),
+          role: "user",
+          createdBy: "user",
+          text: "Check the deploy",
+          attachments: [],
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          runId: run1,
+          streaming: false,
+          visibility: "local",
+          sourceThreadId: threadId,
+        },
+      },
+      {
+        type: "message",
+        id: MessageId.make("a1"),
+        createdAt: timestamp,
+        message: {
+          id: MessageId.make("a1"),
+          role: "assistant",
+          text: "[[no-reply]]\nDeploy finished.\n[[no-reply]]",
+          attachments: [],
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          runId: run1,
+          streaming: false,
+          visibility: "local",
+          sourceThreadId: threadId,
+        },
+      },
+      {
+        type: "message",
+        id: MessageId.make("a2-wake"),
+        createdAt: timestamp,
+        message: {
+          id: MessageId.make("a2-wake"),
+          role: "assistant",
+          text: "  [[no-reply]]  ",
+          attachments: [],
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          runId: run2,
+          streaming: false,
+          visibility: "local",
+          sourceThreadId: threadId,
+        },
+      },
+      {
+        type: "message",
+        id: MessageId.make("u3"),
+        createdAt: timestamp,
+        message: {
+          id: MessageId.make("u3"),
+          role: "user",
+          createdBy: "user",
+          text: "Anything else?",
+          attachments: [],
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          runId: run3,
+          streaming: false,
+          visibility: "local",
+          sourceThreadId: threadId,
+        },
+      },
+      {
+        type: "message",
+        id: MessageId.make("a3-user"),
+        createdAt: timestamp,
+        message: {
+          id: MessageId.make("a3-user"),
+          role: "assistant",
+          text: "[[no-reply]]",
+          attachments: [],
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          runId: run3,
+          streaming: false,
+          visibility: "local",
+          sourceThreadId: threadId,
+        },
+      },
+    ];
+
+    const renderMode = async (promachos: boolean) => {
+      const container = document.createElement("div");
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(
+            createElement(
+              PromachosChatContext.Provider,
+              { value: promachos },
+              createElement(ThreadFeed, {
+                environmentId: EnvironmentId.make("environment-1"),
+                threadId,
+                detailRef: null,
+                threadTitle: "no-reply",
+                workspaceRoot: "/repo",
+                feed,
+                queuedMessages: [],
+                dispatchingMessageId: null,
+                onEditPendingMessage: null,
+                contentPresentation: { kind: "ready" },
+                latestRun: null,
+                activeWorkStartedAt: null,
+                listRef: { current: null },
+                freeze: { value: false } as Parameters<typeof ThreadFeed>[0]["freeze"],
+                contentInsetEndAdjustment: { value: 0 } as Parameters<
+                  typeof ThreadFeed
+                >[0]["contentInsetEndAdjustment"],
+                anchorMessageId: null,
+                keyboardOffset: 0,
+              }),
+            ),
+          ),
+        );
+        return container.textContent ?? "";
+      } finally {
+        await act(async () => root.unmount());
+      }
+    };
+
+    const promachosText = await renderMode(true);
+    expect(promachosText).toContain("Deploy finished.");
+    expect(promachosText).not.toContain("[[no-reply]]");
+    // Only a3-user shows "No reply" in Promachos mode (a2-wake is hidden).
+    expect(promachosText.match(/No reply/g)).toHaveLength(1);
+
+    const codeText = await renderMode(false);
+    expect(codeText).toContain("Deploy finished.");
+    expect(codeText).not.toContain("[[no-reply]]");
+    // Both a2-wake and a3-user show "No reply" in Code mode.
+    expect(codeText.match(/No reply/g)).toHaveLength(2);
   });
 });

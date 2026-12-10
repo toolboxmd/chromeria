@@ -11,6 +11,7 @@ import {
   RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
@@ -368,12 +369,20 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
           runs: records.runs,
           turnItems: records.turnItems,
         }).turnItems;
-        const latestAssistant = visibleSinceBoundary.findLast(
-          (
-            item,
-          ): item is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
-            item.type === "assistant_message" && item.text.trim().length > 0,
-        );
+        let latestAssistantMessage: string | null = null;
+        for (let index = visibleSinceBoundary.length - 1; index >= 0; index -= 1) {
+          const item = visibleSinceBoundary[index]!;
+          if (item.type !== "assistant_message") continue;
+          const presented = presentAssistantReply(item.text, {
+            streaming: item.streaming,
+            runHasUser: false,
+          });
+          if (presented.kind !== "text") continue;
+          const text = presented.text.trim();
+          if (text.length === 0) continue;
+          latestAssistantMessage = text.slice(0, 800);
+          break;
+        }
         const pendingUserInputRequests = records.turnItems
           .filter(
             (
@@ -423,9 +432,7 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
                 }
               : null,
             queuedRunsCount,
-            latestAssistantMessage: latestAssistant
-              ? latestAssistant.text.trim().slice(0, 800)
-              : null,
+            latestAssistantMessage,
             pendingUserInputRequests,
             pendingApprovalRequests,
           },

@@ -379,3 +379,49 @@ it.effect("lists a command task's runs without a thread, with what each reported
     ]);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect(
+  "treats exact no-reply marker replies as no reply and strips standalone first/last marker lines",
+  () =>
+    Effect.gen(function* () {
+      yield* insertTask("2026-11-20T12:00:00.000Z");
+      yield* insertThread("thread:open", { settledOverride: null });
+      yield* insertSend({
+        messageId: `scheduled-task-message:${taskId}:1:scheduled`,
+        threadId: "thread:open",
+        task: taskId,
+        status: "completed",
+        requestedAt: "2026-11-21T08:00:00.000Z",
+        completedAt: "2026-11-21T08:01:00.000Z",
+        replies: [`${" ".repeat(1200)}[[no-reply]]\n`],
+      });
+      yield* insertSend({
+        messageId: `scheduled-task-message:${taskId}:2:scheduled`,
+        threadId: "thread:open",
+        task: taskId,
+        status: "completed",
+        requestedAt: "2026-11-22T08:00:00.000Z",
+        completedAt: "2026-11-22T08:01:00.000Z",
+        replies: ["Found 2 regressions.", "[[no-reply]]"],
+      });
+      yield* insertSend({
+        messageId: `scheduled-task-message:${taskId}:3:scheduled`,
+        threadId: "thread:open",
+        task: taskId,
+        status: "completed",
+        requestedAt: "2026-11-23T08:00:00.000Z",
+        completedAt: "2026-11-23T08:01:00.000Z",
+        replies: ["[[no-reply]]\nNightly report posted.\n[[no-reply]]"],
+      });
+
+      const result = yield* listTaskRuns(taskId);
+      assert.deepStrictEqual(
+        result.runs.map((entry) => [entry.id, entry.summary]),
+        [
+          [`scheduled-task-message:${taskId}:3:scheduled`, "Nightly report posted."],
+          [`scheduled-task-message:${taskId}:2:scheduled`, "Found 2 regressions."],
+          [`scheduled-task-message:${taskId}:1:scheduled`, null],
+        ],
+      );
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

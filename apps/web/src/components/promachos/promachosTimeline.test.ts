@@ -24,9 +24,11 @@ import {
   PROMACHOS_STATUS_ROW_ID,
   PROMACHOS_TIME_ROW_PREFIX,
   PROMACHOS_TYPING_ROW_ID,
+  derivePromachosTimelineRunFacts,
   promachosTimelineDisclosures,
   promachosTimelineRows,
 } from "./promachosTimeline";
+import { NO_REPLY_MARKER } from "@t3tools/shared/noReply";
 
 const at = (n: number) => `2026-01-01T00:00:${String(n).padStart(2, "0")}Z`;
 function message(
@@ -1028,5 +1030,187 @@ describe("Promachos V2 timeline", () => {
           row.groupedEntries.some((entry) => entry.projectedItem?.item.id === mcpSignInItem.id),
       ),
     ).toBe(true);
+  });
+
+  it("hides exact marker and streaming prefixes on wake runs, but keeps user, failed send_to_user, attachment, and cold-page markers", () => {
+    const threadId = ThreadId.make("thread-no-reply");
+    const t = (sec: number) => DateTime.makeUnsafe(at(sec));
+    const itemBase = (runId: RunId, ordinal: number, sec: number) => ({
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal,
+      status: "completed" as const,
+      title: null,
+      startedAt: t(sec),
+      completedAt: t(sec),
+      updatedAt: t(sec),
+    });
+
+    const wakeRun = RunId.make("run-wake");
+    const userRun = RunId.make("run-user");
+    const failedSendRun = RunId.make("run-failed-send");
+    const attachRun = RunId.make("run-attach");
+    const streamRun = RunId.make("run-stream");
+
+    const buildRows = (
+      items: ReadonlyArray<OrchestrationV2TurnItem>,
+      options?: { readonly hasMoreHistory?: boolean },
+    ) => {
+      const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: items.map((item, position) => ({
+          item,
+          position,
+          visibility: "local" as const,
+          sourceThreadId: threadId,
+          sourceItemId: item.id,
+        })),
+        optimisticMessages: [],
+      });
+      const input = {
+        ...base,
+        timelineEntries,
+        latestRun: null,
+      };
+      const disclosures = promachosTimelineDisclosures(input);
+      const projected = deriveMessagesTimelineRows({
+        ...input,
+        expandedRunIds: disclosures.runs,
+        expandedAttemptIds: disclosures.attempts,
+        expandedWorkGroupIds: disclosures.workGroups,
+      });
+      const runFacts = derivePromachosTimelineRunFacts(timelineEntries, {
+        hasMoreHistory: options?.hasMoreHistory,
+      });
+      return promachosTimelineRows(projected, {
+        runFacts,
+        hasMoreHistory: options?.hasMoreHistory,
+      });
+    };
+
+    // 1. Wake run with exact marker is hidden completely (no bubble, no time header).
+    const wakeHidden = buildRows([
+      {
+        ...itemBase(wakeRun, 1, 1),
+        id: TurnItemId.make("wake-reply"),
+        type: "assistant_message",
+        messageId: MessageId.make("wake-reply"),
+        text: `  ${NO_REPLY_MARKER}\n`,
+        streaming: false,
+      },
+    ]);
+    expect(wakeHidden).toEqual([]);
+
+    // 2. Streaming prefix of marker suppresses typing indicator; diverging text shows it.
+    for (const prefix of ["", "  ", "[", "[[no-", NO_REPLY_MARKER]) {
+      const streamingPrefix = buildRows([
+        {
+          ...itemBase(streamRun, 1, 1),
+          status: "running",
+          id: TurnItemId.make("stream-reply"),
+          type: "assistant_message",
+          messageId: MessageId.make("stream-reply"),
+          text: prefix,
+          streaming: true,
+        },
+      ]);
+      expect(streamingPrefix.map((row) => row.id)).not.toContain(PROMACHOS_TYPING_ROW_ID);
+    }
+    const streamingDiverged = buildRows([
+      {
+        ...itemBase(streamRun, 1, 1),
+        status: "running",
+        id: TurnItemId.make("stream-diverged"),
+        type: "assistant_message",
+        messageId: MessageId.make("stream-diverged"),
+        text: "[Update] Build green",
+        streaming: true,
+      },
+    ]);
+    expect(streamingDiverged.map((row) => row.id)).toContain(PROMACHOS_TYPING_ROW_ID);
+
+    // 3. User-started run, failed send_to_user (even collapsed), attachments, and cold-page unknown runHasUser are kept.
+    const keptRows = buildRows(
+      [
+        {
+          ...itemBase(RunId.make("run-cold-split"), 1, 1),
+          id: TurnItemId.make("cold-reply"),
+          type: "assistant_message",
+          messageId: MessageId.make("cold-reply"),
+          text: NO_REPLY_MARKER,
+          streaming: false,
+        },
+        {
+          ...itemBase(userRun, 2, 2),
+          id: TurnItemId.make("user-prompt"),
+          type: "user_message",
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make("user-prompt"),
+          inputIntent: "turn_start",
+          text: "Status?",
+          attachments: [],
+        },
+        {
+          ...itemBase(userRun, 3, 3),
+          id: TurnItemId.make("user-reply"),
+          type: "assistant_message",
+          messageId: MessageId.make("user-reply"),
+          text: NO_REPLY_MARKER,
+          streaming: false,
+        },
+        {
+          ...itemBase(failedSendRun, 4, 4),
+          status: "failed",
+          id: TurnItemId.make("failed-send"),
+          type: "dynamic_tool",
+          toolName: "mcp__t3-code__send_to_user",
+          input: { message: "Important update" },
+        },
+        {
+          ...itemBase(failedSendRun, 5, 5),
+          id: TurnItemId.make("failed-send-reply"),
+          type: "assistant_message",
+          messageId: MessageId.make("failed-send-reply"),
+          text: NO_REPLY_MARKER,
+          streaming: false,
+        },
+        {
+          ...itemBase(attachRun, 6, 6),
+          id: TurnItemId.make("attach-reply"),
+          type: "assistant_message",
+          messageId: MessageId.make("attach-reply"),
+          text: NO_REPLY_MARKER,
+          attachments: [
+            {
+              type: "image",
+              id: "att-1",
+              name: "chart.png",
+              mimeType: "image/png",
+              sizeBytes: 128,
+            },
+          ],
+          streaming: false,
+        },
+      ],
+      { hasMoreHistory: true },
+    );
+
+    const keptAssistantIds = keptRows
+      .filter(
+        (row): row is Extract<MessagesTimelineRow, { kind: "message" }> =>
+          row.kind === "message" && row.message.role === "assistant",
+      )
+      .map((row) => row.message.id);
+    expect(keptAssistantIds).toEqual([
+      MessageId.make("cold-reply"),
+      MessageId.make("user-reply"),
+      MessageId.make("failed-send-reply"),
+      MessageId.make("attach-reply"),
+    ]);
   });
 });

@@ -1,8 +1,30 @@
+import { assert, it as effectIt } from "@effect/vitest";
+import {
+  MessageId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import { describe, expect, it } from "vite-plus/test";
 
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
+import { NO_REPLY_MARKER } from "@t3tools/shared/noReply";
 
-import { CONVERSATION_PREVIEW_MAX_CHARS, conversationPreviewText } from "./conversationPreview.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import {
+  CONVERSATION_PREVIEW_MAX_CHARS,
+  conversationPreviewFromProjection,
+  conversationPreviewFromRow,
+  conversationPreviewText,
+  latestPreviewMessageSql,
+} from "./conversationPreview.ts";
 
 describe("conversationPreviewText", () => {
   it.each([
@@ -131,4 +153,150 @@ describe("conversationPreviewText", () => {
       `${"😀".repeat(CONVERSATION_PREVIEW_MAX_CHARS - 1)}…`,
     );
   });
+});
+
+describe("no-reply marker in JS and SQL conversation previews", () => {
+  const threadId = ThreadId.make("thread-preview-no-reply");
+  const t = (sec: number) => DateTime.makeUnsafe(`2026-12-10T10:00:0${sec}.000Z`);
+
+  const makeProjection = (
+    messages: ReadonlyArray<{
+      readonly id: string;
+      readonly role: "user" | "assistant";
+      readonly text: string;
+      readonly sec: number;
+    }>,
+  ): Pick<OrchestrationV2ThreadProjection, "thread" | "messages" | "runs"> => ({
+    thread: {
+      id: threadId,
+      projectId: ProjectId.make("proj-1"),
+      title: "Preview parity",
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      lineage: { parentThreadId: null, rootThreadId: threadId, relationshipToParent: null },
+      forkedFrom: null,
+      createdBy: "user",
+      creationSource: "web",
+      createdAt: t(0),
+      updatedAt: t(5),
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      lastVisitedAt: null,
+      deletedAt: null,
+    },
+    runs: [] as ReadonlyArray<OrchestrationV2Run>,
+    messages: messages.map((msg): OrchestrationV2ConversationMessage => ({
+      id: MessageId.make(msg.id),
+      threadId,
+      runId: RunId.make(`run-${msg.id}`),
+      nodeId: null,
+      role: msg.role,
+      createdBy: msg.role === "user" ? "user" : "agent",
+      creationSource: "web",
+      text: msg.text,
+      attachments: [],
+      streaming: false,
+      createdAt: t(msg.sec),
+      updatedAt: t(msg.sec),
+    })),
+  });
+
+  const querySqlPreview = (
+    messages: ReadonlyArray<{
+      readonly id: string;
+      readonly role: "user" | "assistant";
+      readonly text: string;
+      readonly sec: number;
+    }>,
+  ) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads (
+          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+          created_at, updated_at, archived_at, deleted_at, payload_json
+        ) VALUES (
+          ${threadId}, 'proj-1', 'Preview parity', 'codex', 'full-access', 'default',
+          '2026-12-10T10:00:00.000Z', '2026-12-10T10:00:05.000Z', NULL, NULL,
+          ${JSON.stringify({ lineage: { relationshipToParent: null } })}
+        )
+      `;
+      for (const msg of messages) {
+        const iso = `2026-12-10T10:00:0${msg.sec}.000Z`;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_messages (
+            message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json
+          ) VALUES (
+            ${msg.id}, ${threadId}, ${`run-${msg.id}`}, ${msg.role}, 0, ${iso}, ${iso},
+            ${JSON.stringify({ text: msg.text, createdBy: msg.role === "user" ? "user" : "agent" })}
+          )
+        `;
+      }
+      const [row] = yield* sql<{ readonly preview: string | null }>`
+        SELECT ${latestPreviewMessageSql(sql)} AS preview
+        FROM orchestration_v2_projection_threads t
+        WHERE t.thread_id = ${threadId}
+      `;
+      return conversationPreviewFromRow(row?.preview ?? null);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory));
+
+  effectIt.effect(
+    "skips complete exact-marker assistant messages (even past 1000 leading spaces) before truncating in both JS and SQL",
+    () =>
+      Effect.gen(function* () {
+        const messages = [
+          { id: "m1", role: "user" as const, text: "Check the nightly build", sec: 1 },
+          { id: "m2", role: "assistant" as const, text: "Build passed cleanly.", sec: 2 },
+          { id: "m3", role: "assistant" as const, text: `  ${NO_REPLY_MARKER}\n`, sec: 3 },
+          {
+            id: "m4",
+            role: "assistant" as const,
+            text: `${" ".repeat(1200)}${NO_REPLY_MARKER}`,
+            sec: 4,
+          },
+        ];
+        const jsPreview = conversationPreviewFromProjection(makeProjection(messages));
+        const sqlPreview = yield* querySqlPreview(messages);
+        assert.deepStrictEqual(jsPreview, {
+          id: MessageId.make("m2"),
+          role: "assistant",
+          text: "Build passed cleanly.",
+          updatedAt: t(2),
+        });
+        assert.deepStrictEqual(sqlPreview, jsPreview);
+      }),
+  );
+
+  effectIt.effect(
+    "strips standalone first/last-line markers while keeping mid-text markers and user messages in JS and SQL",
+    () =>
+      Effect.gen(function* () {
+        const strippedMessages = [
+          {
+            id: "m1",
+            role: "assistant" as const,
+            text: `${NO_REPLY_MARKER}\nDeploy finished.\n${NO_REPLY_MARKER}`,
+            sec: 1,
+          },
+        ];
+        const jsStripped = conversationPreviewFromProjection(makeProjection(strippedMessages));
+        const sqlStripped = yield* querySqlPreview(strippedMessages);
+        assert.strictEqual(jsStripped?.text, "Deploy finished.");
+        assert.deepStrictEqual(sqlStripped, jsStripped);
+
+        const userMarkerMessages = [
+          { id: "u1", role: "user" as const, text: NO_REPLY_MARKER, sec: 1 },
+        ];
+        const jsUser = conversationPreviewFromProjection(makeProjection(userMarkerMessages));
+        const sqlUser = yield* querySqlPreview(userMarkerMessages);
+        assert.strictEqual(jsUser?.text, NO_REPLY_MARKER);
+        assert.deepStrictEqual(sqlUser, jsUser);
+      }),
+  );
 });

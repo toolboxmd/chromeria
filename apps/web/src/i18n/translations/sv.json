@@ -11474,6 +11474,7 @@
   "7ac4455553fe632a": "Fortsätt",
   "dbdefddd97dbdbac": "Flytta tråd",
   "2eb5dc55455e0d27": "(tomt svar)",
+  "5602d61816870977": "Inget svar",
   "afe99176d9110617": "Forka från det här svaret",
   "11fc20f20336b19a": "Svara på det här svaret",
   "f6958f38dc87c712": "Forka från det här svaret",
@@ -11539,9 +11540,6 @@
       }
     ]
   ],
-  "167b72483c48fc40": "Filen är inte tillgänglig.",
-  "e544353b2d8a5979": "Öppnar…",
-  "b7fc3c8b11777d62": ["Öppna ", ["name"]],
   "6c7a46304d5a10a9": ["Användningsgränsen har nåtts. Försök igen efter ", ["resetTime"], "."],
   "1879b8ed43369156": "Användningsgränsen har nåtts.",
   "f6d3932712b66fe8": [["label"], ", verktygsanropet misslyckades"],
@@ -11629,8 +11627,6 @@
       "c": "”"
     }
   ],
-  "cc58d74d2f63d6fc": "Visa enhet",
-  "f9e08a2beb1ea60a": "Visa webbläsare",
   "91aadfc843c600de": "Verifiera Google-konto",
   "a2aaca7ff8310186": "Öppna chatt",
   "3a02a2fef4bc8115": "Aktivitet",
@@ -11660,6 +11656,11 @@
     }
   ],
   "e9b38212eb281365": "Komprimerar…",
+  "167b72483c48fc40": "Filen är inte tillgänglig.",
+  "e544353b2d8a5979": "Öppnar…",
+  "b7fc3c8b11777d62": ["Öppna ", ["name"]],
+  "cc58d74d2f63d6fc": "Visa enhet",
+  "f9e08a2beb1ea60a": "Visa webbläsare",
   "a78b9776c0784943": "Agent",
   "4a6f2a7f22f6edd4": "Ansträngning",
   "2021121537d174f1": "Resonemangsnivå",

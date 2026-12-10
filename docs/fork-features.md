@@ -1790,7 +1790,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "https://github.com/toolboxmd/chromeria/issues/175",
     "https://github.com/toolboxmd/chromeria/issues/898",
     "https://github.com/toolboxmd/chromeria/issues/902",
-    "https://github.com/toolboxmd/chromeria/issues/911"
+    "https://github.com/toolboxmd/chromeria/issues/911",
+    "https://github.com/toolboxmd/chromeria/issues/1259"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/fork/v2...feat/175-promachos-v2"],
   "newFiles": [
@@ -1836,7 +1837,9 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/settings/PromachosHomeSettings.tsx",
     "docs/user/promachos-mode.md",
     "packages/client-runtime/src/promachos/*",
-    "packages/contracts/src/promachosHome.ts"
+    "packages/contracts/src/promachosHome.ts",
+    "packages/shared/src/noReply.test.ts",
+    "packages/shared/src/noReply.ts"
   ],
   "upstreamFiles": [
     "packages/client-runtime/src/work-log/threadFeed.ts",
@@ -1916,7 +1919,11 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/features/threads/ThreadWorkspaceSheet.tsx",
     "apps/mobile/src/features/threads/worktree-setup-card.tsx",
     "apps/mobile/src/native/voiceTranscription.android.ts",
-    "apps/mobile/src/native/voiceTranscription.android.test.ts"
+    "apps/mobile/src/native/voiceTranscription.android.test.ts",
+    "apps/mobile-nitro/src/features/thread/Timeline.tsx",
+    "apps/server/src/orchestration-v2/ThreadSearch.test.ts",
+    "apps/server/src/orchestration-v2/ThreadSearch.ts",
+    "packages/shared/src/threadFindText.ts"
   ],
   "sharedFiles": [
     "apps/mobile/src/features/threads/ThreadFeed.tsx",

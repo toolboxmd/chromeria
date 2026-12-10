@@ -3,6 +3,7 @@ import type {
   PromachosVoiceTranscriptEntry,
   ThreadId,
 } from "@t3tools/contracts";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -48,7 +49,12 @@ function selectRecentVisibleMessages(
       const text = item.text.trim();
       if (text.length > 0) messages.push({ speaker: "User", text });
     } else if (item.type === "assistant_message" && item.status === "completed") {
-      const text = item.text.trim();
+      const presented = presentAssistantReply(item.text, {
+        streaming: false,
+        runHasUser: false,
+      });
+      if (presented.kind !== "text") continue;
+      const text = presented.text.trim();
       if (text.length > 0) messages.push({ speaker: "Promachos", text });
     }
   }

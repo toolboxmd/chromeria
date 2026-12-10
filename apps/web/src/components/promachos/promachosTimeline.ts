@@ -1,4 +1,5 @@
 import { RunAttemptId, RunId, type TurnItemId } from "@t3tools/contracts";
+import type { ThreadHistoryGapSeam } from "@t3tools/client-runtime/state/threads";
 import {
   cleanPromachosNoticeLabel,
   promachosNoticeForTurnItem,
@@ -7,8 +8,16 @@ import {
   type PromachosNotice,
   type PromachosTurnItemDisposition,
 } from "@t3tools/client-runtime/promachos/items";
+import {
+  deriveAssistantReplyRunFacts,
+  isFailedSendToUserToolItem,
+  presentAssistantReply,
+  type AssistantReplyRunFactEntry,
+  type AssistantReplyRunFacts,
+  type PresentAssistantReplyOptions,
+} from "@t3tools/shared/noReply";
 
-import type { WorkLogEntry } from "../../session-logic";
+import type { TimelineEntry, WorkLogEntry } from "../../session-logic";
 import {
   liveWorkEntryLabel,
   timelineTurnFoldRunIdsByEntryId,
@@ -24,6 +33,169 @@ type FoldInput = Pick<
 export interface PromachosTimelineOptions {
   readonly labelForLiveWork?: (entry: WorkLogEntry, active: boolean) => string;
   readonly subagentFallbackLabel?: string;
+  readonly runFacts?: ReadonlyMap<string, AssistantReplyRunFacts> | undefined;
+  readonly hasMoreHistory?: boolean | undefined;
+  readonly historyGaps?: ReadonlyArray<ThreadHistoryGapSeam> | undefined;
+  readonly isStreamingMessageHidden?:
+    | ((row: Extract<MessagesTimelineRow, { kind: "message" }>) => boolean | null)
+    | undefined;
+}
+
+function isUserCreatedTimelineMessage(
+  message: Extract<MessagesTimelineRow, { kind: "message" }>["message"],
+  projectedItem: Extract<MessagesTimelineRow, { kind: "message" }>["projectedItem"],
+): boolean {
+  if (projectedItem?.item.type === "user_message") {
+    return projectedItem.item.createdBy === "user";
+  }
+  if (message.role !== "user") return false;
+  return (
+    (message.createdBy === undefined || message.createdBy === "user") &&
+    message.scheduledTaskId === undefined &&
+    message.senderThreadId === undefined &&
+    message.idleCompaction === undefined
+  );
+}
+
+/** Derives per-run user/failure/gap facts from full timeline entries before work-group folding. */
+export function derivePromachosTimelineRunFacts(
+  entries: ReadonlyArray<TimelineEntry>,
+  options?: {
+    readonly hasMoreHistory?: boolean | undefined;
+    readonly historyGaps?: ReadonlyArray<ThreadHistoryGapSeam> | undefined;
+  },
+): ReadonlyMap<string, AssistantReplyRunFacts> {
+  const factEntries: AssistantReplyRunFactEntry[] = [];
+  for (const entry of entries) {
+    switch (entry.kind) {
+      case "message": {
+        const projectedItem = entry.projectedItem;
+        const runId = entry.message.runId ?? projectedItem?.item.runId ?? null;
+        factEntries.push({
+          runId,
+          itemId: projectedItem?.item.id ?? entry.id,
+          isUserCreatedMessage: isUserCreatedTimelineMessage(entry.message, projectedItem),
+          isTurnStart:
+            projectedItem?.item.type === "user_message" &&
+            projectedItem.item.inputIntent === "turn_start",
+        });
+        break;
+      }
+      case "work": {
+        const item = entry.entry.projectedItem?.item;
+        factEntries.push({
+          runId: item?.runId ?? null,
+          itemId: item?.id ?? entry.id,
+          isFailedSendToUser: item !== undefined && isFailedSendToUserToolItem(item),
+        });
+        break;
+      }
+      case "event":
+        factEntries.push({
+          runId: entry.projectedItem.item.runId,
+          itemId: entry.projectedItem.item.id,
+        });
+        break;
+      case "html-render":
+      case "sent-message":
+        factEntries.push({ runId: entry.runId, itemId: entry.id });
+        break;
+      case "mcp-app":
+        factEntries.push({ runId: entry.runId, itemId: entry.itemId });
+        break;
+      case "proposed-plan":
+        break;
+    }
+  }
+  const historyGapSeamItemIds =
+    options?.historyGaps && options.historyGaps.length > 0
+      ? new Set(options.historyGaps.map((gap) => gap.seamItemId))
+      : undefined;
+  return deriveAssistantReplyRunFacts(factEntries, {
+    hasMoreHistory: options?.hasMoreHistory,
+    historyGapSeamItemIds,
+  });
+}
+
+function deriveRunFactsFromTimelineRows(
+  rows: ReadonlyArray<MessagesTimelineRow>,
+  options?: Pick<PromachosTimelineOptions, "hasMoreHistory" | "historyGaps">,
+): ReadonlyMap<string, AssistantReplyRunFacts> {
+  const factEntries: AssistantReplyRunFactEntry[] = [];
+  for (const row of rows) {
+    switch (row.kind) {
+      case "message": {
+        const runId = row.message.runId ?? row.projectedItem?.item.runId ?? null;
+        factEntries.push({
+          runId,
+          itemId: row.projectedItem?.item.id ?? row.id,
+          isUserCreatedMessage: isUserCreatedTimelineMessage(row.message, row.projectedItem),
+          isTurnStart:
+            row.projectedItem?.item.type === "user_message" &&
+            row.projectedItem.item.inputIntent === "turn_start",
+        });
+        break;
+      }
+      case "work":
+        for (const entry of row.groupedEntries) {
+          const item = entry.projectedItem?.item;
+          factEntries.push({
+            runId: item?.runId ?? null,
+            itemId: item?.id ?? entry.id,
+            isFailedSendToUser: item !== undefined && isFailedSendToUserToolItem(item),
+          });
+        }
+        break;
+      case "work-live":
+        for (const entry of [...row.groupedEntries, row.entry]) {
+          const item = entry.projectedItem?.item;
+          factEntries.push({
+            runId: item?.runId ?? null,
+            itemId: item?.id ?? entry.id,
+            isFailedSendToUser: item !== undefined && isFailedSendToUserToolItem(item),
+          });
+        }
+        break;
+      case "event":
+        factEntries.push({
+          runId: row.projectedItem.item.runId,
+          itemId: row.projectedItem.item.id,
+        });
+        break;
+      case "turn-fold":
+        if (row.deferredWorkItemIds && row.deferredWorkItemIds.length > 0) {
+          factEntries.push({ runId: row.runId, isDeferredFold: true });
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  const historyGapSeamItemIds =
+    options?.historyGaps && options.historyGaps.length > 0
+      ? new Set(options.historyGaps.map((gap) => gap.seamItemId))
+      : undefined;
+  return deriveAssistantReplyRunFacts(factEntries, {
+    hasMoreHistory: options?.hasMoreHistory,
+    historyGapSeamItemIds,
+  });
+}
+
+export function assistantReplyOptionsForTimelineRow(
+  row: Extract<MessagesTimelineRow, { kind: "message" }>,
+  runFacts: ReadonlyMap<string, AssistantReplyRunFacts>,
+): Omit<PresentAssistantReplyOptions, "streaming"> {
+  const runId = row.message.runId ?? row.projectedItem?.item.runId ?? null;
+  const facts = runId === null ? undefined : runFacts.get(runId);
+  const hasAttachments =
+    (row.message.attachments?.length ?? 0) > 0 ||
+    (row.projectedItem?.item.type === "assistant_message" &&
+      (row.projectedItem.item.attachments?.length ?? 0) > 0);
+  return {
+    runHasUser: facts?.runHasUser,
+    runHasFailedSendToUser: facts?.runHasFailedSendToUser ?? false,
+    hasAttachments,
+  };
 }
 
 /** The one status row while he works; its label names his latest live step. */
@@ -66,6 +238,7 @@ export function promachosTimelineRows(
   rows: MessagesTimelineRow[],
   options?: PromachosTimelineOptions,
 ): MessagesTimelineRow[] {
+  const runFacts = options?.runFacts ?? deriveRunFactsFromTimelineRows(rows, options);
   const summaryThreadCreatedIds = new Set<TurnItemId>();
   for (const row of rows) {
     if (
@@ -160,8 +333,30 @@ export function promachosTimelineRows(
   for (const row of rows) {
     switch (row.kind) {
       case "message":
-        if (row.message.role === "assistant" && row.message.streaming) {
-          typing = true;
+        if (row.message.role === "assistant") {
+          const replyOptions = assistantReplyOptionsForTimelineRow(row, runFacts);
+          if (row.message.streaming) {
+            const override = options?.isStreamingMessageHidden?.(row);
+            const hidden =
+              override !== null && override !== undefined
+                ? override
+                : presentAssistantReply(row.message.text ?? "", {
+                    ...replyOptions,
+                    streaming: true,
+                  }).kind === "hidden";
+            if (!hidden) {
+              typing = true;
+            }
+            break;
+          }
+          const presented = presentAssistantReply(row.message.text ?? "", {
+            ...replyOptions,
+            streaming: false,
+          });
+          if (presented.kind === "hidden") {
+            break;
+          }
+          push(row);
           break;
         }
         push(row);

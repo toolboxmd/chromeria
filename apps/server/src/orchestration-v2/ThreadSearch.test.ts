@@ -829,6 +829,52 @@ it.layer(layerTest)("ThreadSearch.searchThreads", (it) => {
       );
     }),
   );
+
+  it.effect(
+    "skips exact no-reply assistant messages and strips standalone first/last markers before matching and snippets",
+    () =>
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const search = yield* ThreadSearch.ThreadSearch;
+        const project = ProjectId.make("project:no-reply-search");
+        yield* createProject(project);
+        const quietThread = ThreadId.make("thread:no-reply-quiet");
+        const strippedThread = ThreadId.make("thread:no-reply-stripped");
+        const userThread = ThreadId.make("thread:no-reply-user");
+        yield* Effect.forEach(
+          [
+            thread(quietThread, project, { title: "Quiet wake" }),
+            message(quietThread, "quiet-1", "assistant", "  [[no-reply]]  "),
+            thread(strippedThread, project, { title: "Stripped wake" }),
+            message(
+              strippedThread,
+              "stripped-1",
+              "assistant",
+              "[[no-reply]]\nCanary deployment verified.\n[[no-reply]]",
+            ),
+            thread(userThread, project, { title: "User asks about marker" }),
+            message(userThread, "user-1", "user", "Why did it send [[no-reply]]?"),
+          ],
+          projections.apply,
+          { discard: true },
+        );
+
+        const markerHits = yield* search.search({ query: "no-reply", projectIds: [project] });
+        assert.deepEqual(
+          markerHits.matches.map((match) => match.threadId),
+          [userThread],
+        );
+
+        const contentHits = yield* search.search({ query: "Canary", projectIds: [project] });
+        assert.deepEqual(
+          contentHits.matches.map((match) => ({
+            threadId: match.threadId,
+            snippet: match.snippet,
+          })),
+          [{ threadId: strippedThread, snippet: "Canary deployment verified." }],
+        );
+      }),
+  );
 });
 
 it.effect("starts snippets a few words before the match so one line shows it", () =>

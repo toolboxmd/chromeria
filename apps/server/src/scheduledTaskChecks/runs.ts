@@ -7,10 +7,14 @@ import {
   type ScheduledTaskListRunsResult,
   type ScheduledTaskRunRecord,
 } from "@t3tools/contracts";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { conversationPreviewText } from "../promachos/conversationPreview.ts";
+import {
+  conversationPreviewText,
+  nonNoReplyAssistantMessageCondition,
+} from "../promachos/conversationPreview.ts";
 import { checkedRunPassed, type CheckedRun, type CheckState } from "./state.ts";
 import { readCheckState } from "./store.ts";
 
@@ -176,7 +180,10 @@ export const listTaskRuns = Effect.fn("ScheduledTaskRuns.list")(
             SELECT sent.message_id, (
               SELECT substr(json_extract(reply.payload_json, '$.text'), 1, 1000)
               FROM orchestration_v2_projection_messages reply
-              WHERE reply.run_id = sent.run_id AND reply.role = 'assistant' AND reply.streaming = 0
+              WHERE reply.run_id = sent.run_id
+                AND reply.role = 'assistant'
+                AND reply.streaming = 0
+                AND ${nonNoReplyAssistantMessageCondition(sql, "reply")}
               ORDER BY reply.created_at DESC, reply.message_id DESC
               LIMIT 1
             ) AS text
@@ -184,10 +191,17 @@ export const listTaskRuns = Effect.fn("ScheduledTaskRuns.list")(
             WHERE sent.message_id IN ${sql.in(messageIds)}
           `;
     const summaries = new Map(
-      replies.map((row) => [
-        row.message_id,
-        row.text === null ? null : conversationPreviewText(row.text),
-      ]),
+      replies.map((row) => {
+        if (row.text === null) return [row.message_id, null] as const;
+        const presented = presentAssistantReply(row.text, {
+          streaming: false,
+          runHasUser: false,
+        });
+        return [
+          row.message_id,
+          presented.kind === "text" ? conversationPreviewText(presented.text) : null,
+        ] as const;
+      }),
     );
     const result: ScheduledTaskListRunsResult = {
       runs: drafts.map(({ threadId, messageIds: sent, fallback, ...run }) => ({
