@@ -33,11 +33,10 @@ import { getConfiguredPreviewUrls } from "../preview/previewEmptyStateLogic";
 import { pullRequestPanelContext } from "../pullRequest/pullRequestDetail.logic";
 import { PullRequestDetailGhost } from "../pullRequest/PullRequestGhosts";
 import { PullRequestsUnavailableState } from "../pullRequest/PullRequestsUnavailableState";
-import {
-  loadIssueDetailPanel,
-  loadPullRequestDetailPanel,
-  loadThreadPullRequestsPanel,
-} from "./rightPanelSurfacePreload";
+import { loadIssueDetailPanel, loadPullRequestDetailPanel } from "./rightPanelSurfacePreload";
+import { FeatureMapPanel } from "../featureMap/FeatureMapPanel";
+import { ThreadIssuePanel } from "../issues/ThreadIssuePanel";
+import { ThreadLinksPanel } from "../issues/ThreadLinksPanel";
 
 const PreviewPanel = lazy(() =>
   import("../preview/PreviewPanel").then((module) => ({ default: module.PreviewPanel })),
@@ -49,7 +48,6 @@ const DevicePanel = lazy(() =>
 const FilePreviewPanel = lazy(() => import("../files/FilePreviewPanel"));
 const PullRequestDetailPanel = lazy(() => trackRequiredChunkLoad(loadPullRequestDetailPanel));
 const IssueDetailPanel = lazy(() => trackRequiredChunkLoad(loadIssueDetailPanel));
-const ThreadPullRequestsPanel = lazy(() => trackRequiredChunkLoad(loadThreadPullRequestsPanel));
 
 type RightPanelTerminalProps = Omit<
   PersistentThreadTerminalPanelProps,
@@ -57,6 +55,7 @@ type RightPanelTerminalProps = Omit<
 >;
 
 interface RightPanelPullRequestProps {
+  readonly issueLinks: boolean;
   readonly capabilityKnown: boolean;
   readonly supported: boolean;
   readonly projectId: ProjectId | null;
@@ -104,6 +103,7 @@ export function RightPanelSurfaceContent(props: {
   readonly onOpenInMainView?:
     | ((surface: Extract<RightPanelSurface, { kind: "thread" | "linked-thread" }>) => void)
     | undefined;
+  readonly map: { readonly supported: boolean; readonly theme: "light" | "dark" };
 }) {
   const { surface, threadRef, visible, onCloseSurface } = props;
   const gt = useGT();
@@ -116,6 +116,9 @@ export function RightPanelSurfaceContent(props: {
             mode="embedded"
             threadRef={threadRef}
             tabId={surface.resourceId}
+            {...(!("resource" in surface) || surface.resource === undefined
+              ? {}
+              : { resource: surface.resource })}
             configuredUrls={getConfiguredPreviewUrls(props.previewScripts)}
             visible={visible}
             onSendAnnotation={props.onSendAnnotation}
@@ -255,13 +258,21 @@ export function RightPanelSurfaceContent(props: {
         </Suspense>
       );
     case "pull-requests":
+      return <ThreadLinksPanel threadRef={threadRef} issueLinks={props.pullRequest.issueLinks} />;
+    case "map":
       return (
-        <Suspense fallback={null}>
-          <ThreadPullRequestsPanel threadRef={threadRef} />
-        </Suspense>
+        <FeatureMapPanel
+          environmentId={props.environmentId}
+          projectId={props.pullRequest.projectId}
+          threadRef={threadRef}
+          supported={props.map.supported}
+          theme={props.map.theme}
+        />
       );
     case "subagents":
       return <ThreadSubagentsPanel key={scopedThreadKey(threadRef)} threadRef={threadRef} />;
+    case "github-issue":
+      return <ThreadIssuePanel environmentId={surface.environmentId} url={surface.url} />;
     case "thread":
       // Not lazy: revealing a suspended tiptap editor tears down its view and crashes the composer.
       return (
