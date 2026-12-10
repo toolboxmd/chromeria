@@ -13,6 +13,7 @@ import type {
 } from "../../sidebarProjectGrouping";
 import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope";
 import {
+  changeDraftProject,
   matchesScheduledTaskScope,
   scheduleFromDraft,
   taskToDraft,
@@ -126,6 +127,21 @@ describe("fixed-time scheduled tasks", () => {
     expect(scheduleFromDraft(draft)).toEqual({ type: "fixed_time", timeOfDay: "14:30" });
     // A native time input reports "" when it is cleared or only partly filled.
     expect(scheduleFromDraft({ ...draft, timeOfDay: "" })).toBeNull();
+  });
+});
+
+describe("scheduled task destination", () => {
+  it("replaces a checkout from the old project with a new worktree in the destination", () => {
+    const draft = taskToDraft({
+      ...legacyTask,
+      workspaceStrategy: { type: "existing_worktree", worktreePath: "/repos/old-checkout" },
+    });
+    expect(changeDraftProject(draft, second.id)).toMatchObject({
+      projectId: second.id,
+      workspaceMode: "worktree",
+      baseRef: "",
+      existingWorktreePath: "",
+    });
   });
 });
 
