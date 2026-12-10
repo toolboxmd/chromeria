@@ -4495,4 +4495,69 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         }),
       ),
   );
+
+  it.live(
+    "keeps an ordinary worktree when a non-regenerable ignored file is written during submodule inspection",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          let targetWorktree: string | undefined;
+          let injected = false;
+          const { service, fs, repo, worktree, command, setThreads, dispatchedCommands } =
+            yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeKeepWhen: "any-local-files",
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeAfterDays: 1,
+              worktreeSettledAfterDays: null,
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...baseFs,
+                exists: (filePath) =>
+                  Effect.gen(function* () {
+                    if (
+                      !injected &&
+                      targetWorktree !== undefined &&
+                      filePath === `${targetWorktree}/.gitmodules`
+                    ) {
+                      injected = true;
+                      yield* baseFs.writeFileString(`${targetWorktree}/.env`, "SECRET=1\n");
+                    }
+                    return yield* baseFs.exists(filePath);
+                  }),
+              }),
+            );
+
+          targetWorktree = worktree;
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, ".env\n");
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          setThreads([
+            shell({
+              branch: "feature",
+              worktreePath: worktree,
+              status: "completed",
+              createdAt: at(-3 * DAY_MS),
+              latestRunCompletedAt: at(-2 * DAY_MS),
+              updatedAt: at(-2 * DAY_MS),
+            }),
+          ]);
+
+          const report = yield* service.runNow;
+          expect(injected).toBe(true);
+          const keptEntry = report.entries.find((entry) => entry.path === worktree);
+          expect(keptEntry?.outcome).toBe("kept");
+          expect(keptEntry?.reason).toContain(".env");
+          expect(yield* fs.readFileString(`${worktree}/.env`)).toBe("SECRET=1\n");
+          const wake = dispatchedCommands.find(
+            (cmd) => cmd.type === "message.dispatch" && cmd.threadId === "thread-1",
+          );
+          expect(wake?.type).toBe("message.dispatch");
+          if (wake?.type === "message.dispatch") {
+            expect(wake.text).toContain(".env");
+          }
+        }),
+      ),
+  );
 });

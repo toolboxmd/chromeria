@@ -2994,7 +2994,7 @@ const make = Effect.gen(function* () {
               }
               return keep(submodules.reason);
             }
-            if (submodules.force) {
+            if (submodules.force || settings.worktreeKeepWhen === "any-local-files") {
               const forcedChanges = yield* inspectLocalChanges(worktreePath, settings);
               if (forcedChanges !== null) {
                 yield* maybeWakeForUnsaved({
