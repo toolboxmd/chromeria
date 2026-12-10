@@ -1,5 +1,6 @@
 import type * as Tool from "effect/ai/Tool";
 import {
+  DeviceCloseResult,
   OrchestratorMcpFailure,
   type DeviceError,
   type DeviceHostId,
@@ -18,12 +19,15 @@ import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as DeviceService from "../../../device/DeviceService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import { threadWorkspaceRoot } from "../../../project/threadWorkspaceRoot.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { DeviceScreenshotToolkit, DeviceStandardToolkit, DeviceToolkit } from "./tools.ts";
+
+const decodeDeviceCloseResult = Schema.decodeUnknownOption(DeviceCloseResult);
 
 function agentDeviceTargetArgs(device: DeviceSummary): ReadonlyArray<string> {
   return device.platform === "ios"
@@ -570,10 +574,17 @@ const handlers = {
         const scope = yield* requireDeviceAccess;
         const devices = yield* DeviceService.DeviceService;
         const threads = yield* ThreadManagementService.ThreadManagementService;
-        const previous =
-          yield* externalReplay<Tool.Success<typeof DeviceToolkit.tools.device_close>>();
-        if (Option.isSome(previous)) return previous.value;
-        const requestedHostId = yield* resolveHostId((yield* devices.state).hosts, input.hostId);
+        const normalizeCloseResult = (value: unknown) =>
+          Option.getOrElse(decodeDeviceCloseResult(value), () => ({
+            closedSessions: [],
+            stoppedMirrors: [],
+          }));
+        const previous = yield* externalReplay<unknown>();
+        if (Option.isSome(previous)) {
+          return normalizeCloseResult(previous.value);
+        }
+        const deviceState = yield* devices.state;
+        const requestedHostId = yield* resolveHostId(deviceState.hosts, input.hostId);
         const deviceId = input.deviceId;
         const open =
           deviceId === undefined
@@ -591,8 +602,34 @@ const handlers = {
             : Option.getOrUndefined(
                 yield* devices
                   .locateDevice({ deviceId })
-                  .pipe(Effect.orElseSucceed(() => Option.none())),
+                  .pipe(
+                    Effect.catchTags({ DeviceListFailedError: () => Effect.succeedNone }),
+                    mapLocateErrors,
+                  ),
               )?.hostId;
+        if (
+          Option.isNone(open) &&
+          deviceId !== undefined &&
+          requestedHostId === undefined &&
+          locatedHostId === undefined
+        ) {
+          const matchingSessionHosts = [
+            ...new Set(
+              deviceState.sessions
+                .filter((session) => session.deviceId === deviceId || session.openedAs === deviceId)
+                .map((session) => session.hostId),
+            ),
+          ];
+          if (matchingSessionHosts.length > 1) {
+            const namedHosts = matchingSessionHosts.map((id) => ({
+              id,
+              label: deviceState.hosts.find((host) => host.id === id)?.label,
+            }));
+            return yield* new DeviceToolUnavailableError({
+              reason: `Device ${deviceId} is on more than one host: ${namedHosts.map(hostName).join(", ")}. Pass hostId.`,
+            });
+          }
+        }
         const hostId = Option.isSome(open) ? open.value.hostId : (requestedHostId ?? locatedHostId);
         const isSessionIdle = (session: { readonly threadId: ThreadId }) =>
           threads.getThreadShell(session.threadId).pipe(
@@ -610,15 +647,17 @@ const handlers = {
               );
             }),
           );
-        return yield* externalDispatch(
-          devices.close(
-            {
-              threadId: scope.thread.threadId,
-              ...(hostId === undefined ? {} : { hostId }),
-              ...(deviceId === undefined ? {} : { deviceId }),
-              ...(input.shutdown === undefined ? {} : { shutdown: input.shutdown }),
-            },
-            { isSessionIdle },
+        return normalizeCloseResult(
+          yield* externalDispatch(
+            devices.close(
+              {
+                threadId: scope.thread.threadId,
+                ...(hostId === undefined ? {} : { hostId }),
+                ...(deviceId === undefined ? {} : { deviceId }),
+                ...(input.shutdown === undefined ? {} : { shutdown: input.shutdown }),
+              },
+              { isSessionIdle },
+            ),
           ),
         );
       }).pipe(Effect.mapError(toolError)),

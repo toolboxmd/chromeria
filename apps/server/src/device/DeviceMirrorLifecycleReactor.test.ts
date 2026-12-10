@@ -60,6 +60,33 @@ const makeSubagentCompletedEvent = (parentThreadId: ThreadId): OrchestrationV2Do
     },
   }) as unknown as OrchestrationV2DomainEvent;
 
+const makeProviderThreadUpdatedEvent = (threadId: ThreadId): OrchestrationV2DomainEvent =>
+  ({
+    id: EventId.make(`event:provider-thread:${threadId}`),
+    type: "provider-thread.updated",
+    threadId,
+    occurredAt: NOW,
+    payload: {
+      threadId,
+      pendingBackgroundTasks: [],
+    },
+  }) as unknown as OrchestrationV2DomainEvent;
+
+const makeTerminalTurnItemEvent = (threadId: ThreadId): OrchestrationV2DomainEvent =>
+  ({
+    id: EventId.make(`event:turn-item:${threadId}`),
+    type: "turn-item.updated",
+    threadId,
+    occurredAt: NOW,
+    payload: {
+      id: "item-1",
+      threadId,
+      type: "command_execution",
+      status: "completed",
+      input: "sleep 1",
+    },
+  }) as unknown as OrchestrationV2DomainEvent;
+
 const makeHarness = Effect.fn("makeHarness")(function* (
   shells: Map<ThreadId, OrchestrationV2ThreadShell | null>,
 ) {
@@ -70,7 +97,10 @@ const makeHarness = Effect.fn("makeHarness")(function* (
     ],
   ]);
   const deviceProcesses = new Map<number, string>([
-    [9101, "app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60"],
+    [
+      9101,
+      "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60",
+    ],
   ]);
   const releasedSessions: Array<{ session: string; deviceId: string }> = [];
 
@@ -260,6 +290,49 @@ describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
         expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
         expect(hostProcesses.size).toBe(0);
         expect(deviceProcesses.size).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "stops the mirror when provider-thread.updated or terminal turn-item.updated clears pending background work",
+    () =>
+      Effect.gen(function* () {
+        for (const [suffix, clearingEvent] of [
+          ["provider-thread", makeProviderThreadUpdatedEvent],
+          ["turn-item", makeTerminalTurnItemEvent],
+        ] as const) {
+          const threadId = ThreadId.make(`thread-bg-${suffix}`);
+          const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+            [
+              threadId,
+              idleShell(threadId, {
+                pendingBackgroundTasks: [{ kind: "subagent" as const, taskId: "task-bg" }],
+              }),
+            ],
+          ]);
+          const { devices, reactor, hostProcesses, deviceProcesses } = yield* makeHarness(shells);
+
+          yield* devices.open(
+            {
+              threadId,
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: TV_SERIAL,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          );
+
+          yield* reactor.handle(makeRunEndedEvent(threadId, "completed"));
+          expect(yield* devices.sessionsForThread(threadId)).toHaveLength(1);
+          expect(hostProcesses.size).toBe(1);
+
+          shells.set(threadId, idleShell(threadId, { pendingBackgroundTasks: [] }));
+          yield* reactor.handle(clearingEvent(threadId));
+
+          expect(yield* devices.sessionsForThread(threadId)).toEqual([]);
+          expect(hostProcesses.size).toBe(0);
+          expect(deviceProcesses.size).toBe(0);
+        }
       }),
   );
 

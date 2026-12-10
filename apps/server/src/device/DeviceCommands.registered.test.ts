@@ -153,6 +153,9 @@ const fixture = Effect.gen(function* () {
     // Opening an Android device probes the host's ffmpeg encoders before streaming.
     if (args[0] === "-e" && args[1]?.includes('"-encoders"'))
       return Effect.succeed({ code: 0, stdout: " V....D libx264  H.264\n", stderr: "" });
+    // Closing an Android session inspects host/device scrcpy processes before retiring the mirror.
+    if (command === "ps" || (command === "adb" && args[0] === "-s" && args[1] === "emulator-383"))
+      return Effect.succeed({ code: 0, stdout: "", stderr: "" });
     expect([command, ...args]).toEqual(["emulator", "-list-avds"]);
     return Effect.succeed({ code: 0, stdout: "Isolated\n", stderr: "" });
   };

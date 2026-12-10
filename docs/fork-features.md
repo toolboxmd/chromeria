@@ -4800,6 +4800,7 @@ sources and reasons.
   ],
   "upstreamFiles": [],
   "sharedFiles": [
+    "apps/server/src/device/DeviceCommands.registered.test.ts",
     "apps/server/src/device/DeviceService.ts",
     "apps/server/src/mcp/McpDeviceToolkit.test.ts",
     "apps/server/src/mcp/toolkits/device/handlers.ts",

@@ -1,6 +1,13 @@
-import type { OrchestrationV2DomainEvent, ThreadId } from "@t3tools/contracts";
+import {
+  isOrchestrationV2WorkActive,
+  type OrchestrationV2DomainEvent,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkHoldsCompletion,
+  turnItemUpdateCanEndBackgroundWork,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -20,7 +27,6 @@ const TERMINAL_RUN_STATUSES = new Set([
   "interrupted",
   "rolled_back",
 ]);
-const TERMINAL_SUBAGENT_STATUSES = new Set(["completed", "failed", "cancelled"]);
 
 export class DeviceMirrorLifecycleReactor extends Context.Service<
   DeviceMirrorLifecycleReactor,
@@ -35,12 +41,23 @@ const targetThreadForEvent = (event: OrchestrationV2DomainEvent): ThreadId | nul
     case "run.updated":
       return TERMINAL_RUN_STATUSES.has(event.payload.status) ? event.threadId : null;
     case "run.background-work-cancelled":
+    case "provider-session.detached":
     case "thread.archived":
     case "thread.deleted":
     case "thread.settled":
       return event.threadId;
     case "subagent.updated":
-      return TERMINAL_SUBAGENT_STATUSES.has(event.payload.status) ? event.payload.threadId : null;
+      return isOrchestrationV2WorkActive(event.payload.status) ? null : event.payload.threadId;
+    case "provider-thread.updated":
+      return backgroundWorkHoldsCompletion(event.payload.pendingBackgroundTasks ?? [])
+        ? null
+        : event.threadId;
+    case "turn-item.updated":
+      return turnItemUpdateCanEndBackgroundWork(event.payload) ? event.threadId : null;
+    case "provider-session.updated":
+      return event.payload.status !== "starting" && event.payload.status !== "running"
+        ? event.threadId
+        : null;
     default:
       return null;
   }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  DeviceHostId,
   DeviceId,
   EnvironmentId,
   LOCAL_DEVICE_HOST_ID,
@@ -9,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -18,8 +20,10 @@ import { McpSchema, McpServer } from "effect/ai";
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as McpRequestReceipts from "../mcp/McpRequestReceipts.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceHost from "./DeviceHost.ts";
@@ -40,9 +44,13 @@ interface FakeMirrorHostState {
   readonly forwards: Array<string>;
   readonly removedJars: Array<string>;
   readonly commands: Array<{ command: string; args: ReadonlyArray<string> }>;
+  readonly shutdowns: Array<{ id: string; platform: string }>;
 }
 
 const makeFakeAndroidHost = (initial: {
+  readonly id?: DeviceHostId;
+  readonly kind?: "local" | "ssh" | "eas" | "simlock";
+  readonly label?: string;
   readonly hostProcesses?: ReadonlyArray<readonly [number, string]>;
   readonly deviceProcesses?: ReadonlyArray<
     readonly [string, ReadonlyArray<readonly [number, string]>]
@@ -51,7 +59,11 @@ const makeFakeAndroidHost = (initial: {
   readonly ignoreSigtermHostPids?: ReadonlySet<number>;
   readonly ignoreSigtermDevicePids?: ReadonlySet<number>;
   readonly hasUpstream?: boolean;
+  readonly onAttach?: Effect.Effect<void>;
 }) => {
+  const hostId = initial.id ?? LOCAL_DEVICE_HOST_ID;
+  const hostKind = initial.kind ?? "local";
+  const hostLabel = initial.label ?? "This machine";
   const mirrorState: FakeMirrorHostState = {
     hostProcesses: new Map(initial.hostProcesses ?? []),
     deviceProcesses: new Map(
@@ -60,6 +72,7 @@ const makeFakeAndroidHost = (initial: {
     forwards: [...(initial.forwards ?? [])],
     removedJars: [],
     commands: [],
+    shutdowns: [],
   };
 
   const tv: Omit<DeviceSummary, "hostId"> = {
@@ -131,8 +144,11 @@ const makeFakeAndroidHost = (initial: {
     devices: {
       list: Effect.succeed({ devices: [tv], detail: undefined }),
       boot: (device) => Effect.succeed(device.id),
-      attach: () => Effect.void,
-      shutdown: () => Effect.void,
+      attach: () => initial.onAttach ?? Effect.void,
+      shutdown: (device) =>
+        Effect.sync(() => {
+          mirrorState.shutdowns.push({ id: device.id, platform: device.platform });
+        }),
       screenshot: () => Effect.succeed(new Uint8Array()),
     },
     run,
@@ -141,12 +157,12 @@ const makeFakeAndroidHost = (initial: {
   };
 
   const host: DeviceHost.DeviceHost["Service"] = {
-    id: LOCAL_DEVICE_HOST_ID,
-    label: "This machine",
+    id: hostId,
+    label: hostLabel,
     summary: Effect.succeed({
-      id: LOCAL_DEVICE_HOST_ID,
-      kind: "local",
-      label: "This machine",
+      id: hostId,
+      kind: hostKind,
+      label: hostLabel,
       platforms: [{ platform: "android", available: true }],
       hubInstalled: true,
       agentDeviceInstalled: true,
@@ -175,13 +191,14 @@ const makeSettingsLayer = Effect.succeed(
 );
 
 describe("androidMirrorLifecycle parsers", () => {
-  it("matches only adb processes targeting the exact serial and scrcpy server class", () => {
+  it("matches only hub-owned adb scrcpy processes for the exact serial and ignores standalone scrcpy", () => {
     const psOutput = [
-      " 4201 /Users/rocky/Library/Android/sdk/platform-tools/adb -s 192.168.1.50:5555 shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60",
-      " 4202 adb -s 192.168.1.50:55550 shell app_process / com.genymobile.scrcpy.Server 4.0 scid=aaaaaaaa",
-      " 4203 adb -s emulator-5554 shell app_process / com.genymobile.scrcpy.Server 4.0 scid=bbbbbbbb",
+      " 4201 /Users/my user/Library/Android/sdk/platform-tools/adb -s 192.168.1.50:5555 shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60",
+      " 4202 adb -s 192.168.1.50:55550 shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-aaaaaaaa.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=aaaaaaaa",
+      " 4203 adb -s emulator-5554 shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-bbbbbbbb.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=bbbbbbbb",
       " 4204 rg -l com.genymobile.scrcpy.Server -s 192.168.1.50:5555",
       " 4205 adb -s 192.168.1.50:5555 logcat",
+      " 4206 adb -s 192.168.1.50:5555 shell CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server 3.1 scid=cccccccc max_fps=60",
     ].join("\n");
 
     expect(parseHostScrcpyProcesses(psOutput, TV_SERIAL)).toEqual([
@@ -189,14 +206,20 @@ describe("androidMirrorLifecycle parsers", () => {
     ]);
   });
 
-  it("matches only on-device app_process invocations running scrcpy server", () => {
+  it("matches only hub-owned on-device app_process invocations and ignores standalone scrcpy", () => {
     const output = [
-      "7701 /system/bin/app_process64 / com.genymobile.scrcpy.Server 4.0 scid=1D08DD3D max_fps=60",
-      "7702 /system/bin/sh -c for p in /proc/*; do echo com.genymobile.scrcpy.Server; done",
-      "7703 app_process / com.example.OtherServer",
+      "7701 CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar /system/bin/app_process64 / com.genymobile.scrcpy.Server 4.0 scid=1D08DD3D max_fps=60",
+      "7702 /system/bin/app_process64 / com.genymobile.scrcpy.Server 4.0 scid=2b2b2b2b max_fps=60",
+      "7703 /system/bin/app_process64 / com.genymobile.scrcpy.Server 3.1 scid=cccccccc max_fps=60",
+      "7704 /system/bin/sh -c for p in /proc/*; do echo com.genymobile.scrcpy.Server; done",
+      "7705 app_process / com.example.OtherServer",
     ].join("\n");
 
     expect(parseDeviceScrcpyProcesses(output)).toEqual([{ pid: 7701, scid: "1d08dd3d" }]);
+    expect(parseDeviceScrcpyProcesses(output, new Set(["2b2b2b2b"]))).toEqual([
+      { pid: 7701, scid: "1d08dd3d" },
+      { pid: 7702, scid: "2b2b2b2b" },
+    ]);
   });
 
   it("matches only adb forwards for the exact serial and observed scids", () => {
@@ -225,7 +248,12 @@ describe("stopAndroidMirror", () => {
         deviceProcesses: [
           [
             TV_SERIAL,
-            [[8001, "app_process64 / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60"]],
+            [
+              [
+                8001,
+                "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process64 / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60",
+              ],
+            ],
           ],
         ],
         ignoreSigtermHostPids: new Set([6001]),
@@ -253,25 +281,110 @@ describe("stopAndroidMirror", () => {
     }),
   );
 
-  it.effect("stops an orphaned on-device scrcpy server when no host adb process remains", () =>
+  it.effect(
+    "stops an orphaned hub-owned device scrcpy server while leaving a standalone scrcpy session untouched",
+    () =>
+      Effect.gen(function* () {
+        const { ready, mirrorState } = makeFakeAndroidHost({
+          hostProcesses: [
+            [
+              6050,
+              `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server 3.1 scid=deadbeef max_fps=60`,
+            ],
+          ],
+          deviceProcesses: [
+            [
+              TV_SERIAL,
+              [
+                [
+                  8101,
+                  "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-2a2a2a2a.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=2a2a2a2a max_fps=60",
+                ],
+                [8102, "app_process / com.genymobile.scrcpy.Server 3.1 scid=deadbeef max_fps=60"],
+              ],
+            ],
+          ],
+          forwards: [
+            `${TV_SERIAL} tcp:27280 localabstract:scrcpy_2a2a2a2a`,
+            `${TV_SERIAL} tcp:27281 localabstract:scrcpy_deadbeef`,
+          ],
+        });
+
+        const summary = yield* stopAndroidMirror(ready.run, TV_SERIAL);
+
+        expect(summary).toEqual({ hostPids: [], devicePids: [8101] });
+        expect(mirrorState.hostProcesses.has(6050)).toBe(true);
+        expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.has(8101)).toBe(false);
+        expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.has(8102)).toBe(true);
+        expect(mirrorState.forwards).toEqual([
+          `${TV_SERIAL} tcp:27281 localabstract:scrcpy_deadbeef`,
+        ]);
+        expect(mirrorState.removedJars).toEqual(["/data/local/tmp/serve-emu-scrcpy-2a2a2a2a.jar"]);
+      }),
+  );
+
+  it.effect(
+    "does not report a PID as stopped when follow-up process inspection fails or the device goes offline",
+    () =>
+      Effect.gen(function* () {
+        let psCalls = 0;
+        let deviceListCalls = 0;
+        const run: DeviceHost.DeviceHostReady["run"] = (command, args) =>
+          Effect.sync(() => {
+            if (command === "ps") {
+              psCalls++;
+              if (psCalls === 1) {
+                return {
+                  code: 0,
+                  stdout: `  121 adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d`,
+                  stderr: "",
+                };
+              }
+              return { code: 1, stdout: "", stderr: "ps failed" };
+            }
+            if (command === "kill") {
+              return { code: 1, stdout: "", stderr: "operation not permitted" };
+            }
+            if (command === "adb" && args[2] === "shell" && args[3] !== "kill") {
+              deviceListCalls++;
+              if (deviceListCalls === 1) {
+                return {
+                  code: 0,
+                  stdout:
+                    "9001 CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d",
+                  stderr: "",
+                };
+              }
+              return { code: 1, stdout: "", stderr: "error: device offline" };
+            }
+            return { code: 1, stdout: "", stderr: "unexpected" };
+          });
+
+        const summary = yield* stopAndroidMirror(run, TV_SERIAL);
+        expect(summary).toEqual({ hostPids: [], devicePids: [] });
+      }),
+  );
+
+  it.effect("skips POSIX ps and kill on Windows hosts while still stopping on-device scrcpy", () =>
     Effect.gen(function* () {
       const { ready, mirrorState } = makeFakeAndroidHost({
-        hostProcesses: [],
         deviceProcesses: [
           [
             TV_SERIAL,
-            [[8101, "app_process / com.genymobile.scrcpy.Server 4.0 scid=2a2a2a2a max_fps=60"]],
+            [
+              [
+                8201,
+                "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-3c3c3c3c.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=3c3c3c3c max_fps=60",
+              ],
+            ],
           ],
         ],
-        forwards: [`${TV_SERIAL} tcp:27280 localabstract:scrcpy_2a2a2a2a`],
       });
 
-      const summary = yield* stopAndroidMirror(ready.run, TV_SERIAL);
-
-      expect(summary).toEqual({ hostPids: [], devicePids: [8101] });
-      expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.size).toBe(0);
-      expect(mirrorState.forwards).toEqual([]);
-      expect(mirrorState.removedJars).toEqual(["/data/local/tmp/serve-emu-scrcpy-2a2a2a2a.jar"]);
+      const summary = yield* stopAndroidMirror(ready.run, TV_SERIAL, { hostPlatform: "win32" });
+      expect(summary).toEqual({ hostPids: [], devicePids: [8201] });
+      expect(mirrorState.commands.some((entry) => entry.command === "ps")).toBe(false);
+      expect(mirrorState.commands.some((entry) => entry.command === "kill")).toBe(false);
     }),
   );
 });
@@ -295,7 +408,12 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
           deviceProcesses: [
             [
               TV_SERIAL,
-              [[7701, "app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60"]],
+              [
+                [
+                  7701,
+                  "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60",
+                ],
+              ],
             ],
           ],
           forwards: [`${TV_SERIAL} tcp:27255 localabstract:scrcpy_1d08dd3d`],
@@ -359,7 +477,12 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
           deviceProcesses: [
             [
               TV_SERIAL,
-              [[8802, "app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60"]],
+              [
+                [
+                  8802,
+                  "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60",
+                ],
+              ],
             ],
           ],
         });
@@ -393,7 +516,7 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
   );
 
   it.effect(
-    "leaves the mirror running when another active thread still holds a session, and stops it when that holder is idle",
+    "preserves user-opened Device Panel sessions on another idle thread while closing idle agent-opened sessions",
     () =>
       Effect.gen(function* () {
         const { host, mirrorState } = makeFakeAndroidHost({
@@ -406,7 +529,12 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
           deviceProcesses: [
             [
               TV_SERIAL,
-              [[8901, "app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60"]],
+              [
+                [
+                  8901,
+                  "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60",
+                ],
+              ],
             ],
           ],
         });
@@ -416,30 +544,57 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
           Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)),
         );
 
-        const activeHolder = ThreadId.make("thread-active-holder");
+        const userThread = ThreadId.make("thread-user-panel");
+        const agentThread = ThreadId.make("thread-agent-holder");
         const laterThread = ThreadId.make("thread-later-caller");
+
+        // User-opened Device Panel session on an idle thread must never be retired by another thread.
         yield* service.open({
-          threadId: activeHolder,
+          threadId: userThread,
           hostId: LOCAL_DEVICE_HOST_ID,
           deviceId: TV_SERIAL,
           platform: "android",
         });
+        const whileUserHolds = yield* service.close(
+          { threadId: laterThread, hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL },
+          { isSessionIdle: () => Effect.succeed(true) },
+        );
+        expect(whileUserHolds).toEqual({ closedSessions: [], stoppedMirrors: [] });
+        expect(yield* service.sessionsForThread(userThread)).toHaveLength(1);
+        expect(mirrorState.hostProcesses.has(5201)).toBe(true);
 
-        const whileActive = yield* service.close(
+        // Once the user closes their panel session, an agent-opened session is protected while active
+        // and retired when idle.
+        yield* service.open(
+          {
+            threadId: agentThread,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+        yield* service.close({
+          threadId: userThread,
+          hostId: LOCAL_DEVICE_HOST_ID,
+          deviceId: TV_SERIAL,
+        });
+        expect(mirrorState.hostProcesses.has(5201)).toBe(true);
+
+        const whileAgentActive = yield* service.close(
           { threadId: laterThread, hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL },
           { isSessionIdle: () => Effect.succeed(false) },
         );
-        expect(whileActive).toEqual({ closedSessions: [], stoppedMirrors: [] });
+        expect(whileAgentActive).toEqual({ closedSessions: [], stoppedMirrors: [] });
         expect(mirrorState.hostProcesses.has(5201)).toBe(true);
-        expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.has(8901)).toBe(true);
 
-        const onceIdle = yield* service.close(
+        const onceAgentIdle = yield* service.close(
           { threadId: laterThread, hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL },
           { isSessionIdle: () => Effect.succeed(true) },
         );
         expect(mirrorState.hostProcesses.has(5201)).toBe(false);
         expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.has(8901)).toBe(false);
-        expect(onceIdle).toEqual({
+        expect(onceAgentIdle).toEqual({
           closedSessions: [
             {
               hostId: LOCAL_DEVICE_HOST_ID,
@@ -460,6 +615,118 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
       }),
   );
 
+  it.effect(
+    "serializes closeIdleAgentSessions behind an in-flight agent open so the last run-end event is not lost",
+    () =>
+      Effect.gen(function* () {
+        const attachStarted = yield* Deferred.make<void>();
+        const allowAttachFinish = yield* Deferred.make<void>();
+        const { host, mirrorState } = makeFakeAndroidHost({
+          hostProcesses: [
+            [
+              5401,
+              `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60`,
+            ],
+          ],
+          deviceProcesses: [
+            [
+              TV_SERIAL,
+              [
+                [
+                  9401,
+                  "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60",
+                ],
+              ],
+            ],
+          ],
+          onAttach: Deferred.succeed(attachStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(allowAttachFinish)),
+          ),
+        });
+
+        const settingsLayer = yield* makeSettingsLayer;
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]])).pipe(
+          Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)),
+        );
+
+        const threadId = ThreadId.make("thread-racing-open");
+        const openFiber = yield* Effect.forkChild(
+          service.open(
+            {
+              threadId,
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: TV_SERIAL,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          ),
+        );
+        yield* Deferred.await(attachStarted);
+
+        const cleanupFiber = yield* Effect.forkChild(
+          service.closeIdleAgentSessions(threadId, Effect.succeed(true)),
+        );
+        yield* Deferred.succeed(allowAttachFinish, undefined);
+        yield* Fiber.join(openFiber);
+        const result = yield* Fiber.join(cleanupFiber);
+
+        expect(yield* service.sessionsForThread(threadId)).toEqual([]);
+        expect(mirrorState.hostProcesses.has(5401)).toBe(false);
+        expect(result.closedSessions).toHaveLength(1);
+        expect(result.stoppedMirrors).toEqual([
+          {
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            hostPids: [5401],
+            devicePids: [9401],
+          },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "does not automatically retire upstream cloud leases on run end so explicit shutdown still stops them",
+    () =>
+      Effect.gen(function* () {
+        const easHostId = DeviceHostId.make("eas:test-project");
+        const { host, mirrorState } = makeFakeAndroidHost({
+          id: easHostId,
+          kind: "eas",
+          label: "Expo Simulators",
+          hasUpstream: true,
+        });
+
+        const settingsLayer = yield* makeSettingsLayer;
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]])).pipe(
+          Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)),
+        );
+
+        const threadId = ThreadId.make("thread-eas-lease");
+        yield* service.open(
+          {
+            threadId,
+            hostId: easHostId,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+
+        const autoClose = yield* service.closeIdleAgentSessions(threadId, Effect.succeed(true));
+        expect(autoClose).toEqual({ closedSessions: [], stoppedMirrors: [] });
+        expect(yield* service.sessionsForThread(threadId)).toHaveLength(1);
+
+        const explicitShutdown = yield* service.close({
+          threadId,
+          hostId: easHostId,
+          deviceId: TV_SERIAL,
+          shutdown: true,
+        });
+        expect(explicitShutdown.closedSessions).toHaveLength(1);
+        expect(mirrorState.shutdowns).toEqual([{ id: TV_SERIAL, platform: "android" }]);
+      }),
+  );
+
   it.effect("MCP device_close stops the orphaned mirror and reports stopped PIDs", () =>
     Effect.gen(function* () {
       const { host, mirrorState } = makeFakeAndroidHost({
@@ -472,7 +739,12 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         deviceProcesses: [
           [
             TV_SERIAL,
-            [[8951, "app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60"]],
+            [
+              [
+                8951,
+                "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60",
+              ],
+            ],
           ],
         ],
       });
@@ -552,6 +824,214 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
           },
         ],
       });
+    }),
+  );
+
+  it.effect(
+    "MCP device_close rejects an ambiguous deviceId across hosts without stopping either mirror",
+    () =>
+      Effect.gen(function* () {
+        const sshHostId = DeviceHostId.make("ssh:remote-mac");
+        const local = makeFakeAndroidHost({
+          id: LOCAL_DEVICE_HOST_ID,
+          kind: "local",
+          label: "Local Mac",
+          hostProcesses: [
+            [
+              5501,
+              `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d`,
+            ],
+          ],
+        });
+        const remote = makeFakeAndroidHost({
+          id: sshHostId,
+          kind: "ssh",
+          label: "Remote Mac",
+          hostProcesses: [
+            [
+              5502,
+              `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-2d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=2d08dd3d`,
+            ],
+          ],
+        });
+
+        const settingsLayer = yield* makeSettingsLayer;
+        const service = yield* DeviceService.makeWithHosts(
+          new Map([
+            [local.host.id, local.host],
+            [remote.host.id, remote.host],
+          ]),
+        ).pipe(Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)));
+        yield* service.list;
+
+        const threadId = ThreadId.make("thread-mcp-ambiguous");
+        const client = McpSchema.McpServerClient.of({
+          clientId: 1,
+          clientCapabilities: {},
+          clientInfo: { name: "mcp-test", version: "1.0.0" },
+          protocolVersion: "2025-06-18",
+          initializePayload: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "mcp-test", version: "1.0.0" },
+          },
+          getClient: Effect.die("unused"),
+        });
+
+        const response = yield* McpServer.McpServer.pipe(
+          Effect.flatMap((server) =>
+            server.callTool({
+              name: "device_close",
+              arguments: { deviceId: TV_SERIAL },
+            }),
+          ),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            environmentId: EnvironmentId.make("environment-mirror-test"),
+            requestNamespace: "provider-session-mirror-test",
+            thread: {
+              threadId,
+              providerSessionId: "provider-session-mirror-test",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+            },
+            client: undefined,
+            capabilities: new Set<McpInvocationContext.McpCapability>(["device"]),
+            issuedAt: 1,
+          }),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.scoped,
+          Effect.provide(
+            McpHttpServer.layerDeviceToolkit.pipe(
+              Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+              Layer.provide(settingsLayer),
+              Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+              Layer.provideMerge(Layer.succeed(DeviceService.DeviceService, service)),
+              Layer.provide(
+                Layer.mock(ProjectService.ProjectService)({
+                  getById: () => Effect.succeedNone,
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ThreadManagementService.ThreadManagementService)({
+                  getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+                }),
+              ),
+              Layer.provide(
+                ServerConfig.layerTest(process.cwd(), { prefix: "t3-mirror-ambiguous-test-" }),
+              ),
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        );
+
+        expect(response.isError).toBe(true);
+        expect(local.mirrorState.hostProcesses.has(5501)).toBe(true);
+        expect(remote.mirrorState.hostProcesses.has(5502)).toBe(true);
+      }),
+  );
+
+  it.effect("MCP device_close replays a legacy void receipt cleanly without re-running close", () =>
+    Effect.gen(function* () {
+      const { host, mirrorState } = makeFakeAndroidHost({
+        hostProcesses: [
+          [
+            5601,
+            `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d`,
+          ],
+        ],
+      });
+
+      const settingsLayer = yield* makeSettingsLayer;
+      const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]])).pipe(
+        Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)),
+      );
+      const threadId = ThreadId.make("thread-mcp-legacy-replay");
+      const scope: McpInvocationContext.McpInvocationScope = {
+        environmentId: EnvironmentId.make("environment-mirror-test"),
+        requestNamespace: "provider-session-mirror-test",
+        thread: {
+          threadId,
+          providerSessionId: "provider-session-mirror-test",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        client: undefined,
+        capabilities: new Set<McpInvocationContext.McpCapability>(["device"]),
+        issuedAt: 1,
+      };
+      const closeArgs = {
+        hostId: LOCAL_DEVICE_HOST_ID,
+        deviceId: TV_SERIAL,
+        clientRequestId: "close-legacy-1",
+      };
+      const client = McpSchema.McpServerClient.of({
+        clientId: 1,
+        clientCapabilities: {},
+        clientInfo: { name: "mcp-test", version: "1.0.0" },
+        protocolVersion: "2025-06-18",
+        initializePayload: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "mcp-test", version: "1.0.0" },
+        },
+        getClient: Effect.die("unused"),
+      });
+
+      const receiptsLayer = McpRequestReceipts.layer.pipe(
+        Layer.provide(Sqlite.layerMemory),
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mirror-replay-db-" })),
+        Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+      );
+
+      const response = yield* Effect.gen(function* () {
+        // Record a real pre-PR void receipt (`{}`) before replaying through MCP device_close.
+        const receipts = yield* McpRequestReceipts.McpRequestReceipts;
+        const identity = yield* receipts.identify(
+          scope,
+          "device_close",
+          closeArgs,
+          closeArgs.clientRequestId,
+        );
+        yield* receipts.external(identity, Effect.void);
+
+        const server = yield* McpServer.McpServer;
+        return yield* server.callTool({
+          name: "device_close",
+          arguments: closeArgs,
+        });
+      }).pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+        Effect.scoped,
+        Effect.provide(
+          McpHttpServer.layerDeviceToolkit.pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(settingsLayer),
+            Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+            Layer.provideMerge(Layer.succeed(DeviceService.DeviceService, service)),
+            Layer.provideMerge(receiptsLayer),
+            Layer.provide(
+              Layer.mock(ProjectService.ProjectService)({
+                getById: () => Effect.succeedNone,
+              }),
+            ),
+            Layer.provide(
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+              }),
+            ),
+            Layer.provide(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-mirror-replay-test-" }),
+            ),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      );
+
+      expect(response.isError).toBe(false);
+      expect(response.structuredContent).toEqual({
+        closedSessions: [],
+        stoppedMirrors: [],
+      });
+      expect(mirrorState.hostProcesses.has(5601)).toBe(true);
     }),
   );
 });
