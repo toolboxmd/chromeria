@@ -1,0 +1,489 @@
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { T, useGT, useLocale } from "gt-react";
+import {
+  AudioLinesIcon,
+  ChevronDownIcon,
+  MicIcon,
+  MicOffIcon,
+  PhoneOffIcon,
+  Settings2Icon,
+} from "lucide-react";
+import { useSyncExternalStore } from "react";
+
+import { tickTextContent } from "~/lib/tickTextContent";
+import { cn } from "~/lib/utils";
+import { compareLanguageLabels, languageLabel } from "../../settings/SpeechLanguageSelect";
+import { Button } from "../../ui/button";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";
+import {
+  promachosVoiceController,
+  type PromachosVoiceCallPhase,
+  type PromachosVoiceController,
+} from "./promachosVoiceController";
+import {
+  formatVoiceSpeedLabel,
+  PROMACHOS_VOICE_LANGUAGE_OPTIONS,
+  PROMACHOS_VOICE_PRESET_VOICES,
+  PROMACHOS_VOICE_SPEED_OPTIONS,
+} from "./promachosVoiceOptions";
+import { formatVoiceCallDuration } from "./promachosVoiceRpc";
+
+const WAVEFORM_BARS = [
+  { id: "w0", weight: 0.45 },
+  { id: "w1", weight: 0.78 },
+  { id: "w2", weight: 1.0 },
+  { id: "w3", weight: 0.82 },
+  { id: "w4", weight: 0.52 },
+] as const;
+
+const ROUND_ICON_BUTTON_CLASS =
+  "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+
+function LiveWaveform({
+  micLevel,
+  assistantLevel,
+  muted,
+  size = "sm",
+}: {
+  readonly micLevel: number;
+  readonly assistantLevel: number;
+  readonly muted: boolean;
+  readonly size?: "sm" | "lg";
+}) {
+  const level = Math.max(muted ? 0 : micLevel, assistantLevel);
+  const maxHeight = size === "lg" ? 36 : 18;
+  const minHeight = size === "lg" ? 6 : 4;
+  return (
+    <div
+      className={cn(
+        "flex items-center justify-center",
+        size === "lg" ? "h-10 gap-1.5" : "h-5 gap-1",
+      )}
+      aria-hidden="true"
+      data-promachos-voice-waveform="true"
+    >
+      {WAVEFORM_BARS.map(({ id, weight }) => {
+        const height = Math.round(
+          minHeight + (maxHeight - minHeight) * Math.min(1, level * weight + 0.08 * weight),
+        );
+        return (
+          <span
+            key={id}
+            className={cn(
+              "rounded-full transition-[height] duration-75",
+              size === "lg" ? "w-1.5" : "w-1",
+              assistantLevel > micLevel
+                ? "bg-foreground"
+                : muted
+                  ? "bg-muted-foreground/40"
+                  : "bg-foreground/75",
+            )}
+            style={{ height: `${height}px` }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+function PromachosAvatar({ size = "sm" }: { readonly size?: "sm" | "lg" }) {
+  return (
+    <div
+      className={cn(
+        "flex shrink-0 items-center justify-center rounded-full border border-border bg-muted text-foreground",
+        size === "lg" ? "size-20 shadow-sm" : "size-8",
+      )}
+      aria-hidden="true"
+    >
+      <AudioLinesIcon className={size === "lg" ? "size-8" : "size-4"} />
+    </div>
+  );
+}
+
+function formatCallDurationNow(startedAt: string | null): string {
+  if (!startedAt) return "00:00";
+  const startMs = Date.parse(startedAt);
+  if (Number.isNaN(startMs)) return "00:00";
+  return formatVoiceCallDuration(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+}
+
+function CallDurationTimer({
+  startedAt,
+  className,
+}: {
+  readonly startedAt: string | null;
+  readonly className?: string;
+}) {
+  return (
+    <span
+      ref={tickTextContent(() => formatCallDurationNow(startedAt), startedAt !== null)}
+      data-promachos-voice-timer="true"
+      className={cn("font-mono tabular-nums", className)}
+    />
+  );
+}
+
+function phaseLabel(phase: PromachosVoiceCallPhase, gt: ReturnType<typeof useGT>): string {
+  switch (phase) {
+    case "starting":
+    case "connecting":
+      return gt`Connecting…`;
+    case "listening":
+      return gt`Listening`;
+    case "speaking":
+      return gt`Speaking`;
+    case "reconnecting":
+      return gt`Reconnecting…`;
+    case "ending":
+      return gt`Ending call…`;
+    case "idle":
+    case "ended":
+      return "";
+  }
+}
+
+export interface PromachosVoiceCallOverlayProps {
+  readonly currentThreadId?: ThreadId | null | undefined;
+  readonly onOpenThread?: ((threadId: ThreadId, environmentId?: EnvironmentId) => void) | undefined;
+  readonly controller?: PromachosVoiceController | undefined;
+}
+
+export function PromachosVoiceCallOverlay({
+  currentThreadId,
+  onOpenThread,
+  controller = promachosVoiceController,
+}: PromachosVoiceCallOverlayProps) {
+  const gt = useGT();
+  const locale = useLocale();
+  const call = useSyncExternalStore(
+    controller.subscribe,
+    controller.getSnapshot,
+    controller.getSnapshot,
+  );
+  const active = call.phase !== "idle" && call.phase !== "ended";
+
+  if (!active) return null;
+
+  const onOtherThread =
+    call.threadId !== null && currentThreadId != null && call.threadId !== currentThreadId;
+  const statusText = phaseLabel(call.phase, gt);
+  const languageCodes = PROMACHOS_VOICE_LANGUAGE_OPTIONS.filter((code) => code !== "auto");
+  const sortedLanguages = languageCodes.toSorted((left, right) =>
+    compareLanguageLabels(left, right, locale),
+  );
+  const currentLanguage = call.language || "auto";
+  const currentLanguageLabel =
+    currentLanguage === "auto"
+      ? gt({ context: "automatic language detection" })`Auto`
+      : languageLabel(currentLanguage, locale);
+
+  if (call.expanded) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={gt`Promachos voice call settings`}
+        data-promachos-voice-call-fullscreen="true"
+        className="absolute inset-0 z-40 flex flex-col justify-between bg-background/98 px-6 py-5 backdrop-blur-md"
+      >
+        {/* Top bar: collapse button top-left */}
+        <div className="flex items-center justify-between">
+          <button
+            type="button"
+            aria-label={gt`Collapse voice call view`}
+            onClick={() => controller.setExpanded(false)}
+            className={cn(
+              ROUND_ICON_BUTTON_CLASS,
+              "size-9 border border-border bg-card text-foreground hover:bg-accent",
+            )}
+          >
+            <ChevronDownIcon className="size-4" aria-hidden="true" />
+          </button>
+          {onOtherThread && call.threadId && onOpenThread ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                onOpenThread(call.threadId!, call.environmentId ?? undefined);
+                controller.setExpanded(false);
+              }}
+            >
+              <T>Return to call thread</T>
+            </Button>
+          ) : (
+            <span className="text-xs font-medium text-muted-foreground">{statusText}</span>
+          )}
+          <div className="w-9" aria-hidden="true" />
+        </div>
+
+        {/* Center: Avatar, name, timer, waveform, status/notice, Voice/Speed/Language pickers */}
+        <div className="mx-auto flex w-full max-w-md flex-col items-center gap-5">
+          <div className="flex flex-col items-center gap-2 text-center">
+            <PromachosAvatar size="lg" />
+            <h2 className="text-lg font-semibold text-foreground">
+              {/* oxlint-disable-next-line t3code/no-untranslated-copy -- Promachos is a product name */}
+              Promachos
+            </h2>
+            <CallDurationTimer
+              startedAt={call.startedAt}
+              className="text-sm text-muted-foreground"
+            />
+            <LiveWaveform
+              micLevel={call.micLevel}
+              assistantLevel={call.assistantLevel}
+              muted={call.muted}
+              size="lg"
+            />
+            {call.notice ? (
+              <p
+                role="status"
+                className={cn(
+                  "max-w-sm text-center text-xs",
+                  call.notice.kind === "warning" ? "text-destructive" : "text-muted-foreground",
+                )}
+              >
+                {call.notice.message}
+              </p>
+            ) : (
+              <p role="status" className="text-xs text-muted-foreground">
+                {statusText}
+              </p>
+            )}
+          </div>
+
+          <div className="grid w-full gap-3 rounded-2xl border border-border bg-card p-4 shadow-xs">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-sm font-medium text-foreground">
+                <T>Voice</T>
+              </span>
+              <Select
+                value={call.voice}
+                onValueChange={(value) => {
+                  if (value && value !== call.voice) {
+                    controller.updateSettings({ voice: value });
+                  }
+                }}
+              >
+                <SelectTrigger size="sm" aria-label={gt`Call voice`} className="w-40">
+                  <SelectValue>{call.voice}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  {PROMACHOS_VOICE_PRESET_VOICES.map((voice) => (
+                    <SelectItem key={voice} value={voice}>
+                      {voice}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-sm font-medium text-foreground">
+                <T>Speed</T>
+              </span>
+              <Select
+                value={String(call.speed)}
+                onValueChange={(value) => {
+                  const parsed = Number(value);
+                  if (Number.isFinite(parsed) && parsed !== call.speed) {
+                    controller.updateSettings({ speed: parsed });
+                  }
+                }}
+              >
+                <SelectTrigger size="sm" aria-label={gt`Call speed`} className="w-40">
+                  <SelectValue>{formatVoiceSpeedLabel(call.speed)}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  {PROMACHOS_VOICE_SPEED_OPTIONS.map((speed) => (
+                    <SelectItem key={speed} value={String(speed)}>
+                      {formatVoiceSpeedLabel(speed)}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-sm font-medium text-foreground">
+                <T>Language</T>
+              </span>
+              <Select
+                value={currentLanguage}
+                onValueChange={(value) => {
+                  if (value && value !== currentLanguage) {
+                    controller.updateSettings({ language: value });
+                  }
+                }}
+              >
+                <SelectTrigger size="sm" aria-label={gt`Call language`} className="w-40">
+                  <SelectValue>{currentLanguageLabel}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  <SelectItem value="auto">
+                    {gt({ context: "automatic language detection" })`Auto`}
+                  </SelectItem>
+                  {currentLanguage !== "auto" &&
+                  !sortedLanguages.includes(currentLanguage as (typeof sortedLanguages)[number]) ? (
+                    <SelectItem value={currentLanguage}>{currentLanguageLabel}</SelectItem>
+                  ) : null}
+                  {sortedLanguages.map((code) => (
+                    <SelectItem key={code} value={code}>
+                      {languageLabel(code, locale)}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </div>
+          </div>
+        </div>
+
+        {/* Bottom controls: Mute / Settings (collapse) / Red End */}
+        <div className="flex items-center justify-center gap-4 pb-2">
+          <button
+            type="button"
+            aria-pressed={call.muted}
+            aria-label={call.muted ? gt`Unmute microphone` : gt`Mute microphone`}
+            onClick={() => controller.toggleMute()}
+            className={cn(
+              ROUND_ICON_BUTTON_CLASS,
+              "size-12 border border-border",
+              call.muted
+                ? "bg-secondary text-secondary-foreground"
+                : "bg-card text-foreground hover:bg-accent",
+            )}
+          >
+            {call.muted ? (
+              <MicOffIcon className="size-5" aria-hidden="true" />
+            ) : (
+              <MicIcon className="size-5" aria-hidden="true" />
+            )}
+          </button>
+          <button
+            type="button"
+            aria-label={gt`Close call settings`}
+            onClick={() => controller.setExpanded(false)}
+            className={cn(
+              ROUND_ICON_BUTTON_CLASS,
+              "size-12 border border-border bg-secondary text-secondary-foreground hover:bg-accent",
+            )}
+          >
+            <Settings2Icon className="size-5" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            aria-label={gt`End voice call`}
+            onClick={() => controller.hangup()}
+            className={cn(
+              ROUND_ICON_BUTTON_CLASS,
+              "size-12 bg-destructive text-destructive-foreground hover:bg-destructive/90",
+            )}
+          >
+            <PhoneOffIcon className="size-5" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Floating top call bar (voice-call-island) — keeps chat scrollable & composer typeable underneath.
+  return (
+    <div className="pointer-events-none absolute inset-x-0 top-3 z-30 flex justify-center px-3">
+      <div
+        role="region"
+        aria-label={gt`Active Promachos voice call`}
+        data-promachos-voice-call-bar="true"
+        className="pointer-events-auto flex w-full max-w-md flex-col items-center rounded-2xl border border-border bg-card/95 px-3 pt-2 pb-1.5 shadow-md backdrop-blur-md"
+      >
+        <div className="flex w-full items-center gap-2.5">
+          <PromachosAvatar size="sm" />
+          <div className="flex min-w-0 flex-1 flex-col">
+            <div className="flex items-center gap-2">
+              <LiveWaveform
+                micLevel={call.micLevel}
+                assistantLevel={call.assistantLevel}
+                muted={call.muted}
+                size="sm"
+              />
+              <span className="truncate text-xs font-medium text-foreground">{statusText}</span>
+              <CallDurationTimer
+                startedAt={call.startedAt}
+                className="text-2xs text-muted-foreground"
+              />
+            </div>
+            {call.notice ? (
+              <p
+                role="status"
+                className={cn(
+                  "truncate text-2xs",
+                  call.notice.kind === "warning" ? "text-destructive" : "text-muted-foreground",
+                )}
+              >
+                {call.notice.message}
+              </p>
+            ) : onOtherThread && call.threadId && onOpenThread ? (
+              <button
+                type="button"
+                className="w-fit truncate text-left text-2xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
+                onClick={() => onOpenThread(call.threadId!, call.environmentId ?? undefined)}
+              >
+                <T>Return to active call thread</T>
+              </button>
+            ) : null}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              aria-label={gt`Voice call settings`}
+              onClick={() => controller.setExpanded(true)}
+              className={cn(ROUND_ICON_BUTTON_CLASS, "size-8 text-foreground hover:bg-accent")}
+            >
+              <Settings2Icon className="size-4" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              aria-pressed={call.muted}
+              aria-label={call.muted ? gt`Unmute microphone` : gt`Mute microphone`}
+              onClick={() => controller.toggleMute()}
+              className={cn(
+                ROUND_ICON_BUTTON_CLASS,
+                "size-8",
+                call.muted
+                  ? "bg-secondary text-secondary-foreground"
+                  : "text-foreground hover:bg-accent",
+              )}
+            >
+              {call.muted ? (
+                <MicOffIcon className="size-4" aria-hidden="true" />
+              ) : (
+                <MicIcon className="size-4" aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              aria-label={gt`End voice call`}
+              onClick={() => controller.hangup()}
+              className={cn(
+                ROUND_ICON_BUTTON_CLASS,
+                "size-8 bg-destructive text-destructive-foreground hover:bg-destructive/90",
+              )}
+            >
+              <PhoneOffIcon className="size-4" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        {/* Bottom drag / expand handle */}
+        <button
+          type="button"
+          aria-label={gt`Expand voice call view`}
+          onClick={() => controller.setExpanded(true)}
+          className="mt-1 flex h-3 w-12 cursor-pointer items-center justify-center rounded-full hover:bg-accent/60 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <span className="h-1 w-8 rounded-full bg-muted-foreground/40" aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+  );
+}

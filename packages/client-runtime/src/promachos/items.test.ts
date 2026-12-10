@@ -5,6 +5,7 @@ import {
   MessageId,
   NodeId,
   PlanId,
+  PromachosVoiceCallId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
@@ -430,6 +431,37 @@ describe("promachosNoticeForTurnItem", () => {
     expect(running?.target?.remoteChild).toEqual(remoteChild);
     expect(isPromachosNoticeEqual(running ?? undefined, completed ?? undefined)).toBe(false);
     expect(isPromachosNoticeEqual(completed ?? undefined, { ...completed! })).toBe(true);
+  });
+
+  it("classifies system_notice with voiceCallReceipt as a clickable notice formatted as <title> · MM:SS", () => {
+    const receipt = {
+      callId: PromachosVoiceCallId.make("call-1"),
+      title: "Morning sync",
+      durationSeconds: 125,
+      startedAt: "2026-12-10T04:00:00.000Z",
+      endedAt: "2026-12-10T04:02:05.000Z",
+      entryCount: 4,
+    };
+    const item: OrchestrationV2TurnItem = {
+      ...base,
+      type: "system_notice",
+      level: "info",
+      message: "Voice call ended",
+      voiceCallReceipt: receipt,
+    };
+    expect(promachosTurnItemDisposition(item)).toBe("notice");
+    const notice = promachosNoticeForTurnItem(item);
+    expect(notice).toEqual({
+      label: "Morning sync · 02:05",
+      tone: "neutral",
+      voiceCallReceipt: receipt,
+    });
+    expect(
+      isPromachosNoticeEqual(notice ?? undefined, {
+        ...notice!,
+        voiceCallReceipt: { ...receipt, durationSeconds: 130 },
+      }),
+    ).toBe(false);
   });
 });
 

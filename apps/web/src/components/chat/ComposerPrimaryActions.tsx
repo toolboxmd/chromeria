@@ -71,6 +71,8 @@ interface ComposerPrimaryActionsProps {
   hideCompactToggle?: boolean;
   /** Fork: a Promachos chat's send button takes the theme's ink, without the stage art. */
   plainSend?: boolean;
+  /** Fork: shown in place of the disabled Send button when the composer is empty (Promachos voice call). */
+  emptyPrimaryAction?: ReactNode;
   keepFullHistory?: boolean;
   onToggleKeepFullHistory?: () => void;
 }
@@ -257,6 +259,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   preserveComposerFocusOnPointerDown = false,
   isEditingQueuedMessage = false,
   plainSend = false,
+  emptyPrimaryAction,
   onSubmitMessage,
   onResume,
   onPreviousPendingQuestion,
@@ -494,12 +497,15 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     </button>
   );
 
-  const submit = (
-    <Tooltip key="submit">
-      <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
-      <TooltipPopup>{submitTooltip}</TooltipPopup>
-    </Tooltip>
-  );
+  const submit =
+    !hasSendableContent && !showResume && !isBusyOrHeld && emptyPrimaryAction !== undefined ? (
+      emptyPrimaryAction
+    ) : (
+      <Tooltip key="submit">
+        <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
+        <TooltipPopup>{submitTooltip}</TooltipPopup>
+      </Tooltip>
+    );
   if (compactTokens === null || hideCompactToggle) {
     return withStopButton(
       <>

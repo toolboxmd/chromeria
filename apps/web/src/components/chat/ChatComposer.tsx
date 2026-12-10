@@ -4,6 +4,7 @@ import {
   PROMACHOS_COMPOSER_SURFACE_CLASS_NAME,
   PromachosInlineCard,
 } from "../promachos/PromachosChat";
+import { PromachosComposerCallButton } from "../promachos/voice/PromachosComposerCallButton";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
 import type { ComposerAttachmentInsertion } from "../composerAttachmentInsertion";
@@ -441,6 +442,7 @@ export interface ChatComposerHandle {
 export interface ChatComposerProps {
   inlineCardHost?: HTMLElement | null;
   promachos?: boolean;
+  onOpenThread?: ((threadId: ThreadId, environmentId?: EnvironmentId) => void) | undefined;
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
   canOperateThread: boolean;
@@ -4680,6 +4682,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   </div>
                   <ComposerFooterPrimaryActions
                     plainSend={props.promachos === true}
+                    emptyPrimaryAction={
+                      props.promachos === true ? (
+                        <PromachosComposerCallButton
+                          environmentId={environmentId}
+                          threadId={activeThreadId}
+                          isLocalDraftThread={routeKind === "draft"}
+                          threadTitle={activeThread?.title}
+                          projectId={activeThread?.projectId}
+                          modelSelection={selectedModelSelection}
+                          runtimeMode={runtimeMode}
+                          interactionMode={activeThread?.interactionMode}
+                          canOperateThread={canOperateThread}
+                          isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
+                          onOpenThread={props.onOpenThread}
+                        />
+                      ) : undefined
+                    }
                     // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}
                     compact={isComposerPrimaryActionsCompact}

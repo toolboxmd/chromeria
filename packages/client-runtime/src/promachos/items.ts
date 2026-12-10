@@ -5,6 +5,7 @@ import type {
   OrchestrationV2Subagent,
   OrchestrationV2TurnItem,
   ThreadId,
+  VoiceCallReceipt,
 } from "@t3tools/contracts";
 
 import { formatSubagentDisplayTitle } from "../state/subagentDisplay.ts";
@@ -27,6 +28,7 @@ export interface PromachosNotice {
   readonly label: string;
   readonly tone: PromachosNoticeTone;
   readonly target?: PromachosNoticeTarget | undefined;
+  readonly voiceCallReceipt?: VoiceCallReceipt | undefined;
 }
 
 /**
@@ -49,6 +51,7 @@ export function promachosTurnItemDisposition(
     case "thread_created":
       return "keep";
     case "system_notice":
+      if (item.voiceCallReceipt !== undefined) return "notice";
       if (item.mcpSignIn !== undefined && item.providerThreadId !== null) return "keep";
       return item.level === "warning" || item.level === "error" ? "notice" : "hide";
     case "compaction":
@@ -149,6 +152,16 @@ export function promachosNoticeForTurnItem(
       return { label, tone, target };
     }
     case "system_notice": {
+      if (item.voiceCallReceipt !== undefined) {
+        const title = item.voiceCallReceipt.title.trim() || "Voice chat";
+        const safeSeconds = Math.max(0, Math.floor(item.voiceCallReceipt.durationSeconds));
+        const duration = `${String(Math.floor(safeSeconds / 60)).padStart(2, "0")}:${String(safeSeconds % 60).padStart(2, "0")}`;
+        return {
+          label: `${title} · ${duration}`,
+          tone: "neutral",
+          voiceCallReceipt: item.voiceCallReceipt,
+        };
+      }
       const label = cleanPromachosNoticeLabel(item.message || fallbackLabel || "");
       if (!label) return null;
       const tone: PromachosNoticeTone =
@@ -221,6 +234,17 @@ export function isPromachosNoticeEqual(
   if (a === b) return true;
   if (a === undefined || b === undefined) return false;
   if (a.label !== b.label || a.tone !== b.tone) return false;
+  if (a.voiceCallReceipt !== b.voiceCallReceipt) {
+    if (
+      a.voiceCallReceipt === undefined ||
+      b.voiceCallReceipt === undefined ||
+      a.voiceCallReceipt.callId !== b.voiceCallReceipt.callId ||
+      a.voiceCallReceipt.title !== b.voiceCallReceipt.title ||
+      a.voiceCallReceipt.durationSeconds !== b.voiceCallReceipt.durationSeconds
+    ) {
+      return false;
+    }
+  }
   const at = a.target;
   const bt = b.target;
   if (at === bt) return true;

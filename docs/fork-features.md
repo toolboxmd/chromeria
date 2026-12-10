@@ -4694,13 +4694,24 @@ sources and reasons.
   "purpose": "Add real-time Gemini Live voice calls in Promachos threads with single-use WS token auth, fork-owned SQLite transcript storage, lightweight system_notice call receipts, non-blocking thread tools, and cross-provider appContext continuity.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/900",
-    "https://github.com/toolboxmd/chromeria/issues/1224"
+    "https://github.com/toolboxmd/chromeria/issues/1224",
+    "https://github.com/toolboxmd/chromeria/issues/1225"
   ],
   "prs": [
-    "https://github.com/toolboxmd/chromeria/compare/main...feat/1224-server-gemini-live-voice"
+    "https://github.com/toolboxmd/chromeria/compare/main...feat/1224-server-gemini-live-voice",
+    "https://github.com/toolboxmd/chromeria/compare/main...feat/1225-web-promachos-voice-call"
   ],
-  "newFiles": ["apps/server/src/promachos/voice/*", "packages/contracts/src/promachosVoice.ts"],
-  "upstreamFiles": ["apps/server/src/sourceControl/sourceControlHostSecrets.test.ts"],
+  "newFiles": [
+    "apps/server/src/promachos/voice/*",
+    "apps/web/src/components/promachos/voice/*",
+    "apps/web/src/components/settings/PromachosVoiceSettingsSection.tsx",
+    "packages/contracts/src/promachosVoice.ts"
+  ],
+  "upstreamFiles": [
+    "apps/server/src/sourceControl/sourceControlHostSecrets.test.ts",
+    "apps/web/src/components/settings/SecretsSettings.logic.ts",
+    "apps/web/src/components/settings/VoiceSettingsPanel.tsx"
+  ],
   "sharedFiles": [
     "apps/server/src/auth/RpcAuthorization.ts",
     "apps/server/src/forkWsRpc.ts",
@@ -4715,6 +4726,24 @@ sources and reasons.
     "apps/server/src/server.ts",
     "apps/server/src/serverSettings.test.ts",
     "apps/server/src/ws.ts",
+    "apps/web/src/components/ChatView.tsx",
+    "apps/web/src/components/chat/ChatComposer.tsx",
+    "apps/web/src/components/chat/ComposerFooterControls.tsx",
+    "apps/web/src/components/chat/ComposerPrimaryActions.tsx",
+    "apps/web/src/components/promachos/PromachosChrome.tsx",
+    "apps/web/src/i18n/translations/de.json",
+    "apps/web/src/i18n/translations/en.json",
+    "apps/web/src/i18n/translations/es.json",
+    "apps/web/src/i18n/translations/fr.json",
+    "apps/web/src/i18n/translations/ja.json",
+    "apps/web/src/i18n/translations/ko.json",
+    "apps/web/src/i18n/translations/pl.json",
+    "apps/web/src/i18n/translations/pt-BR.json",
+    "apps/web/src/i18n/translations/ru.json",
+    "apps/web/src/i18n/translations/sv.json",
+    "apps/web/src/i18n/translations/zh.json",
+    "packages/client-runtime/src/promachos/items.test.ts",
+    "packages/client-runtime/src/promachos/items.ts",
     "packages/contracts/src/clientRpcPermissions.ts",
     "packages/contracts/src/index.ts",
     "packages/contracts/src/orchestrationV2.ts",

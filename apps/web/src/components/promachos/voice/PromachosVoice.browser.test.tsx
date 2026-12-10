@@ -1,0 +1,506 @@
+import "~/index.css";
+
+import {
+  CloudSpeechProvider,
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  PromachosVoiceCallId,
+  ThreadId,
+  type PromachosStartVoiceCallResult,
+  type PromachosVoiceCallTranscript,
+  type ServerSettings,
+  type ServerSettingsPatch,
+} from "@t3tools/contracts";
+import { RegistryContext } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
+import { useState } from "react";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import { appAtomRegistry } from "../../../rpc/atomRegistry";
+import { render } from "../../../../test/render";
+import { ComposerPrimaryActions } from "../../chat/ComposerPrimaryActions";
+import { PromachosVoiceSettingsSection } from "../../settings/PromachosVoiceSettingsSection";
+import { PromachosNoticeLine } from "../PromachosChrome";
+import type { PromachosDuplexAudioSession } from "./duplexAudioEngine";
+import { PromachosComposerCallButton } from "./PromachosComposerCallButton";
+import { PromachosVoiceCallOverlay } from "./PromachosVoiceCallOverlay";
+import {
+  PromachosVoiceController,
+  type PromachosVoiceSocketLike,
+} from "./promachosVoiceController";
+import { PromachosVoiceTranscriptSheet } from "./PromachosVoiceTranscriptSheet";
+
+const ENV_ID = EnvironmentId.make("env-voice-test");
+const THREAD_ID = ThreadId.make("thread-promachos-voice");
+const CALL_ID = PromachosVoiceCallId.make("call-browser-1");
+
+const mockServerConfigAtom = Atom.make({
+  settings: {
+    ...DEFAULT_SERVER_SETTINGS,
+    cloudSpeechCredentials: {
+      ...DEFAULT_SERVER_SETTINGS.cloudSpeechCredentials,
+      gemini: "••••••" as string,
+    },
+  },
+});
+
+const mockState = {
+  settings: { ...DEFAULT_SERVER_SETTINGS } as ServerSettings,
+  canWrite: true,
+  connected: true,
+  updateCalls: [] as ServerSettingsPatch[],
+};
+
+function setMockGeminiKey(value: string) {
+  appAtomRegistry.set(mockServerConfigAtom, {
+    settings: {
+      ...DEFAULT_SERVER_SETTINGS,
+      cloudSpeechCredentials: {
+        ...DEFAULT_SERVER_SETTINGS.cloudSpeechCredentials,
+        gemini: value,
+      },
+    },
+  });
+}
+
+function setupMocks() {
+  mockState.settings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    cloudSpeechCredentials: {
+      ...DEFAULT_SERVER_SETTINGS.cloudSpeechCredentials,
+      gemini: "",
+    },
+    promachosVoice: {
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+    },
+  };
+  mockState.canWrite = true;
+  mockState.connected = true;
+  mockState.updateCalls = [];
+  setMockGeminiKey("••••••");
+}
+
+vi.mock("../../settings/SettingsScopeContext", () => ({
+  useOptionalSettingsScope: () => ({
+    scope: { kind: "environment", environmentId: ENV_ID, label: "Local" },
+    environment: {
+      environmentId: ENV_ID,
+      label: "Local",
+      serverConfig: {
+        settings: mockState.settings,
+        secretReferences: false,
+      },
+    },
+    connectedEnvironments: mockState.connected ? [{ environmentId: ENV_ID }] : [],
+    environments: [{ environmentId: ENV_ID }],
+    targets: [],
+    target: { settings: mockState.settings },
+    deviceOnly: false,
+  }),
+}));
+
+vi.mock("../../settings/useScopedSettings", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../settings/useScopedSettings")>();
+  return {
+    ...actual,
+    useScopedSettings: () => mockState.settings,
+    useScopedSettingsWriteAllowed: () => mockState.canWrite,
+    useScopedSettingsMixed: () => false,
+    useScopedSettingSource: () => null,
+    useClearScopedSettings: () => () => {},
+    useClearProjectOverrides: () => () => {},
+    useUpdateScopedSettings: () => (patch: ServerSettingsPatch) => {
+      mockState.updateCalls.push(patch);
+      if (patch.cloudSpeechCredentials?.gemini !== undefined) {
+        mockState.settings = {
+          ...mockState.settings,
+          cloudSpeechCredentials: {
+            ...mockState.settings.cloudSpeechCredentials,
+            gemini: patch.cloudSpeechCredentials.gemini ? "••••••" : "",
+          },
+        };
+      }
+      if (patch.promachosVoice !== undefined) {
+        mockState.settings = {
+          ...mockState.settings,
+          promachosVoice: {
+            ...mockState.settings.promachosVoice,
+            ...patch.promachosVoice,
+          },
+        };
+      }
+    },
+  };
+});
+
+vi.mock("../../../state/session", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../state/session")>();
+  return {
+    ...actual,
+    useEnvironmentScope: () => true,
+    useEnvironmentsWithScope: () => new Set([ENV_ID]),
+  };
+});
+
+vi.mock("../../../state/server", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../state/server")>();
+  return {
+    ...actual,
+    serverEnvironment: {
+      ...actual.serverEnvironment,
+      configValueAtom: () => mockServerConfigAtom,
+    },
+  };
+});
+
+function createFakeSocket() {
+  const sent: Array<string | ArrayBuffer> = [];
+  const closed: Array<{ code?: number | undefined; reason?: string | undefined }> = [];
+  const socket: PromachosVoiceSocketLike = {
+    readyState: 1,
+    binaryType: "arraybuffer",
+    onopen: null,
+    onmessage: null,
+    onerror: null,
+    onclose: null,
+    send(data) {
+      if (typeof data === "string" || data instanceof ArrayBuffer) {
+        sent.push(data);
+      }
+    },
+    close(code, reason) {
+      closed.push({ code, reason });
+    },
+  };
+  return {
+    socket,
+    sent,
+    closed,
+    receiveJson(frame: unknown) {
+      socket.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
+    },
+  };
+}
+
+function createFakeAudio() {
+  const flushPlayback = vi.fn();
+  const setSpeed = vi.fn();
+  const setMuted = vi.fn();
+  const dispose = vi.fn();
+  const session: PromachosDuplexAudioSession = {
+    pushPlaybackPcm24k: vi.fn(),
+    flushPlayback,
+    setSpeed,
+    setMuted,
+    dispose,
+  };
+  return { session, flushPlayback, setSpeed, setMuted, dispose };
+}
+
+describe("Promachos real-time voice call UI", () => {
+  it("Settings -> Speech: saves/clears redacted Gemini API key, excludes Gemini from batch STT dropdown, and edits Promachos voice defaults", async () => {
+    setupMocks();
+    // Gemini must never be listed in batch HTTP STT CloudSpeechProvider
+    expect(CloudSpeechProvider.literals).not.toContain("gemini");
+
+    function SettingsHarness() {
+      const [tick, setTick] = useState(0);
+      return (
+        <div data-tick={tick}>
+          <PromachosVoiceSettingsSection />
+          <button type="button" onClick={() => setTick((t) => t + 1)}>
+            Refresh
+          </button>
+        </div>
+      );
+    }
+
+    await using screen = await render(<SettingsHarness />);
+    const keyInput = screen.getByLabelText("Gemini API key");
+    await expect.element(keyInput).toBeVisible();
+
+    await userEvent.type(keyInput, "AIzaSyTestKey1234567890");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(mockState.updateCalls).toContainEqual({
+      cloudSpeechCredentials: { gemini: "AIzaSyTestKey1234567890" },
+    });
+    // Plaintext is cleared from the input after saving
+    await expect.element(keyInput).toHaveValue("");
+
+    // Re-render to reflect redacted server state and verify Clear works
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    const clearBtn = screen.getByRole("button", { name: "Clear" });
+    await expect.element(clearBtn).toBeVisible();
+    await userEvent.click(clearBtn);
+    expect(mockState.updateCalls).toContainEqual({
+      cloudSpeechCredentials: { gemini: "" },
+    });
+
+    // Live model defaults to gemini-4-live and can be edited
+    const modelInput = screen.getByLabelText("Promachos Live model");
+    await expect.element(modelInput).toHaveValue("gemini-4-live");
+    await userEvent.clear(modelInput);
+    await userEvent.type(modelInput, "gemini-4-live-preview{Enter}");
+    expect(mockState.updateCalls).toContainEqual({
+      promachosVoice: { model: "gemini-4-live-preview" },
+    });
+  });
+
+  it("Promachos composer shows voice-call button when empty, switches to Send when typing, disables cleanly when unconfigured/read-only, and leaves Code mode unchanged", async () => {
+    setupMocks();
+
+    function ComposerHarness({
+      promachos,
+      canOperateThread = true,
+    }: {
+      promachos: boolean;
+      canOperateThread?: boolean;
+    }) {
+      const [text, setText] = useState("");
+      return (
+        <RegistryContext.Provider value={appAtomRegistry}>
+          <div>
+            <input
+              aria-label="Draft message"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+            />
+            <ComposerPrimaryActions
+              plainSend={promachos}
+              compact={false}
+              canOperateThread={canOperateThread}
+              pendingAction={null}
+              isRunning={false}
+              canInterrupt={false}
+              isSendBusy={false}
+              sendDisabledReason={null}
+              isEnvironmentUnavailable={false}
+              isPreparingWorktree={false}
+              hasSendableContent={text.trim().length > 0}
+              onPreviousPendingQuestion={() => {}}
+              onInterrupt={() => {}}
+              emptyPrimaryAction={
+                promachos ? (
+                  <PromachosComposerCallButton
+                    environmentId={ENV_ID}
+                    threadId={THREAD_ID}
+                    isLocalDraftThread={false}
+                    canOperateThread={canOperateThread}
+                    isEnvironmentUnavailable={false}
+                  />
+                ) : undefined
+              }
+            />
+          </div>
+        </RegistryContext.Provider>
+      );
+    }
+
+    await using screen = await render(<ComposerHarness promachos />);
+    const callBtn = screen.getByRole("button", { name: "Start voice call" });
+    await expect.element(callBtn).toBeEnabled();
+
+    // Typing switches cleanly to Send
+    await userEvent.type(screen.getByLabelText("Draft message"), "Hello Promachos");
+    await expect.element(screen.getByRole("button", { name: "Submit message" })).toBeVisible();
+    expect(screen.container.querySelector("[data-promachos-voice-call-button]")).toBeNull();
+
+    // Read-only disables voice-call button with clear explanation
+    await screen.rerender(<ComposerHarness promachos canOperateThread={false} />);
+    await userEvent.clear(screen.getByLabelText("Draft message"));
+    const readOnlyBtn = screen.getByRole("button", {
+      name: "This connection is read-only and cannot start a voice call.",
+    });
+    await expect.element(readOnlyBtn).toBeDisabled();
+
+    // Unconfigured Gemini API key disables voice-call button with guidance to Settings -> Speech
+    setMockGeminiKey("");
+    await screen.rerender(<ComposerHarness promachos canOperateThread />);
+    const noKeyBtn = screen.getByRole("button", {
+      name: "Add a Gemini API key in Settings → Speech to start a Promachos voice call.",
+    });
+    await expect.element(noKeyBtn).toBeDisabled();
+
+    // Code mode never shows the voice-call button
+    setMockGeminiKey("••••••");
+    await screen.rerender(<ComposerHarness promachos={false} canOperateThread />);
+    expect(screen.container.querySelector("[data-promachos-voice-call-button]")).toBeNull();
+    await expect.element(screen.getByRole("button", { name: "Submit message" })).toBeVisible();
+  });
+
+  it("renders floating call bar with typeable composer underneath, expands to full-screen settings, flushes on barge-in, and tears down on hangup", async () => {
+    setupMocks();
+    const fakeSock = createFakeSocket();
+    const fakeAudio = createFakeAudio();
+    const started: PromachosStartVoiceCallResult = {
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      wsPath: "/ws/promachos-voice",
+      token: "tok-browser",
+      expiresAt: "2026-12-10T06:00:00.000Z",
+      model: "gemini-4-live",
+      voice: "Puck",
+      speed: 1.0,
+      language: "auto",
+      inputSampleRate: 16_000,
+      outputSampleRate: 24_000,
+    };
+
+    const controller = new PromachosVoiceController({
+      startRpc: vi.fn().mockResolvedValue(started),
+      resolveWsUrl: () => "wss://example.test/ws/promachos-voice?token=tok-browser",
+      createSocket: () => fakeSock.socket,
+      startAudio: async () => fakeAudio.session,
+    });
+
+    await controller.startCall({
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+      threadTitle: "Voice test",
+    });
+    fakeSock.receiveJson({ type: "state", state: "speaking" });
+
+    await using screen = await render(
+      <div className="relative flex h-[600px] w-[800px] flex-col">
+        <PromachosVoiceCallOverlay currentThreadId={THREAD_ID} controller={controller} />
+        <div className="flex-1 overflow-y-auto pt-20">
+          <p>Chat message underneath</p>
+        </div>
+        <input aria-label="Chat composer underneath" />
+      </div>,
+    );
+
+    // Floating call bar visible and composer underneath remains typeable!
+    const callBar = screen.container.querySelector("[data-promachos-voice-call-bar]")!;
+    expect(callBar).not.toBeNull();
+    const underneathInput = screen.getByLabelText("Chat composer underneath");
+    await userEvent.type(underneathInput, "Still typeable");
+    await expect.element(underneathInput).toHaveValue("Still typeable");
+
+    // Barge-in playback flush immediately flushes audio engine
+    fakeSock.receiveJson({ type: "playback_flush", reason: "barge_in" });
+    expect(fakeAudio.flushPlayback).toHaveBeenCalledTimes(1);
+
+    // Expand to full-screen call settings view
+    await userEvent.click(screen.getByRole("button", { name: "Voice call settings" }));
+    await expect
+      .element(screen.getByRole("dialog", { name: "Promachos voice call settings" }))
+      .toBeVisible();
+    await expect.element(screen.getByLabelText("Call voice")).toBeVisible();
+    await expect.element(screen.getByLabelText("Call speed")).toBeVisible();
+    await expect.element(screen.getByLabelText("Call language")).toBeVisible();
+
+    // Server applyOnNextCall notice surfaces honestly in full-screen view
+    fakeSock.receiveJson({
+      type: "settings_applied",
+      voice: "Puck",
+      speed: 1.25,
+      language: "auto",
+      appliedImmediately: false,
+      note: "Voice or language change will apply on the next call.",
+    });
+    await expect
+      .element(screen.getByText("Voice or language change will apply on the next call."))
+      .toBeVisible();
+
+    // End call via red hangup button -> tears down audio + socket and closes overlay
+    await userEvent.click(screen.getByRole("button", { name: "End voice call" }));
+    expect(fakeAudio.dispose).toHaveBeenCalledTimes(1);
+    expect(fakeSock.closed).toHaveLength(1);
+    expect(screen.container.querySelector("[data-promachos-voice-call-fullscreen]")).toBeNull();
+    expect(screen.container.querySelector("[data-promachos-voice-call-bar]")).toBeNull();
+  });
+
+  it("renders clickable <title> · MM:SS receipt and opens bubble transcript sheet with left/right bubbles and round X close", async () => {
+    setupMocks();
+    const receipt = {
+      callId: CALL_ID,
+      title: "Morning architecture sync",
+      durationSeconds: 125,
+      startedAt: "2026-12-10T04:00:00.000Z",
+      endedAt: "2026-12-10T04:02:05.000Z",
+      entryCount: 2,
+    };
+    const transcript: PromachosVoiceCallTranscript = {
+      callId: CALL_ID,
+      threadId: THREAD_ID,
+      title: "Morning architecture sync",
+      status: "finalized",
+      startedAt: receipt.startedAt,
+      endedAt: receipt.endedAt,
+      durationSeconds: 125,
+      model: "gemini-4-live",
+      voice: "Puck",
+      language: "auto",
+      endReason: "hangup",
+      entries: [
+        {
+          id: "e-1",
+          speaker: "user",
+          text: "Check the PR status for #1225.",
+          timestamp: "2026-12-10T04:00:10.000Z",
+        },
+        {
+          id: "e-2",
+          speaker: "assistant",
+          text: "All unit and browser checks are green.",
+          timestamp: "2026-12-10T04:00:15.000Z",
+        },
+      ],
+    };
+
+    // 1. Verify centered clickable receipt in PromachosNoticeLine
+    await using receiptScreen = await render(
+      <PromachosNoticeLine
+        notice={{
+          label: "Morning architecture sync · 02:05",
+          tone: "neutral",
+          voiceCallReceipt: receipt,
+        }}
+        parentRef={{ environmentId: ENV_ID, threadId: THREAD_ID }}
+      />,
+    );
+    const receiptBtn = receiptScreen.getByRole("button", {
+      name: "Morning architecture sync · 02:05",
+    });
+    await expect.element(receiptBtn).toBeVisible();
+
+    // 2. Verify PromachosVoiceTranscriptSheet renders left/right bubbles and round X close
+    function SheetHarness() {
+      const [open, setOpen] = useState(true);
+      return (
+        <PromachosVoiceTranscriptSheet
+          open={open}
+          onOpenChange={setOpen}
+          receipt={receipt}
+          environmentId={ENV_ID}
+          threadId={THREAD_ID}
+          loadTranscript={async () => transcript}
+        />
+      );
+    }
+
+    await using _sheetScreen = await render(<SheetHarness />);
+    await expect
+      .element(page.getByRole("heading", { name: "Morning architecture sync · 02:05" }))
+      .toBeVisible();
+    await expect.element(page.getByText("Check the PR status for #1225.")).toBeVisible();
+    await expect.element(page.getByText("All unit and browser checks are green.")).toBeVisible();
+
+    const userBubble = document.querySelector('[data-voice-transcript-speaker="user"]');
+    const assistantBubble = document.querySelector('[data-voice-transcript-speaker="assistant"]');
+    expect(userBubble?.className).toContain("justify-end");
+    expect(assistantBubble?.className).toContain("justify-start");
+
+    // Round X close button closes the sheet
+    await userEvent.click(page.getByRole("button", { name: "Close transcript" }));
+    await expect
+      .element(page.getByText("All unit and browser checks are green."))
+      .not.toBeInTheDocument();
+  });
+});
