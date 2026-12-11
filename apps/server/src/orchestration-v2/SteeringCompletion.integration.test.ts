@@ -5226,6 +5226,7 @@ it.effect.each([
         purposeSource: executionPurposeOf(parent),
         notification: {
           source: { kind: "delegated_task", taskIds: [taskId] },
+          request: "question",
           outcome: "updated",
           summary: "Delegated task has a question",
         },
@@ -5473,6 +5474,16 @@ it.effect.each([
         yield* worker.drain();
         // The cut run holds the queue, so the requeued steers wait there, in the order they were sent.
         assert.deepEqual(yield* queued, requeued);
+      }
+      // Fork (promachos-mode): a requeued question wake still carries its question.
+      if (kind === "delegated task question") {
+        const requeuedMessages = (yield* read).messages.filter((message) =>
+          requeued.includes(message.id),
+        );
+        assert.isNotEmpty(requeuedMessages);
+        for (const message of requeuedMessages) {
+          assert.equal(message.notification?.request, "question");
+        }
       }
       if (scoped && requeued.length > 0) {
         assert.deepEqual(

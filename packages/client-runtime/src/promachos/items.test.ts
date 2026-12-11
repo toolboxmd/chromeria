@@ -300,6 +300,17 @@ describe("question wakes in Promachos mode", () => {
       promachosTurnItemDisposition(wake({ summary: 'Delegated task "Fix CI" has a question' })),
     ).toBe("notice");
     expect(promachosTurnItemDisposition(wake({ summary: "Delegated task progress" }))).toBe("hide");
+    // A title may hold U+2028, and the summary only counts on a task's own question wake.
+    expect(
+      promachosTurnItemDisposition(
+        wake({ summary: 'Delegated task "Fix\u2028CI" has a question' }),
+      ),
+    ).toBe("notice");
+    expect(
+      promachosTurnItemDisposition(
+        wake({ source: { kind: "monitor" }, summary: "Remote delegated task has a question" }),
+      ),
+    ).toBe("hide");
     expect(
       promachosTurnItemDisposition(wake({ outcome: "failed", summary: "Delegated task failed" })),
     ).toBe("hide");

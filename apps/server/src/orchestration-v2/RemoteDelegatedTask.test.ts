@@ -24,6 +24,7 @@ import {
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
@@ -876,7 +877,10 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
               },
             },
           });
+        let firstRowCompletedAt: unknown = null;
         for (const n of [1, 2, 3]) {
+          // Each result arrives at its own time.
+          yield* TestClock.adjust("1 minute");
           yield* report(n);
           if (n === 1) {
             yield* report(2, "before-acknowledgement");
@@ -906,6 +910,9 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
             (item) => item.type === "subagent" && item.subagentId === taskId,
           );
           assert.deepEqual(row?.type === "subagent" ? row.failures : undefined, task.failures);
+          // A follow-up never restamps the first result's status with its own time.
+          if (n === 1) firstRowCompletedAt = row?.completedAt ?? null;
+          else assert.deepEqual(row?.completedAt, firstRowCompletedAt);
           assert.equal(
             task.completionSource?.runId,
             n === 1 ? "remote-original" : `remote-followup-${n}`,

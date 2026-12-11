@@ -91,14 +91,21 @@ export function promachosTurnItemDisposition(
 }
 
 // Wakes recorded before `request` existed say so only in their summary.
+// `s`: a task title may hold any line terminator, U+2028 included.
 const LEGACY_REQUEST_SUMMARY =
-  /^(?:Remote delegated task (?:has a question|needs approval)|Delegated task.* has a question)$/u;
+  /^(?:Remote delegated task (?:has a question|needs approval)|Delegated task.* has a question)$/su;
 
 /** A wake that carries a child's question or approval, which must reach the user. */
 function isPromachosRequestNotification(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "notification" }>,
 ): boolean {
-  return item.request !== undefined || LEGACY_REQUEST_SUMMARY.test(item.summary);
+  if (item.request !== undefined) return true;
+  // Only a task's question wake is a request; another source never is, whatever its summary says.
+  return (
+    item.source.kind === "delegated_task" &&
+    item.outcome === "updated" &&
+    LEGACY_REQUEST_SUMMARY.test(item.summary)
+  );
 }
 
 /** Normalizes raw notice text into a concise single-line label for Promachos status rows. */

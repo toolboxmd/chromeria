@@ -1375,6 +1375,11 @@ export const OrchestrationV2SubagentFailure = Schema.Struct({
   runId: RunId,
   completedAt: IsoDateTime,
   runGroupId: Schema.optional(NodeId),
+  /**
+   * The parent thread's next turn-item ordinal when it failed: a status line with this ordinal or
+   * a later one was written after it. Orders failures by the thread, never by wall clocks.
+   */
+  ordinal: Schema.optional(NonNegativeInt),
 });
 export type OrchestrationV2SubagentFailure = typeof OrchestrationV2SubagentFailure.Type;
 
@@ -1876,6 +1881,8 @@ const MonitorPullRequestStamp = Schema.Struct({
   watchStartedAt: IsoDateTime,
   /** Null when the wake is not about one head, so a newer push does not outdate it. */
   headSha: Schema.NullOr(TrimmedNonEmptyString),
+  /** Fork (promachos-mode): the checks failing on that head when the wake was sent. */
+  failedChecks: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   watchEnded: Schema.optional(Schema.Boolean),
   /** Set on a wake covering several pull requests. */
   section: Schema.optional(PullRequestWakeSection),
