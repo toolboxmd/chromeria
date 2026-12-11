@@ -6421,6 +6421,22 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* TestClock.adjust("4 minutes");
         yield* liveRun.relay.drain;
         assert.equal(liveRun.publications.length, 2);
+
+        // 4. Restart after both the child rename and subagent.updated still selects the live
+        // remote question over the expired local child approval.
+        const restartedRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartedRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartedRun.relay.drain;
+        assert.deepEqual(
+          restartedRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [{ phase: "waiting_for_input", updatedAt: DateTime.formatIso(liveRemoteTime) }],
+        );
       }).pipe(
         Effect.provide(
           ProjectionStore.layer.pipe(
@@ -6623,16 +6639,17 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* liveRun.relay.drain;
         const countAfterStartup = liveRun.publications.length;
         assert.deepEqual(
-          liveRun.publications.at(-1)?.state && {
-            phase: liveRun.publications.at(-1)!.state!.phase,
-            updatedAt: liveRun.publications.at(-1)!.state!.updatedAt,
-          },
-          { phase: "waiting_for_approval", updatedAt: DateTime.formatIso(sept2Time) },
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [{ phase: "running", updatedAt: DateTime.formatIso(sept2Time) }],
         );
 
         // 1. Remote wait goes live on Sept 4 12:00Z (subagent.updated bumps parent.updatedAt).
         yield* TestClock.setTime(DateTime.toEpochMillis(remoteLiveTime));
         yield* liveRun.relay.drain;
+        const countBeforeRemoteOpen = liveRun.publications.length;
         const remoteOpenEvent: OrchestrationV2DomainEvent = {
           id: EventId.make(`event:fallback-answered:${localSource}:remote-open`),
           type: "subagent.updated",
@@ -6701,7 +6718,23 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* Effect.yieldNow;
         yield* liveRun.relay.drain;
         assert.deepEqual(
-          liveRun.publications.slice(countAfterStartup).map((p) => ({
+          liveRun.publications.slice(countBeforeRemoteOpen).map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [{ phase: "waiting_for_input", updatedAt: DateTime.formatIso(remoteLiveTime) }],
+        );
+
+        // Restart while the remote question is open: startup catch-up must publish the live
+        // remote question, never waiting_for_approval at 12:00Z.
+        const restartWhileOpen = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartWhileOpen.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartWhileOpen.relay.drain;
+        assert.deepEqual(
+          restartWhileOpen.publications.map((p) => ({
             phase: p.state?.phase,
             updatedAt: p.state?.updatedAt,
           })),
@@ -6737,7 +6770,7 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* Effect.yieldNow;
         yield* liveRun.relay.drain;
         assert.deepEqual(
-          liveRun.publications.slice(countAfterStartup).map((p) => ({
+          liveRun.publications.slice(countBeforeRemoteOpen).map((p) => ({
             phase: p.state?.phase,
             updatedAt: p.state?.updatedAt,
           })),
@@ -6747,12 +6780,29 @@ describe("filters expired remote waits before selection so they never hide a liv
           ],
         );
 
+        // Restart after the remote wait is answered: startup catch-up must publish running,
+        // never waiting_for_approval at 12:10Z.
+        const restartAfterAnswer = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartAfterAnswer.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartAfterAnswer.relay.drain;
+        assert.deepEqual(
+          restartAfterAnswer.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [{ phase: "running", updatedAt: DateTime.formatIso(remoteAnsweredTime) }],
+        );
+
         // 3. Subsequent heartbeat sweep stays on running and never resurrects the Sept 2 wait.
         yield* TestClock.adjust("4 minutes");
         yield* liveRun.relay.drain;
+        assert.isAbove(countAfterStartup, 0);
         assert.isTrue(
           liveRun.publications
-            .slice(countAfterStartup + 1)
+            .slice(countBeforeRemoteOpen + 1)
             .every((p) => p.state?.phase === "running"),
         );
       }).pipe(
@@ -6955,18 +7005,18 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* liveRun.relay.start();
         yield* TestClock.adjust("1 second");
         yield* liveRun.relay.drain;
-        const countAfterStartup = liveRun.publications.length;
         assert.deepEqual(
-          liveRun.publications.at(-1)?.state && {
-            phase: liveRun.publications.at(-1)!.state!.phase,
-            updatedAt: liveRun.publications.at(-1)!.state!.updatedAt,
-          },
-          { phase: "waiting_for_approval", updatedAt: DateTime.formatIso(sept2Time) },
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [{ phase: "running", updatedAt: DateTime.formatIso(sept2Time) }],
         );
 
         // 1. Remote wait goes live on Sept 4 12:00Z (subagent.updated bumps parent.updatedAt).
         yield* TestClock.setTime(DateTime.toEpochMillis(remoteLiveTime));
         yield* liveRun.relay.drain;
+        const countBeforeRemoteOpen = liveRun.publications.length;
         const remoteOpenEvent: OrchestrationV2DomainEvent = {
           id: EventId.make(`event:fallback-expired:${localSource}:remote-open`),
           type: "subagent.updated",
@@ -7035,7 +7085,23 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* Effect.yieldNow;
         yield* liveRun.relay.drain;
         assert.deepEqual(
-          liveRun.publications.slice(countAfterStartup).map((p) => ({
+          liveRun.publications.slice(countBeforeRemoteOpen).map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [{ phase: "waiting_for_input", updatedAt: DateTime.formatIso(remoteLiveTime) }],
+        );
+
+        // Restart while the remote question is open: startup catch-up must publish the live
+        // remote question, never waiting_for_approval at 12:00Z.
+        const restartWhileOpen = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartWhileOpen.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartWhileOpen.relay.drain;
+        assert.deepEqual(
+          restartWhileOpen.publications.map((p) => ({
             phase: p.state?.phase,
             updatedAt: p.state?.updatedAt,
           })),
@@ -7046,17 +7112,296 @@ describe("filters expired remote waits before selection so they never hide a liv
         // it must publish the non-waiting phase ("running"), never the expired Sept 2 local wait.
         yield* TestClock.setTime(DateTime.toEpochMillis(pastRemoteTtlTime));
         yield* liveRun.relay.drain;
-        const postRemotePubs = liveRun.publications.slice(countAfterStartup + 1);
+        const postRemotePubs = liveRun.publications.slice(countBeforeRemoteOpen + 1);
         assert.isAbove(postRemotePubs.length, 0);
         assert.isTrue(postRemotePubs.every((p) => p.state?.phase === "running"));
+
+        // Restart after the remote wait's 24h TTL has expired: startup catch-up must publish
+        // running, never waiting_for_approval at Sept 4 12:00Z.
+        const restartAfterTtl = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartAfterTtl.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartAfterTtl.relay.drain;
+        assert.deepEqual(
+          restartAfterTtl.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [{ phase: "running", updatedAt: DateTime.formatIso(remoteLiveTime) }],
+        );
 
         // 3. Another heartbeat sweep stays on running and never publishes the expired Sept 2 wait.
         yield* TestClock.adjust("4 minutes");
         yield* liveRun.relay.drain;
         assert.isTrue(
           liveRun.publications
-            .slice(countAfterStartup + 1)
+            .slice(countBeforeRemoteOpen + 1)
             .every((p) => p.state?.phase === "running"),
+        );
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "does not leak a direct remote question on startup catch-up when a live local child approval exists",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const parentStartTime = DateTime.makeUnsafe("2026-09-04T11:45:00.000Z");
+        const localChildTime = DateTime.makeUnsafe("2026-09-04T11:50:00.000Z");
+        const remoteQuestionTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const restartTime = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+        const parentRunId = RunId.make("run:startup-live-local-vs-remote:parent");
+        const childThreadId = ThreadId.make("thread:startup-live-local-vs-remote:child");
+        const childRunId = RunId.make("run:startup-live-local-vs-remote:child");
+        const childReqNodeId = NodeId.make("node:startup-live-local-vs-remote:child-req");
+        const childReqId = RuntimeRequestId.make("req:startup-live-local-vs-remote:child");
+        const remoteTaskId = NodeId.make("subagent:startup-live-local-vs-remote:remote");
+        const remoteEnvId = EnvironmentId.make("env:startup-live-local-vs-remote");
+        const remoteThreadId = ThreadId.make("thread:remote-startup-live-local-vs-remote");
+        yield* TestClock.setTime(DateTime.toEpochMillis(restartTime));
+
+        yield* store.apply({
+          id: EventId.make("event:startup-live-local-vs-remote:parent-create"),
+          type: "thread.created",
+          threadId: THREAD_ID,
+          occurredAt: parentStartTime,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: THREAD_ID,
+            projectId: PROJECT_ID,
+            title: "Parent thread",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+            forkedFrom: null,
+            createdAt: parentStartTime,
+            updatedAt: parentStartTime,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:startup-live-local-vs-remote:parent-run"),
+          type: "run.created",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: parentStartTime,
+          payload: {
+            id: parentRunId,
+            threadId: THREAD_ID,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:startup-live-local-vs-remote:parent"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: parentStartTime,
+            startedAt: parentStartTime,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:startup-live-local-vs-remote:child-create"),
+          type: "thread.created",
+          threadId: childThreadId,
+          occurredAt: localChildTime,
+          payload: {
+            createdBy: "agent",
+            creationSource: "web",
+            id: childThreadId,
+            projectId: PROJECT_ID,
+            title: "Local child subagent",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: THREAD_ID,
+              parentThreadId: THREAD_ID,
+              relationshipToParent: "subagent",
+            },
+            forkedFrom: null,
+            createdAt: localChildTime,
+            updatedAt: localChildTime,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:startup-live-local-vs-remote:child-run"),
+          type: "run.created",
+          threadId: childThreadId,
+          runId: childRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: localChildTime,
+          payload: {
+            id: childRunId,
+            threadId: childThreadId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:startup-live-local-vs-remote:child"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "waiting",
+            requestedAt: localChildTime,
+            startedAt: localChildTime,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:startup-live-local-vs-remote:child-req"),
+          type: "runtime-request.updated",
+          threadId: childThreadId,
+          runId: childRunId,
+          nodeId: childReqNodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: localChildTime,
+          payload: {
+            id: childReqId,
+            nodeId: childReqNodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: localChildTime,
+            resolvedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:startup-live-local-vs-remote:remote-question"),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: remoteTaskId,
+          driver,
+          providerInstanceId,
+          occurredAt: remoteQuestionTime,
+          payload: {
+            id: remoteTaskId,
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            parentNodeId: NodeId.make("node:startup-live-local-vs-remote:remote"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Direct remote question",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "running",
+            result: null,
+            startedAt: remoteQuestionTime,
+            completedAt: null,
+            updatedAt: remoteQuestionTime,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(remoteQuestionTime),
+                title: "Remote worker",
+                workState: "working",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: 1,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: remoteEnvId,
+                    threadId: remoteThreadId,
+                    requestId: RuntimeRequestId.make("req:startup-live-local-vs-remote:remote"),
+                    revision: 1,
+                    kind: "user_input",
+                    responseType: "live",
+                    firstObservedAt: DateTime.formatIso(remoteQuestionTime),
+                  },
+                ],
+              },
+            },
+          },
+        });
+
+        const snapshot = yield* store.getAgentAwarenessSnapshot(undefined, {
+          completedAfter: DateTime.formatIso(restartTime),
+        });
+        assert.deepEqual(
+          snapshot.threads.map((thread) => thread.id),
+          [THREAD_ID, childThreadId],
+        );
+
+        // Cold startup catch-up must match main (running -> waiting_for_approval) and never
+        // emit the remote waiting_for_input before the local child's catch-up runs.
+        const firstRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* firstRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* firstRun.relay.drain;
+        assert.deepEqual(
+          firstRun.publications.map((p) => p.state?.phase),
+          ["running", "waiting_for_approval"],
+        );
+
+        // A second restart against the same store produces the exact same sequence.
+        const restartRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartRun.relay.drain;
+        assert.deepEqual(
+          restartRun.publications.map((p) => p.state?.phase),
+          ["running", "waiting_for_approval"],
         );
       }).pipe(
         Effect.provide(
