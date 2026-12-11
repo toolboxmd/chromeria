@@ -238,6 +238,19 @@
           ]
         }
       ]
+    },
+    {
+      "bundles": ["desktop", "server"],
+      "license": "MIT",
+      "name": "rebrowser-patches",
+      "version": "1.1.3",
+      "sourceUrl": "https://github.com/rebrowser/rebrowser-patches/tree/v1.1.3",
+      "generatedNotices": [
+        {
+          "licenseId": "MIT",
+          "copyrights": ["Copyright (c) Rebrowser"]
+        }
+      ]
     }
   ],
   "packageOverrides": [

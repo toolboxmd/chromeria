@@ -39,6 +39,7 @@ const EXTRA_PAGE_NETWORK_EVENTS: ReadonlySet<string> = new Set([
   "Network.loadingFailed",
 ]);
 const EXTRA_PAGE_RUNTIME_EVENTS: ReadonlySet<string> = new Set(["Runtime.consoleAPICalled"]);
+const EXTRA_PAGE_CONSOLE_EVENTS: ReadonlySet<string> = new Set(["Console.messageAdded"]);
 
 interface CdpCommand {
   readonly id: number;
@@ -157,6 +158,9 @@ export function createCdpRelayConnection(
   const sessions = new Map<string, "browser" | "page">([[PAGE_SESSION_ID, "page"]]);
   const extraNetworkEnabled = new Set<string>();
   const extraRuntimeEnabled = new Set<string>();
+  const extraConsoleEnabled = new Set<string>();
+  let mainConsoleEnabled = false;
+  let mainConsoleDisabled = false;
   // Each page session holds one unacknowledged frame and keeps the newest one skipped meanwhile.
   const unackedFrames = new Map<string, number>();
   const skippedFrames = new Map<string, Record<string, unknown>>();
@@ -240,6 +244,7 @@ export function createCdpRelayConnection(
           sessions.delete(sessionId);
           extraNetworkEnabled.delete(sessionId);
           extraRuntimeEnabled.delete(sessionId);
+          extraConsoleEnabled.delete(sessionId);
           unackedFrames.delete(sessionId);
           skippedFrames.delete(sessionId);
           releaseHeldFramesWithoutHolders();
@@ -269,6 +274,26 @@ export function createCdpRelayConnection(
     const child = sessions.get(command.sessionId!) === "page" ? undefined : command.sessionId;
     const owner =
       child === undefined && command.sessionId !== PAGE_SESSION_ID ? command.sessionId : undefined;
+    if (child === undefined) {
+      if (command.method === "Console.enable") {
+        if (owner === undefined) {
+          mainConsoleEnabled = true;
+          mainConsoleDisabled = false;
+        } else {
+          extraConsoleEnabled.add(owner);
+        }
+      } else if (command.method === "Console.disable") {
+        if (owner === undefined) {
+          mainConsoleEnabled = false;
+          mainConsoleDisabled = true;
+        } else {
+          extraConsoleEnabled.delete(owner);
+        }
+        if (mainConsoleEnabled || extraConsoleEnabled.size > 0) {
+          return Promise.resolve({});
+        }
+      }
+    }
     if (owner !== undefined) {
       if (command.method === "Network.enable") extraNetworkEnabled.add(owner);
       else if (command.method === "Runtime.enable") extraRuntimeEnabled.add(owner);
@@ -437,9 +462,12 @@ export function createCdpRelayConnection(
       }
       for (const [id, kind] of sessions) {
         if (kind !== "page") continue;
-        if (id !== PAGE_SESSION_ID) {
+        if (id === PAGE_SESSION_ID) {
+          if (EXTRA_PAGE_CONSOLE_EVENTS.has(method) && mainConsoleDisabled) continue;
+        } else {
           if (EXTRA_PAGE_NETWORK_EVENTS.has(method) && !extraNetworkEnabled.has(id)) continue;
           if (EXTRA_PAGE_RUNTIME_EVENTS.has(method) && !extraRuntimeEnabled.has(id)) continue;
+          if (EXTRA_PAGE_CONSOLE_EVENTS.has(method) && !extraConsoleEnabled.has(id)) continue;
         }
         send({ method, params, sessionId: id });
       }

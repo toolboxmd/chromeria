@@ -283,6 +283,11 @@ export const withoutDataPayload = (url: string) => {
   return `data:${mediaType},…`;
 };
 
+const isConsoleApiMessage = (message: ConsoleMessage) =>
+  message.args().length > 0 ||
+  (message as { readonly _event?: { readonly chromeriaConsoleApi?: boolean } })._event
+    ?.chromeriaConsoleApi === true;
+
 /**
  * Chromium's own console messages, which carry no arguments, quote `data:` URLs whole, as in a
  * blocked navigation or a CSP violation. Everything after the first one goes, since Chromium
@@ -290,7 +295,7 @@ export const withoutDataPayload = (url: string) => {
  * text, like anything else it shows, so it stays.
  */
 export const consoleText = (message: ConsoleMessage) =>
-  message.args().length > 0
+  isConsoleApiMessage(message)
     ? message.text()
     : message.text().replace(/(?<![a-z\d])data:[^,;]*[,;][\s\S]*/i, withoutDataPayload);
 

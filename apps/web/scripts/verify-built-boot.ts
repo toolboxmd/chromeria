@@ -16,6 +16,10 @@ if (!NodeFS.existsSync(NodePath.join(distDir, "index.html"))) {
   process.exit(1);
 }
 
+// Chromeria's playwright-core patch omits CDP Runtime.enable by default; keep Runtime enabled here
+// so CI and release boot checks retain page, caught console.error, and worker exception stacks.
+process.env.CHROMERIA_PLAYWRIGHT_KEEP_RUNTIME = "1";
+
 const browser = await chromium.launch();
 try {
   const page = await browser.newPage();
