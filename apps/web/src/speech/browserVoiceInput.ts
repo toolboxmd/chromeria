@@ -12,12 +12,14 @@ import {
   type VoiceTranscriptionOptions,
 } from "@t3tools/client-runtime/voice-input";
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
+import { isEnvironmentHostRejection } from "@t3tools/client-runtime/state/session";
 import type {
-  SpeechTranscriptionOptions,
-  SpeechStreamText,
+  CloudSpeechModelId,
+  CloudSpeechProvider,
   EnvironmentSpeechStatus,
+  SpeechStreamText,
+  SpeechTranscriptionOptions,
 } from "@t3tools/contracts";
-import type { CloudSpeechModelId, CloudSpeechProvider } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { readAppleSpeechLocales, resolveAppleSpeechLocale } from "./appleSpeech";
@@ -29,7 +31,8 @@ import { m } from "../i18n/messages";
 const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
 
 export function createBrowserVoiceInputPlatform(input: {
-  readonly prepared: PreparedConnection;
+  /** Read per request, so a recording made across a reconnect still reaches its environment. */
+  readonly getPrepared: () => PreparedConnection;
   readonly cloudProvider?: CloudSpeechProvider | undefined;
   /** The exact OpenRouter model the grant names; required with that provider. */
   readonly cloudModel?: CloudSpeechModelId | undefined;
@@ -42,7 +45,7 @@ export function createBrowserVoiceInputPlatform(input: {
   readonly onText: (text: SpeechStreamText) => void;
   readonly onError: (message: string, code?: VoiceInputErrorCode) => void;
 }) {
-  return createBrowserPcmCapture(input, async (options, canStream) => {
+  return createBrowserPcmCapture(input, async (options, canStream, loseStream) => {
     const onStatus = input.getStatusListener?.();
     const recordingOptions = input.getTranscriptionOptions();
     const streamingEnabled = input.getStreamingEnabled();
@@ -56,7 +59,7 @@ export function createBrowserVoiceInputPlatform(input: {
         const result = await runEnvironmentSpeech(
           input.cloudProvider
             ? transcribeCloudPcm(
-                input.prepared,
+                input.getPrepared(),
                 input.cloudProvider,
                 pcm,
                 recordingOptions,
@@ -64,7 +67,7 @@ export function createBrowserVoiceInputPlatform(input: {
                 input.cloudModel,
               )
             : transcribeEnvironmentPcm(
-                input.prepared,
+                input.getPrepared(),
                 pcm,
                 recordingOptions,
                 input.hasAudioConsent,
@@ -89,17 +92,31 @@ export function createBrowserVoiceInputPlatform(input: {
           code: "unavailable",
           message: m(msg("Choose an OpenRouter model in Settings → Voice.")),
         });
-      await runEnvironmentSpeech(
-        requireCloudSpeechKey(input.prepared, input.cloudProvider),
-        options,
-      );
+      try {
+        await runEnvironmentSpeech(
+          requireCloudSpeechKey(input.getPrepared(), input.cloudProvider),
+          options,
+        );
+      } catch (error) {
+        throwIfVoiceTranscriptionAborted(options.signal);
+        // Confirmed missing key or host denial ends capture; a reconnect falls back to finish.
+        if (isVoiceTranscriptionError(error) || isEnvironmentHostRejection(error)) throw error;
+      }
       throwIfVoiceTranscriptionAborted(options.signal);
       return {
         locale: effectiveSpeechLanguage(cloudSpeechLanguages, recordingOptions.speechLanguage),
         transcribe: transcribeRecording,
       };
     }
-    const status = await runEnvironmentSpeech(getEnvironmentSpeechStatus(input.prepared), options);
+    let status: EnvironmentSpeechStatus;
+    try {
+      status = await runEnvironmentSpeech(getEnvironmentSpeechStatus(input.getPrepared()), options);
+    } catch (error) {
+      throwIfVoiceTranscriptionAborted(options.signal);
+      if (isEnvironmentHostRejection(error)) throw error;
+      // A reconnect during startup falls back to uploading the kept audio on finish.
+      return { locale: "auto", transcribe: transcribeRecording };
+    }
     throwIfVoiceTranscriptionAborted(options.signal);
     onStatus?.(status);
     throwIfVoiceTranscriptionAborted(options.signal);
@@ -129,7 +146,14 @@ export function createBrowserVoiceInputPlatform(input: {
     ) {
       return batch;
     }
-    const url = await runEnvironmentSpeech(getEnvironmentSpeechStreamUrl(input.prepared), options);
+    let url: string;
+    try {
+      url = await runEnvironmentSpeech(getEnvironmentSpeechStreamUrl(input.getPrepared()), options);
+    } catch (error) {
+      throwIfVoiceTranscriptionAborted(options.signal);
+      if (isEnvironmentHostRejection(error)) throw error;
+      return batch;
+    }
     if (!canStream()) return batch;
     return {
       locale: nativeStreaming ? language : batchLocale,
@@ -140,7 +164,7 @@ export function createBrowserVoiceInputPlatform(input: {
         options: recordingOptions,
         signal: options.signal,
         onText: input.onText,
-        onError: (error) => input.onError(error.message),
+        onError: loseStream,
       }),
     };
   });

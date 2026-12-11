@@ -604,23 +604,40 @@ export class VoiceInputController {
       const signal = this.transcriptionAbortController.signal;
       const capturedDraft = this.capturedDraft;
       let transcript: string;
+      // Only a recording that is sent whole after it stops can be sent again.
+      let transcribingFile = false;
       try {
         const live = this.liveTranscription ? await this.liveTranscription : null;
         if (live && "error" in live) throw live.error;
-        transcript =
-          live?.text ??
-          (await runTranscriptionOperation(() =>
-            transcription.streaming
-              ? transcription.streaming.finish({ signal })
-              : transcription.transcribe(recordingUri!, { signal }),
-          ));
+        if (live?.text != null) {
+          transcript = live.text;
+        } else if (transcription.streaming) {
+          try {
+            transcript = await runTranscriptionOperation(() =>
+              transcription.streaming!.finish({ signal }),
+            );
+          } catch (streamError) {
+            if (!recordingUri || signal.aborted || errorCode(streamError) === "cancelled") {
+              throw streamError;
+            }
+            // The stream dropped while finishing; fall back to uploading the retained recording.
+            transcribingFile = true;
+            transcript = await runTranscriptionOperation(() =>
+              transcription.transcribe(recordingUri, { signal }),
+            );
+          }
+        } else {
+          transcribingFile = true;
+          transcript = await runTranscriptionOperation(() =>
+            transcription.transcribe(recordingUri!, { signal }),
+          );
+        }
       } catch (error) {
         if (this.isCurrent(operationToken)) {
           if (
             this.dependencies.retryFailedRecording &&
             errorCode(error) !== "preparation-failed" &&
-            !this.liveTranscription &&
-            !transcription.streaming &&
+            transcribingFile &&
             recordingUri
           ) {
             this.retryRecording = {
