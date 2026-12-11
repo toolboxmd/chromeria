@@ -121,10 +121,13 @@ export function ScheduledTaskList({
   environmentId,
   taskId,
   renderRow,
+  emptyState,
 }: {
   readonly environmentId: EnvironmentId | undefined;
   readonly taskId: ScheduledTaskId | undefined;
   readonly renderRow: (row: ScheduledTaskListRow) => ReactNode;
+  /** Shown instead of the no-match row when no machine has any task, whatever the selection. */
+  readonly emptyState?: ReactNode;
 }) {
   const messages = useMessages();
   const gt = useGT();
@@ -150,6 +153,7 @@ export function ScheduledTaskList({
       environment,
       connected: index >= 0,
       timeZone: data?.timeZone,
+      hasAnyTask: (data?.tasks.length ?? 0) > 0,
       tasks: data?.tasks.filter((task) =>
         matchesScheduledTaskScope(scope, environment.environmentId, task.projectId),
       ),
@@ -311,7 +315,13 @@ export function ScheduledTaskList({
         </SettingsGroup>
       ) : null}
       {placeholder ? <ScheduledTaskRowsSkeleton /> : null}
-      {entries.length === 0 && loaded.length > 0 && !loading ? (
+      {entries.length === 0 &&
+      loaded.length > 0 &&
+      !loading &&
+      emptyState !== undefined &&
+      !loaded.some((state) => state.hasAnyTask) ? (
+        emptyState
+      ) : entries.length === 0 && loaded.length > 0 && !loading ? (
         <SettingsGroup>
           <SettingsRow
             title={gt`No scheduled tasks`}

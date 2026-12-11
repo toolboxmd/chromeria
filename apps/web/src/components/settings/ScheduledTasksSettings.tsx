@@ -124,6 +124,7 @@ import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
 import { createModelSelection } from "@t3tools/shared/model";
 import { Badge } from "../ui/badge";
+import { PageEmptyState, PageEmptyTile, PageEmptyTiles } from "../PageEmptyState";
 import { Button } from "../ui/button";
 import {
   Combobox,
@@ -519,6 +520,20 @@ export function ScheduledTasksSettings(target: {
                 onEdit={() => openForEdit(row.environmentId, row.task)}
               />
             )}
+            emptyState={
+              <>
+                <PageEmptyState
+                  className="py-8"
+                  icon={<CalendarClockIcon />}
+                  title={gt`No scheduled tasks yet`}
+                  description={gt`A task runs a prompt on a schedule, in a project checkout or a new worktree, and shows up in the sidebar as a thread when it runs.`}
+                />
+                {openCreationTemplate ? (
+                  <ScheduledTaskTemplates onUseTemplate={openCreationTemplate} />
+                ) : null}
+                <ScheduledTaskRunTiles />
+              </>
+            }
           />
         )}
       </SettingsSection>
@@ -2193,5 +2208,65 @@ function ScheduledTaskEditorForm({
         </Button>
       </DialogFooter>
     </>
+  );
+}
+
+function ScheduledTaskTemplates({
+  onUseTemplate,
+}: {
+  readonly onUseTemplate: (template: Partial<DraftState>) => void;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  return (
+    <PageEmptyTiles title={gt`Start from an example`} wide>
+      {TASK_TEMPLATES.map((template) => (
+        <PageEmptyTile
+          key={template.title}
+          icon={<template.icon />}
+          title={messages(template.title)}
+          description={messages(template.description)}
+          aside={<Badge variant="secondary">{messages(template.badge)}</Badge>}
+        >
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={() =>
+              onUseTemplate({
+                ...template.draft,
+                title: messages(template.title),
+                prompt: template.description,
+              })
+            }
+          >
+            <T>Use template</T>
+            <ArrowRightIcon />
+          </Button>
+        </PageEmptyTile>
+      ))}
+    </PageEmptyTiles>
+  );
+}
+
+function ScheduledTaskRunTiles() {
+  const gt = useGT();
+  return (
+    <PageEmptyTiles title={gt`How a run works`} wide>
+      <PageEmptyTile
+        icon={<AlarmClockIcon />}
+        title={gt`On schedule`}
+        description={gt`The task starts at its time as long as the environment is running.`}
+      />
+      <PageEmptyTile
+        icon={<GitBranchIcon />}
+        title={gt`In its workspace`}
+        description={gt`A project checkout or a fresh worktree, with the model you chose.`}
+      />
+      <PageEmptyTile
+        icon={<MessageSquareIcon />}
+        title={gt`As a thread`}
+        description={gt`It lands in the sidebar as a thread, like any other run.`}
+      />
+    </PageEmptyTiles>
   );
 }
