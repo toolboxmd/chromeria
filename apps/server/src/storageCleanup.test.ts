@@ -4096,6 +4096,65 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         }),
       ),
   );
+
+  it.live(
+    "keeps a worktree when a non-regenerable ignored file is written inside a populated submodule right before deletion",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const baseGit = yield* GitVcsDriver.GitVcsDriver;
+          const baseFs = yield* FileSystem.FileSystem;
+          let targetSubmodule: string | undefined;
+          let injected = false;
+          const hookedGit: GitVcsDriver.GitVcsDriver["Service"] = {
+            ...baseGit,
+            execute: (input) =>
+              Effect.gen(function* () {
+                if (
+                  !injected &&
+                  targetSubmodule !== undefined &&
+                  input.operation === "StorageCleanup.worktreeAdminDir"
+                ) {
+                  injected = true;
+                  yield* baseFs
+                    .makeDirectory(`${targetSubmodule}/_work`, { recursive: true })
+                    .pipe(Effect.orDie);
+                  yield* baseFs
+                    .writeFileString(`${targetSubmodule}/_work/late.jsonl`, '{"late":true}\n')
+                    .pipe(Effect.orDie);
+                }
+                return yield* baseGit.execute(input);
+              }),
+          };
+          const { service, fs, worktree, submodule, command, dispatchedCommands } =
+            yield* submoduleCleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 8,
+              worktreeOnDelete: true,
+            }).pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, hookedGit));
+          const subExclude = (yield* command(submodule, [
+            "rev-parse",
+            "--git-path",
+            "info/exclude",
+          ])).stdout.trim();
+          yield* fs.writeFileString(subExclude, "_work/\n");
+          targetSubmodule = submodule;
+
+          const report = yield* service.runNow;
+          expect(injected).toBe(true);
+          expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+            outcome: "kept",
+            reason: "Submodule has ignored files (_work/)",
+          });
+          expect(yield* fs.readFileString(`${submodule}/_work/late.jsonl`)).toBe('{"late":true}\n');
+          expect(
+            dispatchedCommands.some(
+              (cmd) => cmd.type === "message.dispatch" && cmd.text.includes("module/_work/"),
+            ),
+          ).toBe(true);
+        }),
+      ),
+  );
 });
 
 describe("closed-unmerged pull request cleanup (#197)", () => {
@@ -4245,6 +4304,58 @@ describe("closed-unmerged pull request cleanup (#197)", () => {
         expect(report.entries[0]).toMatchObject({
           outcome: "kept",
           reason: "Repository or branch changed",
+        });
+        expect(yield* fs.exists(worktree)).toBe(true);
+      }),
+    ),
+  );
+
+  it.live("keeps a closed-unmerged PR worktree when the PR is reopened during measurement", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        let targetWorktree: string | undefined;
+        let reopenPr: (() => void) | undefined;
+        let reopened = false;
+        const hookedFs: FileSystem.FileSystem = {
+          ...baseFs,
+          readDirectory: (dirPath, options) =>
+            Effect.gen(function* () {
+              if (!reopened && targetWorktree !== undefined && dirPath === targetWorktree) {
+                reopened = true;
+                reopenPr?.();
+              }
+              return yield* baseFs.readDirectory(dirPath, options);
+            }),
+        };
+        const { service, fs, worktree, command, setBranchPullRequests } = yield* pullRequestFixture(
+          "closed",
+        ).pipe(Effect.provideService(FileSystem.FileSystem, hookedFs));
+        const headSha = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+        targetWorktree = worktree;
+        reopenPr = () => {
+          setBranchPullRequests({
+            feature: {
+              number: 1201,
+              title: "Reopened PR",
+              url: "https://github.com/acme/repo/pull/1201",
+              baseRef: "main",
+              headRef: "feature",
+              headSha,
+              state: "open",
+              repositoryKey: null,
+              closedAt: null,
+              mergedAt: null,
+              updatedAt: "2026-12-10T12:05:00.000Z",
+            },
+          });
+        };
+
+        const report = yield* service.runNow;
+        expect(reopened).toBe(true);
+        expect(report.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Pull request is no longer closed",
         });
         expect(yield* fs.exists(worktree)).toBe(true);
       }),

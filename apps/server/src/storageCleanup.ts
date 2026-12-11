@@ -2028,21 +2028,43 @@ const make = Effect.gen(function* () {
           nestedCheckouts: ReadonlySet<string>,
           onFound: (found: {
             readonly reason: string;
-            readonly paths: ReadonlyArray<string>;
-            readonly complete: boolean;
-            readonly statusDigest: string;
+            readonly unsaved?: {
+              readonly paths: ReadonlyArray<string>;
+              readonly complete: boolean;
+              readonly statusDigest: string;
+            };
           }) => void,
         ): Effect.Effect<void, GitCommandError> =>
           inspectLocalChanges(checkoutPath, settings, nestedCheckouts).pipe(
             Effect.flatMap((lateChanges) => {
-              if (lateChanges === null) return Effect.void;
-              onFound(lateChanges);
-              return Effect.fail(
-                new GitCommandError({
-                  operation: "StorageCleanup.beforeDelete",
-                  command: "git status",
-                  cwd: checkoutPath,
-                  detail: lateChanges.reason,
+              if (lateChanges !== null) {
+                onFound({ reason: lateChanges.reason, unsaved: lateChanges });
+                return Effect.fail(
+                  new GitCommandError({
+                    operation: "StorageCleanup.beforeDelete",
+                    command: "git status",
+                    cwd: checkoutPath,
+                    detail: lateChanges.reason,
+                  }),
+                );
+              }
+              return submoduleRemoval(checkoutPath, settings).pipe(
+                Effect.flatMap((lateSubmodules) => {
+                  if (lateSubmodules.reason === null) return Effect.void;
+                  onFound({
+                    reason: lateSubmodules.reason,
+                    ...(lateSubmodules.unsaved !== undefined
+                      ? { unsaved: lateSubmodules.unsaved }
+                      : {}),
+                  });
+                  return Effect.fail(
+                    new GitCommandError({
+                      operation: "StorageCleanup.beforeDelete",
+                      command: "git submodule",
+                      cwd: checkoutPath,
+                      detail: lateSubmodules.reason,
+                    }),
+                  );
                 }),
               );
             }),
@@ -2066,6 +2088,7 @@ const make = Effect.gen(function* () {
           taskFolder: TaskFolder,
           projectHead: string | null,
           mergedHead?: string,
+          reverifyClosedPr: Effect.Effect<string | null> = Effect.succeed(null),
         ) {
           const blockedTaskFolder = yield* blockedSinceCheck();
           if (blockedTaskFolder !== null) return keep(blockedTaskFolder);
@@ -2119,21 +2142,35 @@ const make = Effect.gen(function* () {
                         checkout.worktreePath === taskFolder.projectPath ? mergedHead : undefined,
                       ),
                     ),
-                    Effect.map((inspected) => ({
-                      ...inspected,
-                      ...(phase === "remove" &&
-                      inspected.keep === null &&
-                      settings.worktreeKeepWhen === "any-local-files"
-                        ? {
-                            beforeDelete: beforeDeleteIgnoredGuard(
-                              checkout.worktreePath,
-                              nestedCheckouts,
-                              (lateChanges) =>
-                                unsavedByCheckout.set(checkout.worktreePath, lateChanges),
-                            ),
-                          }
-                        : {}),
-                    })),
+                    Effect.filterOrElse(
+                      (inspected) => phase !== "remove" || inspected.keep !== null,
+                      (inspected) =>
+                        reverifyClosedPr.pipe(
+                          Effect.map((reopened) =>
+                            reopened !== null
+                              ? { ...inspected, keep: reopened }
+                              : {
+                                  ...inspected,
+                                  ...(settings.worktreeKeepWhen === "any-local-files"
+                                    ? {
+                                        beforeDelete: beforeDeleteIgnoredGuard(
+                                          checkout.worktreePath,
+                                          nestedCheckouts,
+                                          (lateChanges) => {
+                                            if (lateChanges.unsaved !== undefined) {
+                                              unsavedByCheckout.set(
+                                                checkout.worktreePath,
+                                                lateChanges.unsaved,
+                                              );
+                                            }
+                                          },
+                                        ),
+                                      }
+                                    : {}),
+                                },
+                          ),
+                        ),
+                    ),
                     Effect.tap(({ bytes, unsaved }) =>
                       Effect.sync(() => {
                         checkoutBytes.set(checkout.worktreePath, bytes);
@@ -2327,6 +2364,7 @@ const make = Effect.gen(function* () {
             ? keepChanged
             : continueUnsavedWakeIfActive.pipe(Effect.andThen(Effect.sync(() => keep(reason))));
         const head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
+        let closedPr = false;
         if (!eligible && (unchangedApplies || settings.worktreeOnMerge)) {
           const repositoryCwd = path.resolve(project.workspaceRoot);
           const remotes = yield* git.execute({
@@ -2493,7 +2531,7 @@ const make = Effect.gen(function* () {
                 branch: thread.branch,
                 headSha: head.commitSha,
               });
-            const closedPr =
+            closedPr =
               !mergedPr &&
               closedPullRequestEligible(pullRequest, {
                 branch: thread.branch,
@@ -2546,8 +2584,42 @@ const make = Effect.gen(function* () {
           return yield* keepNotDue(notDueReason);
         }
         const mergedHead = detached ? head.commitSha : undefined;
+        const closedPrReopenedReason: Effect.Effect<string | null> =
+          closedPr && thread.branch !== null
+            ? Effect.gen(function* () {
+                const prBranch = thread.branch!;
+                const pullRequest = yield* gitManager.branchPullRequest(
+                  { cwd: worktreePath, branch: prBranch },
+                  {
+                    refresh: true,
+                    retryFailure: trigger === "manual",
+                    includeHeadRepository: true,
+                  },
+                );
+                const checkedOut =
+                  pullRequest?.state === "closed" &&
+                  pullRequest.headRef !== prBranch &&
+                  (yield* gitManager.checkedOutPullRequest({
+                    cwd: worktreePath,
+                    branch: prBranch,
+                    url: pullRequest.url,
+                  }));
+                return closedPullRequestEligible(pullRequest, {
+                  branch: prBranch,
+                  headSha: head.commitSha,
+                  checkedOut,
+                })
+                  ? null
+                  : "pull request is no longer closed";
+              }).pipe(Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))))
+            : Effect.succeed(null);
         if (taskFolder !== null)
-          return yield* removeTaskFolder(taskFolder, head.commitSha, mergedHead);
+          return yield* removeTaskFolder(
+            taskFolder,
+            head.commitSha,
+            mergedHead,
+            closedPrReopenedReason,
+          );
         // A full status walks the whole checkout, so only a removable worktree pays for it.
         const changes = yield* inspectLocalChanges(worktreePath, settings);
         if (changes !== null) {
@@ -2583,6 +2655,8 @@ const make = Effect.gen(function* () {
               head.commitSha
             )
               return keep("commit changed since check");
+            const closedPrChanged = yield* closedPrReopenedReason;
+            if (closedPrChanged !== null) return keep(closedPrChanged);
             const finalChanges = yield* inspectLocalChanges(worktreePath, settings);
             if (finalChanges !== null) {
               yield* maybeWakeForUnsaved({
@@ -2654,13 +2728,15 @@ const make = Effect.gen(function* () {
               yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
             const adminDir = yield* worktreeAdminDir(worktreePath);
             const beforeDeleteResult: {
-              unsaved: {
+              kept: {
                 readonly reason: string;
-                readonly paths: ReadonlyArray<string>;
-                readonly complete: boolean;
-                readonly statusDigest: string;
+                readonly unsaved?: {
+                  readonly paths: ReadonlyArray<string>;
+                  readonly complete: boolean;
+                  readonly statusDigest: string;
+                };
               } | null;
-            } = { unsaved: null };
+            } = { kept: null };
             yield* removeLinkedWorktree({
               operation: "StorageCleanup.cleanupGit",
               cwd: repository,
@@ -2673,7 +2749,7 @@ const make = Effect.gen(function* () {
                       worktreePath,
                       new Set(),
                       (lateChanges) => {
-                        beforeDeleteResult.unsaved = lateChanges;
+                        beforeDeleteResult.kept = lateChanges;
                       },
                     ),
                   }
@@ -2682,30 +2758,32 @@ const make = Effect.gen(function* () {
               run: (args, cwd) => cleanupGit(cwd, [...args], "git worktree remove"),
             }).pipe(
               Effect.catch((error) =>
-                beforeDeleteResult.unsaved !== null
+                beforeDeleteResult.kept !== null
                   ? Effect.void
                   : noteLeftover(adminDir, entry).pipe(Effect.andThen(Effect.fail(error))),
               ),
             );
-            if (beforeDeleteResult.unsaved !== null) {
-              const unsaved = beforeDeleteResult.unsaved;
-              yield* maybeWakeForUnsaved({
-                worktreeKey,
-                worktreePath,
-                thread,
-                deleted,
-                checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
-                targets: [
-                  {
-                    worktreePath,
-                    paths: unsaved.paths,
-                    statusDigest: unsaved.statusDigest,
-                  },
-                ],
-                paths: unsaved.paths,
-                complete: unsaved.complete,
-              });
-              return keep(unsaved.reason);
+            if (beforeDeleteResult.kept !== null) {
+              const { reason, unsaved } = beforeDeleteResult.kept;
+              if (unsaved !== undefined) {
+                yield* maybeWakeForUnsaved({
+                  worktreeKey,
+                  worktreePath,
+                  thread,
+                  deleted,
+                  checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
+                  targets: [
+                    {
+                      worktreePath,
+                      paths: unsaved.paths,
+                      statusDigest: unsaved.statusDigest,
+                    },
+                  ],
+                  paths: unsaved.paths,
+                  complete: unsaved.complete,
+                });
+              }
+              return keep(reason);
             }
             clearWake(worktreeKey);
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
