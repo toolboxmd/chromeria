@@ -2357,7 +2357,8 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/issues/384",
     "https://github.com/toolboxmd/chromeria/issues/487",
     "https://github.com/toolboxmd/chromeria/issues/773",
-    "https://github.com/toolboxmd/chromeria/issues/1068"
+    "https://github.com/toolboxmd/chromeria/issues/1068",
+    "https://github.com/toolboxmd/chromeria/issues/1260"
   ],
   "prs": [
     "https://github.com/pingdotgg/t3code/pull/16653",
@@ -2648,7 +2649,9 @@ sources and reasons.
     "apps/web/src/components/settings/LoadBalancingSettings.tsx",
     "apps/web/src/appInit.tsx",
     "docs/internals/05_remote.md",
-    "apps/server/src/assets/AssetAccess.test.ts"
+    "apps/server/src/assets/AssetAccess.test.ts",
+    "apps/server/src/relay/AgentAwarenessRelay.ts",
+    "packages/client-runtime/src/state/threadDetail.test.ts"
   ],
   "sharedFiles": [
     "vite.config.ts",

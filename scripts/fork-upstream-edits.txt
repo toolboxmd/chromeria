@@ -84,6 +84,7 @@ packages/provider-core/src/server/maintenanceResolver.test.ts
 apps/server/src/pullRequest/PullRequestService.test.ts
 apps/server/src/pullRequest/PullRequestService.ts
 apps/server/src/relay/AgentAwarenessRelay.test.ts
+apps/server/src/relay/AgentAwarenessRelay.ts
 apps/server/src/server.ts
 apps/server/src/serverRuntimeStartup.autoPull.test.ts
 apps/server/src/serverRuntimeStartup.ts
@@ -1090,3 +1091,6 @@ apps/server/src/orchestration-v2/ThreadSearch.test.ts
 apps/server/src/orchestration-v2/ThreadSearch.ts
 packages/shared/src/threadFindText.test.ts
 packages/shared/src/threadFindText.ts
+
+# Remote pending request awareness and reachability (#1260, peer-links)
+packages/client-runtime/src/state/threadDetail.test.ts

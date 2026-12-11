@@ -3,12 +3,17 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   EnvironmentId,
   EventId,
+  mergeRemoteSnapshotFirstObservedAt,
+  MessageId,
   NodeId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadShell,
+  type PeerTaskSnapshot,
   type Project,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
   RunId,
   RuntimeRequestId,
   ThreadId,
@@ -18,11 +23,14 @@ import { RelayAgentActivityState } from "@t3tools/contracts/relay";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -36,7 +44,10 @@ import {
   RELAY_URL_SECRET,
 } from "../cloud/config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as AgentAwarenessRelay from "./AgentAwarenessRelay.ts";
 
@@ -166,6 +177,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     readonly failSecretRead?: (name: string) => boolean;
     readonly linked?: boolean;
     readonly readShell?: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null>;
+    readonly getAgentAwarenessSnapshot?: ProjectionStore.ProjectionStoreV2["Service"]["getAgentAwarenessSnapshot"];
     readonly domainEvents?: Stream.Stream<OrchestrationV2DomainEvent>;
     readonly catchUpThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
   } = {},
@@ -207,16 +219,43 @@ const makeTestRelay = Effect.fnUntraced(function* (
     withAgentLinkLock: unused,
     getThreadShell: unused,
     getShellSnapshot: unused,
-    getAgentAwarenessSnapshot: (threadId) =>
-      threadId === undefined
-        ? Effect.sync(() => {
-            catchUp.activitySnapshotReads += 1;
-            return { threads: options.catchUpThreads ?? [] };
-          })
-        : Effect.sync(() => shellReads.push(threadId)).pipe(
-            Effect.andThen(options.readShell?.(threadId) ?? Ref.get(currentShell)),
-            Effect.map((thread) => ({ threads: thread === null ? [] : [thread] })),
-          ),
+    getAgentAwarenessSnapshot: (threadId, snapshotOptions) =>
+      options.getAgentAwarenessSnapshot !== undefined
+        ? options.getAgentAwarenessSnapshot(threadId, snapshotOptions).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (threadId === undefined) catchUp.activitySnapshotReads += 1;
+                else shellReads.push(threadId);
+              }),
+            ),
+            Effect.mapError(
+              (cause) =>
+                new Orchestrator.OrchestratorProjectionError({
+                  threadId: threadId ?? ThreadId.make("thread:shell"),
+                  cause,
+                }),
+            ),
+          )
+        : threadId === undefined
+          ? Effect.sync(() => {
+              catchUp.activitySnapshotReads += 1;
+              const catchUpThreads = options.catchUpThreads ?? [];
+              return {
+                threads:
+                  snapshotOptions?.rootThreadId === undefined
+                    ? catchUpThreads
+                    : catchUpThreads.filter(
+                        (thread) =>
+                          thread.lineage.rootThreadId === snapshotOptions.rootThreadId &&
+                          (thread.lineage.relationshipToParent === "subagent" ||
+                            thread.lineage.sideChat === true),
+                      ),
+              };
+            })
+          : Effect.sync(() => shellReads.push(threadId)).pipe(
+              Effect.andThen(options.readShell?.(threadId) ?? Ref.get(currentShell)),
+              Effect.map((thread) => ({ threads: thread === null ? [] : [thread] })),
+            ),
     listActiveSubagentThreadIds: unused,
     listAppOwnedChildThreadIds: unused,
     findAppOwnedTaskThreadId: unused,
@@ -391,12 +430,46 @@ describe("AgentAwarenessRelay", () => {
       assert.equal(publications[2]?.state?.threadTitle, "Renamed thread");
       assert.equal(publications[2]?.state?.updatedAt, publications[1]?.state?.updatedAt);
 
+      // A temporary parent input request must not erase the saved child alert timestamp when
+      // returning to the still-pending child approval.
+      yield* setShell(
+        shell({
+          status: "running",
+          title: "Renamed thread",
+          pendingRuntimeRequest: {
+            id: RuntimeRequestId.make("parent-temp-input"),
+            kind: "user_input",
+            createdAt: DateTime.makeUnsafe("2026-09-04T12:02:00.000Z"),
+            blocking: true,
+            userOnly: false,
+          },
+          updatedAt: DateTime.makeUnsafe("2026-09-04T12:02:00.000Z"),
+        }),
+      );
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 4);
+      assert.equal(publications[3]?.state?.phase, "waiting_for_input");
+      assert.equal(publications[3]?.state?.updatedAt, "2026-09-04T12:02:00.000Z");
+
+      yield* setShell(
+        shell({
+          status: "completed",
+          title: "Renamed thread",
+          pendingRuntimeRequest: null,
+          updatedAt: DateTime.makeUnsafe("2026-09-04T12:03:00.000Z"),
+        }),
+      );
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 5);
+      assert.equal(publications[4]?.state?.phase, "waiting_for_approval");
+      assert.equal(publications[4]?.state?.updatedAt, publications[1]?.state?.updatedAt);
+
       yield* setShell(waitingChild({ pendingRuntimeRequest: null }));
       yield* relay.publishThread(CHILD_THREAD_ID);
       yield* TestClock.adjust("5 seconds");
       yield* relay.drain;
-      assert.equal(publications.length, 4);
-      assert.equal(publications[3]?.state?.phase, "completed");
+      assert.equal(publications.length, 6);
+      assert.equal(publications[5]?.state?.phase, "completed");
     }),
   );
 
@@ -917,4 +990,3239 @@ it.effect("catches up after startup without polling after success", () =>
     assert.equal(publications.length, 2);
     assert.equal(publications[1]?.state?.threadId, THREAD_ID);
   }),
+);
+
+it.effect(
+  "publishes a remote-only approval once across revisions, stale links, lost/unsupported exclusion, renames, and restart catch-up",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const beforeStartup = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+      const startupAt = DateTime.makeUnsafe(NOW);
+      const t1 = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+      const t2 = DateTime.makeUnsafe("2026-09-04T12:02:00.000Z");
+      const t3 = DateTime.makeUnsafe("2026-09-04T12:03:00.000Z");
+      const t4 = DateTime.makeUnsafe("2026-09-04T12:04:00.000Z");
+      const t5 = DateTime.makeUnsafe("2026-09-04T12:05:00.000Z");
+      const t6 = DateTime.makeUnsafe("2026-09-04T12:06:00.000Z");
+      const driver = ProviderDriverKind.make("codex");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+      const runId = RunId.make("run:remote-parent");
+      const taskId = NodeId.make("subagent:remote-child");
+      const remoteEnvId = EnvironmentId.make("env:remote-peer");
+      const remoteThreadId = ThreadId.make("thread:remote-peer-child");
+
+      yield* TestClock.setTime(DateTime.toEpochMillis(startupAt));
+
+      const baseParentThread = {
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+        id: THREAD_ID,
+        projectId: PROJECT_ID,
+        title: "Remote parent",
+        providerInstanceId,
+        modelSelection,
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+        forkedFrom: null,
+        createdAt: beforeStartup,
+        updatedAt: beforeStartup,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: null,
+        deletedAt: null,
+      };
+      yield* store.apply({
+        id: EventId.make("event:remote-parent:thread"),
+        type: "thread.created",
+        threadId: THREAD_ID,
+        occurredAt: beforeStartup,
+        payload: baseParentThread,
+      });
+      yield* store.apply({
+        id: EventId.make("event:remote-parent:run"),
+        type: "run.created",
+        threadId: THREAD_ID,
+        runId,
+        driver,
+        providerInstanceId,
+        occurredAt: beforeStartup,
+        payload: {
+          id: runId,
+          threadId: THREAD_ID,
+          ordinal: 1,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message:remote-parent"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: beforeStartup,
+          startedAt: beforeStartup,
+          completedAt: beforeStartup,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+
+      let previousSnapshot: PeerTaskSnapshot | undefined = undefined;
+      const applyRemoteObservation = (input: {
+        readonly eventId: string;
+        readonly at: DateTime.Utc;
+        readonly observedAt?: DateTime.Utc;
+        readonly availability: "current" | "stale" | "lost" | "unsupported";
+        readonly sequence: number;
+        readonly requests: ReadonlyArray<{
+          readonly requestId: string;
+          readonly revision: number;
+          readonly kind: string;
+        }>;
+      }) => {
+        const nextSnapshot = mergeRemoteSnapshotFirstObservedAt(previousSnapshot, {
+          sequence: input.sequence,
+          observedAt: DateTime.formatIso(input.observedAt ?? input.at),
+          title: "Remote worker",
+          workState: "working",
+          pendingChildren: 0,
+          queuedRuns: 0,
+          recoveryWaiting: false,
+          incomplete: false,
+          executionSettled: false,
+          pendingQuestions: 0,
+          requestCount: input.requests.length,
+          requests: input.requests.map((request) => ({
+            environmentId: remoteEnvId,
+            threadId: remoteThreadId,
+            requestId: RuntimeRequestId.make(request.requestId),
+            revision: request.revision,
+            kind: request.kind,
+            responseType: "live",
+          })),
+        });
+        previousSnapshot = nextSnapshot;
+        return store.apply({
+          id: EventId.make(input.eventId),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId,
+          nodeId: taskId,
+          driver,
+          providerInstanceId,
+          occurredAt: input.at,
+          payload: {
+            id: taskId,
+            threadId: THREAD_ID,
+            runId,
+            parentNodeId: NodeId.make("node:remote-parent"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Run remote task",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            status: "completed",
+            result: "Initial result",
+            startedAt: beforeStartup,
+            completedAt: beforeStartup,
+            updatedAt: input.at,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              label: "Remote peer",
+              availability: input.availability,
+              snapshot: nextSnapshot,
+            },
+          },
+        });
+      };
+
+      const { relay, publications } = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+      });
+
+      // 1. Remote-only approval on an already-completed parent must reach the phone once.
+      yield* applyRemoteObservation({
+        eventId: "event:remote-child:req-1",
+        at: t1,
+        availability: "current",
+        sequence: 1,
+        requests: [{ requestId: "remote-req-1", revision: 1, kind: "command" }],
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 1);
+      assert.equal(publications[0]?.state?.phase, "waiting_for_approval");
+      assert.equal(publications[0]?.state?.updatedAt, DateTime.formatIso(t1));
+
+      // 2. Revision update of the same request (with the producer's fresh t2 observedAt)
+      // preserves firstObservedAt (t1) and does not republish.
+      yield* applyRemoteObservation({
+        eventId: "event:remote-child:req-1-rev-2",
+        at: t2,
+        observedAt: t2,
+        availability: "current",
+        sequence: 2,
+        requests: [{ requestId: "remote-req-1", revision: 2, kind: "command" }],
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 1);
+
+      // 3. Transient stale link keeps the pending request without clearing or moving updatedAt.
+      yield* applyRemoteObservation({
+        eventId: "event:remote-child:req-1-stale",
+        at: t3,
+        observedAt: t2,
+        availability: "stale",
+        sequence: 2,
+        requests: [{ requestId: "remote-req-1", revision: 2, kind: "command" }],
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 1);
+
+      // 4. Recovery back to current with a fresh t4 observedAt keeps firstObservedAt (t1)
+      // and does not republish or drift across restart.
+      yield* applyRemoteObservation({
+        eventId: "event:remote-child:req-1-recovered",
+        at: t4,
+        observedAt: t4,
+        availability: "current",
+        sequence: 3,
+        requests: [{ requestId: "remote-req-1", revision: 2, kind: "command" }],
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 1);
+
+      // 5. Restart catch-up after revision (t2) and stale recovery (t4) publishes the exact
+      // same state once (phase and t1 updatedAt unchanged).
+      const restarted = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+      });
+      yield* restarted.relay.start();
+      yield* TestClock.adjust("1 second");
+      yield* restarted.relay.drain;
+      assert.equal(restarted.publications.length, 1);
+      assert.deepEqual(restarted.publications[0]?.state, publications[0]?.state);
+
+      // 6. A cosmetic parent rename keeps the original remote wait updatedAt.
+      yield* store.apply({
+        id: EventId.make("event:remote-parent:rename"),
+        type: "thread.metadata-updated",
+        threadId: THREAD_ID,
+        occurredAt: t5,
+        payload: {
+          ...baseParentThread,
+          title: "Renamed remote parent",
+          updatedAt: t5,
+        },
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 2);
+      assert.equal(publications[1]?.state?.threadTitle, "Renamed remote parent");
+      assert.equal(publications[1]?.state?.updatedAt, DateTime.formatIso(t1));
+
+      // 7. Marking the remote link lost or unsupported excludes it from waiting awareness.
+      yield* applyRemoteObservation({
+        eventId: "event:remote-child:req-1-lost",
+        at: t6,
+        availability: "lost",
+        sequence: 4,
+        requests: [{ requestId: "remote-req-1", revision: 2, kind: "command" }],
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 3);
+      assert.equal(publications[2]?.state?.phase, "running");
+
+      yield* applyRemoteObservation({
+        eventId: "event:remote-child:req-1-unsupported",
+        at: t6,
+        availability: "unsupported",
+        sequence: 5,
+        requests: [{ requestId: "remote-req-1", revision: 2, kind: "command" }],
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 3);
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provide(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "forwards side-chat and subagent remote waits to the parent, preserves them across parent local waits and restarts, and avoids transient running dips",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const beforeStartup = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+      const startupAt = DateTime.makeUnsafe(NOW);
+      const t1 = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+      const t2 = DateTime.makeUnsafe("2026-09-04T12:02:00.000Z");
+      const t3 = DateTime.makeUnsafe("2026-09-04T12:03:00.000Z");
+      const t4 = DateTime.makeUnsafe("2026-09-04T12:04:00.000Z");
+      const t5 = DateTime.makeUnsafe("2026-09-04T12:05:00.000Z");
+      const t6 = DateTime.makeUnsafe("2026-09-04T12:06:00.000Z");
+      const t7 = DateTime.makeUnsafe("2026-09-04T12:07:00.000Z");
+      const t8 = DateTime.makeUnsafe("2026-09-04T12:08:00.000Z");
+      const driver = ProviderDriverKind.make("codex");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+      const parentRunId = RunId.make("run:concurrent-parent");
+      const taskA = NodeId.make("subagent:concurrent-a");
+      const taskB = NodeId.make("subagent:concurrent-b");
+      const envA = EnvironmentId.make("env:peer-a");
+      const envB = EnvironmentId.make("env:peer-b");
+      const remoteThreadA = ThreadId.make("thread:peer-a-child");
+      const remoteThreadB = ThreadId.make("thread:peer-b-child");
+
+      yield* TestClock.setTime(DateTime.toEpochMillis(startupAt));
+
+      const createThread = (
+        id: ThreadId,
+        lineage: {
+          readonly rootThreadId: ThreadId;
+          readonly parentThreadId: ThreadId | null;
+          readonly relationshipToParent: "subagent" | null;
+          readonly sideChat?: true;
+        },
+        runId: RunId,
+        runStatus: "running" | "completed" = "completed",
+      ) =>
+        Effect.gen(function* () {
+          yield* store.apply({
+            id: EventId.make(`event:concurrent:thread:${id}`),
+            type: "thread.created",
+            threadId: id,
+            occurredAt: beforeStartup,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id,
+              projectId: PROJECT_ID,
+              title: id,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage,
+              forkedFrom: null,
+              createdAt: beforeStartup,
+              updatedAt: beforeStartup,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:concurrent:run:${id}`),
+            type: "run.created",
+            threadId: id,
+            runId,
+            driver,
+            providerInstanceId,
+            occurredAt: beforeStartup,
+            payload: {
+              id: runId,
+              threadId: id,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`message:concurrent:${id}`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: runStatus,
+              requestedAt: beforeStartup,
+              startedAt: beforeStartup,
+              completedAt: runStatus === "completed" ? beforeStartup : null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+        });
+
+      const applyTask = (input: {
+        readonly eventId: string;
+        readonly ownerThreadId: ThreadId;
+        readonly ownerRunId: RunId;
+        readonly taskId: NodeId;
+        readonly remoteEnvId: EnvironmentId;
+        readonly remoteThreadId: ThreadId;
+        readonly at: DateTime.Utc;
+        readonly observedAt?: DateTime.Utc;
+        readonly availability: "current" | "stale";
+        readonly sequence: number;
+        readonly requests: ReadonlyArray<{
+          readonly requestId: string;
+          readonly revision: number;
+          readonly kind: "command" | "user_input";
+        }>;
+      }) =>
+        store.apply({
+          id: EventId.make(input.eventId),
+          type: "subagent.updated",
+          threadId: input.ownerThreadId,
+          runId: input.ownerRunId,
+          nodeId: input.taskId,
+          driver,
+          providerInstanceId,
+          occurredAt: input.at,
+          payload: {
+            id: input.taskId,
+            threadId: input.ownerThreadId,
+            runId: input.ownerRunId,
+            parentNodeId: NodeId.make(`node:${input.ownerThreadId}`),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Run remote task",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "completed",
+            result: "Initial result",
+            startedAt: beforeStartup,
+            completedAt: beforeStartup,
+            updatedAt: input.at,
+            remoteChild: {
+              environmentId: input.remoteEnvId,
+              threadId: input.remoteThreadId,
+              label: "Remote peer",
+              availability: input.availability,
+              snapshot: {
+                sequence: input.sequence,
+                observedAt: DateTime.formatIso(input.observedAt ?? input.at),
+                title: "Remote worker",
+                workState: "result_available",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: input.requests.filter((r) => r.kind === "user_input").length,
+                requestCount: input.requests.length,
+                requests: input.requests.map((request) => ({
+                  environmentId: input.remoteEnvId,
+                  threadId: input.remoteThreadId,
+                  requestId: RuntimeRequestId.make(request.requestId),
+                  revision: request.revision,
+                  kind: request.kind,
+                  responseType: "live",
+                })),
+              },
+            },
+          },
+        });
+
+      // Running parent + side chat + local subagent.
+      yield* createThread(
+        THREAD_ID,
+        { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+        parentRunId,
+        "running",
+      );
+      const sideChatId = ThreadId.make("relay-side-chat");
+      const sideChatRunId = RunId.make("run:side-chat");
+      yield* createThread(
+        sideChatId,
+        {
+          rootThreadId: THREAD_ID,
+          parentThreadId: THREAD_ID,
+          relationshipToParent: null,
+          sideChat: true,
+        },
+        sideChatRunId,
+      );
+      const localSubagentId = ThreadId.make("relay-local-subagent");
+      const localSubagentRunId = RunId.make("run:local-subagent");
+      yield* createThread(
+        localSubagentId,
+        {
+          rootThreadId: THREAD_ID,
+          parentThreadId: THREAD_ID,
+          relationshipToParent: "subagent",
+        },
+        localSubagentRunId,
+      );
+
+      const { relay, publications } = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+      });
+
+      // 1. Side-chat-owned remote approval reaches the parent once; a second concurrent remote
+      // approval on an already-waiting thread stays quiet under per-thread phase behavior.
+      yield* applyTask({
+        eventId: "event:concurrent:side-chat-remote",
+        ownerThreadId: sideChatId,
+        ownerRunId: sideChatRunId,
+        taskId: taskA,
+        remoteEnvId: envA,
+        remoteThreadId: remoteThreadA,
+        at: t1,
+        availability: "current",
+        sequence: 1,
+        requests: [{ requestId: "req-side-chat", revision: 1, kind: "command" }],
+      });
+      yield* relay.publishThread(sideChatId);
+      assert.equal(publications.length, 1);
+      assert.equal(publications[0]?.state?.threadId, THREAD_ID);
+      assert.equal(publications[0]?.state?.phase, "waiting_for_approval");
+      assert.equal(publications[0]?.state?.updatedAt, DateTime.formatIso(t1));
+
+      yield* applyTask({
+        eventId: "event:concurrent:b-asks",
+        ownerThreadId: THREAD_ID,
+        ownerRunId: parentRunId,
+        taskId: taskB,
+        remoteEnvId: envB,
+        remoteThreadId: remoteThreadB,
+        at: t2,
+        availability: "current",
+        sequence: 1,
+        requests: [{ requestId: "req-b", revision: 1, kind: "command" }],
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 1);
+
+      // Resolving the parent's own remote approval keeps the parent waiting while the side chat
+      // still holds its approval, leaving only the side-chat remote wait active before restart.
+      yield* applyTask({
+        eventId: "event:concurrent:b-resolved",
+        ownerThreadId: THREAD_ID,
+        ownerRunId: parentRunId,
+        taskId: taskB,
+        remoteEnvId: envB,
+        remoteThreadId: remoteThreadB,
+        at: t2,
+        availability: "current",
+        sequence: 2,
+        requests: [],
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 1);
+
+      // 2. A parent rename event arriving during startup BEFORE the 1-second catch-up timer
+      // must seed waiting children first so the parent never publishes ["running", "waiting_for_approval"].
+      const startupEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+      const restartedBeforeCatchUp = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        domainEvents: Stream.fromQueue(startupEvents),
+      });
+      yield* restartedBeforeCatchUp.relay.start();
+      const renameEvent: OrchestrationV2DomainEvent = {
+        id: EventId.make("event:concurrent:startup-parent-rename"),
+        type: "thread.metadata-updated",
+        threadId: THREAD_ID,
+        occurredAt: t2,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: THREAD_ID,
+          projectId: PROJECT_ID,
+          title: "Renamed during startup",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+          forkedFrom: null,
+          createdAt: beforeStartup,
+          updatedAt: t2,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      };
+      yield* store.apply(renameEvent);
+      yield* Queue.offer(startupEvents, renameEvent);
+      yield* Effect.yieldNow;
+      yield* restartedBeforeCatchUp.relay.drain;
+      yield* TestClock.adjust("1 second");
+      yield* restartedBeforeCatchUp.relay.drain;
+      assert.deepEqual(
+        restartedBeforeCatchUp.publications.map((publication) => publication.state?.phase),
+        ["waiting_for_approval"],
+      );
+      assert.equal(
+        restartedBeforeCatchUp.publications[0]?.state?.threadTitle,
+        "Renamed during startup",
+      );
+      assert.equal(
+        restartedBeforeCatchUp.publications[0]?.state?.updatedAt,
+        DateTime.formatIso(t1),
+      );
+
+      // If startup child discovery fails on that early parent event, do not publish running;
+      // wait for the retry once discovery succeeds.
+      let failedFirstUnscopedRead = false;
+      const discoveryFailureEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+      const restartedWithDiscoveryFailure = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: (threadId, snapshotOptions) =>
+          Effect.suspend(() => {
+            if (threadId === undefined && !failedFirstUnscopedRead) {
+              failedFirstUnscopedRead = true;
+              return Effect.fail(
+                new ProjectionStore.ProjectionStoreReadError({
+                  threadId: ThreadId.make("thread:shell"),
+                  cause: "transient awareness snapshot failure",
+                }),
+              );
+            }
+            return store.getAgentAwarenessSnapshot(threadId, snapshotOptions);
+          }),
+        domainEvents: Stream.fromQueue(discoveryFailureEvents),
+      });
+      yield* restartedWithDiscoveryFailure.relay.start();
+      yield* Queue.offer(discoveryFailureEvents, renameEvent);
+      yield* Effect.yieldNow;
+      yield* restartedWithDiscoveryFailure.relay.drain;
+      assert.equal(failedFirstUnscopedRead, true);
+      assert.deepEqual(restartedWithDiscoveryFailure.publications, []);
+      yield* TestClock.adjust("1 second");
+      yield* restartedWithDiscoveryFailure.relay.drain;
+      assert.deepEqual(
+        restartedWithDiscoveryFailure.publications.map((publication) => publication.state?.phase),
+        ["waiting_for_approval"],
+      );
+      assert.equal(
+        restartedWithDiscoveryFailure.publications[0]?.state?.threadTitle,
+        "Renamed during startup",
+      );
+      assert.equal(
+        restartedWithDiscoveryFailure.publications[0]?.state?.updatedAt,
+        DateTime.formatIso(t1),
+      );
+
+      // Also verify standard startup catch-up (without early parent events) publishes once with
+      // the exact same phase and updatedAt and no transient running dip.
+      const restarted = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+      });
+      yield* restarted.relay.start();
+      yield* TestClock.adjust("1 second");
+      yield* restarted.relay.drain;
+      assert.equal(restarted.publications.length, 1);
+      assert.equal(restarted.publications[0]?.state?.phase, "waiting_for_approval");
+      assert.equal(restarted.publications[0]?.state?.updatedAt, DateTime.formatIso(t1));
+
+      // 3. Resolving the side-chat approval returns to running; a local-subagent remote question
+      // while the parent holds a local approval stays tracked and surfaces when the local approval resolves.
+      yield* applyTask({
+        eventId: "event:concurrent:side-chat-resolved",
+        ownerThreadId: sideChatId,
+        ownerRunId: sideChatRunId,
+        taskId: taskA,
+        remoteEnvId: envA,
+        remoteThreadId: remoteThreadA,
+        at: t3,
+        availability: "current",
+        sequence: 2,
+        requests: [],
+      });
+      yield* relay.publishThread(sideChatId);
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 2);
+      assert.equal(publications[1]?.state?.phase, "running");
+
+      const localRequestId = RuntimeRequestId.make("req:parent-local-approval");
+      const localRequestNodeId = NodeId.make("node:parent-local-approval");
+      yield* store.apply({
+        id: EventId.make("event:concurrent:parent-local-approval"),
+        type: "runtime-request.updated",
+        threadId: THREAD_ID,
+        runId: parentRunId,
+        nodeId: localRequestNodeId,
+        driver,
+        providerInstanceId,
+        occurredAt: t4,
+        payload: {
+          id: localRequestId,
+          nodeId: localRequestNodeId,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: t4,
+          resolvedAt: null,
+        },
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 3);
+      assert.equal(publications[2]?.state?.phase, "waiting_for_approval");
+
+      yield* applyTask({
+        eventId: "event:concurrent:local-subagent-remote-question",
+        ownerThreadId: localSubagentId,
+        ownerRunId: localSubagentRunId,
+        taskId: NodeId.make("subagent:local-subagent-remote"),
+        remoteEnvId: envB,
+        remoteThreadId: ThreadId.make("thread:local-subagent-remote-peer"),
+        at: t5,
+        availability: "current",
+        sequence: 1,
+        requests: [{ requestId: "req-sub-remote", revision: 1, kind: "user_input" }],
+      });
+      yield* relay.publishThread(localSubagentId);
+      // Parent stays waiting_for_approval while its own approval is pending.
+      assert.equal(publications.length, 3);
+
+      // Once the parent's local approval resolves, the tracked child remote question surfaces immediately.
+      yield* store.apply({
+        id: EventId.make("event:concurrent:parent-local-approval-resolved"),
+        type: "runtime-request.updated",
+        threadId: THREAD_ID,
+        runId: parentRunId,
+        nodeId: localRequestNodeId,
+        driver,
+        providerInstanceId,
+        occurredAt: t6,
+        payload: {
+          id: localRequestId,
+          nodeId: localRequestNodeId,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status: "resolved",
+          responseCapability: { type: "message" },
+          createdAt: t4,
+          resolvedAt: t6,
+        },
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 4);
+      assert.equal(publications[3]?.state?.threadId, THREAD_ID);
+      assert.equal(publications[3]?.state?.phase, "waiting_for_input");
+      assert.equal(publications[3]?.state?.updatedAt, DateTime.formatIso(t5));
+
+      // Resolving the remote question returns to running; a subsequent remote approval alerts again.
+      yield* applyTask({
+        eventId: "event:concurrent:local-subagent-remote-question-resolved",
+        ownerThreadId: localSubagentId,
+        ownerRunId: localSubagentRunId,
+        taskId: NodeId.make("subagent:local-subagent-remote"),
+        remoteEnvId: envB,
+        remoteThreadId: ThreadId.make("thread:local-subagent-remote-peer"),
+        at: t7,
+        availability: "current",
+        sequence: 2,
+        requests: [],
+      });
+      yield* relay.publishThread(localSubagentId);
+      assert.equal(publications.length, 5);
+      assert.equal(publications[4]?.state?.phase, "running");
+
+      yield* applyTask({
+        eventId: "event:concurrent:next-remote-approval",
+        ownerThreadId: THREAD_ID,
+        ownerRunId: parentRunId,
+        taskId: taskB,
+        remoteEnvId: envB,
+        remoteThreadId: remoteThreadB,
+        at: t8,
+        availability: "current",
+        sequence: 3,
+        requests: [{ requestId: "req-next", revision: 3, kind: "command" }],
+      });
+      yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 6);
+      assert.equal(publications[5]?.state?.phase, "waiting_for_approval");
+      assert.equal(publications[5]?.state?.updatedAt, DateTime.formatIso(t8));
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provide(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "publishes a healthy parent's local approval on cold start when an unrelated side chat's persisted payload is unreadable",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const driver = ProviderDriverKind.make("codex");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+      const t0 = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
+      const t1 = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+
+      const createThread = (
+        threadId: ThreadId,
+        lineage: OrchestrationV2ThreadShell["lineage"],
+        runId: RunId,
+        title: string,
+        runStatus: "running" | "completed" = "running",
+      ) =>
+        Effect.gen(function* () {
+          yield* store.apply({
+            id: EventId.make(`event:cold-start-corrupt:create:${threadId}`),
+            type: "thread.created",
+            threadId,
+            occurredAt: t0,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: threadId,
+              projectId: PROJECT_ID,
+              title,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage,
+              forkedFrom: null,
+              createdAt: t0,
+              updatedAt: t0,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:cold-start-corrupt:run:${threadId}`),
+            type: "run.created",
+            threadId,
+            runId,
+            driver,
+            providerInstanceId,
+            occurredAt: t0,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:${threadId}`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: runStatus,
+              requestedAt: t0,
+              startedAt: t0,
+              completedAt: runStatus === "completed" ? t0 : null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+        });
+
+      const approvalRunId = RunId.make("run:cold-start-corrupt:approval");
+      const otherParentId = SECOND_THREAD_ID;
+      const otherParentRunId = RunId.make("run:cold-start-corrupt:other-parent");
+      const corruptSideChatId = ThreadId.make("relay-corrupt-side-chat");
+      const corruptSideChatRunId = RunId.make("run:cold-start-corrupt:side-chat");
+
+      yield* createThread(
+        THREAD_ID,
+        { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+        approvalRunId,
+        "Healthy approval parent",
+      );
+      yield* store.apply({
+        id: EventId.make("event:cold-start-corrupt:local-approval"),
+        type: "runtime-request.updated",
+        threadId: THREAD_ID,
+        runId: approvalRunId,
+        nodeId: NodeId.make("node:cold-start-corrupt:local-approval"),
+        driver,
+        providerInstanceId,
+        occurredAt: t1,
+        payload: {
+          id: RuntimeRequestId.make("req:cold-start-corrupt:local-approval"),
+          nodeId: NodeId.make("node:cold-start-corrupt:local-approval"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: t1,
+          resolvedAt: null,
+        },
+      });
+
+      yield* createThread(
+        otherParentId,
+        { rootThreadId: otherParentId, parentThreadId: null, relationshipToParent: null },
+        otherParentRunId,
+        "Other parent",
+      );
+      yield* createThread(
+        corruptSideChatId,
+        {
+          rootThreadId: otherParentId,
+          parentThreadId: otherParentId,
+          relationshipToParent: null,
+          sideChat: true,
+        },
+        corruptSideChatRunId,
+        "Corrupt side chat",
+        "completed",
+      );
+      yield* store.apply({
+        id: EventId.make("event:cold-start-corrupt:side-chat-remote"),
+        type: "subagent.updated",
+        threadId: corruptSideChatId,
+        runId: corruptSideChatRunId,
+        nodeId: NodeId.make("subagent:cold-start-corrupt:side-chat"),
+        driver,
+        providerInstanceId,
+        occurredAt: t1,
+        payload: {
+          id: NodeId.make("subagent:cold-start-corrupt:side-chat"),
+          threadId: corruptSideChatId,
+          runId: corruptSideChatRunId,
+          parentNodeId: NodeId.make("node:cold-start-corrupt:side-chat"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote task",
+          title: "Remote worker",
+          model: null,
+          completionWake: "always",
+          completionDelivery: { state: "delivered", observedByRunId: null },
+          status: "completed",
+          result: "Done",
+          startedAt: t0,
+          completedAt: t0,
+          updatedAt: t1,
+          remoteChild: {
+            environmentId: EnvironmentId.make("env:corrupt-side-chat"),
+            threadId: ThreadId.make("thread:remote-corrupt-side-chat"),
+            label: "Remote peer",
+            availability: "current",
+            snapshot: {
+              sequence: 1,
+              observedAt: DateTime.formatIso(t1),
+              title: "Remote worker",
+              workState: "result_available",
+              pendingChildren: 0,
+              queuedRuns: 0,
+              recoveryWaiting: false,
+              incomplete: false,
+              executionSettled: false,
+              pendingQuestions: 0,
+              requestCount: 1,
+              requests: [
+                {
+                  environmentId: EnvironmentId.make("env:corrupt-side-chat"),
+                  threadId: ThreadId.make("thread:remote-corrupt-side-chat"),
+                  requestId: RuntimeRequestId.make("req:corrupt-side-chat"),
+                  revision: 1,
+                  kind: "command",
+                  responseType: "live",
+                  firstObservedAt: DateTime.formatIso(t1),
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      // Remove title from the side chat row so decoding that row fails while healthy rows succeed.
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_remove(payload_json, '$.title')
+        WHERE thread_id = ${corruptSideChatId}
+      `;
+
+      // Cold start with no fresh domain events: healthy parents publish on catch-up.
+      const { relay, publications } = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+      });
+      yield* relay.start();
+      yield* TestClock.adjust("1 second");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications
+          .map((publication) => ({
+            threadId: publication.state?.threadId,
+            phase: publication.state?.phase,
+          }))
+          .toSorted((a, b) => (a.threadId ?? "").localeCompare(b.threadId ?? "")),
+        [
+          { threadId: THREAD_ID, phase: "waiting_for_approval" },
+          { threadId: otherParentId, phase: "running" },
+        ],
+      );
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "isolates a corrupt sibling subagent without double transitions and never publishes running when family discovery fails",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const driver = ProviderDriverKind.make("codex");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+      const t0 = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
+      const t1 = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+      const t2 = DateTime.makeUnsafe("2026-09-04T12:02:00.000Z");
+      const t3 = DateTime.makeUnsafe("2026-09-04T12:03:00.000Z");
+
+      const createThread = (
+        threadId: ThreadId,
+        lineage: OrchestrationV2ThreadShell["lineage"],
+        runId: RunId,
+        title: string,
+        runStatus: "running" | "completed" = "running",
+      ) =>
+        Effect.gen(function* () {
+          yield* store.apply({
+            id: EventId.make(`event:family-isolation:create:${threadId}`),
+            type: "thread.created",
+            threadId,
+            occurredAt: t0,
+            payload: {
+              createdBy: lineage.relationshipToParent === "subagent" ? "agent" : "user",
+              creationSource: lineage.relationshipToParent === "subagent" ? "mcp" : "web",
+              id: threadId,
+              projectId: PROJECT_ID,
+              title,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage,
+              forkedFrom: null,
+              createdAt: t0,
+              updatedAt: t0,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:family-isolation:run:${threadId}`),
+            type: "run.created",
+            threadId,
+            runId,
+            driver,
+            providerInstanceId,
+            occurredAt: t0,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:${threadId}`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: runStatus,
+              requestedAt: t0,
+              startedAt: t0,
+              completedAt: runStatus === "completed" ? t0 : null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+        });
+
+      const parentRunId = RunId.make("run:family-isolation:parent");
+      const sideChatId = ThreadId.make("relay-family-side-chat");
+      const sideChatRunId = RunId.make("run:family-isolation:side-chat");
+      const corruptSubagentId = ThreadId.make("relay-family-corrupt-subagent");
+      const corruptSubagentRunId = RunId.make("run:family-isolation:corrupt-subagent");
+      const localWaitParentId = SECOND_THREAD_ID;
+      const localWaitRunId = RunId.make("run:family-isolation:local-wait");
+
+      yield* createThread(
+        THREAD_ID,
+        { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+        parentRunId,
+        "Parent thread",
+      );
+      yield* createThread(
+        sideChatId,
+        {
+          rootThreadId: THREAD_ID,
+          parentThreadId: THREAD_ID,
+          relationshipToParent: null,
+          sideChat: true,
+        },
+        sideChatRunId,
+        "Side chat",
+        "completed",
+      );
+      yield* createThread(
+        corruptSubagentId,
+        { rootThreadId: THREAD_ID, parentThreadId: THREAD_ID, relationshipToParent: "subagent" },
+        corruptSubagentRunId,
+        "Corrupt live subagent",
+      );
+      yield* createThread(
+        localWaitParentId,
+        { rootThreadId: localWaitParentId, parentThreadId: null, relationshipToParent: null },
+        localWaitRunId,
+        "Local wait parent",
+      );
+
+      yield* store.apply({
+        id: EventId.make("event:family-isolation:side-chat-remote"),
+        type: "subagent.updated",
+        threadId: sideChatId,
+        runId: sideChatRunId,
+        nodeId: NodeId.make("subagent:family-isolation:side-chat"),
+        driver,
+        providerInstanceId,
+        occurredAt: t1,
+        payload: {
+          id: NodeId.make("subagent:family-isolation:side-chat"),
+          threadId: sideChatId,
+          runId: sideChatRunId,
+          parentNodeId: NodeId.make("node:family-isolation:side-chat"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote work",
+          title: "Remote worker",
+          model: null,
+          completionWake: "always",
+          completionDelivery: { state: "delivered", observedByRunId: null },
+          status: "completed",
+          result: "Done",
+          startedAt: t0,
+          completedAt: t0,
+          updatedAt: t1,
+          remoteChild: {
+            environmentId: EnvironmentId.make("env:family-isolation"),
+            threadId: ThreadId.make("thread:remote-family-isolation"),
+            label: "Remote peer",
+            availability: "current",
+            snapshot: {
+              sequence: 1,
+              observedAt: DateTime.formatIso(t1),
+              title: "Remote worker",
+              workState: "result_available",
+              pendingChildren: 0,
+              queuedRuns: 0,
+              recoveryWaiting: false,
+              incomplete: false,
+              executionSettled: false,
+              pendingQuestions: 0,
+              requestCount: 1,
+              requests: [
+                {
+                  environmentId: EnvironmentId.make("env:family-isolation"),
+                  threadId: ThreadId.make("thread:remote-family-isolation"),
+                  requestId: RuntimeRequestId.make("req:family-isolation"),
+                  revision: 1,
+                  kind: "command",
+                  responseType: "live",
+                  firstObservedAt: DateTime.formatIso(t1),
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      yield* store.apply({
+        id: EventId.make("event:family-isolation:local-approval"),
+        type: "runtime-request.updated",
+        threadId: localWaitParentId,
+        runId: localWaitRunId,
+        nodeId: NodeId.make("node:family-isolation:local-approval"),
+        driver,
+        providerInstanceId,
+        occurredAt: t1,
+        payload: {
+          id: RuntimeRequestId.make("req:family-isolation:local-approval"),
+          nodeId: NodeId.make("node:family-isolation:local-approval"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: t1,
+          resolvedAt: null,
+        },
+      });
+
+      // Corrupt a different live subagent in the same family as the healthy side chat.
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_remove(payload_json, '$.title')
+        WHERE thread_id = ${corruptSubagentId}
+      `;
+
+      // 1. Restart with an early parent rename, then a side-chat title change: the corrupt
+      // sibling row is skipped, the side chat is discovered, and the parent publishes waiting
+      // once (never running -> waiting).
+      const events1 = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+      const restarted = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        domainEvents: Stream.fromQueue(events1),
+      });
+      yield* restarted.relay.start();
+
+      const parentRename: OrchestrationV2DomainEvent = {
+        id: EventId.make("event:family-isolation:parent-rename"),
+        type: "thread.metadata-updated",
+        threadId: THREAD_ID,
+        occurredAt: t2,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: THREAD_ID,
+          projectId: PROJECT_ID,
+          title: "Renamed parent",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+          forkedFrom: null,
+          createdAt: t0,
+          updatedAt: t2,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      };
+      yield* store.apply(parentRename);
+      yield* Queue.offer(events1, parentRename);
+      yield* Effect.yieldNow;
+      yield* restarted.relay.drain;
+      yield* TestClock.adjust("1 second");
+      yield* restarted.relay.drain;
+      yield* TestClock.adjust("10 seconds");
+      yield* restarted.relay.drain;
+
+      const sideChatRename: OrchestrationV2DomainEvent = {
+        id: EventId.make("event:family-isolation:side-chat-rename"),
+        type: "thread.metadata-updated",
+        threadId: sideChatId,
+        occurredAt: t3,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: sideChatId,
+          projectId: PROJECT_ID,
+          title: "Renamed side chat",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            rootThreadId: THREAD_ID,
+            parentThreadId: THREAD_ID,
+            relationshipToParent: null,
+            sideChat: true,
+          },
+          forkedFrom: null,
+          createdAt: t0,
+          updatedAt: t3,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      };
+      yield* store.apply(sideChatRename);
+      yield* Queue.offer(events1, sideChatRename);
+      yield* Effect.yieldNow;
+      yield* restarted.relay.drain;
+
+      const parentPublications = restarted.publications.filter(
+        (publication) => publication.state?.threadId === THREAD_ID,
+      );
+      assert.deepEqual(
+        parentPublications.map((publication) => publication.state?.phase),
+        ["waiting_for_approval"],
+      );
+      assert.equal(parentPublications[0]?.state?.updatedAt, DateTime.formatIso(t1));
+
+      // 2. When family discovery itself cannot complete, leave the relay's state untouched
+      // (never publish running as a fallback), while a parent with its own local wait still
+      // publishes immediately.
+      const events2 = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+      const failingDiscovery = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: (threadId, snapshotOptions) =>
+          threadId === undefined
+            ? Effect.fail(
+                new ProjectionStore.ProjectionStoreReadError({
+                  threadId: ThreadId.make("thread:shell"),
+                  cause: "persistent discovery failure",
+                }),
+              )
+            : store.getAgentAwarenessSnapshot(threadId, snapshotOptions),
+        domainEvents: Stream.fromQueue(events2),
+      });
+      yield* failingDiscovery.relay.start();
+      yield* Queue.offer(events2, parentRename);
+      yield* Effect.yieldNow;
+      yield* failingDiscovery.relay.drain;
+      yield* TestClock.adjust("1 second");
+      yield* failingDiscovery.relay.drain;
+      yield* TestClock.adjust("2 seconds");
+      yield* failingDiscovery.relay.drain;
+      yield* TestClock.adjust("1 minute");
+      yield* failingDiscovery.relay.drain;
+      assert.deepEqual(failingDiscovery.publications, []);
+
+      yield* failingDiscovery.relay.publishThread(localWaitParentId);
+      assert.deepEqual(
+        failingDiscovery.publications.map((publication) => ({
+          threadId: publication.state?.threadId,
+          phase: publication.state?.phase,
+        })),
+        [{ threadId: localWaitParentId, phase: "waiting_for_approval" }],
+      );
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "ignores malformed remote request array elements in SQL on cold start without blocking healthy parents",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const driver = ProviderDriverKind.make("codex");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+      const t0 = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
+      const t1 = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+
+      const createThread = (
+        threadId: ThreadId,
+        lineage: OrchestrationV2ThreadShell["lineage"],
+        runId: RunId,
+        title: string,
+        runStatus: "running" | "completed" = "running",
+      ) =>
+        Effect.gen(function* () {
+          yield* store.apply({
+            id: EventId.make(`event:malformed-requests:create:${threadId}`),
+            type: "thread.created",
+            threadId,
+            occurredAt: t0,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: threadId,
+              projectId: PROJECT_ID,
+              title,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage,
+              forkedFrom: null,
+              createdAt: t0,
+              updatedAt: t0,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:malformed-requests:run:${threadId}`),
+            type: "run.created",
+            threadId,
+            runId,
+            driver,
+            providerInstanceId,
+            occurredAt: t0,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:${threadId}`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: runStatus,
+              requestedAt: t0,
+              startedAt: t0,
+              completedAt: runStatus === "completed" ? t0 : null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+        });
+
+      const approvalRunId = RunId.make("run:malformed-requests:approval");
+      const otherParentId = SECOND_THREAD_ID;
+      const otherParentRunId = RunId.make("run:malformed-requests:other");
+      const brokenSideChatId = ThreadId.make("relay-broken-requests-side-chat");
+      const brokenSideChatRunId = RunId.make("run:malformed-requests:side-chat");
+      const brokenTaskId = NodeId.make("subagent:malformed-requests:side-chat");
+
+      yield* createThread(
+        THREAD_ID,
+        { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+        approvalRunId,
+        "Healthy approval parent",
+      );
+      yield* store.apply({
+        id: EventId.make("event:malformed-requests:local-approval"),
+        type: "runtime-request.updated",
+        threadId: THREAD_ID,
+        runId: approvalRunId,
+        nodeId: NodeId.make("node:malformed-requests:local-approval"),
+        driver,
+        providerInstanceId,
+        occurredAt: t1,
+        payload: {
+          id: RuntimeRequestId.make("req:malformed-requests:local-approval"),
+          nodeId: NodeId.make("node:malformed-requests:local-approval"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: t1,
+          resolvedAt: null,
+        },
+      });
+
+      yield* createThread(
+        otherParentId,
+        { rootThreadId: otherParentId, parentThreadId: null, relationshipToParent: null },
+        otherParentRunId,
+        "Other parent",
+      );
+      yield* createThread(
+        brokenSideChatId,
+        {
+          rootThreadId: otherParentId,
+          parentThreadId: otherParentId,
+          relationshipToParent: null,
+          sideChat: true,
+        },
+        brokenSideChatRunId,
+        "Broken requests side chat",
+        "completed",
+      );
+      yield* store.apply({
+        id: EventId.make("event:malformed-requests:side-chat-remote"),
+        type: "subagent.updated",
+        threadId: brokenSideChatId,
+        runId: brokenSideChatRunId,
+        nodeId: brokenTaskId,
+        driver,
+        providerInstanceId,
+        occurredAt: t1,
+        payload: {
+          id: brokenTaskId,
+          threadId: brokenSideChatId,
+          runId: brokenSideChatRunId,
+          parentNodeId: NodeId.make("node:malformed-requests:side-chat"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote task",
+          title: "Remote worker",
+          model: null,
+          completionWake: "always",
+          completionDelivery: { state: "delivered", observedByRunId: null },
+          status: "completed",
+          result: "Done",
+          startedAt: t0,
+          completedAt: t0,
+          updatedAt: t1,
+          remoteChild: {
+            environmentId: EnvironmentId.make("env:malformed-requests"),
+            threadId: ThreadId.make("thread:remote-malformed-requests"),
+            label: "Remote peer",
+            availability: "current",
+            snapshot: {
+              sequence: 1,
+              observedAt: DateTime.formatIso(t1),
+              title: "Remote worker",
+              workState: "result_available",
+              pendingChildren: 0,
+              queuedRuns: 0,
+              recoveryWaiting: false,
+              incomplete: false,
+              executionSettled: false,
+              pendingQuestions: 0,
+              requestCount: 1,
+              requests: [
+                {
+                  environmentId: EnvironmentId.make("env:malformed-requests"),
+                  threadId: ThreadId.make("thread:remote-malformed-requests"),
+                  requestId: RuntimeRequestId.make("req:malformed-requests"),
+                  revision: 1,
+                  kind: "command",
+                  responseType: "live",
+                  firstObservedAt: DateTime.formatIso(t1),
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      // Replace snapshot.requests with a non-object JSON element ["broken"].
+      yield* sql`
+        UPDATE orchestration_v2_projection_subagents
+        SET payload_json = json_set(payload_json, '$.remoteChild.snapshot.requests', json('["broken"]'))
+        WHERE subagent_id = ${brokenTaskId}
+      `;
+
+      // Targeted read of the side chat treats the malformed element as absent instead of failing.
+      const targetedSideChat = yield* store.getAgentAwarenessSnapshot(brokenSideChatId);
+      assert.equal(targetedSideChat.threads[0]?.remotePendingRequest, null);
+      assert.deepEqual(targetedSideChat.threads[0]?.remotePendingRequests, []);
+
+      // Cold start with no fresh domain events: healthy parents publish on catch-up.
+      const { relay, publications } = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+      });
+      yield* relay.start();
+      yield* TestClock.adjust("1 second");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications
+          .map((publication) => ({
+            threadId: publication.state?.threadId,
+            phase: publication.state?.phase,
+          }))
+          .toSorted((a, b) => (a.threadId ?? "").localeCompare(b.threadId ?? "")),
+        [
+          { threadId: THREAD_ID, phase: "waiting_for_approval" },
+          { threadId: otherParentId, phase: "running" },
+        ],
+      );
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "drops an unreadable tracked side chat on resolution without blocking the parent's running or local question updates",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const driver = ProviderDriverKind.make("codex");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+      const t0 = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
+      const t1 = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+      const t2 = DateTime.makeUnsafe("2026-09-04T12:02:00.000Z");
+      const t3 = DateTime.makeUnsafe("2026-09-04T12:03:00.000Z");
+
+      const createThread = (
+        threadId: ThreadId,
+        lineage: OrchestrationV2ThreadShell["lineage"],
+        runId: RunId,
+        title: string,
+        runStatus: "running" | "completed" = "running",
+      ) =>
+        Effect.gen(function* () {
+          yield* store.apply({
+            id: EventId.make(`event:unreadable-tracked:create:${threadId}`),
+            type: "thread.created",
+            threadId,
+            occurredAt: t0,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: threadId,
+              projectId: PROJECT_ID,
+              title,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage,
+              forkedFrom: null,
+              createdAt: t0,
+              updatedAt: t0,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:unreadable-tracked:run:${threadId}`),
+            type: "run.created",
+            threadId,
+            runId,
+            driver,
+            providerInstanceId,
+            occurredAt: t0,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:${threadId}`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: runStatus,
+              requestedAt: t0,
+              startedAt: t0,
+              completedAt: runStatus === "completed" ? t0 : null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+        });
+
+      const parentRunId = RunId.make("run:unreadable-tracked:parent");
+      const sideChatId = ThreadId.make("relay-unreadable-tracked-side-chat");
+      const sideChatRunId = RunId.make("run:unreadable-tracked:side-chat");
+      const taskId = NodeId.make("subagent:unreadable-tracked:side-chat");
+      const remoteEnvId = EnvironmentId.make("env:unreadable-tracked");
+      const remoteThreadId = ThreadId.make("thread:remote-unreadable-tracked");
+
+      yield* createThread(
+        THREAD_ID,
+        { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+        parentRunId,
+        "Parent thread",
+      );
+      yield* createThread(
+        sideChatId,
+        {
+          rootThreadId: THREAD_ID,
+          parentThreadId: THREAD_ID,
+          relationshipToParent: null,
+          sideChat: true,
+        },
+        sideChatRunId,
+        "Side chat",
+        "completed",
+      );
+
+      const makeRemoteSubagentEvent = (
+        id: string,
+        sequence: number,
+        at: DateTime.Utc,
+        pending: boolean,
+      ): OrchestrationV2DomainEvent => ({
+        id: EventId.make(id),
+        type: "subagent.updated",
+        threadId: sideChatId,
+        runId: sideChatRunId,
+        nodeId: taskId,
+        driver,
+        providerInstanceId,
+        occurredAt: at,
+        payload: {
+          id: taskId,
+          threadId: sideChatId,
+          runId: sideChatRunId,
+          parentNodeId: NodeId.make("node:unreadable-tracked:side-chat"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote work",
+          title: "Remote worker",
+          model: null,
+          completionWake: "always",
+          completionDelivery: { state: "delivered", observedByRunId: null },
+          status: "completed",
+          result: "Done",
+          startedAt: t0,
+          completedAt: t0,
+          updatedAt: at,
+          remoteChild: {
+            environmentId: remoteEnvId,
+            threadId: remoteThreadId,
+            label: "Remote peer",
+            availability: "current",
+            snapshot: {
+              sequence,
+              observedAt: DateTime.formatIso(at),
+              title: "Remote worker",
+              workState: "result_available",
+              pendingChildren: 0,
+              queuedRuns: 0,
+              recoveryWaiting: false,
+              incomplete: false,
+              executionSettled: false,
+              pendingQuestions: 0,
+              requestCount: pending ? 1 : 0,
+              requests: pending
+                ? [
+                    {
+                      environmentId: remoteEnvId,
+                      threadId: remoteThreadId,
+                      requestId: RuntimeRequestId.make("req:unreadable-tracked"),
+                      revision: 1,
+                      kind: "command",
+                      responseType: "live",
+                      firstObservedAt: DateTime.formatIso(t1),
+                    },
+                  ]
+                : [],
+            },
+          },
+        },
+      });
+
+      const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+      const { relay, publications } = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        domainEvents: Stream.fromQueue(domainEvents),
+      });
+      yield* relay.start();
+
+      // 1. Parent publishes waiting_for_approval for the side chat's remote request.
+      const pendingEvent = makeRemoteSubagentEvent("event:unreadable-tracked:pending", 1, t1, true);
+      yield* store.apply(pendingEvent);
+      yield* Queue.offer(domainEvents, pendingEvent);
+      yield* Effect.yieldNow;
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map((publication) => ({
+          threadId: publication.state?.threadId,
+          phase: publication.state?.phase,
+        })),
+        [{ threadId: THREAD_ID, phase: "waiting_for_approval" }],
+      );
+
+      // 2. The side chat row becomes unreadable, then a real subagent.updated with requests: [] arrives.
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_remove(payload_json, '$.title')
+        WHERE thread_id = ${sideChatId}
+      `;
+      const resolvedEvent = makeRemoteSubagentEvent(
+        "event:unreadable-tracked:resolved",
+        2,
+        t2,
+        false,
+      );
+      yield* store.apply(resolvedEvent);
+      yield* Queue.offer(domainEvents, resolvedEvent);
+      yield* Effect.yieldNow;
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map((publication) => ({
+          threadId: publication.state?.threadId,
+          phase: publication.state?.phase,
+        })),
+        [
+          { threadId: THREAD_ID, phase: "waiting_for_approval" },
+          { threadId: THREAD_ID, phase: "running" },
+        ],
+      );
+
+      // 3. The parent's next local question publishes immediately.
+      const localQuestionEvent: OrchestrationV2DomainEvent = {
+        id: EventId.make("event:unreadable-tracked:local-question"),
+        type: "runtime-request.updated",
+        threadId: THREAD_ID,
+        runId: parentRunId,
+        nodeId: NodeId.make("node:unreadable-tracked:local-question"),
+        driver,
+        providerInstanceId,
+        occurredAt: t3,
+        payload: {
+          id: RuntimeRequestId.make("req:unreadable-tracked:local-question"),
+          nodeId: NodeId.make("node:unreadable-tracked:local-question"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: t3,
+          resolvedAt: null,
+        },
+      };
+      yield* store.apply(localQuestionEvent);
+      yield* Queue.offer(domainEvents, localQuestionEvent);
+      yield* Effect.yieldNow;
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map((publication) => ({
+          threadId: publication.state?.threadId,
+          phase: publication.state?.phase,
+        })),
+        [
+          { threadId: THREAD_ID, phase: "waiting_for_approval" },
+          { threadId: THREAD_ID, phase: "running" },
+          { threadId: THREAD_ID, phase: "waiting_for_input" },
+        ],
+      );
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
+);
+
+describe("isolates corrupt projection rows on a completed remote-only side chat during cold start", () => {
+  it.effect.each([
+    "thread",
+    "run",
+    "subagent",
+    "provider thread",
+    "turn item",
+    "malformed pendingBackgroundTasks element",
+  ] as const)("publishes healthy parents on cold start when %s row is corrupt", (corruptTable) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const driver = ProviderDriverKind.make("codex");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+      const t0 = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
+      const t1 = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+      // Put the clock past the 15-minute completedAfter window so the completed side chat is
+      // outside baseline catch-up and is only reached through remote-only discovery.
+      yield* TestClock.setTime(DateTime.toEpochMillis(t1) + 20 * 60_000);
+
+      const createThread = (
+        threadId: ThreadId,
+        lineage: OrchestrationV2ThreadShell["lineage"],
+        runId: RunId,
+        title: string,
+        runStatus: "running" | "completed" = "running",
+      ) =>
+        Effect.gen(function* () {
+          yield* store.apply({
+            id: EventId.make(`event:corrupt-side-chat:${corruptTable}:create:${threadId}`),
+            type: "thread.created",
+            threadId,
+            occurredAt: t0,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: threadId,
+              projectId: PROJECT_ID,
+              title,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage,
+              forkedFrom: null,
+              createdAt: t0,
+              updatedAt: t0,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:corrupt-side-chat:${corruptTable}:run:${threadId}`),
+            type: "run.created",
+            threadId,
+            runId,
+            driver,
+            providerInstanceId,
+            occurredAt: t0,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:${threadId}`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: runStatus,
+              requestedAt: t0,
+              startedAt: t0,
+              completedAt: runStatus === "completed" ? t0 : null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+        });
+
+      const approvalRunId = RunId.make(`run:corrupt-side-chat:${corruptTable}:approval`);
+      const otherParentId = SECOND_THREAD_ID;
+      const otherParentRunId = RunId.make(`run:corrupt-side-chat:${corruptTable}:other`);
+      const corruptSideChatId = ThreadId.make(`relay-corrupt-side-chat-${corruptTable}`);
+      const corruptSideChatRunId = RunId.make(`run:corrupt-side-chat:${corruptTable}:side-chat`);
+
+      yield* createThread(
+        THREAD_ID,
+        { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+        approvalRunId,
+        "Healthy approval parent",
+      );
+      yield* store.apply({
+        id: EventId.make(`event:corrupt-side-chat:${corruptTable}:local-approval`),
+        type: "runtime-request.updated",
+        threadId: THREAD_ID,
+        runId: approvalRunId,
+        nodeId: NodeId.make(`node:corrupt-side-chat:${corruptTable}:local-approval`),
+        driver,
+        providerInstanceId,
+        occurredAt: t1,
+        payload: {
+          id: RuntimeRequestId.make(`req:corrupt-side-chat:${corruptTable}:local-approval`),
+          nodeId: NodeId.make(`node:corrupt-side-chat:${corruptTable}:local-approval`),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: t1,
+          resolvedAt: null,
+        },
+      });
+
+      yield* createThread(
+        otherParentId,
+        { rootThreadId: otherParentId, parentThreadId: null, relationshipToParent: null },
+        otherParentRunId,
+        "Healthy running parent",
+      );
+      yield* createThread(
+        corruptSideChatId,
+        {
+          rootThreadId: otherParentId,
+          parentThreadId: otherParentId,
+          relationshipToParent: null,
+          sideChat: true,
+        },
+        corruptSideChatRunId,
+        "Side chat",
+        "completed",
+      );
+      yield* store.apply({
+        id: EventId.make(`event:corrupt-side-chat:${corruptTable}:side-chat-remote`),
+        type: "subagent.updated",
+        threadId: corruptSideChatId,
+        runId: corruptSideChatRunId,
+        nodeId: NodeId.make(`subagent:corrupt-side-chat:${corruptTable}:side-chat`),
+        driver,
+        providerInstanceId,
+        occurredAt: t1,
+        payload: {
+          id: NodeId.make(`subagent:corrupt-side-chat:${corruptTable}:side-chat`),
+          threadId: corruptSideChatId,
+          runId: corruptSideChatRunId,
+          parentNodeId: NodeId.make(`node:corrupt-side-chat:${corruptTable}:side-chat`),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote task",
+          title: "Remote worker",
+          model: null,
+          completionWake: "always",
+          completionDelivery: { state: "delivered", observedByRunId: null },
+          status: "completed",
+          result: "Done",
+          startedAt: t0,
+          completedAt: t0,
+          updatedAt: t1,
+          remoteChild: {
+            environmentId: EnvironmentId.make(`env:corrupt-side-chat:${corruptTable}`),
+            threadId: ThreadId.make(`thread:remote-corrupt-side-chat:${corruptTable}`),
+            label: "Remote peer",
+            availability: "current",
+            snapshot: {
+              sequence: 1,
+              observedAt: DateTime.formatIso(t1),
+              title: "Remote worker",
+              workState: "result_available",
+              pendingChildren: 0,
+              queuedRuns: 0,
+              recoveryWaiting: false,
+              incomplete: false,
+              executionSettled: false,
+              pendingQuestions: 0,
+              requestCount: 1,
+              requests: [
+                {
+                  environmentId: EnvironmentId.make(`env:corrupt-side-chat:${corruptTable}`),
+                  threadId: ThreadId.make(`thread:remote-corrupt-side-chat:${corruptTable}`),
+                  requestId: RuntimeRequestId.make(`req:corrupt-side-chat:${corruptTable}`),
+                  revision: 1,
+                  kind: "command",
+                  responseType: "live",
+                  firstObservedAt: DateTime.formatIso(t1),
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      switch (corruptTable) {
+        case "thread":
+          yield* sql`
+              UPDATE orchestration_v2_projection_threads
+              SET payload_json = '{broken'
+              WHERE thread_id = ${corruptSideChatId}
+            `;
+          break;
+        case "run":
+          yield* sql`
+              UPDATE orchestration_v2_projection_runs
+              SET payload_json = '{broken'
+              WHERE run_id = ${corruptSideChatRunId}
+            `;
+          break;
+        case "subagent": {
+          const extraSubagentId = NodeId.make(`subagent:corrupt-side-chat:${corruptTable}:extra`);
+          yield* store.apply({
+            id: EventId.make(`event:corrupt-side-chat:${corruptTable}:extra-subagent`),
+            type: "subagent.updated",
+            threadId: corruptSideChatId,
+            runId: corruptSideChatRunId,
+            nodeId: extraSubagentId,
+            driver,
+            providerInstanceId,
+            occurredAt: t1,
+            payload: {
+              id: extraSubagentId,
+              threadId: corruptSideChatId,
+              runId: corruptSideChatRunId,
+              parentNodeId: NodeId.make(`node:corrupt-side-chat:${corruptTable}:extra`),
+              origin: "app_owned",
+              createdBy: "agent",
+              driver,
+              providerInstanceId,
+              providerThreadId: null,
+              childThreadId: null,
+              nativeTaskRef: null,
+              prompt: "Extra task",
+              title: "Extra worker",
+              model: null,
+              completionWake: "always",
+              completionDelivery: { state: "pending", observedByRunId: null },
+              status: "completed",
+              result: "Working",
+              startedAt: t0,
+              completedAt: t0,
+              updatedAt: t1,
+              remoteChild: {
+                environmentId: EnvironmentId.make(`env:corrupt-side-chat:${corruptTable}:extra`),
+                threadId: ThreadId.make(`thread:remote-corrupt-side-chat:${corruptTable}:extra`),
+                label: "Remote peer 2",
+                availability: "current",
+                snapshot: {
+                  sequence: 1,
+                  observedAt: DateTime.formatIso(t1),
+                  title: "Extra worker",
+                  workState: "working",
+                  pendingChildren: 0,
+                  queuedRuns: 0,
+                  recoveryWaiting: false,
+                  incomplete: false,
+                  executionSettled: false,
+                  pendingQuestions: 0,
+                  requestCount: 0,
+                  requests: [],
+                },
+              },
+            },
+          });
+          yield* sql`
+              UPDATE orchestration_v2_projection_subagents
+              SET payload_json = '{broken'
+              WHERE subagent_id = ${extraSubagentId}
+            `;
+          break;
+        }
+        case "provider thread": {
+          const providerThreadId = ProviderThreadId.make(
+            `provider-thread:corrupt-side-chat:${corruptTable}`,
+          );
+          yield* store.apply({
+            id: EventId.make(`event:corrupt-side-chat:${corruptTable}:provider-thread`),
+            type: "provider-thread.updated",
+            threadId: corruptSideChatId,
+            occurredAt: t0,
+            payload: {
+              id: providerThreadId,
+              appThreadId: corruptSideChatId,
+              driver,
+              providerInstanceId,
+              providerSessionId: null,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              status: "active",
+              firstRunOrdinal: 1,
+              createdAt: t0,
+              updatedAt: t0,
+            },
+          });
+          yield* sql`
+              UPDATE orchestration_v2_projection_provider_threads
+              SET payload_json = '{broken'
+              WHERE provider_thread_id = ${providerThreadId}
+            `;
+          break;
+        }
+        case "turn item": {
+          const itemId = TurnItemId.make(`item:corrupt-side-chat:${corruptTable}`);
+          yield* store.apply({
+            id: EventId.make(`event:corrupt-side-chat:${corruptTable}:turn-item`),
+            type: "turn-item.updated",
+            threadId: corruptSideChatId,
+            runId: corruptSideChatRunId,
+            driver,
+            occurredAt: t0,
+            payload: {
+              id: itemId,
+              threadId: corruptSideChatId,
+              runId: corruptSideChatRunId,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "running",
+              title: "Pending command",
+              startedAt: t0,
+              completedAt: null,
+              updatedAt: t0,
+              type: "command_execution",
+              input: "echo test",
+            },
+          });
+          yield* sql`
+              UPDATE orchestration_v2_projection_turn_items
+              SET payload_json = '{broken'
+              WHERE turn_item_id = ${itemId}
+            `;
+          break;
+        }
+        case "malformed pendingBackgroundTasks element": {
+          const providerThreadId = ProviderThreadId.make(
+            `provider-thread:corrupt-side-chat:${corruptTable}`,
+          );
+          yield* store.apply({
+            id: EventId.make(`event:corrupt-side-chat:${corruptTable}:provider-thread`),
+            type: "provider-thread.updated",
+            threadId: corruptSideChatId,
+            occurredAt: t0,
+            payload: {
+              id: providerThreadId,
+              appThreadId: corruptSideChatId,
+              driver,
+              providerInstanceId,
+              providerSessionId: null,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              status: "active",
+              firstRunOrdinal: 1,
+              createdAt: t0,
+              updatedAt: t0,
+            },
+          });
+          yield* sql`
+              UPDATE orchestration_v2_projection_provider_threads
+              SET payload_json = json_set(payload_json, '$.pendingBackgroundTasks', json('["broken"]'))
+              WHERE provider_thread_id = ${providerThreadId}
+            `;
+          break;
+        }
+      }
+
+      // Confirm the targeted read for the corrupt side chat itself actually fails.
+      const targeted = yield* Effect.exit(store.getAgentAwarenessSnapshot(corruptSideChatId));
+      assert.isTrue(Exit.isFailure(targeted));
+
+      // Cold start with no fresh domain events: both healthy parents publish cleanly on catch-up.
+      const { relay, publications } = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+      });
+      yield* relay.start();
+      yield* TestClock.adjust("1 second");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications
+          .map((publication) => ({
+            threadId: publication.state?.threadId,
+            phase: publication.state?.phase,
+          }))
+          .toSorted((a, b) => (a.threadId ?? "").localeCompare(b.threadId ?? "")),
+        [
+          { threadId: THREAD_ID, phase: "waiting_for_approval" },
+          { threadId: otherParentId, phase: "running" },
+        ],
+      );
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
+  );
+});
+
+describe("publishes a local subagent approval before catch-up when a sibling has a malformed JSON array element", () => {
+  it.effect.each(["pendingBackgroundTasks", "pullRequests"] as const)(
+    "publishes parent waiting_for_approval once and keeps root discovery working with malformed %s",
+    (malformedArray) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const t0 = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
+        const t1 = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+        yield* TestClock.setTime(DateTime.toEpochMillis(t1) + 20 * 60_000);
+
+        const createThread = (
+          threadId: ThreadId,
+          lineage: OrchestrationV2ThreadShell["lineage"],
+          runId: RunId,
+          title: string,
+          runStatus: "running" | "completed" = "running",
+        ) =>
+          Effect.gen(function* () {
+            yield* store.apply({
+              id: EventId.make(`event:sibling-malformed:${malformedArray}:create:${threadId}`),
+              type: "thread.created",
+              threadId,
+              occurredAt: t0,
+              payload: {
+                createdBy: lineage.relationshipToParent === "subagent" ? "agent" : "user",
+                creationSource: lineage.relationshipToParent === "subagent" ? "mcp" : "web",
+                id: threadId,
+                projectId: PROJECT_ID,
+                title,
+                providerInstanceId,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                activeProviderThreadId: null,
+                lineage,
+                forkedFrom: null,
+                createdAt: t0,
+                updatedAt: t0,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make(`event:sibling-malformed:${malformedArray}:run:${threadId}`),
+              type: "run.created",
+              threadId,
+              runId,
+              driver,
+              providerInstanceId,
+              occurredAt: t0,
+              payload: {
+                id: runId,
+                threadId,
+                ordinal: 1,
+                providerInstanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: MessageId.make(`msg:${threadId}`),
+                rootNodeId: null,
+                activeAttemptId: null,
+                status: runStatus,
+                requestedAt: t0,
+                startedAt: t0,
+                completedAt: runStatus === "completed" ? t0 : null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            });
+          });
+
+        const parentRunId = RunId.make(`run:sibling-malformed:${malformedArray}:parent`);
+        const healthySubagentId = ThreadId.make(`relay-healthy-subagent-${malformedArray}`);
+        const healthySubagentRunId = RunId.make(`run:sibling-malformed:${malformedArray}:subagent`);
+        const corruptSiblingId = ThreadId.make(`relay-corrupt-sibling-${malformedArray}`);
+        const corruptSiblingRunId = RunId.make(`run:sibling-malformed:${malformedArray}:sibling`);
+
+        yield* createThread(
+          THREAD_ID,
+          { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+          parentRunId,
+          "Parent thread",
+        );
+        yield* createThread(
+          healthySubagentId,
+          { rootThreadId: THREAD_ID, parentThreadId: THREAD_ID, relationshipToParent: "subagent" },
+          healthySubagentRunId,
+          "Healthy subagent",
+        );
+
+        if (malformedArray === "pendingBackgroundTasks") {
+          yield* createThread(
+            corruptSiblingId,
+            {
+              rootThreadId: THREAD_ID,
+              parentThreadId: THREAD_ID,
+              relationshipToParent: null,
+              sideChat: true,
+            },
+            corruptSiblingRunId,
+            "Sibling side chat",
+            "completed",
+          );
+          const providerThreadId = ProviderThreadId.make(
+            `provider-thread:sibling-malformed:${malformedArray}`,
+          );
+          yield* store.apply({
+            id: EventId.make(`event:sibling-malformed:${malformedArray}:provider-thread`),
+            type: "provider-thread.updated",
+            threadId: corruptSiblingId,
+            occurredAt: t0,
+            payload: {
+              id: providerThreadId,
+              appThreadId: corruptSiblingId,
+              driver,
+              providerInstanceId,
+              providerSessionId: null,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              status: "active",
+              firstRunOrdinal: 1,
+              createdAt: t0,
+              updatedAt: t0,
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_provider_threads
+            SET payload_json = json_set(payload_json, '$.pendingBackgroundTasks', json('["broken"]'))
+            WHERE provider_thread_id = ${providerThreadId}
+          `;
+        } else {
+          yield* createThread(
+            corruptSiblingId,
+            {
+              rootThreadId: THREAD_ID,
+              parentThreadId: THREAD_ID,
+              relationshipToParent: "subagent",
+            },
+            corruptSiblingRunId,
+            "Completed sibling subagent",
+            "completed",
+          );
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_set(payload_json, '$.pullRequests', json('["broken"]'))
+            WHERE thread_id = ${corruptSiblingId}
+          `;
+        }
+
+        const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const { relay, publications } = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromQueue(domainEvents),
+        });
+        yield* relay.start();
+
+        // Local subagent requests approval before the 1-second startup catch-up fires.
+        const subagentApproval: OrchestrationV2DomainEvent = {
+          id: EventId.make(`event:sibling-malformed:${malformedArray}:approval`),
+          type: "runtime-request.updated",
+          threadId: healthySubagentId,
+          runId: healthySubagentRunId,
+          nodeId: NodeId.make(`node:sibling-malformed:${malformedArray}:approval`),
+          driver,
+          providerInstanceId,
+          occurredAt: t1,
+          payload: {
+            id: RuntimeRequestId.make(`req:sibling-malformed:${malformedArray}:approval`),
+            nodeId: NodeId.make(`node:sibling-malformed:${malformedArray}:approval`),
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: t1,
+            resolvedAt: null,
+          },
+        };
+        yield* store.apply(subagentApproval);
+        yield* Queue.offer(domainEvents, subagentApproval);
+        yield* Effect.yieldNow;
+        yield* relay.drain;
+
+        assert.deepEqual(
+          publications.map((publication) => ({
+            threadId: publication.state?.threadId,
+            phase: publication.state?.phase,
+          })),
+          [{ threadId: THREAD_ID, phase: "waiting_for_approval" }],
+        );
+
+        // Root discovery itself also isolates the malformed sibling and returns the healthy child.
+        const rootDiscovery = yield* store.getAgentAwarenessSnapshot(undefined, {
+          rootThreadId: THREAD_ID,
+        });
+        assert.deepEqual(
+          rootDiscovery.threads.map((thread) => thread.id),
+          [healthySubagentId],
+        );
+
+        // Startup catch-up completes cleanly without duplicating or dropping the parent approval.
+        yield* TestClock.adjust("1 second");
+        yield* relay.drain;
+        assert.deepEqual(
+          publications.map((publication) => ({
+            threadId: publication.state?.threadId,
+            phase: publication.state?.phase,
+          })),
+          [{ threadId: THREAD_ID, phase: "waiting_for_approval" }],
+        );
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+});
+
+it.effect(
+  "drops remote requests with missing ids or unknown kinds so they never create a phantom wait that suppresses a real local approval",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const driver = ProviderDriverKind.make("codex");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+      const t0 = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
+      const t1 = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+      const t2 = DateTime.makeUnsafe("2026-09-04T12:02:00.000Z");
+      const parentRunId = RunId.make("run:invalid-remote-request:parent");
+      const taskId = NodeId.make("subagent:invalid-remote-request:task");
+
+      yield* store.apply({
+        id: EventId.make("event:invalid-remote-request:create"),
+        type: "thread.created",
+        threadId: THREAD_ID,
+        occurredAt: t0,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: THREAD_ID,
+          projectId: PROJECT_ID,
+          title: "Parent thread",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+          forkedFrom: null,
+          createdAt: t0,
+          updatedAt: t0,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+      yield* store.apply({
+        id: EventId.make("event:invalid-remote-request:run"),
+        type: "run.created",
+        threadId: THREAD_ID,
+        runId: parentRunId,
+        driver,
+        providerInstanceId,
+        occurredAt: t0,
+        payload: {
+          id: parentRunId,
+          threadId: THREAD_ID,
+          ordinal: 1,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("msg:invalid-remote-request"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "running",
+          requestedAt: t0,
+          startedAt: t0,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+      yield* store.apply({
+        id: EventId.make("event:invalid-remote-request:subagent"),
+        type: "subagent.updated",
+        threadId: THREAD_ID,
+        runId: parentRunId,
+        nodeId: taskId,
+        driver,
+        providerInstanceId,
+        occurredAt: t1,
+        payload: {
+          id: taskId,
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          parentNodeId: NodeId.make("node:invalid-remote-request:task"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote task",
+          title: "Remote worker",
+          model: null,
+          completionWake: "always",
+          completionDelivery: { state: "delivered", observedByRunId: null },
+          status: "completed",
+          result: "Done",
+          startedAt: t0,
+          completedAt: t0,
+          updatedAt: t1,
+          remoteChild: {
+            environmentId: EnvironmentId.make("env:invalid-remote-request"),
+            threadId: ThreadId.make("thread:remote-invalid-remote-request"),
+            label: "Remote peer",
+            availability: "current",
+            snapshot: {
+              sequence: 1,
+              observedAt: DateTime.formatIso(t1),
+              title: "Remote worker",
+              workState: "result_available",
+              pendingChildren: 0,
+              queuedRuns: 0,
+              recoveryWaiting: false,
+              incomplete: false,
+              executionSettled: false,
+              pendingQuestions: 0,
+              requestCount: 1,
+              requests: [
+                {
+                  environmentId: EnvironmentId.make("env:invalid-remote-request"),
+                  threadId: ThreadId.make("thread:remote-invalid-remote-request"),
+                  requestId: RuntimeRequestId.make("req:placeholder"),
+                  revision: 1,
+                  kind: "command",
+                  responseType: "live",
+                  firstObservedAt: DateTime.formatIso(t1),
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      // Replace snapshot.requests with two invalid entries: missing/null ids and an unknown kind.
+      yield* sql`
+        UPDATE orchestration_v2_projection_subagents
+        SET payload_json = json_set(
+          payload_json,
+          '$.remoteChild.snapshot.requests',
+          json('[
+            {"environmentId":null,"threadId":null,"requestId":null,"revision":1,"kind":"command","responseType":"live"},
+            {"environmentId":"env:invalid-remote-request","threadId":"thread:remote-invalid-remote-request","requestId":"req:unknown","revision":1,"kind":"unknown_kind","responseType":"live"}
+          ]')
+        )
+        WHERE subagent_id = ${taskId}
+      `;
+
+      const targeted = yield* store.getAgentAwarenessSnapshot(THREAD_ID);
+      assert.equal(targeted.threads[0]?.remotePendingRequest, null);
+      assert.deepEqual(targeted.threads[0]?.remotePendingRequests, []);
+
+      const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+      const { relay, publications } = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        domainEvents: Stream.fromQueue(domainEvents),
+      });
+      yield* relay.start();
+      yield* TestClock.adjust("1 second");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        ["running"],
+      );
+
+      // A genuine local approval still transitions the parent to waiting_for_approval.
+      const localApproval: OrchestrationV2DomainEvent = {
+        id: EventId.make("event:invalid-remote-request:local-approval"),
+        type: "runtime-request.updated",
+        threadId: THREAD_ID,
+        runId: parentRunId,
+        nodeId: NodeId.make("node:invalid-remote-request:local-approval"),
+        driver,
+        providerInstanceId,
+        occurredAt: t2,
+        payload: {
+          id: RuntimeRequestId.make("req:invalid-remote-request:local-approval"),
+          nodeId: NodeId.make("node:invalid-remote-request:local-approval"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: t2,
+          resolvedAt: null,
+        },
+      };
+      yield* store.apply(localApproval);
+      yield* Queue.offer(domainEvents, localApproval);
+      yield* Effect.yieldNow;
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        ["running", "waiting_for_approval"],
+      );
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "isolates a sibling remote task with numeric observedAt and null requestId so a valid remote approval never drops or re-alerts",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const driver = ProviderDriverKind.make("codex");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+      const t0 = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
+      const t1 = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+      const t2 = DateTime.makeUnsafe("2026-09-04T12:02:00.000Z");
+      const t3 = DateTime.makeUnsafe("2026-09-04T12:03:00.000Z");
+      const parentRunId = RunId.make("run:per-entry-remote:parent");
+      const taskAId = NodeId.make("subagent:per-entry-remote:a");
+      const taskBId = NodeId.make("subagent:per-entry-remote:b");
+
+      yield* store.apply({
+        id: EventId.make("event:per-entry-remote:create"),
+        type: "thread.created",
+        threadId: THREAD_ID,
+        occurredAt: t0,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: THREAD_ID,
+          projectId: PROJECT_ID,
+          title: "Parent thread",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+          forkedFrom: null,
+          createdAt: t0,
+          updatedAt: t0,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+      yield* store.apply({
+        id: EventId.make("event:per-entry-remote:run"),
+        type: "run.created",
+        threadId: THREAD_ID,
+        runId: parentRunId,
+        driver,
+        providerInstanceId,
+        occurredAt: t0,
+        payload: {
+          id: parentRunId,
+          threadId: THREAD_ID,
+          ordinal: 1,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("msg:per-entry-remote"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "running",
+          requestedAt: t0,
+          startedAt: t0,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+
+      const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+      const { relay, publications } = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        domainEvents: Stream.fromQueue(domainEvents),
+      });
+      yield* relay.start();
+      yield* TestClock.adjust("1 second");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        ["running"],
+      );
+
+      // 1. Task A raises a valid live command approval.
+      const taskAEvent: OrchestrationV2DomainEvent = {
+        id: EventId.make("event:per-entry-remote:task-a"),
+        type: "subagent.updated",
+        threadId: THREAD_ID,
+        runId: parentRunId,
+        nodeId: taskAId,
+        driver,
+        providerInstanceId,
+        occurredAt: t1,
+        payload: {
+          id: taskAId,
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          parentNodeId: NodeId.make("node:per-entry-remote:a"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote task A",
+          title: "Remote worker A",
+          model: null,
+          completionWake: "always",
+          completionDelivery: { state: "delivered", observedByRunId: null },
+          status: "completed",
+          result: "Done A",
+          startedAt: t0,
+          completedAt: t0,
+          updatedAt: t1,
+          remoteChild: {
+            environmentId: EnvironmentId.make("env:per-entry-remote:a"),
+            threadId: ThreadId.make("thread:remote-per-entry:a"),
+            label: "Remote peer A",
+            availability: "current",
+            snapshot: {
+              sequence: 1,
+              observedAt: DateTime.formatIso(t1),
+              title: "Remote worker A",
+              workState: "result_available",
+              pendingChildren: 0,
+              queuedRuns: 0,
+              recoveryWaiting: false,
+              incomplete: false,
+              executionSettled: false,
+              pendingQuestions: 0,
+              requestCount: 1,
+              requests: [
+                {
+                  environmentId: EnvironmentId.make("env:per-entry-remote:a"),
+                  threadId: ThreadId.make("thread:remote-per-entry:a"),
+                  requestId: RuntimeRequestId.make("req:per-entry-remote:a"),
+                  revision: 1,
+                  kind: "command",
+                  responseType: "live",
+                  firstObservedAt: DateTime.formatIso(t1),
+                },
+              ],
+            },
+          },
+        },
+      };
+      yield* store.apply(taskAEvent);
+      yield* Queue.offer(domainEvents, taskAEvent);
+      yield* Effect.yieldNow;
+      yield* relay.drain;
+      assert.equal((yield* store.getThreadShell(THREAD_ID))?.remotePendingRequest, "approval");
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        ["running", "waiting_for_approval"],
+      );
+
+      // 2. While A stays pending, task B arrives with numeric observedAt (17) and null requestId.
+      const taskBAppearEvent: OrchestrationV2DomainEvent = {
+        id: EventId.make("event:per-entry-remote:task-b-appear"),
+        type: "subagent.updated",
+        threadId: THREAD_ID,
+        runId: parentRunId,
+        nodeId: taskBId,
+        driver,
+        providerInstanceId,
+        occurredAt: t2,
+        payload: {
+          id: taskBId,
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          parentNodeId: NodeId.make("node:per-entry-remote:b"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote task B",
+          title: "Remote worker B",
+          model: null,
+          completionWake: "always",
+          completionDelivery: { state: "delivered", observedByRunId: null },
+          status: "completed",
+          result: "Done B",
+          startedAt: t0,
+          completedAt: t0,
+          updatedAt: t2,
+          remoteChild: {
+            environmentId: EnvironmentId.make("env:per-entry-remote:b"),
+            threadId: ThreadId.make("thread:remote-per-entry:b"),
+            label: "Remote peer B",
+            availability: "current",
+            snapshot: {
+              sequence: 1,
+              observedAt: DateTime.formatIso(t2),
+              title: "Remote worker B",
+              workState: "result_available",
+              pendingChildren: 0,
+              queuedRuns: 0,
+              recoveryWaiting: false,
+              incomplete: false,
+              executionSettled: false,
+              pendingQuestions: 0,
+              requestCount: 1,
+              requests: [
+                {
+                  environmentId: EnvironmentId.make("env:per-entry-remote:b"),
+                  threadId: ThreadId.make("thread:remote-per-entry:b"),
+                  requestId: RuntimeRequestId.make("req:placeholder-b"),
+                  revision: 1,
+                  kind: "command",
+                  responseType: "live",
+                },
+              ],
+            },
+          },
+        },
+      };
+      yield* store.apply(taskBAppearEvent);
+      yield* sql`
+        UPDATE orchestration_v2_projection_subagents
+        SET payload_json = json_set(
+          payload_json,
+          '$.remoteChild.snapshot.observedAt', 17,
+          '$.remoteChild.snapshot.requests', json('[{"environmentId":"env:per-entry-remote:b","threadId":"thread:remote-per-entry:b","requestId":null,"revision":1,"kind":"command","responseType":"live"}]')
+        )
+        WHERE subagent_id = ${taskBId}
+      `;
+      yield* Queue.offer(domainEvents, taskBAppearEvent);
+      yield* Effect.yieldNow;
+      yield* relay.drain;
+
+      assert.equal((yield* store.getThreadShell(THREAD_ID))?.remotePendingRequest, "approval");
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        ["running", "waiting_for_approval"],
+      );
+
+      // 3. Task B clears: A's wait was never dropped, so no second running->waiting transition occurs.
+      yield* sql`
+        UPDATE orchestration_v2_projection_subagents
+        SET payload_json = json_set(
+          payload_json,
+          '$.remoteChild.snapshot.sequence', 2,
+          '$.remoteChild.snapshot.observedAt', ${DateTime.formatIso(t3)},
+          '$.remoteChild.snapshot.requestCount', 0,
+          '$.remoteChild.snapshot.requests', json('[]')
+        )
+        WHERE subagent_id = ${taskBId}
+      `;
+      const taskBClearEvent: OrchestrationV2DomainEvent = {
+        ...taskBAppearEvent,
+        id: EventId.make("event:per-entry-remote:task-b-clear"),
+        occurredAt: t3,
+        payload: {
+          ...taskBAppearEvent.payload,
+          updatedAt: t3,
+          remoteChild: {
+            ...taskBAppearEvent.payload.remoteChild!,
+            snapshot: {
+              ...taskBAppearEvent.payload.remoteChild!.snapshot!,
+              sequence: 2,
+              observedAt: DateTime.formatIso(t3),
+              requestCount: 0,
+              requests: [],
+            },
+          },
+        },
+      };
+      yield* store.apply(taskBClearEvent);
+      yield* Queue.offer(domainEvents, taskBClearEvent);
+      yield* Effect.yieldNow;
+      yield* relay.drain;
+
+      assert.equal((yield* store.getThreadShell(THREAD_ID))?.remotePendingRequest, "approval");
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        ["running", "waiting_for_approval"],
+      );
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "keeps a well-formed live remote approval without re-alerting when snapshot observedAt or optional request metadata turns invalid and recovers",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const driver = ProviderDriverKind.make("codex");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+      const t0 = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
+      const t1 = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+      const parentRunId = RunId.make("run:metadata-fallback:parent");
+      const taskId = NodeId.make("subagent:metadata-fallback:task");
+
+      yield* store.apply({
+        id: EventId.make("event:metadata-fallback:create"),
+        type: "thread.created",
+        threadId: THREAD_ID,
+        occurredAt: t0,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: THREAD_ID,
+          projectId: PROJECT_ID,
+          title: "Parent thread",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+          forkedFrom: null,
+          createdAt: t0,
+          updatedAt: t0,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+      yield* store.apply({
+        id: EventId.make("event:metadata-fallback:run"),
+        type: "run.created",
+        threadId: THREAD_ID,
+        runId: parentRunId,
+        driver,
+        providerInstanceId,
+        occurredAt: t0,
+        payload: {
+          id: parentRunId,
+          threadId: THREAD_ID,
+          ordinal: 1,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("msg:metadata-fallback"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "running",
+          requestedAt: t0,
+          startedAt: t0,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+
+      const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+      const { relay, publications } = yield* makeTestRelay({
+        getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        domainEvents: Stream.fromQueue(domainEvents),
+      });
+      yield* relay.start();
+      yield* TestClock.adjust("1 second");
+      yield* relay.drain;
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        ["running"],
+      );
+
+      // 1. Valid live command with no firstObservedAt and valid ISO snapshot observedAt.
+      const taskEvent: OrchestrationV2DomainEvent = {
+        id: EventId.make("event:metadata-fallback:task-1"),
+        type: "subagent.updated",
+        threadId: THREAD_ID,
+        runId: parentRunId,
+        nodeId: taskId,
+        driver,
+        providerInstanceId,
+        occurredAt: t1,
+        payload: {
+          id: taskId,
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          parentNodeId: NodeId.make("node:metadata-fallback:task"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote task",
+          title: "Remote worker",
+          model: null,
+          completionWake: "always",
+          completionDelivery: { state: "delivered", observedByRunId: null },
+          status: "completed",
+          result: "Done",
+          startedAt: t0,
+          completedAt: t0,
+          updatedAt: t1,
+          remoteChild: {
+            environmentId: EnvironmentId.make("env:metadata-fallback"),
+            threadId: ThreadId.make("thread:remote-metadata-fallback"),
+            label: "Remote peer",
+            availability: "current",
+            snapshot: {
+              sequence: 1,
+              observedAt: DateTime.formatIso(t1),
+              title: "Remote worker",
+              workState: "result_available",
+              pendingChildren: 0,
+              queuedRuns: 0,
+              recoveryWaiting: false,
+              incomplete: false,
+              executionSettled: false,
+              pendingQuestions: 0,
+              requestCount: 1,
+              requests: [
+                {
+                  environmentId: EnvironmentId.make("env:metadata-fallback"),
+                  threadId: ThreadId.make("thread:remote-metadata-fallback"),
+                  requestId: RuntimeRequestId.make("req:metadata-fallback"),
+                  revision: 1,
+                  kind: "command",
+                  responseType: "live",
+                },
+              ],
+            },
+          },
+        },
+      };
+      yield* store.apply(taskEvent);
+      yield* Queue.offer(domainEvents, taskEvent);
+      yield* Effect.yieldNow;
+      yield* relay.drain;
+      assert.equal((yield* store.getThreadShell(THREAD_ID))?.remotePendingRequest, "approval");
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        ["running", "waiting_for_approval"],
+      );
+
+      // 2. Snapshot observedAt becomes 17 (numeric): falls back to task.updated_at (t1), keeping approval.
+      yield* sql`
+        UPDATE orchestration_v2_projection_subagents
+        SET payload_json = json_set(payload_json, '$.remoteChild.snapshot.observedAt', 17)
+        WHERE subagent_id = ${taskId}
+      `;
+      yield* Queue.offer(domainEvents, {
+        ...taskEvent,
+        id: EventId.make("event:metadata-fallback:task-2"),
+      });
+      yield* Effect.yieldNow;
+      yield* relay.drain;
+      assert.equal((yield* store.getThreadShell(THREAD_ID))?.remotePendingRequest, "approval");
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        ["running", "waiting_for_approval"],
+      );
+
+      // 3. Snapshot observedAt returns to the same ISO: still approval, no second running->waiting transition.
+      yield* sql`
+        UPDATE orchestration_v2_projection_subagents
+        SET payload_json = json_set(payload_json, '$.remoteChild.snapshot.observedAt', ${DateTime.formatIso(t1)})
+        WHERE subagent_id = ${taskId}
+      `;
+      yield* Queue.offer(domainEvents, {
+        ...taskEvent,
+        id: EventId.make("event:metadata-fallback:task-3"),
+      });
+      yield* Effect.yieldNow;
+      yield* relay.drain;
+      assert.equal((yield* store.getThreadShell(THREAD_ID))?.remotePendingRequest, "approval");
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        ["running", "waiting_for_approval"],
+      );
+
+      // 4. Malformed optional request metadata (firstObservedAt, detail, route, revision) also falls back without dropping approval.
+      yield* sql`
+        UPDATE orchestration_v2_projection_subagents
+        SET payload_json = json_set(
+          payload_json,
+          '$.remoteChild.snapshot.observedAt', 'not-a-date',
+          '$.remoteChild.snapshot.requests', json('[{"environmentId":"env:metadata-fallback","threadId":"thread:remote-metadata-fallback","requestId":"req:metadata-fallback","revision":null,"kind":"command","responseType":"live","detail":123,"route":"broken","firstObservedAt":17}]')
+        )
+        WHERE subagent_id = ${taskId}
+      `;
+      yield* Queue.offer(domainEvents, {
+        ...taskEvent,
+        id: EventId.make("event:metadata-fallback:task-4"),
+      });
+      yield* Effect.yieldNow;
+      yield* relay.drain;
+      assert.equal((yield* store.getThreadShell(THREAD_ID))?.remotePendingRequest, "approval");
+      assert.deepEqual(
+        publications.map((publication) => publication.state?.phase),
+        ["running", "waiting_for_approval"],
+      );
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
+    ),
 );

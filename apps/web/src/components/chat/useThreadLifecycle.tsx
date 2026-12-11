@@ -95,7 +95,9 @@ import { Atom } from "effect/reactivity";
 import { environmentThreadDetails } from "../../state/threads";
 import { type SideThreadOpenIntent, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
 import { openSideThread, resolveThreadOpenRoute } from "../../lib/sideChatPane";
-import { remoteInputBannerItem, remoteInputTask } from "./ThreadActivityBanners";
+import { remoteInputBannerItem } from "./ThreadActivityBanners";
+import { selectPrimaryPendingRemoteTask } from "@t3tools/client-runtime/state/remote-tasks";
+import { remoteTasks } from "../../state/remoteTasks";
 import type { useLocalDispatchState } from "./useLocalDispatchState";
 const RELATED_THREAD_SHELL_WAIT_MS = 1_000;
 
@@ -556,7 +558,16 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   const parentAwaitingUser = Boolean(
     activePendingApproval || activePendingUserInput || activeThreadShell?.hasPendingUserInput,
   );
-  const pendingRemoteInputTask = remoteInputTask(input.serverSubagents);
+  const pendingRemoteSelectionAtom = Atom.make((get) =>
+    selectPrimaryPendingRemoteTask(
+      activeThreadRef?.environmentId ?? null,
+      input.serverSubagents,
+      (key) => get(remoteTasks.reachability(key)),
+    ),
+  );
+  const { task: pendingRemoteInputTask, unreachable: pendingRemoteInputUnreachable } = useAtomValue(
+    pendingRemoteSelectionAtom,
+  );
   const remoteInputOpen = useSubagentOpen(
     activeThreadRef,
     pendingRemoteInputTask,
@@ -576,6 +587,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       ? remoteInputBannerItem({
           task: pendingRemoteInputTask,
           parentAwaitingUser,
+          unreachable: pendingRemoteInputUnreachable,
           viewer: remoteInputOpen.viewer,
           onOpen: remoteInputOpen.open,
         })

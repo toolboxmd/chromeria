@@ -5,6 +5,7 @@ import type {
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { selectPendingRemoteTasks } from "./remoteTasks.ts";
 import { sameData } from "./sameData.ts";
 
 import {
@@ -517,19 +518,7 @@ export function createEnvironmentThreadDetailAtoms<E>(
       const tasks = Option.getOrNull(get(threadStateValueAtomFamily(key)).data)?.subagents;
       if (tasks !== previous) {
         previous = tasks;
-        value =
-          tasks?.filter(
-            (task) =>
-              task.remoteChild?.availability === "current" &&
-              task.remoteChild.stop === undefined &&
-              task.completionDelivery?.state !== "disposed" &&
-              task.remoteChild.snapshot?.requests.some(
-                (request) =>
-                  request.responseType === "live" &&
-                  request.kind !== "auth_refresh" &&
-                  request.kind !== "dynamic_tool_call",
-              ),
-          ) ?? [];
+        value = selectPendingRemoteTasks(tasks);
       }
       return value;
     }).pipe(Atom.setIdleTTL(0));

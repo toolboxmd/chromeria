@@ -1,9 +1,14 @@
+import {
+  EMPTY_REMOTE_TASK_REACHABILITY_ATOM,
+  remoteTaskReachabilityKey,
+  resolveRemoteTaskUnreachable,
+} from "@t3tools/client-runtime/state/remote-tasks";
 import { RemotePendingRequest } from "./RemotePendingRequest";
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { useAtom, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, OrchestrationV2Subagent, PeerTaskResource } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { T, useGT, Var } from "gt-react-native";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ScrollView, View } from "react-native";
 import * as Crypto from "expo-crypto";
 import { Sheet } from "../../components/ui/Sheet";
@@ -22,6 +27,7 @@ export function RemoteTaskViewer(props: {
   const [showDetails, setShowDetails] = useState(false);
   const [resource, setResource] = useState<PeerTaskResource | undefined>(undefined);
   const [textOffset, setTextOffset] = useState(0);
+  const [refreshSignal, setRefreshSignal] = useState(0);
   const query = remoteTasks.view({
     environmentId: props.environmentId,
     input: {
@@ -34,16 +40,79 @@ export function RemoteTaskViewer(props: {
   });
   const result = useAtomValue(query);
   const refresh = useAtomRefresh(query);
+  const hasSharedReachability = remoteTasks.reachability !== undefined;
+  const reachabilityAtom =
+    remoteTasks.reachability?.(remoteTaskReachabilityKey(props.environmentId, props.task)) ??
+    EMPTY_REMOTE_TASK_REACHABILITY_ATOM;
+  const [liveReachability, setLiveReachability] = useAtom(reachabilityAtom);
   const stop = useAtomCommand(remoteTasks.stop);
   const mayStop = useAtomValue(remoteTasks.stop.permissionAtom(props.environmentId));
   const observedSequence = props.task.remoteChild?.snapshot?.sequence;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Refresh the remote RPC read when its persisted observation sequence advances.
+  const availability = props.task.remoteChild?.availability;
+  const previousSequenceRef = useRef(observedSequence);
+  const previousAvailabilityRef = useRef(availability);
+  const invalidatedResultRef = useRef<typeof result | null>(null);
+  const lastReportedResultRef = useRef<typeof result | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Refresh the remote RPC read when persisted observation sequence or availability changes.
   useEffect(() => {
-    if (observedSequence !== undefined) refresh();
-  }, [observedSequence, refresh]);
+    const availabilityChanged = previousAvailabilityRef.current !== availability;
+    const sequenceChanged = previousSequenceRef.current !== observedSequence;
+    previousAvailabilityRef.current = availability;
+    previousSequenceRef.current = observedSequence;
+    if (availabilityChanged) {
+      invalidatedResultRef.current = result;
+      lastReportedResultRef.current = null;
+      refresh();
+      return;
+    }
+    if (sequenceChanged && observedSequence !== undefined) refresh();
+  }, [observedSequence, availability, refresh, result]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Publish settled view reachability so pill, viewer header, and request cards agree.
+  useEffect(() => {
+    if (!hasSharedReachability) return;
+    if (result.waiting || result === invalidatedResultRef.current) return;
+    if (result === lastReportedResultRef.current) return;
+    if (AsyncResult.isSuccess(result)) {
+      invalidatedResultRef.current = null;
+      lastReportedResultRef.current = result;
+      if (
+        liveReachability !== null &&
+        liveReachability.availability === availability &&
+        liveReachability.reachable === true
+      ) {
+        return;
+      }
+      setLiveReachability({ availability, reachable: true });
+    } else if (AsyncResult.isFailure(result)) {
+      invalidatedResultRef.current = null;
+      lastReportedResultRef.current = result;
+      if (
+        liveReachability !== null &&
+        liveReachability.availability === availability &&
+        liveReachability.reachable === false
+      ) {
+        return;
+      }
+      setLiveReachability({ availability, reachable: false });
+    }
+  }, [availability, hasSharedReachability, liveReachability, result, setLiveReachability]);
   const view = AsyncResult.isSuccess(result) ? result.value : null;
   const destinationLabel = props.task.remoteChild?.label ?? gt`Remote environment`;
   const viaDestination = gt`via ${{ label: destinationLabel }}`;
+  const unreachable = resolveRemoteTaskUnreachable(props.task, liveReachability);
+  const availabilityLabel =
+    availability === "unsupported"
+      ? gt({ context: "remote availability" })`unsupported`
+      : availability === "lost"
+        ? gt({ context: "remote availability" })`lost`
+        : !unreachable
+          ? gt({ context: "remote availability" })`current`
+          : gt({ context: "remote availability" })`unreachable`;
+  const displayedRequests = (
+    view?.snapshot.requests ??
+    props.task.remoteChild?.snapshot?.requests ??
+    []
+  ).filter((request) => request.kind !== "auth_refresh" && request.kind !== "dynamic_tool_call");
   return (
     <Sheet
       title={view?.snapshot.title ?? props.task.title ?? gt`Remote delegated task`}
@@ -54,9 +123,12 @@ export function RemoteTaskViewer(props: {
         contentContainerClassName="gap-4 px-5 pb-6"
       >
         <Text>
-          {resource ? viaDestination : destinationLabel} ·{" "}
-          {props.task.remoteChild?.availability ?? gt({ context: "remote availability" })`stale`} ·{" "}
-          {view?.snapshot.workState.replaceAll("_", " ") ?? gt`Loading`}
+          {resource ? viaDestination : destinationLabel} · {availabilityLabel}
+          {view?.snapshot.workState
+            ? ` · ${view.snapshot.workState.replaceAll("_", " ")}`
+            : unreachable
+              ? ""
+              : ` · ${gt`Loading`}`}
         </Text>
         {props.task.remoteChild?.stop ? (
           <Text>
@@ -65,34 +137,29 @@ export function RemoteTaskViewer(props: {
             </T>
           </Text>
         ) : null}
-        {AsyncResult.isFailure(result) ? (
+        {AsyncResult.isFailure(result) && unreachable ? (
           <Text accessibilityRole="alert" className="text-danger">
             <T>Remote work is unavailable. The last observation may be stale. Refresh to retry.</T>
           </Text>
         ) : null}
-        {view ? (
-          <>
-            {view.snapshot.requests
-              .filter(
-                (request) =>
-                  request.kind !== "auth_refresh" && request.kind !== "dynamic_tool_call",
-              )
-              .map((request) => (
-                <RemotePendingRequest
-                  key={`${request.environmentId}:${request.threadId}:${request.requestId}:${request.revision}`}
-                  environmentId={props.environmentId}
-                  task={props.task}
-                  destinationLabel={
-                    request.environmentId === props.task.remoteChild?.environmentId
-                      ? destinationLabel
-                      : viaDestination
-                  }
-                  request={request}
-                  onResolved={refresh}
-                />
-              ))}
-          </>
-        ) : null}
+        {displayedRequests.map((request) => (
+          <RemotePendingRequest
+            key={`${request.environmentId}:${request.threadId}:${request.requestId}:${request.revision}`}
+            environmentId={props.environmentId}
+            task={props.task}
+            destinationLabel={
+              request.environmentId === props.task.remoteChild?.environmentId
+                ? destinationLabel
+                : viaDestination
+            }
+            request={request}
+            availability={availability}
+            unreachable={unreachable}
+            refreshSignal={refreshSignal}
+            onRefresh={refresh}
+            onResolved={refresh}
+          />
+        ))}
         <View className="gap-2 rounded-xl border border-border-subtle bg-grouped-card p-4">
           <Text className="font-t3-bold">
             <T>Original result</T>
@@ -213,6 +280,7 @@ export function RemoteTaskViewer(props: {
             onPress={() => {
               setAfter(0);
               setTextOffset(0);
+              setRefreshSignal((count) => count + 1);
               refresh();
             }}
           />

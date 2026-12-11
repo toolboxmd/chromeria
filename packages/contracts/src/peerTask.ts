@@ -35,6 +35,20 @@ export const PeerTaskResult = Schema.Struct({
 });
 export type PeerTaskResult = typeof PeerTaskResult.Type;
 const PeerTaskStopExecutionState = Schema.Literals(["pending", "failed", "settled", "unknown"]);
+export const PeerTaskSnapshotRequest = Schema.Struct({
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  requestId: RuntimeRequestId,
+  revision: NonNegativeInt,
+  kind: Schema.String,
+  responseType: Schema.String,
+  detail: Schema.optional(Schema.String.check(Schema.isMaxLength(4096))),
+  route: Schema.optional(
+    Schema.Array(Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId })),
+  ),
+  firstObservedAt: Schema.optional(IsoDateTime),
+});
+export type PeerTaskSnapshotRequest = typeof PeerTaskSnapshotRequest.Type;
 export const PeerTaskSnapshot = Schema.Struct({
   sequence: NonNegativeInt,
   observedAt: IsoDateTime,
@@ -53,22 +67,47 @@ export const PeerTaskSnapshot = Schema.Struct({
   ),
   pendingQuestions: NonNegativeInt,
   requestCount: NonNegativeInt,
-  requests: Schema.Array(
-    Schema.Struct({
-      environmentId: EnvironmentId,
-      threadId: ThreadId,
-      requestId: RuntimeRequestId,
-      revision: NonNegativeInt,
-      kind: Schema.String,
-      responseType: Schema.String,
-      detail: Schema.optional(Schema.String.check(Schema.isMaxLength(4096))),
-      route: Schema.optional(
-        Schema.Array(Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId })),
-      ),
-    }),
-  ),
+  requests: Schema.Array(PeerTaskSnapshotRequest),
 });
 export type PeerTaskSnapshot = typeof PeerTaskSnapshot.Type;
+
+const isIsoDateTime = Schema.is(IsoDateTime);
+
+function firstValidIsoDateTime(...candidates: ReadonlyArray<unknown>): IsoDateTime | undefined {
+  for (const candidate of candidates) {
+    if (isIsoDateTime(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+export function mergeRemoteSnapshotFirstObservedAt(
+  previous: PeerTaskSnapshot | undefined,
+  next: PeerTaskSnapshot,
+): PeerTaskSnapshot {
+  if (next.requests.length === 0) return next;
+  const previousByKey = new Map<string, IsoDateTime>();
+  for (const request of previous?.requests ?? []) {
+    const observedAt = firstValidIsoDateTime(request.firstObservedAt, previous?.observedAt);
+    if (observedAt !== undefined) {
+      previousByKey.set(
+        `${request.environmentId}\u0000${request.threadId}\u0000${request.requestId}`,
+        observedAt,
+      );
+    }
+  }
+  return {
+    ...next,
+    requests: next.requests.map((request) => {
+      const key = `${request.environmentId}\u0000${request.threadId}\u0000${request.requestId}`;
+      const firstObservedAt = firstValidIsoDateTime(
+        previousByKey.get(key),
+        request.firstObservedAt,
+        next.observedAt,
+      );
+      return firstObservedAt === undefined ? request : { ...request, firstObservedAt };
+    }),
+  };
+}
 export const PeerTaskObservation = Schema.Struct({
   cursor: NonNegativeInt,
   snapshot: PeerTaskSnapshot,
