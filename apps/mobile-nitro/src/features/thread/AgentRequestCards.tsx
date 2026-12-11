@@ -13,7 +13,8 @@ import {
   secretRequestAnswerInput,
   secretRequestDisplay,
   secretRequestFailureMessage,
-  secretRequestInputs,
+  SECRET_REQUEST_DEFAULT_PLACEHOLDER,
+  secretRequestFields,
   secretRequestLink,
   secretRequestPrivacyNote,
   secretRequestReference,
@@ -172,7 +173,14 @@ function PendingSecretRequest(props: {
   const theme = useTheme();
   const m = useMessages();
   const { item } = props;
-  const inputs = secretRequestInputs(item, m);
+  // Fork contracts: a card's inputs come from its fields, and values travel as a map.
+  const inputs = secretRequestFields(item).map((field) => ({
+    key: field.name,
+    label: field.label,
+    placeholder:
+      field.placeholder ?? (item.fields === undefined ? m(SECRET_REQUEST_DEFAULT_PLACEHOLDER) : ""),
+    secret: field.secret !== false,
+  }));
   const multiple = item.fields !== undefined;
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   // The server accepts a reference answer only with this scope; without it the card is typed.
@@ -240,7 +248,7 @@ function PendingSecretRequest(props: {
       if (typed === undefined) return;
       await send({
         type: "save",
-        values: Object.fromEntries(inputs.map((input, index) => [input.key, typed[index] ?? ""])),
+        values: new Map(inputs.map((input, index) => [input.key, typed[index] ?? ""])),
       });
     });
   const saveReference = () =>
