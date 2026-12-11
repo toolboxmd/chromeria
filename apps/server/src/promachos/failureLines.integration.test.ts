@@ -649,5 +649,8 @@ it.effect(
         2,
         steps.join("\n"),
       );
+      // A store a CLI opened before the server added the index still walks, only slower.
+      yield* sql`DROP INDEX fork_projection_threads_fork_source_idx`;
+      assert.deepEqual(yield* sql.unsafe(FORKS_OF_SQL, ["any-thread"]), []);
     }).pipe(Effect.provide(databaseLayer)),
 );

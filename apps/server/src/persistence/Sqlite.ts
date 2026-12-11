@@ -105,12 +105,15 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
       yield* ensureScheduledTaskOriginsSchema;
       yield* ensureScheduledTaskBareSchema;
       yield* ensureExecutionPurposeSchema;
-      yield* ensureFailureLinesForkIndex;
     }).pipe(Effect.withSpan("Sqlite.setup")),
   );
 
+// Only the server's own setup, which owns the store, adds fork indexes: a CLI never does.
 const layerSetup = makeLayerSetup(
-  runMigrations().pipe(Effect.andThen(ensureScheduledTaskRunsIndex)),
+  runMigrations().pipe(
+    Effect.andThen(ensureScheduledTaskRunsIndex),
+    Effect.andThen(ensureFailureLinesForkIndex),
+  ),
 );
 
 const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<never, E, R>) =>
