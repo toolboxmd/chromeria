@@ -1,14 +1,32 @@
 import { AudioModule, setAudioModeAsync, setIsAudioActiveAsync } from "expo-audio";
 
 type AudioSessionToken = {
-  readonly kind: "playback" | "recording";
-  readonly onCancel?: () => void;
+  readonly kind: "playback" | "recording" | "nativeDuplex";
+  readonly onCancel?: () => void | Promise<void>;
   readonly onRelease?: () => void;
   released: boolean;
 };
 
 let owner: AudioSessionToken | null = null;
 let pending = Promise.resolve();
+const listeners = new Set<() => void>();
+
+function notifyListeners(): void {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+export function subscribeAudioSessionOwner(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function isNativeDuplexAudioActive(): boolean {
+  return owner !== null && !owner.released && owner.kind === "nativeDuplex";
+}
 
 // Native session calls are async. Finish an old activation before releasing it
 // or configuring its successor, so it cannot reactivate a released session.
@@ -43,16 +61,32 @@ export function disposeAudioPlayer(player: {
 
 export function acquireAudioSession(
   kind: AudioSessionToken["kind"],
-  onCancel?: () => void,
+  onCancel?: () => void | Promise<void>,
   onRelease?: () => void,
 ) {
   const token: AudioSessionToken = { kind, onCancel, onRelease, released: false };
-  if (kind === "playback" && owner?.kind === "recording" && !owner.released) return token;
+  if (owner && !owner.released) {
+    // Active native duplex calls own hardware AEC; playback and dictation cannot displace them.
+    if (owner.kind === "nativeDuplex" && kind !== "nativeDuplex") return token;
+    if (kind === "playback" && owner.kind === "recording") return token;
+  }
   const previous = owner;
   // Publish before cancelling the old player, including callbacks already queued by Expo.
   AudioModule.setAudioSessionOwner?.(true);
   owner = token;
-  if (previous && !previous.released) previous.onCancel?.();
+  notifyListeners();
+  if (previous && !previous.released) {
+    const cancelResult = previous.onCancel?.();
+    if (cancelResult !== undefined) {
+      // Queue async preemption cleanup (e.g. dictation recorder stop) before the successor activates.
+      void enqueue(() =>
+        Promise.resolve(cancelResult).then(
+          () => {},
+          () => {},
+        ),
+      );
+    }
+  }
   return token;
 }
 
@@ -68,10 +102,11 @@ export function activateAudioSession(
     readonly backgroundPlayback?: boolean;
   } = {},
 ): Promise<boolean> {
+  if (!isAudioSessionOwner(token)) return Promise.resolve(false);
   return enqueue(async () => {
     if (!isAudioSessionOwner(token)) return false;
-    // Video configures and activates its own native session, including moviePlayback on iOS.
-    if (options.nativePlayback) return true;
+    // Video and native duplex voice calls configure and activate their own native audio session.
+    if (options.nativePlayback || token.kind === "nativeDuplex") return true;
     await setAudioModeAsync({
       allowsRecording: token.kind === "recording",
       ...(token.kind === "recording" && options.allowBluetoothRecording === false
@@ -89,6 +124,10 @@ export function activateAudioSession(
 
 export function releaseAudioSession(token: AudioSessionToken): Promise<void> {
   token.released = true;
+  if (owner !== token) {
+    return Promise.resolve();
+  }
+  notifyListeners();
   return enqueue(async () => {
     if (owner !== token) return;
     try {
@@ -102,6 +141,7 @@ export function releaseAudioSession(token: AudioSessionToken): Promise<void> {
         if (owner === token) {
           AudioModule.setAudioSessionOwner?.(false);
           owner = null;
+          notifyListeners();
         }
       }
     }
@@ -167,6 +207,81 @@ export function createAudioPlaybackSession(
     // pause intent must call pause() separately from playingChange.
     playingChanged(playing: boolean) {
       if (playing && token === null) acquire();
+    },
+  };
+}
+
+export function createAudioRecordingSession(onCancel: () => void) {
+  let activeToken: AudioSessionToken | null = null;
+  let configured = false;
+  let releaseDone: Promise<void> = Promise.resolve();
+  let resolveReleaseDone: (() => void) | null = null;
+
+  const finishReleaseWait = () => {
+    const resolve = resolveReleaseDone;
+    resolveReleaseDone = null;
+    resolve?.();
+  };
+
+  return {
+    async configure(
+      resolveOptions?: () => Promise<{ readonly allowBluetoothRecording?: boolean }>,
+    ): Promise<void> {
+      finishReleaseWait();
+      configured = false;
+      releaseDone = new Promise<void>((resolve) => {
+        resolveReleaseDone = resolve;
+      });
+      const currentRelease = releaseDone;
+      const token = acquireAudioSession("recording", () => {
+        onCancel();
+        // If configuration has not finished yet, no recorder has started; do not block
+        // the successor's activation waiting for a recorder stop that will never happen.
+        if (activeToken !== token || !configured) {
+          if (activeToken === token) {
+            finishReleaseWait();
+          }
+          return;
+        }
+        return currentRelease;
+      });
+      if (!isAudioSessionOwner(token)) {
+        finishReleaseWait();
+        throw new Error("Microphone is currently in use by an active voice call.");
+      }
+      activeToken = token;
+      try {
+        const options = resolveOptions ? await resolveOptions() : {};
+        if (!isAudioSessionOwner(token)) {
+          throw new Error("Microphone is currently in use by an active voice call.");
+        }
+        const activated = await activateAudioSession(token, options);
+        if (!activated || !isAudioSessionOwner(token)) {
+          throw new Error("Microphone is currently in use by an active voice call.");
+        }
+        configured = true;
+      } catch (error) {
+        if (activeToken === token) {
+          activeToken = null;
+          configured = false;
+          finishReleaseWait();
+        }
+        await releaseAudioSession(token).catch(() => {});
+        throw error;
+      }
+    },
+
+    async release(): Promise<void> {
+      const token = activeToken;
+      activeToken = null;
+      configured = false;
+      // Resolve preemption waiters before releasing the token: the caller has already
+      // stopped the recorder, and a preempted token must never block on the audioSession
+      // queue while that queue is awaiting this release.
+      finishReleaseWait();
+      if (token) {
+        await releaseAudioSession(token);
+      }
     },
   };
 }
