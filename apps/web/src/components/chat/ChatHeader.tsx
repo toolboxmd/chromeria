@@ -1,3 +1,5 @@
+import { IdleModeControl } from "./IdleModeControl";
+import { PromachosTitlePill } from "../promachos/PromachosChrome";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
@@ -28,6 +30,7 @@ import {
 import { flushSync } from "react-dom";
 import { isTrailingDoubleClick } from "../Sidebar.logic";
 import { Badge } from "../ui/badge";
+import { ThreadBareBadge } from "./ThreadBareBadge";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { toastManager } from "../ui/toast";
 import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
@@ -41,6 +44,8 @@ import { useAtomValue } from "@effect/atom-react";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { ProjectFavicon } from "../ProjectFavicon";
+import { ThreadSharingControl } from "../people/ThreadSharingControl";
+import { ThreadParentCrumbs } from "./ThreadParentCrumbs";
 import {
   WorkspaceBreadcrumb,
   WorkspaceBreadcrumbItem,
@@ -59,6 +64,7 @@ interface ChatHeaderProps {
   activeThreadId: ThreadId;
   activeThreadTitle: string;
   activeThreadLinkOrigin?: string | null | undefined;
+  activeThreadBare?: boolean | undefined;
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
   parentThreadLink: { threadId: ThreadId; title: string } | null;
@@ -67,6 +73,8 @@ interface ChatHeaderProps {
   onNewThreadInProject: () => void;
   onOpenProjectSettings?: (() => void) | undefined;
   onFindInThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  /** Fork: a Promachos chat shows his name pill, which opens the thread menu (toolboxmd/chromeria#898). */
+  promachos?: boolean | undefined;
 }
 
 function resolveRenameCommit(input: {
@@ -84,6 +92,7 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadId,
   activeThreadTitle,
   activeThreadLinkOrigin,
+  activeThreadBare,
   isServerThread,
   activeProject,
   parentThreadLink,
@@ -92,6 +101,7 @@ export const ChatHeader = memo(function ChatHeader({
   onNewThreadInProject,
   onOpenProjectSettings,
   onFindInThread,
+  promachos,
 }: ChatHeaderProps) {
   const gt = useGT();
   const projects = useProjects();
@@ -273,6 +283,31 @@ export const ChatHeader = memo(function ChatHeader({
       closeRename();
     }
   };
+  if (promachos && renamingTitle === null) {
+    return (
+      <div
+        ref={breadcrumbContainerRef}
+        className={cn(
+          "flex min-w-0 flex-1 items-center justify-center gap-2",
+          rightPanelOpen ? "pr-10" : "pr-24",
+        )}
+        onContextMenu={handleHeaderContextMenu}
+      >
+        <PromachosTitlePill
+          title={activeThreadTitle}
+          label={gt`Thread actions for ${{ title: activeThreadTitle }}`}
+          onClick={isServerThread ? openMenuFromTitle : undefined}
+        />
+        {isServerThread ? (
+          <IdleModeControl
+            environmentId={activeThreadEnvironmentId}
+            threadId={activeThreadId}
+            round
+          />
+        ) : null}
+      </div>
+    );
+  }
   return (
     <div
       ref={breadcrumbContainerRef}
@@ -320,7 +355,9 @@ export const ChatHeader = memo(function ChatHeader({
             </WorkspaceBreadcrumbSeparator>
           </>
         ) : null}
-        {parentThreadLink ? (
+        {isServerThread ? (
+          <ThreadParentCrumbs environmentId={activeThreadEnvironmentId} threadId={activeThreadId} />
+        ) : parentThreadLink ? (
           <>
             <WorkspaceBreadcrumbItem>
               <SharedTooltipTrigger
@@ -429,9 +466,16 @@ export const ChatHeader = memo(function ChatHeader({
               </T>
             </SharedTooltipTrigger>
           ) : null}
+          {renamingTitle === null && activeThreadBare ? <ThreadBareBadge /> : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
+      {isServerThread ? (
+        <IdleModeControl environmentId={activeThreadEnvironmentId} threadId={activeThreadId} />
+      ) : null}
+      {isServerThread ? (
+        <ThreadSharingControl environmentId={activeThreadEnvironmentId} threadId={activeThreadId} />
+      ) : null}
     </div>
   );
 });
