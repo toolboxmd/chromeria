@@ -50,7 +50,6 @@ import * as Option from "effect/Option";
 import {
   HttpClient,
   HttpClientRequest,
-  HttpClientResponse,
   HttpMethod,
   HttpRouter,
   HttpServerRequest,
@@ -540,10 +539,6 @@ export const layerApi = HttpApiBuilder.group(
 );
 
 const decodeDeviceIdOption = Schema.decodeUnknownOption(DeviceId);
-const ServeEmuDevicesResponse = Schema.Struct({
-  ok: Schema.Boolean,
-  defaultSerial: Schema.NullOr(DeviceId),
-});
 
 const ALLOWED_PATHS: ReadonlyArray<RegExp> = [
   /^\/api\/devices$/,
@@ -1245,58 +1240,21 @@ const handler = Effect.gen(function* () {
   const hasStreamTracker =
     Object.hasOwn(devices, "trackAndroidMirrorStream") &&
     typeof devices.trackAndroidMirrorStream === "function";
-  const hasActivityTracker =
-    Object.hasOwn(devices, "trackAndroidMirrorActivity") &&
-    typeof devices.trackAndroidMirrorActivity === "function";
-  // Upstream-routed cloud hosts (EAS/Simlock) own their own preview origin and auth; never
-  // query ready.hub.origin for serve-emu defaultSerial or track local scrcpy mirrors for them.
   const trackLocalServeEmuMirror = isServeEmuDeviceRoute && ready.upstream === undefined;
   if (upgrade) {
-    if (trackLocalServeEmuMirror && hubPath === "/vendor/serve-emu/ws" && hasStreamTracker) {
-      let wsDevice = androidMirrorDevice;
-      let wsUpstreamUrl = upstreamUrl;
-      if (wsDevice === undefined) {
-        // Resolve serve-emu's default serial without starting capture and pin it onto the WS URL
-        // so retirement tracks the exact device this socket streams without disconnecting others.
-        const httpClientOpt = yield* Effect.serviceOption(HttpClient.HttpClient);
-        if (Option.isNone(httpClientOpt)) {
-          return HttpServerResponse.text("Device selector is required", { status: 400 });
-        }
-        const devicesReq = HttpClientRequest.get(
-          `${ready.hub.origin}/vendor/serve-emu/api/devices`,
-        ).pipe(upstreamHeaders ? HttpClientRequest.setHeaders(upstreamHeaders) : (req) => req);
-        const resolved = yield* HttpClient.withScope(httpClientOpt.value)
-          .execute(devicesReq)
-          .pipe(
-            Effect.flatMap((res) =>
-              res.status >= 200 && res.status < 300
-                ? HttpClientResponse.schemaBodyJson(ServeEmuDevicesResponse)(res).pipe(
-                    Effect.option,
-                  )
-                : Effect.succeedNone,
-            ),
-            Effect.timeoutOption("5 seconds"),
-            Effect.option,
-          );
-        const devicesPayload = Option.flatten(Option.flatten(resolved));
-        if (Option.isNone(devicesPayload)) {
-          return HttpServerResponse.text("Device selector is required", { status: 400 });
-        }
-        if (devicesPayload.value.defaultSerial === null) {
-          return HttpServerResponse.text("No booted Android device found", { status: 503 });
-        }
-        wsDevice = devicesPayload.value.defaultSerial;
-        const pinnedSearch = new URLSearchParams(upstreamSearch);
-        pinnedSearch.set("device", wsDevice);
-        wsUpstreamUrl = `${ready.hub.origin}${hubPath}?${pinnedSearch.toString()}`;
-      }
+    if (
+      trackLocalServeEmuMirror &&
+      hubPath === "/vendor/serve-emu/ws" &&
+      androidMirrorDevice !== undefined &&
+      hasStreamTracker
+    ) {
       return yield* devices.trackAndroidMirrorStream!(
         ready.hostId,
-        wsDevice,
+        androidMirrorDevice,
         ({ sessionEnded, trackHandshake, confirmStartup }) =>
           proxyWebSocket(
             request,
-            wsUpstreamUrl.replace(/^http/, "ws"),
+            upstreamUrl.replace(/^http/, "ws"),
             routed?.protocols,
             upstreamHeaders,
             recheck,
@@ -1315,13 +1273,6 @@ const handler = Effect.gen(function* () {
       recheck,
       invalidated,
       viewerInput,
-    );
-  }
-  if (trackLocalServeEmuMirror && hasActivityTracker) {
-    return yield* devices.trackAndroidMirrorActivity!(
-      ready.hostId,
-      androidMirrorDevice,
-      proxyHttp(request, upstreamUrl, upstreamHeaders, recheck, invalidated, viewerInput),
     );
   }
   return yield* proxyHttp(request, upstreamUrl, upstreamHeaders, recheck, invalidated, viewerInput);
