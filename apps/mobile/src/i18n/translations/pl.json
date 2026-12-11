@@ -3983,6 +3983,7 @@
   "c2998382ff71411f": "Historia rozmowy zostanie w wątku. Pliki pozostaną w bieżącym folderze.",
   "e9500a8df9584e76": "Bieżący folder",
   "6984eaf8ef935d1e": "Przenieś wątek",
+  "5602d61816870977": "Brak odpowiedzi",
   "db44555e00604086": ["Działa od ", ["duration"]],
   "946012c2d263ccd3": "Myślenie",
   "98766e54ad2d4470": "Brak wyjścia.",
@@ -5014,9 +5015,6 @@
     ["number"],
     " wymaga ścieżki pod body, headers lub query oraz wartości."
   ],
-  "56bee13ecd65205d": "Przechowywane bezpiecznie, nigdy niewidoczne dla agenta",
-  "8e204ff0a93b163a": "Poza czatem, w prywatnym pliku, który polecenia tego agenta mogą odczytać przez 24 godziny",
-  "a378af4be3c2c500": "Poza czatem, w prywatnych plikach, które polecenia tego agenta mogą odczytać przez 24 godziny",
   "a5d0450a81e31cfa": "Wklej sekret",
   "5b9acf8a434c232e": "Zapisane bezpiecznie i prywatne",
   "383ec0d25615ca90": ["Użyj odnośnika 1Password, np. ", ["example"], "."],
@@ -5630,54 +5628,6 @@
         "many": ["Próbowano sklonować ", ["count"], " repozytoriów"],
         "one": ["Próbowano sklonować ", ["count"], " repozytorium"],
         "other": ["Próbowano sklonować ", ["count"], " repozytoriów"]
-      }
-    ]
-  ],
-  "1b6f7ac074eab833": [
-    [
-      "count",
-      "plural",
-      {
-        "few": ["Poproszono o połączenie ", ["count"], " środowisk"],
-        "many": ["Poproszono o połączenie ", ["count"], " środowisk"],
-        "one": ["Poproszono o połączenie ", ["count"], " środowiska"],
-        "other": ["Poproszono o połączenie ", ["count"], " środowisk"]
-      }
-    ]
-  ],
-  "b47f9ea4d37a84da": [
-    [
-      "count",
-      "plural",
-      {
-        "few": ["Próbowano poprosić o połączenie ", ["count"], " środowisk"],
-        "many": ["Próbowano poprosić o połączenie ", ["count"], " środowisk"],
-        "one": ["Próbowano poprosić o połączenie ", ["count"], " środowiska"],
-        "other": ["Próbowano poprosić o połączenie ", ["count"], " środowisk"]
-      }
-    ]
-  ],
-  "89170f30e5543893": [
-    [
-      "count",
-      "plural",
-      {
-        "few": ["Odłączono ", ["count"], " powiązane środowiska"],
-        "many": ["Odłączono ", ["count"], " powiązanych środowisk"],
-        "one": ["Odłączono ", ["count"], " powiązane środowisko"],
-        "other": ["Odłączono ", ["count"], " powiązanych środowisk"]
-      }
-    ]
-  ],
-  "cf51cb7aa9346a80": [
-    [
-      "count",
-      "plural",
-      {
-        "few": ["Próbowano odłączyć ", ["count"], " powiązane środowiska"],
-        "many": ["Próbowano odłączyć ", ["count"], " powiązanych środowisk"],
-        "one": ["Próbowano odłączyć ", ["count"], " powiązane środowisko"],
-        "other": ["Próbowano odłączyć ", ["count"], " powiązanych środowisk"]
       }
     ]
   ],
@@ -12897,6 +12847,29 @@
   "29ae57a173db626e": "Nowsza wersja nie jest jeszcze dostępna.",
   "4e75e24839ff0af8": ["Usuń ", ["name"], " z projektu"],
   "37e80263a4e725ab": "Usuń",
+  "76888f7a1964b471": "Nie udało się zapisać ustawień głosowych Promachosa",
+  "006e46c4da0cdfe1": "Nie udało się zaktualizować klucza API Gemini",
+  "3d3ef0d85c2cb333": "Rozmowy głosowe Promachosa",
+  "64e18dcb7077bfad": "Dwukierunkowe rozmowy głosowe w czasie rzeczywistym w trybie Promachosa korzystają z klucza API Gemini Live zapisanego w wybranym środowisku.",
+  "acb057fb20f6832a": "Klucz API Gemini",
+  "a88a5f313dac798f": "Zapisany",
+  "d7b9d45696f8019c": "Model Live",
+  "912df5cdde6ac28b": "Głos",
+  "40668f70cc45fe5e": [
+    "Zapisany w formie zaszyfrowanej na ",
+    ["environment"],
+    ". Używany wyłącznie do rozmów głosowych Promachosa w czasie rzeczywistym."
+  ],
+  "dbdc6724e0998dd7": "Usuń klucz API",
+  "7ec61aeccd6c86db": "Usunąć klucz API Gemini?",
+  "f4adeaafa7e2e9e9": [
+    "Rozmowy głosowe Promachosa na ",
+    ["environment"],
+    " zostaną wyłączone do czasu dodania nowego klucza."
+  ],
+  "e369d10249c12bfa": ["Domyślny to ", ["model"], "."],
+  "32ffeda7cce1455f": "Zapisz model",
+  "ef4fb187f345271b": "Poproś administratora środowiska o aktualizację ustawień rozmów głosowych Promachosa.",
   "fb3e47fd490abb12": "Wyczyść wyszukiwanie wątków",
   "73c444d8a301d049": "Najpierw otwórz formularz zaplanowanego zadania.",
   "82d19e72f239570e": "Brak pasujących wątków",
@@ -13084,7 +13057,6 @@
   "831c6136a8c83755": "Czas używa strefy czasowej środowiska, która może różnić się od strefy Twojego telefonu.",
   "377aa4ea24aa0c3b": "Zapisz zadanie, aby otrzymać jego adres URL webhooka.",
   "b10990191d5d5b76": "Sprawdzanie podpisu skonfigurowane na desktopie/webie.",
-  "adae883fd7189da7": "Wczytywanie zadań…",
   "3c2bc9e956ca3e16": [
     "Ostatnie uruchomienie nie powiodło się: ",
     {
@@ -13493,6 +13465,7 @@
   ],
   "355c1fda8a1cc178": "Nie udało się dodać zadania do kolejki",
   "5ed58f4bd714f5b2": "Nie udało się zapisać zadania do skrzynki nadawczej.",
+  "c227022764b3467a": "Rozpoczynanie rozmowy…",
   "e5a6480346fec1d3": "Wybierz gałąź bazową przed utworzeniem worktree.",
   "b36dbdd5a03a16ad": "Poczekaj, aż zakończy się importowanie udostępnionej treści.",
   "e6c73e602ae27cbf": "Otwiera selektor projektów",
@@ -13506,6 +13479,16 @@
   "64338d507e708bef": "Udostępniona treść nie znajduje się już w skrzynce odbiorczej. Możesz kontynuować edytowanie tego szkicu zadania.",
   "c5b11890aa7f406f": "Nad czym mamy pracować?",
   "94b99087ba8d4d56": "Każde repozytorium zaczyna od własnej domyślnej gałęzi",
+  "28f2abd3f0a994a1": "Rozpocznij rozmowę",
+  "303c5ee43ac5ea76": [
+    "Na ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " nie ma jeszcze dostępnego modelu."
+  ],
+  "dc83586700311bc9": "Połącz się ze środowiskiem, aby rozpocząć rozmowę.",
   "f684dce99bd1181e": [
     "Twój szkic jest zapisany na tym urządzeniu. ",
     {
@@ -13634,6 +13617,12 @@
   "c3ae82e703d6e80b": "Nic nie działa w tle.",
   "67fcf7c0cfe9aba4": "Limity użycia niedostępne",
   "a4e5eb542d6e1711": "Załączanie wklejonego tekstu",
+  "27963bc52fe33246": "Dodaj klucz API Gemini w ustawieniach Głosu, aby rozpocząć rozmowę głosową",
+  "11d50bfd19bab0a1": "Połącz się ze środowiskiem, aby rozpocząć rozmowę głosową",
+  "2b5b65e54c302aa3": "To połączenie nie może rozpocząć rozmowy głosowej",
+  "86c00102d08d72bf": "Rozmowa głosowa jest już aktywna",
+  "91270555d37e30f5": "Rozpocznij rozmowę głosową",
+  "be0b4e2347d9762a": "Nie wykryto mowy",
   "84f52e0e6608a31c": ["Następne wysłanie zachowuje wszystkie ", ["tokens"], " tokenów historii"],
   "1c9e3260a1638d53": [
     "Następne wysłanie zaczyna od skompaktowania ",
@@ -14335,6 +14324,9 @@
   "49c4cd88ca4d260a": "Brak aktywności w tym oknie.",
   "a3edb5a4f8bb2dce": "Odrzuć błąd wejścia głosowego",
   "e530f384a0d19632": "Anuluj dyktowanie",
+  "9fd4c06332263a4e": "Zatrzymaj dyktowanie",
+  "c530e58832c053fa": "Wysyłanie dyktowania",
+  "d1a08e3b9205e290": "Wyślij dyktowanie",
   "f03e8cc5b9869a42": "Zakończ dyktowanie",
   "27462e1470f4846e": "Przygotowywanie wejścia głosowego",
   "90a904efa41ed1d8": "Otwórz ustawienia mikrofonu",
@@ -14438,6 +14430,37 @@
   "a7d580b66c9dff55": [["product"], ", ", ["title"]],
   "d818bb7d6e141dec": "Wątki",
   "266afba0a5935799": "Pulle",
+  "f1b89d4ccc8def07": "Zamknij błąd rozmowy głosowej",
+  "1f743ee23a0ec5ed": "Mówi",
+  "ef84de1d6d09d9da": "Wyciszony",
+  "1c4e8f979f5fe1f0": "Słucha",
+  "8ec6a1da8d2ca1eb": "Zminimalizuj rozmowę głosową",
+  "f1a06afebc832865": "Ustawienia rozmowy",
+  "caa4f82e130bbe8a": "Zmiany głosu lub języka zaczną obowiązywać od następnej rozmowy.",
+  "077f9ec884e17e9e": "Wyłącz wyciszenie mikrofonu",
+  "7777229329a92acb": "Wycisz mikrofon",
+  "c6a74ecafe09ae0e": "Ustawienia rozmowy głosowej",
+  "4c3eae2b3ccbd8c0": "Zakończ rozmowę głosową",
+  "1be0fdaa51ac2aff": [["phase"], ", ", ["duration"]],
+  "94261e1d654b1b98": "Rozwiń rozmowę głosową",
+  "610faa5a33d608d7": "Rozmowa głosowa",
+  "0098bbfe48d8b5b0": "Zamknij transkrypcję",
+  "ed3b0196e2cf5c33": "Ładowanie transkrypcji…",
+  "bde9b2d4fcc0dd87": "Transkrypcja nie jest dostępna dla tej rozmowy.",
+  "2449b7a3d27bb633": "Dla tej rozmowy nie zapisano żadnej transkrypcji mowy.",
+  "29167752dffadf5f": "Zadziała przy następnej rozmowie",
+  "74a0a67059b1dde5": "Nie udało się poprosić o uprawnienie do mikrofonu.",
+  "6734c34cc0d28c5b": "Do rozmów głosowych Promachosa wymagany jest dostęp do mikrofonu.",
+  "8e92c47836ae23d7": "Nie udało się przejąć sesji audio dla rozmowy głosowej.",
+  "56e6cbd398e8c469": "Nie udało się aktywować sesji audio dla rozmowy głosowej.",
+  "ff5390ce987074ee": "Środowisko nie jest połączone.",
+  "573e3d36ccccce68": "Natywny moduł dupleksowego audio nie jest dostępny w tej kompilacji.",
+  "fe9bf4cb0a9de2f1": "Nie udało się rozpocząć rozmowy głosowej.",
+  "39f6f14ded84e7b2": "Nie udało się uruchomić natywnego silnika audio.",
+  "826511a29c171b25": "Nie udało się otworzyć połączenia WebSocket dla głosu.",
+  "6db56aa2cb6f2b33": "Wystąpił błąd połączenia głosowego.",
+  "a4a1a04f16fcc710": "Rozmowa głosowa została rozłączona.",
+  "08678f2a9f2e857d": "Rozmowa głosowa zakończyła się, ponieważ inna aplikacja przejęła fokus audio.",
   "d25bb6870d32fe56": [
     "Rozpoczęto",
     " ",
@@ -15080,6 +15103,577 @@
   "5a6ecd53c23f1ef1": [["address"], " · sparowano bezpośrednio"],
   "d26940b4c84bc412": "Nie udało się sparować bezpośrednio",
   "cf60d69dc03bf548": "Podczas parowania ta trasa została zmieniona lub usunięta.",
+  "435ebc6121e0ff16": "Sun",
+  "4c2c9c9b8b4296e2": "Mon",
+  "f71cbb185562622d": "Tue",
+  "fdb5aeb3fe2cf90e": "Wed",
+  "c255509bfb4c05d7": "Thu",
+  "2c95dc28f3f82418": "Fri",
+  "d26da2d0430a200f": "Sat",
+  "c7d9bd3497e6f99e": [["time"], " (", ["offset"], " min)"],
+  "da84d6f85d459480": ["Once at ", ["time"]],
+  "4349a054e7c4e42e": ["Monthly on ", ["days"]],
+  "8796ff4d35459d6c": "the last day",
+  "249d073ff44c6c7a": ["day ", ["day"]],
+  "1eeba735e3587313": "Daily",
+  "a9a62659cff838f4": [["days"], " at ", ["times"], " (", ["timeZone"], ")"],
+  "5f240d592d34edfa": "Working until its check passes",
+  "e560648253716699": "Retrying until its check passes",
+  "2558cae2d07fb74d": "Waiting for a usage limit to reset",
+  "4b4347a583a51a97": "Needs you",
+  "a88f1290cb051331": "Check passed",
+  "dc87f14961bc2689": ["Outcome check v", ["version"]],
+  "5c70d6a6f842b6e5": "not run yet",
+  "502eda348d4841c9": "imported from Chromeria v1, not resumed",
+  "20bfd4407711b2a7": "last check passed",
+  "401e76b99696a734": "last check failed",
+  "6f6abf3dea799fe2": ["Shell command: ", ["command"]],
+  "cc7f1a99da106855": "last run imported from Chromeria v1",
+  "6c4b13fba7b004a7": "running",
+  "6f11319f1656a49b": "passed",
+  "364f3f03ad04095b": "timed out",
+  "04449ba72e17913d": "failed",
+  "8a5642d5b34f3365": ["exited with ", ["code"]],
+  "ad57ad64e6a2e390": "Sent privately to the agent, never shown in chat",
+  "1052a313821d35e5": [
+    "Sent privately to ",
+    ["environment"],
+    " for project ",
+    ["projectId"],
+    ", never shown in chat"
+  ],
+  "a8d48f40628058c2": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Resumed ", ["count"], " held queue"],
+        "other": ["Resumed ", ["count"], " held queues"]
+      }
+    ]
+  ],
+  "c18fe54252b95998": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tried to resume ", ["count"], " held queue"],
+        "other": ["Tried to resume ", ["count"], " held queues"]
+      }
+    ]
+  ],
+  "d0f9ac7c6a72b2d8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Dismissed ", ["count"], " pending question request"],
+        "other": ["Dismissed ", ["count"], " pending question requests"]
+      }
+    ]
+  ],
+  "390199f8e802efce": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tried to dismiss ", ["count"], " pending question request"],
+        "other": ["Tried to dismiss ", ["count"], " pending question requests"]
+      }
+    ]
+  ],
+  "b8821170b086508e": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Linked ", ["count"], " environment"],
+        "other": ["Linked ", ["count"], " environments"]
+      }
+    ]
+  ],
+  "310d8fced198cfc3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tried to link ", ["count"], " environment"],
+        "other": ["Tried to link ", ["count"], " environments"]
+      }
+    ]
+  ],
+  "a21901c7663a2649": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Unlinked ", ["count"], " environment"],
+        "other": ["Unlinked ", ["count"], " environments"]
+      }
+    ]
+  ],
+  "e96dff6c06426c46": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tried to unlink ", ["count"], " environment"],
+        "other": ["Tried to unlink ", ["count"], " environments"]
+      }
+    ]
+  ],
+  "52a90eba336ff2f1": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Checked attachment transfer support ", ["count"], " time"],
+        "other": ["Checked attachment transfer support ", ["count"], " times"]
+      }
+    ]
+  ],
+  "879f004dea51a717": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tried to check attachment transfer support ", ["count"], " time"],
+        "other": ["Tried to check attachment transfer support ", ["count"], " times"]
+      }
+    ]
+  ],
+  "b0482b98af3a6e5e": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Inspected ", ["count"], " attachment upload"],
+        "other": ["Inspected ", ["count"], " attachment uploads"]
+      }
+    ]
+  ],
+  "c24a9645a784a5a3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tried to inspect ", ["count"], " attachment upload"],
+        "other": ["Tried to inspect ", ["count"], " attachment uploads"]
+      }
+    ]
+  ],
+  "67d8c9057a757e99": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Recorded acquisition of ", ["count"], " attachment"],
+        "other": ["Recorded acquisition of ", ["count"], " attachments"]
+      }
+    ]
+  ],
+  "cd4ed8f3279fc98e": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tried to acquire ", ["count"], " attachment"],
+        "other": ["Tried to acquire ", ["count"], " attachments"]
+      }
+    ]
+  ],
+  "9936d8d7e11f3eec": "Only Claude keeps its prompt cache for an hour, so a ping would not help.",
+  "af9bf90769034971": [
+    "Zatrzymano po ",
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " godzinie"],
+        "few": [["count"], " godzinach"],
+        "many": [["count"], " godzinach"],
+        "other": [["count"], " godzinach"]
+      }
+    ],
+    " bez Twojej wiadomości."
+  ],
+  "8d21fc07b83a037f": "Stopped at the provider's usage limit.",
+  "bb31bd1def5f89c2": "Stopped because the thread was archived.",
+  "37f9396686fc356c": "Stopped because the thread was settled.",
+  "a6a63db4e15c66be": "Stopped because this thread's provider does not keep an hour cache.",
+  "6243b3c2d49d8a18": ["No ping due. Stops by itself at ", ["stops"], "."],
+  "a2ccbe10ac7aee66": ["Next ping at ", ["next"], ". Stops by itself at ", ["stops"], "."],
+  "f98dddcc00f58823": [
+    "Kept warm, ",
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " ping"],
+        "other": [["count"], " pings"]
+      }
+    ]
+  ],
+  "b46534ff38a29a33": "Paused: this provider instance is unavailable.",
+  "6f63bffc922c1710": "Paused: the Wight limit is 0%.",
+  "d32f53eb488022c7": "This provider reports no usage windows, so the Wight limit cannot be enforced.",
+  "ddf8662733b735d9": ["Paused: ", ["label"], " at ", ["used"], "%, limit ", ["limit"], "%."],
+  "6ede4989d02702f0": [["label"], " at ", ["used"], "%, limit ", ["limit"], "%."],
+  "e8efec9ca9a740ae": "Waiting: the thread is archived.",
+  "b9a03aaae3b213ff": "Waiting for an answer to its question.",
+  "1074205d29065b17": "Waiting for an approval.",
+  "e1da1bf62279edfb": "Waiting for a decision on the proposed plan.",
+  "0eaf5841a6c34da8": "Waiting for usage-limit reset recovery.",
+  "252898f37a081512": "Waiting: the last turn was interrupted. Send a message to resume.",
+  "5002bdb02d3a3679": "Waiting: the last turn failed. Send a message to resume.",
+  "e6912df54458ffef": "is waiting for approval",
+  "82985a740ba07db1": "approval was approved",
+  "14ded043bd66aa18": "approval was declined",
+  "062c723cf827316e": "approval was answered",
+  "81c632b90375d43b": "approval request closed",
+  "25606e577691ca12": "approval was handled",
+  "9c6e1e9d737fd066": "asked for approval",
+  "f61cf45672790ec0": "is waiting for an answer",
+  "aa30c830a3d0540f": "question was answered",
+  "2b8de02a89d3bf21": "question was dismissed",
+  "0ca32ef9adc07132": "question closed",
+  "383951becdb0917e": "question was handled",
+  "7a9216608d41b419": "asked a question",
+  "a308a87b27180ee4": [["machine"], ": cleared."],
+  "5b827bf1f3a3dd90": [["machine"], ": still shows an exhausted usage window."],
+  "53d08194ee445c4b": [
+    ["machine"],
+    ": usage could not be read, so its old exhausted window still blocks it."
+  ],
+  "e7a989e1b92a70c4": [
+    ["machine"],
+    ": no answer within 10 seconds; if it received the call, it clears its recorded limit failures."
+  ],
+  "9d02b5366e54b504": [["machine"], ": not reached, so its old block remains."],
+  "f353176f519e6758": [
+    "Stopped because Chromeria restarted. Continuation started (run ",
+    ["run"],
+    ", ",
+    ["status"],
+    ")."
+  ],
+  "07a634c85655a007": "Stopped because Chromeria restarted. Continuation pending.",
+  "b86ae1078ba017a9": ["Stopped because Chromeria restarted. Continuation declined. ", ["reason"]],
+  "35e1ed1118de8086": "Stopped by restart",
+  "0b232608131cc08f": "Awaiting approval",
+  "6310c1ab1a2e49df": "Awaiting input",
+  "503d5edee12f543d": "Background active",
+  "37053f1e25f21326": "Promachos",
+  "aa4f6eaad0458d4d": [["product"], ", Threads"],
+  "b745f9678e285611": ["Browser ", ["number"]],
+  "3f8d32a9ca8d277f": "Browser input refused",
+  "087921fb54ea7b74": [
+    ["site"],
+    " asks for a human check. Agents stopped acting on this site. Take control, pass the check, release control, then tell the agent to continue."
+  ],
+  "cc6efb11ab2bca8a": [["site"], " blocked this browser. Agents stopped acting on this site."],
+  "1c3ef775d2b39064": "Done",
+  "96de1a4dcb8d3c15": "Clear hold",
+  "49b53f5c000734c0": "Otwórz kartę",
+  "140b9aeb38683f23": "iOS device",
+  "06e2b3f24bf8afd7": "Android device",
+  "131ff0cc420e7737": "Sortuj wątki według",
+  "05fac5d02583f029": "Ostatnia aktywność",
+  "c363f865fafdad87": "Data utworzenia",
+  "2ba919e5f1979f4e": "Needs your approval",
+  "9aa0db5c51386e03": "Waiting for your answer",
+  "590f837a1be6e45a": "A request is waiting",
+  "ed6c18f2ac8048cb": "Working…",
+  "f691ff7cfcf1503a": "Waiting",
+  "d595766bd4d88686": "Something went wrong",
+  "f147c1b015a12694": "Reached a usage limit",
+  "76ac8af2289f3b4b": "Replied",
+  "ef188546dfb4fa02": ["You: ", ["text"]],
+  "9152795bb4a19262": "Typing…",
+  "71172d6bf9413fee": "Today",
+  "9c60010c02af1649": "Yesterday",
+  "fc6d072093e96103": "Choose the project that is the Promachos home to see his conversations.",
+  "a1114cdf9a7d4727": "Choose home",
+  "b19752f299d06aa9": "No conversations yet.",
+  "086801e91e21f5e5": "Promachos home",
+  "67a5c9e8683a2260": "Connect an environment to choose the Promachos home.",
+  "ee659ff599efe617": "The Promachos home is not available here. Choose it again.",
+  "def9bbf43f170b07": "Choose the project that is the Promachos home on this machine, or create a new one. His conversations live there.",
+  "baae238d32303934": "Not set",
+  "5754b8cc67f8e95d": "New home",
+  "bc9a0e38e4bbe35c": "The home could not be created.",
+  "5d6a2930a8dd9046": "Folder for the new home",
+  "7a0cdcb4fe22f319": "Create",
+  "4a88c6d88276e26d": "New conversation",
+  "824dd14181e579d4": "Existing environment resources",
+  "f271a76f0131e708": "Includes other threads, within the link’s runtime permissions.",
+  "efdc6cee7c791295": "Delegate onward",
+  "6df55b7a396d0b7e": "Browser access",
+  "400a5c64f26c5d14": "Device access",
+  "b1bedcb39e157eb7": "Share browser logins",
+  "b06688225266a499": "Use credential vault",
+  "e8360a9baa9776af": "Could not save link permissions",
+  "d4d1345fae9b5bc4": ["Linked environment: ", ["label"]],
+  "ea28ff1ee90cf590": "New work uses these permissions. Existing work keeps its original ceiling. Removing permission also limits existing work.",
+  "9f4d4caf4fa1888e": "Every permission below.",
+  "e4a86cae6d1fd437": "Advanced",
+  "d28b71d9048e6403": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " run"],
+        "other": [["count"], " runs"]
+      }
+    ],
+    ", ",
+    ["open"],
+    " open"
+  ],
+  "dd0823cd73ea9d27": ["Runs (", ["count"], ")"],
+  "e5f76837b933953c": [["count"], " open"],
+  "fc52382a95ac165d": "Running",
+  "3151fa577f0a6433": "Failed",
+  "26448c97b41804d9": "Open · needs you",
+  "505575967a40ae7d": "Settled",
+  "b1266b3da7b589fa": "Opens this run's thread",
+  "bbf9419b8e6f5802": "Home",
+  "2ad52f9db74eb07b": "Choose this task's purpose",
+  "502e6347057a2927": "Select an Issue or PR, or clear the purpose to choose unscoped work.",
+  "5ed7367e1d3779cb": ["Not connected: ", ["environments"]],
+  "0f484a0f0e6fd385": ["Loading scheduled tasks on ", ["environments"]],
+  "b8a4f85c2d1fe38e": ["Could not load scheduled tasks: ", ["environments"]],
+  "aee719b21f1876f2": "Upcoming",
+  "fae34cfaadc863b9": "Recurring",
+  "e6bf2f650dc6ecc0": "History",
+  "bc2ccd706d8cc3de": [["count"], " · ", ["failed"], " failed"],
+  "65636e98ee8cbf5e": "Shell command task",
+  "05e4510c1dc42200": "Agent task",
+  "7d0db92c7a99ef9a": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " · change it on desktop or the web"
+  ],
+  "5cdb09fafccb1589": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " · change it through an agent"
+  ],
+  "5257cec676c3ccc2": [
+    "Failing · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "f3a770596c22f713": "home",
+  "44915f0a61dc9518": "persona",
+  "176335d3dcda79d9": "Could not abandon report",
+  "ee015a7978b21977": "Abandon report",
+  "f69d99ab2e88b61a": "Abandon report?",
+  "4040e52ca7cb99dc": "Spectrum stops delivering it and the run goes on to its check.",
+  "184725588058e3b0": "Abandon",
+  "e16b671dcabc2578": "Change execution purpose",
+  "f3595525709097a1": "Issue or PR purpose URL",
+  "be445e8f73d613c5": "Issue or PR URL",
+  "f15ec0d1cd139b92": "Enter a valid Issue or PR URL.",
+  "38c28f30aa9c0639": [
+    "Purpose: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "f5dd3e2057a645bc": "Select purpose",
+  "86471023f632fc60": "Clear purpose",
+  "12454ae8ca4416bb": [
+    "Run ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ": ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " (",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    ")"
+  ],
+  "b66f6f507902791a": "Start this thread without instructions, plugins, MCP servers or skills.",
+  "7d7e4af57ac85a24": "This server cannot start bare threads.",
+  "f9fa29f00f567b93": ["Bare is not available for this provider: ", ["reason"]],
+  "c18b2df813966edb": "Bare",
+  "68e42f48d396f9ec": "The response was not confirmed. Refresh to check the request before changing your answer.",
+  "5e3009d16b0d2fd6": "Remote pending request",
+  "cd510d9826cff631": "Question",
+  "9105ccfd3f7b5fbd": "This request can no longer be answered. Start or continue the task to ask again.",
+  "3912400b7b908632": "This request changed or is unavailable. Refresh to check its current state.",
+  "81d0b3ceb3b28233": "Choose any that apply",
+  "544ddf4a68cd3620": "Choose one",
+  "e2308f51e089a1a7": "Optional",
+  "2809aeaf6482b9b8": "Your answer",
+  "6713a9c1ace88f21": "Sending answer…",
+  "e72fde0355deef79": "Send answer",
+  "980089927b14a1ff": "Dismiss question",
+  "e6f677e5ce9ba247": "Refresh request",
+  "b54f1f020eab0cbe": "Request details",
+  "5143a7ac524d1b98": [
+    "Environment: ",
+    ["environmentId"],
+    "\nThread: ",
+    ["threadId"],
+    "\nRequest: ",
+    ["requestId"],
+    "\nRevision: ",
+    ["revision"]
+  ],
+  "ff735b99247a40ab": "Remote environment",
+  "a361a3d135445c5f": ["via ", ["label"]],
+  "617f2e0fc1088a60": "Remote delegated task",
+  "1a03a49aaef6fcfd": "stale",
+  "3fa8f2db539948b2": "Loading",
+  "571a37386607a75d": "Pending",
+  "5f859420ef191260": [
+    ["pending"],
+    " pending children · ",
+    ["queued"],
+    " queued runs · ",
+    ["requests"],
+    " pending requests"
+  ],
+  "79c70f3a967e160e": "Waiting for recovery",
+  "7b5d472bf30bb8b7": "Partial observation",
+  "2f5e659189ec792a": "Hide task details",
+  "4bfe36f21e51baa3": "Task details",
+  "eb5488f8d309ebfb": "Back to delegated thread",
+  "bf3529d71b229cb6": "Nested task",
+  "0eb865b328bc0b73": "Open nested work",
+  "372f9eb656bbf421": "Next messages",
+  "e12b19ae90cde578": "Stop remote work",
+  "f4d258eb08d2a5bc": [
+    "Stop: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "ff40e2c87dddc26f": "Remote work is unavailable. The last observation may be stale. Refresh to retry.",
+  "823ad49748e45a52": "Original result",
+  "d15a9a14e4a113fb": [
+    "Latest received result (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "): ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
+  "bcc59dc904642296": [
+    "Environment: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "44c232d1a9a3f7d3": [
+    "Thread: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "cfbf2ed5057f4039": [
+    "Observed: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "f85d840778bad432": [
+    "Latest run: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "b6fbde6aea6ce38c": "Showing the first 100 nested tasks.",
+  "eaa7d460557cc783": "Opens remote work through this conversation",
+  "297e5c2d43c8702e": "This artifact is unavailable to the current connection.",
+  "ce5cc4d0da498dff": "Could not save artifact",
+  "9e1a3e89292532c8": "The artifact is unavailable.",
+  "38db11fb96043769": ["Save ", ["name"]],
+  "331c7c4283049098": "Remote task needs input",
+  "727db43222a8206e": ["Open request from ", ["title"]],
+  "aaba692866c246d0": "remote task",
+  "0d27be5ecf6ad3fa": "Resources returned by tools",
+  "5e87a2953ceaeb2f": "View device",
+  "fa35e73ba929cbdd": "View browser",
+  "b98daff7ac83ab61": [
+    "Waiting to retry the connection. Next retry ",
+    ["time"],
+    ". Send a message or press Stop to cancel."
+  ],
+  "1e4122b6a1c3b596": "Stop retrying",
+  "e9b9744cb4396133": "Child thread",
+  "cbc8c349c33c0b8b": "More",
+  "9d349960c703b068": "Promachos",
+  "79ce642df997eeea": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Promachos thread"],
+        "other": [["count"], " Promachos threads"]
+      }
+    ]
+  ],
+  "4f0baaa7a441c4a0": "Collapses the Promachos threads.",
+  "fd2dd6d0f0c77e81": "Expands the Promachos threads.",
+  "5899cdd6ce87addd": ["Runs on ", ["label"], ", available through this conversation"],
+  "5e8351bb03b12f04": [
+    "Running on ",
+    ["label"],
+    ". Its thread opens once the launch there is attached"
+  ],
+  "171254bc36121b05": "Last known state",
+  "28f0b26000cd779b": ["Stop ", ["state"]],
+  "20f6b27784b49c81": "Wight runs until turned off.",
+  "3e2b40f5e4498d44": ["Wight runs until ", ["time"], "."],
+  "c6e1ece96c6dd4fe": "No timer",
+  "5442667f61778c70": [
+    [
+      "hours",
+      "plural",
+      {
+        "one": [["hours"], " hour"],
+        "other": [["hours"], " hours"]
+      }
+    ]
+  ],
+  "6abed416b8699133": "Off",
+  "287d357531fccd0c": "Keep cache warm",
+  "d9a7cbf6fc6407c0": "Pings after 55 quiet minutes; stops after 24 hours without your message.",
+  "823ea6abedf10b9e": "Wight",
+  "88ab1b457ceb4ecf": "While idle: keep cache warm",
+  "d32bfe2dd2e942bf": "Wight mode paused by the usage limit",
+  "93ff7b4cde035335": "Wight mode waiting on this thread",
+  "1d659db6a6efa72d": "Wight mode on",
+  "ffa91e60b329298a": "While idle: off",
+  "dc47ce120d6d222b": "Promachos",
+  "e40f8ce5655dca01": ["Odpowiedź na: ", ["quote"]],
+  "10f20fe7ed18a8e2": "Anuluj odpowiedź",
   "20102b1884591f73": "Brak agentów",
   "c3a48b9bbe9004ae": "Pokaż wykorzystane limity",
   "9fb5b0ab2b41bf4d": "Wypełniaj paski limitów od 0% do 100% wykorzystania zamiast zmniejszać pozostały limit.",
