@@ -1968,8 +1968,6 @@ export const OrchestrationV2Notification = Schema.Struct({
   source: OrchestrationV2NotificationSource,
   /** Fork (promachos-mode): the wake carries a child's question or approval for the user. */
   request: Schema.optional(Schema.Literals(["question", "approval"])),
-  /** Fork (promachos-mode): the store-wide sequence of the event that first wrote the wake. */
-  sequence: Schema.optional(NonNegativeInt),
   sourceRunId: Schema.optional(RunId),
   outcome: OrchestrationV2NotificationOutcome,
   summary: TrimmedNonEmptyString,

@@ -6152,6 +6152,68 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  // Fork (promachos-mode): whatever command writes a failed watch wake, its failures are recorded.
+  it.effect("records a failed pull request wake sent as a plain message", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-pull-request-failure-dispatch");
+      const projectId = ProjectId.make("pr-failure-dispatch-project");
+      yield* seedProject({
+        projectId,
+        title: "Watch dispatch",
+        workspaceRoot: "/workspace/watch-dispatch",
+        defaultModelSelection: null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("pr-failure-dispatch-create"),
+        threadId,
+        projectId,
+        title: "Watch dispatch",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const messageId = MessageId.make("pr-failure-dispatch-wake");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("pr-failure-dispatch-wake"),
+        threadId,
+        messageId,
+        text: "#21: checks failed",
+        notification: {
+          source: {
+            kind: "monitor",
+            pullRequest: {
+              host: "github.com",
+              repository: "pingdotgg/t3code",
+              number: 21,
+              watchStartedAt: "2026-10-02T12:00:00.000Z",
+              headSha: "head21",
+            },
+          },
+          outcome: "failed",
+          summary: "#21: checks failed",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const { thread } = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual(
+        thread.pullRequestFailures?.map((failure) => [failure.wakeId, failure.number]),
+        [[messageId, 21]],
+      );
+      assert.isNumber(thread.pullRequestFailures?.[0]?.sequence);
+    }),
+  );
+
   it.effect.each(["pending", "action-required"] as const)("recovers %s watches", (initialStatus) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

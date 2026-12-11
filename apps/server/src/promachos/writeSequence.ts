@@ -44,7 +44,7 @@ function keepsStoredSequence(
 /**
  * Fork (promachos-mode): stamps an event with the store-wide sequence it is written at, for red
  * failure lines to order failures and reports without wall clocks. A reply or status line keeps
- * its first write, a failed command or task row the write that failed it; a task's failure and a pull request wake keep the batch they were first written in, so a
+ * its first write, a failed command or task row the write that failed it; a task's failure keeps the batch it was first written in, so a
  * record and its row agree. A fork keeps its source's values.
  */
 export function withWriteSequence(
@@ -59,14 +59,6 @@ export function withWriteSequence(
       let payload = event.payload;
       if (payload.type === "subagent" && payload.failures !== undefined) {
         payload = { ...payload, failures: stampFailures(payload.failures, batchSequence) };
-      }
-      if (
-        payload.type === "notification" &&
-        payload.source.kind === "monitor" &&
-        payload.source.pullRequest !== undefined &&
-        payload.sequence === undefined
-      ) {
-        payload = { ...payload, sequence: batchSequence };
       }
       if (ordersFailures(payload)) {
         const kept =
@@ -87,31 +79,6 @@ export function withWriteSequence(
               failures: stampFailures(event.payload.failures, batchSequence),
             },
           };
-    case "thread.pull-request-failures-recorded":
-      return {
-        ...event,
-        payload: {
-          ...event.payload,
-          added: event.payload.added.map((failure) =>
-            failure.sequence === undefined ? { ...failure, sequence: batchSequence } : failure,
-          ),
-        },
-      };
-    case "message.updated": {
-      const notification = event.payload.notification;
-      return notification === undefined ||
-        notification.sequence !== undefined ||
-        notification.source.kind !== "monitor" ||
-        notification.source.pullRequest === undefined
-        ? event
-        : {
-            ...event,
-            payload: {
-              ...event.payload,
-              notification: { ...notification, sequence: batchSequence },
-            },
-          };
-    }
     default:
       return event;
   }

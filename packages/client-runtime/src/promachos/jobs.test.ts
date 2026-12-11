@@ -420,7 +420,6 @@ describe("red failure lines", () => {
           pullRequest: stamps[0],
           ...(stamps.length > 1 ? { otherPullRequests: stamps.slice(1) } : {}),
         },
-        sequence,
         outcome,
         summary: "#1: checks failed",
       } as OrchestrationV2TurnItem,
@@ -565,20 +564,20 @@ describe("red failure lines", () => {
       name: "two pull requests failing in one wake, with only the first reported",
       prFailures: [prFailure("w1", 5, 1), prFailure("w1", 5, 2)],
       turnItems: [report("rep", 6, "pull_request", prUrl(1))],
-      red: ["pull_request:5:github.com/example/app#2"],
+      red: ["pull_request:w1:github.com/example/app#2"],
     },
     {
       name: "Lint fails and is reported, passes, then fails again on the same head",
       // A passing wake adds nothing to the record.
       prFailures: [prFailure("w1", 5, 1), prFailure("w3", 8, 1)],
       turnItems: [report("rep", 6, "pull_request", prUrl(1))],
-      red: ["pull_request:8:github.com/example/app#1"],
+      red: ["pull_request:w3:github.com/example/app#1"],
     },
     {
       name: "a new head waiting for approval keeps the older head's unreported failure",
       prFailures: [prFailure("w1", 5, 1)],
       turnItems: [prWake("w2", 7, [stamp(1, "sha2")], "updated")],
-      red: ["pull_request:5:github.com/example/app#1"],
+      red: ["pull_request:w1:github.com/example/app#1"],
     },
     {
       name: "a combined wake pruned and restamped after one of its pull requests was reported",
@@ -589,12 +588,34 @@ describe("red failure lines", () => {
         report("rep", 20, "pull_request", prUrl(8)),
         prWake("w1", 29, [stamp(8, "sha8")], "failed"),
       ],
-      red: ["pull_request:13:github.com/example/app#7"],
+      red: ["pull_request:w1:github.com/example/app#7"],
+    },
+    {
+      name: "a fork of that thread shows the same red line",
+      // The fork carries its source's record; the inherited wake row adds nothing.
+      prFailures: [prFailure("w1", 13, 7), prFailure("w1", 13, 8)],
+      runs: [],
+      visible: [
+        report("rep", 20, "pull_request", prUrl(8), "failed", grandparent),
+        prWake("w1", 29, [stamp(8, "sha8")], "failed", grandparent),
+      ],
+      red: ["pull_request:w1:github.com/example/app#7"],
+    },
+    {
+      name: "and so does a fork of that fork",
+      prFailures: [prFailure("w1", 13, 7), prFailure("w1", 13, 8)],
+      runs: [],
+      visible: [
+        report("rep", 20, "pull_request", prUrl(8), "failed", grandparent),
+        prWake("w1", 29, [stamp(8, "sha8")], "failed", grandparent),
+        report("child-note", 31, "delegated_task", "x", "failed", child),
+      ],
+      red: ["pull_request:w1:github.com/example/app#7"],
     },
     {
       name: "a pre-upgrade queued failed wake the server backfilled",
       prFailures: [prFailure("message:old-wake", 4, 1)],
-      red: ["pull_request:4:github.com/example/app#1"],
+      red: ["pull_request:message:old-wake:github.com/example/app#1"],
     },
     {
       name: "a reply that crash recovery cancelled without new text does not answer a failure",
@@ -631,6 +652,7 @@ describe("red failure lines", () => {
     },
     {
       name: "a grandchild fork inherits its grandparent's PR failure and its parent's report",
+      prFailures: [prFailure("w1", 5, 1)],
       runs: [],
       visible: [
         prWake("w1", 5, [stamp(1, "sha1")], "failed", grandparent),

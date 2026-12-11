@@ -262,7 +262,6 @@ import {
 } from "./RunGroups.ts";
 import { runGroupMembers } from "@t3tools/shared/runGroups";
 import { failuresDiffer, recordTaskFailure } from "../promachos/taskFailures.ts";
-import { recordPullRequestFailures } from "../promachos/pullRequestFailures.ts";
 import { failureReports } from "@t3tools/shared/promachosFailures";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { AgentBatchUnlinkState, selectedPrRemovalPlan } from "./selectedPrRemoval.ts";
@@ -4551,10 +4550,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? {
               notification: {
                 source: item.source,
-                // Fork (promachos-mode): a requeued wake keeps its question and the sequence it
-                // was first written at.
+                // Fork (promachos-mode): a requeued wake keeps its question.
                 ...(item.request === undefined ? {} : { request: item.request }),
-                ...(item.sequence === undefined ? {} : { sequence: item.sequence }),
                 outcome: item.outcome,
                 summary: item.summary,
                 ...(item.detail === undefined ? {} : { detail: item.detail }),
@@ -5432,29 +5429,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? { section: sections[index] }
           : {}),
       }));
-      // Fork (promachos-mode): record each failing pull request before the wake can be pruned.
-      const failuresRecorded = yield* recordPullRequestFailures(
-        thread,
-        {
-          wakeId: wakeMessage.messageId,
-          outcome: wakeMessage.notification.outcome,
-          summary: wakeMessage.notification.summary,
-          failedAt: DateTime.formatIso(yield* DateTime.now),
-          stamps,
-        },
-        loadFailureReports(command.threadId),
-      );
-      if (failuresRecorded !== null) {
-        yield* emit(
-          events,
-          command,
-        )({
-          type: "thread.pull-request-failures-recorded",
-          threadId: command.threadId,
-          occurredAt: yield* DateTime.now,
-          payload: failuresRecorded,
-        });
-      }
       yield* dispatchMessage(
         {
           type: "message.dispatch",

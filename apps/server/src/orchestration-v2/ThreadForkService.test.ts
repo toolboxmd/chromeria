@@ -286,3 +286,32 @@ it.effect("marks only requested forks as side chats and inherits parent permissi
     assert.equal(fromDelegated.cause, "A subagent cannot start a side chat.");
   }),
 );
+
+// Fork (promachos-mode): a fork carries the failures recorded through its run, then keeps its own.
+it.effect("carries the source's pull request failures through the run it forks at", () =>
+  Effect.gen(function* () {
+    const sourceRun = makeSourceRun("completed");
+    const failure = (number: number, failedAt: DateTime.Utc) => ({
+      wakeId: `wake-${number}`,
+      host: "github.com",
+      repository: "example/app",
+      number,
+      summary: `#${number}: checks failed`,
+      failedAt: DateTime.formatIso(failedAt),
+      sequence: number,
+    });
+    const before = failure(7, sourceCreatedAt);
+    const source = makeSourceProjection(sourceRun);
+    const withRecord = {
+      ...source,
+      thread: {
+        ...source.thread,
+        pullRequestFailures: [before, failure(8, DateTime.add(snoozedAt, { minutes: 1 }))],
+      },
+    };
+    const fork = yield* planFork(sourceRun, withRecord);
+    assert.deepEqual(fork.targetThread.pullRequestFailures, [before]);
+    const sideChat = yield* planFork(sourceRun, withRecord, { sideChat: true });
+    assert.isUndefined(sideChat.targetThread.pullRequestFailures);
+  }),
+);

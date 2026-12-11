@@ -49,6 +49,7 @@ interface PullRequestFailureKey {
   readonly host: string;
   readonly repository: string;
   readonly number: number;
+  readonly sequence?: number | undefined;
 }
 
 const pullRequestFailureKey = (failure: PullRequestFailureKey) =>
@@ -63,12 +64,21 @@ export function applyPullRequestFailuresRecorded<Failure extends PullRequestFail
   },
 ): ReadonlyArray<Failure> {
   const evicted = new Set(recorded.evicted.map(pullRequestFailureKey));
-  const kept = (existing ?? []).filter((failure) => !evicted.has(pullRequestFailureKey(failure)));
-  const known = new Set(kept.map(pullRequestFailureKey));
-  return [
-    ...kept,
-    ...recorded.added.filter((failure) => !known.has(pullRequestFailureKey(failure))),
-  ];
+  const byKey = new Map<string, Failure>();
+  for (const failure of existing ?? []) {
+    if (!evicted.has(pullRequestFailureKey(failure)))
+      byKey.set(pullRequestFailureKey(failure), failure);
+  }
+  // One failure per wake and pull request, at the earliest write that listed it: a backfill of
+  // a wake's history may land after a later version of the wake was recorded.
+  for (const failure of recorded.added) {
+    const key = pullRequestFailureKey(failure);
+    const known = byKey.get(key);
+    if (known === undefined || (failure.sequence ?? Infinity) < (known.sequence ?? Infinity)) {
+      byKey.set(key, failure);
+    }
+  }
+  return [...byKey.values()];
 }
 
 /** Any other thread write keeps the failure record: only its own event changes it. */

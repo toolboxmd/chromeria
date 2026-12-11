@@ -1,37 +1,30 @@
 import {
   EventId,
-  OrchestrationV2Notification,
+  OrchestrationV2ConversationMessage,
+  type OrchestrationV2PullRequestFailure,
   ThreadId,
-  type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import { recordPullRequestFailures } from "./pullRequestFailures.ts";
+import { recordPullRequestFailures, wakePullRequestFailures } from "./pullRequestFailures.ts";
 
 const BACKFILL_MARKER = "promachos-pull-request-failures-backfill";
 
-interface WakeRow {
-  readonly thread_id: string;
-  readonly message_id: string;
-  readonly created_at: string;
-  readonly notification_json: string;
-  readonly created_sequence: number | null;
-}
-
-const decodeNotification = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2Notification)),
+const decodeMessage = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ConversationMessage)),
 );
 
 /**
  * Fork (promachos-mode): records, once, the pull request failures of watch wakes written before
- * threads kept a failure record, including wakes still queued. Each entry takes its wake message's
- * persisted creation sequence and its message id, so it orders as written and stays one failure.
+ * threads kept a failure record. A pull request enters it if any version of its wake listed it
+ * failing, at the first event that did, so a wake pruned before the upgrade keeps every failure.
  */
 export const backfillPullRequestFailures = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -41,69 +34,51 @@ export const backfillPullRequestFailures = Effect.gen(function* () {
     SELECT 1 FROM orchestration_v2_projection_metadata WHERE projection_name = ${BACKFILL_MARKER}
   `;
   if (done.length > 0) return;
-  const rows = yield* sql<WakeRow>`
-    SELECT
-      message.thread_id,
-      message.message_id,
-      message.created_at,
-      json_extract(message.payload_json, '$.notification') AS notification_json,
-      (
-        SELECT MIN(event.sequence) FROM orchestration_events AS event
-        WHERE event.stream_id = message.thread_id
-          AND event.event_type = 'message.updated'
-          AND json_extract(event.payload_json, '$.id') = message.message_id
-      ) AS created_sequence
-    FROM orchestration_v2_projection_messages AS message
-    WHERE json_extract(message.payload_json, '$.notification.source.kind') = 'monitor'
-      AND json_type(message.payload_json, '$.notification.source.pullRequest') IS NOT NULL
-      AND json_type(message.payload_json, '$.notification.sequence') IS NULL
-    ORDER BY created_sequence
+  const rows = yield* sql<{
+    readonly sequence: number;
+    readonly stream_id: string;
+    readonly payload_json: string;
+  }>`
+    SELECT sequence, stream_id, payload_json FROM orchestration_events
+    WHERE event_type = 'message.updated'
+      AND json_extract(payload_json, '$.notification.source.kind') = 'monitor'
+      AND json_type(payload_json, '$.notification.source.pullRequest') IS NOT NULL
+    ORDER BY sequence
   `;
-  const now = yield* DateTime.now;
+  const byThread = new Map<string, Map<string, OrchestrationV2PullRequestFailure>>();
   for (const row of rows) {
-    const notification = decodeNotification(row.notification_json);
-    if (notification._tag === "None" || notification.value.source.kind !== "monitor") continue;
-    const { pullRequest, otherPullRequests = [] } = notification.value.source;
-    if (pullRequest === undefined) continue;
-    const thread = yield* projections.getThread(ThreadId.make(row.thread_id));
+    const message = Option.getOrUndefined(decodeMessage(row.payload_json));
+    if (message === undefined) continue;
+    const failures = byThread.get(row.stream_id) ?? new Map();
+    byThread.set(row.stream_id, failures);
+    for (const failure of wakePullRequestFailures(message, row.sequence)) {
+      const key = `${failure.wakeId}\u0000${failure.host}/${failure.repository}#${failure.number}`;
+      if (!failures.has(key)) failures.set(key, failure);
+    }
+  }
+  const now = yield* DateTime.now;
+  for (const [threadId, failures] of byThread) {
+    if (failures.size === 0) continue;
+    const thread = yield* projections
+      .getThread(ThreadId.make(threadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (thread === null) continue;
+    // Eviction waits for the next live failure, which loads the thread's reports.
     const recorded = yield* recordPullRequestFailures(
       thread,
-      {
-        wakeId: row.message_id,
-        outcome: notification.value.outcome,
-        summary: notification.value.summary,
-        failedAt: row.created_at,
-        stamps: [pullRequest, ...otherPullRequests],
-      },
+      [...failures.values()],
       Effect.succeed([]),
     );
     if (recorded === null) continue;
-    const known = new Set(
-      (thread.pullRequestFailures ?? []).map(
-        (failure) =>
-          `${failure.wakeId}\u0000${failure.host}/${failure.repository}#${failure.number}`,
-      ),
-    );
-    const added = recorded.added
-      .filter(
-        (failure) =>
-          !known.has(
-            `${failure.wakeId}\u0000${failure.host}/${failure.repository}#${failure.number}`,
-          ),
-      )
-      .map((failure) =>
-        row.created_sequence === null ? failure : { ...failure, sequence: row.created_sequence },
-      );
-    if (added.length === 0) continue;
     yield* eventSink.write({
       events: [
         {
-          id: EventId.make(`event:pull-request-failures-backfill:${row.message_id}`),
+          id: EventId.make(`event:pull-request-failures-backfill:${threadId}`),
           type: "thread.pull-request-failures-recorded",
-          threadId: ThreadId.make(row.thread_id),
+          threadId: thread.id,
           occurredAt: now,
-          payload: { added, evicted: [] },
-        } as OrchestrationV2DomainEvent,
+          payload: { added: recorded.added, evicted: [] },
+        },
       ],
     });
   }
@@ -114,10 +89,12 @@ export const backfillPullRequestFailures = Effect.gen(function* () {
   `;
 });
 
+/** Runs the backfill beside startup, so a large store does not delay readiness. */
 export const layer = Layer.effectDiscard(
   backfillPullRequestFailures.pipe(
     Effect.catchCause((cause) =>
       Effect.logWarning("Promachos pull request failure backfill failed", { cause }),
     ),
+    Effect.forkScoped,
   ),
 );

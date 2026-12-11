@@ -43,6 +43,8 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { withWriteSequence } from "../promachos/writeSequence.ts";
+import { withPullRequestFailureRecords } from "../promachos/pullRequestFailures.ts";
+import { failureReports } from "@t3tools/shared/promachosFailures";
 import * as SqlError from "effect/sql/SqlError";
 
 import { readStopDescendantIds } from "../childThreads/stopDescendants.ts";
@@ -450,6 +452,15 @@ const layerBase: Layer.Layer<
         });
       });
 
+    // Fork (promachos-mode): without the reports nothing counts as reported, so every failure stays.
+    const loadFailureReports = (threadId: ThreadId) =>
+      projectionStore
+        .getThreadRecords(threadId, ["turnItems"], { turnItemTypes: ["dynamic_tool"] })
+        .pipe(
+          Effect.map((records) => failureReports(records.turnItems)),
+          Effect.orElseSucceed(() => []),
+        );
+
     const normalizeEvents = (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
       moveTurnItemToEnd?: OrchestrationV2TurnItem["id"],
@@ -505,9 +516,23 @@ const layerBase: Layer.Layer<
           SELECT seq FROM sqlite_sequence WHERE name = 'orchestration_events'
         `;
         const base = last?.seq ?? 0;
-        return normalized.map((event, index) =>
-          withWriteSequence(event, base + 1 + index, base + 1, storedRows.get(index)),
+        // Fork (promachos-mode): a watch wake's failures join its thread's record as it is written.
+        const recorded = yield* withPullRequestFailureRecords(
+          normalized,
+          base,
+          (threadId) => projectionStore.getThread(threadId).pipe(Effect.orElseSucceed(() => null)),
+          loadFailureReports,
         );
+        const rowIndex = new Map(normalized.map((event, index) => [event, index]));
+        return recorded.map((event, index) => {
+          const row = rowIndex.get(event);
+          return withWriteSequence(
+            event,
+            base + 1 + index,
+            base + 1,
+            row === undefined ? undefined : storedRows.get(row),
+          );
+        });
       });
     };
 

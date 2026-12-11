@@ -1,0 +1,80 @@
+{
+  "orchestration_events": [
+    {
+      "sequence": 11,
+      "event_id": "event:thread:runtime-pull-request-watch-pass-true:command:pr-watch-pass-busy:fbd9a1fa-c24b-4835-8204-d25a7939c2f9",
+      "aggregate_kind": "thread",
+      "stream_id": "runtime-pull-request-watch-pass-true",
+      "stream_version": 10,
+      "event_type": "message.updated",
+      "occurred_at": "1970-01-01T00:00:00.000Z",
+      "command_id": "pr-watch-pass-busy",
+      "causation_event_id": null,
+      "correlation_id": "pr-watch-pass-busy",
+      "actor_kind": "server",
+      "payload_json": "{\"createdBy\":\"user\",\"creationSource\":\"web\",\"id\":\"pr-watch-pass-busy\",\"threadId\":\"runtime-pull-request-watch-pass-true\",\"runId\":\"run:thread:runtime-pull-request-watch-pass-true:ordinal:1\",\"nodeId\":\"node:run:run%3Athread%3Aruntime-pull-request-watch-pass-true%3Aordinal%3A1:root\",\"role\":\"user\",\"text\":\"Keep this run active.\",\"attachments\":[],\"streaming\":false,\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"updatedAt\":\"1970-01-01T00:00:00.000Z\"}",
+      "metadata_json": "{\"runId\":\"run:thread:runtime-pull-request-watch-pass-true:ordinal:1\",\"nodeId\":\"node:run:run%3Athread%3Aruntime-pull-request-watch-pass-true%3Aordinal%3A1:root\",\"providerInstanceId\":\"codex\"}",
+      "application_event_version": 2
+    },
+    {
+      "sequence": 24,
+      "event_id": "event:thread:runtime-pull-request-watch-pass-true:command:server%3Apr-watch%3Aruntime-pull-request-watch-pass-true%3A8870dd54-f24f-4c9f-9fc0-f2d992f9e8fd:2b118b58-c053-4c72-9e2e-0407c9e36825",
+      "aggregate_kind": "thread",
+      "stream_id": "runtime-pull-request-watch-pass-true",
+      "stream_version": 23,
+      "event_type": "message.updated",
+      "occurred_at": "1970-01-01T00:00:00.000Z",
+      "command_id": "server:pr-watch:runtime-pull-request-watch-pass-true:8870dd54-f24f-4c9f-9fc0-f2d992f9e8fd",
+      "causation_event_id": null,
+      "correlation_id": "server:pr-watch:runtime-pull-request-watch-pass-true:8870dd54-f24f-4c9f-9fc0-f2d992f9e8fd",
+      "actor_kind": "server",
+      "payload_json": "{\"notification\":{\"source\":{\"kind\":\"monitor\",\"pullRequest\":{\"host\":\"github.com\",\"repository\":\"pingdotgg/t3code\",\"number\":12,\"watchStartedAt\":\"1970-01-01T00:00:00.000Z\",\"headSha\":\"head12\",\"section\":{\"text\":\"Update on pull request #12 (https://github.com/pingdotgg/t3code/pull/12), which T3 Code is watching for you:\\n- Checks failed on head12:\\n  - test\\n\\nLook into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.\",\"outcome\":\"failed\",\"summary\":\"#12: checks failed\"}},\"otherPullRequests\":[{\"host\":\"github.com\",\"repository\":\"pingdotgg/t3code\",\"number\":13,\"watchStartedAt\":\"1970-01-01T00:00:00.000Z\",\"headSha\":\"head13\",\"section\":{\"text\":\"Update on pull request #13 (https://github.com/pingdotgg/t3code/pull/13), which T3 Code is watching for you:\\n- Checks failed on head13:\\n  - test\\n\\nLook into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.\",\"outcome\":\"failed\",\"summary\":\"#13: checks failed\"}},{\"host\":\"github.com\",\"repository\":\"pingdotgg/t3code\",\"number\":14,\"watchStartedAt\":\"1970-01-01T00:00:00.000Z\",\"headSha\":\"head14\",\"section\":{\"text\":\"Update on pull request #14 (https://github.com/pingdotgg/t3code/pull/14), which T3 Code is watching for you:\\n- Checks failed on head14:\\n  - test\\n\\nLook into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.\",\"outcome\":\"failed\",\"summary\":\"#14: checks failed\"}}]},\"outcome\":\"failed\",\"summary\":\"#12: checks failed; #13: checks failed; #14: checks failed\"},\"createdBy\":\"agent\",\"creationSource\":\"server\",\"id\":\"message:pr-watch:8870dd54-f24f-4c9f-9fc0-f2d992f9e8fd\",\"threadId\":\"runtime-pull-request-watch-pass-true\",\"runId\":\"run:thread:runtime-pull-request-watch-pass-true:ordinal:2\",\"nodeId\":\"node:run:run%3Athread%3Aruntime-pull-request-watch-pass-true%3Aordinal%3A2:root\",\"role\":\"user\",\"text\":\"Update on pull request #12 (https://github.com/pingdotgg/t3code/pull/12), which T3 Code is watching for you:\\n- Checks failed on head12:\\n  - test\\n\\nUpdate on pull request #13 (https://github.com/pingdotgg/t3code/pull/13), which T3 Code is watching for you:\\n- Checks failed on head13:\\n  - test\\n\\nUpdate on pull request #14 (https://github.com/pingdotgg/t3code/pull/14), which T3 Code is watching for you:\\n- Checks failed on head14:\\n  - test\\n\\nLook into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request for each first so the thread returns to their inbox.\",\"attachments\":[],\"streaming\":false,\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"updatedAt\":\"1970-01-01T00:00:00.000Z\"}",
+      "metadata_json": "{\"runId\":\"run:thread:runtime-pull-request-watch-pass-true:ordinal:2\",\"nodeId\":\"node:run:run%3Athread%3Aruntime-pull-request-watch-pass-true%3Aordinal%3A2:root\",\"providerInstanceId\":\"codex\"}",
+      "application_event_version": 2
+    }
+  ],
+  "orchestration_v2_projection_threads": [
+    {
+      "thread_id": "runtime-pull-request-watch-pass-true",
+      "project_id": "pr-watch-pass-project-true",
+      "title": "Watch pass",
+      "default_provider": "codex",
+      "runtime_mode": "full-access",
+      "interaction_mode": "default",
+      "active_provider_thread_id": "provider-thread:provider:codex:native-thread:pending%3Arun%3Athread%3Aruntime-pull-request-watch-pass-true%3Aordinal%3A1",
+      "created_at": "1970-01-01T00:00:00.000Z",
+      "updated_at": "1970-01-01T00:00:00.000Z",
+      "archived_at": null,
+      "deleted_at": null,
+      "payload_json": "{\"createdBy\":\"user\",\"creationSource\":\"web\",\"id\":\"runtime-pull-request-watch-pass-true\",\"projectId\":\"pr-watch-pass-project-true\",\"title\":\"Watch pass\",\"providerInstanceId\":\"codex\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"gpt-5.4\"},\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"branch\":null,\"worktreePath\":null,\"pullRequests\":[{\"host\":\"github.com\",\"repository\":\"pingdotgg/t3code\",\"number\":12,\"url\":\"https://github.com/pingdotgg/t3code/pull/12\",\"source\":\"agent\",\"linkedAt\":\"1970-01-01T00:00:00.000Z\",\"snapshot\":null,\"stack\":null,\"watch\":{\"startedAt\":\"1970-01-01T00:00:00.000Z\",\"headSha\":\"head12\",\"failedChecks\":[\"test\"],\"passed\":false,\"passedChecks\":[],\"owedChecks\":[],\"awaitingApproval\":[],\"approvalAnnounced\":false,\"remarksThrough\":\"1970-01-01T00:00:00.000Z\",\"remarkIds\":[],\"conflicting\":false,\"mergeQueueRemovalId\":null,\"wakes\":0,\"checksAwaitedSince\":null,\"checksPending\":false}},{\"host\":\"github.com\",\"repository\":\"pingdotgg/t3code\",\"number\":13,\"url\":\"https://github.com/pingdotgg/t3code/pull/13\",\"source\":\"agent\",\"linkedAt\":\"1970-01-01T00:00:00.000Z\",\"snapshot\":null,\"stack\":null,\"watch\":{\"startedAt\":\"1970-01-01T00:00:00.000Z\",\"headSha\":\"head13\",\"failedChecks\":[\"test\"],\"passed\":false,\"passedChecks\":[],\"owedChecks\":[],\"awaitingApproval\":[],\"approvalAnnounced\":false,\"remarksThrough\":\"1970-01-01T00:00:00.000Z\",\"remarkIds\":[],\"conflicting\":false,\"mergeQueueRemovalId\":null,\"wakes\":0,\"checksAwaitedSince\":null,\"checksPending\":false}},{\"host\":\"github.com\",\"repository\":\"pingdotgg/t3code\",\"number\":14,\"url\":\"https://github.com/pingdotgg/t3code/pull/14\",\"source\":\"agent\",\"linkedAt\":\"1970-01-01T00:00:00.000Z\",\"snapshot\":null,\"stack\":null,\"watch\":{\"startedAt\":\"1970-01-01T00:00:00.000Z\",\"headSha\":\"head14\",\"failedChecks\":[\"test\"],\"passed\":false,\"passedChecks\":[],\"owedChecks\":[],\"awaitingApproval\":[],\"approvalAnnounced\":false,\"remarksThrough\":\"1970-01-01T00:00:00.000Z\",\"remarkIds\":[],\"conflicting\":false,\"mergeQueueRemovalId\":null,\"wakes\":0,\"checksAwaitedSince\":null,\"checksPending\":false}}],\"activeProviderThreadId\":\"provider-thread:provider:codex:native-thread:pending%3Arun%3Athread%3Aruntime-pull-request-watch-pass-true%3Aordinal%3A1\",\"lineage\":{\"parentThreadId\":null,\"relationshipToParent\":null,\"rootThreadId\":\"runtime-pull-request-watch-pass-true\"},\"forkResumedRetirements\":[],\"forkedFrom\":null,\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"updatedAt\":\"1970-01-01T00:00:00.000Z\",\"archivedAt\":null,\"settledOverride\":null,\"settledAt\":null,\"snoozedUntil\":null,\"snoozedAt\":null,\"lastVisitedAt\":\"1969-12-31T23:59:59.999Z\",\"deletedAt\":null}",
+      "provider_instance_id": "codex",
+      "fork_run_ids_json": null
+    }
+  ],
+  "orchestration_v2_projection_messages": [
+    {
+      "message_id": "message:pr-watch:8870dd54-f24f-4c9f-9fc0-f2d992f9e8fd",
+      "thread_id": "runtime-pull-request-watch-pass-true",
+      "run_id": "run:thread:runtime-pull-request-watch-pass-true:ordinal:2",
+      "node_id": "node:run:run%3Athread%3Aruntime-pull-request-watch-pass-true%3Aordinal%3A2:root",
+      "role": "user",
+      "streaming": 0,
+      "created_at": "1970-01-01T00:00:00.000Z",
+      "updated_at": "1970-01-01T00:00:00.000Z",
+      "payload_json": "{\"notification\":{\"source\":{\"kind\":\"monitor\",\"pullRequest\":{\"host\":\"github.com\",\"repository\":\"pingdotgg/t3code\",\"number\":12,\"watchStartedAt\":\"1970-01-01T00:00:00.000Z\",\"headSha\":\"head12\",\"section\":{\"text\":\"Update on pull request #12 (https://github.com/pingdotgg/t3code/pull/12), which T3 Code is watching for you:\\n- Checks failed on head12:\\n  - test\\n\\nLook into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.\",\"outcome\":\"failed\",\"summary\":\"#12: checks failed\"}},\"otherPullRequests\":[{\"host\":\"github.com\",\"repository\":\"pingdotgg/t3code\",\"number\":13,\"watchStartedAt\":\"1970-01-01T00:00:00.000Z\",\"headSha\":\"head13\",\"section\":{\"text\":\"Update on pull request #13 (https://github.com/pingdotgg/t3code/pull/13), which T3 Code is watching for you:\\n- Checks failed on head13:\\n  - test\\n\\nLook into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.\",\"outcome\":\"failed\",\"summary\":\"#13: checks failed\"}},{\"host\":\"github.com\",\"repository\":\"pingdotgg/t3code\",\"number\":14,\"watchStartedAt\":\"1970-01-01T00:00:00.000Z\",\"headSha\":\"head14\",\"section\":{\"text\":\"Update on pull request #14 (https://github.com/pingdotgg/t3code/pull/14), which T3 Code is watching for you:\\n- Checks failed on head14:\\n  - test\\n\\nLook into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.\",\"outcome\":\"failed\",\"summary\":\"#14: checks failed\"}}]},\"outcome\":\"failed\",\"summary\":\"#12: checks failed; #13: checks failed; #14: checks failed\"},\"createdBy\":\"agent\",\"creationSource\":\"server\",\"id\":\"message:pr-watch:8870dd54-f24f-4c9f-9fc0-f2d992f9e8fd\",\"threadId\":\"runtime-pull-request-watch-pass-true\",\"runId\":\"run:thread:runtime-pull-request-watch-pass-true:ordinal:2\",\"nodeId\":\"node:run:run%3Athread%3Aruntime-pull-request-watch-pass-true%3Aordinal%3A2:root\",\"role\":\"user\",\"text\":\"Update on pull request #12 (https://github.com/pingdotgg/t3code/pull/12), which T3 Code is watching for you:\\n- Checks failed on head12:\\n  - test\\n\\nUpdate on pull request #13 (https://github.com/pingdotgg/t3code/pull/13), which T3 Code is watching for you:\\n- Checks failed on head13:\\n  - test\\n\\nUpdate on pull request #14 (https://github.com/pingdotgg/t3code/pull/14), which T3 Code is watching for you:\\n- Checks failed on head14:\\n  - test\\n\\nLook into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request for each first so the thread returns to their inbox.\",\"attachments\":[],\"streaming\":false,\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"updatedAt\":\"1970-01-01T00:00:00.000Z\"}",
+      "search_text": null
+    },
+    {
+      "message_id": "pr-watch-pass-busy",
+      "thread_id": "runtime-pull-request-watch-pass-true",
+      "run_id": "run:thread:runtime-pull-request-watch-pass-true:ordinal:1",
+      "node_id": "node:run:run%3Athread%3Aruntime-pull-request-watch-pass-true%3Aordinal%3A1:root",
+      "role": "user",
+      "streaming": 0,
+      "created_at": "1970-01-01T00:00:00.000Z",
+      "updated_at": "1970-01-01T00:00:00.000Z",
+      "payload_json": "{\"createdBy\":\"user\",\"creationSource\":\"web\",\"id\":\"pr-watch-pass-busy\",\"threadId\":\"runtime-pull-request-watch-pass-true\",\"runId\":\"run:thread:runtime-pull-request-watch-pass-true:ordinal:1\",\"nodeId\":\"node:run:run%3Athread%3Aruntime-pull-request-watch-pass-true%3Aordinal%3A1:root\",\"role\":\"user\",\"text\":\"Keep this run active.\",\"attachments\":[],\"streaming\":false,\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"updatedAt\":\"1970-01-01T00:00:00.000Z\"}",
+      "search_text": null
+    }
+  ]
+}

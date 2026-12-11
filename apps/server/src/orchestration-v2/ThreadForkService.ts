@@ -17,6 +17,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { forkedPullRequestFailures } from "../promachos/pullRequestFailures.ts";
 
 export interface ThreadForkPlanV2 {
   readonly targetThread: OrchestrationV2AppThread;
@@ -118,6 +119,12 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         // PR context follows the conversation; watching remains the source thread's responsibility.
         pullRequests: input.sourceProjection.thread.pullRequests?.map(
           ({ watch: _watch, ...link }) => link,
+        ),
+        // Fork (promachos-mode): the failure record through the run the fork starts from.
+        pullRequestFailures: forkedPullRequestFailures(
+          input.sourceProjection.thread,
+          sourceRun,
+          input.sideChat === true,
         ),
         createdBy: input.createdBy,
         creationSource: input.creationSource,
