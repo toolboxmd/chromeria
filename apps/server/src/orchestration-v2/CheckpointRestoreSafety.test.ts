@@ -545,6 +545,7 @@ it.effect(
         runsToRollback: [{ id: "later-run", ordinal: 1, status: "completed", rootNodeId: null }],
       } as unknown as ProjectionCheckpointRollbackContext;
       const layerTest = CheckpointRollbackService.layer.pipe(
+        Layer.provide(Layer.mock(ContextmdServing.ContextmdServing)({})),
         Layer.provide(
           Layer.mergeAll(
             NodeServices.layer,

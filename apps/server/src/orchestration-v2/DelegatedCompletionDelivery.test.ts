@@ -1,3 +1,4 @@
+import { FetchHttpClient } from "effect/http";
 import * as Exit from "effect/Exit";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -207,6 +208,7 @@ const layerTest = Layer.mergeAll(
   Layer.provide(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerPlatformTest),
+  Layer.provide(FetchHttpClient.layer),
 );
 
 // ProviderContinuationService consumes the orchestrator's continuation queue, as in production.

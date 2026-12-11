@@ -876,6 +876,12 @@ it.live.each(
               continueThreadsAfterServerUpdate: true,
               // Exercise the real last-attempt failure path without waiting for retry backoff.
               effectWorkerOptions: { maxAttempts: 1 },
+              // Restart continuations admit through settings; grok is off unless enabled.
+              settings: {
+                providerInstances: {
+                  [driver]: { driver: ProviderDriverKind.make(driver), enabled: true, config: {} },
+                },
+              },
             },
           );
         const sourceRunId = yield* Effect.scoped(
