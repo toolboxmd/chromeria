@@ -1102,3 +1102,5 @@ apps/desktop/src/preview/CdpRelay.test.ts
 apps/desktop/src/preview/CdpRelay.ts
 apps/web/scripts/verify-built-boot.ts
 third-party-licenses.config.json
+apps/server/src/orchestration-v2/story/Runner.ts
+oxlint-plugin-t3code/legacy-mock-soup-allowlist.json

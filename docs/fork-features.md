@@ -357,6 +357,7 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "scripts/fork-consolidate.mjs"
   ],
   "upstreamFiles": [
+    "oxlint-plugin-t3code/legacy-mock-soup-allowlist.json",
     "docs/user/browser.md",
     "apps/web/package.json",
     "apps/mobile/package.json",
@@ -2239,6 +2240,7 @@ sources and reasons.
   "prs": ["https://github.com/toolboxmd/chromeria/pull/267"],
   "newFiles": [],
   "upstreamFiles": [
+    "apps/server/src/orchestration-v2/story/Runner.ts",
     "apps/server/src/orchestration-v2/testkit/ProviderSwitch.integration.test.ts",
     "apps/server/src/relay/AgentAwarenessRelay.test.ts",
     "apps/server/src/orchestration-v2/testkit/AcpRegistryReplayFixtures.integration.test.ts"
