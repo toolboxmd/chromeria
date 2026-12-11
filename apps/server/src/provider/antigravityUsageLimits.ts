@@ -90,6 +90,7 @@ function antigravityUsageOutputToLimits(
       const window = WINDOWS[bucket.window ?? ""];
       const reset = DateTime.make(bucket.reset_time ?? "");
       // An untouched bucket reports the Unix epoch: its window has not started.
+      const unstarted = Option.isSome(reset) && DateTime.toEpochMillis(reset.value) === 0;
       const resetsAt =
         Option.isSome(reset) && DateTime.toEpochMillis(reset.value) > 0
           ? DateTime.formatIso(reset.value)
@@ -100,6 +101,7 @@ function antigravityUsageOutputToLimits(
         label: `${group.name?.trim() || "Antigravity"} · ${window?.label ?? (bucket.name?.trim() || "Quota")}`,
         usedPercent: clampPercent((1 - fraction) * 100),
         ...(resetsAt ? { resetsAt } : {}),
+        ...(unstarted ? { unstarted: true } : {}),
         ...(window ? { windowDurationMins: window.mins } : {}),
       });
     }
@@ -127,10 +129,9 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const caBundlePath = yield* resolveAntigravityCaBundle(
-    yield* HostProcess.Platform,
-    input.environment,
-  );
+  const platform = yield* HostProcess.Platform;
+  const userHome = yield* HostProcess.HomeDirectory;
+  const caBundlePath = yield* resolveAntigravityCaBundle(platform, input.environment);
   const tokenPath = path.join(input.profileDirectory, "antigravity-acp", "antigravity-oauth-token");
   const usageHome = path.join(input.profileDirectory, "usage-home");
   const usageTokenPath = path.join(
@@ -146,8 +147,8 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     if (input.authMethod !== "oauth-personal" && input.authMethod !== "oauth-business") {
       return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
     }
-    const hasToken = yield* fs.exists(tokenPath);
-    if (!hasToken) {
+    const hasTokenFile = yield* fs.exists(tokenPath);
+    if (!hasTokenFile) {
       yield* fs.remove(usageTokenPath, { force: true });
       // Personal sign-ins only: for Gemini Enterprise, agy reports buckets that ignore the shared quota pool.
       if (input.authMethod !== "oauth-personal") {
@@ -169,17 +170,21 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         message: UPDATE_MESSAGE,
       });
     }
-    yield* fs.makeDirectory(path.dirname(usageTokenPath), { recursive: true, mode: 0o700 });
-    if (hasToken) {
+    if (hasTokenFile) {
       // Copy each time so the read follows the instance's current sign-in, not an older account.
+      yield* fs.makeDirectory(path.dirname(usageTokenPath), { recursive: true, mode: 0o700 });
       yield* fs.copyFile(tokenPath, usageTokenPath);
       yield* fs.chmod(usageTokenPath, 0o600);
+    } else {
+      yield* fs.makeDirectory(usageHome, { recursive: true, mode: 0o700 });
     }
-    // No token file means the CLI keeps the sign-in itself (the 1.5 CLI prefers an unlocked macOS
-    // Keychain), so it reads from the real home. A signed-out CLI answers "Please sign in".
+    const baseEnv =
+      !hasTokenFile && !input.environment.HOME
+        ? { ...input.environment, HOME: userHome }
+        : input.environment;
     const env = antigravityUsageEnvironment(
-      input.environment,
-      hasToken ? usageHome : undefined,
+      baseEnv,
+      hasTokenFile ? usageHome : undefined,
       caBundlePath,
     );
     const resolved = yield* resolveSpawnCommand(executable.executablePath, ["usage", "--json"], {
