@@ -2651,6 +2651,7 @@ sources and reasons.
     "docs/internals/05_remote.md",
     "apps/server/src/assets/AssetAccess.test.ts",
     "apps/server/src/relay/AgentAwarenessRelay.ts",
+    "infra/relay/src/agentActivity/agentActivityPayloads.ts",
     "packages/client-runtime/src/state/threadDetail.test.ts"
   ],
   "sharedFiles": [

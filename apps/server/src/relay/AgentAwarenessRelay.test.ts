@@ -4855,3 +4855,304 @@ it.effect(
       ),
     ),
 );
+
+describe("filters expired remote waits before selection so they never hide a live wait or publish expired alerts", () => {
+  it.effect.each(["parent-stamped", "legacy-snapshot-observedAt"] as const)(
+    "keeps a live Sept 4 remote question ahead of an expired Aug 31 remote approval across live events and restart (%s)",
+    (stampSource) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const expiredAug31 = DateTime.makeUnsafe("2026-08-31T12:00:00.000Z");
+        const liveSept4 = DateTime.makeUnsafe("2026-09-04T12:04:00.000Z");
+        const nowMs = DateTime.toEpochMillis(liveSept4) + 5 * 60_000;
+        const parentRunId = RunId.make(`run:expired-remote-filter:${stampSource}:parent`);
+        const questionTaskId = NodeId.make(
+          `subagent:expired-remote-filter:${stampSource}:question`,
+        );
+        const approvalTaskId = NodeId.make(
+          `subagent:expired-remote-filter:${stampSource}:approval`,
+        );
+        const remoteEnvId = EnvironmentId.make(`env:expired-remote-filter:${stampSource}`);
+        yield* TestClock.setTime(nowMs);
+
+        yield* store.apply({
+          id: EventId.make(`event:expired-remote-filter:${stampSource}:create`),
+          type: "thread.created",
+          threadId: THREAD_ID,
+          occurredAt: expiredAug31,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: THREAD_ID,
+            projectId: PROJECT_ID,
+            title: "Parent thread",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+            forkedFrom: null,
+            createdAt: expiredAug31,
+            updatedAt: liveSept4,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:expired-remote-filter:${stampSource}:run`),
+          type: "run.created",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: expiredAug31,
+          payload: {
+            id: parentRunId,
+            threadId: THREAD_ID,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:expired-remote-filter:${stampSource}`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: expiredAug31,
+            startedAt: expiredAug31,
+            completedAt: expiredAug31,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        // 1. Live remote question stamped Sept 4 12:04.
+        const questionTaskPayload = {
+          id: questionTaskId,
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          parentNodeId: NodeId.make(`node:expired-remote-filter:${stampSource}:question`),
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote question task",
+          title: "Remote question worker",
+          model: null,
+          completionWake: "always" as const,
+          completionDelivery: { state: "delivered" as const, observedByRunId: null },
+          status: "completed" as const,
+          result: "Done",
+          startedAt: liveSept4,
+          completedAt: liveSept4,
+          updatedAt: liveSept4,
+          remoteChild: {
+            environmentId: remoteEnvId,
+            threadId: ThreadId.make(`thread:remote-question:${stampSource}`),
+            label: "Remote peer",
+            availability: "current" as const,
+            snapshot: {
+              sequence: 1,
+              observedAt: DateTime.formatIso(liveSept4),
+              title: "Remote question worker",
+              workState: "result_available" as const,
+              pendingChildren: 0,
+              queuedRuns: 0,
+              recoveryWaiting: false,
+              incomplete: false,
+              executionSettled: false,
+              pendingQuestions: 1,
+              requestCount: 1,
+              requests: [
+                {
+                  environmentId: remoteEnvId,
+                  threadId: ThreadId.make(`thread:remote-question:${stampSource}`),
+                  requestId: RuntimeRequestId.make(`req:live-question:${stampSource}`),
+                  revision: 1,
+                  kind: "user_input",
+                  responseType: "live" as const,
+                  firstObservedAt: DateTime.formatIso(liveSept4),
+                },
+              ],
+            },
+          },
+        };
+        yield* store.apply({
+          id: EventId.make(`event:expired-remote-filter:${stampSource}:question`),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: questionTaskId,
+          driver,
+          providerInstanceId,
+          occurredAt: liveSept4,
+          payload: questionTaskPayload,
+        });
+
+        const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const liveRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromQueue(domainEvents),
+        });
+        yield* liveRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* liveRun.relay.drain;
+        assert.deepEqual(
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [{ phase: "waiting_for_input", updatedAt: DateTime.formatIso(liveSept4) }],
+        );
+
+        // 2. Add an expired Aug 31 remote approval (either parent-stamped or legacy snapshot.observedAt).
+        const expiredApprovalEvent: OrchestrationV2DomainEvent = {
+          id: EventId.make(`event:expired-remote-filter:${stampSource}:approval`),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: approvalTaskId,
+          driver,
+          providerInstanceId,
+          occurredAt: liveSept4,
+          payload: {
+            id: approvalTaskId,
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            parentNodeId: NodeId.make(`node:expired-remote-filter:${stampSource}:approval`),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Expired remote approval task",
+            title: "Expired remote approval worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "completed",
+            result: "Done",
+            startedAt: expiredAug31,
+            completedAt: expiredAug31,
+            updatedAt: liveSept4,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: ThreadId.make(`thread:remote-approval:${stampSource}`),
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(
+                  stampSource === "legacy-snapshot-observedAt" ? expiredAug31 : liveSept4,
+                ),
+                title: "Expired remote approval worker",
+                workState: "result_available",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: 0,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: remoteEnvId,
+                    threadId: ThreadId.make(`thread:remote-approval:${stampSource}`),
+                    requestId: RuntimeRequestId.make(`req:expired-approval:${stampSource}`),
+                    revision: 1,
+                    kind: "command",
+                    responseType: "live",
+                    ...(stampSource === "parent-stamped"
+                      ? { firstObservedAt: DateTime.formatIso(expiredAug31) }
+                      : {}),
+                  },
+                ],
+              },
+            },
+          },
+        };
+        yield* store.apply(expiredApprovalEvent);
+        yield* Queue.offer(domainEvents, expiredApprovalEvent);
+        yield* Effect.yieldNow;
+        yield* liveRun.relay.drain;
+
+        // Thread shell stays untouched (still shows approval), while relay keeps the live Sept 4 question.
+        assert.equal((yield* store.getThreadShell(THREAD_ID))?.remotePendingRequest, "approval");
+        assert.deepEqual(
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [{ phase: "waiting_for_input", updatedAt: DateTime.formatIso(liveSept4) }],
+        );
+
+        // 3. Restart keeps the live Sept 4 question and never selects the expired Aug 31 approval.
+        const restartedRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartedRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartedRun.relay.drain;
+        assert.deepEqual(
+          restartedRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [{ phase: "waiting_for_input", updatedAt: DateTime.formatIso(liveSept4) }],
+        );
+
+        // 4. Clearing the live question leaves only the expired approval: never published on restart, shell stays approval.
+        yield* store.apply({
+          id: EventId.make(`event:expired-remote-filter:${stampSource}:question-cleared`),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: questionTaskId,
+          driver,
+          providerInstanceId,
+          occurredAt: liveSept4,
+          payload: {
+            ...questionTaskPayload,
+            remoteChild: {
+              ...questionTaskPayload.remoteChild,
+              snapshot: {
+                ...questionTaskPayload.remoteChild.snapshot,
+                sequence: 2,
+                pendingQuestions: 0,
+                requestCount: 0,
+                requests: [],
+              },
+            },
+          },
+        });
+        assert.equal((yield* store.getThreadShell(THREAD_ID))?.remotePendingRequest, "approval");
+        const expiredOnlyRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* expiredOnlyRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* expiredOnlyRun.relay.drain;
+        assert.deepEqual(expiredOnlyRun.publications, []);
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+});

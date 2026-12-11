@@ -1093,4 +1093,5 @@ packages/shared/src/threadFindText.test.ts
 packages/shared/src/threadFindText.ts
 
 # Remote pending request awareness and reachability (#1260, peer-links)
+infra/relay/src/agentActivity/agentActivityPayloads.ts
 packages/client-runtime/src/state/threadDetail.test.ts

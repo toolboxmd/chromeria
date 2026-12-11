@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts/relay";
 import {
   type SubagentRequestAwareness,
+  isExpiredAgentActivityState,
   projectThreadAwarenessV2,
   subagentUserWait,
   turnItemCanChangeUserWait,
@@ -347,7 +348,23 @@ interface ChildWaitEntry extends SubagentRequestAwareness {
   readonly source: "local" | "remote";
 }
 
-function childUserWaits(thread: AgentAwarenessThread | null): ReadonlyArray<ChildWaitEntry> {
+function isExpiredRemoteWait(
+  wait: Pick<SubagentRequestAwareness, "updatedAt" | "waitsForInput">,
+  nowMs: number,
+): boolean {
+  return isExpiredAgentActivityState(
+    {
+      phase: wait.waitsForInput === true ? "waiting_for_input" : "waiting_for_approval",
+      updatedAt: DateTime.formatIso(wait.updatedAt),
+    },
+    nowMs,
+  );
+}
+
+function childUserWaits(
+  thread: AgentAwarenessThread | null,
+  nowMs: number,
+): ReadonlyArray<ChildWaitEntry> {
   if (thread === null || thread.archivedAt !== null) return [];
   const isChild =
     (thread.lineage.relationshipToParent === "subagent" &&
@@ -365,6 +382,7 @@ function childUserWaits(thread: AgentAwarenessThread | null): ReadonlyArray<Chil
     });
   }
   for (const remote of thread.remotePendingRequests ?? []) {
+    if (isExpiredRemoteWait(remote, nowMs)) continue;
     waits.push({
       source: "remote",
       requestId: remote.requestId,
@@ -385,7 +403,10 @@ function hasParentLocalWait(thread: AgentAwarenessThread): boolean {
   return (thread.pendingBackgroundTasks ?? []).some((task) => task.needsUserAction === true);
 }
 
-function selectPendingChildWait(waits: ReadonlyArray<ChildWaitEntry>): ChildWaitEntry | null {
+function selectPendingChildWait(
+  waits: ReadonlyArray<ChildWaitEntry>,
+  nowMs: number,
+): ChildWaitEntry | null {
   let newestLocal: ChildWaitEntry | null = null;
   let primaryRemote: ChildWaitEntry | null = null;
   for (const wait of waits) {
@@ -395,6 +416,7 @@ function selectPendingChildWait(waits: ReadonlyArray<ChildWaitEntry>): ChildWait
       }
       continue;
     }
+    if (isExpiredRemoteWait(wait, nowMs)) continue;
     if (
       primaryRemote === null ||
       Number(wait.waitsForInput === true) < Number(primaryRemote.waitsForInput === true) ||
@@ -414,6 +436,7 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
   readonly thread: Option.Option<AgentAwarenessThread>;
   readonly project: Option.Option<Project>;
   readonly activeChildWaits: ReadonlyArray<ChildWaitEntry>;
+  readonly nowMs: number;
 }): {
   readonly projectId: string | null;
   readonly state: RelayAgentActivityState | null;
@@ -440,7 +463,9 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
     };
   }
   const parentLocalWait = hasParentLocalWait(input.thread.value);
-  const selectedChildWait = parentLocalWait ? null : selectPendingChildWait(input.activeChildWaits);
+  const selectedChildWait = parentLocalWait
+    ? null
+    : selectPendingChildWait(input.activeChildWaits, input.nowMs);
   // Relay alerting uses only timestamped remote waits (already fed into activeChildWaits from
   // remotePendingRequests); ignore shell-only remotePendingRequest so undated pre-upgrade rows
   // stay visible in the thread shell without alerting under thread.updatedAt.
@@ -499,16 +524,18 @@ function terminalWorkSinceStart(thread: AgentAwarenessThread, startedAt: number)
 export function resolveAgentAwarenessRelayActiveThreadIds(input: {
   readonly environmentId: EnvironmentId;
   readonly startedAt: number;
+  readonly nowMs?: number;
   readonly projects: ReadonlyArray<Pick<Project, "id" | "title">>;
   readonly threads: ReadonlyArray<AgentAwarenessThread>;
 }): ReadonlyArray<ThreadId> {
+  const nowMs = input.nowMs ?? input.startedAt;
   const projectById = new Map(input.projects.map((project) => [project.id, project]));
   const waitingChildren: ThreadId[] = [];
   const listedThreads: ThreadId[] = [];
   for (const thread of input.threads) {
     // Process waiting subagents and side chats before top-level threads so restart catch-up
     // records child waits before publishing a running parent (avoiding a running -> waiting dip).
-    if (!isListedThreadLineage(thread.lineage) && childUserWaits(thread).length > 0) {
+    if (!isListedThreadLineage(thread.lineage) && childUserWaits(thread, nowMs).length > 0) {
       waitingChildren.push(thread.id);
       continue;
     }
@@ -516,7 +543,9 @@ export function resolveAgentAwarenessRelayActiveThreadIds(input: {
     if (!project) {
       continue;
     }
-    const remotePendingRequests = thread.remotePendingRequests ?? [];
+    const remotePendingRequests = (thread.remotePendingRequests ?? []).filter(
+      (request) => !isExpiredRemoteWait(request, nowMs),
+    );
     const remotePendingKind =
       remotePendingRequests.length === 0
         ? null
@@ -803,8 +832,10 @@ export const make = Effect.gen(function* () {
         }
       }
     }
+    const nowMs = (yield* DateTime.now).epochMilliseconds;
     if (Option.isSome(thread)) {
       for (const request of thread.value.remotePendingRequests ?? []) {
+        if (isExpiredRemoteWait(request, nowMs)) continue;
         const key = `remote:${request.requestId}`;
         const existing = activeChildWaitsByKey.get(key);
         if (
@@ -826,6 +857,7 @@ export const make = Effect.gen(function* () {
       thread,
       project,
       activeChildWaits,
+      nowMs,
     });
     const publishIdentity = agentAwarenessPublishIdentity(
       snapshot.state,
@@ -865,7 +897,6 @@ export const make = Effect.gen(function* () {
     const requiresConfirmation = snapshot.state === null || snapshot.state?.phase === "completed";
     if (requiresConfirmation) {
       if (snapshot.state?.phase === "completed") heldCompletions.add(threadId);
-      const nowMs = (yield* DateTime.now).epochMilliseconds;
       const deadline = publishConfirmDeadlines.get(threadId);
       if (deadline === undefined) {
         publishConfirmDeadlines.set(threadId, nowMs + 5_000);
@@ -901,6 +932,7 @@ export const make = Effect.gen(function* () {
               thread: Option.some({ ...thread.value, settledOverride: null }),
               project,
               activeChildWaits: [],
+              nowMs,
             })
           : null;
       if (unsettled?.state?.phase === "completed") {
@@ -1013,12 +1045,13 @@ export const make = Effect.gen(function* () {
     candidates: ReadonlyArray<AgentAwarenessThread>,
     knownThreads: ReadonlyArray<AgentAwarenessThread> = candidates,
   ) {
+    const nowMs = (yield* DateTime.now).epochMilliseconds;
     const knownById = new Map<ThreadId, AgentAwarenessThread>();
     for (const thread of knownThreads) knownById.set(thread.id, thread);
     for (const thread of candidates) knownById.set(thread.id, thread);
     for (const candidate of candidates) {
       if (isListedThreadLineage(candidate.lineage)) continue;
-      if (childUserWaits(candidate).length === 0) continue;
+      if (childUserWaits(candidate, nowMs).length === 0) continue;
       if (subagentRequests.has(candidate.id)) continue;
       const topLevelThreadId = yield* findTopLevelThreadId(candidate, knownById).pipe(
         Effect.catchCauseIf(
@@ -1051,7 +1084,8 @@ export const make = Effect.gen(function* () {
     threadId: ThreadId,
     threadShell: AgentAwarenessThread | null,
   ) {
-    const waits = childUserWaits(threadShell);
+    const nowMs = (yield* DateTime.now).epochMilliseconds;
+    const waits = childUserWaits(threadShell, nowMs);
     const previous = subagentRequests.get(threadId);
     // An unchanged wait still republishes its parent: a relink catch-up reaches it only here.
     if (threadShell === null || waits.length === 0) {
@@ -1070,6 +1104,7 @@ export const make = Effect.gen(function* () {
   // The map can miss a child's update while publishing is off or the relay is
   // unlinked, so each waiting child is re-read before its parent is published.
   const currentSubagentRequestsFor = Effect.fnUntraced(function* (topLevelThreadId: ThreadId) {
+    const nowMs = (yield* DateTime.now).epochMilliseconds;
     const pending: ChildWaitEntry[] = [];
     for (const [childId, entry] of subagentRequests) {
       if (entry.topLevelThreadId !== topLevelThreadId) continue;
@@ -1084,7 +1119,7 @@ export const make = Effect.gen(function* () {
             }).pipe(Effect.as(null)),
         ),
       );
-      const waits = childUserWaits(child);
+      const waits = childUserWaits(child, nowMs);
       if (child === null || waits.length === 0) {
         subagentRequests.delete(childId);
         continue;
@@ -1205,6 +1240,7 @@ export const make = Effect.gen(function* () {
     const activeThreadIds = resolveAgentAwarenessRelayActiveThreadIds({
       environmentId,
       startedAt,
+      nowMs: (yield* DateTime.now).epochMilliseconds,
       projects: projectSnapshot.projects,
       threads: activitySnapshot.threads,
     });
