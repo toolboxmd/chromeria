@@ -185,7 +185,12 @@ import {
   type VoiceInputPersistentDraft,
 } from "../../speech/useEnvironmentSpeechInput";
 import { useHasActiveVoiceInput } from "../../speech/voiceInputSession";
-import { ComposerSpeechButton, ComposerSpeechRecordingPill } from "./ComposerSpeechButton";
+import {
+  ComposerDictationLevel,
+  ComposerDictationLevelPill,
+  ComposerSpeechControls,
+  ComposerSpeechNotice,
+} from "./ComposerSpeechButton";
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import { shortcutLabelForCommand, type ShortcutMatchContext } from "../../keybindings";
 import {
@@ -2269,6 +2274,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     environmentUnavailable: dictationUnavailable,
     label: activeThread?.title ?? null,
     presented: !hiddenThread,
+    readsActivity: false,
+    inlineSetup: true,
     persistentDraft: questionAttachmentTarget
       ? questionVoicePersistentDraft
       : {
@@ -2425,8 +2432,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   ) : null;
   const speechDownload = speechInput.state.phase === "idle" ? (speechInput.download ?? null) : null;
   const speechControls =
-    // Another draft's recording dims this mic in place, so the footer keeps its width.
-    speechInput.available || speechDownload || speechInput.busyElsewhere ? (
+    // Another draft's recording dims this mic in place, so the footer keeps its width. Fork: a
+    // recording that outlives its environment's connection keeps its controls to finish it.
+    speechInput.available ||
+    speechDownload ||
+    speechInput.busyElsewhere ||
+    speechInput.state.phase !== "idle" ? (
       <ComposerSpeechControls
         joined={joinsSpeechControls}
         floatingStatus
@@ -4934,7 +4945,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     "hidden sm:flex",
                 )}
               >
-                {composerAttachButton && !dictationTakesFooter ? (
+                {composerAttachButton ? (
                   <div className="me-2" data-chat-composer-attach="true">
                     {composerAttachButton}
                   </div>
@@ -5000,31 +5011,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
                     onInterrupt={handleInterruptPrimaryActionStable}
                     compactBeforeSendTokens={props.resumeCompactionTokens}
-                    hideCompactToggle={dictationTakesFooter}
+                    hideCompactToggle={false}
                     keepFullHistory={props.keepFullHistory}
                     onToggleKeepFullHistory={props.onToggleKeepFullHistory}
+                    speechNotice={joinsSpeechControls ? speechNotice : null}
+                    speechAction={joinsSpeechControls ? speechControls : null}
                   >
-                    <ComposerSpeechRecordingPill
-                      state={speechInput.state}
-                      progress={null}
-                      finishShortcutLabel={dictationShortcutLabel}
-                      cancelShortcutLabel="Esc"
-                      level={speechInput.level}
-                      recordingStartedAt={speechInput.recordingStartedAt}
-                      disabled={dictationDisabled}
-                      onStart={() => void speechInput.start()}
-                      onStop={() => void speechInput.stop()}
-                      onCancel={() => speechInput.cancel()}
-                      onSkipPostProcessing={() => speechInput.skipPostProcessing()}
-                    />
-                    {speechInput.available ? (
-                      <ComposerSpeechButton
-                        state={speechInput.state}
-                        shortcutLabel={dictationShortcutLabel}
-                        disabled={dictationDisabled}
-                        onStart={() => void speechInput.start()}
-                      />
-                    ) : null}
+                    {joinsSpeechControls || !speechControls ? null : (
+                      <span className="relative flex shrink-0 items-center">
+                        <ComposerFloatingNotice>{speechNotice}</ComposerFloatingNotice>
+                        {speechControls}
+                      </span>
+                    )}
                     <VoiceInputSetup
                       environmentId={speechInput.transcriptionEnvironmentId}
                       open={speechInput.setup.open}

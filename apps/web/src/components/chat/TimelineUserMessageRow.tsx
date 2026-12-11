@@ -1111,11 +1111,24 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           {mediaBlock}
         </div>
       ) : null}
+      {filesAboveText ? (
+        <div
+          className="flex max-w-[80%] flex-col items-end gap-1"
+          onCopyCapture={onBodyCopyCapture}
+        >
+          {mediaAboveText ? null : <MessageAuthorHeading>{ownAuthor}</MessageAuthorHeading>}
+          <UserFileCards
+            files={otherUserFiles}
+            copyMarkdownFor={fileCopyMarkdown}
+            lastCardClassName="rounded-br-md"
+          />
+        </div>
+      ) : null}
       <div className={cn("relative max-w-[80%]", folded && expanded && "w-full")}>
         <div
           className={cn(
             "min-w-0 rounded-2xl text-message-foreground",
-            (mediaAboveText || row.groupedWithPrevious) && "rounded-tr-md",
+            (mediaAboveText || filesAboveText || row.groupedWithPrevious) && "rounded-tr-md",
             row.groupedWithNext && "rounded-br-md",
             BUBBLE_CHIP_CLASS_NAME,
             userMessage.attribution === "guest"
@@ -1128,7 +1141,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           data-user-message-bubble=""
         >
           {/* Outside the fold so a collapsed message still has a heading to navigate to. */}
-        {mediaAboveText || filesAboveText ? null : (
+          {mediaAboveText || filesAboveText ? null : (
             <MessageAuthorHeading>
               {folded
                 ? senderLabel
@@ -1186,13 +1199,13 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
               ) : null}
               {fileCardsOnly ? (
                 <div className="flex flex-col items-end gap-1" onCopyCapture={onBodyCopyCapture}>
-                <UserFileCards files={otherUserFiles} copyMarkdownFor={fileCopyMarkdown} />
+                  <UserFileCards files={otherUserFiles} copyMarkdownFor={fileCopyMarkdown} />
                 </div>
               ) : null}
-            {!fileCardsOnly &&
-            ((!filesAboveText && unchippedFiles.length > 0) || unknownAttachments.length > 0) ? (
+              {!fileCardsOnly &&
+              ((!filesAboveText && unchippedFiles.length > 0) || unknownAttachments.length > 0) ? (
                 <div className="mb-2 flex flex-col gap-1">
-                {(filesAboveText ? [] : unchippedFiles).map((file) => {
+                  {(filesAboveText ? [] : unchippedFiles).map((file) => {
                     const pastedText = file.source?._tag === "pasted-text";
                     const label = userMessageFileLabel(file, m);
                     const fileIdentity = (

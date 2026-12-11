@@ -577,12 +577,22 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
 
   const submit =
     !hasSendableContent && !showResume && !isBusyOrHeld && emptyPrimaryAction !== undefined ? (
-      emptyPrimaryAction
+      // The Promachos call button keeps its own look, so the mic sits beside it unfilled.
+      <ComposerJoinedActions key="submit" speechAction={speechAction} notice={speechNotice}>
+        {emptyPrimaryAction}
+      </ComposerJoinedActions>
     ) : (
-      <Tooltip key="submit">
-        <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
-        <TooltipPopup>{submitTooltip}</TooltipPopup>
-      </Tooltip>
+      <ComposerJoinedActions
+        key="submit"
+        speechAction={speechAction}
+        notice={speechNotice}
+        fill={{ art: sendButtonArt }}
+      >
+        <Tooltip>
+          <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
+          <TooltipPopup>{submitTooltip}</TooltipPopup>
+        </Tooltip>
+      </ComposerJoinedActions>
     );
   if (compactTokens === null || hideCompactToggle) {
     return withStopButton(

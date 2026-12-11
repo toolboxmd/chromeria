@@ -234,6 +234,8 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
   return (
     <>
       <ComposerPrimaryActions
+        speechAction={props.speechAction}
+        speechNotice={props.speechNotice}
         plainSend={props.plainSend === true}
         emptyPrimaryAction={props.emptyPrimaryAction}
         compact={props.compact}
