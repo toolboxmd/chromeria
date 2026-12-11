@@ -27,6 +27,7 @@ type Layout = Parameters<SortingStrategy>[0];
 const isShelfHeader = (item: SidebarListItem | undefined) =>
   item?.kind === "marker" &&
   (item.marker === "working-header" ||
+    item.marker === "promachos-header" ||
     item.marker === "snoozed-header" ||
     item.marker === "settled-header");
 
@@ -159,6 +160,9 @@ export function createSidebarSortingStrategy(input: {
   items: readonly SidebarListItem[];
   enabled?: boolean;
   settledOrder: readonly string[];
+  /** Promachos lifecycle drops return to his shelf instead of the Active order. */
+  promachosOrder?: readonly string[];
+  promachosExpanded?: boolean;
   settledExpanded: boolean;
   settledVisibleCount?: number;
   routeThreadKey?: string | null;
@@ -190,6 +194,7 @@ export function createSidebarSortingStrategy(input: {
       pinned: [],
       active: [],
       working: [],
+      promachos: [],
       snoozed: [],
       settled: [],
     };
@@ -207,7 +212,12 @@ export function createSidebarSortingStrategy(input: {
       if (item.kind === "thread" && item.hidden) continue;
       // Rows under a group heading have their own height.
       if (item.kind === "thread" && item.group === undefined) {
-        if (item.section === "pinned" || item.section === "active" || item.section === "working")
+        if (
+          item.section === "pinned" ||
+          item.section === "active" ||
+          item.section === "working" ||
+          item.section === "promachos"
+        )
           cardHeight ??= rects[index]?.height;
         else slimHeight ??= rects[index]?.height;
       }
@@ -231,8 +241,16 @@ export function createSidebarSortingStrategy(input: {
       slimHeight !== undefined ? slimHeight / 36 : (headerScale ?? (cardHeight ?? 82) / 82);
     cardHeight ??= 82 * scale;
     slimHeight ??= 36 * scale;
-    const group = groups[target.section];
-    const order = target.section === "settled" ? input.settledOrder : target.rows;
+    // Fork: a Promachos thread dropped on Active returns to his time-ordered shelf.
+    const promachosReturn =
+      target.section === "active" && input.promachosOrder?.includes(active.key) === true;
+    const destination: SidebarSection = promachosReturn ? "promachos" : target.section;
+    const group = groups[destination];
+    const order = promachosReturn
+      ? (input.promachosOrder ?? [])
+      : target.section === "settled"
+        ? input.settledOrder
+        : target.rows;
     const ranks = new Map(order.map((key, index) => [key, index]));
     const rank = ranks.get(active.key) ?? Number.POSITIVE_INFINITY;
     // The settled order has no headings. There, a thread that sorts first in a group goes above it.
@@ -247,9 +265,12 @@ export function createSidebarSortingStrategy(input: {
       index < 0 ? group.length : index,
       0,
       ...block.flatMap((item) =>
-        item.kind === "thread" && item.hidden ? [] : [{ ...item, section: target.section }],
+        item.kind === "thread" && item.hidden ? [] : [{ ...item, section: destination }],
       ),
     );
+    if (promachosReturn && input.promachosExpanded !== true) {
+      groups["promachos"] = groups["promachos"].filter((item) => item.key === input.routeThreadKey);
+    }
     const settledOrder = (
       input.settledOrder.length > 0 ? input.settledOrder : groups.settled.map((item) => item.key)
     ).filter((key) => key !== active.key || target.section === "settled");
@@ -278,6 +299,10 @@ export function createSidebarSortingStrategy(input: {
       marker("working-header");
       projected.push(...groups.working);
     }
+    if (items.some((item) => item.kind === "marker" && item.marker === "promachos-header")) {
+      marker("promachos-header");
+      projected.push(...groups["promachos"]);
+    }
     if (
       groups.snoozed.length > 0 ||
       ((active.section !== "snoozed" || (input.snoozedThreadCount ?? 0) > 1) &&
@@ -294,7 +319,10 @@ export function createSidebarSortingStrategy(input: {
       const fallback =
         item.kind === "thread" &&
         item.group === undefined &&
-        (item.section === "pinned" || item.section === "active" || item.section === "working")
+        (item.section === "pinned" ||
+          item.section === "active" ||
+          item.section === "working" ||
+          item.section === "promachos")
           ? cardHeight
           : slimHeight;
       const moved =

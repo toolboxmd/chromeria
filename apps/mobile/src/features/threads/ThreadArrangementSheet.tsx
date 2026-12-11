@@ -1,13 +1,11 @@
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { SheetHeader } from "../../components/ui/SheetHeader";
+import { promachosHomeRefsAtom } from "../../state/promachos-home";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import {
-  sortInboxThreadsByReturn,
-  sortWorkingThreadsBySend,
-} from "@t3tools/client-runtime/state/thread-inbox";
+import { sortWorkingThreadsBySend } from "@t3tools/client-runtime/state/thread-inbox";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react-native";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, Modal, Pressable, useWindowDimensions, View } from "react-native";
@@ -38,6 +36,7 @@ import {
   threadDropBusyAtom,
   threadArrangementOpenAtom,
 } from "../../state/thread-order";
+import { mobileThreadSortOrderAtom } from "../../state/preferences";
 import { queuedThreadKeysAtom } from "../../state/use-thread-outbox";
 import { useThreadListActions } from "../home/useThreadListActions";
 import {
@@ -195,8 +194,10 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const threads = useAtomValue(steadyNavigationThreadShellsAtom);
   const configs = useAtomValue(environmentServerConfigsAtom);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
+  const promachosHomeRefs = useAtomValue(promachosHomeRefsAtom);
   const queuedThreadKeys = useAtomValue(queuedThreadKeysAtom);
   const pendingOrder = useAtomValue(pendingThreadOrderAtom);
+  const threadSortOrder = useAtomValue(mobileThreadSortOrderAtom);
   const dropBusy = useAtomValue(threadDropBusyAtom);
   // Moves plan from the server's rows, so the sheet lists them as they come.
   useLiveThreadRows();
@@ -217,9 +218,13 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const sections = useMemo(() => {
     const shared = {
       threads,
+      promachosHomeRefs,
       now,
       queuedThreadKeys,
       pendingOrder,
+      threadSortOrder,
+      workingShelfEnabled,
+      inboxReturnAt: threadListInboxReturns.returnedAt,
       settlementEnvironmentIds: new Set(configs.keys()),
       snoozeEnvironmentIds: new Set(configs.keys()),
     };
@@ -227,24 +232,30 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     const active = getThreadListV2OrderedSection({ ...shared, section: "active" });
     const visible = new Set([...pinned, ...active].map(keyOf));
     const parked = threads.filter(
-      (thread) => thread.archivedAt === null && !visible.has(keyOf(thread)),
+      (thread) =>
+        thread.archivedAt === null &&
+        thread.lineage.relationshipToParent !== "subagent" &&
+        !visible.has(keyOf(thread)) &&
+        ((shared.snoozeEnvironmentIds.has(thread.environmentId) &&
+          effectiveSnoozed(thread, { now })) ||
+          (shared.settlementEnvironmentIds.has(thread.environmentId) &&
+            thread.settledOverride === "settled" &&
+            !queuedThreadKeys.has(keyOf(thread)))),
     );
     return {
       pinned,
-      active: boringSidebarEnabled
-        ? sortWorkingThreadsBySend(active)
-        : workingShelfEnabled
-          ? sortInboxThreadsByReturn(active, threadListInboxReturns.returnedAt, threads)
-          : active,
+      active: boringSidebarEnabled ? sortWorkingThreadsBySend(active) : active,
       snoozed: parked.filter((thread) => effectiveSnoozed(thread, { now })),
       settled: sortSettledThreads(parked.filter((thread) => !effectiveSnoozed(thread, { now }))),
     };
   }, [
     threads,
+    promachosHomeRefs,
     configs,
     now,
     queuedThreadKeys,
     pendingOrder,
+    threadSortOrder,
     workingShelfEnabled,
     boringSidebarEnabled,
   ]);
@@ -256,7 +267,9 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const planners = useMemo(() => {
     const planner = (section: "pinned" | "active") =>
       createThreadMovePlanner({
+        promachosHomeRefs,
         ordered: sections[section],
+        threadSortOrder,
         allThreads: threads,
         section,
         reorderableEnvironmentIds:
@@ -267,7 +280,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
               : listEnvironments.activeReorderEnvironmentIds,
       });
     return { pinned: planner("pinned"), active: planner("active") };
-  }, [sections, threads, listEnvironments, activeAutoSorted]);
+  }, [sections, threads, promachosHomeRefs, listEnvironments, threadSortOrder, activeAutoSorted]);
   const rows = useMemo(() => {
     const result: Row[] = [];
     let offset = 0;
@@ -411,17 +424,24 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     ? rows.find((row) => row.key === keyOf(visiblePreview.thread))
     : undefined;
   const destination = visiblePreview?.destination;
-  const targetRow = destination
-    ? rows.find(
-        (row) =>
-          row.section === destination.section &&
-          row.key === (destination.targetId ?? destination.section),
-      )
-    : undefined;
+  const promachosDrop =
+    destination?.section === "active" &&
+    visiblePreview !== null &&
+    planners.active(keyOf(visiblePreview.thread), destination)?.length === 0;
+  const targetRow =
+    destination && !promachosDrop
+      ? rows.find(
+          (row) =>
+            row.section === destination.section &&
+            row.key === (destination.targetId ?? destination.section),
+        )
+      : undefined;
   const insertionOffset = targetRow
     ? targetRow.offset +
       (!targetRow.thread || destination?.placement === "after" ? targetRow.height : 0)
-    : sourceRow?.offset;
+    : promachosDrop
+      ? undefined
+      : sourceRow?.offset;
   return (
     <Modal
       visible
@@ -650,6 +670,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                           visiblePreview.destination.section,
                           m,
                         )}
+                        {promachosDrop ? ` · ${gt`Promachos`}` : ""}
                       </Text>
                     ) : null}
                   </Animated.View>

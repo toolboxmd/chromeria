@@ -173,6 +173,18 @@ describe("mobile connection storage", () => {
     });
   });
 
+  it("keeps Promachos shelf expansion independent and persists collapse", async () => {
+    await savePreferencesPatch({
+      threadListPromachosShelfExpanded: true,
+      threadListSnoozedShelfExpanded: true,
+    });
+    await savePreferencesPatch({ threadListPromachosShelfExpanded: false });
+    await expect(loadPreferences()).resolves.toEqual({
+      threadListPromachosShelfExpanded: false,
+      threadListSnoozedShelfExpanded: true,
+    });
+  });
+
   it("keeps SQLite authoritative when stale legacy preferences remain", async () => {
     mocks.setPreferencesJson(JSON.stringify({ baseFontSize: 21 }), 30);
     await mocks.setItemAsync("t3code.preferences", JSON.stringify({ baseFontSize: 19 }));
