@@ -1942,7 +1942,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/client-runtime/src/state/orchestrationV2Projection.ts",
     "apps/server/src/orchestration-v2/ThreadForkService.ts",
     "apps/server/src/orchestration-v2/ThreadForkService.test.ts",
-    "apps/server/src/orchestration-v2/WireProjection.ts"
+    "apps/server/src/orchestration-v2/WireProjection.ts",
+    "apps/server/src/orchestration-v2/http.ts"
   ],
   "sharedFiles": [
     "apps/mobile/src/features/threads/ThreadFeed.tsx",

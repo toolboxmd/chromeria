@@ -844,7 +844,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     Layer.provide(layerPullRequestService),
     Layer.provide(ProjectionStoreV2.layer),
   ),
-  // Fork (promachos-mode): red lines, derived from each Promachos thread's whole history.
+  // Fork (promachos-mode): red lines, derived from each thread's whole history.
   PromachosFailureLines.layer.pipe(
     Layer.provide(
       Layer.mergeAll(ProjectionStoreV2.layer, RuntimeLayer.layerEventSink, IdAllocator.layer),

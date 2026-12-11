@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { promachosFailureLines } from "@t3tools/shared/promachosFailures";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -23,12 +24,25 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 /** Whether an event can change a thread's red lines. */
 function changesFailureLines(event: OrchestrationV2DomainEvent): boolean {
   switch (event.type) {
-    case "turn-item.updated":
-      return (
-        ["command_execution", "dynamic_tool", "assistant_message", "subagent"].includes(
-          event.payload.type,
-        ) && !isOrchestrationV2WorkActive(event.payload.status)
-      );
+    // What a line reads: a failed command, a finished reply that answers one, a status line,
+    // and a task row's failures.
+    case "turn-item.updated": {
+      const item = event.payload;
+      switch (item.type) {
+        case "command_execution":
+          return item.status === "failed";
+        case "assistant_message":
+          return item.status === "completed";
+        case "dynamic_tool":
+          return (
+            item.status === "completed" && resolveT3McpToolId(item.toolName) === "send_to_user"
+          );
+        case "subagent":
+          return !isOrchestrationV2WorkActive(item.status);
+        default:
+          return false;
+      }
+    }
     // A failed command counts once its run ends, and an Undo hides a run's rows.
     case "run.created":
     case "run.updated":
@@ -43,13 +57,6 @@ function changesFailureLines(event: OrchestrationV2DomainEvent): boolean {
     default:
       return false;
   }
-}
-
-/** The thread a fork inherits rows from, if it does. */
-function inheritedSource(event: OrchestrationV2DomainEvent): ThreadId | null {
-  if (event.type !== "thread.created") return null;
-  const { forkedFrom, lineage } = event.payload;
-  return forkedFrom?.type === "run" && lineage.sideChat !== true ? forkedFrom.threadId : null;
 }
 
 function sameLines(left: unknown, right: unknown): boolean {
@@ -96,12 +103,10 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(in
   readonly loadCursor: Effect.Effect<number | null, E, R>;
   readonly saveCursor: (sequence: number) => Effect.Effect<void, E, R>;
   readonly latestSequence: Effect.Effect<number, E, R>;
-  /** Every fork that inherits rows, with the thread it inherits them from. */
-  readonly forks: Effect.Effect<
-    ReadonlyArray<{ readonly threadId: ThreadId; readonly sourceThreadId: ThreadId }>,
-    E,
-    R
-  >;
+  /** The forks that inherit `threadId`'s rows, read fresh each time so a new fork is seen. */
+  readonly forksOf: (threadId: ThreadId) => Effect.Effect<ReadonlyArray<ThreadId>, E, R>;
+  /** Whether a thread's lines were ever derived. */
+  readonly computed: (threadId: ThreadId) => Effect.Effect<boolean, E, R>;
   readonly events: (afterSequence: number) => Stream.Stream<OrchestrationV2StoredEvent, E, R>;
   /** Test hooks: each thread once its lines are current, each refresh that will retry, and each
    * follower restart. */
@@ -113,7 +118,8 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(in
     ProjectionStore.ProjectionStoreV2 | EventSinkV2 | IdAllocator.IdAllocatorV2 | R
   >();
   const pending = new Map<ThreadId, { readonly attempt: number; readonly dueAt: number }>();
-  const forksOf = new Map<ThreadId, Set<ThreadId>>();
+  // Refreshes made before the follower has a cursor may miss writes before it; redo them then.
+  const provisional = new Set<ThreadId>();
   const wake = yield* Queue.unbounded<void>();
   let cursor: number | null = null;
   let savedCursor: number | null = null;
@@ -128,34 +134,16 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(in
     });
     yield* Queue.offer(wake, undefined);
   });
-  const markWithForks = Effect.fnUntraced(function* (threadId: ThreadId) {
-    const seen = new Set<ThreadId>();
-    const queue = [threadId];
-    while (queue.length > 0) {
-      const next = queue.pop()!;
-      if (seen.has(next)) continue;
-      seen.add(next);
-      yield* markDirty(next);
-      queue.push(...(forksOf.get(next) ?? []));
-    }
-  });
-  const addFork = (threadId: ThreadId, sourceThreadId: ThreadId) => {
-    const forks = forksOf.get(sourceThreadId) ?? new Set<ThreadId>();
-    forks.add(threadId);
-    forksOf.set(sourceThreadId, forks);
-  };
-
   const followOnce = Effect.gen(function* () {
-    forksOf.clear();
-    for (const fork of yield* input.forks) addFork(fork.threadId, fork.sourceThreadId);
-    if (cursor === null) cursor = yield* input.loadCursor;
-    // With no cursor yet, start from now: older threads get their lines when first opened.
-    if (cursor === null) cursor = yield* input.latestSequence;
+    if (cursor === null) {
+      // With no cursor yet, start from now: older threads get their lines when first opened.
+      cursor = (yield* input.loadCursor) ?? (yield* input.latestSequence);
+      for (const threadId of provisional) yield* markDirty(threadId);
+      provisional.clear();
+    }
     yield* Stream.runForEach(input.events(cursor), (stored) =>
       Effect.gen(function* () {
-        const source = inheritedSource(stored.event);
-        if (source !== null) addFork(stored.event.threadId, source);
-        if (changesFailureLines(stored.event)) yield* markWithForks(stored.event.threadId);
+        if (changesFailureLines(stored.event)) yield* markDirty(stored.event.threadId);
         cursor = stored.sequence;
       }),
     );
@@ -180,10 +168,16 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(in
     for (const [threadId, entry] of Array.from(pending)) {
       if (entry.dueAt > now) continue;
       pending.delete(threadId);
+      const hadCursor = cursor !== null;
+      // The thread and every fork inheriting its rows, which reads them live from it.
       const exit = yield* Effect.exit(
-        refreshPromachosFailureLines(threadId).pipe(Effect.provide(services)),
+        Effect.andThen(refreshPromachosFailureLines(threadId), input.forksOf(threadId)).pipe(
+          Effect.provide(services),
+        ),
       );
       if (Exit.isSuccess(exit)) {
+        if (!hadCursor) provisional.add(threadId);
+        for (const fork of exit.value) yield* markDirty(fork);
         if (input.refreshed !== undefined) yield* Queue.offer(input.refreshed, threadId);
         continue;
       }
@@ -220,7 +214,16 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(in
 
   yield* supervise.pipe(Effect.provide(services), Effect.forkScoped);
   yield* Effect.andThen(refreshDue, waitForWork).pipe(Effect.forever, Effect.forkScoped);
-  return { ensure: markWithForks };
+  /** Queues a thread whose lines were never derived; a client is about to read it. */
+  const ensure = (threadId: ThreadId) =>
+    input.computed(threadId).pipe(
+      Effect.flatMap((known) => (known ? Effect.void : markDirty(threadId))),
+      Effect.provide(services),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Promachos failure lines could not check a thread", { threadId, cause }),
+      ),
+    );
+  return { ensure };
 });
 
 /** Fork (promachos-mode): asks for a thread's red lines when none were ever computed for it. */
@@ -251,17 +254,31 @@ export const storeInputs = Effect.gen(function* () {
       `;
     }),
     latestSequence: eventSink.latestSequence(),
-    forks: sql<{ readonly thread_id: ThreadId; readonly source_thread_id: ThreadId }>`
-      SELECT thread_id, json_extract(payload_json, '$.forkedFrom.threadId') AS source_thread_id
-      FROM orchestration_v2_projection_threads
-      WHERE deleted_at IS NULL
-        AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
-        AND json_extract(payload_json, '$.lineage.sideChat') IS NOT 1
-    `.pipe(
-      Effect.map((rows) =>
-        rows.map((row) => ({ threadId: row.thread_id, sourceThreadId: row.source_thread_id })),
-      ),
-    ),
+    // Forks share their source's lineage root, which is indexed; walk the forks from there.
+    forksOf: Effect.fnUntraced(function* (threadId: ThreadId) {
+      const rows = yield* sql<{
+        readonly thread_id: ThreadId;
+        readonly source_thread_id: ThreadId | null;
+      }>`
+        SELECT family.thread_id,
+          CASE
+            WHEN json_extract(family.payload_json, '$.forkedFrom.type') = 'run'
+              AND json_extract(family.payload_json, '$.lineage.sideChat') IS NOT 1
+            THEN json_extract(family.payload_json, '$.forkedFrom.threadId')
+          END AS source_thread_id
+        FROM orchestration_v2_projection_threads AS source
+        JOIN orchestration_v2_projection_threads AS family
+          ON CASE WHEN json_valid(family.payload_json) THEN json_extract(family.payload_json, '$.lineage.rootThreadId') END
+            = CASE WHEN json_valid(source.payload_json) THEN json_extract(source.payload_json, '$.lineage.rootThreadId') END
+        WHERE source.thread_id = ${threadId} AND family.deleted_at IS NULL
+      `;
+      return rows.flatMap((row) => (row.source_thread_id === threadId ? [row.thread_id] : []));
+    }),
+    computed: (threadId: ThreadId) =>
+      sql<{ readonly known: number }>`
+        SELECT json_type(payload_json, '$.promachosFailureLines') IS NOT NULL AS known
+        FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
+      `.pipe(Effect.map((rows) => rows[0] === undefined || rows[0].known === 1)),
     events: (afterSequence: number) => eventSink.stream({ afterSequence }),
   };
 });
@@ -276,3 +293,11 @@ export const layer = Layer.effect(
     return PromachosFailureLines.of({ ensure: follower.ensure });
   }),
 );
+
+/** Fork (promachos-mode): a thread a client reads gets its red lines if it never had them. */
+export const ensureForReader = (threadId: ThreadId) =>
+  Effect.serviceOption(PromachosFailureLines).pipe(
+    Effect.flatMap((service) =>
+      service._tag === "Some" ? service.value.ensure(threadId) : Effect.void,
+    ),
+  );

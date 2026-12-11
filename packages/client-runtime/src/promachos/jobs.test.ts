@@ -400,6 +400,9 @@ describe("red failure lines", () => {
       sequence,
       threadId,
     );
+  /** A status line that names no job. */
+  const plainReport = (id: string, sequence: number, lineKind = "failed") =>
+    written(statusLine(id, sequence % 60, { kind: lineKind, text: "Reported" }), sequence);
   const prWake = (
     id: string,
     sequence: number,
@@ -753,12 +756,22 @@ describe("red failure lines", () => {
       name: "a failed command clears at a later failed status line, not an earlier one",
       runs: [run("run-1", "completed")],
       turnItems: [
-        report("early", 10, "delegated_task", "x"),
+        plainReport("early", 10),
         command("a", 12, "run-1", undefined, 11),
         command("b", 16, "run-1", undefined, 13),
-        report("later", 14, "delegated_task", "x", "needs_you"),
+        plainReport("later", 14, "needs_you"),
       ],
       red: ["command:b"],
+    },
+    {
+      name: "a status line about another job leaves a failed command red",
+      runs: [run("run-1", "completed")],
+      turnItems: [
+        command("shell", 12, "run-1", undefined, 11),
+        report("pr-8", 14, "pull_request", prUrl(8)),
+        report("task", 15, "delegated_task", "t1"),
+      ],
+      red: ["command:shell"],
     },
     {
       name: "a reply, a done line, an earlier report and another job's report",

@@ -10,13 +10,11 @@ import * as DateTime from "effect/DateTime";
 import { statusLineFromToolItem } from "./toolOutput.ts";
 
 /**
- * Fork (promachos-mode): what clears a red failure line: a `failed`/`needs_you` status line written
- * after it that names its job, or any such line for a failure no job names. "After" compares the
- * store-wide write sequences, never wall clocks. Kept as the latest such line per job, so each
- * failure is checked in constant time.
+ * Fork (promachos-mode): a red line clears at a later `failed`/`needs_you` status line naming its
+ * job; a command (no job) only at such a line naming no job. Later means a higher write sequence.
  */
 interface Reports {
-  /** The latest sequence of any reporting line. */
+  /** The latest sequence of a reporting line that names no job. */
   readonly any: number;
   readonly byJob: ReadonlyMap<string, number>;
 }
@@ -217,9 +215,9 @@ function failureOccurrences(source: FailureSource): {
     ) {
       const line = statusLineFromToolItem({ toolName: item.toolName, output: item.output });
       if (line !== undefined && (line.kind === "failed" || line.kind === "needs_you")) {
-        any = Math.max(any, sequence);
         const job = line.job?.id;
-        if (job !== undefined) byJob.set(job, Math.max(byJob.get(job) ?? -1, sequence));
+        if (job === undefined) any = Math.max(any, sequence);
+        else byJob.set(job, Math.max(byJob.get(job) ?? -1, sequence));
       }
     }
   }

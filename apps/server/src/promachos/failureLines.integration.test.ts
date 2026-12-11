@@ -17,6 +17,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -370,7 +371,10 @@ const follow = (
     return { current, retrying, restarted, ensure };
   });
 
-it.effect("an existing fork's lines follow a remote task that fails into its source", () =>
+it.effect.each([
+  { when: "before the follower starts", duringStartup: false },
+  { when: "while the follower takes its cursor", duringStartup: true },
+])("a fork made $when follows a remote task that fails into its source", ({ duringStartup }) =>
   Effect.gen(function* () {
     const { homeThread, write } = yield* history;
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -443,7 +447,7 @@ it.effect("an existing fork's lines follow a remote task that fails into its sou
       },
     ]);
     const fork = ThreadId.make("remote-parent-fork");
-    yield* orchestrator.dispatch({
+    const makeFork = orchestrator.dispatch({
       type: "thread.fork",
       commandId: CommandId.make("remote-parent-fork"),
       sourceThreadId: parent,
@@ -452,7 +456,20 @@ it.effect("an existing fork's lines follow a remote task that fails into its sou
       createdBy: "user",
       creationSource: "web",
     });
-    const { current } = yield* follow();
+    if (!duringStartup) yield* makeFork;
+    const eventSink = yield* EventSinkV2;
+    const forked = yield* Deferred.make<void>();
+    // During startup the fork lands just before the follower reads its starting sequence.
+    const { current } = yield* follow({
+      latestSequence: duringStartup
+        ? makeFork.pipe(
+            Effect.orDie,
+            Effect.andThen(eventSink.latestSequence()),
+            Effect.tap(() => Deferred.succeed(forked, undefined)),
+          )
+        : eventSink.latestSequence(),
+    });
+    if (duringStartup) yield* Deferred.await(forked);
     const taskId = (yield* orchestrator.getThreadProjection(parent)).subagents[0]!.id;
     yield* orchestrator.dispatch({
       type: "delegated_task.remote.complete",
@@ -555,4 +572,32 @@ it.effect("a thread whose lines were never computed gets them when a client open
     yield* current(threadId);
     assert.deepEqual(yield* lines(threadId), ["command:shell"]);
   }).pipe(Effect.scoped, Effect.provide(harness("promachos-lazy"))),
+);
+
+it.effect("an open while the follower has no cursor is redone once it has one", () =>
+  Effect.gen(function* () {
+    const { turn, failedCommand, homeThread } = yield* history;
+    const eventSink = yield* EventSinkV2;
+    const threadId = ThreadId.make("promachos-provisional");
+    yield* homeThread(threadId);
+    const first = yield* turn(threadId, 1, "message-1", 1);
+    let startFailures = 1;
+    const { current, ensure, restarted } = yield* follow({
+      latestSequence: Effect.suspend((): Effect.Effect<number, FollowError> =>
+        startFailures-- > 0
+          ? Effect.fail(new InjectedFault({ at: "sequence read" }))
+          : eventSink.latestSequence(),
+      ),
+    });
+    yield* Queue.take(restarted);
+    // A client opens the thread before the follower has a cursor: its lines are computed now.
+    yield* ensure(threadId);
+    yield* current(threadId);
+    assert.deepEqual(yield* lines(threadId), []);
+    // A command then fails before the follower takes its cursor, so no event replays it.
+    yield* failedCommand(threadId, first, "shell", 2);
+    yield* TestClock.adjust("1 second");
+    yield* current(threadId);
+    assert.deepEqual(yield* lines(threadId), ["command:shell"]);
+  }).pipe(Effect.scoped, Effect.provide(harness("promachos-provisional"))),
 );

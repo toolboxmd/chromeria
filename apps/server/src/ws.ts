@@ -1452,6 +1452,9 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     readonly acceptPrunedOffWindowMessages?: boolean;
   }) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+    // Fork (promachos-mode): snapshot, resume and reconnect all start here, so a thread whose red
+    // lines were never derived gets them now, as an event on the stream this opens.
+    yield* PromachosFailureLines.ensureForReader(input.threadId);
     const dedupeBodies = input.acceptDedupedBodies === true;
     const textDeltas = input.acceptTextDeltas === true;
     const compactItemBodies = input.acceptCompactItemBodies === true;
@@ -1571,14 +1574,6 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         ),
       );
       const { snapshotSequence } = snapshot;
-      // Fork (promachos-mode): a thread never refreshed since red lines existed gets them now,
-      // as a live update right after this snapshot.
-      if (snapshot.projection.thread.promachosFailureLines === undefined) {
-        const failureLines = yield* Effect.serviceOption(
-          PromachosFailureLines.PromachosFailureLines,
-        );
-        if (Option.isSome(failureLines)) yield* failureLines.value.ensure(input.threadId);
-      }
       const snapshotItem = useBoundedSnapshot
         ? buildBoundedThreadStreamSnapshot({
             ...snapshot,
