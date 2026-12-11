@@ -2102,7 +2102,7 @@ export const layerWebResearchToolkit = Layer.effectDiscard(registerWebResearch()
   Layer.provide(ResearchHost.layer),
 );
 
-const layerWebResearch = layerWebResearchToolkit.pipe(
+export const layerWebResearch = layerWebResearchToolkit.pipe(
   Layer.provide(SessionRead.layer),
   Layer.provide(
     WebResearch.layer.pipe(
@@ -2310,7 +2310,7 @@ const layerWorkflowToolkit = toolkitRegistration(WorkflowToolkit, WorkflowHandle
 
 export const layerMessageToolkit = toolkitRegistration(MessageToolkit, MessageHandlers.layer);
 
-const layerWorktreeToolkitRegistration = toolkitRegistration(
+export const layerWorktreeToolkitRegistration = toolkitRegistration(
   WorktreeToolkit,
   WorktreeHandlers.layer,
 ).pipe(Layer.provide(WorktreeMcpService.layer));
@@ -2352,7 +2352,10 @@ export const layerPullRequestsToolkit = toolkitRegistration(
   PullRequestsHandlers.layer,
 ).pipe(Layer.provide(PullRequestWatchService.layer));
 
-const layerIssuesToolkit = toolkitRegistration(IssueTrackerToolkit, IssuesHandlers.trackerLayer);
+export const layerIssuesToolkit = toolkitRegistration(
+  IssueTrackerToolkit,
+  IssuesHandlers.trackerLayer,
+);
 
 // Fork: Issue links (toolboxmd/t3code#28).
 const layerIssueLinksToolkitRegistration = toolkitRegistration(
@@ -2751,6 +2754,65 @@ export const layerInProcessMcpServer = McpServer.middleware<{
     ),
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
+
+export interface InProcessMcpToolEntry {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: unknown;
+}
+
+export class InProcessMcpExecutor extends Context.Service<
+  InProcessMcpExecutor,
+  {
+    readonly listTools: () => ReadonlyArray<InProcessMcpToolEntry>;
+    readonly callTool: (input: {
+      readonly name: string;
+      readonly arguments: Record<string, unknown>;
+      readonly scope: McpInvocationContext.McpInvocationScope;
+    }) => Effect.Effect<
+      McpSchema.CallToolResult,
+      McpSchema.InternalError | McpSchema.InvalidParams | McpSchema.McpErrorBase
+    >;
+  }
+>()("t3/mcp/McpHttpServer/InProcessMcpExecutor") {}
+
+const IN_PROCESS_MCP_CLIENT = McpSchema.McpServerClient.of({
+  clientId: 0,
+  clientCapabilities: {},
+  clientInfo: { name: "t3-code-in-process", version: packageJson.version },
+  protocolVersion: "2025-06-18",
+  initializePayload: {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "t3-code-in-process", version: packageJson.version },
+  },
+  getClient: Effect.die("In-process MCP calls do not expose a client RPC handle."),
+});
+
+export const layerInProcessMcpExecutor = Layer.effect(
+  InProcessMcpExecutor,
+  Effect.map(McpServer.McpServer, (server) =>
+    InProcessMcpExecutor.of({
+      listTools: () =>
+        server.tools.map(({ tool }) => ({
+          name: tool.name,
+          description: tool.description ?? "",
+          inputSchema: tool.inputSchema,
+        })),
+      callTool: Effect.fn("InProcessMcpExecutor.callTool")((input) =>
+        server
+          .callTool({
+            name: input.name,
+            arguments: input.arguments,
+          })
+          .pipe(
+            Effect.provideService(McpSchema.McpServerClient, IN_PROCESS_MCP_CLIENT),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, input.scope),
+          ),
+      ),
+    }),
+  ),
+);
 
 export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
   Layer.merge(

@@ -79,8 +79,10 @@ import * as OpenRouterSignIn from "./speech/OpenRouterSignIn.ts";
 import { speechStreamRouteLayer } from "./speech/stream.ts";
 import { promachosVoiceRouteLayer } from "./promachos/voice/PromachosVoiceRoute.ts";
 import * as PromachosVoiceConfig from "./promachos/voice/PromachosVoiceConfig.ts";
+import * as PromachosVoiceMcpBridge from "./promachos/voice/PromachosVoiceMcpBridge.ts";
 import * as PromachosVoiceService from "./promachos/voice/PromachosVoiceService.ts";
 import * as PromachosVoiceStore from "./promachos/voice/PromachosVoiceStore.ts";
+import * as ToolFailures from "./mcp/ToolFailures.ts";
 import * as CommandReceiptStoreV2 from "./orchestration-v2/CommandReceiptStore.ts";
 import * as EventStoreV2 from "./orchestration-v2/EventStore.ts";
 import * as SpeechSynthesisStreams from "./speech/synthesisStreams.ts";
@@ -1070,6 +1072,31 @@ const layerMakeRoutes = Layer.mergeAll(
           Layer.mergeAll(
             PromachosVoiceStore.layer,
             PromachosVoiceConfig.layer,
+            PromachosVoiceMcpBridge.layer.pipe(
+              Layer.provide(
+                McpHttpServer.layerInProcessMcpExecutor.pipe(
+                  Layer.provide(
+                    Layer.mergeAll(
+                      McpHttpServer.layerOrchestratorToolkit,
+                      McpHttpServer.layerThreadToolkit,
+                      McpHttpServer.layerProjectRegistration,
+                      McpHttpServer.layerEnvironmentToolkit,
+                      McpHttpServer.layerPullRequestsToolkit,
+                      McpHttpServer.layerIssuesToolkit,
+                      McpHttpServer.layerWorktreeToolkitRegistration,
+                      McpHttpServer.layerWebResearch,
+                    ).pipe(
+                      Layer.provide(ToolFailures.layer),
+                      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+                    ),
+                  ),
+                ),
+              ),
+              Layer.provide(RuntimeLayer.layerThreadMcpConfig),
+              Layer.provide(RuntimeLayer.layerBareLaunchProvided),
+              Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
+              Layer.provide(ProjectionStoreV2.layer),
+            ),
             SecretResolver.layer,
             ProjectionStoreV2.layer,
             ProjectStore.layer,

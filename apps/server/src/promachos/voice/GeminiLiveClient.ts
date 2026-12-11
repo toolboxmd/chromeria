@@ -10,6 +10,10 @@ import { HttpClient } from "effect/http";
 
 const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
+import {
+  DEFAULT_PROMACHOS_VOICE_THINKING_LEVEL,
+  type GeminiLiveThinkingLevel,
+} from "./PromachosVoiceConfig.ts";
 import type { PromachosVoiceToolCall } from "./PromachosVoiceTools.ts";
 
 export class GeminiLiveConnectionError extends Schema.TaggedError<GeminiLiveConnectionError>()(
@@ -30,12 +34,17 @@ export class GeminiLiveConnectionError extends Schema.TaggedError<GeminiLiveConn
   }
 }
 
+export type GeminiLiveInteractionStatus = "IN_PROGRESS" | "IDLE";
+
 export type GeminiLiveEvent =
   | { readonly type: "audio"; readonly pcm24k: Uint8Array }
   | { readonly type: "input_transcription"; readonly text: string; readonly finished: boolean }
   | { readonly type: "output_transcription"; readonly text: string; readonly finished: boolean }
   | { readonly type: "interrupted" }
-  | { readonly type: "turn_complete" }
+  | {
+      readonly type: "turn_complete";
+      readonly interactionStatus?: GeminiLiveInteractionStatus | undefined;
+    }
   | { readonly type: "tool_call"; readonly functionCalls: ReadonlyArray<PromachosVoiceToolCall> }
   | { readonly type: "tool_call_cancellation"; readonly ids: ReadonlyArray<string> }
   | {
@@ -54,6 +63,7 @@ export interface GeminiLiveSetupOptions {
   readonly language: string;
   readonly systemInstruction: string;
   readonly tools: ReadonlyArray<Readonly<Record<string, unknown>>>;
+  readonly thinkingLevel?: GeminiLiveThinkingLevel | undefined;
   readonly resumptionHandle?: string | null | undefined;
   readonly setupTimeout: Duration.Duration;
 }
@@ -84,7 +94,13 @@ function normalizeGeminiLiveModel(model: string): string {
 export function buildGeminiLiveSetupPayload(
   options: Pick<
     GeminiLiveSetupOptions,
-    "model" | "voice" | "language" | "systemInstruction" | "tools" | "resumptionHandle"
+    | "model"
+    | "voice"
+    | "language"
+    | "systemInstruction"
+    | "tools"
+    | "thinkingLevel"
+    | "resumptionHandle"
   >,
 ): Record<string, unknown> {
   const speechConfig: Record<string, unknown> = {
@@ -99,14 +115,27 @@ export function buildGeminiLiveSetupPayload(
   }
 
   const normalizedModel = normalizeGeminiLiveModel(options.model);
-  // Only Gemini 4 Live models support thinkingLevel: "MINIMAL".
+  // Only Gemini 4 Live models support thinkingLevel in thinkingConfig.
   // Standard Gemini 3.8 Live rejects thinkingConfig and Gemini 3.8 Live Extended Thinking rejects MINIMAL.
-  const supportsMinimalThinkingLevel = /^models\/gemini-4(?:\.|[-/]|$)/i.test(normalizedModel);
+  const isGemini4Live = /^models\/gemini-4(?:\.|[-/]|$)/i.test(normalizedModel);
+  const effectiveThinkingLevel = isGemini4Live
+    ? (options.thinkingLevel ?? DEFAULT_PROMACHOS_VOICE_THINKING_LEVEL)
+    : undefined;
+  const useNonBlockingTools =
+    effectiveThinkingLevel !== undefined && effectiveThinkingLevel !== "MINIMAL";
+  const functionDeclarations = useNonBlockingTools
+    ? options.tools.map((declaration) => ({
+        ...declaration,
+        behavior: "NON_BLOCKING",
+      }))
+    : options.tools;
 
   const generationConfig: Record<string, unknown> = {
     responseModalities: ["AUDIO"],
     speechConfig,
-    ...(supportsMinimalThinkingLevel ? { thinkingConfig: { thinkingLevel: "MINIMAL" } } : {}),
+    ...(effectiveThinkingLevel !== undefined
+      ? { thinkingConfig: { thinkingLevel: effectiveThinkingLevel } }
+      : {}),
   };
 
   return {
@@ -118,7 +147,7 @@ export function buildGeminiLiveSetupPayload(
       },
       tools: [
         {
-          functionDeclarations: options.tools,
+          functionDeclarations,
         },
       ],
       contextWindowCompression: {
@@ -147,7 +176,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function parseServerMessage(raw: unknown): ReadonlyArray<GeminiLiveEvent> {
+export function parseGeminiLiveServerMessage(raw: unknown): ReadonlyArray<GeminiLiveEvent> {
   const msg = asRecord(raw);
   if (!msg) return [];
   const out: GeminiLiveEvent[] = [];
@@ -245,7 +274,13 @@ function parseServerMessage(raw: unknown): ReadonlyArray<GeminiLiveEvent> {
     }
 
     if (serverContent.turnComplete === true) {
-      out.push({ type: "turn_complete" });
+      const rawStatus = serverContent.interactionStatus;
+      const interactionStatus: GeminiLiveInteractionStatus | undefined =
+        rawStatus === "IN_PROGRESS" || rawStatus === "IDLE" ? rawStatus : undefined;
+      out.push({
+        type: "turn_complete",
+        ...(interactionStatus === undefined ? {} : { interactionStatus }),
+      });
     }
   }
 
@@ -316,7 +351,7 @@ export const connectGeminiLive = Effect.fn("GeminiLiveClient.connect")(
       if (record && "setupComplete" in record) {
         Deferred.doneUnsafe(setupReady, Exit.void);
       }
-      const incoming = parseServerMessage(parsed);
+      const incoming = parseGeminiLiveServerMessage(parsed);
       for (const event of incoming) {
         Queue.offerUnsafe(events, event);
       }
@@ -357,18 +392,44 @@ export const connectGeminiLive = Effect.fn("GeminiLiveClient.connect")(
     );
 
     const sendJson = (payload: unknown): Effect.Effect<void, GeminiLiveConnectionError> =>
-      Effect.try({
-        try: () => {
-          if (ws.readyState !== NodeWS.WebSocket.OPEN) {
-            throw new Error("socket not open");
+      Effect.callback<void, GeminiLiveConnectionError>((resume) => {
+        const failSend = () =>
+          resume(
+            Effect.fail(
+              new GeminiLiveConnectionError({
+                code: "send_failed",
+                detail: "Failed to send frame to Gemini Live.",
+              }),
+            ),
+          );
+        if (ws.readyState !== NodeWS.WebSocket.OPEN) {
+          failSend();
+          return;
+        }
+        let encoded: string;
+        try {
+          encoded = encodeUnknownJson(payload);
+        } catch {
+          failSend();
+          return;
+        }
+        let settled = false;
+        const done = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          if (err) {
+            failSend();
+          } else {
+            resume(Effect.void);
           }
-          ws.send(encodeUnknownJson(payload));
-        },
-        catch: () =>
-          new GeminiLiveConnectionError({
-            code: "send_failed",
-            detail: "Failed to send frame to Gemini Live.",
-          }),
+        };
+        try {
+          ws.send(encoded, (err) => {
+            done(err);
+          });
+        } catch (error) {
+          done(error instanceof Error ? error : new Error(String(error)));
+        }
       });
 
     const close = Effect.sync(() => {
