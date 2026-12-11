@@ -163,3 +163,7 @@ export const START_FILE_DRAG_CHANNEL = "desktop:start-file-drag";
 export const IS_CUSTOM_FRONTEND_CHANNEL = "desktop:is-custom-frontend";
 export const RESTORE_BUNDLED_FRONTEND_CHANNEL = "desktop:restore-bundled-frontend";
 export const CHOOSE_CUSTOM_FRONTEND_CHANNEL = "desktop:choose-custom-frontend";
+export const GET_RENEWAL_RECORD_CHANNEL = "desktop:renewal-record:get";
+export const COMPARE_RENEWAL_RECORD_CHANNEL = "desktop:renewal-record:compare";
+
+export const COOKIE_MIRROR_CONNECTION_CHANNEL = "cookie-mirror:connection";
