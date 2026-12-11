@@ -323,13 +323,12 @@ const make = Effect.gen(function* () {
       Effect.map(
         (pins) =>
           <A, E, R>(host: string, read: Effect.Effect<A, E, R>) =>
-            pins
-              .find(([pinnedHost]) => pinnedHost === host)![1]
-              .pipe(
-                Effect.flatMap((pinned) =>
-                  read.pipe(Effect.provideService(GitHubApi.PinnedGitHubCredential, pinned)),
-                ),
+            read.pipe(
+              Effect.provideServiceEffect(
+                GitHubApi.PinnedGitHubCredential,
+                pins.find(([pinnedHost]) => pinnedHost === host)![1],
               ),
+            ),
       ),
     );
 

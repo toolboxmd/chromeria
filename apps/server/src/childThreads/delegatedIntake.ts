@@ -17,6 +17,7 @@ export const dispatchDelegatedRequest = Effect.fn("childThreads.dispatchDelegate
     const destination = yield* projects.getShell(projectId).pipe(
       Effect.mapError(
         () =>
+          // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
           new OrchestratorMcpFailure({
             code: "orchestration_error",
             message: "Unable to read destination project.",

@@ -2541,6 +2541,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         const input = yield* decodeCommandInput(untrusted).pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "invalid_request",
                 message: "Invalid typed device command.",
@@ -2550,6 +2551,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         const originalScope = yield* Invocation.requireThreadMcpCapability("device").pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "capability_denied",
                 message: "Agent device access is unavailable for this caller.",

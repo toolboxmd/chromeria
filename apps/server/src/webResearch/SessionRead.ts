@@ -143,6 +143,7 @@ const make = Effect.gen(function* () {
       const scope = yield* Invocation.requireThreadMcpCapability("preview").pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
             new OrchestratorMcpFailure({
               code: "capability_denied",
               message: "Session reads require the calling thread's preview capability.",

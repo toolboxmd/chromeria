@@ -15,6 +15,7 @@ export class ForkCommitGuardRejected extends Schema.TaggedError<ForkCommitGuardR
       "invalid_transition",
       "storage_failure",
     ]),
+    cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message() {

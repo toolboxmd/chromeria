@@ -73,8 +73,9 @@ function agentDeviceQuickStart(
 
 const requireDeviceAccess = McpInvocationContext.requireThreadMcpCapability("device").pipe(
   Effect.mapError(
-    () =>
+    (cause) =>
       new DeviceToolUnavailableError({
+        cause,
         reason: "Agent device access is turned off for this environment.",
       }),
   ),

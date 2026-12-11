@@ -1,4 +1,3 @@
-// oxlint-disable effecttsgo/node-builtin-import -- SQLite reads Chromium's copied quota index at this boundary.
 import * as NodeSqlite from "node:sqlite";
 import * as NodeModule from "node:module";
 import { AuthRenewalCommitment } from "@t3tools/contracts";

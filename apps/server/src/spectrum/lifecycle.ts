@@ -37,13 +37,16 @@ export const lifecyclePlan = (snapshot: OrchestrationV2AppThread): ForkCommitPla
   guards: [
     Effect.gen(function* () {
       const projection = yield* ProjectionStoreV2;
-      const current = yield* projection
-        .getThread(snapshot.id)
-        .pipe(
-          Effect.mapError(
-            () => new ForkCommitGuardRejected({ threadId: snapshot.id, kind: "storage_failure" }),
-          ),
-        );
+      const current = yield* projection.getThread(snapshot.id).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ForkCommitGuardRejected({
+              cause,
+              threadId: snapshot.id,
+              kind: "storage_failure",
+            }),
+        ),
+      );
       if (!sameThread(snapshot, current))
         return yield* new ForkCommitGuardRejected({
           threadId: snapshot.id,

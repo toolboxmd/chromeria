@@ -244,8 +244,9 @@ const plan = Effect.fn("Spectrum.commandPlan")(function* (
             );
             acceptanceCommit = admitted.commit.pipe(
               Effect.mapError(
-                () =>
+                (cause) =>
                   new ForkCommitGuardRejected({
+                    cause,
                     threadId: state.threadId,
                     kind: "invalid_transition",
                   }),

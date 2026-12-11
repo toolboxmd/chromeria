@@ -87,6 +87,7 @@ export const abandonScheduledReport = Effect.fn("Spectrum.abandonScheduledReport
   }).pipe(
     Effect.mapError(
       () =>
+        // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; clients show only this message
         new SpectrumReportAbandonError({
           message: "The report could not be abandoned. Refresh and try again.",
         }),

@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers -- Native callbacks and cancellable queue waits use the host event loop.
+// oxlint-disable effecttsgo/global-timers -- Native callbacks and cancellable queue waits use the host event loop.
 import {
   PREVIEW_WATCH_MAX_PAYLOAD_BYTES,
   PREVIEW_WATCH_MAX_EVENTS,

@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import
+// oxlint-disable effecttsgo/node-builtin-import -- Effect has no incremental digest; the walk hashes lstat and readdir results as it goes.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import {

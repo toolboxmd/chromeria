@@ -83,6 +83,7 @@ it.effect.each([{ bare: {} }, { threads: [{ bare: {} }] }, { colors: [{ bare: {}
         return Schema.decodeEffect(input.success)(result).pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message: "Invalid fixture response",

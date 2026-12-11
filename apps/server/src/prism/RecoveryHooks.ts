@@ -103,8 +103,9 @@ export const layer = Layer.effect(
               ${command.type === "run.interrupt" && command.holdQueue !== true ? sql`AND source_run_id=${command.runId}` : sql``}`.pipe(
                     Effect.asVoid,
                     Effect.mapError(
-                      () =>
+                      (cause) =>
                         new ForkCommitGuardRejected({
+                          cause,
                           threadId: command.threadId,
                           kind: "storage_failure",
                         }),

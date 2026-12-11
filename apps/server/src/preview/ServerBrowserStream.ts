@@ -56,7 +56,6 @@ import * as Digest from "effect/crypto/Digest";
 import * as Scope from "effect/Scope";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
-import * as Exit from "effect/Exit";
 import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -194,6 +193,7 @@ export const layerViewers = Layer.effect(
       yield* browser.value.authorizeViewer(input.resource).pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
             new OrchestratorMcpFailure({
               code: "session_unavailable",
               message: "This exact browser opening is no longer available.",
@@ -368,9 +368,7 @@ export const layerViewers = Layer.effect(
         };
         return yield* authority.value.checkRecord(envelope.recordId).pipe(
           Effect.andThen(issue(session.sessionId, binding)),
-          Effect.onExit((exit) =>
-            Exit.isFailure(exit) ? closeRemote(binding).pipe(Effect.asVoid) : Effect.void,
-          ),
+          Effect.onError(() => closeRemote(binding).pipe(Effect.asVoid)),
         );
       }),
       accept: Effect.fn("ServerBrowserStream.accept")(function* (scope, input) {
@@ -774,29 +772,28 @@ const makeHandler = Effect.fn("ServerBrowserStream.makeHandler")(
       return yield* serveDownload(browser, params, access?.recheck, access?.invalidated);
     if (kind === "upload")
       return yield* receiveUpload(browser, params, access?.recheck, access?.viewerId);
-    const viewing =
-      access ??
-      (yield* Effect.gen(function* () {
-        const session = yield* authenticateMediaRequest(AuthOrchestrationReadScope);
-        const canOperate =
-          session.scopes.includes(AuthPreviewOperateScope) && params.get("interactive") !== "false";
-        const read = yield* EnvironmentAuth.nativeSessionAuthorization(
-          session,
-          AuthOrchestrationReadScope,
-        );
-        const operate = canOperate
-          ? yield* EnvironmentAuth.nativeSessionAuthorization(session, AuthPreviewOperateScope)
-          : Effect.void;
-        const sessionOwner = yield* Effect.serviceOption(SessionStore.SessionStore);
-        return {
-          viewerId: session.sessionId,
-          canOperate,
-          recheck: read.pipe(Effect.andThen(operate)),
-          invalidated: Option.isSome(sessionOwner)
-            ? sessionOwner.value.awaitInvalidation(session.sessionId)
-            : Effect.never,
-        };
-      }));
+    const authenticateViewer = Effect.gen(function* () {
+      const session = yield* authenticateMediaRequest(AuthOrchestrationReadScope);
+      const canOperate =
+        session.scopes.includes(AuthPreviewOperateScope) && params.get("interactive") !== "false";
+      const read = yield* EnvironmentAuth.nativeSessionAuthorization(
+        session,
+        AuthOrchestrationReadScope,
+      );
+      const operate = canOperate
+        ? yield* EnvironmentAuth.nativeSessionAuthorization(session, AuthPreviewOperateScope)
+        : Effect.void;
+      const sessionOwner = yield* Effect.serviceOption(SessionStore.SessionStore);
+      return {
+        viewerId: session.sessionId,
+        canOperate,
+        recheck: read.pipe(Effect.andThen(operate)),
+        invalidated: Option.isSome(sessionOwner)
+          ? sessionOwner.value.awaitInvalidation(session.sessionId)
+          : Effect.never,
+      };
+    });
+    const viewing = access ?? (yield* authenticateViewer);
     const { canOperate } = viewing;
     const recheck: PreviewRecheck = viewing.recheck;
     const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
@@ -1072,10 +1069,10 @@ const serveDownload = Effect.fn("ServerBrowserStream.serveDownload")(function* (
 ) {
   const recheck =
     authorization ??
-    (yield* Effect.gen(function* () {
-      const session = yield* authenticateMediaRequest(AuthOrchestrationReadScope);
-      return yield* EnvironmentAuth.nativeSessionAuthorization(session, AuthOrchestrationReadScope);
-    }));
+    (yield* EnvironmentAuth.nativeSessionAuthorization(
+      yield* authenticateMediaRequest(AuthOrchestrationReadScope),
+      AuthOrchestrationReadScope,
+    ));
   yield* recheck;
   const download = yield* browser.openDownload({
     threadId: params.get("threadId") ?? "",
@@ -1159,11 +1156,16 @@ const receiveUpload = Effect.fn("ServerBrowserStream.receiveUpload")(function* (
 ) {
   const recheck =
     authorization ??
-    (yield* Effect.gen(function* () {
-      const session = yield* authenticateMediaRequest(AuthPreviewOperateScope);
-      resourceViewerId = session.sessionId;
-      return yield* EnvironmentAuth.nativeSessionAuthorization(session, AuthPreviewOperateScope);
-    }));
+    (yield* authenticateMediaRequest(AuthPreviewOperateScope).pipe(
+      Effect.tap((session) =>
+        Effect.sync(() => {
+          resourceViewerId = session.sessionId;
+        }),
+      ),
+      Effect.flatMap((session) =>
+        EnvironmentAuth.nativeSessionAuthorization(session, AuthPreviewOperateScope),
+      ),
+    ));
   yield* recheck;
   const request = yield* HttpServerRequest.HttpServerRequest;
   const fs = yield* FileSystem.FileSystem;

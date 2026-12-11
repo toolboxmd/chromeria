@@ -122,6 +122,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
           downloads: yield* decodePortableDownloads(response.downloads).pipe(
             Effect.mapError(
               () =>
+                // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
                 new OrchestratorMcpFailure({
                   code: "invalid_request",
                   message: "Portable native browser downloads are unsupported by this host.",
@@ -371,6 +372,7 @@ export const claimPreviewRecording = Effect.fn("PreviewToolkit.claimRecording")(
           Effect.provideService(McpInvocationContext.McpInvocationContext, original),
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "capability_denied",
                 message: "The original invocation no longer has preview access.",

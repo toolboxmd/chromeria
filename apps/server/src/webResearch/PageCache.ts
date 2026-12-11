@@ -1,4 +1,3 @@
-// oxlint-disable effecttsgo/node-builtin-import -- compressed disposable cache bodies use Node's bounded zlib codec.
 import * as NodeZlib from "node:zlib";
 import * as NodeUtil from "node:util";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";

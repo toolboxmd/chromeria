@@ -57,7 +57,7 @@ import {
 
 export class ScheduledTaskCheckError extends Schema.TaggedError<ScheduledTaskCheckError>()(
   "ScheduledTaskCheckError",
-  { message: Schema.String },
+  { message: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {}
 
 /** What the reactor needs to know about a run's thread, read from the v2 projection. */
@@ -373,8 +373,9 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
         ? undefined
         : yield* readScheduledBare(task.id).pipe(
             Effect.mapError(
-              () =>
+              (cause) =>
                 new ScheduledTaskCheckError({
+                  cause,
                   message: "Could not read bare schedule authority.",
                 }),
             ),

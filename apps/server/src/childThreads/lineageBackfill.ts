@@ -73,7 +73,9 @@ export const backfillImportedLineage = Effect.fn("childThreads.backfillImportedL
     }>`SELECT payload_json FROM orchestration_v2_projection_threads`;
     const threads = yield* Effect.forEach(rows, (row) =>
       decodeThread(row.payload_json).pipe(
-        Effect.mapError(() => new ForkV1BackfillStepError({ backfillId: lineageBackfillId })),
+        Effect.mapError(
+          (cause) => new ForkV1BackfillStepError({ cause, backfillId: lineageBackfillId }),
+        ),
       ),
     );
     for (const thread of importedLineageRepairs(threads)) {

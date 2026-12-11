@@ -263,7 +263,9 @@ const make = Effect.gen(function* () {
           return yield* new SecretRequestError({ reason: "fields_mismatch" });
         yield* relay.value
           .answer(input, clientSessionId)
-          .pipe(Effect.mapError(() => new SecretRequestError({ reason: "store_failed" })));
+          .pipe(
+            Effect.mapError((cause) => new SecretRequestError({ cause, reason: "store_failed" })),
+          );
       } else if (input.answer.type !== "decline") {
         const values =
           input.answer.type === "reference"
@@ -327,7 +329,11 @@ const make = Effect.gen(function* () {
         if (remote && Option.isSome(relay))
           yield* relay.value
             .retire(input.threadId, item.id)
-            .pipe(Effect.mapError(() => new SecretRequestError({ reason: "record_failed" })));
+            .pipe(
+              Effect.mapError(
+                (cause) => new SecretRequestError({ cause, reason: "record_failed" }),
+              ),
+            );
         else {
           yield* removeLogged(storeName(ref));
           yield* removeFiles(ref);
@@ -504,9 +510,8 @@ const make = Effect.gen(function* () {
       // One directory that cannot be read or removed must not keep the
       // sweep from the rest; it is retried on the next sweep.
       removed += yield* Effect.gen(function* () {
-        const expired = yield* Effect.gen(function* () {
-          const names = yield* fileSystem.readDirectory(dir);
-          if (names.length === 0 && match[1] === undefined) return true;
+        const names = yield* fileSystem.readDirectory(dir);
+        if (names.length > 0 || match[1] !== undefined) {
           // An emptied temp directory has only its own time to go by.
           const times = yield* Effect.forEach(names.length > 0 ? names : [""], (name) =>
             fileSystem
@@ -515,9 +520,8 @@ const make = Effect.gen(function* () {
                 Effect.map((info) => Option.getOrElse(Option.map(info.mtime, Number), () => 0)),
               ),
           );
-          return now - Math.max(...times) > SECRET_REF_TTL_MS;
-        });
-        if (!expired) return 0;
+          if (now - Math.max(...times) <= SECRET_REF_TTL_MS) return 0;
+        }
         yield* fileSystem.remove(dir, { recursive: true, force: true });
         return 1;
       }).pipe(

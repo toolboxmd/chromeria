@@ -1,4 +1,4 @@
-import { parse, type DefaultTreeAdapterTypes } from "parse5";
+import { html as parse5Html, parse, type DefaultTreeAdapterTypes } from "parse5";
 import type { PageStatus } from "./schemas.ts";
 
 type Node = DefaultTreeAdapterTypes.Node;
@@ -67,7 +67,7 @@ export const extract = (html: string, url: string) => {
     if (
       title === undefined &&
       tag === "title" &&
-      node.namespaceURI === "http://www.w3.org/1999/xhtml" &&
+      node.namespaceURI === parse5Html.NS.HTML &&
       node.parentNode?.nodeName === "head"
     )
       title = compact(plain(node)).slice(0, 500);

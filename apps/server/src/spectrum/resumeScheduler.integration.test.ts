@@ -170,7 +170,7 @@ const checker = Effect.fnUntraced(function* (onCheck: () => void) {
     changed: Effect.void,
     reportsFence: (id) =>
       reportsFence(id).pipe(
-        Effect.mapError(() => new ScheduledTaskCheckError({ message: "Fence failed" })),
+        Effect.mapError((cause) => new ScheduledTaskCheckError({ cause, message: "Fence failed" })),
       ),
     runCheck: () =>
       Effect.sync(() => {

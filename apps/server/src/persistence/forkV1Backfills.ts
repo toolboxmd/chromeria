@@ -25,7 +25,7 @@ export interface ForkV1Backfill {
 
 export class ForkV1BackfillStepError extends Schema.TaggedError<ForkV1BackfillStepError>()(
   "ForkV1BackfillStepError",
-  { backfillId: Schema.String },
+  { backfillId: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {}
 
 export class ForkV1BackfillError extends Schema.TaggedError<ForkV1BackfillError>()(

@@ -48,9 +48,12 @@ const make = Effect.gen(function* () {
   const parents = new Map<string, AuthSessionId>();
   let generation = 0;
   const owner = Effect.fn("BrowserCookieMirror.owner")(function* (sessionId: AuthSessionId) {
-    const active = yield* sessions
-      .listActive()
-      .pipe(Effect.mapError(() => new CookieMirrorError({ reason: "unavailable" })));
+    const active = yield* (
+      sessions
+        .listActive()
+        // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; the mirror reads only the reason
+        .pipe(Effect.mapError(() => new CookieMirrorError({ reason: "unavailable" })))
+    );
     const client = active.find((client) => client.sessionId === sessionId);
     if (
       !client ||
@@ -64,21 +67,27 @@ const make = Effect.gen(function* () {
       if (!session.scopes.includes(AuthCookieMirrorWriteScope) || session.subject === "mcp-client")
         return yield* new CookieMirrorError({ reason: "forbidden" });
       yield* owner(session.sessionId);
-      const child = yield* sessions
-        .issue({
-          subject: `${COOKIE_MIRROR_CHILD_SUBJECT_PREFIX}${session.sessionId}`,
-          method: "bearer-access-token",
-          scopes: [AuthCookieMirrorWriteScope],
-          ttl: Duration.minutes(10),
-          client: { deviceType: "desktop", label: "Desktop browser cookie mirror" },
-          replaceActiveForSubjectAndMethod: true,
-        })
-        .pipe(Effect.mapError(() => new CookieMirrorError({ reason: "unavailable" })));
+      const child = yield* (
+        sessions
+          .issue({
+            subject: `${COOKIE_MIRROR_CHILD_SUBJECT_PREFIX}${session.sessionId}`,
+            method: "bearer-access-token",
+            scopes: [AuthCookieMirrorWriteScope],
+            ttl: Duration.minutes(10),
+            client: { deviceType: "desktop", label: "Desktop browser cookie mirror" },
+            replaceActiveForSubjectAndMethod: true,
+          })
+          // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; the mirror reads only the reason
+          .pipe(Effect.mapError(() => new CookieMirrorError({ reason: "unavailable" })))
+      );
       for (const [id, parent] of parents) if (parent === session.sessionId) parents.delete(id);
       parents.set(child.sessionId, session.sessionId);
-      const ticket = yield* sessions
-        .issueWebSocketToken(child.sessionId)
-        .pipe(Effect.mapError(() => new CookieMirrorError({ reason: "unavailable" })));
+      const ticket = yield* (
+        sessions
+          .issueWebSocketToken(child.sessionId)
+          // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; the mirror reads only the reason
+          .pipe(Effect.mapError(() => new CookieMirrorError({ reason: "unavailable" })))
+      );
       return { ticket: ticket.token, environmentId };
     }),
     open: Effect.fn("BrowserCookieMirror.open")((session) =>
@@ -103,9 +112,12 @@ const make = Effect.gen(function* () {
                   if (currentGeneration !== generation || batch.environmentId !== environmentId)
                     return yield* new CookieMirrorError({ reason: "forbidden" });
                   yield* owner(parent);
-                  const active = yield* sessions
-                    .listActive()
-                    .pipe(Effect.mapError(() => new CookieMirrorError({ reason: "unavailable" })));
+                  const active = yield* (
+                    sessions
+                      .listActive()
+                      // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; the mirror reads only the reason
+                      .pipe(Effect.mapError(() => new CookieMirrorError({ reason: "unavailable" })))
+                  );
                   if (
                     !active.some(
                       (client) =>
@@ -115,6 +127,7 @@ const make = Effect.gen(function* () {
                   )
                     return yield* new CookieMirrorError({ reason: "forbidden" });
                   const encoded = yield* encodeBatch(batch).pipe(
+                    // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; the mirror reads only the reason
                     Effect.mapError(() => new CookieMirrorError({ reason: "unavailable" })),
                   );
                   if (batch.sequence === expected - 1 && encoded === previous) return;

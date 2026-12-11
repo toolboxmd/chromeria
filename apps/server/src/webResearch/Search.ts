@@ -55,6 +55,7 @@ class ProviderFailure extends Schema.TaggedError<ProviderFailure>()("SearchProvi
   reason: WebSearchEngine.fields.reason,
   httpStatus: WebSearchEngine.fields.httpStatus,
   retryAfterMs: WebSearchEngine.fields.retryAfterMs,
+  cause: Schema.optional(Schema.Defect()),
 }) {}
 
 const Text = Schema.String.check(Schema.isMaxLength(64_000));
@@ -187,8 +188,9 @@ const make = Effect.gen(function* () {
       yield* writeFileDurably(fs, filename, encoded, 0o600);
     },
     Effect.mapError(
-      () =>
+      (cause) =>
         new ProviderFailure({
+          cause,
           status: "provider_error",
           reason: "quota_storage",
           httpStatus: null,
@@ -209,8 +211,9 @@ const make = Effect.gen(function* () {
           // An empty file is a crash remnant, not corruption, so it starts a fresh quota like a missing one.
           Effect.map((text) => (text === "" ? '{"starts":[],"blockedUntil":0}' : text)),
           Effect.mapError(
-            () =>
+            (cause) =>
               new ProviderFailure({
+                cause,
                 status: "provider_error",
                 reason: "quota_storage",
                 httpStatus: null,
@@ -220,8 +223,9 @@ const make = Effect.gen(function* () {
         );
       state.quota = yield* decodeQuota(raw).pipe(
         Effect.mapError(
-          () =>
+          (cause) =>
             new ProviderFailure({
+              cause,
               status: "provider_error",
               reason: "quota_storage",
               httpStatus: null,
@@ -329,6 +333,7 @@ const make = Effect.gen(function* () {
         .pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- the transport error holds the request, whose header can carry the TinyFish token
               new ProviderFailure({
                 status: "provider_error",
                 reason: "transport",
@@ -394,6 +399,7 @@ const make = Effect.gen(function* () {
         Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(1024 * 1024)),
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- the response error holds the request, whose header can carry the TinyFish token
             new ProviderFailure({
               status: "provider_error",
               reason: "contract",
@@ -417,8 +423,9 @@ const make = Effect.gen(function* () {
             )
       ).pipe(
         Effect.mapError(
-          () =>
+          (cause) =>
             new ProviderFailure({
+              cause,
               status: /captcha|checking your browser|verify you are human/i.test(raw)
                 ? "challenge"
                 : "provider_error",
@@ -559,8 +566,9 @@ const make = Effect.gen(function* () {
       if (source === "tinyfish") {
         const secret = yield* secrets.get(TREG_SECRET_NAME).pipe(
           Effect.mapError(
-            () =>
+            (cause) =>
               new ProviderFailure({
+                cause,
                 status: "provider_error",
                 reason: "secret_unavailable",
                 httpStatus: null,
@@ -632,7 +640,10 @@ const make = Effect.gen(function* () {
     { capacity: Infinity, timeToLive: () => 0 },
   );
   const search = Effect.fn("WebResearch.search")(function* (raw: typeof WebSearchInput.Type) {
-    const input = yield* decodeInput(raw).pipe(Effect.mapError(() => new WebSearchInputError()));
+    const input = yield* decodeInput(raw).pipe(
+      // oxlint-disable-next-line t3code/require-error-cause -- tool failure is encoded to the agent; the decode detail adds nothing to the input instruction
+      Effect.mapError(() => new WebSearchInputError()),
+    );
     const query = input.query.trim();
     const locale = yield* Effect.try({
       try: () =>
@@ -642,6 +653,9 @@ const make = Effect.gen(function* () {
     if (!query || !siteFilters(query)) return yield* new WebSearchInputError();
     const endpoint = yield* settings.getSettings.pipe(
       Effect.map((value) => value.webResearch.searxngUrl),
+      Effect.tapError((cause) =>
+        Effect.logWarning("Web search could not read its settings", cause),
+      ),
       Effect.mapError(() => new WebSearchInputError()),
     );
     const responses = yield* Cache.get(flights, new Query({ query, locale, endpoint }));

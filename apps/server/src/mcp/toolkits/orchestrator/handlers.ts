@@ -209,10 +209,8 @@ const handlers = {
       }),
     ).pipe(
       // A linked machine with Thread groups on answers with groups; this machine's setting still decides.
-      Effect.flatMap((listed) =>
-        Effect.map(groupsHidden, (hidden) =>
-          hidden ? { ...listed, threads: listed.threads.map(withoutGroup) } : listed,
-        ),
+      Effect.zipWith(groupsHidden, (listed, hidden) =>
+        hidden ? { ...listed, threads: listed.threads.map(withoutGroup) } : listed,
       ),
     ),
   ),
@@ -227,10 +225,8 @@ const handlers = {
       }),
     ).pipe(
       // A linked machine with Thread groups on answers with groups; this machine's setting still decides.
-      Effect.flatMap((read) =>
-        Effect.map(groupsHidden, (hidden) =>
-          hidden ? { ...read, thread: withoutGroup(read.thread) } : read,
-        ),
+      Effect.zipWith(groupsHidden, (read, hidden) =>
+        hidden ? { ...read, thread: withoutGroup(read.thread) } : read,
       ),
     ),
   ),

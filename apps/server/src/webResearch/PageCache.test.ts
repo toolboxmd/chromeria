@@ -1,4 +1,3 @@
-// oxlint-disable effecttsgo/node-builtin-import -- fixtures build gzip bodies directly.
 import * as NodeZlib from "node:zlib";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";

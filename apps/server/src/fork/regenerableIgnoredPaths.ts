@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import
+// oxlint-disable effecttsgo/node-builtin-import -- the walk reads directory entries with their types in one call.
 import * as NodeFSP from "node:fs/promises";
 import * as Effect from "effect/Effect";
 

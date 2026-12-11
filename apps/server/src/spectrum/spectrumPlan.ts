@@ -27,7 +27,9 @@ export function spectrumPlan(
     const thread = yield* store
       .getThread(threadId)
       .pipe(
-        Effect.mapError(() => new ForkCommitGuardRejected({ threadId, kind: "storage_failure" })),
+        Effect.mapError(
+          (cause) => new ForkCommitGuardRejected({ cause, threadId, kind: "storage_failure" }),
+        ),
       );
     if (thread.deletedAt !== null) {
       return yield* new ForkCommitGuardRejected({ threadId, kind: "retired" });

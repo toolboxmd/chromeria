@@ -181,7 +181,7 @@ export const reads = Effect.fn("contextmd.reads")(function* (
   toolInput: unknown,
   cwd: string | null,
   shellTools: ReadonlyArray<string>,
-  response: unknown = undefined,
+  response?: unknown,
 ) {
   const base = cwd ?? "/";
   const input = (typeof toolInput === "object" && toolInput !== null ? toolInput : {}) as Record<

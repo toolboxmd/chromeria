@@ -167,19 +167,25 @@ export function retirementAdmission(input: {
       Effect.gen(function* () {
         const state = yield* readRetirementState(input.threadId).pipe(
           Effect.mapError(
-            () =>
-              new ForkCommitGuardRejected({ threadId: input.threadId, kind: "storage_failure" }),
+            (cause) =>
+              new ForkCommitGuardRejected({
+                cause,
+                threadId: input.threadId,
+                kind: "storage_failure",
+              }),
           ),
         );
         const projections = yield* ProjectionStore.ProjectionStoreV2;
-        const thread = yield* projections
-          .getThread(input.threadId)
-          .pipe(
-            Effect.mapError(
-              () =>
-                new ForkCommitGuardRejected({ threadId: input.threadId, kind: "storage_failure" }),
-            ),
-          );
+        const thread = yield* projections.getThread(input.threadId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ForkCommitGuardRejected({
+                cause,
+                threadId: input.threadId,
+                kind: "storage_failure",
+              }),
+          ),
+        );
         const admittedHuman =
           input.admittedHumanRunId !== undefined &&
           thread.forkLineageOverride?.runId === input.admittedHumanRunId;
@@ -240,7 +246,9 @@ export function propagatedStopAdmission(
         )
           return "accept_noop" as const;
       }).pipe(
-        Effect.mapError(() => new ForkCommitGuardRejected({ threadId, kind: "storage_failure" })),
+        Effect.mapError(
+          (cause) => new ForkCommitGuardRejected({ cause, threadId, kind: "storage_failure" }),
+        ),
       ),
     ],
     mutations: [],

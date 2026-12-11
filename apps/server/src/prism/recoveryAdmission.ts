@@ -85,7 +85,12 @@ export function retryAdmission(
         AND source_run_id=${command.forkPrismRetryOfRunId} AND state='retry_pending'`;
     }).pipe(
       Effect.mapError(
-        () => new ForkCommitGuardRejected({ threadId: command.threadId, kind: "storage_failure" }),
+        (cause) =>
+          new ForkCommitGuardRejected({
+            cause,
+            threadId: command.threadId,
+            kind: "storage_failure",
+          }),
       ),
     ),
   ];

@@ -280,6 +280,7 @@ const make = Effect.gen(function* () {
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.mapError(
         () =>
+          // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; clients show only this detail
           new PromachosVoiceCallError({
             code: "internal_error",
             detail: "Could not read server settings.",
@@ -300,6 +301,7 @@ const make = Effect.gen(function* () {
     const rawKey = yield* requireSettingsSecret(secretResolver, source).pipe(
       Effect.mapError(
         () =>
+          // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; clients show only this detail
           new PromachosVoiceCallError({
             code: "unreadable_api_key",
             detail: "Could not resolve the configured Gemini API key.",
@@ -478,6 +480,7 @@ const make = Effect.gen(function* () {
         .pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; clients show only this detail
               new PromachosVoiceCallError({
                 code: "draft_materialize_failed",
                 detail: "No eligible Promachos model with usage headroom.",
@@ -925,9 +928,7 @@ const make = Effect.gen(function* () {
         inputSampleRate: PROMACHOS_VOICE_INPUT_SAMPLE_RATE,
         outputSampleRate: PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE,
       } satisfies PromachosStartVoiceCallResult;
-    }).pipe(
-      Effect.onExit((exit) => (Exit.isFailure(exit) ? releaseSlotIfOwned(callId) : Effect.void)),
-    );
+    }).pipe(Effect.onError(() => releaseSlotIfOwned(callId)));
   });
 
   const getVoiceCallTranscript: PromachosVoiceService["Service"]["getVoiceCallTranscript"] =
@@ -941,6 +942,7 @@ const make = Effect.gen(function* () {
       const shell = yield* orchestrator.getThreadShell(input.threadId).pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; clients show only this detail
             new PromachosVoiceCallError({
               code: "internal_error",
               detail: "Could not load thread metadata.",
@@ -957,6 +959,7 @@ const make = Effect.gen(function* () {
       const found = yield* store.getCall(input.threadId, input.callId).pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; clients show only this detail
             new PromachosVoiceCallError({
               code: "internal_error",
               detail: "Could not read voice call transcript.",
@@ -1840,11 +1843,7 @@ const make = Effect.gen(function* () {
             setupTimeout: voiceConfig.setupTimeout,
           }).pipe(
             Scope.provide(connScope),
-            Effect.onExit((exit) =>
-              Exit.isFailure(exit)
-                ? Scope.close(connScope, Exit.void).pipe(Effect.ignore)
-                : Effect.void,
-            ),
+            Effect.onError(() => Scope.close(connScope, Exit.void).pipe(Effect.ignore)),
           );
 
           type InstallOutcome =

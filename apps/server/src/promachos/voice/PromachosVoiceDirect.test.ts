@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import
+// oxlint-disable effecttsgo/node-builtin-import -- the test runs raw sockets, HTTP servers and FIFOs as fake provider endpoints.
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeWS from "@effect/platform-node/NodeWS";
@@ -992,7 +992,7 @@ describe("Direct Promachos voice agent (#1272)", () => {
 
             // Single >8 KiB line truncating mid-line unlocks once continued via nextByteOffset.
             const longLinePath = NodePath.join(workspace, "LONG_LINE_RUNBOOK.md");
-            NodeFS.writeFileSync(longLinePath, `${"L".repeat(14_000)}`);
+            NodeFS.writeFileSync(longLinePath, "L".repeat(14_000));
             NodeFS.writeFileSync(
               NodePath.join(workspace, "library", "long-line-rule.md"),
               [

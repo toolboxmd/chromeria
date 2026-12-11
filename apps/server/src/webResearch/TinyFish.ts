@@ -73,6 +73,7 @@ export class TinyFishProviderError extends Schema.TaggedError<TinyFishProviderEr
       "resolve",
     ]),
     httpStatus: Schema.NullOr(Schema.Int),
+    cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message() {
@@ -198,7 +199,7 @@ const make = Effect.gen(function* () {
       )
       .pipe(
         Effect.mapError(
-          () => new TinyFishProviderError({ reason: "quota_storage", httpStatus: 429 }),
+          (cause) => new TinyFishProviderError({ cause, reason: "quota_storage", httpStatus: 429 }),
         ),
       );
   // The provider documents private target/redirect rejection. Its connection pinning and
@@ -224,7 +225,8 @@ const make = Effect.gen(function* () {
         .get(TREG_SECRET_NAME)
         .pipe(
           Effect.mapError(
-            () => new TinyFishProviderError({ reason: "secret_unavailable", httpStatus: null }),
+            (cause) =>
+              new TinyFishProviderError({ cause, reason: "secret_unavailable", httpStatus: null }),
           ),
         );
       if (Option.isNone(secret)) return undefined;
@@ -263,6 +265,7 @@ const make = Effect.gen(function* () {
         })
         .pipe(
           Effect.mapError(
+            // oxlint-disable-next-line t3code/require-error-cause -- the transport error holds the authenticated request, whose header carries the TinyFish token
             () => new TinyFishProviderError({ reason: "transport", httpStatus: null }),
           ),
         );
@@ -296,6 +299,7 @@ const make = Effect.gen(function* () {
       const json = yield* response.text.pipe(
         Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(MAX_BYTES)),
         Effect.mapError(
+          // oxlint-disable-next-line t3code/require-error-cause -- the response error holds the authenticated request, whose header carries the TinyFish token
           () => new TinyFishProviderError({ reason: "contract", httpStatus: response.status }),
         ),
       );
@@ -307,7 +311,8 @@ const make = Effect.gen(function* () {
         });
       const parsed = yield* decodeResponse(json).pipe(
         Effect.mapError(
-          () => new TinyFishProviderError({ reason: "contract", httpStatus: response.status }),
+          (cause) =>
+            new TinyFishProviderError({ cause, reason: "contract", httpStatus: response.status }),
         ),
       );
       const page = parsed.results[0];

@@ -818,6 +818,7 @@ const make = Effect.gen(function* () {
 
   const read = Effect.fn("WebResearch.read")(function* (raw: typeof WebReadInput.Type) {
     const input = yield* decodeInput(raw).pipe(
+      // oxlint-disable-next-line t3code/require-error-cause -- tool failure is encoded to the agent; the decode detail adds nothing to the input instruction
       Effect.mapError(() => new WebResearchInputError({ reason: "invalid_input" })),
     );
     if ((input.url === undefined) === (input.cacheId === undefined))

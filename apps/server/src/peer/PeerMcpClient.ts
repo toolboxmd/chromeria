@@ -422,6 +422,7 @@ const make = Effect.gen(function* () {
     const encoded = yield* encodeRequestJson(body).pipe(
       Effect.mapError(
         () =>
+          // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
           new OrchestratorMcpFailure({
             code: "invalid_request",
             message: "The peer request could not be encoded.",
@@ -693,6 +694,7 @@ const make = Effect.gen(function* () {
           !(error._tag === "OrchestratorMcpFailure" && error.code === "capability_denied"),
         () => polling,
       ),
+      // oxlint-disable-next-line t3code/no-unbounded-retry -- background control channel: a peer that is down must reconnect when it returns; forked in the client lifetime, so its close or a non-transient failure ends it
       Effect.retry({
         schedule: Schedule.spaced("1 second"),
         while: (error) =>
@@ -884,6 +886,7 @@ const make = Effect.gen(function* () {
             Stream.runForEach((id) =>
               Queue.offer(disableWakeups, undefined).pipe(
                 Effect.andThen(reconnect(id)),
+                // oxlint-disable-next-line t3code/no-unbounded-retry -- a stored link must reconnect once its peer is reachable; the while predicate or the client lifetime ends it
                 Effect.retry({
                   schedule: Schedule.spaced("2 seconds"),
                   while: (error) =>
@@ -945,6 +948,7 @@ const make = Effect.gen(function* () {
         yield* decodeAutomationSupport(yield* support.text).pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "capability_denied",
                 message: "The destination automation authority protocol is unsupported.",
@@ -1423,6 +1427,7 @@ const make = Effect.gen(function* () {
       .pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
             new OrchestratorMcpFailure({
               code: "orchestration_error",
               message: "The attachment transfer response was lost; retry the original request key.",
@@ -1452,6 +1457,7 @@ const make = Effect.gen(function* () {
         .pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message: "The request protocol could not be confirmed.",
@@ -1468,6 +1474,7 @@ const make = Effect.gen(function* () {
         yield* response.text.pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message: "The request protocol response was lost.",
@@ -1477,6 +1484,7 @@ const make = Effect.gen(function* () {
       ).pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
             new OrchestratorMcpFailure({
               code: "invalid_request",
               message:
@@ -1519,6 +1527,7 @@ const make = Effect.gen(function* () {
       )(yield* deviceViewerReply(support)).pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
             new OrchestratorMcpFailure({
               code: "invalid_request",
               message: "The destination device viewer protocol is unsupported.",
@@ -1586,6 +1595,7 @@ const make = Effect.gen(function* () {
     Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
     Effect.mapError(
       () =>
+        // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
         new OrchestratorMcpFailure({
           code: "orchestration_error",
           message: "The destination viewer could not be released.",
@@ -1599,6 +1609,7 @@ const make = Effect.gen(function* () {
           Effect.map((access) => ({ origin, access })),
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message: "The destination device viewer response is invalid.",
@@ -1614,6 +1625,7 @@ const make = Effect.gen(function* () {
           Effect.map((access) => ({ origin, access })),
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message: "The destination browser viewer response is invalid.",
@@ -1660,6 +1672,7 @@ const make = Effect.gen(function* () {
         yield* decodeSavedPreviewSupport(yield* support.text).pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "invalid_request",
                 message: "The saved-preview authorization protocol is unsupported.",
@@ -1696,6 +1709,7 @@ const make = Effect.gen(function* () {
         const result = yield* decodeSavedPreviewResult(text).pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message: "The saved-preview authorization result is invalid.",
@@ -2030,6 +2044,7 @@ const make = Effect.gen(function* () {
           yield* decodeSecretReceipt(yield* deviceViewerReply(response)).pipe(
             Effect.mapError(
               () =>
+                // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
                 new OrchestratorMcpFailure({
                   code: "orchestration_error",
                   message: "The recovered receipt was invalid.",
@@ -2112,6 +2127,7 @@ const make = Effect.gen(function* () {
           const support = yield* decodeSecretSupport(reply).pipe(
             Effect.mapError(
               () =>
+                // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
                 new OrchestratorMcpFailure({
                   code: "invalid_request",
                   message: "The destination does not support remote secret v1.",
@@ -2137,6 +2153,7 @@ const make = Effect.gen(function* () {
         return yield* decodeSecretResult(reply).pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message: "The secret control reply was invalid.",

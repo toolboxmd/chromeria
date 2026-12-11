@@ -1,6 +1,5 @@
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import { requestUrl } from "../requestUrl.ts";
-import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
@@ -351,6 +350,7 @@ export const layerViewers = Layer.effect(
         .pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "capability_denied",
                 message: "The active device viewer could not be renewed.",
@@ -395,8 +395,9 @@ export const layerViewers = Layer.effect(
           });
         const link = yield* links.value.get(input.resource.environmentId).pipe(
           Effect.mapError(
-            () =>
+            (cause) =>
               new DeviceHostUnavailableError({
+                cause,
                 hostId: input.resource.hostId,
                 reason: "The device viewer link is unavailable.",
               }),
@@ -420,9 +421,7 @@ export const layerViewers = Layer.effect(
         const binding: DeviceViewerBinding = { type: "outgoing", ...remote, input, envelope };
         return yield* authority.value.checkRecord(envelope.recordId).pipe(
           Effect.andThen(issue(session.sessionId, input, envelope.generation, binding)),
-          Effect.onExit((exit) =>
-            Exit.isFailure(exit) ? closeRemote(binding).pipe(Effect.asVoid) : Effect.void,
-          ),
+          Effect.onError(() => closeRemote(binding).pipe(Effect.asVoid)),
         );
       }),
       close: Effect.fn("DeviceHubProxy.close")(function* (sessionId, viewerId) {

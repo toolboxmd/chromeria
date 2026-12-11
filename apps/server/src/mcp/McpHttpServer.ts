@@ -1014,6 +1014,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
     const saved = yield* decodeSavedSnapshotReceipt(receipt).pipe(
       Effect.mapError(
         () =>
+          // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
           new OrchestratorMcpFailure({
             code: "orchestration_error",
             message: "The saved snapshot receipt is invalid.",
@@ -1084,48 +1085,52 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
           McpInvocationContext.McpInvocationContext,
         );
         return Effect.gen(function* () {
+          const prepareSavedRequest = Effect.fn("McpHttpServer.prepareSavedRequest")(function* (
+            owner: RequestReceipts.McpRequestReceipts["Service"],
+          ) {
+            const parameters = yield* decodeSavedSnapshotParameters(payload).pipe(
+              Effect.mapError(
+                () =>
+                  // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
+                  new OrchestratorMcpFailure({
+                    code: "invalid_request",
+                    message: "Invalid saved snapshot request.",
+                  }),
+              ),
+            );
+            const check = checkSavedSnapshot(invocation);
+            yield* check;
+            const identity = yield* owner.identify(
+              invocation,
+              "preview_snapshot:save",
+              parameters,
+              parameters.clientRequestId,
+            );
+            const checkRemote =
+              parameters.environmentId === undefined ||
+              parameters.environmentId === invocation.environmentId
+                ? Effect.void
+                : Option.isSome(forwarding)
+                  ? forwarding.value.authorizeSavedPreview(
+                      invocation,
+                      parameters.environmentId,
+                      parameters,
+                      identity,
+                    )
+                  : Effect.fail(
+                      new OrchestratorMcpFailure({
+                        code: "capability_denied",
+                        message: "The saved-preview forwarding authority is unavailable.",
+                      }),
+                    );
+            return { identity, check, checkRemote, owner };
+          });
           const savedRequest =
             payload?.save === true &&
             typeof payload.clientRequestId === "string" &&
             invocation.client?.linked !== true &&
             Option.isSome(requestOwner)
-              ? yield* Effect.gen(function* () {
-                  const parameters = yield* decodeSavedSnapshotParameters(payload).pipe(
-                    Effect.mapError(
-                      () =>
-                        new OrchestratorMcpFailure({
-                          code: "invalid_request",
-                          message: "Invalid saved snapshot request.",
-                        }),
-                    ),
-                  );
-                  const check = checkSavedSnapshot(invocation);
-                  yield* check;
-                  const identity = yield* requestOwner.value.identify(
-                    invocation,
-                    "preview_snapshot:save",
-                    parameters,
-                    parameters.clientRequestId,
-                  );
-                  const checkRemote =
-                    parameters.environmentId === undefined ||
-                    parameters.environmentId === invocation.environmentId
-                      ? Effect.void
-                      : Option.isSome(forwarding)
-                        ? forwarding.value.authorizeSavedPreview(
-                            invocation,
-                            parameters.environmentId,
-                            parameters,
-                            identity,
-                          )
-                        : Effect.fail(
-                            new OrchestratorMcpFailure({
-                              code: "capability_denied",
-                              message: "The saved-preview forwarding authority is unavailable.",
-                            }),
-                          );
-                  return { identity, check, checkRemote, owner: requestOwner.value };
-                })
+              ? yield* prepareSavedRequest(requestOwner.value)
               : undefined;
           if (savedRequest !== undefined) {
             const prior = yield* savedRequest.owner.replay(savedRequest.identity);
@@ -2179,6 +2184,7 @@ const layerSavedPreviewAuthorization = Layer.unwrap(
           const input = yield* decodeSavedPreviewAuthorization(yield* http.json).pipe(
             Effect.mapError(
               () =>
+                // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
                 new OrchestratorMcpFailure({
                   code: "invalid_request",
                   message: "Invalid saved-preview authorization context.",
@@ -2255,6 +2261,7 @@ const layerPreviewViewerAuthorization = Layer.unwrap(
             const input = yield* decodePreviewViewerInput(yield* request.json).pipe(
               Effect.mapError(
                 () =>
+                  // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
                   new OrchestratorMcpFailure({
                     code: "invalid_request",
                     message: "Invalid browser viewer resource.",
@@ -2403,6 +2410,7 @@ const layerDeviceViewerAuthorization = Layer.unwrap(
             const input = yield* decodeDeviceViewerInput(yield* request.json).pipe(
               Effect.mapError(
                 () =>
+                  // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
                   new OrchestratorMcpFailure({
                     code: "invalid_request",
                     message: "Invalid device viewer resource.",

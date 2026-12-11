@@ -137,28 +137,28 @@ export const readPendingRequest = Effect.fn("childThreads.readPendingRequest")(f
   // the native store. Never use that earlier content with a later event revision.
   const initial = yield* readThread(input.threadId, ["runtimeRequests", "turnItems"]);
   const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
-  const snapshot = yield* Effect.gen(function* () {
-    if (Option.isNone(sql)) return { projection: initial.projection };
-    const store = yield* Effect.serviceOption(ProjectionStoreV2);
-    if (Option.isNone(store)) return yield* unavailable();
-    return yield* sql.value
-      .withTransaction(
-        Effect.gen(function* () {
-          const projection = yield* store.value.getThreadRecords(
-            initial.projection.thread.id,
-            ["runtimeRequests", "turnItems"],
-            { turnItemTypes: ["user_input_request", "approval_request"] },
-          );
-          const rows = yield* sql.value<{
-            revision: number;
-          }>`SELECT COALESCE(MAX(sequence),0) AS revision FROM orchestration_events WHERE stream_id=${projection.thread.id} AND ((event_type='runtime-request.updated' AND json_extract(payload_json,'$.id')=${input.requestId}) OR (event_type='turn-item.updated' AND json_extract(payload_json,'$.requestId')=${input.requestId}))`;
-          const row = rows[0];
-          if (row === undefined) return yield* unavailable();
-          return { projection, revision: row.revision };
-        }),
-      )
-      .pipe(Effect.mapError(unavailable));
-  });
+  const store = yield* Effect.serviceOption(ProjectionStoreV2);
+  if (Option.isSome(sql) && Option.isNone(store)) return yield* unavailable();
+  const snapshot =
+    Option.isNone(sql) || Option.isNone(store)
+      ? { projection: initial.projection }
+      : yield* sql.value
+          .withTransaction(
+            Effect.gen(function* () {
+              const projection = yield* store.value.getThreadRecords(
+                initial.projection.thread.id,
+                ["runtimeRequests", "turnItems"],
+                { turnItemTypes: ["user_input_request", "approval_request"] },
+              );
+              const rows = yield* sql.value<{
+                revision: number;
+              }>`SELECT COALESCE(MAX(sequence),0) AS revision FROM orchestration_events WHERE stream_id=${projection.thread.id} AND ((event_type='runtime-request.updated' AND json_extract(payload_json,'$.id')=${input.requestId}) OR (event_type='turn-item.updated' AND json_extract(payload_json,'$.requestId')=${input.requestId}))`;
+              const row = rows[0];
+              if (row === undefined) return yield* unavailable();
+              return { projection, revision: row.revision };
+            }),
+          )
+          .pipe(Effect.mapError(unavailable));
   const context = { ...initial, projection: snapshot.projection };
   const request = context.projection.runtimeRequests.find(
     (request) =>

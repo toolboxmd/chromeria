@@ -162,10 +162,9 @@ const makeTestLayer = (baseDir: string) => {
     layerRunExecution,
     layerProjectionStore,
     IdAllocator.layer,
-    NodeCrypto.layer,
     NodeCrypto.layerDigest,
     NodeServices.layer,
-  );
+  ).pipe(Layer.provideMerge(NodeCrypto.layer));
 };
 
 function makeAppThread(threadId: ThreadId, now: DateTime.Utc): OrchestrationV2AppThread {

@@ -44,7 +44,8 @@ const setup = Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`UPDATE fork_counter SET value = value + 1`.pipe(
       Effect.mapError(
-        () => new ForkCommitGuardRejected({ threadId: thread.id, kind: "storage_failure" }),
+        (cause) =>
+          new ForkCommitGuardRejected({ cause, threadId: thread.id, kind: "storage_failure" }),
       ),
     );
   });

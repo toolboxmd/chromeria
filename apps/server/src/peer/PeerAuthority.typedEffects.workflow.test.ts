@@ -109,8 +109,6 @@ import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import * as Settings from "../serverSettings.ts";
 
 import * as TestClock from "effect/testing/TestClock";
-// oxlint-disable effecttsgo/node-builtin-import
-// Retain the original native fixture directive while moving its socket controls.
 
 import * as NodeModule from "node:module";
 import * as NodeURL from "node:url";
@@ -6586,13 +6584,13 @@ it.live(
         expect(outcome.snapshot.automationOwner).toBeUndefined();
         // The opened event precedes the manager transaction's publication. Await
         // the actual viewer notification, then attach through the native owner.
-        const popupResource = yield* Effect.gen(function* () {
-          while (true) {
-            const output = yield* Queue.take(viewer.output);
-            if (output._tag === "frame") yield* output.ack;
-            if (output._tag === "popup") return output.resource;
-          }
-        });
+        let popupOutput;
+        while (popupOutput === undefined) {
+          const output = yield* Queue.take(viewer.output);
+          if (output._tag === "frame") yield* output.ack;
+          if (output._tag === "popup") popupOutput = output;
+        }
+        const popupResource = popupOutput.resource;
         expect(popupResource?.tabId).toBe(outcome.snapshot.tabId);
         yield* b.nativeBrowser!.attachViewer({
           threadId: child,
@@ -10275,7 +10273,9 @@ it.live.each(
         yield* viewer.enqueueInput(secondInput);
         // Wait only for checks already started, never for queued successor work.
         const startedChecks = authorizations.slice(beforeSuccessor);
-        yield* Effect.promise(() => Promise.all(startedChecks));
+        yield* Effect.forEach(startedChecks, (check) => Effect.promise(() => check), {
+          discard: true,
+        });
         resume.resolve();
         yield* Fiber.join(first);
       } else {

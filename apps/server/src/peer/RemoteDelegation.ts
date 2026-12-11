@@ -532,6 +532,7 @@ const make = Effect.gen(function* () {
         const members = (yield* threads.getThreadRecords(scope.thread.threadId, ["subagents"]).pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message: "Unable to read the recorded Run group.",
@@ -564,6 +565,7 @@ const make = Effect.gen(function* () {
       const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
             new OrchestratorMcpFailure({
               code: "thread_not_found",
               message: "The calling thread was not found.",
@@ -641,6 +643,7 @@ const make = Effect.gen(function* () {
       const existing = (yield* threads.getThreadRecords(scope.thread.threadId, ["subagents"]).pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
             new OrchestratorMcpFailure({
               code: "orchestration_error",
               message: "Unable to read the originating task identity.",
@@ -720,6 +723,7 @@ const make = Effect.gen(function* () {
       const earlier = (yield* threads.getThreadRecords(scope.thread.threadId, ["subagents"]).pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
             new OrchestratorMcpFailure({
               code: "orchestration_error",
               message: "Unable to read prior delegated launches.",
@@ -754,6 +758,7 @@ const make = Effect.gen(function* () {
         safeTools = yield* configs.value.prepare(input.tools).pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
               new OrchestratorMcpFailure({
                 code: "invalid_request",
                 message: "Thread MCP configuration could not be saved.",
@@ -1026,6 +1031,7 @@ const make = Effect.gen(function* () {
             mcpServers = yield* configs.value.read(launch.tools.mcpConfigId).pipe(
               Effect.mapError(
                 () =>
+                  // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
                   new OrchestratorMcpFailure({
                     code: "invalid_request",
                     message: "Thread MCP configuration is unavailable.",
@@ -1608,6 +1614,7 @@ const make = Effect.gen(function* () {
       .pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
             new OrchestratorMcpFailure({
               code: "orchestration_error",
               message: "Unable to persist the delegated lifecycle observation.",
@@ -1878,6 +1885,7 @@ const make = Effect.gen(function* () {
           .pipe(
             Effect.mapError(
               () =>
+                // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
                 new OrchestratorMcpFailure({
                   code: "orchestration_error",
                   message: "Unable to commit the remote result and its delivery.",

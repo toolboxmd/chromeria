@@ -52,6 +52,7 @@ it.effect.each([
       // oxlint-disable-next-line t3code/no-inline-schema-compile -- The fake peer decodes the schema supplied by each call.
       return Schema.decodeEffect(input.success)({ ok: true }).pipe(
         Effect.mapError(
+          // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
           () => new OrchestratorMcpFailure({ code: "orchestration_error", message: "fixture" }),
         ),
       );

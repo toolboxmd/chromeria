@@ -2507,70 +2507,63 @@ export const layer = Layer.effect(
                   : input.schedule.type === "once" && "runAt" in input.schedule
                     ? { type: "once", runAt: iso(DateTime.makeUnsafe(input.schedule.runAt)) }
                     : input.schedule;
+              const webhookCredentials = Effect.gen(function* () {
+                const existing = existingTask === null ? null : yield* findWebhookCredentials(id);
+                // Saving a webhook task keeps its URL; only rotate changes it.
+                const token = existing?.token ?? (yield* newWebhookToken);
+                const signature =
+                  input.schedule.type === "webhook" ? input.schedule.signature : null;
+                // A secretRef is a value the user entered for an agent; this
+                // save consumes it, so it cannot be used again. A replay of a
+                // save that already used it keeps the secret that save stored.
+                const replay =
+                  mutation === undefined &&
+                  input.commandId !== undefined &&
+                  existing?.secret != null;
+                const fromRef =
+                  signature?.secretRef === undefined
+                    ? undefined
+                    : yield* secretRequests
+                        .consume({ ref: signature.secretRef, projectId: input.projectId })
+                        .pipe(
+                          Effect.catch((error) =>
+                            replay
+                              ? Effect.void
+                              : Effect.fail(taskError(error.message, { taskId: id })),
+                          ),
+                        );
+                // A ref, when given, is the only source: a plain secret sent
+                // alongside it must not replace what a replayed save stored.
+                const remoteOwner = yield* Effect.serviceOption(
+                  RemoteSecretRequests.RemoteSecretRequests,
+                );
+                const fromRemote =
+                  signature?.secretRequest === undefined
+                    ? undefined
+                    : mutation?.secret.type !== "remote" || Option.isNone(remoteOwner)
+                      ? yield* taskError(
+                          "Remote secret consumption requires its verified acceptance owner.",
+                        )
+                      : yield* remoteOwner.value.take(signature.secretRequest, mutation.request);
+                const provided =
+                  signature?.secretRequest !== undefined
+                    ? fromRemote
+                    : signature?.secretRef === undefined
+                      ? signature?.secret
+                      : fromRef;
+                const secret = signature == null ? null : (provided ?? existing?.secret ?? null);
+                const secretChanged =
+                  signature == null || provided !== undefined || existing === null;
+                if (signature != null && secret === null) {
+                  return yield* taskError("A webhook signature check needs a signing secret.", {
+                    taskId: id,
+                  });
+                }
+                return { token, secret, secretChanged };
+              });
               const webhook =
                 input.schedule.type === "webhook"
-                  ? yield* Effect.gen(function* () {
-                      const existing =
-                        existingTask === null ? null : yield* findWebhookCredentials(id);
-                      // Saving a webhook task keeps its URL; only rotate changes it.
-                      const token = existing?.token ?? (yield* newWebhookToken);
-                      const signature =
-                        input.schedule.type === "webhook" ? input.schedule.signature : null;
-                      // A secretRef is a value the user entered for an agent; this
-                      // save consumes it, so it cannot be used again. A replay of a
-                      // save that already used it keeps the secret that save stored.
-                      const replay =
-                        mutation === undefined &&
-                        input.commandId !== undefined &&
-                        existing?.secret != null;
-                      const fromRef =
-                        signature?.secretRef === undefined
-                          ? undefined
-                          : yield* secretRequests
-                              .consume({ ref: signature.secretRef, projectId: input.projectId })
-                              .pipe(
-                                Effect.catch((error) =>
-                                  replay
-                                    ? Effect.void
-                                    : Effect.fail(taskError(error.message, { taskId: id })),
-                                ),
-                              );
-                      // A ref, when given, is the only source: a plain secret sent
-                      // alongside it must not replace what a replayed save stored.
-                      const remoteOwner = yield* Effect.serviceOption(
-                        RemoteSecretRequests.RemoteSecretRequests,
-                      );
-                      const fromRemote =
-                        signature?.secretRequest === undefined
-                          ? undefined
-                          : mutation?.secret.type !== "remote" || Option.isNone(remoteOwner)
-                            ? yield* taskError(
-                                "Remote secret consumption requires its verified acceptance owner.",
-                              )
-                            : yield* remoteOwner.value.take(
-                                signature.secretRequest,
-                                mutation.request,
-                              );
-                      const provided =
-                        signature?.secretRequest !== undefined
-                          ? fromRemote
-                          : signature?.secretRef === undefined
-                            ? signature?.secret
-                            : fromRef;
-                      const secret =
-                        signature == null ? null : (provided ?? existing?.secret ?? null);
-                      const secretChanged =
-                        signature == null || provided !== undefined || existing === null;
-                      if (signature != null && secret === null) {
-                        return yield* taskError(
-                          "A webhook signature check needs a signing secret.",
-                          {
-                            taskId: id,
-                          },
-                        );
-                      }
-                      return { token, secret, secretChanged };
-                    })
+                  ? yield* webhookCredentials
                   : { token: null, secret: null, secretChanged: true };
               const workspaceStrategy = yield* resolveWorkspaceStrategy(
                 input.projectId,

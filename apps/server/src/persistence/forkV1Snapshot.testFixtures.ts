@@ -1,4 +1,3 @@
-// oxlint-disable effecttsgo/node-builtin-import
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";

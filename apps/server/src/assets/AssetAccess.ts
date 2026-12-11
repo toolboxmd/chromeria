@@ -1079,9 +1079,11 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         return yield* new AssetAttachmentNotFoundError({ resource: input.resource });
       const reader = input.downloadReader ?? (yield* qualifiedNativeDownloadReader);
       const admitted = yield* reader(input.session, input.resource).pipe(
+        // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; any failed read is reported as not found
         Effect.mapError(() => new AssetAttachmentNotFoundError({ resource: input.resource })),
       );
       yield* admitted.authorize.pipe(
+        // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; any failed read is reported as not found
         Effect.mapError(() => new AssetAttachmentNotFoundError({ resource: input.resource })),
       );
       claims = {
@@ -1100,6 +1102,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         return yield* new AssetAttachmentNotFoundError({ resource: input.resource });
       const reader = input.qualifiedReader ?? (yield* qualifiedAttachmentReader);
       const admitted = yield* reader(input.session, input.resource).pipe(
+        // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; any failed read is reported as not found
         Effect.mapError(() => new AssetAttachmentNotFoundError({ resource: input.resource })),
       );
       claims = {

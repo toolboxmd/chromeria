@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers, effecttsgo/global-date -- the transport test runs a real local HTTP server and times a bounded wait.
+// oxlint-disable effecttsgo/node-builtin-import -- the transport test runs a real local HTTP server.
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 

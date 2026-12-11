@@ -528,8 +528,9 @@ const make = Effect.gen(function* () {
                 : [
                     admission.commit.pipe(
                       Effect.mapError(
-                        () =>
+                        (cause) =>
                           new ForkCommitGuardRejected({
+                            cause,
                             threadId: state.threadId,
                             kind: "invalid_transition",
                           }),

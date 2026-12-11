@@ -166,6 +166,7 @@ export const validateLaunchSelection = Effect.fn("Prism.validateLaunchSelection"
     const adapter = yield* adapters.get(selection.instanceId).pipe(
       Effect.mapError(
         () =>
+          // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
           new OrchestratorMcpFailure({
             code: "provider_unavailable",
             message: "Bare adapter unavailable.",
@@ -338,6 +339,7 @@ const make = Effect.gen(function* () {
     settings.getSettings.pipe(
       Effect.mapError(
         () =>
+          // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
           new OrchestratorMcpFailure({
             code: "orchestration_error",
             message: "Unable to read Prism settings.",
@@ -438,6 +440,7 @@ const make = Effect.gen(function* () {
         Effect.provideService(SqlClient.SqlClient, sql),
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
             new OrchestratorMcpFailure({
               code: "orchestration_error",
               message: "Unable to read known provider capacity limits.",

@@ -127,6 +127,7 @@ const make = Effect.gen(function* () {
 
   const read = Effect.fn("ResearchHost.read")(function* (raw: typeof HostedWebReadInput.Type) {
     const input = yield* decodeInput(raw).pipe(
+      // oxlint-disable-next-line t3code/require-error-cause -- tool failure is encoded to the agent; the decode detail adds nothing to the input instruction
       Effect.mapError(() => new WebResearch.WebResearchInputError({ reason: "invalid_input" })),
     );
     const scope = yield* Invocation.McpInvocationContext;

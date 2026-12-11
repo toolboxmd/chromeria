@@ -46,6 +46,7 @@ export class BadEvent extends Schema.TaggedError<BadEvent>()("ContextmdBadEvent"
 
 export class BadConfig extends Schema.TaggedError<BadConfig>()("ContextmdBadConfig", {
   reason: Schema.String,
+  cause: Schema.optional(Schema.Defect()),
 }) {}
 
 const ServingConfigFile = Schema.fromJsonString(
@@ -144,7 +145,9 @@ export const loadConfig = Effect.fn("contextmd.loadConfig")(function* (file: str
     } satisfies ServingConfig;
   }
   const raw = yield* decodeServingConfig(text.value).pipe(
-    Effect.mapError(() => new BadConfig({ reason: `${file} is not a valid serving config` })),
+    Effect.mapError(
+      (cause) => new BadConfig({ cause, reason: `${file} is not a valid serving config` }),
+    ),
   );
   let greatLibrary: string | undefined;
   if (raw.great_library !== undefined) {

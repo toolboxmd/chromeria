@@ -196,7 +196,7 @@ import * as Git from "../vcs/GitVcsDriver.ts";
 import * as Repositories from "../sourceControl/SourceControlRepositoryService.ts";
 import * as Cause from "effect/Cause";
 
-// oxlint-disable effecttsgo/node-builtin-import
+// oxlint-disable effecttsgo/node-builtin-import -- the fixture serves peers from raw Node HTTP servers.
 // The external WebSocket fixture requires an actual Node HTTP server.
 import * as NodeHttp from "node:http";
 
@@ -1554,31 +1554,29 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
               ),
             ),
       };
-      const handoff =
-        ownerWorkspace === undefined
-          ? Layer.empty
-          : yield* Effect.gen(function* () {
-              const gitContext = yield* handoffGit.pipe(
-                Layer.provide(nodeConfig),
-                Layer.fresh,
-                Layer.build,
-              );
-              const service = WorktreeMcp.layer.pipe(
-                Layer.provide(Layer.succeed(Threads.ThreadManagementService, worktreeThreads)),
-                Layer.provide(Layer.succeedContext(gitContext)),
-                Layer.provide(
-                  Layer.mock(VcsStatus.VcsStatusBroadcaster)({
-                    refreshStatus: (cwd) =>
-                      Context.get(gitContext, GitWorkflow.GitWorkflowService).status({ cwd }),
-                  }),
-                ),
-                Layer.provide(launchDependencies),
-              );
-              return McpHttpServer.toolkitRegistration(
-                WorktreeToolkit,
-                WorktreeHandlers.layer,
-              ).pipe(Layer.provide(service), Layer.provide(Layer.succeedContext(gitContext)));
-            });
+      const buildHandoff = Effect.gen(function* () {
+        const gitContext = yield* handoffGit.pipe(
+          Layer.provide(nodeConfig),
+          Layer.fresh,
+          Layer.build,
+        );
+        const service = WorktreeMcp.layer.pipe(
+          Layer.provide(Layer.succeed(Threads.ThreadManagementService, worktreeThreads)),
+          Layer.provide(Layer.succeedContext(gitContext)),
+          Layer.provide(
+            Layer.mock(VcsStatus.VcsStatusBroadcaster)({
+              refreshStatus: (cwd) =>
+                Context.get(gitContext, GitWorkflow.GitWorkflowService).status({ cwd }),
+            }),
+          ),
+          Layer.provide(launchDependencies),
+        );
+        return McpHttpServer.toolkitRegistration(WorktreeToolkit, WorktreeHandlers.layer).pipe(
+          Layer.provide(service),
+          Layer.provide(Layer.succeedContext(gitContext)),
+        );
+      });
+      const handoff = ownerWorkspace === undefined ? Layer.empty : yield* buildHandoff;
       const browser = yield* BrowserBroker.make.pipe(
         Effect.provideService(
           PeerAuthority.PeerAuthority,
@@ -1718,355 +1716,345 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
       let fixtureBrowserViewers: BrowserStream.PreviewViewers["Service"] | undefined;
       let fixtureBrowserViewerSessions: ViewerSessions.SessionStore["Service"] | undefined;
       let fixtureViewerSessions: ViewerSessions.SessionStore["Service"] | undefined;
-      const deviceLayer = deviceOwner
-        ? yield* Effect.gen(function* () {
-            const settingsService = Context.get(settingsContext, Settings.ServerSettingsService);
-            yield* settingsService.updateSettings({
-              enableDeviceSupport: true,
-              enableAgentDeviceAccess: true,
-            });
-            const config = Context.get(nodeConfigContext, Config.ServerConfig);
-            const fs = yield* FileSystem.FileSystem;
-            const path = yield* Path.Path;
-            const file = yield* agentDeviceConfigPath(config.stateDir, LOCAL_DEVICE_HOST_ID, path);
-            const agentInstall = `${config.baseDir}/tools/agent-device/${AGENT_DEVICE_VERSION}`;
-            const hubInstall = `${config.baseDir}/tools/expo-device-hub/${DEVICE_HUB_VERSION}`;
-            const entryPath = `${agentInstall}/node_modules/agent-device/bin/agent-device.mjs`;
-            const hubEntry = `${hubInstall}/node_modules/expo-device-hub/dist/server/cli.mjs`;
-            for (const [entry, install, version] of [
-              [entryPath, agentInstall, AGENT_DEVICE_VERSION],
-              [hubEntry, hubInstall, DEVICE_HUB_VERSION],
-            ] as const) {
-              yield* fs.makeDirectory(path.dirname(entry), { recursive: true });
-              yield* fs.writeFileString(
-                entry,
-                "// Isolated external process leaf, never executed.\n",
-              );
-              yield* fs.writeFileString(`${install}/.install-complete`, version);
-            }
-            const assertStarted = Effect.gen(function* () {
-              const sql = Context.get(database, SqlClient.SqlClient);
-              expect(
-                (yield* sql`SELECT id FROM mcp_request_receipts WHERE state='started'`.pipe(
-                  Effect.orDie,
-                )).length,
-              ).toBeGreaterThan(0);
-            });
-            const deviceFs: FileSystem.FileSystem = {
-              ...fs,
-              rename: (from, to) => {
-                if (to !== file && !to.startsWith(`${config.stateDir}/device/sessions/`))
-                  return fs.rename(from, to);
-                return assertStarted.pipe(
-                  Effect.andThen(fs.rename(from, to)),
-                  Effect.tap(() =>
-                    Effect.gen(function* () {
-                      yield* Ref.update(deviceConfigurations, (n) => n + 1);
-                      if (yield* Ref.getAndSet(loseDeviceConfiguration, false))
-                        return yield* PlatformError.systemError({
-                          _tag: "Unknown",
-                          module: "FileSystem",
-                          method: "rename",
-                          description: "Isolated reply loss after actual native config persistence",
-                        });
-                    }),
-                  ),
-                );
-              },
-            };
-            const runner = ProcessRunner.ProcessRunner.of({
-              run: Effect.fn("PeerAuthority.run")(function* (input) {
-                yield* assertStarted;
-                const observed = yield* Effect.serviceOption(Invocation.McpInvocationContext);
-                if (Option.isSome(observed) && observed.value.thread !== undefined)
-                  yield* Ref.set(
-                    deviceObservedScope,
-                    Option.some({ ...observed.value, thread: observed.value.thread }),
-                  );
-                deviceProcessCalls.push(input);
-                yield* (yield* Ref.get(deviceProcessHook))(input);
-                const family = input.args[1];
-                let data: unknown =
-                  family === "capabilities"
-                    ? yield* Ref.get(deviceCapabilities)
-                    : family === "snapshot"
-                      ? {
-                          nodes: [
-                            {
-                              index: 1,
-                              ref: "e1",
-                              role: "button",
-                              label: "Continue",
-                              privatePath: "/host/private",
-                            },
-                          ],
-                          config: "/host/private",
-                          token: "ISOLATED_DEVICE_TOKEN_382",
-                        }
-                      : {};
-                if (family === "record" || family === "trace") {
-                  const flags = input.args.slice(0, input.args.indexOf("--"));
-                  const positionals = input.args.slice(input.args.indexOf("--") + 1);
-                  const key = `${flags[flags.indexOf("--session") + 1]}:${family}`;
-                  if (positionals[0] === "start") deviceMediaPaths.set(key, positionals[1]!);
-                  const outPath = deviceMediaPaths.get(key)!;
-                  if (positionals[0] === "stop") {
-                    if (family === "record") {
-                      const bytes = new Uint8Array(24);
-                      new DataView(bytes.buffer).setUint32(4, 0x66747970);
-                      yield* fs.writeFile(outPath, bytes).pipe(Effect.orDie);
-                    } else
-                      yield* fs
-                        .writeFileString(
-                          outPath,
-                          "trace ISOLATED_DEVICE_TOKEN_382 http://device-agent382.invalid",
-                        )
-                        .pipe(Effect.orDie);
-                  }
-                  data = {
-                    [family === "record" ? "recording" : "trace"]:
-                      positionals[0] === "start" ? "started" : "stopped",
-                    outPath,
-                    artifacts: [
-                      {
-                        field: "outPath",
-                        localPath: (yield* Ref.get(deviceMediaOutside)) ? entryPath : outPath,
-                      },
-                    ],
-                    durationMs: 200,
-                    capturedDurationMs: 150,
-                    recorder: "unconfirmed",
-                    nativePathDisposition: "pending",
-                  };
-                }
-                return {
-                  code: ChildProcessSpawner.ExitCode(0),
-                  stdout: json({ success: true, data }),
-                  stderr: "",
-                  timedOut: false,
-                  stdoutTruncated: false,
-                  stderrTruncated: false,
-                  stdoutInvalidUtf8: false,
-                  stderrInvalidUtf8: false,
-                };
-              }),
-            });
-            const currentHub = yield* Ref.make<DeviceHost.DeviceHostReady | null>(null);
-            // Opening an Android device probes the host's ffmpeg encoders before streaming.
-            const run: DeviceHost.DeviceHostReady["run"] = (_command, args) =>
-              Effect.succeed({
-                code: 0,
-                stdout: args[0] === "-e" ? " V....D libx264  H.264\n" : "",
-                stderr: "",
-              });
-            const ready: DeviceHost.DeviceHostReady = {
-              nodePath: "/remote-host/node-must-never-execute",
-              hub: { origin: viewerHubOrigin },
-              devices: makeDeviceHubOperations({
-                hostId: LOCAL_DEVICE_HOST_ID,
-                origin: viewerHubOrigin,
-                // Resolved per request: the fixture hub client below serves these calls.
-                http: HttpClient.make((request) => hub.execute(request)),
-                run,
-                platformAvailable: () => Ref.get(devicePlatformAvailable),
-              }),
-              helpers: { serveSimAxSettings: null, serveSimCli: null },
-              run,
-            };
-            const host: DeviceHost.DeviceHost["Service"] = {
-              id: LOCAL_DEVICE_HOST_ID,
-              label: "Isolated fixture",
-              summary: Ref.get(devicePlatformAvailable).pipe(
-                Effect.tap(() => Ref.get(deviceSummaryHook).pipe(Effect.flatten)),
-                Effect.flatMap((available) =>
-                  Ref.get(deviceOldVersion).pipe(
-                    Effect.map((oldVersion) => ({
-                      id: LOCAL_DEVICE_HOST_ID,
-                      kind: "local" as const,
-                      label: "Isolated fixture",
-                      platforms: [{ platform: "android" as const, available }],
-                      hubInstalled: true,
-                      agentDeviceInstalled: true,
-                      tools: {
-                        agent: {
-                          requiredVersion: AGENT_DEVICE_VERSION,
-                          installedVersions: [oldVersion ? "0.21.12" : AGENT_DEVICE_VERSION],
-                          runningVersion: oldVersion ? "0.21.12" : AGENT_DEVICE_VERSION,
-                        },
-                        hub: {
-                          requiredVersion: DEVICE_HUB_VERSION,
-                          installedVersions: [DEVICE_HUB_VERSION],
-                          runningVersion: DEVICE_HUB_VERSION,
-                        },
-                      },
-                    })),
-                  ),
-                ),
-              ),
-              platformAvailability: (platform) => Effect.succeed({ platform, available: true }),
-              ensureReady: Effect.fn("PeerAuthority.ensureReady")(
-                function* () {
-                  yield* yield* Ref.get(deviceReadinessHook);
-                  // A direct native UI setup call has no MCP request identity.
-                  // Every registered action must be started before preparation.
-                  if ((yield* RequestReceipts.CurrentRequest) !== undefined) yield* assertStarted;
-                },
-                Effect.andThen(Ref.update(deviceHostStarts, (n) => n + 1)),
-                Effect.andThen(
-                  fs
-                    .writeFileString(
-                      `${config.stateDir}/fixture-device-host-started`,
-                      "Isolated native preparation footprint",
-                    )
-                    .pipe(Effect.orDie),
-                ),
-                Effect.tap(() => Ref.set(currentHub, ready)),
-                Effect.as(ready),
-              ),
-              ensureAgentReady: () =>
-                assertStarted.pipe(
-                  Effect.andThen(Ref.update(deviceAgentStarts, (n) => n + 1)),
-                  Effect.as({
-                    ...ready,
-                    agentDevice: {
-                      baseUrl: "http://device-agent382.invalid",
-                      token: "ISOLATED_DEVICE_TOKEN_382",
-                      entryPath,
-                    },
-                  }),
-                ),
-              current: Ref.get(currentHub).pipe(
-                Effect.tap(() => Ref.get(deviceViewerCurrentHook).pipe(Effect.flatten)),
-              ),
-              stopAgent: Effect.void,
-              stop: Ref.set(currentHub, null),
-            };
-            const actualHttp = yield* Effect.serviceOption(HttpClient.HttpClient);
-            const hub = HttpClient.make((request) =>
-              Effect.gen(function* () {
-                if (!request.url.startsWith(`${viewerHubOrigin}/`)) {
-                  if (Option.isNone(actualHttp))
-                    return yield* Effect.die(
-                      "Native HTTP transport is unavailable in this fixture.",
-                    );
-                  return yield* actualHttp.value.execute(request);
-                }
-                const nativePath = new URL(request.url).pathname;
-                if (
-                  request.method !== "GET" &&
-                  request.method !== "HEAD" &&
-                  /\/api\/(fold|stream-mode|stream-settings)$/.test(nativePath)
-                ) {
-                  if (request.headers["content-type"] !== "application/json")
-                    return HttpClientResponse.fromWeb(request, new Response(null, { status: 415 }));
-                  const body =
-                    request.body._tag === "Stream"
-                      ? Buffer.concat(
-                          yield* request.body.stream.pipe(Stream.orDie, Stream.runCollect),
-                        )
-                      : request.body._tag === "Uint8Array"
-                        ? request.body.body
-                        : new Uint8Array();
-                  deviceViewerHttpInputs.push({
-                    path: nativePath,
-                    method: request.method,
-                    contentType: request.headers["content-type"],
-                    body: new TextDecoder().decode(body),
-                  });
-                  return HttpClientResponse.fromWeb(request, Response.json({ ok: true }));
-                }
-                if (request.url.endsWith("/stream.avcc")) {
-                  deviceViewerRequests.push(request.url);
-                  return HttpClientResponse.fromWeb(
-                    request,
-                    new Response(
-                      (yield* Ref.get(continuousDeviceMedia))
-                        ? yield* Stream.toReadableStreamEffect(Stream.fromQueue(deviceMediaChunks))
-                        : deviceViewerFrame,
-                      { headers: { "content-type": "application/octet-stream" } },
-                    ),
-                  );
-                }
-                if (request.url.endsWith("/grid/api/start")) {
-                  yield* assertStarted;
-                  return HttpClientResponse.fromWeb(request, Response.json({ ok: true }));
-                }
-                if (request.url.endsWith("/shutdown")) {
-                  yield* assertStarted;
-                  yield* Ref.update(deviceShutdownCalls, (n) => n + 1);
-                  return HttpClientResponse.fromWeb(request, Response.json({ ok: true }));
-                }
-                if (request.url.includes("screenshot")) {
-                  if ((yield* RequestReceipts.CurrentRequest) !== undefined) yield* assertStarted;
-                  yield* Ref.update(deviceScreenshotCalls, (n) => n + 1);
-                  return HttpClientResponse.fromWeb(
-                    request,
-                    new Response(
-                      Buffer.from(
-                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
-                        "base64",
-                      ),
-                      { headers: { "content-type": "image/png" } },
-                    ),
-                  );
-                }
-                return HttpClientResponse.fromWeb(
-                  request,
-                  Response.json({
-                    simulators:
-                      (yield* Ref.get(deviceHubPlatform)) === "ios"
-                        ? [
-                            {
-                              id: "fixture-device382",
-                              name: "Isolated iOS",
-                              platform: "ios",
-                              version: "fixture",
-                              booted: yield* Ref.get(deviceHubBooted),
-                              physical: false,
-                            },
-                          ]
-                        : [],
-                    emulators:
-                      (yield* Ref.get(deviceHubPlatform)) === "android"
-                        ? [
-                            {
-                              id: "fixture-device382",
-                              name: "Isolated Android",
-                              platform: "android",
-                              version: "fixture",
-                              booted: yield* Ref.get(deviceHubBooted),
-                              physical: false,
-                            },
-                          ]
-                        : [],
-                  }),
-                );
-              }),
-            );
-            const service = yield* NativeDevices.make.pipe(
-              Effect.provideService(DeviceHost.DeviceHost, host),
-              Effect.provideService(FileSystem.FileSystem, deviceFs),
-              Effect.provideService(ProcessRunner.ProcessRunner, runner),
-              Effect.provideService(HttpClient.HttpClient, hub),
-              Effect.provideService(Settings.ServerSettingsService, settingsService),
-              Effect.provide(Layer.merge(nodeConfig, Net.layer)),
-            );
-            fixtureDevice = service;
-            const deviceServiceLayer = Layer.succeed(NativeDevices.DeviceService, service);
-            if (!viewerOwner) return deviceServiceLayer;
-            return Layer.mergeAll(
-              Layer.effectDiscard(
+      const buildDeviceLayer = Effect.gen(function* () {
+        const settingsService = Context.get(settingsContext, Settings.ServerSettingsService);
+        yield* settingsService.updateSettings({
+          enableDeviceSupport: true,
+          enableAgentDeviceAccess: true,
+        });
+        const config = Context.get(nodeConfigContext, Config.ServerConfig);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const file = yield* agentDeviceConfigPath(config.stateDir, LOCAL_DEVICE_HOST_ID, path);
+        const agentInstall = `${config.baseDir}/tools/agent-device/${AGENT_DEVICE_VERSION}`;
+        const hubInstall = `${config.baseDir}/tools/expo-device-hub/${DEVICE_HUB_VERSION}`;
+        const entryPath = `${agentInstall}/node_modules/agent-device/bin/agent-device.mjs`;
+        const hubEntry = `${hubInstall}/node_modules/expo-device-hub/dist/server/cli.mjs`;
+        for (const [entry, install, version] of [
+          [entryPath, agentInstall, AGENT_DEVICE_VERSION],
+          [hubEntry, hubInstall, DEVICE_HUB_VERSION],
+        ] as const) {
+          yield* fs.makeDirectory(path.dirname(entry), { recursive: true });
+          yield* fs.writeFileString(entry, "// Isolated external process leaf, never executed.\n");
+          yield* fs.writeFileString(`${install}/.install-complete`, version);
+        }
+        const assertStarted = Effect.gen(function* () {
+          const sql = Context.get(database, SqlClient.SqlClient);
+          expect(
+            (yield* sql`SELECT id FROM mcp_request_receipts WHERE state='started'`.pipe(
+              Effect.orDie,
+            )).length,
+          ).toBeGreaterThan(0);
+        });
+        const deviceFs: FileSystem.FileSystem = {
+          ...fs,
+          rename: (from, to) => {
+            if (to !== file && !to.startsWith(`${config.stateDir}/device/sessions/`))
+              return fs.rename(from, to);
+            return assertStarted.pipe(
+              Effect.andThen(fs.rename(from, to)),
+              Effect.tap(() =>
                 Effect.gen(function* () {
-                  fixtureViewers = yield* DeviceHubProxy.DeviceViewers;
-                  fixtureViewerSessions = yield* ViewerSessions.SessionStore;
+                  yield* Ref.update(deviceConfigurations, (n) => n + 1);
+                  if (yield* Ref.getAndSet(loseDeviceConfiguration, false))
+                    return yield* PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "FileSystem",
+                      method: "rename",
+                      description: "Isolated reply loss after actual native config persistence",
+                    });
                 }),
               ),
-            ).pipe(
-              Layer.provideMerge(DeviceHubProxy.layerViewers),
-              Layer.provideMerge(deviceServiceLayer),
-              Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, hub)),
             );
-          })
+          },
+        };
+        const runner = ProcessRunner.ProcessRunner.of({
+          run: Effect.fn("PeerAuthority.run")(function* (input) {
+            yield* assertStarted;
+            const observed = yield* Effect.serviceOption(Invocation.McpInvocationContext);
+            if (Option.isSome(observed) && observed.value.thread !== undefined)
+              yield* Ref.set(
+                deviceObservedScope,
+                Option.some({ ...observed.value, thread: observed.value.thread }),
+              );
+            deviceProcessCalls.push(input);
+            yield* (yield* Ref.get(deviceProcessHook))(input);
+            const family = input.args[1];
+            let data: unknown =
+              family === "capabilities"
+                ? yield* Ref.get(deviceCapabilities)
+                : family === "snapshot"
+                  ? {
+                      nodes: [
+                        {
+                          index: 1,
+                          ref: "e1",
+                          role: "button",
+                          label: "Continue",
+                          privatePath: "/host/private",
+                        },
+                      ],
+                      config: "/host/private",
+                      token: "ISOLATED_DEVICE_TOKEN_382",
+                    }
+                  : {};
+            if (family === "record" || family === "trace") {
+              const flags = input.args.slice(0, input.args.indexOf("--"));
+              const positionals = input.args.slice(input.args.indexOf("--") + 1);
+              const key = `${flags[flags.indexOf("--session") + 1]}:${family}`;
+              if (positionals[0] === "start") deviceMediaPaths.set(key, positionals[1]!);
+              const outPath = deviceMediaPaths.get(key)!;
+              if (positionals[0] === "stop") {
+                if (family === "record") {
+                  const bytes = new Uint8Array(24);
+                  new DataView(bytes.buffer).setUint32(4, 0x66747970);
+                  yield* fs.writeFile(outPath, bytes).pipe(Effect.orDie);
+                } else
+                  yield* fs
+                    .writeFileString(
+                      outPath,
+                      "trace ISOLATED_DEVICE_TOKEN_382 http://device-agent382.invalid",
+                    )
+                    .pipe(Effect.orDie);
+              }
+              data = {
+                [family === "record" ? "recording" : "trace"]:
+                  positionals[0] === "start" ? "started" : "stopped",
+                outPath,
+                artifacts: [
+                  {
+                    field: "outPath",
+                    localPath: (yield* Ref.get(deviceMediaOutside)) ? entryPath : outPath,
+                  },
+                ],
+                durationMs: 200,
+                capturedDurationMs: 150,
+                recorder: "unconfirmed",
+                nativePathDisposition: "pending",
+              };
+            }
+            return {
+              code: ChildProcessSpawner.ExitCode(0),
+              stdout: json({ success: true, data }),
+              stderr: "",
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            };
+          }),
+        });
+        const currentHub = yield* Ref.make<DeviceHost.DeviceHostReady | null>(null);
+        // Opening an Android device probes the host's ffmpeg encoders before streaming.
+        const run: DeviceHost.DeviceHostReady["run"] = (_command, args) =>
+          Effect.succeed({
+            code: 0,
+            stdout: args[0] === "-e" ? " V....D libx264  H.264\n" : "",
+            stderr: "",
+          });
+        const ready: DeviceHost.DeviceHostReady = {
+          nodePath: "/remote-host/node-must-never-execute",
+          hub: { origin: viewerHubOrigin },
+          devices: makeDeviceHubOperations({
+            hostId: LOCAL_DEVICE_HOST_ID,
+            origin: viewerHubOrigin,
+            // Resolved per request: the fixture hub client below serves these calls.
+            http: HttpClient.make((request) => hub.execute(request)),
+            run,
+            platformAvailable: () => Ref.get(devicePlatformAvailable),
+          }),
+          helpers: { serveSimAxSettings: null, serveSimCli: null },
+          run,
+        };
+        const host: DeviceHost.DeviceHost["Service"] = {
+          id: LOCAL_DEVICE_HOST_ID,
+          label: "Isolated fixture",
+          summary: Ref.get(devicePlatformAvailable).pipe(
+            Effect.tap(() => Ref.get(deviceSummaryHook).pipe(Effect.flatten)),
+            Effect.zipWith(Ref.get(deviceOldVersion), (available, oldVersion) => ({
+              id: LOCAL_DEVICE_HOST_ID,
+              kind: "local" as const,
+              label: "Isolated fixture",
+              platforms: [{ platform: "android" as const, available }],
+              hubInstalled: true,
+              agentDeviceInstalled: true,
+              tools: {
+                agent: {
+                  requiredVersion: AGENT_DEVICE_VERSION,
+                  installedVersions: [oldVersion ? "0.21.12" : AGENT_DEVICE_VERSION],
+                  runningVersion: oldVersion ? "0.21.12" : AGENT_DEVICE_VERSION,
+                },
+                hub: {
+                  requiredVersion: DEVICE_HUB_VERSION,
+                  installedVersions: [DEVICE_HUB_VERSION],
+                  runningVersion: DEVICE_HUB_VERSION,
+                },
+              },
+            })),
+          ),
+          platformAvailability: (platform) => Effect.succeed({ platform, available: true }),
+          ensureReady: Effect.fn("PeerAuthority.ensureReady")(
+            function* () {
+              yield* yield* Ref.get(deviceReadinessHook);
+              // A direct native UI setup call has no MCP request identity.
+              // Every registered action must be started before preparation.
+              if ((yield* RequestReceipts.CurrentRequest) !== undefined) yield* assertStarted;
+            },
+            Effect.andThen(Ref.update(deviceHostStarts, (n) => n + 1)),
+            Effect.andThen(
+              fs
+                .writeFileString(
+                  `${config.stateDir}/fixture-device-host-started`,
+                  "Isolated native preparation footprint",
+                )
+                .pipe(Effect.orDie),
+            ),
+            Effect.tap(() => Ref.set(currentHub, ready)),
+            Effect.as(ready),
+          ),
+          ensureAgentReady: () =>
+            assertStarted.pipe(
+              Effect.andThen(Ref.update(deviceAgentStarts, (n) => n + 1)),
+              Effect.as({
+                ...ready,
+                agentDevice: {
+                  baseUrl: "http://device-agent382.invalid",
+                  token: "ISOLATED_DEVICE_TOKEN_382",
+                  entryPath,
+                },
+              }),
+            ),
+          current: Ref.get(currentHub).pipe(
+            Effect.tap(() => Ref.get(deviceViewerCurrentHook).pipe(Effect.flatten)),
+          ),
+          stopAgent: Effect.void,
+          stop: Ref.set(currentHub, null),
+        };
+        const actualHttp = yield* Effect.serviceOption(HttpClient.HttpClient);
+        const hub = HttpClient.make((request) =>
+          Effect.gen(function* () {
+            if (!request.url.startsWith(`${viewerHubOrigin}/`)) {
+              if (Option.isNone(actualHttp))
+                return yield* Effect.die("Native HTTP transport is unavailable in this fixture.");
+              return yield* actualHttp.value.execute(request);
+            }
+            const nativePath = new URL(request.url).pathname;
+            if (
+              request.method !== "GET" &&
+              request.method !== "HEAD" &&
+              /\/api\/(fold|stream-mode|stream-settings)$/.test(nativePath)
+            ) {
+              if (request.headers["content-type"] !== "application/json")
+                return HttpClientResponse.fromWeb(request, new Response(null, { status: 415 }));
+              const body =
+                request.body._tag === "Stream"
+                  ? Buffer.concat(yield* request.body.stream.pipe(Stream.orDie, Stream.runCollect))
+                  : request.body._tag === "Uint8Array"
+                    ? request.body.body
+                    : new Uint8Array();
+              deviceViewerHttpInputs.push({
+                path: nativePath,
+                method: request.method,
+                contentType: request.headers["content-type"],
+                body: new TextDecoder().decode(body),
+              });
+              return HttpClientResponse.fromWeb(request, Response.json({ ok: true }));
+            }
+            if (request.url.endsWith("/stream.avcc")) {
+              deviceViewerRequests.push(request.url);
+              return HttpClientResponse.fromWeb(
+                request,
+                new Response(
+                  (yield* Ref.get(continuousDeviceMedia))
+                    ? yield* Stream.toReadableStreamEffect(Stream.fromQueue(deviceMediaChunks))
+                    : deviceViewerFrame,
+                  { headers: { "content-type": "application/octet-stream" } },
+                ),
+              );
+            }
+            if (request.url.endsWith("/grid/api/start")) {
+              yield* assertStarted;
+              return HttpClientResponse.fromWeb(request, Response.json({ ok: true }));
+            }
+            if (request.url.endsWith("/shutdown")) {
+              yield* assertStarted;
+              yield* Ref.update(deviceShutdownCalls, (n) => n + 1);
+              return HttpClientResponse.fromWeb(request, Response.json({ ok: true }));
+            }
+            if (request.url.includes("screenshot")) {
+              if ((yield* RequestReceipts.CurrentRequest) !== undefined) yield* assertStarted;
+              yield* Ref.update(deviceScreenshotCalls, (n) => n + 1);
+              return HttpClientResponse.fromWeb(
+                request,
+                new Response(
+                  Buffer.from(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
+                    "base64",
+                  ),
+                  { headers: { "content-type": "image/png" } },
+                ),
+              );
+            }
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                simulators:
+                  (yield* Ref.get(deviceHubPlatform)) === "ios"
+                    ? [
+                        {
+                          id: "fixture-device382",
+                          name: "Isolated iOS",
+                          platform: "ios",
+                          version: "fixture",
+                          booted: yield* Ref.get(deviceHubBooted),
+                          physical: false,
+                        },
+                      ]
+                    : [],
+                emulators:
+                  (yield* Ref.get(deviceHubPlatform)) === "android"
+                    ? [
+                        {
+                          id: "fixture-device382",
+                          name: "Isolated Android",
+                          platform: "android",
+                          version: "fixture",
+                          booted: yield* Ref.get(deviceHubBooted),
+                          physical: false,
+                        },
+                      ]
+                    : [],
+              }),
+            );
+          }),
+        );
+        const service = yield* NativeDevices.make.pipe(
+          Effect.provideService(DeviceHost.DeviceHost, host),
+          Effect.provideService(FileSystem.FileSystem, deviceFs),
+          Effect.provideService(ProcessRunner.ProcessRunner, runner),
+          Effect.provideService(HttpClient.HttpClient, hub),
+          Effect.provideService(Settings.ServerSettingsService, settingsService),
+          Effect.provide(Layer.merge(nodeConfig, Net.layer)),
+        );
+        fixtureDevice = service;
+        const deviceServiceLayer = Layer.succeed(NativeDevices.DeviceService, service);
+        if (!viewerOwner) return deviceServiceLayer;
+        return Layer.mergeAll(
+          Layer.effectDiscard(
+            Effect.gen(function* () {
+              fixtureViewers = yield* DeviceHubProxy.DeviceViewers;
+              fixtureViewerSessions = yield* ViewerSessions.SessionStore;
+            }),
+          ),
+        ).pipe(
+          Layer.provideMerge(DeviceHubProxy.layerViewers),
+          Layer.provideMerge(deviceServiceLayer),
+          Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, hub)),
+        );
+      });
+      const deviceLayer = deviceOwner
+        ? yield* buildDeviceLayer
         : Layer.mock(NativeDevices.DeviceService)({});
 
       const artifactResponseHook = yield* Ref.make<Effect.Effect<void, OrchestratorMcpFailure>>(

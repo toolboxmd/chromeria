@@ -271,7 +271,7 @@ it.live("agents can see and explicitly resume held messages through the mutation
       McpHttpServer.layerThreadToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provideMerge(layerRuntime),
-        Layer.provide(NodeCrypto.layer),
+        Layer.provideMerge(NodeCrypto.layer),
         Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
         Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
         Layer.provide(
@@ -279,6 +279,5 @@ it.live("agents can see and explicitly resume held messages through the mutation
         ),
       ),
     ),
-    Effect.provide(NodeCrypto.layer),
   ),
 );

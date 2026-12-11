@@ -64,7 +64,9 @@ export function spectrumRegistrationPlan(
     ],
     mutations: [
       insertSpectrum(state).pipe(
-        Effect.mapError(() => new ForkCommitGuardRejected({ threadId, kind: "storage_failure" })),
+        Effect.mapError(
+          (cause) => new ForkCommitGuardRejected({ cause, threadId, kind: "storage_failure" }),
+        ),
       ),
     ],
   };
