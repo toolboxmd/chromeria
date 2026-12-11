@@ -2040,9 +2040,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     projectionStore
       .getThreadRecords(threadId, ["turnItems"], { turnItemTypes: ["dynamic_tool"] })
       .pipe(
-        Effect.map((records) =>
-          failureReports(records.turnItems.map((item) => ({ item, own: true }))),
-        ),
+        Effect.map((records) => failureReports(records.turnItems)),
         // Without the reports nothing counts as reported, so every failure stays.
         Effect.orElseSucceed(() => []),
       );
@@ -5426,10 +5424,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...key,
         watchStartedAt: entry.startedAt,
         headSha: entry.includesRemarks === true ? null : (entry.watch?.headSha ?? null),
-        // Fork (promachos-mode): a red line per failing set of checks on a head.
-        ...(entry.includesRemarks !== true && (entry.watch?.failedChecks.length ?? 0) > 0
-          ? { failedChecks: [...entry.watch!.failedChecks].sort() }
-          : {}),
         ...(entry.watch === null ? { watchEnded: true } : {}),
         ...(entries.length > 1 && sections?.[index] !== undefined
           ? { section: sections[index] }
@@ -13562,13 +13556,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             status: observation.result.status,
             completedAt: DateTime.formatIso(now),
           },
-      projectionStore
-        .getNextTurnItemOrdinal(command.parentThreadId)
-        .pipe(
-          Effect.mapError(
-            (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-          ),
-        ),
       loadFailureReports(command.parentThreadId),
     );
     const updatedTask: OrchestrationV2Subagent = {
@@ -20061,13 +20048,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : yield* recordTaskFailure(
             task,
             { runId: childRun.id, status: terminalStatus, completedAt: DateTime.formatIso(now) },
-            projectionStore
-              .getNextTurnItemOrdinal(parentThreadId)
-              .pipe(
-                Effect.mapError(
-                  (cause) => new OrchestratorProjectionError({ threadId: parentThreadId, cause }),
-                ),
-              ),
             loadFailureReports(parentThreadId),
           );
       const updatedTask: OrchestrationV2Subagent = {

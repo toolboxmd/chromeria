@@ -910,6 +910,8 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
             (item) => item.type === "subagent" && item.subagentId === taskId,
           );
           assert.deepEqual(row?.type === "subagent" ? row.failures : undefined, task.failures);
+          // The event sink stamped the failure with the store sequence it was written at.
+          if (n === 3) assert.isNumber(task.failures?.[0]?.sequence);
           // A follow-up never restamps the first result's status with its own time.
           if (n === 1) firstRowCompletedAt = row?.completedAt ?? null;
           else assert.deepEqual(row?.completedAt, firstRowCompletedAt);

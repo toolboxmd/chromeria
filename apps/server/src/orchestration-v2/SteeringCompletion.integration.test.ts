@@ -901,7 +901,10 @@ it.effect.each([
             !steers,
           );
           const message = after.messages.find((candidate) => candidate.id === messageId);
-          assert.deepEqual(message?.notification, notification);
+          // Fork (promachos-mode): a pull request wake keeps the store sequence it was written at.
+          const { sequence: wakeSequence, ...stored } = message?.notification ?? {};
+          assert.deepEqual(stored, notification);
+          assert.equal(typeof wakeSequence === "number", notice === "pull request watch");
           if (steers) assert.equal(message?.runId, started[0]?.runId);
           assert.deepEqual(after.thread.modelSelection, composerSelection);
         }).pipe(Effect.provide(layer));

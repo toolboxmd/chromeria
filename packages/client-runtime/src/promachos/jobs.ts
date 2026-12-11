@@ -9,12 +9,7 @@ import {
   pullRequestWatchTaskId,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runGroupMembers } from "@t3tools/shared/runGroups";
-import {
-  comesAfter,
-  failureReports,
-  isFailureReported,
-  type ThreadSequence,
-} from "@t3tools/shared/promachosFailures";
+import { failureReports, isFailureReported } from "@t3tools/shared/promachosFailures";
 import { statusLineFromToolItem, type StatusLine } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 import { mFallback, msg, plural, part, type M } from "gt-i18n";
@@ -328,15 +323,16 @@ export type PromachosFailureKind = "task" | "pull_request" | "command";
 
 /**
  * One failure, the only thing a red line is drawn from: a task's failed run (recorded by the
- * server), a set of checks failing on a pull request head, or a background command that failed.
- * Its id stays the same however often the chat is read; `at` places it in the thread's order.
+ * server), a failed pull request watch wake, or a failed command nobody answered. Its id stays the
+ * same however often the chat is read, and `sequence` is the store-wide write sequence it was
+ * written at, which a fork keeps.
  */
 export interface PromachosFailureOccurrence {
   readonly id: string;
   readonly kind: PromachosFailureKind;
   readonly failedAt: string;
-  readonly at: ThreadSequence;
-  /** The jobs a status line names to report it; null for a command, which any later line reports. */
+  readonly sequence: number;
+  /** The jobs a status line names to report it; null when any failed or needs_you line does. */
   readonly jobIds: ReadonlyArray<string> | null;
   readonly title: string;
   readonly taskId: string | null;
@@ -354,45 +350,35 @@ type FailureTask = Pick<
   "title" | "prompt" | "childThreadId" | "remoteChild" | "status" | "completedAt" | "failures"
 > & {
   readonly id: string;
-  readonly threadId: string;
   readonly runGroupId?: string | undefined;
   readonly updatedAt?: DateTime.Utc;
 };
 
-interface ShownItem {
-  readonly item: ThreadStructureTurnItem;
-  /** False for a row a fork shows from its source. */
-  readonly own: boolean;
-}
-
 /** The thread's own and inherited items once each: a fork shows its source's rows too. */
-function shownItems(source: FailureSource): ReadonlyArray<ShownItem> {
-  const byId = new Map<string, ShownItem>();
-  for (const item of source.turnItems) byId.set(String(item.id), { item, own: true });
+function shownItems(source: FailureSource): ReadonlyArray<ThreadStructureTurnItem> {
+  const byId = new Map<string, ThreadStructureTurnItem>();
+  for (const item of source.turnItems) byId.set(String(item.id), item);
   for (const visible of source.visibleTurnItems ?? []) {
-    if (!byId.has(String(visible.item.id))) {
-      byId.set(String(visible.item.id), { item: visible.item, own: false });
-    }
+    if (!byId.has(String(visible.item.id))) byId.set(String(visible.item.id), visible.item);
   }
   return [...byId.values()];
 }
 
 function taskOccurrences(
   task: FailureTask,
-  own: boolean,
-  /** Where an unstamped failure sits: just after the task's row. */
-  rowOrdinal: number,
+  /** The sequence of the task's row's latest write, for a failure recorded without one. */
+  rowSequence: number,
 ): ReadonlyArray<PromachosFailureOccurrence> {
   const occurrence = (
     id: string,
     failedAt: string,
-    ordinal: number,
+    sequence: number,
     runGroupId: string | undefined,
   ): PromachosFailureOccurrence => ({
     id: `task:${task.id}:${id}`,
     kind: "task",
     failedAt,
-    at: { threadId: task.threadId, ordinal, own },
+    sequence,
     jobIds: [task.id, ...(runGroupId === undefined ? [] : [runGroupId])],
     title: taskTitle(task),
     taskId: task.id,
@@ -404,7 +390,7 @@ function taskOccurrences(
       occurrence(
         failure.runId,
         failure.completedAt,
-        failure.ordinal ?? rowOrdinal + 1,
+        failure.sequence ?? rowSequence,
         failure.runGroupId ?? task.runGroupId,
       ),
     );
@@ -413,7 +399,7 @@ function taskOccurrences(
   // Before `failures`, and for a provider's own subagent, a failure is only the task's status.
   if (task.status === "failed" && task.completedAt !== null) {
     const failedAt = DateTime.formatIso(task.completedAt);
-    occurrences.push(occurrence(`at:${failedAt}`, failedAt, rowOrdinal + 1, task.runGroupId));
+    occurrences.push(occurrence(`at:${failedAt}`, failedAt, rowSequence, task.runGroupId));
   }
   // A remote follow-up failure from before `failures` lives only in its latest result.
   const latest = task.remoteChild?.latestResult;
@@ -423,7 +409,7 @@ function taskOccurrences(
     latest.runId !== task.remoteChild?.originalResult?.runId
   ) {
     occurrences.push(
-      occurrence(latest.runId, DateTime.formatIso(task.updatedAt), rowOrdinal + 1, task.runGroupId),
+      occurrence(latest.runId, DateTime.formatIso(task.updatedAt), rowSequence, task.runGroupId),
     );
   }
   return occurrences;
@@ -443,156 +429,93 @@ function pullRequestUrl(
   );
 }
 
-const LIVE_OR_QUEUED_RUN = new Set(["queued", "preparing", "starting", "running", "waiting"]);
-
-/**
- * A command that failed in the background: a monitor, one its provider wakes the agent for, or one
- * that ended after its run had already ended.
- */
-function failedInBackground(
-  item: Extract<ThreadStructureTurnItem, { readonly type: "command_execution" }>,
-  runs: FailureSource["runs"],
-): boolean {
-  if (item.status !== "failed") return false;
-  if (item.monitor === true || item.completionWake === "always") return true;
-  const run = runs.find((candidate) => candidate.id === item.runId);
-  return (
-    run !== undefined &&
-    !LIVE_OR_QUEUED_RUN.has(run.status) &&
-    run.completedAt !== null &&
-    item.completedAt !== null &&
-    DateTime.toEpochMillis(item.completedAt) > DateTime.toEpochMillis(run.completedAt)
-  );
-}
-
-interface PullRequestStampAt {
-  readonly key: string;
-  readonly headSha: string | null;
-  readonly at: ThreadSequence;
-}
+const ACTIVE_RUN = new Set(["queued", "preparing", "starting", "running", "waiting"]);
 
 /** Every failure the chat shows or once showed, oldest first, before any report. */
 function promachosFailureOccurrences(
   source: FailureSource,
 ): ReadonlyArray<PromachosFailureOccurrence> {
-  const shown = shownItems(source);
+  const items = shownItems(source);
   const byId = new Map<string, PromachosFailureOccurrence>();
   const add = (occurrence: PromachosFailureOccurrence) => {
     if (!byId.has(occurrence.id)) byId.set(occurrence.id, occurrence);
   };
-  const rowOrdinals = new Map<string, number>();
-  for (const { item } of shown) {
-    if (item.type === "subagent") rowOrdinals.set(String(item.subagentId), item.ordinal);
+  const rowSequences = new Map<string, number>();
+  for (const item of items) {
+    if (item.type === "subagent")
+      rowSequences.set(String(item.subagentId), item.writeSequence ?? 0);
   }
   // The thread's own records are authoritative; a fork has only the rows it inherited.
   const recordIds = new Set(source.subagents.map((task) => String(task.id)));
   for (const task of source.subagents) {
     const id = String(task.id);
-    for (const occurrence of taskOccurrences(
-      { ...task, id, threadId: String(task.threadId) },
-      true,
-      rowOrdinals.get(id) ?? -1,
-    )) {
+    for (const occurrence of taskOccurrences({ ...task, id }, rowSequences.get(id) ?? 0)) {
       add(occurrence);
     }
   }
-  const stamps: PullRequestStampAt[] = [];
-  const pullRequestFailures: Array<
-    PromachosFailureOccurrence & { readonly prKey: string; readonly headSha: string | null }
-  > = [];
-  for (const { item, own } of shown) {
+  const activeRuns = new Set(
+    source.runs.filter((run) => ACTIVE_RUN.has(run.status)).map((run) => String(run.id)),
+  );
+  for (const item of items) {
     if (item.type === "subagent" && !recordIds.has(String(item.subagentId))) {
       const id = String(item.subagentId);
-      for (const occurrence of taskOccurrences(
-        { ...item, id, threadId: String(item.threadId) },
-        own,
-        item.ordinal,
-      )) {
+      for (const occurrence of taskOccurrences({ ...item, id }, item.writeSequence ?? 0)) {
         add(occurrence);
       }
     }
-    const commandEnded =
-      item.type === "command_execution" ? (item.completedAt ?? item.startedAt) : null;
-    if (
-      item.type === "command_execution" &&
-      commandEnded !== null &&
-      failedInBackground(item, source.runs)
-    ) {
-      add({
-        id: `command:${item.id}`,
-        kind: "command",
-        failedAt: DateTime.formatIso(commandEnded),
-        // A status line is "after" the failure once its run has ended: the next run's lines.
-        at: { threadId: String(item.threadId), ordinal: nextRunOrdinal(shown, item), own },
-        jobIds: null,
-        title: cleanTitle(item.title || item.input),
-        taskId: null,
-        open: null,
-        remoteChild: undefined,
-      });
+    // A failed command counts once its run ends, unless the agent replied after it in that run.
+    // A run this thread does not list is a source's, which ended before the fork.
+    if (item.type === "command_execution" && item.status === "failed") {
+      const sequence = item.writeSequence ?? 0;
+      const answered = items.some(
+        (other) =>
+          other.type === "assistant_message" &&
+          other.runId === item.runId &&
+          (other.writeSequence ?? 0) > sequence,
+      );
+      const ended = item.completedAt ?? item.startedAt;
+      if (!activeRuns.has(String(item.runId)) && !answered && ended !== null) {
+        add({
+          id: `command:${item.id}`,
+          kind: "command",
+          failedAt: DateTime.formatIso(ended),
+          sequence,
+          jobIds: null,
+          title: cleanTitle(item.title || item.input),
+          taskId: null,
+          open: null,
+          remoteChild: undefined,
+        });
+      }
     }
-    // Each pull request in a watch wake carries its own outcome and failing checks.
+    // Each failed watch wake is its own failure of each pull request it failed for.
     if (
       item.type === "notification" &&
       item.source.kind === "monitor" &&
       item.source.pullRequest !== undefined
     ) {
-      const at = { threadId: String(item.threadId), ordinal: item.ordinal + 1, own };
       const sent = item.completedAt ?? item.startedAt;
-      const all = [item.source.pullRequest, ...(item.source.otherPullRequests ?? [])];
-      for (const stamp of all) {
-        const prKey = `${stamp.host}/${stamp.repository}#${stamp.number}`;
-        stamps.push({ key: prKey, headSha: stamp.headSha, at });
-        const outcome = stamp.section?.outcome ?? (all.length === 1 ? item.outcome : undefined);
+      const stamps = [item.source.pullRequest, ...(item.source.otherPullRequests ?? [])];
+      for (const stamp of stamps) {
+        const outcome = stamp.section?.outcome ?? (stamps.length === 1 ? item.outcome : undefined);
         if (outcome !== "failed" || sent === null) continue;
-        const checks = stamp.failedChecks === undefined ? null : [...stamp.failedChecks].sort();
-        const summary = stamp.section?.summary ?? item.summary;
-        pullRequestFailures.push({
-          id: `pull_request:${prKey}@${stamp.headSha ?? item.id}:${checks?.join(",") ?? summary}`,
+        add({
+          id: `pull_request:${item.id}:${stamp.host}/${stamp.repository}#${stamp.number}`,
           kind: "pull_request",
           failedAt: DateTime.formatIso(sent),
-          at,
+          sequence: item.sequence ?? item.writeSequence ?? 0,
           jobIds: [pullRequestUrl(source, stamp)],
-          title: cleanTitle(summary),
+          title: cleanTitle(stamp.section?.summary ?? item.summary),
           taskId: null,
           open: null,
           remoteChild: undefined,
-          prKey,
-          headSha: stamp.headSha,
         });
       }
     }
   }
-  for (const { prKey, headSha, ...occurrence } of pullRequestFailures) {
-    // A later wake about a newer head of the same pull request supersedes this head's failures.
-    const superseded = stamps.some(
-      (stamp) =>
-        stamp.key === prKey &&
-        stamp.headSha !== null &&
-        stamp.headSha !== headSha &&
-        comesAfter(stamp.at, occurrence.at),
-    );
-    if (!superseded) add(occurrence);
-  }
   return [...byId.values()].sort(
     (left, right) => Date.parse(left.failedAt) - Date.parse(right.failedAt),
   );
-}
-
-/** The first ordinal of a later run than the item's: lines there follow its end. */
-function nextRunOrdinal(shown: ReadonlyArray<ShownItem>, item: ThreadStructureTurnItem): number {
-  let next = Number.POSITIVE_INFINITY;
-  for (const { item: other } of shown) {
-    if (
-      other.threadId === item.threadId &&
-      other.runId !== item.runId &&
-      other.ordinal > item.ordinal &&
-      other.ordinal < next
-    ) {
-      next = other.ordinal;
-    }
-  }
-  return next;
 }
 
 function cleanTitle(text: string): string {

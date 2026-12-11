@@ -1,70 +1,45 @@
 import { statusLineFromToolItem } from "./toolOutput.ts";
 
 /**
- * Fork (promachos-mode): what clears a red failure line: a later `failed`/`needs_you` status line
- * naming its job, or for a command, any later status line. "Later" is turn-item order, never a
- * wall clock.
+ * Fork (promachos-mode): what clears a red failure line: a `failed`/`needs_you` status line written
+ * after it that names its job, or any such line for a failure no job names. "After" compares the
+ * store-wide write sequences, never wall clocks.
  */
-export interface ThreadSequence {
-  readonly threadId: string;
-  /** The first turn-item ordinal of that thread that counts as after. */
-  readonly ordinal: number;
-  /** Whether the thread shown owns it, rather than a fork inheriting it from its source. */
-  readonly own: boolean;
-}
-
 export interface FailureReport {
   readonly kind: string;
   readonly jobId: string | undefined;
-  readonly at: ThreadSequence;
-}
-
-/** Whether `later` was written after `earlier`. A fork's own items follow all it inherited. */
-export function comesAfter(later: ThreadSequence, earlier: ThreadSequence): boolean {
-  if (later.threadId === earlier.threadId) return later.ordinal >= earlier.ordinal;
-  return later.own && !earlier.own;
+  readonly sequence: number;
 }
 
 interface ReportItem {
   readonly type: string;
   readonly status: string;
-  readonly threadId: string;
-  readonly ordinal: number;
+  readonly writeSequence?: number | undefined;
   readonly toolName?: string | null;
   readonly output?: unknown;
 }
 
-export function failureReports(
-  items: Iterable<{ readonly item: ReportItem; readonly own: boolean }>,
-): ReadonlyArray<FailureReport> {
+export function failureReports(items: Iterable<ReportItem>): ReadonlyArray<FailureReport> {
   const reports: FailureReport[] = [];
-  for (const { item, own } of items) {
+  for (const item of items) {
     if (item.type !== "dynamic_tool" || item.status !== "completed") continue;
+    if (item.writeSequence === undefined) continue;
     const line = statusLineFromToolItem({ toolName: item.toolName, output: item.output });
-    if (line === undefined) continue;
-    reports.push({
-      kind: line.kind,
-      jobId: line.job?.id,
-      at: { threadId: item.threadId, ordinal: item.ordinal, own },
-    });
+    if (line === undefined || (line.kind !== "failed" && line.kind !== "needs_you")) continue;
+    reports.push({ kind: line.kind, jobId: line.job?.id, sequence: item.writeSequence });
   }
   return reports;
 }
 
-/**
- * Whether a report written after the failure covers it: one of kind `failed` or `needs_you` naming
- * one of its jobs, or for a failure no job names (`jobIds: null`), any status line.
- */
+/** Whether a report written after the failure names one of its jobs (any report when none). */
 export function isFailureReported(
-  failure: { readonly jobIds: ReadonlyArray<string> | null; readonly at: ThreadSequence },
+  failure: { readonly jobIds: ReadonlyArray<string> | null; readonly sequence: number },
   reports: ReadonlyArray<FailureReport>,
 ): boolean {
   return reports.some(
     (report) =>
-      comesAfter(report.at, failure.at) &&
+      report.sequence > failure.sequence &&
       (failure.jobIds === null ||
-        ((report.kind === "failed" || report.kind === "needs_you") &&
-          report.jobId !== undefined &&
-          failure.jobIds.includes(report.jobId))),
+        (report.jobId !== undefined && failure.jobIds.includes(report.jobId))),
   );
 }

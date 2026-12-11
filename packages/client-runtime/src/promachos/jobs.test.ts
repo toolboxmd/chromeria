@@ -370,39 +370,93 @@ describe("promachosJobItems", () => {
 
 describe("red failure lines", () => {
   const iso = (minute: number) => `2026-12-10T10:${String(minute).padStart(2, "0")}:00.000Z`;
-  const failure = (runId: string, ordinal: number, runGroupId?: string) => ({
+  /** A failure the server recorded, written at store sequence `sequence`. */
+  const failure = (runId: string, sequence: number, runGroupId?: string) => ({
     runId: RunId.make(runId),
-    completedAt: iso(ordinal % 60),
-    ordinal,
+    completedAt: iso(sequence % 60),
+    sequence,
     ...(runGroupId === undefined ? {} : { runGroupId: NodeId.make(runGroupId) }),
   });
-  /** An item at its place in the thread's order; `minute` is its wall-clock stamp. */
-  const placed = (item: OrchestrationV2TurnItem, ordinal: number, threadId = parentThreadId) =>
-    ({ ...item, ordinal, threadId }) as OrchestrationV2TurnItem;
-  const report = (id: string, ordinal: number, kind: string, jobId: string, lineKind = "failed") =>
-    placed(
-      statusLine(id, ordinal % 60, { kind: lineKind, text: "Reported", job: { kind, id: jobId } }),
-      ordinal,
+  /**
+   * An item as the store last wrote it, at `sequence`, in `threadId`; `ordinal` is where it was
+   * created in that thread, which a later rewrite does not move.
+   */
+  const written = (
+    item: OrchestrationV2TurnItem,
+    sequence: number,
+    threadId: ThreadId = parentThreadId,
+    ordinal = sequence,
+  ) => ({ ...item, writeSequence: sequence, threadId, ordinal }) as OrchestrationV2TurnItem;
+  const report = (
+    id: string,
+    sequence: number,
+    kind: string,
+    jobId: string,
+    lineKind = "failed",
+    threadId?: ThreadId,
+  ) =>
+    written(
+      statusLine(id, sequence % 60, { kind: lineKind, text: "Reported", job: { kind, id: jobId } }),
+      sequence,
+      threadId,
     );
-  const anyLine = (id: string, ordinal: number) =>
-    placed(statusLine(id, ordinal % 60, { kind: "changed", text: "Noted" }), ordinal);
-  const wake = (id: string, ordinal: number, source: object, outcome: string) =>
-    placed(
+  const prWake = (
+    id: string,
+    sequence: number,
+    stamps: ReadonlyArray<object>,
+    outcome: string,
+    threadId?: ThreadId,
+  ) =>
+    written(
       {
         ...itemBase,
         id: TurnItemId.make(id),
         status: "completed",
-        completedAt: at(ordinal % 60),
-        updatedAt: at(ordinal % 60),
+        completedAt: at(sequence % 60),
+        updatedAt: at(sequence % 60),
         type: "notification",
-        source,
+        source: {
+          kind: "monitor",
+          pullRequest: stamps[0],
+          ...(stamps.length > 1 ? { otherPullRequests: stamps.slice(1) } : {}),
+        },
+        sequence,
         outcome,
-        summary: `#1: checks failed`,
+        summary: "#1: checks failed",
       } as OrchestrationV2TurnItem,
-      ordinal,
+      // The wake's run updates it later; its own sequence stays the one it was sent at.
+      sequence + 100,
+      threadId,
+      sequence,
     );
-  const taskRow = (id: string, ordinal: number, fields: object, threadId?: ThreadId) =>
-    placed(
+  const stamp = (number: number, headSha: string, outcome?: string) => ({
+    host: "github.com",
+    repository: "example/app",
+    number,
+    watchStartedAt: iso(0),
+    headSha,
+    ...(outcome === undefined
+      ? {}
+      : { section: { text: `PR ${number}`, outcome, summary: `#${number}: checks failed` } }),
+  });
+  const prUrl = (number: number) => `https://github.com/example/app/pull/${number}`;
+  const delegatedWake = (id: string, sequence: number, taskIds: ReadonlyArray<string>) =>
+    written(
+      {
+        ...itemBase,
+        id: TurnItemId.make(id),
+        status: "completed",
+        completedAt: at(sequence % 60),
+        updatedAt: at(sequence % 60),
+        type: "notification",
+        source: { kind: "delegated_task", taskIds: taskIds.map((taskId) => NodeId.make(taskId)) },
+        outcome: "failed",
+        summary: "Run group finished",
+      } as OrchestrationV2TurnItem,
+      sequence,
+    );
+  const taskRow = (id: string, sequence: number, fields: object, threadId?: ThreadId) =>
+    written(
       {
         ...itemBase,
         id: TurnItemId.make(`row-${id}`),
@@ -419,11 +473,17 @@ describe("red failure lines", () => {
         result: null,
         ...fields,
       } as OrchestrationV2TurnItem,
-      ordinal,
+      sequence,
       threadId,
     );
-  const command = (id: string, ordinal: number, runId: string, fields: object) =>
-    placed(
+  const command = (
+    id: string,
+    sequence: number,
+    runId: string,
+    threadId?: ThreadId,
+    createdAt = sequence,
+  ) =>
+    written(
       {
         ...itemBase,
         id: TurnItemId.make(id),
@@ -434,22 +494,16 @@ describe("red failure lines", () => {
         updatedAt: at(9),
         type: "command_execution",
         input: "pnpm dev",
-        ...fields,
       } as OrchestrationV2TurnItem,
-      ordinal,
+      sequence,
+      threadId,
+      createdAt,
     );
-  const stamp = (number: number, headSha: string, outcome: string, failedChecks?: string[]) => ({
-    host: "github.com",
-    repository: "example/app",
-    number,
-    watchStartedAt: iso(0),
-    headSha,
-    ...(failedChecks === undefined ? {} : { failedChecks }),
-    section: { text: `PR ${number}`, outcome, summary: `#${number}: checks failed` },
-  });
-  const prUrl = (number: number) => `https://github.com/example/app/pull/${number}`;
-  const pr = (number: number, headSha: string, checks: string) =>
-    `pull_request:github.com/example/app#${number}@${headSha}:${checks}`;
+  const message = (id: string, sequence: number, runId: string) =>
+    written(
+      { ...reply(id, sequence % 60), runId: RunId.make(runId) } as OrchestrationV2TurnItem,
+      sequence,
+    );
   const remoteChild = (latest: string) => ({
     environmentId: "cavallo",
     threadId: ThreadId.make("remote-child"),
@@ -467,11 +521,9 @@ describe("red failure lines", () => {
     },
   });
   const many = Array.from({ length: 21 }, (_, n) => failure(`r${n}`, n + 1));
-  const twentyReported = Array.from({ length: 20 }, (_, n) => failure(`r${n + 1}`, n + 1));
-  const runs = [
-    { id: RunId.make("run-1"), ordinal: 1, status: "completed", completedAt: at(5) },
-    { id: RunId.make("run-2"), ordinal: 2, status: "completed", completedAt: at(30) },
-  ];
+  const run = (id: string, status: string) => ({ id: RunId.make(id), ordinal: 1, status });
+  const grandparent = ThreadId.make("grandparent");
+  const child = ThreadId.make("child");
 
   it.each([
     {
@@ -496,74 +548,54 @@ describe("red failure lines", () => {
         task("A", "failed", { failures: [failure("rA", 5)] }),
         task("B", "failed", { failures: [failure("rB", 5)] }),
       ],
-      turnItems: [
-        wake(
-          "w1",
-          6,
-          { kind: "delegated_task", taskIds: [NodeId.make("A"), NodeId.make("B")] },
-          "failed",
-        ),
-        report("rep", 7, "delegated_task", "A"),
-      ],
+      turnItems: [delegatedWake("w1", 6, ["A", "B"]), report("rep", 7, "delegated_task", "A")],
       red: ["task:B:rB"],
     },
     {
       name: "two pull requests failing in one wake, with only the first reported",
       turnItems: [
-        wake(
+        prWake(
           "w1",
           5,
-          {
-            kind: "monitor",
-            pullRequest: stamp(1, "sha1", "failed", ["Lint"]),
-            otherPullRequests: [
-              stamp(2, "sha2", "failed", ["Lint"]),
-              stamp(3, "sha3", "completed"),
-            ],
-          },
+          [stamp(1, "sha1", "failed"), stamp(2, "sha2", "failed"), stamp(3, "sha3", "completed")],
           "failed",
         ),
         report("rep", 6, "pull_request", prUrl(1)),
       ],
-      red: [pr(2, "sha2", "Lint")],
+      red: ["pull_request:w1:github.com/example/app#2"],
     },
     {
-      name: "Lint fails and is reported, then Build fails on the same head",
+      name: "Lint fails and is reported, passes, then fails again on the same head",
       turnItems: [
-        wake(
-          "w1",
-          5,
-          { kind: "monitor", pullRequest: stamp(1, "sha1", "failed", ["Lint"]) },
-          "failed",
-        ),
+        prWake("w1", 5, [stamp(1, "sha1")], "failed"),
         report("rep", 6, "pull_request", prUrl(1)),
-        wake(
-          "w2",
-          7,
-          { kind: "monitor", pullRequest: stamp(1, "sha1", "failed", ["Build", "Lint"]) },
-          "failed",
-        ),
+        prWake("w2", 7, [stamp(1, "sha1")], "completed"),
+        prWake("w3", 8, [stamp(1, "sha1")], "failed"),
       ],
-      red: [pr(1, "sha1", "Build,Lint")],
+      red: ["pull_request:w3:github.com/example/app#1"],
     },
     {
-      name: "a new head with no failures clears the older head's failure",
+      name: "a new head waiting for approval keeps the older head's unreported failure",
       turnItems: [
-        wake(
-          "w1",
-          5,
-          { kind: "monitor", pullRequest: stamp(1, "sha1", "failed", ["Lint"]) },
-          "failed",
-        ),
-        wake("w2", 7, { kind: "monitor", pullRequest: stamp(1, "sha2", "completed") }, "completed"),
+        prWake("w1", 5, [stamp(1, "sha1")], "failed"),
+        prWake("w2", 7, [stamp(1, "sha2")], "updated"),
+      ],
+      red: ["pull_request:w1:github.com/example/app#1"],
+    },
+    {
+      name: "a grandchild fork inherits its grandparent's PR failure and its parent's report",
+      runs: [],
+      visible: [
+        prWake("w1", 5, [stamp(1, "sha1")], "failed", grandparent),
+        report("rep", 9, "pull_request", prUrl(1), "failed", child),
       ],
       red: [],
     },
     {
       name: "a fork after its source reported the Run group",
       visible: [
-        taskRow("m1", 3, { failures: [failure("rm1", 5, "g1")] }),
-        report("rep", 6, "run_group", "g1"),
+        taskRow("m1", 5, { failures: [failure("rm1", 5, "g1")] }, grandparent),
+        report("rep", 6, "run_group", "g1", "failed", grandparent),
       ],
       red: [],
     },
@@ -572,26 +604,6 @@ describe("red failure lines", () => {
       subagents: [task("t1", "failed", { failures: [failure("r1", 5)], followUpResult: "Fixed" })],
       turnItems: [report("rep", 6, "delegated_task", "t1")],
       red: [],
-    },
-    {
-      name: "a fork of a remote task that failed, was reported and then succeeded",
-      // The row keeps its first status; the follow-up's success does not make it a new failure.
-      visible: [
-        taskRow("t1", 3, { failures: [failure("r1", 5)], completedAt: at(30) }),
-        report("rep", 6, "delegated_task", "t1"),
-      ],
-      red: [],
-    },
-    {
-      name: "a fork after twenty reported failures and a 21st that replaced the oldest",
-      subagents: [
-        task("t1", "failed", { failures: [...twentyReported.slice(1), failure("r21", 30)] }),
-      ],
-      visible: [
-        taskRow("t1", 3, { failures: [...twentyReported.slice(1), failure("r21", 30)] }),
-        report("rep", 25, "delegated_task", "t1"),
-      ],
-      red: ["task:t1:r21"],
     },
     {
       name: "a pre-upgrade remote failure known only from latestResult",
@@ -621,13 +633,12 @@ describe("red failure lines", () => {
       red: many.map((entry) => `task:t1:${entry.runId}`),
     },
     {
-      name: "a later failure whose wall clock ran backwards behind an earlier report",
-      // The report is stamped later on the clock but written before the failure in thread order.
+      name: "a failure written after a report whose wall clock is later",
       subagents: [
         task("t1", "failed", { failures: [{ ...failure("r2", 9), completedAt: iso(1) }] }),
       ],
       turnItems: [
-        placed(
+        written(
           statusLine("rep", 50, {
             kind: "failed",
             text: "Reported",
@@ -639,39 +650,57 @@ describe("red failure lines", () => {
       red: ["task:t1:r2"],
     },
     {
-      name: "a background shell that failed after its run ended, with no wake",
-      runs,
-      turnItems: [command("bg", 3, "run-1", {})],
+      name: "R1's shell failure rewritten after R2's status line",
+      runs: [run("run-1", "completed"), run("run-2", "completed")],
+      turnItems: [
+        message("reply-1", 3, "run-1"),
+        report("r2-status", 15, "delegated_task", "other"),
+        // Started in R1 before its reply; its failure is written after R2's status line.
+        command("shell", 20, "run-1", undefined, 2),
+      ],
+      red: ["command:shell"],
+    },
+    {
+      name: "a fork made at R1 shows R1's failed shell, whose run it does not list",
+      runs: [],
+      visible: [command("shell", 20, "run-1", grandparent, 2)],
+      red: ["command:shell"],
+    },
+    {
+      name: "an Antigravity command failing after end_turn while the run is held for the reply",
+      runs: [run("run-1", "completed")],
+      // The reply was written before the failure, so it did not answer it.
+      turnItems: [message("end-turn", 10, "run-1"), command("bg", 12, "run-1", undefined, 9)],
       red: ["command:bg"],
     },
     {
-      name: "a background command failure clears at the next status line of any kind after it",
-      runs,
-      turnItems: [
-        command("bg", 3, "run-1", {}),
-        // During its own run: not after its failure.
-        anyLine("same-run", 4),
-        placed(
-          {
-            ...(anyLine("next-run", 7) as object),
-            runId: RunId.make("run-2"),
-          } as OrchestrationV2TurnItem,
-          7,
-        ),
-      ],
+      name: "a failed command stays hidden while its run is active",
+      runs: [run("run-1", "running")],
+      turnItems: [command("bg", 12, "run-1")],
       red: [],
     },
     {
-      name: "a foreground command that failed inside its run is no red line",
-      runs,
-      turnItems: [command("fg", 3, "run-1", { completedAt: at(2) })],
+      name: "a foreground failure the agent replied to stays quiet",
+      runs: [run("run-1", "completed")],
+      turnItems: [command("fg", 12, "run-1", undefined, 11), message("answer", 14, "run-1")],
       red: [],
+    },
+    {
+      name: "a failed command clears at a later failed status line, not an earlier one",
+      runs: [run("run-1", "completed")],
+      turnItems: [
+        report("early", 10, "delegated_task", "x"),
+        command("a", 12, "run-1", undefined, 11),
+        command("b", 16, "run-1", undefined, 13),
+        report("later", 14, "delegated_task", "x", "needs_you"),
+      ],
+      red: ["command:b"],
     },
     {
       name: "a reply, a done line, an earlier report and another job's report",
       subagents: [task("t1", "failed", { failures: [failure("r1", 5)] })],
       turnItems: [
-        placed(reply("reply", 6), 6),
+        written(reply("reply", 6), 6),
         report("done", 6, "delegated_task", "t1", "done"),
         report("early", 4, "delegated_task", "t1"),
         report("other", 6, "delegated_task", "x"),
@@ -684,7 +713,7 @@ describe("red failure lines", () => {
       runs: caseRuns,
       visibleTurnItems: visible.map((item) => ({ item })),
     } as unknown as Parameters<typeof promachosUnreportedFailures>[0]);
-    expect(unreported.map((occurrence) => occurrence.id)).toEqual(red);
+    expect(unreported.map((occurrence) => occurrence.id).sort()).toEqual([...red].sort());
   });
 
   it("folds a job's oldest red lines past twenty into +N more", () => {

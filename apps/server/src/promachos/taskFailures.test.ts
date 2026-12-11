@@ -17,7 +17,6 @@ const task = (fields: object = {}) => ({
   updatedAt: DateTime.makeUnsafe(minute(3)),
   ...fields,
 });
-const ordinal = (n: number) => Effect.succeed(n);
 const noReports = Effect.succeed([]);
 const runIds = (record: { readonly failures?: ReadonlyArray<{ readonly runId: string }> }) =>
   record.failures?.map((failure) => failure.runId);
@@ -26,28 +25,13 @@ it.effect(
   "keeps every failure through later successes and repeats, stamped with the thread's order",
   () =>
     Effect.gen(function* () {
-      const first = yield* recordTaskFailure(task(), run("r1", "failed"), ordinal(7), noReports);
-      assert.deepEqual(first.failures, [
-        { runId: RunId.make("r1"), completedAt: minute(1), ordinal: 7 },
-      ]);
+      const first = yield* recordTaskFailure(task(), run("r1", "failed"), noReports);
+      assert.deepEqual(first.failures, [{ runId: RunId.make("r1"), completedAt: minute(1) }]);
       // A later success must not erase the failure nobody has reported yet.
-      const afterSuccess = yield* recordTaskFailure(
-        task(first),
-        run("r2", "completed"),
-        Effect.die("no ordinal needed"),
-        noReports,
-      );
-      const repeated = yield* recordTaskFailure(
-        task(afterSuccess),
-        run("r1", "failed"),
-        ordinal(9),
-        noReports,
-      );
+      const afterSuccess = yield* recordTaskFailure(task(first), run("r2", "completed"), noReports);
+      const repeated = yield* recordTaskFailure(task(afterSuccess), run("r1", "failed"), noReports);
       assert.deepEqual(runIds(repeated), ["r1"]);
-      assert.deepEqual(
-        yield* recordTaskFailure(task(), run("r3", "interrupted"), ordinal(9), noReports),
-        {},
-      );
+      assert.deepEqual(yield* recordTaskFailure(task(), run("r3", "interrupted"), noReports), {});
     }),
 );
 
@@ -76,49 +60,38 @@ it.effect("records a pre-upgrade remote failure before a later success overwrite
         },
       },
     });
-    const recorded = yield* recordTaskFailure(
-      legacy,
-      run("remote-3", "completed", 5),
-      ordinal(4),
-      noReports,
-    );
+    const recorded = yield* recordTaskFailure(legacy, run("remote-3", "completed", 5), noReports);
     assert.deepEqual(recorded.failures, [
       {
         runId: RunId.make("remote-2"),
         completedAt: minute(3),
         runGroupId: NodeId.make("g1"),
-        ordinal: 4,
       },
     ]);
   }),
 );
 
-it.effect("past the bound drops only reported failures, oldest first, by the thread's order", () =>
+it.effect("past the bound drops only reported failures, oldest first, by write sequence", () =>
   Effect.gen(function* () {
     const failures = Array.from({ length: 20 }, (_, n) => ({
       runId: RunId.make(`r${n}`),
       completedAt: minute(n),
-      ordinal: n * 10,
+      sequence: n * 10,
     }));
-    // A report at ordinal `at` covers the failures stamped at or before it.
-    const reports = (at: number) =>
-      Effect.succeed([
-        { kind: "failed", jobId: "t1", at: { threadId: "parent", ordinal: at, own: true } },
-      ]);
+    // A report written at sequence `at` covers the failures written before it.
+    const reports = (at: number) => Effect.succeed([{ kind: "failed", jobId: "t1", sequence: at }]);
     // 21 unreported: all stay.
     const unreported = yield* recordTaskFailure(
       task({ failures }),
       run("r20", "failed", 20),
-      ordinal(200),
       reports(-1),
     );
     assert.equal(unreported.failures?.length, 21);
-    // Reported through ordinal 10: r0 and r1 were reported, and both leave to get back to 20.
+    // Reported by a line written at 11: r0 and r1 were reported, and both leave to get back to 20.
     const trimmed = yield* recordTaskFailure(
       task({ failures: unreported.failures }),
       run("r21", "failed", 21),
-      ordinal(210),
-      reports(10),
+      reports(11),
     );
     assert.deepEqual(runIds(trimmed)?.slice(0, 2), ["r2", "r3"]);
     assert.equal(trimmed.failures?.length, 20);
@@ -126,8 +99,7 @@ it.effect("past the bound drops only reported failures, oldest first, by the thr
     const swapped = yield* recordTaskFailure(
       task({ failures: trimmed.failures }),
       run("r22", "failed", 22),
-      ordinal(220),
-      reports(20),
+      reports(21),
     );
     assert.equal(swapped.failures?.length, 20);
     assert.isTrue(failuresDiffer(trimmed.failures, swapped.failures));

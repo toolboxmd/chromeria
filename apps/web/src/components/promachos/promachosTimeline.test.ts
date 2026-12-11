@@ -657,6 +657,7 @@ describe("Promachos V2 timeline", () => {
     // A fork has no records of its own: the red line comes from the rows it shows.
     const failures = promachosFailureNotices({
       subagents: [],
+      runs: [],
       turnItems: [first.item, second.item],
     } as unknown as Parameters<typeof promachosFailureNotices>[0]);
     const rows = promachosTimelineRows(

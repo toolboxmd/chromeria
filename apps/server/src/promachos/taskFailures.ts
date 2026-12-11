@@ -19,10 +19,7 @@ type FailureTask = Pick<
  * A remote task recorded before `failures` existed keeps its failed follow-up only in
  * `remoteChild.latestResult`, which the next result overwrites; record it first.
  */
-function withLegacyRemoteFailure(
-  task: FailureTask,
-  ordinal: number | undefined,
-): ReadonlyArray<OrchestrationV2SubagentFailure> {
+function withLegacyRemoteFailure(task: FailureTask): ReadonlyArray<OrchestrationV2SubagentFailure> {
   if (task.failures !== undefined) return task.failures;
   const latest = task.remoteChild?.latestResult;
   if (latest?.status !== "failed" || latest.runId === task.remoteChild?.originalResult?.runId) {
@@ -33,33 +30,27 @@ function withLegacyRemoteFailure(
       runId: latest.runId,
       completedAt: DateTime.formatIso(task.updatedAt),
       ...(task.runGroupId === undefined ? {} : { runGroupId: task.runGroupId }),
-      ...(ordinal === undefined ? {} : { ordinal }),
     },
   ];
 }
 
-const needsLegacyRecord = (task: FailureTask) =>
-  task.failures === undefined && task.remoteChild?.latestResult?.status === "failed";
-
 /**
- * Fork (promachos-mode): the task's failures with this run's appended when it failed, stamped with
- * the parent thread's next turn-item ordinal so reports order against it. A later success or
- * failure never erases one; past the bound only failures a status line already reported leave,
- * oldest first. `nextOrdinal` and `loadReports` run only when needed.
+ * Fork (promachos-mode): the task's failures with this run's appended when it failed; the event
+ * sink stamps each with the store-wide sequence it is written at. A later success or failure never
+ * erases one; past the bound only failures a status line already reported leave, oldest first,
+ * and `loadReports` runs only then.
  */
-export const recordTaskFailure = Effect.fnUntraced(function* <E1, R1, E2, R2>(
+export const recordTaskFailure = Effect.fnUntraced(function* <E, R>(
   task: FailureTask,
   /** The run that just ended, or null for an update without a result. */
   run: { readonly runId: RunId; readonly status: string; readonly completedAt: string } | null,
-  nextOrdinal: Effect.Effect<number, E1, R1>,
-  loadReports: Effect.Effect<ReadonlyArray<FailureReport>, E2, R2>,
+  loadReports: Effect.Effect<ReadonlyArray<FailureReport>, E, R>,
 ) {
   const appends =
     run !== null &&
     run.status === "failed" &&
     !(task.failures ?? []).some((failure) => failure.runId === run.runId);
-  const ordinal = appends || needsLegacyRecord(task) ? yield* nextOrdinal : undefined;
-  const prior = withLegacyRemoteFailure(task, ordinal);
+  const prior = withLegacyRemoteFailure(task);
   let failures =
     !appends || prior.some((failure) => failure.runId === run.runId)
       ? prior
@@ -69,18 +60,14 @@ export const recordTaskFailure = Effect.fnUntraced(function* <E1, R1, E2, R2>(
             runId: run.runId,
             completedAt: run.completedAt,
             ...(task.runGroupId === undefined ? {} : { runGroupId: task.runGroupId }),
-            ...(ordinal === undefined ? {} : { ordinal }),
           },
         ];
   if (failures.length > KEPT_FAILURES) {
     const reports = yield* loadReports;
     const jobIds = [String(task.id), ...(task.runGroupId === undefined ? [] : [task.runGroupId])];
     const reported = (failure: OrchestrationV2SubagentFailure) =>
-      failure.ordinal !== undefined &&
-      isFailureReported(
-        { jobIds, at: { threadId: task.threadId, ordinal: failure.ordinal, own: true } },
-        reports,
-      );
+      failure.sequence !== undefined &&
+      isFailureReported({ jobIds, sequence: failure.sequence }, reports);
     let excess = failures.length - KEPT_FAILURES;
     failures = failures.filter((failure) => {
       if (excess === 0 || !reported(failure)) return true;

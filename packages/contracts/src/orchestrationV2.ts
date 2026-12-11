@@ -1375,11 +1375,8 @@ export const OrchestrationV2SubagentFailure = Schema.Struct({
   runId: RunId,
   completedAt: IsoDateTime,
   runGroupId: Schema.optional(NodeId),
-  /**
-   * The parent thread's next turn-item ordinal when it failed: a status line with this ordinal or
-   * a later one was written after it. Orders failures by the thread, never by wall clocks.
-   */
-  ordinal: Schema.optional(NonNegativeInt),
+  /** The store-wide sequence of the event that recorded it. */
+  sequence: Schema.optional(NonNegativeInt),
 });
 export type OrchestrationV2SubagentFailure = typeof OrchestrationV2SubagentFailure.Type;
 
@@ -1881,8 +1878,6 @@ const MonitorPullRequestStamp = Schema.Struct({
   watchStartedAt: IsoDateTime,
   /** Null when the wake is not about one head, so a newer push does not outdate it. */
   headSha: Schema.NullOr(TrimmedNonEmptyString),
-  /** Fork (promachos-mode): the checks failing on that head when the wake was sent. */
-  failedChecks: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   watchEnded: Schema.optional(Schema.Boolean),
   /** Set on a wake covering several pull requests. */
   section: Schema.optional(PullRequestWakeSection),
@@ -1935,6 +1930,8 @@ export const OrchestrationV2Notification = Schema.Struct({
   source: OrchestrationV2NotificationSource,
   /** Fork (promachos-mode): the wake carries a child's question or approval for the user. */
   request: Schema.optional(Schema.Literals(["question", "approval"])),
+  /** Fork (promachos-mode): the store-wide sequence of the event that first wrote the wake. */
+  sequence: Schema.optional(NonNegativeInt),
   sourceRunId: Schema.optional(RunId),
   outcome: OrchestrationV2NotificationOutcome,
   summary: TrimmedNonEmptyString,
@@ -2247,6 +2244,11 @@ export type OrchestrationV2ModelSwitch = typeof OrchestrationV2ModelSwitch.Type;
 const AssistantMessagePhase = Schema.Literals(["commentary", "partial_answer", "final_answer"]);
 
 const OrchestrationV2TurnItemBaseFields = {
+  /**
+   * Fork (promachos-mode): the store-wide sequence of the event that last wrote the item, so a
+   * thread and its forks order writes without wall clocks.
+   */
+  writeSequence: Schema.optional(NonNegativeInt),
   /** Wire-only cursor for collapsed work; persisted items keep their complete history. */
   deferredWork: Schema.optionalKey(
     Schema.Struct({

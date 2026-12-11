@@ -42,6 +42,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import { withWriteSequence } from "../promachos/writeSequence.ts";
 import * as SqlError from "effect/sql/SqlError";
 
 import { readStopDescendantIds } from "../childThreads/stopDescendants.ts";
@@ -482,15 +483,27 @@ const layerBase: Layer.Layer<
               itemId: payload.id,
             }));
           if (previous !== null && previous !== undefined) {
+            // Fork (promachos-mode): the write sequence alone is no change.
             const unchanged =
-              (yield* ProjectionStore.encodeTurnItemPayload(previous)) ===
+              (yield* ProjectionStore.encodeTurnItemPayload({
+                ...previous,
+                writeSequence: payload.writeSequence,
+              } as OrchestrationV2TurnItem)) ===
               (yield* ProjectionStore.encodeTurnItemPayload(payload));
             if (unchanged) continue;
           }
           pendingItems.set(payload.id, payload);
           normalized.push({ ...event, payload });
         }
-        return normalized;
+        // Fork (promachos-mode): inside the write transaction, the next events take the next
+        // sequences in order.
+        const [last] = yield* sql<{ readonly seq: number | null }>`
+          SELECT seq FROM sqlite_sequence WHERE name = 'orchestration_events'
+        `;
+        const base = last?.seq ?? 0;
+        return normalized.map((event, index) =>
+          withWriteSequence(event, base + 1 + index, base + 1),
+        );
       });
     };
 
