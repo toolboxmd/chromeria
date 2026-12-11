@@ -29,6 +29,7 @@ import {
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -80,6 +81,8 @@ import {
   PromachosVoiceConfig,
   type PromachosVoiceRuntimeConfig,
 } from "./PromachosVoiceConfig.ts";
+import { createPromachosVoiceContextmdSession } from "./PromachosVoiceContextmd.ts";
+import { PromachosVoiceMcpBridge } from "./PromachosVoiceMcpBridge.ts";
 import { createNarrationState, formatThreadEventForNarration } from "./PromachosVoiceNarration.ts";
 import {
   buildPromachosVoiceSystemInstruction,
@@ -230,6 +233,8 @@ const make = Effect.gen(function* () {
     ProviderAdapterRegistry.ProviderAdapterRegistryV2,
   );
   const providersOpt = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+  const digestOpt = yield* Effect.serviceOption(Digest.Digest);
+  const mcpBridgeOpt = yield* Effect.serviceOption(PromachosVoiceMcpBridge);
 
   const activeSlot = yield* Ref.make<ActiveVoiceSlot | null>(null);
   // Tracks every callId admitted in this process from slot reservation through final slot release
@@ -1127,6 +1132,35 @@ const make = Effect.gen(function* () {
         let callEnding = false;
         let unexpectedResumeAttempted = false;
 
+        const callSettings = yield* serverSettings.getSettings.pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        const callThreadOpt = yield* Effect.option(projections.getThread(binding.threadId));
+        const workspaceProjectId =
+          callSettings?.promachosHome ??
+          (Option.isSome(callThreadOpt) ? callThreadOpt.value.projectId : null);
+        const workspaceProject =
+          workspaceProjectId === null
+            ? Option.none()
+            : yield* projectStore
+                .get(workspaceProjectId)
+                .pipe(Effect.orElseSucceed(() => Option.none()));
+        const workspaceRoot = Option.isSome(workspaceProject)
+          ? workspaceProject.value.workspaceRoot
+          : null;
+
+        const baseContextmdEffect = createPromachosVoiceContextmdSession({
+          workspaceRoot,
+          configPath: voiceConfig.contextmdConfigPath,
+          cueTransportFactory: voiceConfig.contextmdCueTransport,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        );
+        const contextmdSession = yield* Option.isSome(digestOpt)
+          ? baseContextmdEffect.pipe(Effect.provideService(Digest.Digest, digestOpt.value))
+          : baseContextmdEffect;
+
         type SpeakerBufferPosition =
           | { readonly state: "empty" }
           | {
@@ -1390,13 +1424,21 @@ const make = Effect.gen(function* () {
             });
             const runToolEffect = executePromachosVoiceToolCall({
               threadId: binding.threadId,
+              sessionId: binding.sessionId,
               sessionScopes: binding.scopes,
               initialKitText: binding.kitText,
+              workspaceRoot,
+              contextmd: contextmdSession,
+              mcpBridge: Option.getOrUndefined(mcpBridgeOpt),
+              shellTimeoutMs: voiceConfig.shellTimeoutMs,
+              maxShellTimeoutMs: voiceConfig.maxShellTimeoutMs,
               call,
             }).pipe(
               Effect.provideService(Orchestrator.OrchestratorV2, orchestrator),
               Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
               Effect.provideService(SecureRandom.SecureRandom, random),
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
             );
             // Serialize send_message per thread so concurrent functionCalls in one batch cannot
             // both observe runs.length === 0 and duplicate the Promachos first-turn Prism kit.
@@ -1455,7 +1497,36 @@ const make = Effect.gen(function* () {
                 yield* appendSpeakerChunk("user", event.text, true);
               }
               if (event.finished) {
+                const finalizedUserText = speakerBuffers.user.text.trim();
                 yield* flushSpeakerBuffer("user");
+                if (finalizedUserText.length > 0) {
+                  const snapshotEntries = [...entries];
+                  yield* Effect.forkIn(
+                    contextmdSession
+                      .scoreUserSpeech({
+                        entries: snapshotEntries,
+                        latestUserText: finalizedUserText,
+                      })
+                      .pipe(
+                        Effect.flatMap((match) => {
+                          if (match === null || callEnding) return Effect.void;
+                          return getActiveUpstream.pipe(
+                            Effect.flatMap((upstream) =>
+                              upstream === null || callEnding
+                                ? Effect.void
+                                : upstream.conn
+                                    .sendClientContentTurns([{ role: "user", text: match.text }], {
+                                      turnComplete: false,
+                                    })
+                                    .pipe(Effect.ignore),
+                            ),
+                          );
+                        }),
+                        Effect.ignore,
+                      ),
+                    callScope,
+                  );
+                }
               }
               return;
             }
@@ -1485,6 +1556,9 @@ const make = Effect.gen(function* () {
               yield* touchActivity;
               yield* flushSpeakerBuffer("user");
               yield* flushSpeakerBuffer("assistant");
+              if (event.interactionStatus === "IN_PROGRESS" || activeToolFibers.size > 0) {
+                return;
+              }
               yield* sendFrame({ type: "state", state: "listening" });
               return;
             }
@@ -1650,6 +1724,7 @@ const make = Effect.gen(function* () {
             language: params.language,
             systemInstruction: instruction,
             tools: PROMACHOS_VOICE_TOOL_DECLARATIONS,
+            thinkingLevel: voiceConfig.thinkingLevel,
             resumptionHandle: params.handle,
             setupTimeout: voiceConfig.setupTimeout,
           }).pipe(

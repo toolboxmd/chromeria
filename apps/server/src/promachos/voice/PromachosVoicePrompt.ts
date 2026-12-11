@@ -16,23 +16,31 @@ import * as ServerSettings from "../../serverSettings.ts";
 import { deriveVoiceTurnItemRunFacts } from "./PromachosVoiceNarration.ts";
 
 const MAX_PERSONA_CHARS = 8_000;
+const MAX_PREFERENCES_CHARS = 4_500;
+const MAX_DIRECTION_CHARS = 2_500;
 const MAX_HISTORY_MESSAGES = 12;
 const MAX_HISTORY_CHARS = 6_000;
 const MAX_CURRENT_CALL_CHARS = 4_000;
+export const MAX_PROMACHOS_VOICE_SYSTEM_INSTRUCTION_CHARS = 28_000;
+
+const DIRECTION_FILES = ["VISION.md", "MISSION.md", "OBJECTIVE.md"] as const;
 
 const DEFAULT_PROMACHOS_VOICE_PERSONA =
   "You are the Promachos, the user's personal colleague in Chromeria. Speak concisely, directly, and naturally as in a real-time phone conversation.";
 
 const VOICE_CALL_TOOL_INSTRUCTIONS = `## Voice Call Operating Rules
-- You are the live voice interface for this Promachos conversation thread.
-- The thread's coding agent is the brain that performs real repository, shell, browser, and delegated work.
-- Use your tools to drive the thread without blocking the conversation:
-  - \`send_message\`: start or queue work for the Promachos agent on this thread.
-  - \`steer\`: redirect an active run (set \`urgent: true\` only when the user wants to cut in and restart).
-  - \`interrupt\`: stop the currently active run when the user asks to cancel or halt work.
-  - \`get_status\`: inspect the active run, recent output, and any pending questions or approval cards.
-  - \`answer_request\`: answer ordinary pending \`user_input_request\` questions after the user tells you their answer.
-- SECURITY RULE: NEVER approve, deny, or attempt to answer \`approval_request\` cards over voice. If an \`approval_request\` is waiting, clearly tell the user what is waiting and ask them to tap Approve or Deny on the approval card in chat.
+- You are the Promachos acting directly as a real-time voice colleague on this conversation thread.
+- Answer straightforward questions directly and use your direct tools right away for quick checks, lookups, and routine actions:
+  - \`read_file\`: read local files (relative paths resolve from the Promachos workspace; \`~/\` expands to the user's home).
+  - \`run_command\`: run shell commands for fast local or SSH checks (available only on \`full-access\` threads).
+  - Chromeria MCP tools: \`delegate_task\`, \`task_status\`, \`t3_thread_list\`, \`t3_thread_read\`, \`t3_thread_send\`, \`t3_environment_links\`, \`web_search\`, \`web_read\`, \`schedule_task\`, plus \`t3_tool_search\` and \`t3_tool_call\` for any other allowed Chromeria tool.
+  - Delegate heavy coding, multi-file edits, PR workflows, or browser/device UI driving via \`delegate_task\` (use \`prismRole: "worker"\` for coding or \`prismRole: "computer-use"\` for browser/desktop work).
+  - Thread controls on this conversation: \`send_message\`, \`steer\`, \`interrupt\`, \`get_status\`, and \`answer_request\` (for ordinary \`user_input_request\` questions only).
+- HONESTY RULE: NEVER claim you are checking, verifying, searching, or running something unless you actually invoked a tool in this turn. If a tool fails, times out, or is refused, tell the user plainly what failed.
+- HUMAN GATES & SECURITY RULES:
+  - Ask for explicit spoken confirmation before spending money, deploying/releasing, or sending external messages or emails on the user's behalf.
+  - NEVER read secrets, API keys, tokens, or passwords aloud or print them.
+  - NEVER approve, deny, or attempt to answer \`approval_request\` cards over voice. If an \`approval_request\` is waiting, clearly tell the user what is waiting and ask them to tap Approve or Deny on the approval card in chat.
 - Keep spoken responses short, conversational, and free of raw markdown or verbose code dumps unless the user asks for details.`;
 
 function clampChars(text: string, maxChars: number): string {
@@ -150,17 +158,47 @@ export const buildPromachosVoiceSystemInstruction = Effect.fn(
       : yield* projectStore.get(projectId).pipe(Effect.orElseSucceed(() => Option.none()));
 
   let persona = DEFAULT_PROMACHOS_VOICE_PERSONA;
+  let preferencesSection: string | null = null;
+  let directionSection: string | null = null;
+
   if (Option.isSome(project)) {
-    const agentsPath = path.join(project.value.workspaceRoot, "AGENTS.md");
-    const rawAgentsMd = yield* fileSystem
-      .readFileString(agentsPath)
-      .pipe(Effect.orElseSucceed(() => null));
+    const workspaceRoot = project.value.workspaceRoot;
+    const readOptionalWorkspaceFile = (name: string) =>
+      fileSystem
+        .readFileString(path.join(workspaceRoot, name))
+        .pipe(Effect.orElseSucceed(() => null));
+
+    const rawAgentsMd = yield* readOptionalWorkspaceFile("AGENTS.md");
     if (rawAgentsMd !== null && rawAgentsMd.trim().length > 0) {
       persona = clampChars(rawAgentsMd, MAX_PERSONA_CHARS);
+    }
+
+    const rawPreferencesMd = yield* readOptionalWorkspaceFile("PREFERENCES.md");
+    if (rawPreferencesMd !== null && rawPreferencesMd.trim().length > 0) {
+      preferencesSection = `## Personal Preferences\n${clampChars(rawPreferencesMd, MAX_PREFERENCES_CHARS)}`;
+    }
+
+    const directionParts: string[] = [];
+    for (const fileName of DIRECTION_FILES) {
+      const rawDirection = yield* readOptionalWorkspaceFile(fileName);
+      if (rawDirection !== null && rawDirection.trim().length > 0) {
+        directionParts.push(`### ${fileName}\n${rawDirection.trim()}`);
+      }
+    }
+    if (directionParts.length > 0) {
+      directionSection = `## Project Direction\n${clampChars(directionParts.join("\n\n"), MAX_DIRECTION_CHARS)}`;
     }
   }
 
   const sections: string[] = [persona, VOICE_CALL_TOOL_INSTRUCTIONS];
+
+  if (preferencesSection !== null) {
+    sections.push(preferencesSection);
+  }
+
+  if (directionSection !== null) {
+    sections.push(directionSection);
+  }
 
   if (input.kitText !== undefined && input.kitText.trim().length > 0) {
     sections.push(clampChars(input.kitText, 4_000));
@@ -199,7 +237,7 @@ export const buildPromachosVoiceSystemInstruction = Effect.fn(
     }
   }
 
-  return sections.join("\n\n");
+  return clampChars(sections.join("\n\n"), MAX_PROMACHOS_VOICE_SYSTEM_INSTRUCTION_CHARS);
 });
 
 export const PROMACHOS_VOICE_TOOL_DECLARATIONS = [
@@ -278,6 +316,277 @@ export const PROMACHOS_VOICE_TOOL_DECLARATIONS = [
         },
       },
       required: ["requestId", "answers"],
+    },
+  },
+  {
+    name: "read_file",
+    description:
+      "Read a UTF-8 text file directly. Relative paths resolve against the Promachos workspace root and leading ~/ expands to the user's home directory. Output is capped at 8 KB.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path: {
+          type: "STRING",
+          description:
+            "File path to read (absolute, ~/..., or relative to the Promachos workspace).",
+        },
+        startLine: {
+          type: "INTEGER",
+          description: "Optional 1-based inclusive starting line number.",
+        },
+        endLine: {
+          type: "INTEGER",
+          description: "Optional 1-based inclusive ending line number.",
+        },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "run_command",
+    description:
+      "Execute a shell command directly (allowed only on full-access threads). Working directory defaults to the Promachos workspace root. Combined output is capped at 6 KB and timeout defaults to 20 seconds (max 60 seconds).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        command: {
+          type: "STRING",
+          description: "The shell command to execute.",
+        },
+        cwd: {
+          type: "STRING",
+          description:
+            "Optional working directory (absolute, ~/..., or relative to the Promachos workspace).",
+        },
+        timeoutMs: {
+          type: "INTEGER",
+          description: "Optional timeout in milliseconds (default 20000, max 60000).",
+        },
+      },
+      required: ["command"],
+    },
+  },
+  {
+    name: "delegate_task",
+    description:
+      "Delegate heavy coding, research, review, PR, or browser/device work to a visible T3 agent selected by Prism. Use prismRole='computer-use' for browser or desktop driving and prismRole='worker' for implementation.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        task: {
+          type: "STRING",
+          description: "Clear self-contained task brief for the delegated agent.",
+        },
+        title: {
+          type: "STRING",
+          description: "Optional short title for the delegated task or thread.",
+        },
+        prismRole: {
+          type: "STRING",
+          description:
+            "Optional Prism role kit: worker, researcher, designer, planner, computer-use, roast, reviewer, or judge.",
+        },
+        lane: {
+          type: "STRING",
+          description: "Optional worker difficulty lane: easy, medium, hard, or ui.",
+        },
+        projectId: {
+          type: "STRING",
+          description: "Optional target projectId.",
+        },
+        isolation: {
+          type: "STRING",
+          description: "Optional isolation mode: 'shared' or 'worktree'.",
+        },
+        target: {
+          type: "OBJECT",
+          description:
+            "Optional target override (e.g. { environmentId, projectId, model, providerInstanceId }).",
+        },
+      },
+      required: ["task"],
+    },
+  },
+  {
+    name: "task_status",
+    description:
+      "Check the status and latest output of a delegated task or launched thread by taskId.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        taskId: {
+          type: "STRING",
+          description: "The taskId (or launched threadId) returned by delegate_task.",
+        },
+      },
+      required: ["taskId"],
+    },
+  },
+  {
+    name: "t3_thread_list",
+    description: "List threads in this environment or a linked environment.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        environmentId: {
+          type: "STRING",
+          description: "Optional linked environmentId.",
+        },
+        projectId: {
+          type: "STRING",
+          description: "Optional projectId filter.",
+        },
+        limit: {
+          type: "INTEGER",
+          description: "Optional maximum number of threads to return.",
+        },
+      },
+    },
+  },
+  {
+    name: "t3_thread_read",
+    description: "Read recent messages and status from a T3 thread.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        threadId: {
+          type: "STRING",
+          description: "The threadId to read.",
+        },
+        environmentId: {
+          type: "STRING",
+          description: "Optional linked environmentId.",
+        },
+        limit: {
+          type: "INTEGER",
+          description: "Optional number of recent messages/items to return.",
+        },
+      },
+      required: ["threadId"],
+    },
+  },
+  {
+    name: "t3_thread_send",
+    description: "Send a message to an existing T3 thread.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        threadId: {
+          type: "STRING",
+          description: "The target threadId.",
+        },
+        message: {
+          type: "STRING",
+          description: "The message text to send.",
+        },
+        environmentId: {
+          type: "STRING",
+          description: "Optional linked environmentId.",
+        },
+      },
+      required: ["threadId", "message"],
+    },
+  },
+  {
+    name: "t3_environment_links",
+    description:
+      "List linked Chromeria environments (other machines) and whether each is reachable now.",
+    parameters: {
+      type: "OBJECT",
+      properties: {},
+    },
+  },
+  {
+    name: "web_search",
+    description: "Search the web using Chromeria's shared search service.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        query: {
+          type: "STRING",
+          description: "Search query string.",
+        },
+        locale: {
+          type: "STRING",
+          description: "Optional language/region locale (e.g. 'pl-PL', 'en-US').",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "web_read",
+    description: "Fetch and read a web page via Chromeria's shared web reader.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        url: {
+          type: "STRING",
+          description: "HTTP(S) URL to read.",
+        },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "schedule_task",
+    description: "Create or update a scheduled recurring or one-shot task in Chromeria.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        name: {
+          type: "STRING",
+          description: "Short name for the scheduled task.",
+        },
+        prompt: {
+          type: "STRING",
+          description: "Self-contained prompt to execute when the schedule fires.",
+        },
+        schedule: {
+          type: "OBJECT",
+          description:
+            "Structured schedule object, e.g. { type: 'interval', everyMs: 3600000 } or { type: 'fixed_time', timeOfDay: '09:00' }.",
+        },
+        projectId: {
+          type: "STRING",
+          description: "Optional projectId.",
+        },
+      },
+      required: ["prompt", "schedule"],
+    },
+  },
+  {
+    name: "t3_tool_search",
+    description:
+      "Search other available Chromeria MCP tools by keyword (browser/device clicking tools are excluded; delegate those via delegate_task).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        query: {
+          type: "STRING",
+          description: "Search query matching tool names or purposes.",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "t3_tool_call",
+    description:
+      "Invoke an allowed Chromeria MCP tool by exact name (find schemas with t3_tool_search first).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        name: {
+          type: "STRING",
+          description: "Exact Chromeria MCP tool name.",
+        },
+        arguments: {
+          type: "OBJECT",
+          description: "Arguments object for that tool.",
+        },
+      },
+      required: ["name"],
     },
   },
 ] as const;

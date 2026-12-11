@@ -1,5 +1,6 @@
 import {
   type AuthEnvironmentScope,
+  AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   CommandId,
   MessageId,
@@ -11,15 +12,51 @@ import {
   RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isStreamingNoReplyPrefix, presentAssistantReply } from "@t3tools/shared/noReply";
-import { deriveVoiceTurnItemRunFacts } from "./PromachosVoiceNarration.ts";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Detached process-group spawn and tree kill for run_command.
+import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Fast synchronous check for /bin/bash availability on POSIX.
+import * as NodeFS from "node:fs";
 
 import { requiredScopesForRpcCall } from "../../auth/RpcAuthorization.ts";
 import { turnItemsSinceContextBoundary } from "../../orchestration-v2/contextBoundary.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import {
+  DEFAULT_PROMACHOS_VOICE_SHELL_TIMEOUT_MS,
+  MAX_PROMACHOS_VOICE_SHELL_TIMEOUT_MS,
+} from "./PromachosVoiceConfig.ts";
+import type { PromachosVoiceContextmdSession } from "./PromachosVoiceContextmd.ts";
+import { PromachosVoiceMcpBridge, voiceMcpToolExclusionReason } from "./PromachosVoiceMcpBridge.ts";
+import { deriveVoiceTurnItemRunFacts } from "./PromachosVoiceNarration.ts";
+
+export const MAX_VOICE_READ_FILE_BYTES = 8 * 1024;
+export const MAX_VOICE_RUN_COMMAND_OUTPUT_BYTES = 6 * 1024;
+const MIN_VOICE_SHELL_TIMEOUT_MS = 1_000;
+const KILL_GRACE_MS = 250;
+
+const EXIT_PRINTED_FAILURE =
+  /\bexit(?:[ _-]?(?:code|status))?\s*[=:]\s*([1-9][0-9]{0,2})\b|\bexit[ _-]?(?:code|status)\s+([1-9][0-9]{0,2})\b/iu;
+
+const DIRECT_VOICE_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "delegate_task",
+  "task_status",
+  "t3_thread_list",
+  "t3_thread_read",
+  "t3_thread_send",
+  "t3_environment_links",
+  "web_search",
+  "web_read",
+  "schedule_task",
+]);
 
 export interface PromachosVoiceToolCall {
   readonly id: string;
@@ -78,11 +115,284 @@ function stringArg(args: Readonly<Record<string, unknown>> | undefined, key: str
   return typeof value === "string" ? value.trim() : "";
 }
 
+function optionalPositiveIntArg(
+  args: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): number | undefined {
+  const value = args?.[key];
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const int = Math.floor(value);
+  return int >= 1 ? int : undefined;
+}
+
+function asRecordArg(
+  args: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): Record<string, unknown> | undefined {
+  const value = args?.[key];
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function hasBinaryNullByte(bytes: Uint8Array): boolean {
+  const checkLen = Math.min(bytes.byteLength, 8 * 1024);
+  for (let i = 0; i < checkLen; i += 1) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+}
+
+function truncateUtf8Bytes(
+  text: string,
+  maxBytes: number,
+): { readonly text: string; readonly truncated: boolean; readonly totalBytes: number } {
+  const totalBytes = Buffer.byteLength(text, "utf8");
+  if (totalBytes <= maxBytes) {
+    return { text, truncated: false, totalBytes };
+  }
+  const suffix = "\n...[truncated]";
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  const buf = Buffer.from(text, "utf8");
+  let end = Math.min(buf.byteLength, budget);
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return {
+    text: `${buf.subarray(0, end).toString("utf8")}${suffix}`,
+    truncated: true,
+    totalBytes,
+  };
+}
+
+function decodeUtf8Strict(bytes: Uint8Array): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function selectCommandShell(
+  command: string,
+  platform: NodeJS.Platform,
+): {
+  readonly isWin: boolean;
+  readonly shell: string;
+  readonly shellArgs: ReadonlyArray<string>;
+} {
+  const isWin = platform === "win32";
+  if (isWin) {
+    return {
+      isWin: true,
+      shell: process.env.COMSPEC || "cmd.exe",
+      shellArgs: ["/d", "/s", "/c", command],
+    };
+  }
+  return {
+    isWin: false,
+    shell: NodeFS.existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh",
+    shellArgs: ["-c", command],
+  };
+}
+
+function killProcessTree(child: NodeChildProcess.ChildProcess, platform: NodeJS.Platform): void {
+  const pid = child.pid;
+  if (pid === undefined || pid <= 0) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Ignore already exited processes.
+    }
+    return;
+  }
+
+  if (platform === "win32") {
+    try {
+      NodeChildProcess.spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore already exited processes.
+      }
+    }
+    return;
+  }
+
+  // Signal the entire detached process group first with SIGTERM, then escalate to SIGKILL.
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      return;
+    }
+  }
+  // @effect-diagnostics-next-line globalTimers:off -- Unref'd OS grace escalation after process-group SIGTERM.
+  const timer = setTimeout(() => {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+  }, KILL_GRACE_MS);
+  timer.unref();
+}
+
+interface ShellRunOutcome {
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly output: string;
+  readonly truncated: boolean;
+  readonly timedOut: boolean;
+  readonly spawnError?: string | undefined;
+}
+
+const runBoundedShellCommand = (input: {
+  readonly command: string;
+  readonly cwd: string;
+  readonly platform: NodeJS.Platform;
+  readonly timeoutMs: number;
+  readonly maxOutputBytes: number;
+}): Effect.Effect<ShellRunOutcome> => {
+  const chunks: Buffer[] = [];
+  let collectedBytes = 0;
+  let truncated = false;
+
+  const appendChunk = (chunk: Buffer) => {
+    if (collectedBytes >= input.maxOutputBytes) {
+      truncated = true;
+      return;
+    }
+    const remaining = input.maxOutputBytes - collectedBytes;
+    if (chunk.byteLength <= remaining) {
+      chunks.push(chunk);
+      collectedBytes += chunk.byteLength;
+    } else {
+      chunks.push(chunk.subarray(0, remaining));
+      collectedBytes += remaining;
+      truncated = true;
+    }
+  };
+
+  const formatCollected = () => {
+    const buf = Buffer.concat(chunks, collectedBytes);
+    let end = buf.byteLength;
+    if (truncated) {
+      // Trim any partial trailing multi-byte UTF-8 sequence when byte-capped mid-stream.
+      while (end > 0 && (buf[end - 1]! & 0xc0) === 0x80) {
+        end -= 1;
+      }
+      if (end > 0 && (buf[end - 1]! & 0x80) !== 0) {
+        end -= 1;
+      }
+    }
+    const text = buf.subarray(0, end).toString("utf8");
+    return truncated ? `${text}\n...[output truncated at ${input.maxOutputBytes} bytes]` : text;
+  };
+
+  const runEffect = Effect.callback<ShellRunOutcome>((resume) => {
+    const { isWin, shell, shellArgs } = selectCommandShell(input.command, input.platform);
+
+    let child: NodeChildProcess.ChildProcess;
+    try {
+      child = NodeChildProcess.spawn(shell, [...shellArgs], {
+        cwd: input.cwd,
+        detached: !isWin,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (error) {
+      resume(
+        Effect.succeed({
+          exitCode: null,
+          signal: null,
+          output: "",
+          truncated: false,
+          timedOut: false,
+          spawnError: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      return;
+    }
+
+    let settled = false;
+    const finish = (outcome: ShellRunOutcome) => {
+      if (settled) return;
+      settled = true;
+      resume(Effect.succeed(outcome));
+    };
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      appendChunk(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      appendChunk(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+    });
+
+    child.on("error", (error) => {
+      finish({
+        exitCode: null,
+        signal: null,
+        output: formatCollected(),
+        truncated,
+        timedOut: false,
+        spawnError: error.message,
+      });
+    });
+
+    child.on("close", (code, signal) => {
+      finish({
+        exitCode: code,
+        signal,
+        output: formatCollected(),
+        truncated,
+        timedOut: false,
+      });
+    });
+
+    // Fiber interruption (timeout, tool_call_cancellation, or call hangup) kills the entire process group immediately.
+    return Effect.sync(() => {
+      if (!settled) {
+        settled = true;
+        killProcessTree(child, input.platform);
+      }
+    });
+  });
+
+  return runEffect.pipe(
+    Effect.timeoutOption(Duration.millis(input.timeoutMs)),
+    Effect.map(
+      Option.getOrElse((): ShellRunOutcome => ({
+        exitCode: null,
+        signal: "SIGTERM",
+        output: formatCollected(),
+        truncated,
+        timedOut: true,
+      })),
+    ),
+  );
+};
+
 export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeToolCall")(
   function* (input: {
     readonly threadId: ThreadId;
+    readonly sessionId?: string | undefined;
     readonly sessionScopes: ReadonlyArray<AuthEnvironmentScope>;
     readonly initialKitText?: string | undefined;
+    readonly workspaceRoot?: string | null | undefined;
+    readonly contextmd?: PromachosVoiceContextmdSession | undefined;
+    readonly mcpBridge?: PromachosVoiceMcpBridge["Service"] | undefined;
+    readonly shellTimeoutMs?: number | undefined;
+    readonly maxShellTimeoutMs?: number | undefined;
     readonly call: PromachosVoiceToolCall;
   }): Effect.fn.Return<
     PromachosVoiceToolExecutionResult,
@@ -92,6 +402,12 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const random = yield* SecureRandom.SecureRandom;
+    const fileSystemOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const pathOpt = yield* Effect.serviceOption(Path.Path);
+    const mcpBridgeOpt = yield* Effect.serviceOption(PromachosVoiceMcpBridge);
+    const home = yield* HostProcess.HomeDirectory;
+    const platform = yield* HostProcess.Platform;
+    const mcpBridge = input.mcpBridge ?? Option.getOrUndefined(mcpBridgeOpt);
     const { threadId, sessionScopes, call } = input;
     const args = call.args;
 
@@ -582,7 +898,476 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
         };
       }
 
-      default:
+      case "read_file": {
+        if (!sessionScopes.includes(AuthOrchestrationReadScope)) {
+          return refuseMissingScope(AuthOrchestrationReadScope);
+        }
+        const rawPath = stringArg(args, "path");
+        if (rawPath.length === 0) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Missing path for read_file.",
+            response: { status: "refused", error: "path is required and must be non-empty." },
+          };
+        }
+        if (Option.isNone(fileSystemOpt) || Option.isNone(pathOpt)) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Filesystem access is unavailable.",
+            response: { status: "refused", error: "Filesystem service is unavailable." },
+          };
+        }
+        const fs = fileSystemOpt.value;
+        const pathSvc = pathOpt.value;
+        const baseDir = input.workspaceRoot ?? process.cwd();
+        const expanded = expandHomePath(rawPath, home);
+        const resolvedPath = pathSvc.isAbsolute(expanded)
+          ? pathSvc.resolve(expanded)
+          : pathSvc.resolve(baseDir, expanded);
+
+        let advisoryText: string | undefined;
+        if (input.contextmd !== undefined) {
+          const pre = yield* input.contextmd.checkPreTool({
+            tool: "read_file",
+            toolInput: { path: resolvedPath },
+            cwd: baseDir,
+            resolvedReadPath: resolvedPath,
+          });
+          if (pre.blocked) {
+            return {
+              id: call.id,
+              name: call.name,
+              status: "refused",
+              summary: "Blocked by ContextMD must-know-before rule.",
+              response: {
+                status: "refused",
+                reason: "contextmd_must_know_before",
+                path: resolvedPath,
+                blockedEntryIds: pre.blockedEntryIds,
+                message: pre.blockMessage,
+              },
+            };
+          }
+          advisoryText = pre.advisoryText;
+        }
+
+        const statOpt = yield* fs.stat(resolvedPath).pipe(Effect.option);
+        if (Option.isNone(statOpt)) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "File not found or unreadable.",
+            response: {
+              status: "refused",
+              reason: "file_not_found",
+              path: resolvedPath,
+              error: `File not found or unreadable: ${resolvedPath}`,
+            },
+          };
+        }
+        if (statOpt.value.type !== "File") {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Path is not a regular file.",
+            response: {
+              status: "refused",
+              reason: "not_a_file",
+              path: resolvedPath,
+              error: `Path is not a regular file (${statOpt.value.type}): ${resolvedPath}`,
+            },
+          };
+        }
+
+        const rawBytesOpt = yield* fs.readFile(resolvedPath).pipe(Effect.option);
+        if (Option.isNone(rawBytesOpt)) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Failed to read file.",
+            response: {
+              status: "refused",
+              reason: "read_failed",
+              path: resolvedPath,
+              error: `Could not read file: ${resolvedPath}`,
+            },
+          };
+        }
+        const rawBytes = rawBytesOpt.value;
+        if (hasBinaryNullByte(rawBytes)) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Refused binary file.",
+            response: {
+              status: "refused",
+              reason: "binary_file",
+              path: resolvedPath,
+              error: "File appears to be binary and cannot be read as UTF-8 text.",
+            },
+          };
+        }
+
+        const decoded = decodeUtf8Strict(rawBytes);
+        if (decoded === null) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Refused non-UTF-8 file.",
+            response: {
+              status: "refused",
+              reason: "binary_file",
+              path: resolvedPath,
+              error: "File is not valid UTF-8 text.",
+            },
+          };
+        }
+
+        const startLine = optionalPositiveIntArg(args, "startLine");
+        const endLine = optionalPositiveIntArg(args, "endLine");
+        const allLines = decoded.split(/\r?\n/u);
+        const totalLines = allLines.length;
+        const effectiveStart = startLine ?? 1;
+        const effectiveEnd = Math.min(totalLines, endLine ?? totalLines);
+        if (effectiveStart > totalLines || (endLine !== undefined && endLine < effectiveStart)) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Invalid line range.",
+            response: {
+              status: "refused",
+              reason: "invalid_line_range",
+              path: resolvedPath,
+              totalLines,
+              error: `Requested line range ${effectiveStart}-${endLine ?? totalLines} is out of bounds for file with ${totalLines} lines.`,
+            },
+          };
+        }
+
+        const sliced =
+          startLine === undefined && endLine === undefined
+            ? decoded
+            : allLines.slice(effectiveStart - 1, effectiveEnd).join("\n");
+        const bounded = truncateUtf8Bytes(sliced, MAX_VOICE_READ_FILE_BYTES);
+        const readFullFile = startLine === undefined && endLine === undefined && !bounded.truncated;
+        if (readFullFile && input.contextmd !== undefined) {
+          yield* input.contextmd.recordFileRead(resolvedPath);
+        }
+
+        return {
+          id: call.id,
+          name: call.name,
+          status: "completed",
+          summary: bounded.truncated
+            ? `Read ${pathSvc.basename(resolvedPath)} (truncated to ${MAX_VOICE_READ_FILE_BYTES} bytes).`
+            : `Read ${pathSvc.basename(resolvedPath)}.`,
+          response: {
+            status: "ok",
+            path: resolvedPath,
+            content: bounded.text,
+            totalLines,
+            startLine: effectiveStart,
+            endLine: effectiveEnd,
+            totalBytes: rawBytes.byteLength,
+            truncated: bounded.truncated,
+            ...(advisoryText !== undefined ? { contextmd: advisoryText } : {}),
+          },
+        };
+      }
+
+      case "run_command": {
+        if (!sessionScopes.includes(AuthOrchestrationOperateScope)) {
+          return refuseMissingScope(AuthOrchestrationOperateScope);
+        }
+        const command = stringArg(args, "command");
+        if (command.length === 0) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Empty command rejected.",
+            response: { status: "refused", error: "command is required and must be non-empty." },
+          };
+        }
+
+        const threadOpt = yield* Effect.option(projections.getThread(threadId));
+        if (Option.isNone(threadOpt) || threadOpt.value.deletedAt !== null) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Thread not found.",
+            response: { status: "refused", reason: "thread_not_found", error: "Thread not found." },
+          };
+        }
+        if (threadOpt.value.runtimeMode !== "full-access") {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: `run_command refused in ${threadOpt.value.runtimeMode} mode.`,
+            response: {
+              status: "refused",
+              reason: "runtime_mode_restricted",
+              runtimeMode: threadOpt.value.runtimeMode,
+              message: `Direct shell execution via run_command requires a full-access thread, but this thread is in '${threadOpt.value.runtimeMode}' mode.`,
+            },
+          };
+        }
+
+        const baseDir = input.workspaceRoot ?? process.cwd();
+        const rawCwd = stringArg(args, "cwd");
+        const effectiveCwd =
+          rawCwd.length === 0
+            ? baseDir
+            : Option.isSome(pathOpt)
+              ? pathOpt.value.resolve(baseDir, expandHomePath(rawCwd, home))
+              : expandHomePath(rawCwd, home);
+
+        if (Option.isSome(fileSystemOpt)) {
+          const cwdStat = yield* fileSystemOpt.value.stat(effectiveCwd).pipe(Effect.option);
+          if (Option.isNone(cwdStat) || cwdStat.value.type !== "Directory") {
+            return {
+              id: call.id,
+              name: call.name,
+              status: "refused",
+              summary: "Working directory not found.",
+              response: {
+                status: "refused",
+                reason: "invalid_cwd",
+                cwd: effectiveCwd,
+                error: `Working directory does not exist or is not a directory: ${effectiveCwd}`,
+              },
+            };
+          }
+        }
+
+        let advisoryText: string | undefined;
+        if (input.contextmd !== undefined) {
+          const pre = yield* input.contextmd.checkPreTool({
+            tool: "run_command",
+            toolInput: { command },
+            cwd: effectiveCwd,
+          });
+          if (pre.blocked) {
+            return {
+              id: call.id,
+              name: call.name,
+              status: "refused",
+              summary: "Blocked by ContextMD must-know-before rule.",
+              response: {
+                status: "refused",
+                reason: "contextmd_must_know_before",
+                command,
+                blockedEntryIds: pre.blockedEntryIds,
+                message: pre.blockMessage,
+              },
+            };
+          }
+          advisoryText = pre.advisoryText;
+        }
+
+        const defaultTimeout = input.shellTimeoutMs ?? DEFAULT_PROMACHOS_VOICE_SHELL_TIMEOUT_MS;
+        const maxTimeout = Math.max(
+          MIN_VOICE_SHELL_TIMEOUT_MS,
+          input.maxShellTimeoutMs ?? MAX_PROMACHOS_VOICE_SHELL_TIMEOUT_MS,
+        );
+        const requestedTimeout = optionalPositiveIntArg(args, "timeoutMs");
+        const effectiveTimeoutMs = Math.min(
+          maxTimeout,
+          Math.max(MIN_VOICE_SHELL_TIMEOUT_MS, requestedTimeout ?? defaultTimeout),
+        );
+
+        const result = yield* runBoundedShellCommand({
+          command,
+          cwd: effectiveCwd,
+          platform,
+          timeoutMs: effectiveTimeoutMs,
+          maxOutputBytes: MAX_VOICE_RUN_COMMAND_OUTPUT_BYTES,
+        });
+
+        if (result.spawnError !== undefined) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Failed to spawn command.",
+            response: {
+              status: "error",
+              cwd: effectiveCwd,
+              error: result.spawnError,
+            },
+          };
+        }
+
+        const failed =
+          result.timedOut ||
+          (result.exitCode !== null && result.exitCode !== 0) ||
+          EXIT_PRINTED_FAILURE.test(result.output);
+        let failureContextmd: string | null = null;
+        if (failed && input.contextmd !== undefined) {
+          failureContextmd = yield* input.contextmd.checkCommandFailure({
+            command,
+            cwd: effectiveCwd,
+            output: result.output,
+          });
+        }
+        const combinedContextmd = [advisoryText, failureContextmd]
+          .filter((part): part is string => typeof part === "string" && part.length > 0)
+          .join("\n\n");
+
+        return {
+          id: call.id,
+          name: call.name,
+          status: "completed",
+          summary: result.timedOut
+            ? `Command timed out after ${effectiveTimeoutMs}ms.`
+            : result.exitCode === 0
+              ? "Command exited with code 0."
+              : `Command exited with code ${result.exitCode ?? "unknown"}.`,
+          response: {
+            status: result.timedOut ? "timed_out" : result.exitCode === 0 ? "ok" : "error",
+            cwd: effectiveCwd,
+            exitCode: result.exitCode,
+            ...(result.signal !== null ? { signal: result.signal } : {}),
+            timedOut: result.timedOut,
+            ...(result.timedOut ? { timeoutMs: effectiveTimeoutMs } : {}),
+            output: result.output,
+            truncated: result.truncated,
+            ...(combinedContextmd.length > 0 ? { contextmd: combinedContextmd } : {}),
+          },
+        };
+      }
+
+      case "t3_tool_search": {
+        if (!sessionScopes.includes(AuthOrchestrationReadScope)) {
+          return refuseMissingScope(AuthOrchestrationReadScope);
+        }
+        if (mcpBridge === undefined) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Chromeria MCP bridge is unavailable.",
+            response: { status: "refused", error: "Chromeria MCP bridge is not available." },
+          };
+        }
+        const query = stringArg(args, "query");
+        const tools = yield* mcpBridge.searchTools(
+          {
+            threadId,
+            sessionId: input.sessionId ?? `promachos-voice:${threadId}`,
+            sessionScopes,
+          },
+          query,
+        );
+        return {
+          id: call.id,
+          name: call.name,
+          status: "completed",
+          summary: `Found ${tools.length} matching Chromeria MCP tools.`,
+          response: {
+            status: "ok",
+            tools,
+          },
+        };
+      }
+
+      case "t3_tool_call": {
+        if (!sessionScopes.includes(AuthOrchestrationReadScope)) {
+          return refuseMissingScope(AuthOrchestrationReadScope);
+        }
+        const targetName = stringArg(args, "name");
+        if (targetName.length === 0) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Missing tool name for t3_tool_call.",
+            response: { status: "refused", error: "name is required and must be non-empty." },
+          };
+        }
+        const exclusion = voiceMcpToolExclusionReason(targetName);
+        if (exclusion !== null) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: `Tool ${targetName} is excluded from voice.`,
+            response: {
+              status: "refused",
+              reason: "tool_excluded_from_voice",
+              toolName: targetName,
+              message: exclusion,
+            },
+          };
+        }
+        if (mcpBridge === undefined) {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: "Chromeria MCP bridge is unavailable.",
+            response: { status: "refused", error: "Chromeria MCP bridge is not available." },
+          };
+        }
+        const toolArgs = asRecordArg(args, "arguments") ?? {};
+        const outcome = yield* mcpBridge.callTool(
+          {
+            threadId,
+            sessionId: input.sessionId ?? `promachos-voice:${threadId}`,
+            sessionScopes,
+          },
+          targetName,
+          toolArgs,
+        );
+        return {
+          id: call.id,
+          name: call.name,
+          status: outcome.status,
+          summary: outcome.summary,
+          response: outcome.response,
+        };
+      }
+
+      default: {
+        if (DIRECT_VOICE_MCP_TOOLS.has(call.name)) {
+          if (mcpBridge === undefined) {
+            return {
+              id: call.id,
+              name: call.name,
+              status: "refused",
+              summary: "Chromeria MCP bridge is unavailable.",
+              response: { status: "refused", error: "Chromeria MCP bridge is not available." },
+            };
+          }
+          const outcome = yield* mcpBridge.callTool(
+            {
+              threadId,
+              sessionId: input.sessionId ?? `promachos-voice:${threadId}`,
+              sessionScopes,
+            },
+            call.name,
+            args ?? {},
+          );
+          return {
+            id: call.id,
+            name: call.name,
+            status: outcome.status,
+            summary: outcome.summary,
+            response: outcome.response,
+          };
+        }
         return {
           id: call.id,
           name: call.name,
@@ -593,6 +1378,7 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
             error: `Unknown tool: ${call.name}`,
           },
         };
+      }
     }
   },
 );
