@@ -197,7 +197,10 @@ export const loadCaller = Effect.fn("mcp.loadCaller")(function* () {
       message: "The calling thread was not found.",
     });
   }
-  if (scope.client !== undefined)
+  if (
+    scope.client !== undefined &&
+    !(scope.thread?.voiceCall === true && scope.client.access === "read-only")
+  )
     yield* assertTargetWithinLimits(McpInvocationContext.clientModeCeiling(scope.client), caller);
   return {
     scope,
@@ -261,6 +264,7 @@ export const assertSendableThread = (
 /** Thread callers need a live run or its background subagent in an unarchived thread. OAuth clients rely on their session and ceiling. */
 export function assertLiveCaller({ caller, scope }: Caller) {
   if (caller === undefined) return Effect.void;
+  if (scope.thread?.voiceCall === true && caller.archivedAt === null) return Effect.void;
   return McpInvocationContext.isLiveCallerShell(caller, scope.thread?.providerInstanceId)
     ? Effect.void
     : Effect.fail(

@@ -1744,7 +1744,10 @@ const make = Effect.gen(function* () {
       } as const;
     }
     const parent = yield* loadCallerRecords(scope.thread.threadId, fields);
-    if (scope.client !== undefined) {
+    if (
+      scope.client !== undefined &&
+      !(scope.thread?.voiceCall === true && scope.client.access === "read-only")
+    ) {
       const ceiling = clientModeCeiling(scope.client);
       yield* resolveRuntimeMode(ceiling.runtimeMode, parent.thread.runtimeMode);
       yield* resolveInteractionMode(ceiling.interactionMode, parent.thread.interactionMode);
@@ -1846,6 +1849,9 @@ const make = Effect.gen(function* () {
     scope: McpInvocationScope,
     parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
   ) => {
+    if (scope.thread?.voiceCall === true && parent.thread.archivedAt === null) {
+      return Effect.void;
+    }
     const notActive = failure(
       "parent_not_active",
       "The calling provider no longer owns an active thread run.",

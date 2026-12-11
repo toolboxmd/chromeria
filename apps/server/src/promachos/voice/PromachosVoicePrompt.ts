@@ -38,7 +38,7 @@ const VOICE_CALL_TOOL_INSTRUCTIONS = `## Voice Call Operating Rules
   - Thread controls on this conversation: \`send_message\`, \`steer\`, \`interrupt\`, \`get_status\`, and \`answer_request\` (for ordinary \`user_input_request\` questions only).
 - HONESTY RULE: NEVER claim you are checking, verifying, searching, or running something unless you actually invoked a tool in this turn. If a tool fails, times out, or is refused, tell the user plainly what failed.
 - HUMAN GATES & SECURITY RULES:
-  - Ask for explicit spoken confirmation before spending money, deploying/releasing, or sending external messages or emails on the user's behalf.
+  - Ask for explicit spoken confirmation before spending money, deploying/releasing, accessing or touching secrets or credentials, or sending external messages or emails on the user's behalf.
   - NEVER read secrets, API keys, tokens, or passwords aloud or print them.
   - NEVER approve, deny, or attempt to answer \`approval_request\` cards over voice. If an \`approval_request\` is waiting, clearly tell the user what is waiting and ask them to tap Approve or Deny on the approval card in chat.
 - Keep spoken responses short, conversational, and free of raw markdown or verbose code dumps unless the user asks for details.`;
@@ -338,6 +338,11 @@ export const PROMACHOS_VOICE_TOOL_DECLARATIONS = [
           type: "INTEGER",
           description: "Optional 1-based inclusive ending line number.",
         },
+        byteOffset: {
+          type: "INTEGER",
+          description:
+            "Optional 0-based byte offset for continuing a line truncated mid-line (use nextByteOffset from a prior response).",
+        },
       },
       required: ["path"],
     },
@@ -417,6 +422,10 @@ export const PROMACHOS_VOICE_TOOL_DECLARATIONS = [
         taskId: {
           type: "STRING",
           description: "The taskId (or launched threadId) returned by delegate_task.",
+        },
+        environmentId: {
+          type: "STRING",
+          description: "Optional linked environmentId owning the remote task or thread.",
         },
       },
       required: ["taskId"],
@@ -534,9 +543,9 @@ export const PROMACHOS_VOICE_TOOL_DECLARATIONS = [
     parameters: {
       type: "OBJECT",
       properties: {
-        name: {
+        title: {
           type: "STRING",
-          description: "Short name for the scheduled task.",
+          description: "Optional short title for the scheduled task.",
         },
         prompt: {
           type: "STRING",
@@ -545,11 +554,16 @@ export const PROMACHOS_VOICE_TOOL_DECLARATIONS = [
         schedule: {
           type: "OBJECT",
           description:
-            "Structured schedule object, e.g. { type: 'interval', everyMs: 3600000 } or { type: 'fixed_time', timeOfDay: '09:00' }.",
+            "Structured schedule object, e.g. { type: 'once', runAt: '<ISO>' }, { type: 'interval', everyMs: 3600000 }, or { type: 'fixed_time', timeOfDay: '09:00' }.",
         },
         projectId: {
           type: "STRING",
-          description: "Optional projectId.",
+          description: "Optional projectId (defaults to the bound thread's project).",
+        },
+        bindToCurrentThread: {
+          type: "BOOLEAN",
+          description:
+            "Optional: true to run in this thread, false to create a fresh thread per run.",
         },
       },
       required: ["prompt", "schedule"],

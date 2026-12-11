@@ -2,7 +2,9 @@ import {
   type AuthEnvironmentScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  type ProviderInstanceId,
   type ThreadId,
+  isRuntimeModeAbove,
   managedCapabilityDenial,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -54,8 +56,8 @@ export function voiceMcpToolExclusionReason(name: string): string | null {
   if (normalized === "html_render" || normalized === "html_preview") {
     return "HTML rendering tools are excluded from voice. Delegate visual output work via delegate_task if needed.";
   }
-  if (normalized === "t3_pending_request_respond") {
-    return "Pending request responses cannot be called through the MCP bridge over voice. Use answer_request for ordinary user_input_request questions only; approval_request cards must be tapped in chat.";
+  if (normalized === "t3_pending_request" || normalized.startsWith("t3_pending_request_")) {
+    return "Pending request tools cannot be called through the MCP bridge over voice. Use get_status to inspect pending requests and answer_request for ordinary user_input_request questions only; approval_request cards must be tapped in chat.";
   }
   if (normalized === "request_secret") {
     return "Secret prompts cannot be invoked over voice.";
@@ -89,25 +91,46 @@ function utf8Bytes(value: unknown): number {
   }
 }
 
-function truncateUtf8(
-  text: string,
+function fitSerializedResponse(
+  build: (text: string, truncated: boolean) => Readonly<Record<string, unknown>>,
+  rawText: string,
   maxBytes: number,
-): { readonly text: string; readonly truncated: boolean } {
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
-    return { text, truncated: false };
+): { readonly response: Readonly<Record<string, unknown>>; readonly truncated: boolean } {
+  const full = build(rawText, false);
+  if (utf8Bytes(full) <= maxBytes) {
+    return { response: full, truncated: false };
   }
   const suffix = "\n...[truncated]";
-  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
-  const buf = Buffer.from(text, "utf8");
-  let end = Math.min(buf.byteLength, budget);
-  // Avoid splitting a multi-byte UTF-8 sequence (continuation bytes have top bits 10xxxxxx).
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
-    end -= 1;
+  let lo = 0;
+  let hi = rawText.length;
+  let best = "";
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    let sliceEnd = mid;
+    if (
+      sliceEnd > 0 &&
+      sliceEnd < rawText.length &&
+      rawText.charCodeAt(sliceEnd - 1) >= 0xd800 &&
+      rawText.charCodeAt(sliceEnd - 1) <= 0xdbff
+    ) {
+      sliceEnd -= 1;
+    }
+    const candidateText = `${rawText.slice(0, sliceEnd)}${suffix}`;
+    const candidate = build(candidateText, true);
+    if (utf8Bytes(candidate) <= maxBytes) {
+      best = candidateText;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return {
-    text: `${buf.subarray(0, end).toString("utf8")}${suffix}`,
-    truncated: true,
-  };
+  if (best.length === 0) {
+    const emptyTruncated = build(suffix, true);
+    if (utf8Bytes(emptyTruncated) <= maxBytes) {
+      best = suffix;
+    }
+  }
+  return { response: build(best, true), truncated: true };
 }
 
 function extractMcpText(result: McpSchema.CallToolResult): string {
@@ -155,27 +178,36 @@ function formatBoundedMcpResult(
   }
 
   const rawText = extractMcpText(result);
-  const { text, truncated } = truncateUtf8(rawText, MAX_VOICE_MCP_RESPONSE_BYTES - 256);
   if (isError) {
-    return {
-      status: "refused",
-      summary: `${toolName} returned an error.`,
-      response: {
+    const fitted = fitSerializedResponse(
+      (text, truncated) => ({
         status: "error",
         error: text || `${toolName} failed.`,
         ...(truncated ? { truncated: true } : {}),
-      },
+      }),
+      rawText || `${toolName} failed.`,
+      MAX_VOICE_MCP_RESPONSE_BYTES,
+    );
+    return {
+      status: "refused",
+      summary: `${toolName} returned an error.`,
+      response: fitted.response,
     };
   }
-  return {
-    status: "completed",
-    summary: truncated ? `Completed ${toolName} (truncated).` : `Completed ${toolName}.`,
-    response: {
+  const fitted = fitSerializedResponse(
+    (text, truncated) => ({
       status: "ok",
       ...extraFields,
       output: text,
       ...(truncated ? { truncated: true } : {}),
-    },
+    }),
+    rawText,
+    MAX_VOICE_MCP_RESPONSE_BYTES,
+  );
+  return {
+    status: "completed",
+    summary: fitted.truncated ? `Completed ${toolName} (truncated).` : `Completed ${toolName}.`,
+    response: fitted.response,
   };
 }
 
@@ -246,6 +278,17 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const serverEnv = yield* ServerEnvironment.ServerEnvironment;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const launchedRemoteTaskEnvs = new Map<string, string>();
+
+  const recordLaunchedRemoteTask = (taskId: string, environmentId: string) => {
+    if (launchedRemoteTaskEnvs.size >= 500) {
+      const oldestKey = launchedRemoteTaskEnvs.keys().next().value;
+      if (oldestKey !== undefined) {
+        launchedRemoteTaskEnvs.delete(oldestKey);
+      }
+    }
+    launchedRemoteTaskEnvs.set(taskId, environmentId);
+  };
 
   const invokeInProcess = (
     name: string,
@@ -264,9 +307,12 @@ const make = Effect.gen(function* () {
     caller: PromachosVoiceMcpCaller,
     thread: {
       readonly id: ThreadId;
+      readonly archivedAt: unknown;
+      readonly providerInstanceId: ProviderInstanceId;
       readonly runtimeMode: McpInvocationContext.ClientModes["runtimeMode"];
       readonly interactionMode: McpInvocationContext.ClientModes["interactionMode"];
     },
+    activeRunProviderInstanceId: ProviderInstanceId | undefined,
   ) {
     const nowMs = yield* Clock.currentTimeMillis;
     const environmentId = yield* serverEnv.getEnvironmentId;
@@ -276,29 +322,43 @@ const make = Effect.gen(function* () {
       "linkedEnvironments",
     );
     const hasOperate = caller.sessionScopes.includes(AuthOrchestrationOperateScope);
+    const boundThread: McpInvocationContext.McpThreadCaller | undefined =
+      thread.archivedAt === null
+        ? {
+            threadId: thread.id,
+            providerSessionId: `promachos-voice:${caller.sessionId}`,
+            providerInstanceId: activeRunProviderInstanceId ?? thread.providerInstanceId,
+            voiceCall: true,
+          }
+        : undefined;
 
-    return {
+    const rawScope: McpInvocationContext.McpInvocationScope = {
       environmentId,
       capabilities: VOICE_MCP_CAPABILITIES,
       issuedAt: nowMs,
       requestNamespace: `promachos-voice:${caller.threadId}`,
-      thread: undefined,
-      client: {
-        sessionId: caller.sessionId,
-        label: "Promachos Voice",
-        access: hasOperate ? thread.runtimeMode : "read-only",
-        ...(hasOperate
-          ? {
+      thread: boundThread,
+      client: !hasOperate
+        ? {
+            sessionId: caller.sessionId,
+            label: "Promachos Voice",
+            access: "read-only",
+          }
+        : boundThread !== undefined
+          ? undefined
+          : {
+              sessionId: caller.sessionId,
+              label: "Promachos Voice",
+              access: thread.runtimeMode,
               narrowedTo: {
                 runtimeMode: thread.runtimeMode,
                 interactionMode: thread.interactionMode,
               },
-            }
-          : {}),
-      },
+            },
       linkedEnvironments: linksDisabled === undefined,
-      ...(runtimeModeCeiling === undefined ? {} : { runtimeModeCeiling }),
-    } satisfies McpInvocationContext.McpInvocationScope;
+    };
+
+    return McpInvocationContext.withRuntimeModeCeiling(rawScope, runtimeModeCeiling);
   });
 
   const searchTools: PromachosVoiceMcpBridge["Service"]["searchTools"] = (caller, query) =>
@@ -403,7 +463,12 @@ const make = Effect.gen(function* () {
     const activeRun = records.runs.findLast(
       (run) => run.status === "running" || run.status === "waiting" || run.status === "preparing",
     );
-    const baseScope = yield* buildBaseScope(caller, thread);
+    const baseScope = yield* buildBaseScope(caller, thread, activeRun?.providerInstanceId);
+    const runtimeModeCeiling = baseScope.runtimeModeCeiling;
+    const effectiveDefaultRuntimeMode =
+      runtimeModeCeiling !== undefined && isRuntimeModeAbove(thread.runtimeMode, runtimeModeCeiling)
+        ? runtimeModeCeiling
+        : thread.runtimeMode;
 
     // Special handling for delegate_task: when the Promachos thread has an active run,
     // delegate directly as a child of that run; when idle (common during direct voice calls),
@@ -431,15 +496,7 @@ const make = Effect.gen(function* () {
       }
 
       if (activeRun !== undefined && thread.archivedAt === null) {
-        const threadScope: McpInvocationContext.McpInvocationScope = {
-          ...baseScope,
-          thread: {
-            threadId: thread.id,
-            providerSessionId: `promachos-voice:${caller.sessionId}`,
-            providerInstanceId: activeRun.providerInstanceId,
-          },
-        };
-        const directResult = yield* invokeInProcess(name, { ...rawArgs }, threadScope);
+        const directResult = yield* invokeInProcess(name, { ...rawArgs }, baseScope);
         if (directResult._tag === "Success") {
           const text = extractMcpText(directResult.success);
           const isParentNotActive =
@@ -454,7 +511,9 @@ const make = Effect.gen(function* () {
       const remoteEnvId =
         typeof target?.environmentId === "string" && target.environmentId.trim().length > 0
           ? target.environmentId.trim()
-          : undefined;
+          : typeof rawArgs.environmentId === "string" && rawArgs.environmentId.trim().length > 0
+            ? rawArgs.environmentId.trim()
+            : undefined;
       const targetProjectId =
         typeof target?.projectId === "string" && target.projectId.trim().length > 0
           ? target.projectId.trim()
@@ -484,7 +543,7 @@ const make = Effect.gen(function* () {
             : {}),
         ...(typeof rawArgs.runtimeMode === "string"
           ? { runtimeMode: rawArgs.runtimeMode }
-          : { runtimeMode: thread.runtimeMode }),
+          : { runtimeMode: effectiveDefaultRuntimeMode }),
         ...(typeof rawArgs.interactionMode === "string"
           ? { interactionMode: rawArgs.interactionMode }
           : { interactionMode: thread.interactionMode }),
@@ -514,20 +573,34 @@ const make = Effect.gen(function* () {
       const launchedRecord = asRecord(launchResult.success.structuredContent);
       const launchedThreadId =
         typeof launchedRecord?.threadId === "string" ? launchedRecord.threadId : undefined;
+      const resolvedRemoteEnvId =
+        remoteEnvId ??
+        (typeof launchedRecord?.environmentId === "string" &&
+        launchedRecord.environmentId.trim().length > 0 &&
+        launchedRecord.environmentId.trim() !== baseScope.environmentId
+          ? launchedRecord.environmentId.trim()
+          : undefined);
+      if (launchedThreadId !== undefined && resolvedRemoteEnvId !== undefined) {
+        recordLaunchedRemoteTask(launchedThreadId, resolvedRemoteEnvId);
+      }
       return formatBoundedMcpResult(
         "delegate_task",
         launchResult.success,
         launchedThreadId === undefined
-          ? { delegatedVia: "t3_thread_launch" }
+          ? {
+              delegatedVia: "t3_thread_launch",
+              ...(resolvedRemoteEnvId !== undefined ? { environmentId: resolvedRemoteEnvId } : {}),
+            }
           : {
               delegatedVia: "t3_thread_launch",
               taskId: launchedThreadId,
               childThreadId: launchedThreadId,
+              ...(resolvedRemoteEnvId !== undefined ? { environmentId: resolvedRemoteEnvId } : {}),
             },
       );
     }
 
-    // task_status: support both active-run child taskIds and voice-launched threadIds.
+    // task_status: support both active-run child taskIds and voice-launched threadIds (local or remote).
     if (name === "task_status") {
       const taskId = typeof rawArgs.taskId === "string" ? rawArgs.taskId.trim() : "";
       if (taskId.length === 0) {
@@ -537,23 +610,37 @@ const make = Effect.gen(function* () {
           response: { status: "refused", error: "taskId is required." },
         };
       }
-      if (activeRun !== undefined && thread.archivedAt === null) {
-        const threadScope: McpInvocationContext.McpInvocationScope = {
-          ...baseScope,
-          thread: {
-            threadId: thread.id,
-            providerSessionId: `promachos-voice:${caller.sessionId}`,
-            providerInstanceId: activeRun.providerInstanceId,
+      const explicitEnvId =
+        typeof rawArgs.environmentId === "string" && rawArgs.environmentId.trim().length > 0
+          ? rawArgs.environmentId.trim()
+          : undefined;
+      const recordedRemoteEnvId = launchedRemoteTaskEnvs.get(taskId);
+      const targetEnvId = explicitEnvId ?? recordedRemoteEnvId;
+
+      if (
+        recordedRemoteEnvId === undefined &&
+        activeRun !== undefined &&
+        thread.archivedAt === null
+      ) {
+        const directStatus = yield* invokeInProcess(
+          "task_status",
+          {
+            taskId,
+            ...(explicitEnvId !== undefined ? { environmentId: explicitEnvId } : {}),
           },
-        };
-        const directStatus = yield* invokeInProcess("task_status", { taskId }, threadScope);
+          baseScope,
+        );
         if (directStatus._tag === "Success" && directStatus.success.isError !== true) {
           return formatBoundedMcpResult("task_status", directStatus.success);
         }
       }
       const readFallback = yield* invokeInProcess(
         "t3_thread_read",
-        { threadId: taskId, limit: 10 },
+        {
+          threadId: taskId,
+          limit: 10,
+          ...(targetEnvId !== undefined ? { environmentId: targetEnvId } : {}),
+        },
         baseScope,
       );
       if (readFallback._tag === "Failure") {
@@ -563,7 +650,11 @@ const make = Effect.gen(function* () {
           response: { status: "error", error: readFallback.failure.message },
         };
       }
-      return formatBoundedMcpResult("task_status", readFallback.success);
+      return formatBoundedMcpResult(
+        "task_status",
+        readFallback.success,
+        targetEnvId !== undefined ? { environmentId: targetEnvId } : undefined,
+      );
     }
 
     const registered = executor.listTools().some((tool) => tool.name === name);

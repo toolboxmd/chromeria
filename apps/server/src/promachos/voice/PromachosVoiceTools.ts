@@ -9,6 +9,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
   type ProviderUserInputAnswers,
+  type RuntimeMode,
   RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -20,16 +21,18 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Detached process-group spawn and tree kill for run_command.
 import * as NodeChildProcess from "node:child_process";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Fast synchronous check for /bin/bash availability on POSIX.
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Bounded chunked FileHandle reads for read_file and synchronous shell probe.
 import * as NodeFS from "node:fs";
 
 import { requiredScopesForRpcCall } from "../../auth/RpcAuthorization.ts";
 import { turnItemsSinceContextBoundary } from "../../orchestration-v2/contextBoundary.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import {
   DEFAULT_PROMACHOS_VOICE_SHELL_TIMEOUT_MS,
   MAX_PROMACHOS_VOICE_SHELL_TIMEOUT_MS,
@@ -125,6 +128,16 @@ function optionalPositiveIntArg(
   return int >= 1 ? int : undefined;
 }
 
+function optionalNonNegativeIntArg(
+  args: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): number | undefined {
+  const value = args?.[key];
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const int = Math.floor(value);
+  return int >= 0 ? int : undefined;
+}
+
 function asRecordArg(
   args: Readonly<Record<string, unknown>> | undefined,
   key: string,
@@ -134,34 +147,38 @@ function asRecordArg(
   return value as Record<string, unknown>;
 }
 
-function hasBinaryNullByte(bytes: Uint8Array): boolean {
-  const checkLen = Math.min(bytes.byteLength, 8 * 1024);
+const READ_FILE_CHUNK_BYTES = 16 * 1024;
+const READ_FILE_BINARY_PROBE_BYTES = 8 * 1024;
+const READ_FILE_TRUNCATION_SUFFIX = "\n...[truncated]";
+const READ_FILE_TRUNCATION_SUFFIX_BYTES = Buffer.byteLength(READ_FILE_TRUNCATION_SUFFIX, "utf8");
+
+function hasBinaryNullByte(bytes: Uint8Array, limit = bytes.byteLength): boolean {
+  const checkLen = Math.min(bytes.byteLength, limit);
   for (let i = 0; i < checkLen; i += 1) {
     if (bytes[i] === 0) return true;
   }
   return false;
 }
 
-function truncateUtf8Bytes(
-  text: string,
-  maxBytes: number,
-): { readonly text: string; readonly truncated: boolean; readonly totalBytes: number } {
-  const totalBytes = Buffer.byteLength(text, "utf8");
-  if (totalBytes <= maxBytes) {
-    return { text, truncated: false, totalBytes };
+function trimIncompleteTrailingUtf8(buf: Buffer, end: number): number {
+  const clamped = Math.min(buf.byteLength, Math.max(0, end));
+  if (clamped === 0) return 0;
+  const last = buf[clamped - 1]!;
+  if (last < 0x80) return clamped;
+  let continuations = 0;
+  let idx = clamped - 1;
+  while (idx >= 0 && continuations < 3 && (buf[idx]! & 0xc0) === 0x80) {
+    continuations += 1;
+    idx -= 1;
   }
-  const suffix = "\n...[truncated]";
-  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
-  const buf = Buffer.from(text, "utf8");
-  let end = Math.min(buf.byteLength, budget);
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  return {
-    text: `${buf.subarray(0, end).toString("utf8")}${suffix}`,
-    truncated: true,
-    totalBytes,
-  };
+  if (idx < 0) return clamped;
+  const lead = buf[idx]!;
+  let expectedLen = 1;
+  if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+  else return clamped;
+  return continuations + 1 < expectedLen ? idx : clamped;
 }
 
 function decodeUtf8Strict(bytes: Uint8Array): string | null {
@@ -171,6 +188,452 @@ function decodeUtf8Strict(bytes: Uint8Array): string | null {
     return null;
   }
 }
+
+type BoundedFileReadResult =
+  | { readonly kind: "not_found" }
+  | { readonly kind: "not_a_file"; readonly error: string }
+  | { readonly kind: "binary"; readonly error: string }
+  | { readonly kind: "read_failed"; readonly error: string }
+  | { readonly kind: "invalid_line_range"; readonly totalLines: number; readonly error: string }
+  | { readonly kind: "invalid_byte_offset"; readonly totalBytes: number; readonly error: string }
+  | {
+      readonly kind: "ok";
+      readonly content: string;
+      readonly startLine?: number | undefined;
+      readonly endLine?: number | undefined;
+      readonly totalLines?: number | undefined;
+      readonly nextStartLine?: number | undefined;
+      readonly startByte: number;
+      readonly endByte: number;
+      readonly nextByteOffset?: number | undefined;
+      readonly totalBytes: number;
+      readonly truncated: boolean;
+      readonly truncatedMidLine?: boolean | undefined;
+      readonly reachedEof: boolean;
+    };
+
+async function readBoundedTextFileHandle(
+  fh: NodeFS.promises.FileHandle,
+  resolvedPath: string,
+  options: {
+    readonly startLine?: number | undefined;
+    readonly endLine?: number | undefined;
+    readonly byteOffset?: number | undefined;
+    readonly maxBytes: number;
+  },
+): Promise<BoundedFileReadResult> {
+  const stat = await fh.stat();
+  if (!stat.isFile()) {
+    return {
+      kind: "not_a_file",
+      error: `Path is not a regular file: ${resolvedPath}`,
+    };
+  }
+  const totalBytes = stat.size;
+  const { startLine, endLine, byteOffset, maxBytes } = options;
+
+  if (totalBytes === 0) {
+    if (byteOffset !== undefined && byteOffset > 0) {
+      return {
+        kind: "invalid_byte_offset",
+        totalBytes: 0,
+        error: `Requested byteOffset ${byteOffset} is out of bounds for empty file.`,
+      };
+    }
+    if (startLine !== undefined && startLine > 1) {
+      return {
+        kind: "invalid_line_range",
+        totalLines: 1,
+        error: `Requested line range ${startLine}-${endLine ?? 1} is out of bounds for empty file.`,
+      };
+    }
+    return {
+      kind: "ok",
+      content: "",
+      startLine: 1,
+      endLine: 1,
+      totalLines: 1,
+      startByte: 0,
+      endByte: 0,
+      totalBytes: 0,
+      truncated: false,
+      reachedEof: true,
+    };
+  }
+
+  // Probe at most the first 8 KiB for binary NUL bytes and UTF-8 validity before reading further.
+  const probeLen = Math.min(READ_FILE_BINARY_PROBE_BYTES, totalBytes);
+  const probeBuf = Buffer.allocUnsafe(probeLen);
+  const probeRead = await fh.read(probeBuf, 0, probeLen, 0);
+  const probeSlice = probeBuf.subarray(0, probeRead.bytesRead);
+  if (hasBinaryNullByte(probeSlice)) {
+    return {
+      kind: "binary",
+      error: "File appears to be binary and cannot be read as UTF-8 text.",
+    };
+  }
+  const probeCheckEnd =
+    probeRead.bytesRead < totalBytes
+      ? trimIncompleteTrailingUtf8(probeSlice, probeRead.bytesRead)
+      : probeRead.bytesRead;
+  if (decodeUtf8Strict(probeSlice.subarray(0, probeCheckEnd)) === null) {
+    return {
+      kind: "binary",
+      error: "File is not valid UTF-8 text.",
+    };
+  }
+
+  // Byte-paged mode: reads bounded window starting at byteOffset (used to page >8 KiB long lines).
+  if (byteOffset !== undefined) {
+    if (byteOffset >= totalBytes) {
+      return {
+        kind: "invalid_byte_offset",
+        totalBytes,
+        error: `Requested byteOffset ${byteOffset} is out of bounds for file of ${totalBytes} bytes.`,
+      };
+    }
+    const remainingFileBytes = totalBytes - byteOffset;
+    const toRead = Math.min(maxBytes + 4, remainingFileBytes);
+    const windowBuf = Buffer.allocUnsafe(toRead);
+    let filled = 0;
+    while (filled < toRead) {
+      const res = await fh.read(windowBuf, filled, toRead - filled, byteOffset + filled);
+      if (res.bytesRead === 0) break;
+      filled += res.bytesRead;
+    }
+    const actualSlice = windowBuf.subarray(0, filled);
+    if (hasBinaryNullByte(actualSlice)) {
+      return {
+        kind: "binary",
+        error: "File appears to be binary and cannot be read as UTF-8 text.",
+      };
+    }
+
+    const fitsCompletely = byteOffset + filled >= totalBytes && filled <= maxBytes;
+    const emittedBytes = fitsCompletely
+      ? filled
+      : trimIncompleteTrailingUtf8(
+          actualSlice,
+          Math.min(filled, Math.max(0, maxBytes - READ_FILE_TRUNCATION_SUFFIX_BYTES)),
+        );
+    const decoded = decodeUtf8Strict(actualSlice.subarray(0, emittedBytes));
+    if (decoded === null) {
+      return {
+        kind: "binary",
+        error: "File is not valid UTF-8 text at the requested byteOffset.",
+      };
+    }
+    const endByte = byteOffset + emittedBytes;
+    const reachedEof = endByte >= totalBytes;
+    const truncated = !reachedEof;
+    return {
+      kind: "ok",
+      content: truncated ? `${decoded}${READ_FILE_TRUNCATION_SUFFIX}` : decoded,
+      startByte: byteOffset,
+      endByte,
+      ...(reachedEof ? {} : { nextByteOffset: endByte }),
+      totalBytes,
+      truncated,
+      reachedEof,
+    };
+  }
+
+  // Line-based streaming mode: scans in bounded 16 KiB chunks and stops as soon as endLine or maxBytes is satisfied.
+  const effectiveStart = startLine ?? 1;
+  if (endLine !== undefined && endLine < effectiveStart) {
+    return {
+      kind: "invalid_line_range",
+      totalLines: 0,
+      error: `Invalid line range ${effectiveStart}-${endLine}: endLine must be >= startLine.`,
+    };
+  }
+
+  const chunkBuf = Buffer.allocUnsafe(READ_FILE_CHUNK_BYTES);
+  const collectedLines: Array<{
+    readonly lineNum: number;
+    readonly buf: Buffer;
+    readonly byteStart: number;
+    readonly byteEnd: number;
+  }> = [];
+  let collectedBytes = 0;
+  let currentLineChunks: Buffer[] = [];
+  let currentLineBytes = 0;
+  let currentLineStartByte = 0;
+  let currentLine = 1;
+  let fileOffset = 0;
+  let truncated = false;
+  let truncatedMidLine = false;
+  let midLineBuf: Buffer | null = null;
+  let midLineStartByte = 0;
+  let stoppedAtEndLine = false;
+  let reachedEof = false;
+
+  const commitCurrentLine = (
+    lineEndByte: number,
+    hasMoreFileAfterLine: boolean,
+  ): "continue" | "stop" => {
+    const lineBuf =
+      currentLineChunks.length === 1
+        ? currentLineChunks[0]!
+        : Buffer.concat(currentLineChunks, currentLineBytes);
+    currentLineChunks = [];
+    currentLineBytes = 0;
+
+    if (hasBinaryNullByte(lineBuf)) {
+      throw new Error("BINARY_NULL");
+    }
+
+    const willHaveMore = hasMoreFileAfterLine && (endLine === undefined || currentLine < endLine);
+    const effectiveLimit = willHaveMore
+      ? Math.max(0, maxBytes - READ_FILE_TRUNCATION_SUFFIX_BYTES)
+      : maxBytes;
+
+    if (collectedBytes + lineBuf.byteLength > effectiveLimit) {
+      if (collectedLines.length > 0) {
+        truncated = true;
+        return "stop";
+      }
+      // Single line exceeds the output budget: emit its bounded UTF-8 prefix and report nextByteOffset.
+      truncated = true;
+      truncatedMidLine = true;
+      midLineBuf = lineBuf;
+      midLineStartByte = currentLineStartByte;
+      return "stop";
+    }
+
+    collectedLines.push({
+      lineNum: currentLine,
+      buf: lineBuf,
+      byteStart: currentLineStartByte,
+      byteEnd: lineEndByte,
+    });
+    collectedBytes += lineBuf.byteLength;
+    currentLine += 1;
+    currentLineStartByte = lineEndByte;
+
+    if (endLine !== undefined && currentLine > endLine) {
+      stoppedAtEndLine = true;
+      reachedEof = lineEndByte >= totalBytes;
+      return "stop";
+    }
+    return "continue";
+  };
+
+  try {
+    outer: while (fileOffset < totalBytes) {
+      let chunkSlice: Buffer;
+      if (fileOffset === 0) {
+        chunkSlice = probeSlice;
+      } else {
+        const res = await fh.read(chunkBuf, 0, READ_FILE_CHUNK_BYTES, fileOffset);
+        if (res.bytesRead === 0) {
+          reachedEof = true;
+          break;
+        }
+        chunkSlice = chunkBuf.subarray(0, res.bytesRead);
+      }
+
+      let cursor = 0;
+      while (cursor < chunkSlice.byteLength) {
+        const newlineIdx = chunkSlice.indexOf(0x0a, cursor);
+        if (currentLine < effectiveStart) {
+          if (newlineIdx === -1) {
+            cursor = chunkSlice.byteLength;
+          } else {
+            currentLine += 1;
+            cursor = newlineIdx + 1;
+            currentLineStartByte = fileOffset + cursor;
+          }
+          continue;
+        }
+
+        const segEnd = newlineIdx === -1 ? chunkSlice.byteLength : newlineIdx + 1;
+        const segment = chunkSlice.subarray(cursor, segEnd);
+        if (hasBinaryNullByte(segment)) {
+          return {
+            kind: "binary",
+            error: "File appears to be binary and cannot be read as UTF-8 text.",
+          };
+        }
+
+        const maxNeededForLine = maxBytes + 4;
+        if (currentLineBytes < maxNeededForLine) {
+          const take = Math.min(segment.byteLength, maxNeededForLine - currentLineBytes);
+          currentLineChunks.push(Buffer.from(segment.subarray(0, take)));
+          currentLineBytes += take;
+        }
+
+        // If this single line already exceeds the budget before reaching a newline, stop early without reading further!
+        if (newlineIdx === -1 && collectedBytes + currentLineBytes > maxBytes) {
+          if (collectedLines.length > 0) {
+            truncated = true;
+            break outer;
+          }
+          truncated = true;
+          truncatedMidLine = true;
+          midLineBuf = Buffer.concat(currentLineChunks, currentLineBytes);
+          midLineStartByte = currentLineStartByte;
+          break outer;
+        }
+
+        if (newlineIdx !== -1) {
+          const lineEndByte = fileOffset + segEnd;
+          const action = commitCurrentLine(lineEndByte, lineEndByte < totalBytes);
+          cursor = segEnd;
+          if (action === "stop") {
+            break outer;
+          }
+        } else {
+          cursor = segEnd;
+        }
+      }
+
+      fileOffset += chunkSlice.byteLength;
+    }
+
+    if (!truncated && !stoppedAtEndLine) {
+      reachedEof = true;
+      if (currentLine >= effectiveStart && currentLineBytes > 0) {
+        commitCurrentLine(totalBytes, false);
+      }
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message === "BINARY_NULL") {
+      return {
+        kind: "binary",
+        error: "File appears to be binary and cannot be read as UTF-8 text.",
+      };
+    }
+    throw error;
+  }
+
+  if (truncatedMidLine && midLineBuf !== null) {
+    const budget = Math.max(0, maxBytes - READ_FILE_TRUNCATION_SUFFIX_BYTES);
+    const emittedBytes = trimIncompleteTrailingUtf8(
+      midLineBuf,
+      Math.min(midLineBuf.byteLength, budget),
+    );
+    const decoded = decodeUtf8Strict(midLineBuf.subarray(0, emittedBytes));
+    if (decoded === null) {
+      return {
+        kind: "binary",
+        error: "File is not valid UTF-8 text.",
+      };
+    }
+    const endByte = midLineStartByte + emittedBytes;
+    return {
+      kind: "ok",
+      content: `${decoded}${READ_FILE_TRUNCATION_SUFFIX}`,
+      startLine: effectiveStart,
+      endLine: effectiveStart,
+      startByte: midLineStartByte,
+      endByte,
+      nextByteOffset: endByte,
+      totalBytes,
+      truncated: true,
+      truncatedMidLine: true,
+      reachedEof: false,
+    };
+  }
+
+  if (collectedLines.length === 0) {
+    const totalLines = Math.max(1, currentLine - 1);
+    return {
+      kind: "invalid_line_range",
+      totalLines,
+      error: `Requested line range ${effectiveStart}-${endLine ?? totalLines} is out of bounds for file with ${totalLines} lines.`,
+    };
+  }
+
+  const first = collectedLines[0]!;
+  const last = collectedLines[collectedLines.length - 1]!;
+  const rawCombined = Buffer.concat(
+    collectedLines.map((line) => line.buf),
+    collectedBytes,
+  );
+  const decoded = decodeUtf8Strict(rawCombined);
+  if (decoded === null) {
+    return {
+      kind: "binary",
+      error: "File is not valid UTF-8 text.",
+    };
+  }
+
+  const isWholeFile = startLine === undefined && endLine === undefined && !truncated;
+  const normalizedText = isWholeFile ? decoded : decoded.replace(/\r?\n$/u, "");
+  const finalContent = truncated
+    ? `${normalizedText}${READ_FILE_TRUNCATION_SUFFIX}`
+    : normalizedText;
+
+  return {
+    kind: "ok",
+    content: finalContent,
+    startLine: first.lineNum,
+    endLine: last.lineNum,
+    ...(reachedEof ? { totalLines: last.lineNum } : {}),
+    ...(reachedEof ? {} : { nextStartLine: last.lineNum + 1 }),
+    startByte: first.byteStart,
+    endByte: last.byteEnd,
+    totalBytes,
+    truncated,
+    reachedEof,
+  };
+}
+
+class VoiceFileReadIoError extends Schema.TaggedError<
+  VoiceFileReadIoError,
+  { readonly brand: unique symbol }
+>()("VoiceFileReadIoError", {
+  code: Schema.String,
+  message: Schema.String,
+}) {}
+
+function toVoiceFileReadIoError(error: unknown): VoiceFileReadIoError {
+  const code =
+    error !== null && typeof error === "object" && "code" in error
+      ? String((error as { readonly code?: unknown }).code)
+      : "";
+  const message = error instanceof Error ? error.message : String(error);
+  return new VoiceFileReadIoError({ code, message });
+}
+
+const readBoundedTextFile = (
+  resolvedPath: string,
+  options: {
+    readonly startLine?: number | undefined;
+    readonly endLine?: number | undefined;
+    readonly byteOffset?: number | undefined;
+    readonly maxBytes: number;
+  },
+): Effect.Effect<BoundedFileReadResult> =>
+  Effect.acquireUseRelease(
+    Effect.tryPromise({
+      try: () => NodeFS.promises.open(resolvedPath, "r"),
+      catch: toVoiceFileReadIoError,
+    }),
+    (fh) =>
+      Effect.tryPromise({
+        try: () => readBoundedTextFileHandle(fh, resolvedPath, options),
+        catch: toVoiceFileReadIoError,
+      }),
+    (fh) => Effect.promise(() => fh.close()).pipe(Effect.ignore),
+  ).pipe(
+    Effect.catch((error): Effect.Effect<BoundedFileReadResult> => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") {
+        return Effect.succeed({ kind: "not_found" });
+      }
+      if (error.code === "EISDIR") {
+        return Effect.succeed({
+          kind: "not_a_file",
+          error: `Path is a directory, not a regular file: ${resolvedPath}`,
+        });
+      }
+      return Effect.succeed({
+        kind: "read_failed",
+        error: `Could not read file ${resolvedPath}: ${error.message}`,
+      });
+    }),
+  );
 
 function selectCommandShell(
   command: string,
@@ -389,6 +852,7 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
     readonly sessionScopes: ReadonlyArray<AuthEnvironmentScope>;
     readonly initialKitText?: string | undefined;
     readonly workspaceRoot?: string | null | undefined;
+    readonly maxRuntimeMode?: RuntimeMode | undefined;
     readonly contextmd?: PromachosVoiceContextmdSession | undefined;
     readonly mcpBridge?: PromachosVoiceMcpBridge["Service"] | undefined;
     readonly shellTimeoutMs?: number | undefined;
@@ -405,9 +869,13 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
     const fileSystemOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
     const pathOpt = yield* Effect.serviceOption(Path.Path);
     const mcpBridgeOpt = yield* Effect.serviceOption(PromachosVoiceMcpBridge);
+    const serverSettingsOpt = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
     const home = yield* HostProcess.HomeDirectory;
     const platform = yield* HostProcess.Platform;
     const mcpBridge = input.mcpBridge ?? Option.getOrUndefined(mcpBridgeOpt);
+    const managedRuntimeCeiling =
+      input.maxRuntimeMode ??
+      Option.getOrUndefined(serverSettingsOpt)?.managedPolicy?.limits?.maxRuntimeMode;
     const { threadId, sessionScopes, call } = input;
     const args = call.args;
 
@@ -912,7 +1380,7 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
             response: { status: "refused", error: "path is required and must be non-empty." },
           };
         }
-        if (Option.isNone(fileSystemOpt) || Option.isNone(pathOpt)) {
+        if (Option.isNone(pathOpt)) {
           return {
             id: call.id,
             name: call.name,
@@ -921,7 +1389,6 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
             response: { status: "refused", error: "Filesystem service is unavailable." },
           };
         }
-        const fs = fileSystemOpt.value;
         const pathSvc = pathOpt.value;
         const baseDir = input.workspaceRoot ?? process.cwd();
         const expanded = expandHomePath(rawPath, home);
@@ -955,134 +1422,139 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
           advisoryText = pre.advisoryText;
         }
 
-        const statOpt = yield* fs.stat(resolvedPath).pipe(Effect.option);
-        if (Option.isNone(statOpt)) {
-          return {
-            id: call.id,
-            name: call.name,
-            status: "refused",
-            summary: "File not found or unreadable.",
-            response: {
-              status: "refused",
-              reason: "file_not_found",
-              path: resolvedPath,
-              error: `File not found or unreadable: ${resolvedPath}`,
-            },
-          };
-        }
-        if (statOpt.value.type !== "File") {
-          return {
-            id: call.id,
-            name: call.name,
-            status: "refused",
-            summary: "Path is not a regular file.",
-            response: {
-              status: "refused",
-              reason: "not_a_file",
-              path: resolvedPath,
-              error: `Path is not a regular file (${statOpt.value.type}): ${resolvedPath}`,
-            },
-          };
-        }
-
-        const rawBytesOpt = yield* fs.readFile(resolvedPath).pipe(Effect.option);
-        if (Option.isNone(rawBytesOpt)) {
-          return {
-            id: call.id,
-            name: call.name,
-            status: "refused",
-            summary: "Failed to read file.",
-            response: {
-              status: "refused",
-              reason: "read_failed",
-              path: resolvedPath,
-              error: `Could not read file: ${resolvedPath}`,
-            },
-          };
-        }
-        const rawBytes = rawBytesOpt.value;
-        if (hasBinaryNullByte(rawBytes)) {
-          return {
-            id: call.id,
-            name: call.name,
-            status: "refused",
-            summary: "Refused binary file.",
-            response: {
-              status: "refused",
-              reason: "binary_file",
-              path: resolvedPath,
-              error: "File appears to be binary and cannot be read as UTF-8 text.",
-            },
-          };
-        }
-
-        const decoded = decodeUtf8Strict(rawBytes);
-        if (decoded === null) {
-          return {
-            id: call.id,
-            name: call.name,
-            status: "refused",
-            summary: "Refused non-UTF-8 file.",
-            response: {
-              status: "refused",
-              reason: "binary_file",
-              path: resolvedPath,
-              error: "File is not valid UTF-8 text.",
-            },
-          };
-        }
-
         const startLine = optionalPositiveIntArg(args, "startLine");
         const endLine = optionalPositiveIntArg(args, "endLine");
-        const allLines = decoded.split(/\r?\n/u);
-        const totalLines = allLines.length;
-        const effectiveStart = startLine ?? 1;
-        const effectiveEnd = Math.min(totalLines, endLine ?? totalLines);
-        if (effectiveStart > totalLines || (endLine !== undefined && endLine < effectiveStart)) {
-          return {
-            id: call.id,
-            name: call.name,
-            status: "refused",
-            summary: "Invalid line range.",
-            response: {
+        const byteOffset = optionalNonNegativeIntArg(args, "byteOffset");
+        const readResult = yield* readBoundedTextFile(resolvedPath, {
+          startLine,
+          endLine,
+          byteOffset,
+          maxBytes: MAX_VOICE_READ_FILE_BYTES,
+        });
+
+        switch (readResult.kind) {
+          case "not_found":
+            return {
+              id: call.id,
+              name: call.name,
               status: "refused",
-              reason: "invalid_line_range",
-              path: resolvedPath,
-              totalLines,
-              error: `Requested line range ${effectiveStart}-${endLine ?? totalLines} is out of bounds for file with ${totalLines} lines.`,
-            },
-          };
+              summary: "File not found or unreadable.",
+              response: {
+                status: "refused",
+                reason: "file_not_found",
+                path: resolvedPath,
+                error: `File not found or unreadable: ${resolvedPath}`,
+              },
+            };
+          case "not_a_file":
+            return {
+              id: call.id,
+              name: call.name,
+              status: "refused",
+              summary: "Path is not a regular file.",
+              response: {
+                status: "refused",
+                reason: "not_a_file",
+                path: resolvedPath,
+                error: readResult.error,
+              },
+            };
+          case "binary":
+            return {
+              id: call.id,
+              name: call.name,
+              status: "refused",
+              summary: "Refused binary or non-UTF-8 file.",
+              response: {
+                status: "refused",
+                reason: "binary_file",
+                path: resolvedPath,
+                error: readResult.error,
+              },
+            };
+          case "read_failed":
+            return {
+              id: call.id,
+              name: call.name,
+              status: "refused",
+              summary: "Failed to read file.",
+              response: {
+                status: "refused",
+                reason: "read_failed",
+                path: resolvedPath,
+                error: readResult.error,
+              },
+            };
+          case "invalid_line_range":
+            return {
+              id: call.id,
+              name: call.name,
+              status: "refused",
+              summary: "Invalid line range.",
+              response: {
+                status: "refused",
+                reason: "invalid_line_range",
+                path: resolvedPath,
+                ...(readResult.totalLines > 0 ? { totalLines: readResult.totalLines } : {}),
+                error: readResult.error,
+              },
+            };
+          case "invalid_byte_offset":
+            return {
+              id: call.id,
+              name: call.name,
+              status: "refused",
+              summary: "Invalid byte offset.",
+              response: {
+                status: "refused",
+                reason: "invalid_byte_offset",
+                path: resolvedPath,
+                totalBytes: readResult.totalBytes,
+                error: readResult.error,
+              },
+            };
+          case "ok": {
+            if (input.contextmd !== undefined) {
+              yield* input.contextmd.recordFileReadRange({
+                resolvedPath,
+                startByte: readResult.startByte,
+                endByte: readResult.endByte,
+                totalBytes: readResult.totalBytes,
+              });
+            }
+            return {
+              id: call.id,
+              name: call.name,
+              status: "completed",
+              summary: readResult.truncated
+                ? `Read ${pathSvc.basename(resolvedPath)} (truncated to ${MAX_VOICE_READ_FILE_BYTES} bytes).`
+                : `Read ${pathSvc.basename(resolvedPath)}.`,
+              response: {
+                status: "ok",
+                path: resolvedPath,
+                content: readResult.content,
+                ...(readResult.startLine !== undefined ? { startLine: readResult.startLine } : {}),
+                ...(readResult.endLine !== undefined ? { endLine: readResult.endLine } : {}),
+                ...(readResult.totalLines !== undefined
+                  ? { totalLines: readResult.totalLines }
+                  : {}),
+                ...(readResult.nextStartLine !== undefined
+                  ? { nextStartLine: readResult.nextStartLine }
+                  : {}),
+                startByte: readResult.startByte,
+                endByte: readResult.endByte,
+                ...(readResult.nextByteOffset !== undefined
+                  ? { nextByteOffset: readResult.nextByteOffset }
+                  : {}),
+                totalBytes: readResult.totalBytes,
+                truncated: readResult.truncated,
+                ...(readResult.truncatedMidLine === true ? { truncatedMidLine: true } : {}),
+                reachedEof: readResult.reachedEof,
+                ...(advisoryText !== undefined ? { contextmd: advisoryText } : {}),
+              },
+            };
+          }
         }
-
-        const sliced =
-          startLine === undefined && endLine === undefined
-            ? decoded
-            : allLines.slice(effectiveStart - 1, effectiveEnd).join("\n");
-        const bounded = truncateUtf8Bytes(sliced, MAX_VOICE_READ_FILE_BYTES);
-        const readFullFile = startLine === undefined && endLine === undefined && !bounded.truncated;
-        if (readFullFile && input.contextmd !== undefined) {
-          yield* input.contextmd.recordFileRead(resolvedPath);
-        }
-
-        return {
-          id: call.id,
-          name: call.name,
-          status: "completed",
-          summary: bounded.truncated
-            ? `Read ${pathSvc.basename(resolvedPath)} (truncated to ${MAX_VOICE_READ_FILE_BYTES} bytes).`
-            : `Read ${pathSvc.basename(resolvedPath)}.`,
-          response: {
-            status: "ok",
-            path: resolvedPath,
-            content: bounded.text,
-            totalLines,
-            startLine: effectiveStart,
-            endLine: effectiveEnd,
-            totalBytes: rawBytes.byteLength,
-            truncated: bounded.truncated,
-            ...(advisoryText !== undefined ? { contextmd: advisoryText } : {}),
-          },
-        };
       }
 
       case "run_command": {
@@ -1121,6 +1593,21 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
               reason: "runtime_mode_restricted",
               runtimeMode: threadOpt.value.runtimeMode,
               message: `Direct shell execution via run_command requires a full-access thread, but this thread is in '${threadOpt.value.runtimeMode}' mode.`,
+            },
+          };
+        }
+        if (managedRuntimeCeiling !== undefined && managedRuntimeCeiling !== "full-access") {
+          return {
+            id: call.id,
+            name: call.name,
+            status: "refused",
+            summary: `run_command refused by managed runtime ceiling (${managedRuntimeCeiling}).`,
+            response: {
+              status: "refused",
+              reason: "runtime_mode_ceiling_exceeded",
+              runtimeMode: threadOpt.value.runtimeMode,
+              maxRuntimeMode: managedRuntimeCeiling,
+              message: `Direct shell execution via run_command requires full-access, but this server's managed policy caps runtime mode at '${managedRuntimeCeiling}'.`,
             },
           };
         }
@@ -1212,6 +1699,7 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
 
         const failed =
           result.timedOut ||
+          result.signal !== null ||
           (result.exitCode !== null && result.exitCode !== 0) ||
           EXIT_PRINTED_FAILURE.test(result.output);
         let failureContextmd: string | null = null;

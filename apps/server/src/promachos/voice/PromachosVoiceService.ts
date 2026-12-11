@@ -18,6 +18,7 @@ import {
   PromachosVoiceCallId,
   PromachosVoiceCallTranscript,
   PromachosVoiceClientFrame,
+  type PromachosVoiceConnectionState,
   type PromachosVoiceServerFrame,
   type PromachosVoiceTranscriptEntry,
   type ServerSettings as ServerSettingsContract,
@@ -81,7 +82,10 @@ import {
   PromachosVoiceConfig,
   type PromachosVoiceRuntimeConfig,
 } from "./PromachosVoiceConfig.ts";
-import { createPromachosVoiceContextmdSession } from "./PromachosVoiceContextmd.ts";
+import {
+  createPromachosVoiceContextmdSession,
+  type PromachosVoiceContextmdCueMatch,
+} from "./PromachosVoiceContextmd.ts";
 import { PromachosVoiceMcpBridge } from "./PromachosVoiceMcpBridge.ts";
 import { createNarrationState, formatThreadEventForNarration } from "./PromachosVoiceNarration.ts";
 import {
@@ -1206,6 +1210,69 @@ const make = Effect.gen(function* () {
           { readonly toolName: string; readonly fiber: Fiber.Fiber<void, never> }
         >();
         const cancelledToolIds = new Set<string>();
+        const pendingCueInjections: Array<PromachosVoiceContextmdCueMatch> = [];
+        const cueFlushSemaphore = yield* Semaphore.make(1);
+        let assistantSpeaking = false;
+        let reconnectingUpstream = false;
+        let deferredIdleAfterTools = false;
+        let currentPublishedState: PromachosVoiceConnectionState = "connecting";
+
+        const emitState = (state: PromachosVoiceConnectionState, detail?: string) => {
+          currentPublishedState = state;
+          return sendFrame({
+            type: "state",
+            state,
+            ...(detail === undefined ? {} : { detail }),
+          });
+        };
+
+        const flushPendingCueInjections = cueFlushSemaphore.withPermits(1)(
+          Effect.gen(function* () {
+            if (
+              callEnding ||
+              assistantSpeaking ||
+              reconnectingUpstream ||
+              pendingCueInjections.length === 0
+            ) {
+              return;
+            }
+            while (pendingCueInjections.length > 0) {
+              if (callEnding || assistantSpeaking || reconnectingUpstream) return;
+              const upstream = yield* getActiveUpstream;
+              if (upstream === null || retiringConnections.has(upstream.conn)) return;
+              const next = pendingCueInjections[0]!;
+              const formatted = yield* contextmdSession.formatUnservedCueItems(next.items);
+              if (formatted === null) {
+                pendingCueInjections.shift();
+                continue;
+              }
+              const sent = yield* upstream.conn
+                .sendClientContentTurns([{ role: "user", text: formatted.text }], {
+                  turnComplete: false,
+                })
+                .pipe(Effect.result);
+              if (sent._tag === "Failure") {
+                // Keep queued and unserved so a subsequent quiet point or reconnect delivers it.
+                return;
+              }
+              yield* contextmdSession.markEntriesServed(formatted.entries);
+              pendingCueInjections.shift();
+            }
+          }),
+        );
+
+        const maybeEmitDeferredIdle = Effect.gen(function* () {
+          if (
+            activeToolFibers.size === 0 &&
+            deferredIdleAfterTools &&
+            !callEnding &&
+            !assistantSpeaking &&
+            !reconnectingUpstream
+          ) {
+            deferredIdleAfterTools = false;
+            yield* emitState("listening");
+          }
+        });
 
         const computeCallAfterRunOrdinal = (): number => {
           let maxOrdinal = Math.max(initialAfterRunOrdinal, lastSpeechAfterRunOrdinal);
@@ -1428,6 +1495,7 @@ const make = Effect.gen(function* () {
               sessionScopes: binding.scopes,
               initialKitText: binding.kitText,
               workspaceRoot,
+              maxRuntimeMode: serverSettings.managedPolicy?.limits?.maxRuntimeMode,
               contextmd: contextmdSession,
               mcpBridge: Option.getOrUndefined(mcpBridgeOpt),
               shellTimeoutMs: voiceConfig.shellTimeoutMs,
@@ -1439,6 +1507,7 @@ const make = Effect.gen(function* () {
               Effect.provideService(SecureRandom.SecureRandom, random),
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               Effect.provideService(Path.Path, path),
+              Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
             );
             // Serialize send_message per thread so concurrent functionCalls in one batch cannot
             // both observe runs.length === 0 and duplicate the Promachos first-turn Prism kit.
@@ -1449,6 +1518,7 @@ const make = Effect.gen(function* () {
             if (cancelledToolIds.has(call.id)) {
               return;
             }
+            yield* flushPendingCueInjections;
             const upstream = yield* getActiveUpstream;
             if (upstream !== null) {
               yield* upstream.conn
@@ -1473,7 +1543,12 @@ const make = Effect.gen(function* () {
               Effect.ensuring(
                 Effect.sync(() => {
                   activeToolFibers.delete(call.id);
-                }),
+                }).pipe(
+                  Effect.flatMap(() =>
+                    cancelledToolIds.has(call.id) ? Effect.void : maybeEmitDeferredIdle,
+                  ),
+                  Effect.ignore,
+                ),
               ),
               Effect.ignore,
             ),
@@ -1487,7 +1562,9 @@ const make = Effect.gen(function* () {
           switch (event.type) {
             case "audio": {
               yield* touchActivity;
-              yield* sendFrame({ type: "state", state: "speaking" });
+              assistantSpeaking = true;
+              deferredIdleAfterTools = false;
+              yield* emitState("speaking");
               yield* sendBinary(event.pcm24k);
               return;
             }
@@ -1510,17 +1587,8 @@ const make = Effect.gen(function* () {
                       .pipe(
                         Effect.flatMap((match) => {
                           if (match === null || callEnding) return Effect.void;
-                          return getActiveUpstream.pipe(
-                            Effect.flatMap((upstream) =>
-                              upstream === null || callEnding
-                                ? Effect.void
-                                : upstream.conn
-                                    .sendClientContentTurns([{ role: "user", text: match.text }], {
-                                      turnComplete: false,
-                                    })
-                                    .pipe(Effect.ignore),
-                            ),
-                          );
+                          pendingCueInjections.push(match);
+                          return flushPendingCueInjections;
                         }),
                         Effect.ignore,
                       ),
@@ -1533,6 +1601,10 @@ const make = Effect.gen(function* () {
             case "output_transcription": {
               yield* touchActivity;
               if (event.text.length > 0) {
+                if (!event.finished) {
+                  assistantSpeaking = true;
+                  deferredIdleAfterTools = false;
+                }
                 // Flush any completed user input before assistant begins speaking.
                 if (speakerBuffers.user.text.trim().length > 0) {
                   yield* flushSpeakerBuffer("user");
@@ -1546,24 +1618,41 @@ const make = Effect.gen(function* () {
             }
             case "interrupted": {
               yield* touchActivity;
+              assistantSpeaking = false;
+              deferredIdleAfterTools = false;
               // Flush playback immediately on barge-in without interrupting any coding agent turn!
               yield* sendFrame({ type: "playback_flush", reason: "barge_in" });
               yield* flushSpeakerBuffer("assistant");
-              yield* sendFrame({ type: "state", state: "listening" });
+              yield* emitState("listening");
+              yield* flushPendingCueInjections;
               return;
             }
             case "turn_complete": {
               yield* touchActivity;
+              assistantSpeaking = false;
               yield* flushSpeakerBuffer("user");
               yield* flushSpeakerBuffer("assistant");
-              if (event.interactionStatus === "IN_PROGRESS" || activeToolFibers.size > 0) {
+              yield* flushPendingCueInjections;
+              if (event.interactionStatus === "IN_PROGRESS") {
+                deferredIdleAfterTools = false;
+                if (currentPublishedState === "listening") {
+                  yield* emitState("speaking", "thinking");
+                }
                 return;
               }
-              yield* sendFrame({ type: "state", state: "listening" });
+              if (activeToolFibers.size > 0) {
+                deferredIdleAfterTools = true;
+                return;
+              }
+              deferredIdleAfterTools = false;
+              yield* emitState("listening");
               return;
             }
             case "tool_call": {
               yield* touchActivity;
+              if (event.functionCalls.length > 0 && currentPublishedState === "listening") {
+                yield* emitState("speaking", "thinking");
+              }
               for (const call of event.functionCalls) {
                 if (cancelledToolIds.has(call.id)) continue;
                 const fiber = yield* Effect.forkIn(runToolCall(call), callScope);
@@ -1586,6 +1675,7 @@ const make = Effect.gen(function* () {
                   });
                 }
               }
+              yield* maybeEmitDeferredIdle;
               return;
             }
             case "session_resumption_update": {
@@ -1890,16 +1980,17 @@ const make = Effect.gen(function* () {
               }
               const handleForReconnect = resumptionHandle;
               const withoutHandle = handleForReconnect === null;
-              yield* sendFrame({
-                type: "state",
-                state: "reconnecting",
-                detail:
-                  params.reason === "go_away"
-                    ? withoutHandle
-                      ? "Reconnecting Gemini Live session without resumption handle"
-                      : "Refreshing Gemini Live session"
-                    : "Applying voice settings",
-              });
+              reconnectingUpstream = true;
+              assistantSpeaking = false;
+              deferredIdleAfterTools = false;
+              yield* emitState(
+                "reconnecting",
+                params.reason === "go_away"
+                  ? withoutHandle
+                    ? "Reconnecting Gemini Live session without resumption handle"
+                    : "Refreshing Gemini Live session"
+                  : "Applying voice settings",
+              );
               yield* sendFrame({ type: "playback_flush", reason: "reconnecting" });
 
               const attempt = yield* openAndAttachUpstream({
@@ -1907,23 +1998,28 @@ const make = Effect.gen(function* () {
                 language: params.nextLanguage,
                 handle: handleForReconnect,
                 carryCallEntries: withoutHandle,
-              }).pipe(Effect.result);
+              }).pipe(
+                Effect.result,
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    reconnectingUpstream = false;
+                  }),
+                ),
+              );
 
               if (attempt._tag === "Success") {
                 if (!attempt.success.attached) return false;
                 currentVoice = params.nextVoice;
                 currentLanguage = params.nextLanguage;
-                yield* sendFrame({
-                  type: "state",
-                  state: "listening",
-                  ...(withoutHandle
-                    ? {
-                        detail: attempt.success.contextRestored
-                          ? "Reconnected without session handle; restored spoken transcript context."
-                          : "Reconnected without session handle; some recent speech could not be replayed.",
-                      }
-                    : {}),
-                });
+                yield* emitState(
+                  "listening",
+                  withoutHandle
+                    ? attempt.success.contextRestored
+                      ? "Reconnected without session handle; restored spoken transcript context."
+                      : "Reconnected without session handle; some recent speech could not be replayed."
+                    : undefined,
+                );
+                yield* flushPendingCueInjections;
                 return true;
               }
 
@@ -1937,7 +2033,8 @@ const make = Effect.gen(function* () {
                     handle: resumptionHandle,
                   }).pipe(Effect.ignore);
                 }
-                yield* sendFrame({ type: "state", state: "listening" });
+                yield* emitState("listening");
+                yield* flushPendingCueInjections;
                 return false;
               }
 
@@ -2111,7 +2208,7 @@ const make = Effect.gen(function* () {
           );
 
         // 2. Connect upstream Gemini Live (racing revocation/endTrigger) before signaling ready.
-        yield* sendFrame({ type: "state", state: "connecting" });
+        yield* emitState("connecting");
         const initialOutcome = yield* Effect.raceFirst(
           openAndAttachUpstream({
             voice: currentVoice,
@@ -2158,7 +2255,7 @@ const make = Effect.gen(function* () {
           outputSampleRate: PROMACHOS_VOICE_OUTPUT_SAMPLE_RATE,
           startedAt,
         });
-        yield* sendFrame({ type: "state", state: "listening" });
+        yield* emitState("listening");
 
         // 3. Cursor-tracked thread event narration fiber.
         const initialTurnItems = yield* projections

@@ -42,6 +42,12 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /**
+   * Server-internal marker for an active in-process Promachos voice call bound to this thread.
+   * Never set from external headers; lets an idle unarchived voice-bound thread call
+   * thread-scoped MCP tools (such as web_search, web_read, and current-project schedule_task).
+   */
+  readonly voiceCall?: boolean;
 }
 
 export interface McpClientCaller {

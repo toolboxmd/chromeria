@@ -42,7 +42,25 @@ export interface PromachosVoiceContextmdPreToolResult {
   readonly advisoryText?: string | undefined;
 }
 
+export interface PromachosVoiceContextmdServedEntry {
+  readonly id: string;
+  readonly version: string;
+}
+
+export interface PromachosVoiceContextmdCueItem {
+  readonly id: string;
+  readonly version: string;
+  readonly text: string;
+}
+
 export interface PromachosVoiceContextmdCueMatch {
+  readonly items: ReadonlyArray<PromachosVoiceContextmdCueItem>;
+  readonly entryIds: ReadonlyArray<string>;
+  readonly text: string;
+}
+
+export interface PromachosVoiceContextmdFormattedCue {
+  readonly entries: ReadonlyArray<PromachosVoiceContextmdServedEntry>;
   readonly entryIds: ReadonlyArray<string>;
   readonly text: string;
 }
@@ -55,6 +73,12 @@ export interface PromachosVoiceContextmdSession {
     readonly resolvedReadPath?: string | undefined;
   }) => Effect.Effect<PromachosVoiceContextmdPreToolResult>;
   readonly recordFileRead: (resolvedPath: string) => Effect.Effect<void>;
+  readonly recordFileReadRange: (input: {
+    readonly resolvedPath: string;
+    readonly startByte: number;
+    readonly endByte: number;
+    readonly totalBytes: number;
+  }) => Effect.Effect<boolean>;
   readonly checkCommandFailure: (input: {
     readonly command: string;
     readonly cwd: string;
@@ -64,6 +88,12 @@ export interface PromachosVoiceContextmdSession {
     readonly entries: ReadonlyArray<PromachosVoiceTranscriptEntry>;
     readonly latestUserText: string;
   }) => Effect.Effect<PromachosVoiceContextmdCueMatch | null>;
+  readonly formatUnservedCueItems: (
+    items: ReadonlyArray<PromachosVoiceContextmdCueItem>,
+  ) => Effect.Effect<PromachosVoiceContextmdFormattedCue | null>;
+  readonly markEntriesServed: (
+    entries: ReadonlyArray<PromachosVoiceContextmdServedEntry>,
+  ) => Effect.Effect<void>;
 }
 
 function pointerForEntry(entry: Store.Entry): string {
@@ -107,7 +137,29 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
   const parseCache: Store.ParseCache = new Map();
   const servedEntries = new Map<string, string>();
   const readFiles = new Set<string>();
+  const readFileCoverage = new Map<
+    string,
+    { readonly totalBytes: number; readonly ranges: Array<readonly [number, number]> }
+  >();
   const cueClients = new Map<string, Cue.CueClient>();
+
+  const mergeByteInterval = (
+    existing: ReadonlyArray<readonly [number, number]>,
+    start: number,
+    end: number,
+  ): Array<readonly [number, number]> => {
+    const combined = [...existing, [start, end] as const].toSorted((a, b) => a[0] - b[0]);
+    const merged: Array<readonly [number, number]> = [];
+    for (const [s, e] of combined) {
+      const last = merged.at(-1);
+      if (last === undefined || s > last[1]) {
+        merged.push([s, e]);
+      } else if (e > last[1]) {
+        merged[merged.length - 1] = [last[0], e];
+      }
+    }
+    return merged;
+  };
 
   const canonicalizePath = (filePath: string) => {
     const resolved = path.resolve(expandHomePath(filePath, home));
@@ -283,6 +335,42 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
     readFiles.add(lexical);
     const real = yield* canonicalizePath(lexical);
     readFiles.add(real);
+    readFileCoverage.delete(real);
+  });
+
+  const recordFileReadRange: PromachosVoiceContextmdSession["recordFileReadRange"] = Effect.fn(
+    "PromachosVoiceContextmd.recordFileReadRange",
+  )(function* (input) {
+    const lexical = path.resolve(expandHomePath(input.resolvedPath, home));
+    const real = yield* canonicalizePath(lexical);
+    const totalBytes = Math.max(0, Math.floor(input.totalBytes));
+    const clampedStart = Math.max(0, Math.min(totalBytes, Math.floor(input.startByte)));
+    const clampedEnd = Math.max(clampedStart, Math.min(totalBytes, Math.floor(input.endByte)));
+
+    if (totalBytes === 0 || (clampedStart === 0 && clampedEnd >= totalBytes)) {
+      readFiles.add(lexical);
+      readFiles.add(real);
+      readFileCoverage.delete(real);
+      return true;
+    }
+
+    if (clampedEnd <= clampedStart) {
+      return readFiles.has(real) || readFiles.has(lexical);
+    }
+
+    const prev = readFileCoverage.get(real);
+    const baseRanges = prev !== undefined && prev.totalBytes === totalBytes ? prev.ranges : [];
+    const merged = mergeByteInterval(baseRanges, clampedStart, clampedEnd);
+    const complete = merged.length === 1 && merged[0]![0] === 0 && merged[0]![1] >= totalBytes;
+    if (complete) {
+      readFiles.add(lexical);
+      readFiles.add(real);
+      readFileCoverage.delete(real);
+      return true;
+    }
+
+    readFileCoverage.set(real, { totalBytes, ranges: merged });
+    return false;
   });
 
   const checkCommandFailure: PromachosVoiceContextmdSession["checkCommandFailure"] = Effect.fn(
@@ -391,8 +479,9 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
 
     if (hits.length === 0) return null;
 
-    const chosenTexts: string[] = [];
+    const chosenItems: Array<PromachosVoiceContextmdCueItem> = [];
     const chosenIds: string[] = [];
+    const chosenTexts: string[] = [];
     let totalBytes = 0;
 
     for (const { entry } of hits) {
@@ -401,23 +490,47 @@ export const createPromachosVoiceContextmdSession = Effect.fn(
       if (chosenTexts.length > 0 && totalBytes + entryBytes + 2 > MAX_CUE_INJECTION_BYTES) {
         break;
       }
-      servedEntries.set(entry.id, entry.version);
+      chosenItems.push({ id: entry.id, version: entry.version, text: candidate.text });
       chosenIds.push(entry.id);
       chosenTexts.push(candidate.text);
       totalBytes += entryBytes + 2;
     }
 
-    if (chosenTexts.length === 0) return null;
+    if (chosenItems.length === 0) return null;
     return {
+      items: chosenItems,
       entryIds: chosenIds,
       text: `[ContextMD]\n${CONTEXT_HEAD}\n\n${chosenTexts.join("\n\n")}`,
     };
   });
 
+  const formatUnservedCueItems: PromachosVoiceContextmdSession["formatUnservedCueItems"] = (
+    items,
+  ) =>
+    Effect.sync(() => {
+      const unseen = items.filter((item) => servedEntries.get(item.id) !== item.version);
+      if (unseen.length === 0) return null;
+      return {
+        entries: unseen.map((item) => ({ id: item.id, version: item.version })),
+        entryIds: unseen.map((item) => item.id),
+        text: `[ContextMD]\n${CONTEXT_HEAD}\n\n${unseen.map((item) => item.text).join("\n\n")}`,
+      };
+    });
+
+  const markEntriesServed: PromachosVoiceContextmdSession["markEntriesServed"] = (entries) =>
+    Effect.sync(() => {
+      for (const entry of entries) {
+        servedEntries.set(entry.id, entry.version);
+      }
+    });
+
   return {
     checkPreTool,
     recordFileRead,
+    recordFileReadRange,
     checkCommandFailure,
     scoreUserSpeech,
+    formatUnservedCueItems,
+    markEntriesServed,
   } satisfies PromachosVoiceContextmdSession;
 });
