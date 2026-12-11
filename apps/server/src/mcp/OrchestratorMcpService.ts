@@ -183,6 +183,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as ServerSettings from "../serverSettings.ts";
 import * as ScheduledTaskChecks from "../scheduledTaskChecks/ScheduledTaskChecks.ts";
 import {
+  applyRuntimeModeCeiling,
   callingRunIdForShell,
   clientModeCeiling,
   hasConflictingBackgroundSubagent,
@@ -1737,21 +1738,30 @@ const make = Effect.gen(function* () {
     if (scope.thread === undefined) {
       return {
         parent: undefined,
-        limits: intersectModes(
-          clientModeCeiling(scope.client),
-          scope.authority?.ceiling ?? scope.legacyPeerCeiling,
+        limits: applyRuntimeModeCeiling(
+          intersectModes(
+            clientModeCeiling(scope.client),
+            scope.authority?.ceiling ?? scope.legacyPeerCeiling,
+          ),
+          scope.runtimeModeCeiling,
         ),
       } as const;
     }
     const parent = yield* loadCallerRecords(scope.thread.threadId, fields);
-    if (scope.client !== undefined) {
+    if (
+      scope.client !== undefined &&
+      !(scope.thread?.voiceCall === true && scope.client.access === "read-only")
+    ) {
       const ceiling = clientModeCeiling(scope.client);
       yield* resolveRuntimeMode(ceiling.runtimeMode, parent.thread.runtimeMode);
       yield* resolveInteractionMode(ceiling.interactionMode, parent.thread.interactionMode);
     }
     return {
       parent,
-      limits: intersectModes(parent.thread, scope.authority?.ceiling ?? scope.legacyPeerCeiling),
+      limits: applyRuntimeModeCeiling(
+        intersectModes(parent.thread, scope.authority?.ceiling ?? scope.legacyPeerCeiling),
+        scope.runtimeModeCeiling,
+      ),
     } as const;
   });
 
@@ -1759,13 +1769,20 @@ const make = Effect.gen(function* () {
     scope: McpInvocationScope,
     thread: OrchestrationV2ThreadProjection["thread"],
   ) {
-    if (scope.client !== undefined) {
+    if (
+      scope.client !== undefined &&
+      !(scope.thread?.voiceCall === true && scope.client.access === "read-only")
+    ) {
       const ceiling = clientModeCeiling(scope.client);
       yield* resolveRuntimeMode(ceiling.runtimeMode, thread.runtimeMode);
       yield* resolveInteractionMode(ceiling.interactionMode, thread.interactionMode);
     }
     const ceiling = scope.authority?.ceiling ?? scope.legacyPeerCeiling;
-    return ceiling === undefined ? thread : { ...thread, ...intersectModes(thread, ceiling) };
+    const bounded =
+      ceiling === undefined ? thread : { ...thread, ...intersectModes(thread, ceiling) };
+    return scope.runtimeModeCeiling === undefined
+      ? bounded
+      : { ...bounded, ...applyRuntimeModeCeiling(bounded, scope.runtimeModeCeiling) };
   });
 
   const loadThreadCaller = Effect.fn("OrchestratorMcpService.loadThreadCaller")(function* (
@@ -1846,6 +1863,9 @@ const make = Effect.gen(function* () {
     scope: McpInvocationScope,
     parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
   ) => {
+    if (scope.thread?.voiceCall === true && parent.thread.archivedAt === null) {
+      return Effect.void;
+    }
     const notActive = failure(
       "parent_not_active",
       "The calling provider no longer owns an active thread run.",

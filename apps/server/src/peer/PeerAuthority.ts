@@ -1521,6 +1521,14 @@ const make = Effect.gen(function* () {
         const task = parent.subagents.find((task) => task.id === record.pair?.taskId);
         if (task === undefined || (!stoppedOrigin && isDelegatedTaskStopped(task)))
           return yield* denied("The originating delegated job was stopped or retired.");
+      } else if (record.originRunId === null && record.originClientId !== null) {
+        // Idle voice-bound thread forward: tied to both the unarchived thread and the live revocable session.
+        if (!stoppedOrigin) {
+          if (thread.archivedAt !== null) {
+            return yield* denied("The originating thread is archived.");
+          }
+          yield* requireClient(record.originClientId, record.readOnly);
+        }
       } else if (
         !stoppedOrigin &&
         (!record.readOnly || record.tool === "t3_attachment_inspect") &&
@@ -1750,6 +1758,11 @@ const make = Effect.gen(function* () {
       const task = parent.subagents.find((task) => task.id === record.pair?.taskId);
       if (task === undefined || isDelegatedTaskStopped(task))
         return yield* denied("The originating delegated job was stopped or retired.");
+    } else if (record.originRunId === null && record.originClientId !== null) {
+      if (thread.archivedAt !== null) {
+        return yield* denied("The originating thread is archived.");
+      }
+      yield* requireClient(record.originClientId, record.readOnly);
     }
     const current = {
       ...record.ceiling,
@@ -2159,7 +2172,11 @@ const make = Effect.gen(function* () {
         originClientId:
           scope.thread === undefined && scope.client !== undefined
             ? AuthSessionId.make(scope.client.sessionId)
-            : null,
+            : scope.thread?.voiceCall === true &&
+                origin?.activeRunId === null &&
+                scope.thread.voiceSessionId !== undefined
+              ? AuthSessionId.make(scope.thread.voiceSessionId)
+              : null,
         parentId: parent?.id ?? null,
         ceiling: parent ? intersect(ceiling, parent.ceiling) : ceiling,
         envelope,

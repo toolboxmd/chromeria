@@ -1300,19 +1300,35 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
         assert.deepEqual(setup.outputAudioTranscription, {});
         const genConfig = setup.generationConfig as Record<string, unknown>;
         assert.deepEqual(genConfig.responseModalities, ["AUDIO"]);
-        assert.deepEqual(genConfig.thinkingConfig, { thinkingLevel: "MINIMAL" });
+        assert.deepEqual(genConfig.thinkingConfig, { thinkingLevel: "MEDIUM" });
         assert.isUndefined((genConfig.thinkingConfig as Record<string, unknown>).thinkingBudget);
         const sysInst = setup.systemInstruction as { parts: Array<{ text: string }> };
         assert.include(sysInst.parts[0]!.text, "Call me Promachos.");
         assert.include(sysInst.parts[0]!.text, "Please check the release checklist for Friday.");
         assert.include(sysInst.parts[0]!.text, "approval_request");
         const toolDecls = (
-          setup.tools as Array<{ functionDeclarations: Array<{ name: string }> }>
+          setup.tools as Array<{
+            functionDeclarations: Array<{ name: string; behavior?: string }>;
+          }>
         )[0]!.functionDeclarations;
-        assert.deepEqual(
+        assert.includeMembers(
           toolDecls.map((d) => d.name),
-          ["send_message", "steer", "interrupt", "get_status", "answer_request"],
+          [
+            "send_message",
+            "steer",
+            "interrupt",
+            "get_status",
+            "answer_request",
+            "read_file",
+            "run_command",
+            "delegate_task",
+            "t3_tool_search",
+            "t3_tool_call",
+          ],
         );
+        for (const decl of toolDecls) {
+          assert.equal(decl.behavior, "NON_BLOCKING");
+        }
 
         yield* takeMatchingFrame(client.jsonFrames, (frame) => frame.type === "ready");
 
@@ -2898,7 +2914,7 @@ describe("Promachos Gemini Live voice engine (#1224)", () => {
           tools: [],
           resumptionHandle: null,
         }).setup as { generationConfig: Record<string, unknown> };
-        assert.deepEqual(payload4.generationConfig.thinkingConfig, { thinkingLevel: "MINIMAL" });
+        assert.deepEqual(payload4.generationConfig.thinkingConfig, { thinkingLevel: "MEDIUM" });
 
         for (const model38 of [
           "gemini-3.8-live",
