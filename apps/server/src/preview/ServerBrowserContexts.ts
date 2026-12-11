@@ -56,6 +56,18 @@ export const agentColorScheme = (localHour: number) =>
 
 const BADGE_STUB = `if (typeof WorkerNavigator === "function") for (const name of ["setAppBadge", "clearAppBadge"]) WorkerNavigator.prototype[name] = () => Promise.resolve();`;
 
+// No viewing client can answer a server tab's native authenticator prompt. A USB
+// virtual authenticator whose user verification always fails rejects WebAuthn with
+// NotAllowedError while keeping UVPAA false and leaving page-visible JS APIs native.
+const REJECTING_VIRTUAL_AUTHENTICATOR = {
+  protocol: "ctap2",
+  transport: "usb",
+  hasResidentKey: false,
+  hasUserVerification: true,
+  isUserVerified: false,
+  automaticPresenceSimulation: true,
+} as const;
+
 interface CdpSession {
   send(method: string, params?: object): Promise<unknown>;
   createChildSession(...args: ReadonlyArray<unknown>): CdpSession;
@@ -84,6 +96,7 @@ const prepareChildTargets = (client: Browser | BrowserContext, identity: ChromeI
       const session = createChildSession(...args);
       const send = session.send.bind(session);
       let identified = false;
+      let webauthnConfigured = false;
       const identify = () => void send("Network.setUserAgentOverride", identity).catch(constVoid);
       session.send = (method, params) => {
         // The launch flag gives these targets the user agent but clears its client hints.
@@ -92,6 +105,13 @@ const prepareChildTargets = (client: Browser | BrowserContext, identity: ChromeI
         if (!identified) {
           identified = true;
           identify();
+        }
+        if (!webauthnConfigured && method === "Page.enable") {
+          webauthnConfigured = true;
+          void send("WebAuthn.enable", { enableUI: false }).catch(constVoid);
+          void send("WebAuthn.addVirtualAuthenticator", {
+            options: REJECTING_VIRTUAL_AUTHENTICATOR,
+          }).catch(constVoid);
         }
         if (method === "Runtime.runIfWaitingForDebugger") {
           void send("Runtime.evaluate", { expression: BADGE_STUB }).catch(constVoid);
@@ -392,32 +412,6 @@ export class ServerBrowserContexts {
         return this.createContext(profileId, isolationKey);
       })
       .then(async (context) => {
-        try {
-          // No viewing client can answer a server tab's native authenticator prompt.
-          // A context init script reaches every navigation and child frame before site code.
-          await context.addInitScript(`(() => {
-            if (typeof CredentialsContainer !== "undefined") {
-              for (const method of ["get", "create"]) {
-                const original = CredentialsContainer.prototype[method];
-                CredentialsContainer.prototype[method] = function (...args) {
-                  if (args[0]?.publicKey !== undefined) {
-                    return Promise.reject(new DOMException(
-                      "Authenticators are unavailable in server browser tabs.", "NotAllowedError"
-                    ));
-                  }
-                  return Reflect.apply(original, this, args);
-                };
-              }
-            }
-            if (typeof PublicKeyCredential !== "undefined") {
-              PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = () => Promise.resolve(false);
-            }
-          })()`);
-        } catch (error) {
-          this.endingContexts.add(context);
-          await context.close().catch(constVoid);
-          throw error;
-        }
         context.on("close", () => {
           this.endingContexts.add(context);
           if (this.contexts.get(key) === pending) this.contexts.delete(key);

@@ -194,9 +194,16 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
             get, conditional, create, elapsed: performance.now() - start,
             uvpaa: await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(),
             unsupported: await result(navigator.credentials.create({})),
+            getToString: navigator.credentials.get.toString(),
+            createToString: navigator.credentials.create.toString(),
+            uvpaaToString: PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable.toString(),
+            fnToString: Function.prototype.toString.toString(),
           };
         })();
       </script>`;
+        await context.route(`${origin}/webauthn*`, (route) =>
+          route.fulfill({ contentType: "text/html", body: document }),
+        );
         await context.route("https://**.test/**", (route) =>
           route.fulfill({
             contentType: "text/html",
@@ -204,34 +211,46 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
           }),
         );
         const page = await context.newPage();
-        // An empty virtual environment reproduces an authenticator that never answers.
-        await (await context.newCDPSession(page)).send("WebAuthn.enable", { enableUI: false });
-        for (const path of ["first", "second"]) {
-          await page.goto(`https://main.example.test/${path}`);
-          await page.evaluate(`(() => {
-          for (const host of ["main.example", "child.other"]) {
-            const frame = document.createElement("iframe");
-            frame.allow = "publickey-credentials-get *; publickey-credentials-create *";
-            frame.src = "https://" + host + ".test/frame";
-            document.documentElement.append(frame);
+        const expectFrameResults = async (
+          frame: (typeof page)["mainFrame"] extends () => infer F ? F : never,
+        ) => {
+          await frame.waitForFunction("window.results !== undefined");
+          const seen = await frame.evaluate<{ elapsed: number }>("window.results");
+          expect(seen).toMatchObject({
+            get: "NotAllowedError",
+            conditional: "NotAllowedError",
+            create: "NotAllowedError",
+            uvpaa: false,
+            unsupported: "NotSupportedError",
+            getToString: "function get() { [native code] }",
+            createToString: "function create() { [native code] }",
+            uvpaaToString:
+              "function isUserVerifyingPlatformAuthenticatorAvailable() { [native code] }",
+            fnToString: "function toString() { [native code] }",
+          });
+          expect(seen.elapsed).toBeLessThan(2000);
+        };
+        // localhost has no TLS errors, so a missing virtual authenticator hangs instead of rejecting.
+        for (const url of [`${origin}/webauthn`, "https://main.example.test/second"]) {
+          await page.goto(url);
+          await expectFrameResults(page.mainFrame());
+          // Chromium allows one active WebAuthn request per tab, so verify child frames sequentially.
+          for (const frameUrl of [
+            "https://main.example.test/frame",
+            "https://child.other.test/frame",
+          ]) {
+            await page.evaluate(`new Promise((resolve, reject) => {
+              const frame = document.createElement("iframe");
+              frame.allow = "publickey-credentials-get *; publickey-credentials-create *";
+              frame.onload = () => resolve();
+              frame.onerror = () => reject(new Error("iframe failed to load: " + ${JSON.stringify(frameUrl)}));
+              frame.src = ${JSON.stringify(frameUrl)};
+              document.documentElement.append(frame);
+            })`);
+            const child = page.frames().find((frame) => frame.url() === frameUrl);
+            expect(child).toBeDefined();
+            await expectFrameResults(child!);
           }
-        })()`);
-          await page.waitForLoadState("load");
-          // Frame results are published by their first page script, before any interaction.
-          await Promise.all(
-            page.frames().map(async (frame) => {
-              await frame.waitForFunction("window.results !== undefined");
-              const seen = await frame.evaluate<{ elapsed: number }>("window.results");
-              expect(seen).toMatchObject({
-                get: "NotAllowedError",
-                conditional: "NotAllowedError",
-                create: "NotAllowedError",
-                uvpaa: false,
-                unsupported: "NotSupportedError",
-              });
-              expect(seen.elapsed).toBeLessThan(2000);
-            }),
-          );
           expect(page.frames()).toHaveLength(3);
           expect(
             await page.evaluate('navigator.credentials.get({password: true, mediation: "silent"})'),
