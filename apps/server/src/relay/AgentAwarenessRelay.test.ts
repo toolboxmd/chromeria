@@ -4091,7 +4091,7 @@ it.effect(
         ["running"],
       );
 
-      // 1. Valid live command with no firstObservedAt and valid ISO snapshot observedAt.
+      // 1. Valid live command with parent-stamped firstObservedAt and valid ISO snapshot observedAt.
       const taskEvent: OrchestrationV2DomainEvent = {
         id: EventId.make("event:metadata-fallback:task-1"),
         type: "subagent.updated",
@@ -4148,6 +4148,7 @@ it.effect(
                   revision: 1,
                   kind: "command",
                   responseType: "live",
+                  firstObservedAt: DateTime.formatIso(t1),
                 },
               ],
             },
@@ -4164,7 +4165,7 @@ it.effect(
         ["running", "waiting_for_approval"],
       );
 
-      // 2. Snapshot observedAt becomes 17 (numeric): falls back to task.updated_at (t1), keeping approval.
+      // 2. Snapshot observedAt becomes 17 (numeric): parent-stamped firstObservedAt (t1) keeps approval.
       yield* sql`
         UPDATE orchestration_v2_projection_subagents
         SET payload_json = json_set(payload_json, '$.remoteChild.snapshot.observedAt', 17)
@@ -4200,12 +4201,12 @@ it.effect(
         ["running", "waiting_for_approval"],
       );
 
-      // 4. Malformed optional request metadata (firstObservedAt, detail, route, revision) also falls back without dropping approval.
+      // 4. Malformed optional request metadata (firstObservedAt, detail, route, revision) falls back to valid snapshot.observedAt without dropping approval.
       yield* sql`
         UPDATE orchestration_v2_projection_subagents
         SET payload_json = json_set(
           payload_json,
-          '$.remoteChild.snapshot.observedAt', 'not-a-date',
+          '$.remoteChild.snapshot.observedAt', ${DateTime.formatIso(t1)},
           '$.remoteChild.snapshot.requests', json('[{"environmentId":"env:metadata-fallback","threadId":"thread:remote-metadata-fallback","requestId":"req:metadata-fallback","revision":null,"kind":"command","responseType":"live","detail":123,"route":"broken","firstObservedAt":17}]')
         )
         WHERE subagent_id = ${taskId}
@@ -4231,25 +4232,32 @@ it.effect(
     ),
 );
 
-describe("keeps stable Android alert id across restarts when remote timestamps are invalid", () => {
-  it.effect.each(["invalid-firstObservedAt", "invalid-observedAt"] as const)(
-    "falls back to immutable task.started_at instead of task.updated_at across restart (%s)",
-    (scenario) =>
+describe("does not invent timestamps for undated pre-upgrade remote requests", () => {
+  const androidAlertId = (state: RelayAgentActivityState | null | undefined) =>
+    state == null
+      ? null
+      : JSON.stringify([state.environmentId, state.threadId, state.phase, state.updatedAt]);
+
+  it.effect(
+    "skips alerting an undated pre-upgrade row while keeping thread shell visible, then stamps once on merge with stable Android alert id across restarts",
+    () =>
       Effect.gen(function* () {
         const store = yield* ProjectionStore.ProjectionStoreV2;
-        const sql = yield* SqlClient.SqlClient;
         const driver = ProviderDriverKind.make("codex");
         const providerInstanceId = ProviderInstanceId.make("codex");
         const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
         const t0 = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
-        const t1 = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
-        const t2 = DateTime.makeUnsafe("2026-09-04T12:04:00.000Z");
-        const parentRunId = RunId.make(`run:restart-alert-id:${scenario}:parent`);
-        const taskId = NodeId.make(`subagent:restart-alert-id:${scenario}:task`);
-        yield* TestClock.setTime(DateTime.toEpochMillis(t2) + 20 * 60_000);
+        const tMerge = DateTime.makeUnsafe("2026-09-04T12:04:00.000Z");
+        const tLater = DateTime.makeUnsafe("2026-09-04T12:07:00.000Z");
+        const parentRunId = RunId.make("run:undated-pre-upgrade:parent");
+        const taskId = NodeId.make("subagent:undated-pre-upgrade:task");
+        const remoteEnvId = EnvironmentId.make("env:undated-pre-upgrade");
+        const remoteThreadId = ThreadId.make("thread:remote-undated-pre-upgrade");
+        const remoteRequestId = RuntimeRequestId.make("req:undated-pre-upgrade");
+        yield* TestClock.setTime(DateTime.toEpochMillis(tMerge) + 20 * 60_000);
 
         yield* store.apply({
-          id: EventId.make(`event:restart-alert-id:${scenario}:create`),
+          id: EventId.make("event:undated-pre-upgrade:create"),
           type: "thread.created",
           threadId: THREAD_ID,
           occurredAt: t0,
@@ -4278,7 +4286,7 @@ describe("keeps stable Android alert id across restarts when remote timestamps a
           },
         });
         yield* store.apply({
-          id: EventId.make(`event:restart-alert-id:${scenario}:run`),
+          id: EventId.make("event:undated-pre-upgrade:run"),
           type: "run.created",
           threadId: THREAD_ID,
           runId: parentRunId,
@@ -4292,7 +4300,7 @@ describe("keeps stable Android alert id across restarts when remote timestamps a
             providerInstanceId,
             modelSelection,
             providerThreadId: null,
-            userMessageId: MessageId.make(`msg:restart-alert-id:${scenario}`),
+            userMessageId: MessageId.make("msg:undated-pre-upgrade"),
             rootNodeId: null,
             activeAttemptId: null,
             status: "completed",
@@ -4303,122 +4311,376 @@ describe("keeps stable Android alert id across restarts when remote timestamps a
             contextHandoffId: null,
           },
         });
+        const initialSnapshot: PeerTaskSnapshot = {
+          sequence: 1,
+          observedAt: "not-a-date",
+          title: "Remote worker",
+          workState: "result_available",
+          pendingChildren: 0,
+          queuedRuns: 0,
+          recoveryWaiting: false,
+          incomplete: false,
+          executionSettled: false,
+          pendingQuestions: 0,
+          requestCount: 1,
+          requests: [
+            {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              requestId: remoteRequestId,
+              revision: 1,
+              kind: "command",
+              responseType: "live",
+            },
+          ],
+        };
+        const baseTaskPayload = {
+          id: taskId,
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          parentNodeId: NodeId.make("node:undated-pre-upgrade:task"),
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote task",
+          title: "Remote worker",
+          model: null,
+          completionWake: "always" as const,
+          completionDelivery: { state: "delivered" as const, observedByRunId: null },
+          status: "completed" as const,
+          result: "Done",
+          startedAt: t0,
+          completedAt: t0,
+          updatedAt: t0,
+        };
         yield* store.apply({
-          id: EventId.make(`event:restart-alert-id:${scenario}:task`),
+          id: EventId.make("event:undated-pre-upgrade:task-1"),
           type: "subagent.updated",
           threadId: THREAD_ID,
           runId: parentRunId,
           nodeId: taskId,
           driver,
           providerInstanceId,
-          occurredAt: t1,
+          occurredAt: t0,
           payload: {
-            id: taskId,
-            threadId: THREAD_ID,
-            runId: parentRunId,
-            parentNodeId: NodeId.make(`node:restart-alert-id:${scenario}:task`),
-            origin: "app_owned",
-            createdBy: "agent",
-            driver,
-            providerInstanceId,
-            providerThreadId: null,
-            childThreadId: null,
-            nativeTaskRef: null,
-            prompt: "Remote task",
-            title: "Remote worker",
-            model: null,
-            completionWake: "always",
-            completionDelivery: { state: "delivered", observedByRunId: null },
-            status: "completed",
-            result: "Done",
-            startedAt: t0,
-            completedAt: t0,
-            updatedAt: t1,
+            ...baseTaskPayload,
             remoteChild: {
-              environmentId: EnvironmentId.make(`env:restart-alert-id:${scenario}`),
-              threadId: ThreadId.make(`thread:remote-restart-alert-id:${scenario}`),
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
               label: "Remote peer",
               availability: "current",
-              snapshot: {
-                sequence: 1,
-                observedAt: DateTime.formatIso(t1),
-                title: "Remote worker",
-                workState: "result_available",
-                pendingChildren: 0,
-                queuedRuns: 0,
-                recoveryWaiting: false,
-                incomplete: false,
-                executionSettled: false,
-                pendingQuestions: 0,
-                requestCount: 1,
-                requests: [
-                  {
-                    environmentId: EnvironmentId.make(`env:restart-alert-id:${scenario}`),
-                    threadId: ThreadId.make(`thread:remote-restart-alert-id:${scenario}`),
-                    requestId: RuntimeRequestId.make(`req:restart-alert-id:${scenario}`),
-                    revision: 1,
-                    kind: "command",
-                    responseType: "live",
-                  },
-                ],
-              },
+              snapshot: initialSnapshot,
             },
           },
         });
 
-        if (scenario === "invalid-firstObservedAt") {
-          yield* sql`
-            UPDATE orchestration_v2_projection_subagents
-            SET payload_json = json_set(
-              payload_json,
-              '$.remoteChild.snapshot.observedAt', 'not-a-date',
-              '$.remoteChild.snapshot.requests[0].firstObservedAt', 'not-a-date'
-            )
-            WHERE subagent_id = ${taskId}
-          `;
-        } else {
-          yield* sql`
-            UPDATE orchestration_v2_projection_subagents
-            SET payload_json = json_set(
-              payload_json,
-              '$.remoteChild.snapshot.observedAt', 'not-a-date'
-            )
-            WHERE subagent_id = ${taskId}
-          `;
-        }
-
-        const androidAlertId = (state: RelayAgentActivityState | null | undefined) =>
-          state == null
-            ? null
-            : JSON.stringify([state.environmentId, state.threadId, state.phase, state.updatedAt]);
-
-        const firstRun = yield* makeTestRelay({
+        // Pre-upgrade row with no firstObservedAt and snapshot.observedAt='not-a-date':
+        // thread shell still shows approval like main, while relay skips alerting (no invented 11:59).
+        assert.equal((yield* store.getThreadShell(THREAD_ID))?.remotePendingRequest, "approval");
+        const beforeMergeRun = yield* makeTestRelay({
           getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
         });
-        yield* firstRun.relay.start();
+        yield* beforeMergeRun.relay.start();
         yield* TestClock.adjust("1 second");
-        yield* firstRun.relay.drain;
-        const firstState = firstRun.publications[0]?.state;
-        assert.equal(firstState?.phase, "waiting_for_approval");
-        assert.equal(firstState?.updatedAt, DateTime.formatIso(t0));
+        yield* beforeMergeRun.relay.drain;
+        assert.deepEqual(beforeMergeRun.publications, []);
 
-        // Advance task.updated_at (simulating a stale-link or metadata update) and restart the relay.
-        yield* sql`
-          UPDATE orchestration_v2_projection_subagents
-          SET updated_at = ${DateTime.formatIso(t2)},
-              payload_json = json_set(payload_json, '$.updatedAt', ${DateTime.formatIso(t2)})
-          WHERE subagent_id = ${taskId}
-        `;
+        // Next revision at 12:04 merges against the undated previous snapshot and stamps 12:04 on the parent clock.
+        const mergedAt1204 = mergeRemoteSnapshotFirstObservedAt(
+          initialSnapshot,
+          {
+            ...initialSnapshot,
+            sequence: 2,
+            observedAt: "not-a-date",
+            requests: [{ ...initialSnapshot.requests[0]!, revision: 2 }],
+          },
+          DateTime.formatIso(tMerge),
+        );
+        yield* store.apply({
+          id: EventId.make("event:undated-pre-upgrade:task-2"),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: taskId,
+          driver,
+          providerInstanceId,
+          occurredAt: tMerge,
+          payload: {
+            ...baseTaskPayload,
+            updatedAt: tMerge,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              label: "Remote peer",
+              availability: "current",
+              snapshot: mergedAt1204,
+            },
+          },
+        });
+        const firstAlertRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* firstAlertRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* firstAlertRun.relay.drain;
+        const firstAlert = firstAlertRun.publications[0]?.state;
+        assert.equal(firstAlert?.phase, "waiting_for_approval");
+        assert.equal(firstAlert?.updatedAt, DateTime.formatIso(tMerge));
 
+        // Subsequent revision at 12:07 keeps the parent-stamped 12:04, so restart produces the same Android alert id.
+        const mergedAt1207 = mergeRemoteSnapshotFirstObservedAt(
+          mergedAt1204,
+          {
+            ...initialSnapshot,
+            sequence: 3,
+            observedAt: DateTime.formatIso(tLater),
+            requests: [{ ...initialSnapshot.requests[0]!, revision: 3 }],
+          },
+          DateTime.formatIso(tLater),
+        );
+        yield* store.apply({
+          id: EventId.make("event:undated-pre-upgrade:task-3"),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: taskId,
+          driver,
+          providerInstanceId,
+          occurredAt: tLater,
+          payload: {
+            ...baseTaskPayload,
+            updatedAt: tLater,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              label: "Remote peer",
+              availability: "current",
+              snapshot: mergedAt1207,
+            },
+          },
+        });
         const restartedRun = yield* makeTestRelay({
           getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
         });
         yield* restartedRun.relay.start();
         yield* TestClock.adjust("1 second");
         yield* restartedRun.relay.drain;
-        const restartedState = restartedRun.publications[0]?.state;
-        assert.equal(restartedState?.phase, "waiting_for_approval");
-        assert.equal(androidAlertId(restartedState), androidAlertId(firstState));
+        const restartedAlert = restartedRun.publications[0]?.state;
+        assert.equal(restartedAlert?.phase, "waiting_for_approval");
+        assert.equal(restartedAlert?.updatedAt, DateTime.formatIso(tMerge));
+        assert.equal(androidAlertId(restartedAlert), androidAlertId(firstAlert));
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "never publishes an expired task.started_at wait when an undated pre-upgrade task started days earlier, then alerts live on merge and stays stable across restart",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const taskStartedAug31 = DateTime.makeUnsafe("2026-08-31T12:00:00.000Z");
+        const observedSept4 = DateTime.makeUnsafe("2026-09-04T12:04:00.000Z");
+        const nowMs = DateTime.toEpochMillis(observedSept4) + 5 * 60_000;
+        const parentRunId = RunId.make("run:old-task-start:parent");
+        const taskId = NodeId.make("subagent:old-task-start:task");
+        const remoteEnvId = EnvironmentId.make("env:old-task-start");
+        const remoteThreadId = ThreadId.make("thread:remote-old-task-start");
+        const remoteRequestId = RuntimeRequestId.make("req:old-task-start");
+        yield* TestClock.setTime(nowMs);
+
+        yield* store.apply({
+          id: EventId.make("event:old-task-start:create"),
+          type: "thread.created",
+          threadId: THREAD_ID,
+          occurredAt: taskStartedAug31,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: THREAD_ID,
+            projectId: PROJECT_ID,
+            title: "Parent thread",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+            forkedFrom: null,
+            createdAt: taskStartedAug31,
+            updatedAt: taskStartedAug31,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:old-task-start:run"),
+          type: "run.created",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: taskStartedAug31,
+          payload: {
+            id: parentRunId,
+            threadId: THREAD_ID,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:old-task-start"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: taskStartedAug31,
+            startedAt: taskStartedAug31,
+            completedAt: taskStartedAug31,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        const undatedSnapshot: PeerTaskSnapshot = {
+          sequence: 1,
+          observedAt: "not-a-date",
+          title: "Remote worker",
+          workState: "result_available",
+          pendingChildren: 0,
+          queuedRuns: 0,
+          recoveryWaiting: false,
+          incomplete: false,
+          executionSettled: false,
+          pendingQuestions: 0,
+          requestCount: 1,
+          requests: [
+            {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              requestId: remoteRequestId,
+              revision: 1,
+              kind: "command",
+              responseType: "live",
+            },
+          ],
+        };
+        const baseTaskPayload = {
+          id: taskId,
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          parentNodeId: NodeId.make("node:old-task-start:task"),
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote task",
+          title: "Remote worker",
+          model: null,
+          completionWake: "always" as const,
+          completionDelivery: { state: "delivered" as const, observedByRunId: null },
+          status: "completed" as const,
+          result: "Done",
+          startedAt: taskStartedAug31,
+          completedAt: taskStartedAug31,
+          updatedAt: observedSept4,
+        };
+        yield* store.apply({
+          id: EventId.make("event:old-task-start:task-1"),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: taskId,
+          driver,
+          providerInstanceId,
+          occurredAt: observedSept4,
+          payload: {
+            ...baseTaskPayload,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              label: "Remote peer",
+              availability: "current",
+              snapshot: undatedSnapshot,
+            },
+          },
+        });
+
+        // Thread shell still surfaces the approval, while relay does NOT emit an expired Aug 31 publication.
+        assert.equal((yield* store.getThreadShell(THREAD_ID))?.remotePendingRequest, "approval");
+        const beforeMergeRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* beforeMergeRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* beforeMergeRun.relay.drain;
+        assert.deepEqual(beforeMergeRun.publications, []);
+
+        // Next merge on Sept 4 stamps firstObservedAt from the parent clock (Sept 4), so the alert is live (not expired under 24h TTL).
+        const mergedSept4 = mergeRemoteSnapshotFirstObservedAt(
+          undatedSnapshot,
+          { ...undatedSnapshot, sequence: 2, observedAt: "not-a-date" },
+          DateTime.formatIso(observedSept4),
+        );
+        yield* store.apply({
+          id: EventId.make("event:old-task-start:task-2"),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: taskId,
+          driver,
+          providerInstanceId,
+          occurredAt: observedSept4,
+          payload: {
+            ...baseTaskPayload,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              label: "Remote peer",
+              availability: "current",
+              snapshot: mergedSept4,
+            },
+          },
+        });
+        const afterMergeRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* afterMergeRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* afterMergeRun.relay.drain;
+        const firstAlert = afterMergeRun.publications[0]?.state;
+        assert.equal(firstAlert?.phase, "waiting_for_approval");
+        assert.equal(firstAlert?.updatedAt, DateTime.formatIso(observedSept4));
+        assert.isTrue(Date.parse(firstAlert!.updatedAt) + 24 * 60 * 60 * 1_000 > nowMs);
+
+        // Restart reproduces the exact same non-expired alert id.
+        const restartedRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartedRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartedRun.relay.drain;
+        const restartedAlert = restartedRun.publications[0]?.state;
+        assert.equal(restartedAlert?.phase, "waiting_for_approval");
+        assert.equal(androidAlertId(restartedAlert), androidAlertId(firstAlert));
+        assert.isTrue(Date.parse(restartedAlert!.updatedAt) + 24 * 60 * 60 * 1_000 > nowMs);
       }).pipe(
         Effect.provide(
           ProjectionStore.layer.pipe(

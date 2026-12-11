@@ -441,10 +441,13 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
   }
   const parentLocalWait = hasParentLocalWait(input.thread.value);
   const selectedChildWait = parentLocalWait ? null : selectPendingChildWait(input.activeChildWaits);
+  // Relay alerting uses only timestamped remote waits (already fed into activeChildWaits from
+  // remotePendingRequests); ignore shell-only remotePendingRequest so undated pre-upgrade rows
+  // stay visible in the thread shell without alerting under thread.updatedAt.
   const projected = projectThreadAwarenessV2({
     environmentId: input.environmentId,
     project: input.project.value,
-    thread: input.thread.value,
+    thread: { ...input.thread.value, remotePendingRequest: null },
     pendingSubagentRequest: selectedChildWait,
   });
   // Anchor a remote wait's timestamp to its own observation time rather than thread.updatedAt,
@@ -513,10 +516,17 @@ export function resolveAgentAwarenessRelayActiveThreadIds(input: {
     if (!project) {
       continue;
     }
+    const remotePendingRequests = thread.remotePendingRequests ?? [];
+    const remotePendingKind =
+      remotePendingRequests.length === 0
+        ? null
+        : remotePendingRequests.some((request) => request.waitsForInput !== true)
+          ? "approval"
+          : "user_input";
     const state = projectThreadAwarenessV2({
       environmentId: input.environmentId,
       project,
-      thread,
+      thread: { ...thread, remotePendingRequest: remotePendingKind },
     });
     if (
       state !== null &&
