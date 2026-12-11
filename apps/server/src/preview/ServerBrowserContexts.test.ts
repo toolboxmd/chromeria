@@ -267,6 +267,35 @@ describe("ServerBrowserContexts", () => {
     await pool.close();
   });
 
+  it("observes a Chrome exit when a clear overlaps the launch and close fails", async () => {
+    const human = makeContext();
+    const replacement = makeContext();
+    const started = Promise.withResolvers<void>();
+    const releaseLaunch = Promise.withResolvers<BrowserContext>();
+    launches.persistent.mockImplementationOnce(() => {
+      started.resolve();
+      return releaseLaunch.promise;
+    });
+    launches.persistent.mockResolvedValue(replacement as unknown as BrowserContext);
+    const onContextClose = vi.fn();
+    const pool = new ServerBrowserContexts({ ...options(), onContextClose });
+    const opening = pool.contextFor("work-team");
+    await started.promise;
+    human.close.mockRejectedValueOnce(new Error("close failed"));
+    const clearing = pool.clearProfile("work-team");
+    releaseLaunch.resolve(human as unknown as BrowserContext);
+    await expect(clearing).rejects.toThrow("close failed");
+    await expect(opening).resolves.toBe(human);
+    expect(launches.rm).not.toHaveBeenCalled();
+    const closeListener = human.on.mock.calls.find(([event]) => event === "close")?.[1];
+    expect(closeListener).toEqual(expect.any(Function));
+    closeListener?.();
+    expect(onContextClose).toHaveBeenCalledExactlyOnceWith(human);
+    await expect(pool.contextFor("work-team")).resolves.toBe(replacement);
+    expect(launches.persistent).toHaveBeenCalledTimes(2);
+    await pool.close();
+  });
+
   it("close waits for an in-flight profile clear to finish", async () => {
     vi.useFakeTimers();
     try {

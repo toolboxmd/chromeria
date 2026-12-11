@@ -580,17 +580,24 @@ export class ServerBrowserContexts {
     const pending = (clearing ?? Promise.resolve())
       .then(adoptLive, adoptLive)
       .then((restored) => {
-        if (restored) return restored;
+        if (restored) return { context: restored, adopted: true };
         if (this.closing) throw new Error("The preview browser is closed.");
-        return this.createContext(profileId, isolationKey);
+        return this.createContext(profileId, isolationKey).then((context) => ({
+          context,
+          adopted: false,
+        }));
       })
-      .then(async (context) => {
-        if (this.contexts.get(key) !== owned.promise) return context;
-        context.on("close", () => {
-          this.endingContexts.add(context);
-          if (this.contexts.get(key) === owned.promise) this.contexts.delete(key);
-          this.options.onContextClose?.(context);
-        });
+      .then(async ({ context, adopted }) => {
+        // A clear drops the cache while launch is in flight. The listener still has to
+        // land on a context we created, or a failed close puts it back unwatched.
+        if (!adopted) {
+          context.on("close", () => {
+            this.endingContexts.add(context);
+            if (this.contexts.get(key) === owned.promise) this.contexts.delete(key);
+            this.options.onContextClose?.(context);
+          });
+        }
+        if (adopted || this.contexts.get(key) !== owned.promise) return context;
         if (this.closing) {
           await context.close().catch(constVoid);
           throw new Error("The preview browser is closed.");
