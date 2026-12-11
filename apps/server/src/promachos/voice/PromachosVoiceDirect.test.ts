@@ -2087,17 +2087,22 @@ describe("Direct Promachos voice agent (#1272)", () => {
               Layer.mergeAll(configLayer, secretsLayer, dbLayer, envIdLayer, runtimeBase),
             ),
           );
+          let currentThreadShell: Omit<typeof idleThreadShell, "archivedAt"> & {
+            archivedAt: DateTime.Utc | null;
+          } = idleThreadShell;
           const threadMgmtLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: (id) =>
-              Effect.succeed(id === threadId ? (idleThreadShell as never) : null),
-            getThreadRecords: () => Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
+              Effect.succeed(id === threadId ? (currentThreadShell as never) : null),
+            getThreadRecords: () =>
+              Effect.succeed({ thread: currentThreadShell, runs: [] } as never),
             getProjectThreadRecords: () =>
-              Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
+              Effect.succeed({ thread: currentThreadShell, runs: [] } as never),
           });
           const projStoreLayer = Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getThreadShell: (id) =>
-              Effect.succeed(id === threadId ? (idleThreadShell as never) : null),
-            getThreadRecords: () => Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
+              Effect.succeed(id === threadId ? (currentThreadShell as never) : null),
+            getThreadRecords: () =>
+              Effect.succeed({ thread: currentThreadShell, runs: [] } as never),
           });
           const peerLinksLayer = Layer.mock(PeerLinks.PeerLinks)({
             disabled: undefined,
@@ -2356,6 +2361,47 @@ describe("Direct Promachos voice agent (#1272)", () => {
             assert.equal(workerWithRef.status, "completed", JSON.stringify(workerWithRef.response));
             const workerLaunch = remoteCalls.findLast((c) => c.tool === "t3_thread_launch");
             assert.deepEqual(workerLaunch?.arguments.purposeIntent, purposeIntent);
+
+            // 4b. Round 3 Finding #2: Archiving the bound voice thread mid-call refuses both delegate_task
+            //     and task_status locally without falling back to an unbound client scope or reaching the peer.
+            currentThreadShell = { ...idleThreadShell, archivedAt: now };
+            const peerCallsBeforeArchive = remoteCalls.length;
+            const archivedDelegate = yield* executePromachosVoiceToolCall({
+              threadId,
+              sessionId: issued.sessionId,
+              sessionScopes: issued.scopes,
+              mcpBridge: bridge,
+              call: {
+                id: "peer-archived-delegate",
+                name: "delegate_task",
+                args: {
+                  task: "Should not reach peer when archived",
+                  prismRole: "researcher",
+                  target: { environmentId: remoteEnvId, projectId: remoteProjId },
+                },
+              },
+            });
+            assert.equal(archivedDelegate.status, "refused");
+            assert.equal(archivedDelegate.response.reason, "thread_archived");
+            const archivedStatus = yield* executePromachosVoiceToolCall({
+              threadId,
+              sessionId: issued.sessionId,
+              sessionScopes: issued.scopes,
+              mcpBridge: bridge,
+              call: {
+                id: "peer-archived-status",
+                name: "task_status",
+                args: { taskId: "thread-remote-auth-1" },
+              },
+            });
+            assert.equal(archivedStatus.status, "refused");
+            assert.equal(archivedStatus.response.reason, "thread_archived");
+            assert.equal(
+              remoteCalls.length,
+              peerCallsBeforeArchive,
+              "Archived voice thread must not send any peer call",
+            );
+            currentThreadShell = idleThreadShell;
 
             // 5. Revoking the voice session immediately revokes PeerAuthority for subsequent remote calls!
             yield* sessions.revoke(issued.sessionId);
@@ -2732,6 +2778,17 @@ describe("Direct Promachos voice agent (#1272)", () => {
               "Check deployment runbook before deploying.",
             ].join("\n"),
           );
+          NodeFS.writeFileSync(
+            NodePath.join(workspace, "library", "cue-checkpoint-race.md"),
+            [
+              "---",
+              "id: cue-checkpoint-race",
+              "name: Checkpoint race rule",
+              "applies: When checking a checkpoint race",
+              "---",
+              "Checkpoint race rule must wait for IDLE.",
+            ].join("\n"),
+          );
 
           const servingConfigPath = NodePath.join(workspace, "serving.json");
           NodeFS.writeFileSync(
@@ -2743,6 +2800,9 @@ describe("Direct Promachos voice agent (#1272)", () => {
           const cue1Release = Promise.withResolvers<void>();
           const cue2Entered = yield* Deferred.make<void>();
           const cue2Release = Promise.withResolvers<void>();
+          const cue3Entered = yield* Deferred.make<void>();
+          const cue3Release = Promise.withResolvers<void>();
+          const cue3Returned = yield* Deferred.make<void>();
           let cueScoreCount = 0;
 
           const gatedCueTransport = (): Cue.Transport => async (_method, path, body) => {
@@ -2757,13 +2817,20 @@ describe("Direct Promachos voice agent (#1272)", () => {
               for (const entry of parsed.entries ?? []) {
                 scores[entry.id] = entry.id === "cue-calendar-buffered" ? 0.95 : 0.01;
               }
-            } else {
-              if (callNum === 2) {
-                Deferred.doneUnsafe(cue2Entered, Exit.void);
-                await cue2Release.promise;
-              }
+            } else if (callNum === 2) {
+              Deferred.doneUnsafe(cue2Entered, Exit.void);
+              await cue2Release.promise;
               for (const entry of parsed.entries ?? []) {
                 scores[entry.id] = entry.id === "cue-deploy-reconnect" ? 0.95 : 0.01;
+              }
+            } else {
+              if (callNum === 3) {
+                Deferred.doneUnsafe(cue3Entered, Exit.void);
+                await cue3Release.promise;
+                Deferred.doneUnsafe(cue3Returned, Exit.void);
+              }
+              for (const entry of parsed.entries ?? []) {
+                scores[entry.id] = entry.id === "cue-checkpoint-race" ? 0.95 : 0.01;
               }
             }
             return {
@@ -2827,7 +2894,29 @@ describe("Direct Promachos voice agent (#1272)", () => {
             { databaseLayer: layerDb, runEffectWorker: false },
           );
           const layerProjectStore = ProjectStore.layer.pipe(Layer.provide(layerDb));
-          const layerVoiceStore = PromachosVoiceStore.layer.pipe(Layer.provide(layerDb));
+          const checkpointPaused = yield* Deferred.make<void>();
+          const checkpointRelease = yield* Deferred.make<void>();
+          const layerVoiceStore = Layer.effect(
+            PromachosVoiceStore.PromachosVoiceStore,
+            Effect.gen(function* () {
+              const real = yield* PromachosVoiceStore.PromachosVoiceStore;
+              return {
+                ...real,
+                checkpointEntries: (input) =>
+                  Effect.gen(function* () {
+                    if (
+                      input.entries.some((entry) =>
+                        entry.text.includes("Checking pause checkpoint"),
+                      )
+                    ) {
+                      yield* Deferred.succeed(checkpointPaused, undefined);
+                      yield* Deferred.await(checkpointRelease);
+                    }
+                    return yield* real.checkpointEntries(input);
+                  }),
+              };
+            }),
+          ).pipe(Layer.provide(PromachosVoiceStore.layer.pipe(Layer.provide(layerDb))));
           const layerVoiceConfig = PromachosVoiceConfig.makeLayer({
             endpointUrl: fakeGemini.url,
             contextmdConfigPath: servingConfigPath,
@@ -3226,6 +3315,69 @@ describe("Direct Promachos voice agent (#1272)", () => {
           allowConn2Setup.resolve();
           const deliveredCue2 = yield* takeMatching(conn2.messages, (m) => "clientContent" in m);
           assert.include(JSON.stringify(deliveredCue2), "Check deployment runbook");
+          yield* takeMatching(
+            client.jsonFrames,
+            (f) => f.type === "state" && f.state === "listening",
+          );
+
+          // 7. Round 3 Finding #1: A delayed Cue match resolving while turn_complete(IN_PROGRESS)
+          //    is paused in its transcript checkpoint flush MUST stay buffered until turn_complete(IDLE).
+          yield* conn2.sendJson({
+            serverContent: {
+              inputTranscription: { text: "Trigger pause checkpoint race", finished: true },
+            },
+          });
+          yield* Deferred.await(cue3Entered);
+          yield* conn2.sendJson({
+            serverContent: {
+              outputTranscription: { text: "Checking pause checkpoint", finished: false },
+            },
+          });
+          yield* conn2.sendJson({
+            serverContent: { turnComplete: true, interactionStatus: "IN_PROGRESS" },
+          });
+          yield* Deferred.await(checkpointPaused);
+          // Release Cue while turn_complete(IN_PROGRESS) is paused inside flushSpeakerBuffer("assistant").
+          cue3Release.resolve();
+          yield* Deferred.await(cue3Returned);
+          // Drain microtasks and Effect fiber turns so the Cue scoring fiber runs flushPendingCueInjections while still paused.
+          yield* Effect.promise(() =>
+            Promise.resolve()
+              .then(() => Promise.resolve())
+              .then(() => Promise.resolve()),
+          );
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+          assert.isFalse(
+            conn2.received.some((m) => JSON.stringify(m).includes("Checkpoint race rule")),
+            "Cue must NOT send clientContent while turn_complete(IN_PROGRESS) awaits transcript checkpoint",
+          );
+          yield* Deferred.succeed(checkpointRelease, undefined);
+          yield* takeMatching(
+            client.jsonFrames,
+            (f) =>
+              f.type === "transcript" &&
+              f.final === true &&
+              typeof f.text === "string" &&
+              f.text.includes("Checking pause checkpoint"),
+          );
+          yield* takeMatching(
+            client.jsonFrames,
+            (f) => f.type === "state" && f.state === "speaking" && f.detail === "thinking",
+          );
+          assert.isFalse(
+            conn2.received.some((m) => JSON.stringify(m).includes("Checkpoint race rule")),
+            "Cue must remain buffered after turn_complete(IN_PROGRESS) finishes checkpointing",
+          );
+          // Once turn_complete(IDLE) completes, the buffered Cue flushes cleanly.
+          yield* conn2.sendJson({
+            serverContent: { turnComplete: true, interactionStatus: "IDLE" },
+          });
+          const deliveredCue3 = yield* takeMatching(
+            conn2.messages,
+            (m) => "clientContent" in m && JSON.stringify(m).includes("Checkpoint race rule"),
+          );
+          assert.include(JSON.stringify(deliveredCue3), "Checkpoint race rule");
           yield* takeMatching(
             client.jsonFrames,
             (f) => f.type === "state" && f.state === "listening",

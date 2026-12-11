@@ -1573,9 +1573,9 @@ const make = Effect.gen(function* () {
           if (callEnding) return;
           switch (event.type) {
             case "audio": {
-              yield* touchActivity;
               assistantSpeaking = true;
               deferredIdleAfterTools = false;
+              yield* touchActivity;
               yield* emitState("speaking");
               yield* sendBinary(event.pcm24k);
               return;
@@ -1641,18 +1641,24 @@ const make = Effect.gen(function* () {
               return;
             }
             case "turn_complete": {
-              yield* touchActivity;
-              assistantSpeaking = false;
-              yield* flushSpeakerBuffer("user");
-              yield* flushSpeakerBuffer("assistant");
-              if (event.interactionStatus === "IN_PROGRESS") {
+              const nextInteractionInProgress = event.interactionStatus === "IN_PROGRESS";
+              if (nextInteractionInProgress) {
+                // Set interactionInProgress before clearing assistantSpeaking and before any yield
+                // so delayed Cue fibers resolving during transcript checkpoint flushes stay buffered.
                 interactionInProgress = true;
                 deferredIdleAfterTools = false;
+                assistantSpeaking = false;
+              }
+              yield* touchActivity;
+              yield* flushSpeakerBuffer("user");
+              yield* flushSpeakerBuffer("assistant");
+              if (nextInteractionInProgress) {
                 if (currentPublishedState === "listening") {
                   yield* emitState("speaking", "thinking");
                 }
                 return;
               }
+              assistantSpeaking = false;
               interactionInProgress = false;
               if (activeToolFibers.size > 0) {
                 deferredIdleAfterTools = true;

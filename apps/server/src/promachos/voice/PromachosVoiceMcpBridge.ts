@@ -366,16 +366,13 @@ const make = Effect.gen(function* () {
       "linkedEnvironments",
     );
     const hasOperate = caller.sessionScopes.includes(AuthOrchestrationOperateScope);
-    const boundThread: McpInvocationContext.McpThreadCaller | undefined =
-      thread.archivedAt === null
-        ? {
-            threadId: thread.id,
-            providerSessionId: `promachos-voice:${caller.sessionId}`,
-            providerInstanceId: activeRunProviderInstanceId ?? thread.providerInstanceId,
-            voiceCall: true,
-            voiceSessionId: caller.sessionId,
-          }
-        : undefined;
+    const boundThread: McpInvocationContext.McpThreadCaller = {
+      threadId: thread.id,
+      providerSessionId: `promachos-voice:${caller.sessionId}`,
+      providerInstanceId: activeRunProviderInstanceId ?? thread.providerInstanceId,
+      voiceCall: true,
+      voiceSessionId: caller.sessionId,
+    };
 
     const rawScope: McpInvocationContext.McpInvocationScope = {
       environmentId,
@@ -383,23 +380,13 @@ const make = Effect.gen(function* () {
       issuedAt: nowMs,
       requestNamespace: `promachos-voice:${caller.threadId}`,
       thread: boundThread,
-      client: !hasOperate
-        ? {
+      client: hasOperate
+        ? undefined
+        : {
             sessionId: caller.sessionId,
             label: "Promachos Voice",
             access: "read-only",
-          }
-        : boundThread !== undefined
-          ? undefined
-          : {
-              sessionId: caller.sessionId,
-              label: "Promachos Voice",
-              access: thread.runtimeMode,
-              narrowedTo: {
-                runtimeMode: thread.runtimeMode,
-                interactionMode: thread.interactionMode,
-              },
-            },
+          },
       linkedEnvironments: linksDisabled === undefined,
     };
 
@@ -507,6 +494,17 @@ const make = Effect.gen(function* () {
       };
     }
     const thread = records.thread;
+    if (thread.archivedAt !== null) {
+      return {
+        status: "refused",
+        summary: "Thread is archived.",
+        response: {
+          status: "refused",
+          reason: "thread_archived",
+          error: "The bound voice thread is archived.",
+        },
+      };
+    }
     const activeRun = records.runs.findLast(
       (run) => run.status === "running" || run.status === "waiting" || run.status === "preparing",
     );
