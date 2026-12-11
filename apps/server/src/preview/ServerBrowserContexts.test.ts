@@ -17,17 +17,34 @@ vi.spyOn(chromium, "launch").mockImplementation(launches.launch);
 vi.spyOn(chromium, "launchPersistentContext").mockImplementation(launches.persistent);
 vi.mock("node:fs/promises", () => ({ mkdir: launches.mkdir, rm: launches.rm }));
 
-const makePage = () => {
+const makePage = (forget: () => void) => {
   const events = new NodeEvents.EventEmitter();
+  let closed = false;
   return {
     once: vi.fn((event: string, listener: () => void) => events.once(event, listener)),
-    close: vi.fn(async () => void events.emit("close")),
+    isClosed: () => closed,
+    close: vi.fn(async () => {
+      if (closed) return;
+      closed = true;
+      forget();
+      events.emit("close");
+    }),
   };
 };
 
 const makeContext = (product = "HeadlessChrome/154.0.8037.92") => {
   const events = new NodeEvents.EventEmitter();
-  const pages: ReturnType<typeof makePage>[] = [makePage()];
+  const pages: Array<ReturnType<typeof makePage>> = [];
+  const addPage = () => {
+    let page!: ReturnType<typeof makePage>;
+    page = makePage(() => {
+      const index = pages.indexOf(page);
+      if (index !== -1) pages.splice(index, 1);
+    });
+    pages.push(page);
+    return page;
+  };
+  addPage();
   let closed = false;
   return {
     opened: pages,
@@ -36,8 +53,8 @@ const makeContext = (product = "HeadlessChrome/154.0.8037.92") => {
     once: vi.fn((event: string, listener: () => void) => events.once(event, listener)),
     pages: vi.fn(() => [...pages]),
     newPage: vi.fn(async () => {
-      const page = makePage();
-      pages.push(page);
+      const page = addPage();
+      events.emit("page", page);
       return page;
     }),
     newCDPSession: vi.fn(async () => ({
@@ -128,6 +145,40 @@ describe("ServerBrowserContexts", () => {
       await pool.contextFor("default", "later");
       expect(launches.launch).toHaveBeenCalledTimes(2);
       expect(second.newContext).toHaveBeenCalledOnce();
+      await pool.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops a persistent profile's service workers after its last tab stays closed", async () => {
+    vi.useFakeTimers();
+    try {
+      const human = makeContext();
+      launches.persistent.mockResolvedValue(human as unknown as BrowserContext);
+      const pool = new ServerBrowserContexts({ ...options(), idleProfileTrimMs: 60_000 });
+      const context = await pool.contextFor("default");
+      const tab = await human.newPage();
+      const other = await human.newPage();
+      await tab.close();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(human.newCDPSession).toHaveBeenCalledTimes(1);
+
+      const detach = vi.fn(async () => {});
+      const send = vi.fn(async (method?: string) => {
+        if (method === "ServiceWorker.stopAllWorkers") throw new Error("worker stop failed");
+        return { product: "HeadlessChrome/154.0.8037.92" };
+      });
+      human.newCDPSession.mockResolvedValue({ send, detach });
+      await other.close();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(send.mock.calls.map(([method]) => method)).toEqual([
+        "ServiceWorker.enable",
+        "ServiceWorker.stopAllWorkers",
+      ]);
+      expect(detach).toHaveBeenCalledOnce();
+      expect(human.close).not.toHaveBeenCalled();
+      expect(await pool.contextFor("default")).toBe(context);
       await pool.close();
     } finally {
       vi.useRealTimers();

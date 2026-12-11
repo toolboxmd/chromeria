@@ -171,6 +171,11 @@ interface Options {
   readonly env?: NodeJS.ProcessEnv;
   /** Closes the shared browser once it has held no context for this long. */
   readonly idleBrowserMs?: number;
+  /**
+   * Stops a persistent profile's service workers this long after its last tab
+   * closes. The browser, its cookies and its reserved page stay up.
+   */
+  readonly idleProfileTrimMs?: number;
   readonly onContextClose?: (context: BrowserContext) => void;
 }
 
@@ -443,6 +448,8 @@ export class ServerBrowserContexts {
   private browser: Promise<Browser> | undefined;
   private closing: Promise<void> | undefined;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  /** At most one unref'd timer per persistent context. */
+  private readonly profileTrimTimers = new Map<BrowserContext, ReturnType<typeof setTimeout>>();
   private pendingSharedContexts = 0;
 
   constructor(options: Options) {
@@ -628,11 +635,64 @@ export class ServerBrowserContexts {
       }
       if (closed) throw new Error("The preview browser closed while it started.");
       prepareChildTargets(context, this.identity);
+      this.armProfileTrim(context);
       return context;
     } catch (error) {
       this.endingContexts.add(context);
       await context.close().catch(constVoid);
       throw error;
+    }
+  }
+
+  private armProfileTrim(context: BrowserContext) {
+    if (this.options.idleProfileTrimMs === undefined) return;
+    const arm = (page: Page) => {
+      page.once("close", () => {
+        this.scheduleProfileTrim(context);
+      });
+    };
+    context.on("page", arm);
+    for (const page of context.pages()) arm(page);
+  }
+
+  private scheduleProfileTrim(context: BrowserContext) {
+    const delay = this.options.idleProfileTrimMs;
+    if (delay === undefined || this.closing || this.endingContexts.has(context)) return;
+    this.clearProfileTrim(context);
+    const timer = setTimeout(() => {
+      if (this.profileTrimTimers.get(context) === timer) this.profileTrimTimers.delete(context);
+      void this.stopProfileWorkers(context);
+    }, delay);
+    timer.unref();
+    this.profileTrimTimers.set(context, timer);
+  }
+
+  private clearProfileTrim(context: BrowserContext) {
+    const timer = this.profileTrimTimers.get(context);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.profileTrimTimers.delete(context);
+  }
+
+  /** Playwright leaves these workers running. A failed stop still detaches. */
+  private async stopProfileWorkers(context: BrowserContext) {
+    const pending = this.reserved.get(context);
+    const page = pending ? await pending.catch(() => undefined) : undefined;
+    if (
+      !page ||
+      this.closing ||
+      this.endingContexts.has(context) ||
+      context.pages().some((open) => open !== page)
+    ) {
+      return;
+    }
+    const session = await context.newCDPSession(page).catch(() => undefined);
+    if (!session) return;
+    try {
+      await session.send("ServiceWorker.enable").catch(constVoid);
+      await session.send("ServiceWorker.stopAllWorkers").catch(constVoid);
+    } finally {
+      await session.detach().catch(constVoid);
     }
   }
 
@@ -721,6 +781,8 @@ export class ServerBrowserContexts {
 
   private async dispose() {
     clearTimeout(this.idleTimer);
+    for (const timer of this.profileTrimTimers.values()) clearTimeout(timer);
+    this.profileTrimTimers.clear();
     await Promise.allSettled([
       ...this.clearing.values(),
       ...[...this.contexts.values()].map(async (pending) => {

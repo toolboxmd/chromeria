@@ -74,6 +74,20 @@ beforeAll(async () => {
   server = NodeHttp.createServer((request, response) => {
     const path = request.url ?? "/";
     requests.push({ path, headers: request.headers });
+    if (path === "/sw.js") {
+      response.setHeader("Content-Type", "text/javascript");
+      response.end(
+        "self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting())); self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));",
+      );
+      return;
+    }
+    if (path === "/sw.html") {
+      response.setHeader("Content-Type", "text/html");
+      response.end(
+        "<!doctype html><script>window.ready = navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready);</script>",
+      );
+      return;
+    }
     const script = SCRIPTS[path];
     response.setHeader("Content-Type", script ? "text/javascript" : "text/html");
     response.end(
@@ -96,16 +110,21 @@ afterAll(async () => {
   await NodeFSP.rm(root, { recursive: true, force: true });
 });
 
-const makePool = (profilesDir: string) =>
+const makePool = (profilesDir: string, idleProfileTrimMs?: number) =>
   new ServerBrowserContexts({
     profilesDir,
     executable: async () => testChromium!,
     version: testChromiumVersion,
     host: testHost,
+    ...(idleProfileTrimMs === undefined ? {} : { idleProfileTrimMs }),
   });
 
-const withPool = async (name: string, run: (pool: ServerBrowserContexts) => Promise<void>) => {
-  const pool = makePool(NodePath.join(root, name));
+const withPool = async (
+  name: string,
+  run: (pool: ServerBrowserContexts) => Promise<void>,
+  idleProfileTrimMs?: number,
+) => {
+  const pool = makePool(NodePath.join(root, name), idleProfileTrimMs);
   try {
     await run(pool);
   } finally {
@@ -420,51 +439,91 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
   });
 
   it("keeps a profile's session alive while its tabs close, and recreates the reserved page", async () => {
-    await withPool("keep-alive", async (pool) => {
-      const context = await pool.contextFor("default");
-      const reserved = await pool.reservedPage(context);
-      const tab = await context.newPage();
-      await tab.goto(origin);
-      await tab.evaluate("document.cookie = 'session=kept; path=/'");
-      await tab.close();
-      expect(context.pages()).toEqual([reserved]);
-      expect(await pool.contextFor("default")).toBe(context);
-      expect(await sessionCookies(context)).toContain("session=kept");
+    // Production waits 60s. Zero makes this test wait on the worker stopping, not the clock.
+    await withPool(
+      "keep-alive",
+      async (pool) => {
+        const context = await pool.contextFor("default");
+        const reserved = await pool.reservedPage(context);
+        const tab = await context.newPage();
+        await tab.goto(`${origin}/sw.html`);
+        await tab.evaluate("document.cookie = 'session=kept; path=/'");
+        await tab.evaluate("window.ready");
+        const browser = context.browser();
+        if (!browser) throw new Error("The profile browser is missing.");
+        const cdp = await browser.newBrowserCDPSession();
+        const pageSession = await context.newCDPSession(reserved);
+        try {
+          await cdp.send("Target.setDiscoverTargets", { discover: true });
+          const { targetInfos } = await cdp.send("Target.getTargets");
+          const targetId = targetInfos.find(
+            (info) => info.type === "service_worker" && info.url.includes("/sw.js"),
+          )?.targetId;
+          if (!targetId) throw new Error("The service worker target never appeared.");
+          const stopped = new Promise<void>((resolve) => {
+            // Chrome 158 drops this target without Target.targetDestroyed. The stopped
+            // version event is the one that never arrives on main.
+            cdp.on("Target.targetDestroyed", (event) => {
+              if (event.targetId === targetId) resolve();
+            });
+            pageSession.on("ServiceWorker.workerVersionUpdated", (event) => {
+              const version = event.versions.find((item) => item.scriptURL.includes("/sw.js"));
+              if (version?.runningStatus === "stopped") resolve();
+            });
+          });
+          await pageSession.send("ServiceWorker.enable");
+          await tab.close();
+          await stopped;
+          const after = await cdp.send("Target.getTargets");
+          expect(
+            after.targetInfos.some(
+              (info) => info.type === "service_worker" && info.url.includes("/sw.js"),
+            ),
+          ).toBe(false);
+        } finally {
+          await pageSession.detach();
+          await cdp.detach();
+        }
+        expect(context.pages()).toEqual([reserved]);
+        expect(await pool.contextFor("default")).toBe(context);
+        expect(await sessionCookies(context)).toContain("session=kept");
 
-      const mirror = new ServerCookieMirror(pool);
-      const batch = (sequence: number, value: string) => ({
-        environmentId: EnvironmentId.make("synthetic-environment"),
-        sequence,
-        profile: { id: "default", name: "Default", kind: "persistent" as const },
-        mutations: [
-          {
-            type: "set" as const,
-            cookie: {
-              name: "mirrored",
-              value,
-              domain: "localhost",
-              path: "/",
-              secure: false,
-              httpOnly: false,
-              sameSite: "lax" as const,
+        const mirror = new ServerCookieMirror(pool);
+        const batch = (sequence: number, value: string) => ({
+          environmentId: EnvironmentId.make("synthetic-environment"),
+          sequence,
+          profile: { id: "default", name: "Default", kind: "persistent" as const },
+          mutations: [
+            {
+              type: "set" as const,
+              cookie: {
+                name: "mirrored",
+                value,
+                domain: "localhost",
+                path: "/",
+                secure: false,
+                httpOnly: false,
+                sameSite: "lax" as const,
+              },
             },
-          },
-        ],
-      });
-      await mirror.apply(batch(0, "first"));
-      // Closing the last page ends the session on Linux, which is why nothing but
-      // this test ever closes it; the profile itself must still work afterwards.
-      await reserved.close();
-      const replacement = await pool.reservedPage(context);
-      expect(replacement).not.toBe(reserved);
-      expect(replacement.isClosed()).toBe(false);
-      // The mirror's session went with the old page; it attaches to the new one.
-      await mirror.apply(batch(1, "second"));
-      expect(await sessionCookies(context)).toContain("mirrored=second");
-      const reopened = await context.newPage();
-      await reopened.goto(origin);
-      expect(await reopened.evaluate<string>("document.cookie")).toContain("mirrored=second");
-    });
+          ],
+        });
+        await mirror.apply(batch(0, "first"));
+        // Closing the last page ends the session on Linux, which is why nothing but
+        // this test ever closes it; the profile itself must still work afterwards.
+        await reserved.close();
+        const replacement = await pool.reservedPage(context);
+        expect(replacement).not.toBe(reserved);
+        expect(replacement.isClosed()).toBe(false);
+        // The mirror's session went with the old page; it attaches to the new one.
+        await mirror.apply(batch(1, "second"));
+        expect(await sessionCookies(context)).toContain("mirrored=second");
+        const reopened = await context.newPage();
+        await reopened.goto(origin);
+        expect(await reopened.evaluate<string>("document.cookie")).toContain("mirrored=second");
+      },
+      0,
+    );
   });
 
   it.skipIf(!testHeadlessShell)(
