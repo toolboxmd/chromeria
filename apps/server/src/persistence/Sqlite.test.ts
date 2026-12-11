@@ -102,6 +102,18 @@ const latestRecordedMigrationId = Effect.gen(function* () {
   return rows[0]?.id;
 });
 
+const hasForkSourceIndex = Effect.gen(function* () {
+  const { dbPath } = yield* ServerConfig.ServerConfig;
+  const rows = yield* Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    return yield* sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_master
+      WHERE type = 'index' AND name = 'fork_projection_threads_fork_source_idx'
+    `;
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+  return rows.length === 1;
+});
+
 const layerT3Home = ServerConfig.layerTest(process.cwd(), { prefix: "t3-sqlite-cli-" });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig", (it) => {
@@ -130,6 +142,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
       yield* ownT3Home();
 
       yield* Effect.void.pipe(Effect.provide(SqlitePersistence.layerCliConfig));
+      // Fork (promachos-mode): the CLI adds no fork index behind the owning server; the server does.
+      assert.isFalse(yield* hasForkSourceIndex);
+      yield* Effect.void.pipe(Effect.provide(SqlitePersistence.layerConfig));
+      assert.isTrue(yield* hasForkSourceIndex);
     }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
   );
 });

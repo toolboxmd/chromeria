@@ -1,3 +1,4 @@
+import { keepPromachosFailures } from "@t3tools/shared/promachosFailures";
 import { applyThreadPullRequestLinkUpdate } from "../threadPullRequests.ts";
 import {
   applyOrchestrationV2ThreadVisit,
@@ -349,18 +350,30 @@ export function applyOrchestrationV2ProjectionEvent(
     case "thread.model-selection-updated":
     case "thread.provider-switched":
     case "thread.guest-share-updated":
-      return { ...base, thread: event.payload };
+      return { ...base, thread: keepPromachosFailures(projection.thread, event.payload) };
     // Reordering and PR refreshes keep the orchestrator's activity time, as the server does.
     case "thread.active-reordered":
     case "thread.pull-request-synced":
     case "thread.issue-synced":
-      return { ...base, thread: event.payload, updatedAt: event.payload.updatedAt };
+      return {
+        ...base,
+        thread: keepPromachosFailures(projection.thread, event.payload),
+        updatedAt: event.payload.updatedAt,
+      };
     // Visited tracking, tags and tool overrides are not activity: skip the updatedAt bump.
     case "thread.visited":
     case "thread.tags-updated":
     case "thread.tool-overrides-updated":
     case "thread.marked-unread":
-      return { ...projection, thread: event.payload };
+      return { ...projection, thread: keepPromachosFailures(projection.thread, event.payload) };
+    // Fork (promachos-mode): the failure record stays on the server; the red lines are its result.
+    case "thread.pull-request-failures-recorded":
+      return projection;
+    case "thread.promachos-failure-lines-updated":
+      return {
+        ...projection,
+        thread: { ...projection.thread, promachosFailureLines: event.payload.lines },
+      };
     case "thread.visit-recorded":
       return {
         ...projection,

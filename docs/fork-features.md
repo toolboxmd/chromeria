@@ -1569,7 +1569,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
   "newFiles": [
     "apps/server/src/mcp/RunGroups.integration.test.ts",
     "apps/server/src/orchestration-v2/RunGroups.test.ts",
-    "apps/server/src/orchestration-v2/RunGroups.ts"
+    "apps/server/src/orchestration-v2/RunGroups.ts",
+    "packages/shared/src/runGroups.ts"
   ],
   "upstreamFiles": [],
   "sharedFiles": [
@@ -1812,11 +1813,24 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/promachos/PromachosLaunch.tests.ts",
     "apps/server/src/promachos/PromachosRpc.ts",
     "apps/server/src/promachos/statusLines.test.ts",
+    "apps/server/src/persistence/forkFailureLinesSchema.ts",
+    "apps/server/src/promachos/failureLines.integration.test.ts",
+    "apps/server/src/promachos/failureLines.ts",
+    "apps/server/src/promachos/pullRequestFailures.integration.test.ts",
+    "apps/server/src/promachos/pullRequestFailures.ts",
+    "apps/server/src/promachos/taskFailures.test.ts",
+    "apps/server/src/promachos/taskFailures.ts",
+    "apps/server/src/promachos/writeSequence.integration.test.ts",
+    "apps/server/src/promachos/writeSequence.test.ts",
+    "apps/server/src/promachos/writeSequence.ts",
     "apps/server/src/promachos/statusLines.ts",
     "apps/web/src/components/promachos/PromachosChat.browser.test.tsx",
     "apps/web/src/components/promachos/PromachosChat.tsx",
     "apps/web/src/components/promachos/PromachosChrome.tsx",
     "apps/web/src/components/promachos/PromachosDrafts.tsx",
+    "apps/web/src/components/promachos/PromachosLiveLine.tsx",
+    "apps/web/src/components/promachos/promachosLiveLine.browser.test.tsx",
+    "apps/web/src/components/promachos/promachosLiveLineDetails.browser.test.tsx",
     "apps/web/src/components/promachos/PromachosModeSwitch.tsx",
     "apps/web/src/components/promachos/PromachosNewHome.tsx",
     "apps/web/src/components/promachos/PromachosSearch.browser.test.tsx",
@@ -1841,6 +1855,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "docs/user/promachos-mode.md",
     "evals/mcp-tool-use/cases/promachos-status-lines.ndjson",
     "packages/client-runtime/src/promachos/*",
+    "packages/shared/src/promachosFailures.ts",
     "packages/contracts/src/promachosHome.ts"
   ],
   "upstreamFiles": [
@@ -1923,7 +1938,14 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/native/voiceTranscription.android.ts",
     "apps/mobile/src/native/voiceTranscription.android.test.ts",
     "apps/server/src/mcp/toolkits/message/handlers.ts",
-    "apps/server/src/mcp/toolkits/message/tools.ts"
+    "apps/server/src/mcp/toolkits/message/tools.ts",
+    "apps/server/src/relay/AgentAwarenessRelay.ts",
+    "packages/client-runtime/src/state/orchestrationV2Projection.ts",
+    "apps/server/src/orchestration-v2/ThreadForkService.ts",
+    "apps/server/src/orchestration-v2/ThreadForkService.test.ts",
+    "apps/server/src/orchestration-v2/WireProjection.ts",
+    "apps/server/src/orchestration-v2/http.ts",
+    "apps/server/src/persistence/Sqlite.test.ts"
   ],
   "sharedFiles": [
     "apps/mobile/src/features/threads/ThreadFeed.tsx",

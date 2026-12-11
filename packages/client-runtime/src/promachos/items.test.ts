@@ -189,8 +189,8 @@ describe("promachosTurnItemDisposition", () => {
     expect(promachosTurnItemDisposition(running)).toBe("hide");
   });
 
-  it("classifies handoff, fork, subagent, and notification items as notice", () => {
-    const noticeItems: ReadonlyArray<OrchestrationV2TurnItem> = [
+  it("classifies handoff and fork items as notice and hides task and wake rows", () => {
+    const quietItems: ReadonlyArray<OrchestrationV2TurnItem> = [
       {
         ...base,
         type: "subagent",
@@ -209,6 +209,11 @@ describe("promachosTurnItemDisposition", () => {
         outcome: "completed",
         summary: "Done",
       },
+    ];
+    for (const item of quietItems) {
+      expect(promachosTurnItemDisposition(item), item.type).toBe("hide");
+    }
+    const noticeItems: ReadonlyArray<OrchestrationV2TurnItem> = [
       {
         ...base,
         type: "handoff",
@@ -270,52 +275,57 @@ describe("promachosTurnItemDisposition", () => {
   });
 });
 
+describe("question wakes in Promachos mode", () => {
+  // A remote child's user_input with responseType "message" reaches the parent only as this wake.
+  const wake = (fields: object): OrchestrationV2TurnItem =>
+    ({
+      ...base,
+      type: "notification",
+      source: { kind: "delegated_task", taskIds: [NodeId.make("task-1")] },
+      outcome: "updated",
+      summary: "Remote delegated task has a question",
+      ...fields,
+    }) as OrchestrationV2TurnItem;
+
+  it("keeps a question or approval wake visible, also from before `request` existed, and hides other wakes", () => {
+    const question = wake({ request: "question" });
+    expect(promachosTurnItemDisposition(question)).toBe("notice");
+    expect(promachosNoticeForTurnItem(question)).toEqual({
+      label: "Remote delegated task has a question",
+      tone: "warning",
+      target: { subagentId: NodeId.make("task-1") },
+    });
+    expect(promachosTurnItemDisposition(wake({}))).toBe("notice");
+    expect(
+      promachosTurnItemDisposition(wake({ summary: 'Delegated task "Fix CI" has a question' })),
+    ).toBe("notice");
+    expect(promachosTurnItemDisposition(wake({ summary: "Delegated task progress" }))).toBe("hide");
+    // A title may hold U+2028, and the summary only counts on a task's own question wake.
+    expect(
+      promachosTurnItemDisposition(
+        wake({ summary: 'Delegated task "Fix\u2028CI" has a question' }),
+      ),
+    ).toBe("notice");
+    expect(
+      promachosTurnItemDisposition(
+        wake({ source: { kind: "monitor" }, summary: "Remote delegated task has a question" }),
+      ),
+    ).toBe("hide");
+    expect(
+      promachosTurnItemDisposition(wake({ outcome: "failed", summary: "Delegated task failed" })),
+    ).toBe("hide");
+  });
+});
+
 describe("promachosNoticeForTurnItem", () => {
-  it("strips noisy delegated-task quotes and maps outcomes to semantic tones and targets", () => {
+  it("strips noisy delegated-task quotes and resolves a task target to its child thread", () => {
     expect(cleanPromachosNoticeLabel('Delegated task "Fix Promachos spacing" completed')).toBe(
       "Fix Promachos spacing · completed",
     );
     expect(cleanPromachosNoticeLabel("Subagent: Drafter: run checks")).toBe("Drafter: run checks");
 
-    const completed = promachosNoticeForTurnItem({
-      ...base,
-      type: "notification",
-      source: {
-        kind: "delegated_task",
-        taskIds: [NodeId.make("task-1")],
-        childThreadId: ThreadId.make("child-1"),
-      },
-      outcome: "completed",
-      summary: 'Delegated task "Fix Promachos spacing" completed',
-    });
-    expect(completed).toEqual({
-      label: "Fix Promachos spacing · completed",
-      tone: "completed",
-      target: {
-        threadId: ThreadId.make("child-1"),
-        subagentId: NodeId.make("task-1"),
-        taskIds: [NodeId.make("task-1")],
-      },
-    });
-
-    const failed = promachosNoticeForTurnItem({
-      ...base,
-      type: "notification",
-      source: { kind: "delegated_task", taskIds: [NodeId.make("task-2")] },
-      outcome: "failed",
-      summary: 'Delegated task "Run tests" failed',
-    });
-    expect(failed).toEqual({
-      label: "Run tests · failed",
-      tone: "failed",
-      target: {
-        subagentId: NodeId.make("task-2"),
-        taskIds: [NodeId.make("task-2")],
-      },
-    });
-
     expect(
-      resolvePromachosNoticeTarget(failed?.target, [
+      resolvePromachosNoticeTarget({ subagentId: NodeId.make("task-2") }, [
         {
           id: NodeId.make("task-2"),
           childThreadId: ThreadId.make("resolved-child"),
@@ -325,25 +335,11 @@ describe("promachosNoticeForTurnItem", () => {
     ).toEqual({ threadId: ThreadId.make("resolved-child"), environmentId: null });
   });
 
-  it("keeps multi-task Run group completion notices non-clickable regardless of subagent order", () => {
+  it("keeps multi-task targets non-clickable regardless of subagent order", () => {
     const taskA = NodeId.make("task-a");
     const taskB = NodeId.make("task-b");
     const subA = { id: taskA, childThreadId: ThreadId.make("child-a"), remoteChild: undefined };
     const subB = { id: taskB, childThreadId: ThreadId.make("child-b"), remoteChild: undefined };
-
-    const aggregate = promachosNoticeForTurnItem({
-      ...base,
-      type: "notification",
-      source: {
-        kind: "delegated_task",
-        taskIds: [taskA, taskB],
-        childThreadId: ThreadId.make("child-a"),
-      },
-      outcome: "completed",
-      summary: "Run group completed",
-    });
-    expect(aggregate).toEqual({ label: "Run group completed", tone: "completed" });
-    expect(aggregate?.target).toBeUndefined();
 
     // Defensive check on resolvePromachosNoticeTarget with multi-task targets in either order.
     const multiTarget = { taskIds: [taskA, taskB] };
@@ -393,44 +389,27 @@ describe("promachosNoticeForTurnItem", () => {
     });
   });
 
-  it("preserves remoteChild on subagent notices and detects tone/target changes in isPromachosNoticeEqual", () => {
+  it("detects alert, tone and remoteChild changes in isPromachosNoticeEqual", () => {
     const remoteChild = {
       environmentId: "env-remote" as never,
       threadId: ThreadId.make("remote-child-1"),
       label: "bestia",
       availability: "current" as const,
     };
-    const running = promachosNoticeForTurnItem({
-      ...base,
-      status: "running",
-      type: "subagent",
-      title: "Remote Drafter",
-      subagentId: NodeId.make("sub-remote"),
-      origin: "app_owned",
-      driver: ProviderDriverKind.make("claudeAgent"),
-      providerInstanceId: ProviderInstanceId.make("provider-1"),
-      childThreadId: null,
-      remoteChild,
-      prompt: "Run checks",
-      result: null,
-    });
-    const completed = promachosNoticeForTurnItem({
-      ...base,
-      status: "completed",
-      type: "subagent",
-      title: "Remote Drafter",
-      subagentId: NodeId.make("sub-remote"),
-      origin: "app_owned",
-      driver: ProviderDriverKind.make("claudeAgent"),
-      providerInstanceId: ProviderInstanceId.make("provider-1"),
-      childThreadId: null,
-      remoteChild,
-      prompt: "Run checks",
-      result: null,
-    });
-    expect(running?.target?.remoteChild).toEqual(remoteChild);
-    expect(isPromachosNoticeEqual(running ?? undefined, completed ?? undefined)).toBe(false);
-    expect(isPromachosNoticeEqual(completed ?? undefined, { ...completed! })).toBe(true);
+    const notice = {
+      label: "Remote Drafter failed",
+      tone: "failed" as const,
+      target: { subagentId: NodeId.make("sub-remote"), remoteChild },
+    };
+    expect(isPromachosNoticeEqual(notice, { ...notice, target: { ...notice.target } })).toBe(true);
+    expect(isPromachosNoticeEqual(notice, { ...notice, alert: true })).toBe(false);
+    expect(isPromachosNoticeEqual(notice, { ...notice, tone: "completed" })).toBe(false);
+    expect(
+      isPromachosNoticeEqual(notice, {
+        ...notice,
+        target: { ...notice.target, remoteChild: { ...remoteChild, label: "rocky" } },
+      }),
+    ).toBe(false);
   });
 
   it("classifies system_notice with voiceCallReceipt as a clickable notice formatted as <title> · MM:SS", () => {

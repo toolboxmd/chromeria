@@ -655,6 +655,62 @@ export const ThreadGroup = Schema.Struct({
 });
 export type ThreadGroup = typeof ThreadGroup.Type;
 
+/**
+ * Fork (promachos-mode): one pull request a watch wake reported failing, recorded append-only on
+ * the thread when the wake is first written. Later pruning, restamping, promotion or cancelling of
+ * the wake never touches it.
+ */
+export const OrchestrationV2PullRequestFailure = Schema.Struct({
+  /** The wake message that reported it. */
+  wakeId: TrimmedNonEmptyString,
+  host: TrimmedNonEmptyString,
+  repository: TrimmedNonEmptyString,
+  number: PositiveInt,
+  summary: Schema.String,
+  failedAt: IsoDateTime,
+  /** The store-wide sequence of the event that recorded it. */
+  sequence: Schema.optional(NonNegativeInt),
+});
+export type OrchestrationV2PullRequestFailure = typeof OrchestrationV2PullRequestFailure.Type;
+
+/**
+ * Fork (promachos-mode): the pull requests a watch wake reported failing, written with every write
+ * of the wake. The only write to a thread's `pullRequestFailures`, which keeps one entry per wake
+ * and pull request at its earliest sequence; other thread events keep it.
+ */
+export const OrchestrationV2PullRequestFailuresRecorded = Schema.Struct({
+  added: Schema.Array(OrchestrationV2PullRequestFailure),
+});
+export type OrchestrationV2PullRequestFailuresRecorded =
+  typeof OrchestrationV2PullRequestFailuresRecorded.Type;
+
+/**
+ * Fork (promachos-mode): one red line, a failure no status line has reported yet. The server
+ * derives these from the whole thread, so a client that loaded only recent history still shows
+ * every one.
+ */
+export const OrchestrationV2PromachosFailureLine = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  kind: Schema.Literals(["task", "pull_request", "command"]),
+  failedAt: IsoDateTime,
+  title: Schema.String,
+  /** The job its "+N more" fold groups it under. */
+  job: Schema.String,
+  task: Schema.optional(
+    Schema.Struct({
+      subagentId: NodeId,
+      childThreadId: Schema.NullOr(ThreadId),
+      remoteChild: Schema.optional(
+        Schema.suspend(
+          (): Schema.Codec<OrchestrationV2RemoteTaskChild, OrchestrationV2RemoteTaskChildEncoded> =>
+            OrchestrationV2RemoteTaskChild,
+        ),
+      ),
+    }),
+  ),
+});
+export type OrchestrationV2PromachosFailureLine = typeof OrchestrationV2PromachosFailureLine.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
   purposeSelection: Schema.optional(PurposeSelection),
   purposeDeliveries: Schema.optional(Schema.Array(ExecutionPurposeDelivery)),
@@ -676,6 +732,10 @@ export const OrchestrationV2AppThread = Schema.Struct({
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
+  /** Fork (promachos-mode): pull request failures, for red failure lines. */
+  pullRequestFailures: Schema.optional(Schema.Array(OrchestrationV2PullRequestFailure)),
+  /** Fork (promachos-mode): the red lines, derived on the server; only their own event sets them. */
+  promachosFailureLines: Schema.optional(Schema.Array(OrchestrationV2PromachosFailureLine)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   /** Issues linked to this thread; optional so pre-linking servers still decode. */
   issues: Schema.optional(Schema.Array(ThreadIssueLink)),
@@ -1358,6 +1418,7 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
   stopCount: Schema.optional(NonNegativeInt),
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
+type OrchestrationV2RemoteTaskChildEncoded = typeof OrchestrationV2RemoteTaskChild.Encoded;
 
 /**
  * Wire-only, for clients that opted in with `acceptDedupedBodies` or `dedupeBodies=1`: the field
@@ -1367,6 +1428,19 @@ export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChi
  */
 const DedupedBodyMarker = Schema.optionalKey(Schema.Literal(true));
 
+/**
+ * Fork (promachos-mode): one failed run of a task, its first result or a follow-up. It names its
+ * Run group itself, so a fork that shows only the task's row still knows the group.
+ */
+export const OrchestrationV2SubagentFailure = Schema.Struct({
+  runId: RunId,
+  completedAt: IsoDateTime,
+  runGroupId: Schema.optional(NodeId),
+  /** The store-wide sequence of the event that recorded it. */
+  sequence: Schema.optional(NonNegativeInt),
+});
+export type OrchestrationV2SubagentFailure = typeof OrchestrationV2SubagentFailure.Type;
+
 export const OrchestrationV2Subagent = Schema.Struct({
   nativeSegments: Schema.optional(Schema.Array(NativeExecutionSegment)),
   purpose: Schema.optional(ExecutionPurpose),
@@ -1375,6 +1449,11 @@ export const OrchestrationV2Subagent = Schema.Struct({
   completionSource: Schema.optional(Schema.Struct({ runId: RunId, purpose: ExecutionPurpose })),
   /** Fork: the latest follow-up run's own result; `result` stays the task's first one. */
   followUpResult: Schema.optional(Schema.String),
+  /**
+   * Fork (promachos-mode): every failed run, appended. `status` and `completedAt` stay the
+   * first result's, so a follow-up's failure is only visible here.
+   */
+  failures: Schema.optional(Schema.Array(OrchestrationV2SubagentFailure)),
   id: NodeId,
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
@@ -1910,6 +1989,8 @@ export type OrchestrationV2NotificationSource = typeof OrchestrationV2Notificati
 
 export const OrchestrationV2Notification = Schema.Struct({
   source: OrchestrationV2NotificationSource,
+  /** Fork (promachos-mode): the wake carries a child's question or approval for the user. */
+  request: Schema.optional(Schema.Literals(["question", "approval"])),
   sourceRunId: Schema.optional(RunId),
   outcome: OrchestrationV2NotificationOutcome,
   summary: TrimmedNonEmptyString,
@@ -2222,6 +2303,11 @@ export type OrchestrationV2ModelSwitch = typeof OrchestrationV2ModelSwitch.Type;
 const AssistantMessagePhase = Schema.Literals(["commentary", "partial_answer", "final_answer"]);
 
 const OrchestrationV2TurnItemBaseFields = {
+  /**
+   * Fork (promachos-mode): the store-wide sequence of the event that last wrote the item, so a
+   * thread and its forks order writes without wall clocks.
+   */
+  writeSequence: Schema.optional(NonNegativeInt),
   /** Wire-only cursor for collapsed work; persisted items keep their complete history. */
   deferredWork: Schema.optionalKey(
     Schema.Struct({
@@ -2604,6 +2690,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     prompt: Schema.String,
     progress: Schema.optional(Schema.String),
     result: Schema.NullOr(Schema.String),
+    /** Fork (promachos-mode): the task's failures, as on its subagent record. */
+    failures: Schema.optional(Schema.Array(OrchestrationV2SubagentFailure)),
     /** Omitted on the wire by body deduplication or `compactItemBodies`; restore from subagent `subagentId` or fetch via `getTurnItem`. */
     promptOmitted: DedupedBodyMarker,
     resultOmitted: DedupedBodyMarker,
@@ -2709,6 +2797,16 @@ export const OrchestrationV2DomainEvent = Schema.Union([
     ...OrchestrationV2EventBase.fields,
     type: Schema.Literal("thread.visit-recorded"),
     payload: OrchestrationV2ThreadVisit,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("thread.pull-request-failures-recorded"),
+    payload: OrchestrationV2PullRequestFailuresRecorded,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("thread.promachos-failure-lines-updated"),
+    payload: Schema.Struct({ lines: Schema.Array(OrchestrationV2PromachosFailureLine) }),
   }),
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
@@ -3690,6 +3788,8 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     prompt: Schema.String,
     progress: Schema.optional(Schema.String),
     result: Schema.NullOr(Schema.String),
+    /** Fork (promachos-mode): the task's failures, as on its subagent record. */
+    failures: Schema.optional(Schema.Array(OrchestrationV2SubagentFailure)),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
@@ -3859,6 +3959,16 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
     ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("thread.visit-recorded"),
     payload: OrchestrationV2ThreadVisitJson,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("thread.pull-request-failures-recorded"),
+    payload: OrchestrationV2PullRequestFailuresRecorded,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("thread.promachos-failure-lines-updated"),
+    payload: Schema.Struct({ lines: Schema.Array(OrchestrationV2PromachosFailureLine) }),
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,

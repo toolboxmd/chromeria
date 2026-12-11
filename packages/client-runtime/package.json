@@ -196,6 +196,10 @@
       "types": "./src/promachos/conversations.ts",
       "default": "./src/promachos/conversations.ts"
     },
+    "./promachos/jobs": {
+      "types": "./src/promachos/jobs.ts",
+      "default": "./src/promachos/jobs.ts"
+    },
     "./promachos/status": {
       "types": "./src/promachos/status.ts",
       "default": "./src/promachos/status.ts"

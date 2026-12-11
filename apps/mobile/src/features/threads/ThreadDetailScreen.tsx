@@ -270,6 +270,8 @@ import type { OrchestrationV2ProviderSession } from "@t3tools/contracts";
 import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input";
 import { McpServerIconsProvider } from "./McpServerIconsContext";
 import { PromachosChatScope } from "../promachos/PromachosChatScope";
+import { promachosLiveLineModel, usePromachosThreadStructure } from "../promachos/promachosThread";
+import { promachosJobs, promachosJobStopTasks } from "@t3tools/client-runtime/promachos/jobs";
 import { PromachosChatContext } from "../promachos/PromachosChatContext";
 import { PromachosDictationNotice } from "../promachos/PromachosDictationNotice";
 import { PromachosReplyPill } from "../promachos/PromachosReplyPill";
@@ -763,11 +765,15 @@ function ThreadDetailBody(
       ? NO_RUN_STOP_ATOM
       : environmentThreadDetails.runStopAtom(props.selectedThreadDetailRef),
   );
+  // Fork (promachos-mode): a Promachos chat shows its jobs as one live line, and Stop ends them.
+  const promachosThread = usePromachosThreadStructure(props.selectedThreadDetailRef, promachosChat);
+  const liveJobs = promachosThread === null ? null : promachosJobs(promachosThread, messages);
+  const stopTasks =
+    liveJobs === null
+      ? props.selectedThread.pendingBackgroundTasks
+      : promachosJobStopTasks(liveJobs);
   // A background Stop matters only while that work is still pending.
-  const runStop =
-    anyRunStop?.background && props.selectedThread.pendingBackgroundTasks.length === 0
-      ? null
-      : anyRunStop;
+  const runStop = anyRunStop?.background && stopTasks.length === 0 ? null : anyRunStop;
   const forceStopThread = useAtomCommand(orchestrationEnvironment.forceStopThread, {
     reportFailure: false,
   });
@@ -813,7 +819,7 @@ function ThreadDetailBody(
   const statusPending = isBackgroundWorkStopPending(
     statusRequest,
     selectedThreadKey,
-    props.selectedThread.pendingBackgroundTasks,
+    stopTasks,
     useDeadlinePassed(statusRequest?.retryAt ?? null),
   );
   const [lifecycleNow, setLifecycleNow] = useState(() => new Date().toISOString());
@@ -864,10 +870,7 @@ function ThreadDetailBody(
     if (statusPending || !permitted) return;
     const request: BackgroundWorkStopRequest = {
       threadKey: selectedThreadKey,
-      taskIds:
-        action === "stop"
-          ? props.selectedThread.pendingBackgroundTasks.map((task) => task.taskId)
-          : [],
+      taskIds: action === "stop" ? stopTasks.map((task) => task.taskId) : [],
       retryAt: null,
     };
     props.setStatusRequests((current) => ({ ...current, [request.threadKey]: request }));
@@ -948,6 +951,29 @@ function ThreadDetailBody(
       }
     : null;
   const backgroundLine = ((): ThreadStatusLineModel | null => {
+    if (liveJobs !== null) {
+      if (contentPresentationKind !== "ready") return null;
+      return promachosLiveLineModel(
+        liveJobs,
+        {
+          onOpen: () => {
+            Keyboard.dismiss();
+            navigation.navigate("ThreadBackgroundWork", {
+              environmentId: props.environmentId,
+              threadId: props.selectedThread.id,
+            });
+          },
+          action: {
+            label: statusPending ? gt`Stopping...` : gt({ context: "verb, button" })`Stop`,
+            accessibilityLabel: gt`Stop background work`,
+            // Stop interrupts a live run first; the composer owns that Stop.
+            disabled: !props.canOperateThread || statusPending || props.activeThreadBusy,
+            onPress: () => void runStatusAction("stop"),
+          },
+        },
+        messages,
+      );
+    }
     if (pendingBackgroundWork === null || contentPresentationKind !== "ready") return null;
     return {
       key: "background",

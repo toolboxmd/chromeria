@@ -17,6 +17,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { forkedPullRequestFailures } from "../promachos/pullRequestFailures.ts";
 
 export interface ThreadForkPlanV2 {
   readonly targetThread: OrchestrationV2AppThread;
@@ -51,7 +52,10 @@ export function forkableSourceRunStatusError(
 
 export interface ThreadForkServiceV2Shape {
   readonly plan: (input: {
-    readonly sourceProjection: Pick<OrchestrationV2ThreadProjection, "thread">;
+    readonly sourceProjection: Pick<
+      OrchestrationV2ThreadProjection,
+      "thread" | "messages" | "runs"
+    >;
     /** Null only for a side chat whose parent has no stable run yet. */
     readonly sourceRun: OrchestrationV2Run | null;
     readonly sourceProviderThread: OrchestrationV2ProviderThread | undefined;
@@ -119,6 +123,14 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         pullRequests: input.sourceProjection.thread.pullRequests?.map(
           ({ watch: _watch, ...link }) => link,
         ),
+        // Fork (promachos-mode): the failure record through the run the fork starts from; its red
+        // lines are derived again for the fork.
+        pullRequestFailures: forkedPullRequestFailures(
+          input.sourceProjection,
+          sourceRun,
+          input.sideChat === true,
+        ),
+        promachosFailureLines: undefined,
         createdBy: input.createdBy,
         creationSource: input.creationSource,
         id: input.targetThreadId,

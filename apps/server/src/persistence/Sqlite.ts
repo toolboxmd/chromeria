@@ -1,5 +1,6 @@
 import { ensureScheduledTaskBareSchema } from "./forkScheduledTaskBareSchema.ts";
 import { ensureExecutionPurposeSchema } from "./forkExecutionPurposeSchema.ts";
+import { ensureFailureLinesForkIndex } from "./forkFailureLinesSchema.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
@@ -107,8 +108,12 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
     }).pipe(Effect.withSpan("Sqlite.setup")),
   );
 
+// Only the server's own setup, which owns the store, adds fork indexes: a CLI never does.
 const layerSetup = makeLayerSetup(
-  runMigrations().pipe(Effect.andThen(ensureScheduledTaskRunsIndex)),
+  runMigrations().pipe(
+    Effect.andThen(ensureScheduledTaskRunsIndex),
+    Effect.andThen(ensureFailureLinesForkIndex),
+  ),
 );
 
 const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<never, E, R>) =>

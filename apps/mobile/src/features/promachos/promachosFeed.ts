@@ -5,6 +5,7 @@ import {
   promachosTurnItemDisposition,
   type PromachosNotice,
 } from "@t3tools/client-runtime/promachos/items";
+import type { PromachosFailureNotice } from "@t3tools/client-runtime/promachos/jobs";
 import type {
   ThreadFeedActivity,
   ThreadFeedEntry,
@@ -53,11 +54,15 @@ function isStandaloneCardActivity(activity: ThreadFeedActivity): boolean {
  * into one status row at the end while he works; desktop's `promachosTimelineRows` on the phone.
  * The status names his latest live step, so the line changes as the work changes.
  */
-export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadFeedEntry[] {
+export function promachosFeedRows(
+  rows: ReadonlyArray<ThreadFeedEntry>,
+  failures: ReadonlyArray<PromachosFailureNotice> = [],
+): ThreadFeedEntry[] {
   const conversation: ThreadFeedEntry[] = [];
   let status: StatusRow | null = null;
   let lastAtMs = Number.NEGATIVE_INFINITY;
-  const push = (row: ThreadFeedEntry) => {
+  let nextFailure = 0;
+  const pushAt = (row: ThreadFeedEntry) => {
     const atMs = Date.parse(row.createdAt);
     if (!Number.isNaN(atMs)) {
       if (promachosStartsTimeGroup(lastAtMs, atMs))
@@ -65,6 +70,28 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
       lastAtMs = atMs;
     }
     conversation.push(row);
+  };
+  // A failed task's red line sits where it failed, before the first row after it.
+  const pushFailure = (failure: PromachosFailureNotice) =>
+    pushAt({
+      type: "thinking",
+      id: `${PROMACHOS_NOTICE_ROW_PREFIX}failure:${failure.key}`,
+      createdAt: failure.failedAt,
+      runId: null,
+      label: failure.notice.label,
+      promachosNotice: failure.notice,
+    });
+  const push = (row: ThreadFeedEntry) => {
+    const atMs = Date.parse(row.createdAt);
+    while (
+      nextFailure < failures.length &&
+      !Number.isNaN(atMs) &&
+      Date.parse(failures[nextFailure]!.failedAt) <= atMs
+    ) {
+      pushFailure(failures[nextFailure]!);
+      nextFailure += 1;
+    }
+    pushAt(row);
   };
   for (const row of rows) {
     switch (row.type) {
@@ -96,8 +123,7 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
           } else if (disposition === "notice") {
             const notice = promachosNoticeForTurnItem(
               only.projectedItem.item,
-              only.summary ||
-                (only.projectedItem.item.type === "subagent" ? "Subagent" : undefined),
+              only.summary || undefined,
             );
             if (notice !== null) {
               push(lineRow(row, PROMACHOS_NOTICE_ROW_PREFIX, notice.label, only.id, notice));
@@ -140,8 +166,7 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
           } else if (disposition === "notice") {
             const notice = promachosNoticeForTurnItem(
               activity.projectedItem.item,
-              activity.summary ||
-                (activity.projectedItem.item.type === "subagent" ? "Subagent" : undefined),
+              activity.summary || undefined,
             );
             if (notice !== null) {
               flushKept();
@@ -170,6 +195,7 @@ export function promachosFeedRows(rows: ReadonlyArray<ThreadFeedEntry>): ThreadF
       }
     }
   }
+  for (; nextFailure < failures.length; nextFailure += 1) pushFailure(failures[nextFailure]!);
   return status === null ? conversation : [...conversation, status];
 }
 

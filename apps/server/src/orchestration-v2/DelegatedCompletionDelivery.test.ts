@@ -4753,6 +4753,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             completionDelivery: _firstDelivery,
             completionSource: _firstCompletionSource,
             cancelledRunId: _firstCancelledRunId,
+            failures: _firstFailures,
             updatedAt: _firstUpdatedAt,
             ...firstResult
           } = original;
@@ -4761,10 +4762,16 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             completionSource: _latestCompletionSource,
             cancelledRunId: _cancelledRunId,
             followUpResult: _followUpResult,
+            failures,
             updatedAt: _updatedAt,
             ...stableResult
           } = followup;
           assert.deepEqual(stableResult, firstResult);
+          // A failed follow-up is recorded beside the first result, which stays as it was.
+          assert.equal(
+            failures?.some((failure) => failure.runId === run.id) ?? false,
+            outcome === "failed",
+          );
           assert.deepEqual(
             finished.contextTransfers.find((transfer) => transfer.id === originalTransfer.id),
             originalTransfer,

@@ -3241,6 +3241,22 @@
   "19dd7c79d1e9f4bd": "Viendo",
   "92e9afbfdc86045e": "El host de este servidor bloquea el sandbox en el que se ejecuta su navegador. Ejecuta esto una vez en el host y vuelve a intentarlo:",
   "edb75d060a9d1e01": "Al host de este servidor le faltan bibliotecas que necesita su navegador. Ejecuta esto una vez en el host y vuelve a intentarlo:",
+  "97f1b372c651e479": ["PR #", ["number"]],
+  "1c6435a435507886": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Trabajando en ", ["count"], " cosa"],
+        "other": ["Trabajando en ", ["count"], " cosas"]
+      }
+    ]
+  ],
+  "93648cc5856da9f4": "te necesita",
+  "16c033c5dacc151a": [["running"], " de ", ["total"], " en curso"],
+  "c330893fdf28e9a1": [["title"], " falló"],
+  "edb3fca751c4b0dc": [["title"], " falló, +", ["count"], " más"],
+  "15745f6405c0a72f": [["title"], ", +", ["count"], " más"],
   "ced6b5dc74e91b82": "El relay devolvió el estado de otro entorno.",
   "283d4534fc9560c4": "El relay devolvió el estado de otro endpoint de entorno.",
   "5363258747067212": "El relay devolvió un descriptor de otro entorno.",
@@ -11586,9 +11602,6 @@
       }
     ]
   ],
-  "167b72483c48fc40": "El archivo no está disponible.",
-  "e544353b2d8a5979": "Abriendo…",
-  "b7fc3c8b11777d62": ["Abrir ", ["name"]],
   "6c7a46304d5a10a9": [
     "Se alcanzó el límite de uso. Vuelve a intentarlo después de ",
     ["resetTime"],
@@ -11680,8 +11693,6 @@
       "c": "”"
     }
   ],
-  "cc58d74d2f63d6fc": "Ver dispositivo",
-  "f9e08a2beb1ea60a": "Ver navegador",
   "91aadfc843c600de": "Verificar cuenta de Google",
   "a2aaca7ff8310186": "Abrir chat",
   "3a02a2fef4bc8115": "Actividad",
@@ -11711,6 +11722,11 @@
     }
   ],
   "e9b38212eb281365": "Compactando…",
+  "167b72483c48fc40": "El archivo no está disponible.",
+  "e544353b2d8a5979": "Abriendo…",
+  "b7fc3c8b11777d62": ["Abrir ", ["name"]],
+  "cc58d74d2f63d6fc": "Ver dispositivo",
+  "f9e08a2beb1ea60a": "Ver navegador",
   "a78b9776c0784943": "Agente",
   "4a6f2a7f22f6edd4": "Esfuerzo",
   "2021121537d174f1": "Esfuerzo de razonamiento",

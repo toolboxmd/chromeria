@@ -536,6 +536,14 @@
       "types": "./src/Array.ts",
       "import": "./src/Array.ts"
     },
+    "./promachosFailures": {
+      "types": "./src/promachosFailures.ts",
+      "import": "./src/promachosFailures.ts"
+    },
+    "./runGroups": {
+      "types": "./src/runGroups.ts",
+      "import": "./src/runGroups.ts"
+    },
     "./orchestrationV2PendingBackgroundWork": {
       "types": "./src/orchestrationV2PendingBackgroundWork.ts",
       "import": "./src/orchestrationV2PendingBackgroundWork.ts"

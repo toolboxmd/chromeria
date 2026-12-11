@@ -1,3 +1,7 @@
+import {
+  applyPullRequestFailuresRecorded,
+  keepPromachosFailures,
+} from "@t3tools/shared/promachosFailures";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import {
   isIntermediateCheckpointBaseline,
@@ -1305,6 +1309,9 @@ function preserveCompletionDelivery(
     ...(next.completionDelivery === undefined && current?.completionDelivery !== undefined
       ? { completionDelivery: current.completionDelivery }
       : {}),
+    ...(next.failures === undefined && current?.failures !== undefined
+      ? { failures: current.failures }
+      : {}),
   };
 }
 
@@ -1375,7 +1382,7 @@ export function applyToProjection(
     case "thread.guest-share-updated":
       return {
         ...base,
-        thread: event.payload,
+        thread: keepPromachosFailures(projection.thread, event.payload),
       };
     // Reordering and PR refreshes preserve the orchestrator's activity timestamp.
     case "thread.active-reordered":
@@ -1385,14 +1392,31 @@ export function applyToProjection(
     case "thread.issue-synced":
       return {
         ...base,
-        thread: event.payload,
+        thread: keepPromachosFailures(projection.thread, event.payload),
         updatedAt: event.payload.updatedAt,
       };
     case "thread.visited":
     case "thread.marked-unread":
       return {
         ...projection,
-        thread: event.payload,
+        thread: keepPromachosFailures(projection.thread, event.payload),
+      };
+    // Fork (promachos-mode): the only write to the thread's pull request failure record.
+    case "thread.pull-request-failures-recorded":
+      return {
+        ...projection,
+        thread: {
+          ...projection.thread,
+          pullRequestFailures: applyPullRequestFailuresRecorded(
+            projection.thread.pullRequestFailures,
+            event.payload,
+          ),
+        },
+      };
+    case "thread.promachos-failure-lines-updated":
+      return {
+        ...projection,
+        thread: { ...projection.thread, promachosFailureLines: event.payload.lines },
       };
     case "thread.visit-recorded":
       return {
@@ -1671,6 +1695,12 @@ const matchesNothing = (...filters: ReadonlyArray<ReadonlyArray<unknown> | undef
 
 const encodeThreadPayload = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema),
+);
+const encodePullRequestFailures = Schema.encodeEffect(
+  Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema.fields.pullRequestFailures),
+);
+const encodePromachosFailureLines = Schema.encodeEffect(
+  Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema.fields.promachosFailureLines),
 );
 const encodeThreadUpdatedAt = Schema.encodeEffect(
   OrchestrationV2AppThreadJsonSchema.fields.updatedAt,
@@ -3055,6 +3085,29 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               });
               break;
             }
+            // Fork (promachos-mode): the only write to the thread's pull request failure record;
+            // every other thread write keeps the stored one.
+            case "thread.pull-request-failures-recorded": {
+              const thread = yield* getThread(event.threadId);
+              const failures = applyPullRequestFailuresRecorded(
+                thread.pullRequestFailures,
+                event.payload,
+              );
+              yield* sql`
+                UPDATE orchestration_v2_projection_threads
+                SET payload_json = json_set(payload_json, '$.pullRequestFailures', json(${yield* encodePullRequestFailures(failures)}))
+                WHERE thread_id = ${event.threadId}
+              `;
+              break;
+            }
+            case "thread.promachos-failure-lines-updated": {
+              yield* sql`
+                UPDATE orchestration_v2_projection_threads
+                SET payload_json = json_set(payload_json, '$.promachosFailureLines', json(${yield* encodePromachosFailureLines(event.payload.lines)}))
+                WHERE thread_id = ${event.threadId}
+              `;
+              break;
+            }
             case "thread.created":
             case "thread.archived":
             case "thread.unarchived":
@@ -3146,7 +3199,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 updated_at = excluded.updated_at,
                 archived_at = excluded.archived_at,
                 deleted_at = excluded.deleted_at,
-                payload_json = excluded.payload_json
+                payload_json = CASE
+                  WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.pullRequestFailures') IS NULL
+                    THEN CASE
+                      WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.promachosFailureLines') IS NULL
+                        THEN excluded.payload_json
+                      ELSE json_set(
+                        excluded.payload_json,
+                        '$.promachosFailureLines',
+                        json_extract(orchestration_v2_projection_threads.payload_json, '$.promachosFailureLines')
+                      )
+                    END
+                  WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.promachosFailureLines') IS NULL
+                    THEN json_set(
+                      excluded.payload_json,
+                      '$.pullRequestFailures',
+                      json_extract(orchestration_v2_projection_threads.payload_json, '$.pullRequestFailures')
+                    )
+                  ELSE json_set(
+                    excluded.payload_json,
+                    '$.pullRequestFailures',
+                    json_extract(orchestration_v2_projection_threads.payload_json, '$.pullRequestFailures'),
+                    '$.promachosFailureLines',
+                    json_extract(orchestration_v2_projection_threads.payload_json, '$.promachosFailureLines')
+                  )
+                END
             `;
               // EventSink applies committed events serially; retries retain the original membership.
               if (event.type === "thread.created" && event.payload.forkedFrom?.type === "run") {
@@ -3985,6 +4062,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             event.type !== "thread.tool-overrides-updated" &&
             event.type !== "thread.visited" &&
             event.type !== "thread.visit-recorded" &&
+            event.type !== "thread.pull-request-failures-recorded" &&
+            event.type !== "thread.promachos-failure-lines-updated" &&
             event.type !== "thread.marked-unread" &&
             event.type !== "thread.metadata-updated" &&
             event.type !== "thread.pull-request-synced" &&

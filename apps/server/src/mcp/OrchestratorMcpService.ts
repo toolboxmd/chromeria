@@ -110,7 +110,7 @@ import {
 } from "@t3tools/contracts";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import { runGroupMembers } from "../orchestration-v2/RunGroups.ts";
+import { runGroupMembers } from "@t3tools/shared/runGroups";
 import {
   PurposeAdmissionError,
   resolveDelegatedPurposeIntent,

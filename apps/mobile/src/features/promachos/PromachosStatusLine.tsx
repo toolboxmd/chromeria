@@ -121,7 +121,10 @@ function PromachosNoticeRowContent(props: {
       <Text
         numberOfLines={1}
         ellipsizeMode="tail"
-        className="min-w-0 shrink text-xs text-foreground-tertiary"
+        className={cn(
+          "min-w-0 shrink text-xs",
+          props.notice.alert ? "text-danger-foreground" : "text-foreground-tertiary",
+        )}
       >
         {props.notice.label}
       </Text>

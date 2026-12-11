@@ -29,6 +29,7 @@ import {
   promachosTimelineRows,
   resolvePromachosTimelineDisclosures,
 } from "../promachos/promachosTimeline";
+import type { PromachosFailureNotice } from "@t3tools/client-runtime/promachos/jobs";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext } from "./markdownFindContext";
 import { ChatCanvasTimelineContext } from "./ChatCanvasContext";
@@ -271,6 +272,8 @@ interface MessagesTimelineProps {
   onRespondToApproval?: TimelineRowSharedState["onRespondToApproval"];
   presentation?: "standard" | "promachos";
   onInlineCardHost?: (element: HTMLDivElement | null) => void;
+  /** Fork (promachos-mode): red lines for failed delegated tasks. */
+  promachosFailures?: ReadonlyArray<PromachosFailureNotice> | undefined;
   citationRequest?: AssistantCitationRequest | null;
   citationHistory?: CitedHistory;
   onCiteAssistantText?: (
@@ -414,6 +417,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   onRespondToApproval,
   presentation = "standard",
   onInlineCardHost,
+  promachosFailures,
   citationRequest = null,
   citationHistory = CITED_HISTORY_LOADING,
   onCiteAssistantText,
@@ -787,7 +791,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     ? promachosTimelineRows(projectedRows, {
         labelForLiveWork: (entry, active) =>
           liveWorkEntryLabel(entry, workspaceRoot, active, m, windowsHost),
-        subagentFallbackLabel: gt`Subagent`,
+        failures: promachosFailures,
       })
     : projectedRows;
   const rows = useStableRows(rawRows, listIdentityKey);

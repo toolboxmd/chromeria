@@ -1086,3 +1086,10 @@ packages/shared/src/serverSettings.test.ts
 # Promachos status lines (#1259)
 apps/server/src/mcp/toolkits/message/handlers.ts
 apps/server/src/mcp/toolkits/message/tools.ts
+apps/server/src/relay/AgentAwarenessRelay.ts
+packages/client-runtime/src/state/orchestrationV2Projection.ts
+apps/server/src/orchestration-v2/ThreadForkService.ts
+apps/server/src/orchestration-v2/ThreadForkService.test.ts
+apps/server/src/orchestration-v2/WireProjection.ts
+apps/server/src/orchestration-v2/http.ts
+apps/server/src/persistence/Sqlite.test.ts

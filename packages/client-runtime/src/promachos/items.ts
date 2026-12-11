@@ -30,6 +30,8 @@ export interface PromachosNotice {
   readonly tone: PromachosNoticeTone;
   readonly target?: PromachosNoticeTarget | undefined;
   readonly voiceCallReceipt?: VoiceCallReceipt | undefined;
+  /** Red text: a failure nobody reported yet. */
+  readonly alert?: true | undefined;
 }
 
 /**
@@ -59,14 +61,18 @@ export function promachosTurnItemDisposition(
       return item.status === "failed" ? "keep" : "hide";
     case "handoff":
     case "fork":
-    case "subagent":
-    case "notification":
       return "notice";
+    // The live line shows running work and red lines show failures; a wake stays only when it
+    // carries a child's question or approval for the user.
+    case "notification":
+      return isPromachosRequestNotification(item) ? "notice" : "hide";
+    case "subagent":
+    case "command_execution":
+      return "hide";
     case "reasoning":
     case "todo_list":
     case "user_input_request":
     case "file_change":
-    case "command_execution":
     case "file_search":
     case "web_search":
     case "approval_request":
@@ -82,6 +88,24 @@ export function promachosTurnItemDisposition(
       return exhaustive;
     }
   }
+}
+
+// Wakes recorded before `request` existed say so only in their summary.
+// `s`: a task title may hold any line terminator, U+2028 included.
+const LEGACY_REQUEST_SUMMARY =
+  /^(?:Remote delegated task (?:has a question|needs approval)|Delegated task.* has a question)$/su;
+
+/** A wake that carries a child's question or approval, which must reach the user. */
+function isPromachosRequestNotification(
+  item: Extract<OrchestrationV2TurnItem, { readonly type: "notification" }>,
+): boolean {
+  if (item.request !== undefined) return true;
+  // Only a task's question wake is a request; another source never is, whatever its summary says.
+  return (
+    item.source.kind === "delegated_task" &&
+    item.outcome === "updated" &&
+    LEGACY_REQUEST_SUMMARY.test(item.summary)
+  );
 }
 
 /** Normalizes raw notice text into a concise single-line label for Promachos status rows. */
@@ -119,56 +143,19 @@ export function promachosNoticeForTurnItem(
 ): PromachosNotice | null {
   switch (item.type) {
     case "notification": {
+      if (!isPromachosRequestNotification(item)) return null;
       const label = cleanPromachosNoticeLabel(item.summary || fallbackLabel || "");
       if (!label) return null;
-      const tone: PromachosNoticeTone =
-        item.outcome === "completed"
-          ? "completed"
-          : item.outcome === "failed"
-            ? "failed"
-            : item.outcome === "cancelled"
-              ? "warning"
-              : "neutral";
-      // Multi-task Run group / aggregate notices must not link to one arbitrary member.
-      if (item.source.kind === "delegated_task" && item.source.taskIds.length > 1) {
-        return { label, tone };
-      }
       const childThreadId = notificationChildThreadId(item.source);
       const subagentId = notificationSubagentId(item.source);
-      const taskIds =
-        item.source.kind === "delegated_task" && item.source.taskIds.length === 1
-          ? item.source.taskIds
-          : undefined;
       const target: PromachosNoticeTarget | undefined =
-        childThreadId !== undefined || subagentId !== undefined || taskIds !== undefined
+        childThreadId !== undefined || subagentId !== undefined
           ? {
               ...(childThreadId !== undefined ? { threadId: childThreadId } : {}),
               ...(subagentId !== undefined ? { subagentId } : {}),
-              ...(taskIds !== undefined ? { taskIds } : {}),
             }
           : undefined;
-      return target === undefined ? { label, tone } : { label, tone, target };
-    }
-    case "subagent": {
-      const label = cleanPromachosNoticeLabel(item.title || fallbackLabel || "");
-      if (!label) return null;
-      const tone: PromachosNoticeTone =
-        item.status === "completed"
-          ? "completed"
-          : item.status === "failed"
-            ? "failed"
-            : item.status === "interrupted" || item.status === "cancelled"
-              ? "warning"
-              : item.status === "pending" || item.status === "running" || item.status === "waiting"
-                ? "running"
-                : "neutral";
-      const child = subagentChildTarget(item);
-      const target: PromachosNoticeTarget = {
-        ...(child !== null ? { threadId: child.threadId, environmentId: child.environmentId } : {}),
-        subagentId: item.subagentId,
-        ...(item.remoteChild !== undefined ? { remoteChild: item.remoteChild } : {}),
-      };
-      return { label, tone, target };
+      return target === undefined ? { label, tone: "warning" } : { label, tone: "warning", target };
     }
     case "system_notice": {
       if (item.voiceCallReceipt !== undefined) {
@@ -265,7 +252,7 @@ export function isPromachosNoticeEqual(
 ): boolean {
   if (a === b) return true;
   if (a === undefined || b === undefined) return false;
-  if (a.label !== b.label || a.tone !== b.tone) return false;
+  if (a.label !== b.label || a.tone !== b.tone || a.alert !== b.alert) return false;
   if (a.voiceCallReceipt !== b.voiceCallReceipt) {
     if (
       a.voiceCallReceipt === undefined ||

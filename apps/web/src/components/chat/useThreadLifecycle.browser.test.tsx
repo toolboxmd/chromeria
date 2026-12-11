@@ -108,6 +108,7 @@ function RestoreBranchHarness(props: {
   readonly onShortcuts?: (shortcuts: Shortcuts) => void;
   readonly resetLocalDispatch?: () => void;
   readonly setThreadError?: (threadId: ThreadId | null, error: string | null) => void;
+  readonly promachosJobs?: Parameters<typeof useThreadLifecycle>[0]["promachosJobs"];
 }) {
   const lifecycle = useThreadLifecycle({
     ...props.thread,
@@ -146,6 +147,7 @@ function RestoreBranchHarness(props: {
     resetLocalDispatch: props.resetLocalDispatch ?? (() => undefined),
     scrollToEnd: () => undefined,
     persistThreadSettingsForNextTurn: async () => ({ _tag: "Success", value: undefined }) as never,
+    promachosJobs: props.promachosJobs ?? null,
   });
   props.onShortcuts?.(lifecycle.shortcuts);
   return (
@@ -153,6 +155,8 @@ function RestoreBranchHarness(props: {
       {lifecycle.childInputNow?.description}
       {lifecycle.childInputNow?.actions}
       {lifecycle.workNow?.actions}
+      <output data-slot="attention">{lifecycle.attentionNow?.title}</output>
+      <output data-slot="work">{lifecycle.workNow?.title}</output>
       <button
         type="button"
         disabled={lifecycle.isRestoringThreadBranch}
@@ -324,3 +328,42 @@ it.each([{ switchThread: false, resets: 1 }])(
     expect(resetLocalDispatch).toHaveBeenCalledTimes(resets);
   },
 );
+
+it("puts the Promachos live line in the background-work slot while a child's question holds attention", async () => {
+  setup();
+  const parent = threadInput("parent", "main");
+  state.childThreadInputs = [
+    {
+      id: ThreadId.make("child"),
+      environmentId,
+      title: "Child",
+      hasPendingApprovals: false,
+      lineage: { sideChat: false },
+    } as EnvironmentThreadShell,
+  ];
+  await using screen = await render(
+    <RestoreBranchHarness
+      thread={parent}
+      currentRouteThreadKeyRef={{ current: parent.routeThreadKey }}
+      refreshGitStatus={() => undefined}
+      focusComposer={() => undefined}
+      promachosJobs={[
+        {
+          id: "group-1",
+          kind: "run_group",
+          title: "Review the release notes",
+          members: { running: 2, total: 3 },
+          statusLine: null,
+          needsUser: false,
+          stopTaskIds: ["m1", "m2"],
+          tasks: [],
+        },
+      ]}
+    />,
+    { router: "/environment:test/parent" },
+  );
+  const slot = (name: string) => screen.container.querySelector(`[data-slot="${name}"]`)!;
+  await vi.waitFor(() => expect(slot("work").textContent).toBe("Working on 1 thing"));
+  expect(slot("attention").textContent).not.toContain("Working on");
+  expect(slot("attention").textContent).not.toBe("");
+});

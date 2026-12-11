@@ -15,7 +15,6 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import { deriveTimelineEntriesFromVisibleTurnItems, type TimelineEntry } from "../../session-logic";
 import {
-  computeStableMessagesTimelineRows,
   deriveMessagesTimelineRows,
   type MessagesTimelineRow,
 } from "../chat/MessagesTimeline.logic";
@@ -27,6 +26,8 @@ import {
   promachosTimelineDisclosures,
   promachosTimelineRows,
 } from "./promachosTimeline";
+import { promachosFailureNotices } from "@t3tools/client-runtime/promachos/jobs";
+import { promachosFailureLines } from "@t3tools/shared/promachosFailures";
 
 const at = (n: number) => `2026-01-01T00:00:${String(n).padStart(2, "0")}Z`;
 function message(
@@ -537,7 +538,7 @@ describe("Promachos V2 timeline", () => {
     ]);
   });
 
-  it("renders a grouped subagent event as clean inline notices with child targets", () => {
+  it("hides doubled Run group rows and places red failure lines where each task failed", () => {
     const now = DateTime.makeUnsafe(at(5));
     const sub = (id: string, title: string): OrchestrationV2ProjectedTurnItem => ({
       item: {
@@ -571,115 +572,53 @@ describe("Promachos V2 timeline", () => {
     });
     const first = sub("sub-1", "Drafter: fix build");
     const second = sub("sub-2", "Drafter: run tests");
-    const rows = promachosTimelineRows([
-      {
-        kind: "event",
-        id: "sub-group",
-        createdAt: at(5),
-        projectedItem: first,
-        subagents: [first, second],
-      },
-    ]).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
-
-    expect(rows).toEqual([
-      expect.objectContaining({
-        kind: "thinking",
-        id: `${PROMACHOS_NOTICE_ROW_PREFIX}sub-1`,
-        label: "Drafter: fix build",
-        promachosNotice: {
-          label: "Drafter: fix build",
-          tone: "completed",
-          target: {
-            threadId: ThreadId.make("child-sub-1"),
-            environmentId: null,
-            subagentId: NodeId.make("sub-1"),
-          },
-        },
-      }),
-      expect.objectContaining({
-        kind: "thinking",
-        id: `${PROMACHOS_NOTICE_ROW_PREFIX}sub-2`,
-        label: "Drafter: run tests",
-        promachosNotice: {
-          label: "Drafter: run tests",
-          tone: "completed",
-          target: {
-            threadId: ThreadId.make("child-sub-2"),
-            environmentId: null,
-            subagentId: NodeId.make("sub-2"),
-          },
-        },
-      }),
-    ]);
-  });
-
-  it("keeps untitled provider-native subagent events visible with a fallback label and child target", () => {
-    const now = DateTime.makeUnsafe(at(5));
-    const untitled: OrchestrationV2ProjectedTurnItem = {
-      item: {
-        id: TurnItemId.make("sub-untitled"),
-        threadId: ThreadId.make("chat"),
-        runId: RunId.make("run-1"),
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 1,
-        status: "completed",
-        title: null,
-        startedAt: now,
-        completedAt: now,
-        updatedAt: now,
-        type: "subagent",
-        subagentId: NodeId.make("sub-untitled"),
-        origin: "provider_native",
-        driver: ProviderDriverKind.make("claudeAgent"),
-        providerInstanceId: ProviderInstanceId.make("provider-1"),
-        childThreadId: ThreadId.make("child-native"),
-        prompt: "Inspect files",
-        result: null,
-      },
-      position: 0,
-      visibility: "local",
-      sourceThreadId: ThreadId.make("chat"),
-      sourceItemId: TurnItemId.make("sub-untitled"),
+    const failure = {
+      key: "sub-2:2026-01-01T00:00:06.000Z",
+      failedAt: "2026-01-01T00:00:06.000Z",
+      notice: { label: "Drafter: run tests failed", tone: "failed" as const, alert: true as const },
     };
     const rows = promachosTimelineRows(
       [
         {
           kind: "event",
-          id: "sub-event",
+          id: "sub-group",
           createdAt: at(5),
-          projectedItem: untitled,
+          projectedItem: first,
+          subagents: [first, second],
         },
+        {
+          kind: "message",
+          id: "reply",
+          createdAt: at(7),
+          message: {
+            id: MessageId.make("reply"),
+            role: "assistant",
+            text: "On it",
+            runId: null,
+            createdAt: at(7),
+            updatedAt: at(7),
+            streaming: false,
+          },
+        } as MessagesTimelineRow,
       ],
-      { subagentFallbackLabel: "Subagent" },
+      { failures: [failure] },
     ).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
 
-    expect(rows).toEqual([
-      expect.objectContaining({
-        kind: "thinking",
-        id: `${PROMACHOS_NOTICE_ROW_PREFIX}sub-event`,
-        label: "Subagent",
-        promachosNotice: {
-          label: "Subagent",
-          tone: "completed",
-          target: {
-            threadId: ThreadId.make("child-native"),
-            environmentId: null,
-            subagentId: NodeId.make("sub-untitled"),
-          },
-        },
-      }),
+    expect(rows.map((row) => row.id)).toEqual([
+      `${PROMACHOS_NOTICE_ROW_PREFIX}failure:${failure.key}`,
+      "reply",
     ]);
+    expect(rows[0]).toMatchObject({ kind: "thinking", promachosNotice: failure.notice });
   });
 
-  it("propagates live subagent status transitions through computeStableMessagesTimelineRows", () => {
+  it("shows a red line for a failed second member of a folded Run group row", () => {
     const now = DateTime.makeUnsafe(at(5));
-    const makeSub = (status: "running" | "completed"): OrchestrationV2ProjectedTurnItem => ({
+    const member = (
+      id: string,
+      status: "completed" | "failed",
+    ): OrchestrationV2ProjectedTurnItem => ({
       item: {
-        id: TurnItemId.make("sub-live"),
+        id: TurnItemId.make(`row-${id}`),
         threadId: ThreadId.make("chat"),
         runId: RunId.make("run-1"),
         nodeId: null,
@@ -689,46 +628,64 @@ describe("Promachos V2 timeline", () => {
         parentItemId: null,
         ordinal: 1,
         status,
-        title: "Drafter: build",
+        title: `Reviewer ${id}`,
         startedAt: now,
-        completedAt: status === "completed" ? now : null,
+        completedAt: now,
         updatedAt: now,
         type: "subagent",
-        subagentId: NodeId.make("sub-live"),
-        origin: "provider_native",
-        driver: ProviderDriverKind.make("claudeAgent"),
+        subagentId: NodeId.make(id),
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("codex"),
         providerInstanceId: ProviderInstanceId.make("provider-1"),
-        childThreadId: ThreadId.make("child-live"),
-        prompt: "Build project",
+        childThreadId: ThreadId.make(`child-${id}`),
+        prompt: "Review",
         result: null,
+        ...(status === "failed"
+          ? {
+              failures: [
+                { runId: RunId.make(`run-${id}`), completedAt: at(5).replace("Z", ".000Z") },
+              ],
+            }
+          : {}),
       },
       position: 0,
       visibility: "local",
       sourceThreadId: ThreadId.make("chat"),
-      sourceItemId: TurnItemId.make("sub-live"),
+      sourceItemId: TurnItemId.make(`row-${id}`),
     });
-
-    const firstRows = promachosTimelineRows([
-      { kind: "event", id: "sub-live-row", createdAt: at(5), projectedItem: makeSub("running") },
+    const first = member("m1", "completed");
+    const second = member("m2", "failed");
+    // A fork has no records of its own: the red line comes from the rows it shows.
+    // The server derives the lines; the client renders them.
+    const lines = promachosFailureLines({
+      thread: {},
+      subagents: [],
+      runs: [],
+      visibleTurnItems: [first, second],
+    } as unknown as Parameters<typeof promachosFailureLines>[0]);
+    const failures = promachosFailureNotices({ thread: { promachosFailureLines: lines } });
+    const rows = promachosTimelineRows(
+      [
+        {
+          kind: "event",
+          id: "group",
+          createdAt: at(5),
+          projectedItem: first,
+          subagents: [first, second],
+        },
+      ],
+      { failures },
+    ).filter((row) => !row.id.startsWith(PROMACHOS_TIME_ROW_PREFIX));
+    expect(rows).toEqual([
+      expect.objectContaining({
+        kind: "thinking",
+        label: "Reviewer m2 failed",
+        promachosNotice: expect.objectContaining({ tone: "failed", alert: true }),
+      }),
     ]);
-    const stable1 = computeStableMessagesTimelineRows(firstRows, { byId: new Map(), result: [] });
-
-    const secondRows = promachosTimelineRows([
-      { kind: "event", id: "sub-live-row", createdAt: at(5), projectedItem: makeSub("completed") },
-    ]);
-    const stable2 = computeStableMessagesTimelineRows(secondRows, stable1);
-
-    const noticeRow = stable2.result.find(
-      (row) => row.id === `${PROMACHOS_NOTICE_ROW_PREFIX}sub-live-row`,
-    );
-    expect(noticeRow).toMatchObject({
-      kind: "thinking",
-      label: "Drafter: build",
-      promachosNotice: expect.objectContaining({ tone: "completed" }),
-    });
   });
 
-  it("preserves errors and subagent/notification/handoff notices in order inside a mixed work row, while hiding system_notice and compaction", () => {
+  it("preserves errors and handoff notices in order inside a mixed work row, while hiding wakes, system_notice and compaction", () => {
     const rows = promachosTimelineRows([
       {
         kind: "work",
@@ -771,16 +728,6 @@ describe("Promachos V2 timeline", () => {
         kind: "work",
         id: "mixed-work",
         groupedEntries: [expect.objectContaining({ id: "err-1" })],
-      }),
-      expect.objectContaining({
-        kind: "thinking",
-        id: `${PROMACHOS_NOTICE_ROW_PREFIX}wake-subagent`,
-        label: "Delegated task finished",
-      }),
-      expect.objectContaining({
-        kind: "thinking",
-        id: `${PROMACHOS_NOTICE_ROW_PREFIX}wake-notification`,
-        label: "Delegated task finished",
       }),
       expect.objectContaining({
         kind: "thinking",

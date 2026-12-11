@@ -24,6 +24,7 @@ import {
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
@@ -580,6 +581,8 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
         assert.include(notices[0]!.text, "choose-build");
         assert.include(notices[0]!.text, "requestTarget");
         assert.notProperty(notices[0]!.notification!.source, "childThreadId");
+        // Promachos mode keeps a wake that carries a question for the user.
+        assert.equal(notices[0]!.notification!.request, "question");
         assert.equal(noticed.subagents[0]!.childThreadId, null);
         assert.equal(yield* engine.getThreadShell(remoteChild.threadId), null);
         yield* observe(11, [{ ...request, revision: 11 }]);
@@ -610,6 +613,7 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
           (message) => message.text.includes("approve-build"),
         );
         assert.lengthOf(approvals, 1);
+        assert.equal(approvals[0]!.notification!.request, "approval");
         assert.include(approvals[0]!.text, "approval");
         const legacy = {
           ...request,
@@ -873,7 +877,10 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
               },
             },
           });
+        let firstRowCompletedAt: unknown = null;
         for (const n of [1, 2, 3]) {
+          // Each result arrives at its own time.
+          yield* TestClock.adjust("1 minute");
           yield* report(n);
           if (n === 1) {
             yield* report(2, "before-acknowledgement");
@@ -892,6 +899,22 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
           assert.equal(task.remoteChild?.originalResult?.runId, "remote-original");
           assert.equal(task.remoteChild?.originalResult?.eventId, "remote-terminal-1");
           assert.equal(task.remoteChild?.latestResult?.text, `Result ${n}`);
+          // The task keeps its first status; a follow-up's failure is recorded in failures.
+          assert.equal(task.status, "completed");
+          assert.deepEqual(
+            task.failures?.map((failure) => failure.runId),
+            n === 3 ? ["remote-followup-3"] : undefined,
+          );
+          // The task's row carries the same record, so a fork that shows only the row keeps it.
+          const row = (yield* orchestrator.getThreadProjection(parent.threadId)).turnItems.find(
+            (item) => item.type === "subagent" && item.subagentId === taskId,
+          );
+          assert.deepEqual(row?.type === "subagent" ? row.failures : undefined, task.failures);
+          // The event sink stamped the failure with the store sequence it was written at.
+          if (n === 3) assert.isNumber(task.failures?.[0]?.sequence);
+          // A follow-up never restamps the first result's status with its own time.
+          if (n === 1) firstRowCompletedAt = row?.completedAt ?? null;
+          else assert.deepEqual(row?.completedAt, firstRowCompletedAt);
           assert.equal(
             task.completionSource?.runId,
             n === 1 ? "remote-original" : `remote-followup-${n}`,
@@ -934,6 +957,10 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
           (task) => task.id === taskId,
         )!;
         assert.equal(monitor.remoteChild?.latestResult?.runId, "remote-followup-3");
+        assert.deepEqual(
+          monitor.failures?.map((failure) => failure.runId),
+          ["remote-followup-3"],
+        );
         assert.equal(monitor.result, "Result 1");
         assert.equal((yield* Ref.get(offers)).length, 3);
         yield* orchestrator.dispatch({

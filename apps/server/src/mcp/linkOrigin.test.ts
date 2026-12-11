@@ -376,7 +376,7 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
       const fork = yield* ThreadForkService.ThreadForkServiceV2.pipe(
         Effect.flatMap((forks) =>
           forks.plan({
-            sourceProjection: { thread },
+            sourceProjection: { thread, messages: [], runs: [] },
             sourceRun: { id: RunId.make("run:source"), status: "completed" } as OrchestrationV2Run,
             sourceProviderThread: undefined,
             canonicalSourcePoint: { threadId: launched },

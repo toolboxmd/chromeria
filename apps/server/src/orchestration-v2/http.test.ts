@@ -68,6 +68,7 @@ import {
   THREAD_HISTORY_DETACH_MIN_ROWS,
 } from "./threadHistoryPaging.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import * as PromachosFailureLines from "../promachos/failureLines.ts";
 
 class TranscriptTestApi extends HttpApi.make("environment").add(
   EnvironmentHttpApi.groups.orchestration,
@@ -149,6 +150,7 @@ const rolledBackRun = Schema.decodeSync(OrchestrationV2Run)({
 const serveOrchestrationHttp = (
   allowed: () => boolean,
   getThreadSnapshot?: ThreadManagementService.ThreadManagementServiceShape["getThreadSnapshot"],
+  failureLines?: PromachosFailureLines.PromachosFailureLines["Service"],
 ) =>
   Effect.gen(function* () {
     const runtime = ProviderReplayHarness.layerWithRegistry(
@@ -203,12 +205,21 @@ const serveOrchestrationHttp = (
       ),
       Layer.provide(
         Layer.succeedContext(
-          getThreadSnapshot === undefined
-            ? services
-            : Context.add(services, ThreadManagementService.ThreadManagementService, {
-                ...Context.get(services, ThreadManagementService.ThreadManagementService),
-                getThreadSnapshot,
-              }),
+          ((withSnapshot) =>
+            failureLines === undefined
+              ? withSnapshot
+              : Context.add(
+                  withSnapshot,
+                  PromachosFailureLines.PromachosFailureLines,
+                  failureLines,
+                ))(
+            getThreadSnapshot === undefined
+              ? services
+              : Context.add(services, ThreadManagementService.ThreadManagementService, {
+                  ...Context.get(services, ThreadManagementService.ThreadManagementService),
+                  getThreadSnapshot,
+                }),
+          ),
         ),
       ),
       Layer.provide(Layer.mock(ProjectEnrichmentService)({})),
@@ -536,6 +547,27 @@ it.effect("leaves older settled threads out of the HTTP shell only when asked", 
 
 const decodeBoundedThreadSnapshot = Schema.decodeUnknownSync(
   Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot),
+);
+
+// Fork (promachos-mode): a thread read over HTTP asks for red lines it never had.
+it.effect("full and bounded HTTP snapshots ask for a thread's red lines", () =>
+  Effect.gen(function* () {
+    const ensured: Array<string> = [];
+    const { handler } = yield* serveOrchestrationHttp(() => true, undefined, {
+      ensure: (threadId) => Effect.sync(() => void ensured.push(threadId)),
+    });
+    for (const path of ["", "/bounded"]) {
+      const response = yield* Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${thread.id}${path}`, {
+            headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+          }),
+        ),
+      );
+      expect(response.status).toBe(200);
+    }
+    expect(ensured).toEqual([thread.id, thread.id]);
+  }),
 );
 
 it.effect("returns weak ETag and 304 Not Modified for unchanged bounded thread snapshots", () =>

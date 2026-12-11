@@ -263,6 +263,7 @@ import {
   subscribeOrchestrationV2Thread,
   WS_RPC_SERVER_OPTIONS,
 } from "./ws.ts";
+import * as PromachosFailureLines from "./promachos/failureLines.ts";
 
 it("sameProvidersIgnoringCheckedAt ignores volatile check stamps but catches real and legacy snapshot changes", () => {
   const base: ServerProvider = {
@@ -425,7 +426,12 @@ const resumeSkipsUnknownTypes = (scope: "thread" | "shell") =>
             requestCompletionMarker: true,
           }).pipe(Effect.flatMap(consume));
     });
+    // Fork (promachos-mode): a resume, like a snapshot, asks for red lines never derived.
+    const ensured: Array<string> = [];
     const items = yield* subscription.pipe(
+      Effect.provideService(PromachosFailureLines.PromachosFailureLines, {
+        ensure: (id) => Effect.sync(() => void ensured.push(id)),
+      }),
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         ensureLegacyTranscript: () => Effect.void,
         getShellSnapshot: () => Effect.die("shell resume must not load a full snapshot"),
@@ -465,6 +471,7 @@ const resumeSkipsUnknownTypes = (scope: "thread" | "shell") =>
       items.find((item) => item.kind === "synchronized")?.throughSequence,
       scope === "shell" ? highWater!.sequence : undefined,
     );
+    assert.deepEqual(ensured, scope === "thread" ? [threadId] : []);
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer));
 
 it.effect("thread resume skips unknown types, synchronizes, and receives the live tail", () =>

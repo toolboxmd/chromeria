@@ -81,7 +81,7 @@ describe("promachosFeedRows", () => {
     ]);
   });
 
-  it("shows a Drafter notice inline, and starts a time line after a long pause or a new day", () => {
+  it("hides a Drafter row, places its red failure line where it failed, and starts a time line after a long pause or a new day", () => {
     // Local wall-clock times, so the day boundary holds in any timezone.
     const local = (day: number, hour: number, minute: number) =>
       new Date(2026, 10, day, hour, minute).toISOString();
@@ -95,41 +95,50 @@ describe("promachosFeedRows", () => {
       ]).map((entry) => entry.id),
     ).toEqual(["promachos-time:late", "late", "promachos-time:next-day", "next-day", "soon-after"]);
 
-    const rows = promachosFeedRows([
-      row({ type: "message", id: "a", message: { role: "user", streaming: false } }),
-      row({
-        type: "activity-group",
-        id: "drafter",
-        activities: [
-          {
-            id: "subagent-activity",
-            summary: "Started Drafter: fix the build",
-            projectedItem: {
-              item: {
-                type: "subagent",
-                status: "completed",
-                title: "Drafter: fix the build",
-                subagentId: "sub-1",
-                childThreadId: "child-1",
+    const rows = promachosFeedRows(
+      [
+        row({ type: "message", id: "a", message: { role: "user", streaming: false } }),
+        row({
+          type: "activity-group",
+          id: "drafter",
+          activities: [
+            {
+              id: "subagent-activity",
+              summary: "Started Drafter: fix the build",
+              projectedItem: {
+                item: {
+                  type: "subagent",
+                  status: "completed",
+                  title: "Drafter: fix the build",
+                  subagentId: "sub-1",
+                  childThreadId: "child-1",
+                },
               },
             },
-          },
-        ],
-      }),
-      row({
-        type: "message",
-        id: "b",
-        createdAt: "2026-11-23T16:00:00.000Z",
-        message: { role: "assistant", streaming: false },
-      }),
-    ]);
+          ],
+        }),
+        row({
+          type: "message",
+          id: "b",
+          createdAt: "2026-11-23T16:00:00.000Z",
+          message: { role: "assistant", streaming: false },
+        }),
+      ],
+      [
+        {
+          key: "sub-1:2026-11-23T15:59:00.000Z",
+          failedAt: "2026-11-23T15:59:00.000Z",
+          notice: { label: "Drafter: fix the build failed", tone: "failed", alert: true },
+        },
+      ],
+    );
     expect(
       rows.map((entry) => [entry.id, entry.type === "thinking" ? (entry.label ?? null) : null]),
     ).toEqual([
       ["promachos-time:a", null],
       ["a", null],
-      ["promachos-notice:subagent-activity", "Drafter: fix the build"],
-      ["promachos-time:b", null],
+      ["promachos-time:promachos-notice:failure:sub-1:2026-11-23T15:59:00.000Z", null],
+      ["promachos-notice:failure:sub-1:2026-11-23T15:59:00.000Z", "Drafter: fix the build failed"],
       ["b", null],
     ]);
   });
@@ -230,7 +239,7 @@ describe("promachosFeedRows", () => {
     expect(rows).toEqual([handoffRequest, plan, interrupt, created, mcpSignIn, failedCompaction]);
   });
 
-  it("preserves errors, notices, and live status from the same activity-group", () => {
+  it("preserves errors, notices, and live status from the same activity-group, hiding task and wake rows", () => {
     const rows = promachosFeedRows([
       row({
         type: "activity-group",
@@ -273,20 +282,6 @@ describe("promachosFeedRows", () => {
         type: "activity-group",
         id: "mixed-all",
         activities: [activity("error", "Provider failed")],
-      }),
-      expect.objectContaining({
-        type: "thinking",
-        id: "promachos-notice:subagent-activity",
-        label: "Drafter: fix tests",
-      }),
-      expect.objectContaining({
-        type: "thinking",
-        id: "promachos-notice:notification-activity",
-        label: "Check PR · completed",
-        promachosNotice: expect.objectContaining({
-          tone: "completed",
-          target: expect.objectContaining({ threadId: "child-pr" }),
-        }),
       }),
       expect.objectContaining({
         type: "thinking",

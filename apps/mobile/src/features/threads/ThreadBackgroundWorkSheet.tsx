@@ -28,6 +28,9 @@ import { backgroundWorkLinkTargets, backgroundWorkThreadTarget } from "./backgro
 import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import type { SubagentThreadTarget } from "./threadAgentsPresentation";
 import { useOpenLinkedThreadRead } from "./useOpenLinkedThread";
+import { promachosJobItems, promachosJobs } from "@t3tools/client-runtime/promachos/jobs";
+import { usePromachosChatModels } from "../promachos/promachosHome";
+import { usePromachosThreadStructure } from "../promachos/promachosThread";
 
 const KIND_LABELS = {
   subagent: msg("Subagent"),
@@ -56,13 +59,24 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
   const viewingTask =
     projection?.subagents.find((agent) => agent.id === selectedTask?.id) ?? selectedTask;
   const presentation = presentPendingBackgroundWork(thread?.pendingBackgroundTasks ?? [], m);
+  // Fork (promachos-mode): a Promachos chat lists its live line's jobs, which count work a live
+  // run still holds, instead of the settled-only list.
+  const promachos =
+    usePromachosChatModels(
+      thread ? { environmentId: target.environmentId, projectId: thread.projectId } : null,
+    ) !== null;
+  const promachosThread = usePromachosThreadStructure(parentRef, promachos);
+  const items =
+    promachosThread === null
+      ? (presentation?.items ?? [])
+      : promachosJobItems(promachosJobs(promachosThread, m), promachosThread.subagents, m);
   const openLinkedRead = useOpenLinkedThreadRead();
   const { presentationById } = useEnvironments();
   const ownConnection = (environmentId: EnvironmentId) => {
     const own = presentationById.get(environmentId);
     return own && { connected: own.connection.phase === "connected" };
   };
-  const remote = backgroundWorkLinkTargets(presentation?.items ?? [], ownConnection);
+  const remote = backgroundWorkLinkTargets(items, ownConnection);
   const links = useLinkedEnvironments(remote.length > 0 ? target.environmentId : null, remote);
   const openThread = (child: SubagentThreadTarget, title: string) => {
     void Haptics.selectionAsync();
@@ -86,12 +100,12 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
       contentContainerClassName="px-5 pb-6"
       contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
     >
-      {presentation === null ? (
+      {items.length === 0 ? (
         <Text className="pt-6 text-center text-sm text-foreground-muted">
           <T>Nothing running in the background.</T>
         </Text>
       ) : (
-        presentation.items.map((item) => {
+        items.map((item) => {
           const turnItem =
             item.kind === "subagent" && projection !== undefined
               ? findBackgroundSubagentItem(projection.turnItems, item.taskId)

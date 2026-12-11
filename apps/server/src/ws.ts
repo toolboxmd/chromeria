@@ -51,6 +51,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PromachosFailureLines from "./promachos/failureLines.ts";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -1451,6 +1452,9 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     readonly acceptPrunedOffWindowMessages?: boolean;
   }) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+    // Fork (promachos-mode): snapshot, resume and reconnect all start here, so a thread whose red
+    // lines were never derived gets them now, as an event on the stream this opens.
+    yield* PromachosFailureLines.ensureForReader(input.threadId);
     const dedupeBodies = input.acceptDedupedBodies === true;
     const textDeltas = input.acceptTextDeltas === true;
     const compactItemBodies = input.acceptCompactItemBodies === true;
@@ -1513,6 +1517,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           skipUnknownEventTypes: true,
         })
         .pipe(
+          // Fork (promachos-mode): the failure record stays on the server; clients get red lines.
+          Stream.filter((stored) => stored.event.type !== "thread.pull-request-failures-recorded"),
           Stream.map((stored) => ({
             kind: "event" as const,
             sequence: stored.sequence,

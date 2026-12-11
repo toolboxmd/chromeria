@@ -89,6 +89,8 @@ import {
   runStopNowItem,
 } from "./ThreadActivityBanners";
 import { useForceStopThread } from "./useForceStopThread";
+import { promachosJobStopTasks, type PromachosJob } from "@t3tools/client-runtime/promachos/jobs";
+import { promachosLiveLineNowItem } from "../promachos/PromachosLiveLine";
 import { useAtomValue } from "@effect/atom-react";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
 import { Atom } from "effect/reactivity";
@@ -136,6 +138,8 @@ interface ThreadLifecycleInput {
   readonly runIsLive: boolean;
   readonly pendingBackgroundTasks: Parameters<typeof backgroundWorkNowItem>[0]["tasks"];
   readonly turnItems: Parameters<typeof backgroundWorkNowItem>[0]["turnItems"];
+  /** Fork (promachos-mode): a Promachos chat's jobs, shown as its live line; null elsewhere. */
+  readonly promachosJobs?: ReadonlyArray<PromachosJob> | null;
   readonly activePendingApproval: PendingThreadRequests["activePendingApproval"];
   readonly activePendingUserInput: PendingThreadRequests["activePendingUserInput"];
   readonly localCheckoutBranchMismatch: {
@@ -190,6 +194,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     runIsLive,
     pendingBackgroundTasks,
     turnItems,
+    promachosJobs = null,
     activePendingApproval,
     activePendingUserInput,
     localCheckoutBranchMismatch,
@@ -438,6 +443,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     void handleSwitchCheckoutToThread();
   });
   const activeBackgroundTasks = activeThread ? pendingBackgroundTasks : [];
+  const stopTasks = promachosJobs ? promachosJobStopTasks(promachosJobs) : activeBackgroundTasks;
   const [backgroundWorkStops, setBackgroundWorkStops] = useState<
     Record<string, BackgroundWorkStopRequest | undefined>
   >({});
@@ -445,7 +451,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   const isStoppingBackgroundWork = isBackgroundWorkStopPending(
     backgroundWorkStop,
     `${environmentId}:${activeThreadId}`,
-    pendingBackgroundTasks,
+    stopTasks,
     useDeadlinePassed(backgroundWorkStop?.retryAt ?? null),
   );
   const handleStopBackgroundWork = async () => {
@@ -457,7 +463,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       return;
     const request: BackgroundWorkStopRequest = {
       threadKey: `${environmentId}:${activeThread.id}`,
-      taskIds: pendingBackgroundTasks.map((task) => task.taskId),
+      taskIds: stopTasks.map((task) => task.taskId),
       retryAt: null,
     };
     setBackgroundWorkStops((current) => ({ ...current, [request.threadKey]: request }));
@@ -657,7 +663,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     threadDetailRef ? environmentThreadDetails.runStopAtom(threadDetailRef) : NO_RUN_STOP_ATOM,
   );
   // A background Stop matters only while that work is still pending.
-  const runStop = anyRunStop?.background && activeBackgroundTasks.length === 0 ? null : anyRunStop;
+  const runStop = anyRunStop?.background && stopTasks.length === 0 ? null : anyRunStop;
   const runStopNow =
     activeThread && runStop !== null
       ? runStopNowItem({
@@ -668,24 +674,37 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
           onForceStop: () => void forceStop.forceStopThread(activeThread.id, runStop.runId),
         })
       : null;
-  const backgroundWorkNow = activeThread
-    ? backgroundWorkNowItem(
-        {
-          environmentId,
-          threadId: activeThread.id,
-          tasks: activeBackgroundTasks,
-          turnItems,
-          // Interrupt stops the active run first, not this work; the composer owns that Stop.
-          stopDisabled: runIsLive || !canOperateThread || isStoppingBackgroundWork,
-          stopping: isStoppingBackgroundWork,
-          onStop: handleStopBackgroundWorkStable,
-          onOpenThread: onOpenRelatedThreadStable,
-          reachableEnvironments,
-          parentRef: activeThreadRef,
-        },
-        messages,
-      )
-    : null;
+  // Interrupt stops the active run first, not this work; the composer owns that Stop.
+  const backgroundStopDisabled = runIsLive || !canOperateThread || isStoppingBackgroundWork;
+  const backgroundWorkNow = !activeThread
+    ? null
+    : promachosJobs
+      ? promachosLiveLineNowItem(
+          {
+            parentRef: scopeThreadRef(environmentId, activeThread.id),
+            jobs: promachosJobs,
+            stopDisabled: backgroundStopDisabled,
+            stopping: isStoppingBackgroundWork,
+            onStop: handleStopBackgroundWorkStable,
+            onOpenThread: onOpenRelatedThreadStable,
+          },
+          messages,
+        )
+      : backgroundWorkNowItem(
+          {
+            environmentId,
+            threadId: activeThread.id,
+            tasks: activeBackgroundTasks,
+            turnItems,
+            stopDisabled: backgroundStopDisabled,
+            stopping: isStoppingBackgroundWork,
+            onStop: handleStopBackgroundWorkStable,
+            onOpenThread: onOpenRelatedThreadStable,
+            reachableEnvironments,
+            parentRef: activeThreadRef,
+          },
+          messages,
+        );
   // The relative times read the clock; nowMinute re-renders them on the minute.
   const snoozedUntil = activeThreadShell?.snoozedUntil ?? null;
   const settledAt = activeThreadShell?.settledAt ?? null;

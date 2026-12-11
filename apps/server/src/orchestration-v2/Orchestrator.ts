@@ -257,10 +257,11 @@ import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from 
 import {
   type RunGroupMember,
   runGroupMember,
-  runGroupMembers,
   runGroupWake,
   runGroupWakeDetail,
 } from "./RunGroups.ts";
+import { runGroupMembers } from "@t3tools/shared/runGroups";
+import { failuresDiffer, recordTaskFailure } from "../promachos/taskFailures.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { AgentBatchUnlinkState, selectedPrRemovalPlan } from "./selectedPrRemoval.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -2033,6 +2034,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
+  // Fork (promachos-mode): status-line reports, read only when a task's failure record is full.
   const prismRecovery = yield* PrismRecovery.RecoveryHooks;
   const wightAdmission = yield* WightAdmission.AdmissionHooks;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
@@ -4539,6 +4541,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? {
               notification: {
                 source: item.source,
+                // Fork (promachos-mode): a requeued wake keeps its question.
+                ...(item.request === undefined ? {} : { request: item.request }),
                 outcome: item.outcome,
                 summary: item.summary,
                 ...(item.detail === undefined ? {} : { detail: item.detail }),
@@ -7692,9 +7696,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const madeGroup =
       groupsFork && sourceGroup === undefined ? newGroupFor(sourceProjection.thread) : undefined;
     const group = groupsFork ? (sourceGroup ?? madeGroup) : undefined;
+    // Fork (promachos-mode): the watch wakes behind the source's failure record, to cut it by run.
+    const failureWakeIds = (sourceProjection.thread.pullRequestFailures ?? []).map((failure) =>
+      MessageId.make(failure.wakeId),
+    );
+    const failureWakes =
+      failureWakeIds.length === 0
+        ? []
+        : [
+            ...(yield* projectionStore
+              .getMessagesById(sourceProjection.thread.id, failureWakeIds)
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestratorProjectionError({
+                      threadId: sourceProjection.thread.id,
+                      cause,
+                    }),
+                ),
+              )).values(),
+          ];
     const { targetThread, transfer } = yield* threadForkService
       .plan({
-        sourceProjection,
+        sourceProjection: { ...sourceProjection, messages: failureWakes },
         sourceRun,
         sourceProviderThread,
         sourceTokenUsage:
@@ -13534,6 +13558,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const { completionDelivery: priorDelivery, ...unobserved } = task;
     const followUp = task.result !== null && observation !== undefined;
+    const failureRecord = recordTaskFailure(
+      task,
+      observation?.result === undefined
+        ? null
+        : {
+            runId: observation.result.runId,
+            status: observation.result.status,
+            completedAt: DateTime.formatIso(now),
+          },
+    );
     const updatedTask: OrchestrationV2Subagent = {
       ...(followUp &&
       (priorDelivery?.state === "acknowledged" || priorDelivery?.state === "delivered")
@@ -13543,6 +13577,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(followUp && observation.result !== undefined
         ? { followUpResult: observation.result.text }
         : {}),
+      ...failureRecord,
       ...(observation?.result !== undefined
         ? {
             completionSource: {
@@ -13636,9 +13671,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: {
           ...item,
           remoteChild,
+          ...failureRecord,
           status: updatedTask.status,
           result: updatedTask.result,
-          completedAt: now,
+          // A follow-up keeps the task's first status; its end is not that status's time.
+          completedAt: followUp ? item.completedAt : now,
           updatedAt: now,
         } as OrchestrationV2TurnItem,
       });
@@ -20016,6 +20053,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           };
       // Fork: a stopped follow-up is not a result, so an unread one stays the one a wake sends.
       const keepsUnreadResult = explicitlyStopped && observedDelivery?.state === "pending";
+      const failureRecord = keepsUnreadResult
+        ? {}
+        : recordTaskFailure(task, {
+            runId: childRun.id,
+            status: terminalStatus,
+            completedAt: DateTime.formatIso(now),
+          });
       const updatedTask: OrchestrationV2Subagent = {
         ...resultTask,
         ...(keepsUnreadResult
@@ -20023,6 +20067,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : {
               completionSource: { runId: childRun.id, purpose: executionPurposeOf(childRun) },
               ...(followUp ? { followUpResult: result.text } : {}),
+              ...failureRecord,
             }),
         updatedAt: now,
         // The cancelling parent gets no wake, and the task records the run it settled from.
@@ -20163,7 +20208,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 },
               },
             ]),
-        ...(parentTurnItem === undefined || followUp
+        // Fork (promachos-mode): a follow-up updates the row only to carry a new failure.
+        ...(parentTurnItem === undefined ||
+        (followUp &&
+          !failuresDiffer(
+            failureRecord.failures,
+            parentTurnItem.type === "subagent" ? parentTurnItem.failures : undefined,
+          ))
           ? []
           : [
               {
@@ -20173,13 +20224,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ...(parentTurnItem.nodeId === null ? {} : { nodeId: parentTurnItem.nodeId }),
                 driver: task.driver,
                 occurredAt: now,
-                payload: {
-                  ...parentTurnItem,
-                  status: terminalStatus,
-                  result: result.text,
-                  completedAt: now,
-                  updatedAt: now,
-                },
+                payload: (followUp
+                  ? { ...parentTurnItem, ...failureRecord, updatedAt: now }
+                  : {
+                      ...parentTurnItem,
+                      ...failureRecord,
+                      status: terminalStatus,
+                      result: result.text,
+                      completedAt: now,
+                      updatedAt: now,
+                    }) as OrchestrationV2TurnItem,
               },
             ]),
         {

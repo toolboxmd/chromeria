@@ -42,6 +42,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import { withWriteSequence } from "../promachos/writeSequence.ts";
+import { withPullRequestFailureRecords } from "../promachos/pullRequestFailures.ts";
 import * as SqlError from "effect/sql/SqlError";
 
 import { readStopDescendantIds } from "../childThreads/stopDescendants.ts";
@@ -463,6 +465,8 @@ const layerBase: Layer.Layer<
       return Effect.gen(function* () {
         const normalized: Array<OrchestrationV2DomainEvent> = [];
         const pendingItems = new Map<TurnItemId, OrchestrationV2TurnItem>();
+        // Fork (promachos-mode): each kept item's stored row, so a rewrite keeps its sequence.
+        const storedRows = new Map<number, OrchestrationV2TurnItem>();
         for (const event of events) {
           if (event.type !== "turn-item.updated") {
             normalized.push(event);
@@ -482,15 +486,38 @@ const layerBase: Layer.Layer<
               itemId: payload.id,
             }));
           if (previous !== null && previous !== undefined) {
+            // Fork (promachos-mode): the write sequence alone is no change.
             const unchanged =
-              (yield* ProjectionStore.encodeTurnItemPayload(previous)) ===
+              (yield* ProjectionStore.encodeTurnItemPayload({
+                ...previous,
+                writeSequence: payload.writeSequence,
+              } as OrchestrationV2TurnItem)) ===
               (yield* ProjectionStore.encodeTurnItemPayload(payload));
             if (unchanged) continue;
           }
+          if (previous !== null && previous !== undefined)
+            storedRows.set(normalized.length, previous);
           pendingItems.set(payload.id, payload);
           normalized.push({ ...event, payload });
         }
-        return normalized;
+        // Fork (promachos-mode): inside the write transaction, the next events take the next
+        // sequences in order.
+        const [last] = yield* sql<{ readonly seq: number | null }>`
+          SELECT seq FROM sqlite_sequence WHERE name = 'orchestration_events'
+        `;
+        const base = last?.seq ?? 0;
+        // Fork (promachos-mode): a watch wake's failures join its thread's record as it is written.
+        const recorded = withPullRequestFailureRecords(normalized, base);
+        const rowIndex = new Map(normalized.map((event, index) => [event, index]));
+        return recorded.map((event, index) => {
+          const row = rowIndex.get(event);
+          return withWriteSequence(
+            event,
+            base + 1 + index,
+            base + 1,
+            row === undefined ? undefined : storedRows.get(row),
+          );
+        });
       });
     };
 
@@ -1424,7 +1451,11 @@ const layerBase: Layer.Layer<
         });
       const matches = (stored: OrchestrationV2StoredEvent) =>
         (provided.threadId === undefined || stored.event.threadId === provided.threadId) &&
-        (provided.eventType === undefined || stored.event.type === provided.eventType);
+        (provided.eventType === undefined || stored.event.type === provided.eventType) &&
+        // Fork (promachos-mode): the failure record stays on the server; clients get red lines.
+        !(
+          provided.bounded === true && stored.event.type === "thread.pull-request-failures-recorded"
+        );
       // Historical replay pages are released as they are consumed. The live
       // subscription stays unbounded and can retain events published during replay.
       const replay = (throughSequence: number) =>

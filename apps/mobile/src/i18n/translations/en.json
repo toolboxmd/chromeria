@@ -7771,6 +7771,22 @@
   "19dd7c79d1e9f4bd": "Watching",
   "92e9afbfdc86045e": "This server's host blocks the sandbox its browser runs in. Run this once on the host, then try again:",
   "edb75d060a9d1e01": "This server's host is missing libraries its browser needs. Run this once on the host, then try again:",
+  "97f1b372c651e479": ["Pull request #", ["number"]],
+  "1c6435a435507886": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Working on ", ["count"], " thing"],
+        "other": ["Working on ", ["count"], " things"]
+      }
+    ]
+  ],
+  "93648cc5856da9f4": "needs you",
+  "16c033c5dacc151a": [["running"], " of ", ["total"], " running"],
+  "c330893fdf28e9a1": [["title"], " failed"],
+  "edb3fca751c4b0dc": [["title"], " failed, +", ["count"], " more"],
+  "15745f6405c0a72f": [["title"], ", +", ["count"], " more"],
   "ced6b5dc74e91b82": "Relay returned status for a different environment.",
   "283d4534fc9560c4": "Relay returned status for a different environment endpoint.",
   "5363258747067212": "Relay returned a descriptor for a different environment.",
