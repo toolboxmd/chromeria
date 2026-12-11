@@ -4361,4 +4361,124 @@ describe("closed-unmerged pull request cleanup (#197)", () => {
       }),
     ),
   );
+
+  it.live(
+    "skips task-folder layout teardown when a closed PR is reopened during teardown measurement",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          let targetCheckout: string | undefined;
+          let reopenPr: (() => void) | undefined;
+          let reopened = false;
+          const hookedFs: FileSystem.FileSystem = {
+            ...baseFs,
+            readDirectory: (dirPath, options) =>
+              Effect.gen(function* () {
+                if (!reopened && targetCheckout !== undefined && dirPath === targetCheckout) {
+                  reopened = true;
+                  reopenPr?.();
+                }
+                return yield* baseFs.readDirectory(dirPath, options);
+              }),
+          };
+          const { service, fs, repo, command, setTaskFolders, setThreads, setBranchPullRequests } =
+            yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup).pipe(
+              Effect.provideService(FileSystem.FileSystem, hookedFs),
+            );
+          const remote = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-closed-tf-rem-" }),
+          );
+          yield* command(remote, ["init", "--bare", "-b", "main"]);
+          yield* command(repo, ["remote", "add", "origin", remote]);
+          yield* fs.writeFileString(
+            `${repo}/layout.cjs`,
+            `const { execFileSync } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const { T3_WORKTREE_PROJECT_PATH: project, T3_WORKTREE_BRANCH: branch } = process.env;
+if (process.argv[2] === "create") {
+  execFileSync("git", ["worktree", "add", "-b", branch, project, "main"]);
+} else {
+  writeFileSync("teardown-ran", "1");
+  execFileSync("git", ["worktree", "remove", project]);
+}`,
+          );
+          yield* fs.writeFileString(
+            `${repo}/t3.json`,
+            JSON.stringify({
+              worktreeLayout: {
+                create: "node layout.cjs create",
+                remove: "node layout.cjs remove",
+              },
+            }),
+          );
+          yield* command(repo, ["add", "t3.json", "layout.cjs"]);
+          yield* command(repo, ["commit", "-m", "add layout"]);
+          yield* command(repo, ["push", "-u", "origin", "main"]);
+          yield* command(repo, ["remote", "set-head", "origin", "main"]);
+          const context = yield* Layer.build(
+            layerTaskFoldersWithGit({
+              workspaceRoot: repo,
+              trackedFolders: [],
+              thread: null,
+            }).pipe(Layer.provide(NodeCrypto.layer)),
+          );
+          yield* Effect.provideContext(approveLayoutCommands, context);
+          const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+          const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+          const { taskFolder } = yield* taskFolders.create({
+            plan: plan!,
+            branch: "task",
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+          });
+          const checkout = taskFolder.projectPath;
+          yield* fs.writeFileString(`${checkout}/tracked.txt`, "pr commit\n");
+          yield* command(checkout, ["commit", "-am", "pr commit"]);
+          yield* command(checkout, ["push", "-u", "origin", "task"]);
+          const headSha = (yield* command(checkout, ["rev-parse", "HEAD"])).stdout.trim();
+          setTaskFolders(taskFolders);
+          setThreads([shell({ branch: "task", worktreePath: checkout })]);
+          const prBase = {
+            number: 1202,
+            title: "Closed task-folder PR",
+            url: "https://github.com/acme/repo/pull/1202",
+            baseRef: "main",
+            headRef: "task",
+            headSha,
+            repositoryKey: null,
+            mergedAt: null,
+          };
+          setBranchPullRequests({
+            task: {
+              ...prBase,
+              state: "closed",
+              closedAt: "2026-12-10T12:00:00.000Z",
+              updatedAt: "2026-12-10T12:00:00.000Z",
+            },
+          });
+          targetCheckout = checkout;
+          reopenPr = () => {
+            setBranchPullRequests({
+              task: {
+                ...prBase,
+                state: "open",
+                closedAt: null,
+                updatedAt: "2026-12-10T12:05:00.000Z",
+              },
+            });
+          };
+
+          const report = yield* service.runNow;
+          expect(reopened).toBe(true);
+          expect(yield* fs.exists(`${repo}/teardown-ran`)).toBe(false);
+          expect(yield* fs.exists(checkout)).toBe(true);
+          expect(report.entries.find((entry) => entry.path === checkout)).toMatchObject({
+            outcome: "kept",
+            reason: "Pull request is no longer closed",
+          });
+        }),
+      ),
+  );
 });

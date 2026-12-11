@@ -2143,7 +2143,7 @@ const make = Effect.gen(function* () {
                       ),
                     ),
                     Effect.filterOrElse(
-                      (inspected) => phase !== "remove" || inspected.keep !== null,
+                      (inspected) => inspected.keep !== null,
                       (inspected) =>
                         reverifyClosedPr.pipe(
                           Effect.map((reopened) =>
@@ -2151,7 +2151,8 @@ const make = Effect.gen(function* () {
                               ? { ...inspected, keep: reopened }
                               : {
                                   ...inspected,
-                                  ...(settings.worktreeKeepWhen === "any-local-files"
+                                  ...(phase === "remove" &&
+                                  settings.worktreeKeepWhen === "any-local-files"
                                     ? {
                                         beforeDelete: beforeDeleteIgnoredGuard(
                                           checkout.worktreePath,
