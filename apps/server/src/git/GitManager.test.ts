@@ -2223,6 +2223,178 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
   );
 
   it.effect(
+    "includeAllHeadRepositoryStates checks upstream when fork is default, uses owner:branch filter, probes ls-remote without tracking ref, and matches headSha on reused branches",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-r3-");
+        const forkDir = yield* createBareRemote();
+        yield* initRepo(repoDir);
+        yield* runGit(repoDir, ["remote", "add", "origin", forkDir]);
+        yield* runGit(repoDir, [
+          "remote",
+          "add",
+          "upstream",
+          "git@github.com:pingdotgg/codething-mvp.git",
+        ]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(repoDir, ["remote", "set-head", "origin", "main"]);
+
+        // 1. Branch pushed to origin, fork is default target, open PR exists in upstream.
+        yield* runGit(repoDir, [
+          "branch",
+          "--track",
+          "feature/fork-default-open-up",
+          "origin/main",
+        ]);
+        yield* runGit(repoDir, ["push", "origin", "feature/fork-default-open-up"]);
+
+        // 2. Branch pushed to origin WITHOUT a local remote-tracking ref.
+        yield* runGit(repoDir, ["checkout", "-b", "feature/no-tracking-ref", "origin/main"]);
+        yield* runGit(repoDir, ["push", "origin", "HEAD:refs/heads/feature/no-tracking-ref"]);
+        yield* runGit(repoDir, [
+          "update-ref",
+          "-d",
+          "refs/remotes/origin/feature/no-tracking-ref",
+        ]).pipe(Effect.ignore);
+        yield* runGit(repoDir, ["checkout", "main"]);
+
+        // 3. Reused fork branch with older merged #10 and newer closed #11 at currentHeadSha.
+        yield* runGit(repoDir, ["branch", "--track", "feature/reused-head", "origin/main"]);
+        yield* runGit(repoDir, ["push", "origin", "feature/reused-head"]);
+        const currentHeadSha = (yield* runGit(repoDir, [
+          "rev-parse",
+          "feature/reused-head",
+        ])).stdout.trim();
+
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          repoDir,
+          "origin",
+          "git@github.com:contributor/codething-mvp.git",
+          forkDir,
+        );
+
+        const { service, calls } = createFakeSourceControlProvider({
+          prListByRepository: {
+            "pingdotgg/codething-mvp": [
+              {
+                number: 501,
+                title: "Open upstream PR when fork is default",
+                url: "https://github.com/pingdotgg/codething-mvp/pull/501",
+                baseRefName: "main",
+                headRefName: "feature/fork-default-open-up",
+                state: "open",
+                isCrossRepository: true,
+                headRepositoryNameWithOwner: "contributor/codething-mvp",
+                headRepositoryOwnerLogin: "contributor",
+              },
+              {
+                number: 502,
+                title: "Open upstream PR for branch without tracking ref",
+                url: "https://github.com/pingdotgg/codething-mvp/pull/502",
+                baseRefName: "main",
+                headRefName: "feature/no-tracking-ref",
+                state: "open",
+                isCrossRepository: true,
+                headRepositoryNameWithOwner: "contributor/codething-mvp",
+                headRepositoryOwnerLogin: "contributor",
+              },
+            ],
+            "contributor/codething-mvp": [
+              {
+                number: 10,
+                title: "Older merged PR on reused branch",
+                url: "https://github.com/contributor/codething-mvp/pull/10",
+                baseRefName: "main",
+                headRefName: "feature/reused-head",
+                headSha: "a".repeat(40),
+                state: "merged",
+                updatedAt: "2026-11-01T00:00:00Z",
+                isCrossRepository: false,
+                headRepositoryNameWithOwner: "contributor/codething-mvp",
+                headRepositoryOwnerLogin: "contributor",
+              },
+              {
+                number: 11,
+                title: "Closed PR at current HEAD on reused branch",
+                url: "https://github.com/contributor/codething-mvp/pull/11",
+                baseRefName: "main",
+                headRefName: "feature/reused-head",
+                headSha: currentHeadSha,
+                state: "closed",
+                updatedAt: "2026-12-01T00:00:00Z",
+                isCrossRepository: false,
+                headRepositoryNameWithOwner: "contributor/codething-mvp",
+                headRepositoryOwnerLogin: "contributor",
+              },
+            ],
+          },
+        });
+
+        // Fork-as-default: createsChangeRequestsIn returns true for the fork (origin), not upstream.
+        const { manager: forkDefaultManager } = yield* makeManager({
+          sourceControlProvider: {
+            ...service,
+            createsChangeRequestsIn: ({ repository }) =>
+              Effect.succeed(repository === "contributor/codething-mvp"),
+          },
+        });
+
+        const openUpstreamWhenForkDefault = yield* forkDefaultManager.branchPullRequest(
+          { cwd: repoDir, branch: "feature/fork-default-open-up" },
+          { refresh: true, includeHeadRepository: true, includeAllHeadRepositoryStates: true },
+        );
+        expect(openUpstreamWhenForkDefault).toMatchObject({
+          number: 501,
+          state: "open",
+          repositoryKey: "github.com/pingdotgg/codething-mvp",
+        });
+        // Verify exact owner:branch headSelector was sent to listChangeRequests.
+        expect(
+          calls.some(
+            (call) =>
+              call.operation === "listChangeRequests" &&
+              call.headSelector === "contributor:feature/fork-default-open-up" &&
+              call.state === "open",
+          ),
+        ).toBe(true);
+
+        // Missing remote-tracking ref is detected via git ls-remote --heads.
+        const openWithoutTrackingRef = yield* forkDefaultManager.branchPullRequest(
+          { cwd: repoDir, branch: "feature/no-tracking-ref" },
+          { refresh: true, includeHeadRepository: true, includeAllHeadRepositoryStates: true },
+        );
+        expect(openWithoutTrackingRef).toMatchObject({
+          number: 502,
+          state: "open",
+          repositoryKey: "github.com/pingdotgg/codething-mvp",
+        });
+
+        // Reused fork branch with upstream-as-default: headSha picks closed #11 over older merged #10.
+        const { manager: upstreamDefaultManager } = yield* makeManager({
+          sourceControlProvider: {
+            ...service,
+            createsChangeRequestsIn: ({ repository }) =>
+              Effect.succeed(repository === "pingdotgg/codething-mvp"),
+          },
+        });
+        const matchedByHeadSha = yield* upstreamDefaultManager.branchPullRequest(
+          { cwd: repoDir, branch: "feature/reused-head" },
+          {
+            refresh: true,
+            includeHeadRepository: true,
+            includeAllHeadRepositoryStates: true,
+            headSha: currentHeadSha,
+          },
+        );
+        expect(matchedByHeadSha).toMatchObject({
+          number: 11,
+          state: "closed",
+          headSha: currentHeadSha,
+        });
+      }),
+  );
+
+  it.effect(
     "status does not inherit a release PR from a worktree's non-default base upstream",
     () =>
       Effect.gen(function* () {

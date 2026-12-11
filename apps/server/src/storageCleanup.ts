@@ -790,9 +790,8 @@ const make = Effect.gen(function* () {
   // Task-folder checkouts pass undefined to accept any branch: no thread branch follows them,
   // and removal keeps branches. "detached" is a detached HEAD on no branch, which only a merged
   // pull request can hold: `mergedHead` is the commit one was found to hold.
-  const isCheckedOutOnBranch = Effect.fn("StorageCleanup.isCheckedOutOnBranch")(function* (
+  const readSymbolicBranch = Effect.fn("StorageCleanup.readSymbolicBranch")(function* (
     cwd: string,
-    branch: string,
   ) {
     const symref = yield* git.execute({
       operation: "StorageCleanup.headBranch",
@@ -801,7 +800,16 @@ const make = Effect.gen(function* () {
       env: { GIT_DIR: path.join(cwd, ".git"), GIT_WORK_TREE: cwd },
       allowNonZeroExit: true,
     });
-    return symref.exitCode === 0 && trimAsciiWhitespace(symref.stdout) === `refs/heads/${branch}`;
+    if (symref.exitCode !== 0) return null;
+    const ref = trimAsciiWhitespace(symref.stdout);
+    return ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : null;
+  });
+
+  const isCheckedOutOnBranch = Effect.fn("StorageCleanup.isCheckedOutOnBranch")(function* (
+    cwd: string,
+    branch: string,
+  ) {
+    return (yield* readSymbolicBranch(cwd)) === branch;
   });
 
   const branchChanged = Effect.fn("StorageCleanup.branchChanged")(function* (
@@ -2519,6 +2527,185 @@ const make = Effect.gen(function* () {
             }),
           );
         }
+        type RemovalReasonKind = "merged-pr" | "closed-pr" | "other";
+        const effectiveRulesFor = (reasonKind: RemovalReasonKind): WorktreeCleanupRules =>
+          reasonKind === "merged-pr" || settings.worktreeKeepWhen === "any-local-files"
+            ? settings
+            : { ...settings, worktreeKeepWhen: "any-local-files" };
+        // Single fail-closed final gate executed inside withWorkspaceLease immediately before deletion
+        // for every removal (single worktree and task folder, every eligibility reason).
+        const finalRemovalGate = Effect.fnUntraced(function* (input: {
+          readonly targets: ReadonlyArray<{
+            readonly worktreePath: string;
+            readonly expectedBranch: string | null;
+            readonly expectedHeadSha: string | null;
+            readonly isPrimary: boolean;
+            readonly nestedCheckouts?: ReadonlySet<string>;
+          }>;
+          readonly reasonKind: RemovalReasonKind;
+          readonly effectiveRules: WorktreeCleanupRules;
+          readonly detachedPrimary: boolean;
+          readonly skipLocalFilesScan?: boolean;
+        }) {
+          return yield* Effect.gen(function* () {
+            const inspectedTargets: Array<{
+              readonly target: (typeof input.targets)[number];
+              readonly currentBranch: string | null;
+              readonly currentHeadSha: string;
+            }> = [];
+            // (a) Re-read local state now: symbolic HEAD and HEAD SHA for worktree and nested checkouts.
+            for (const target of input.targets) {
+              if (!(yield* fs.exists(target.worktreePath))) continue;
+              const currentBranch = yield* readSymbolicBranch(target.worktreePath);
+              const currentHeadSha = (yield* git.resolveCommit({
+                cwd: target.worktreePath,
+                revision: "HEAD",
+              })).commitSha;
+              if (target.expectedHeadSha !== null && currentHeadSha !== target.expectedHeadSha) {
+                return {
+                  keep: "commit changed since check",
+                  unsaved: null,
+                  targetPath: target.worktreePath,
+                };
+              }
+              if (
+                target.isPrimary &&
+                !input.detachedPrimary &&
+                (input.reasonKind === "closed-pr" || input.reasonKind === "merged-pr") &&
+                target.expectedBranch !== null &&
+                currentBranch !== target.expectedBranch
+              ) {
+                return {
+                  keep: "repository or branch changed since check",
+                  unsaved: null,
+                  targetPath: target.worktreePath,
+                };
+              }
+              inspectedTargets.push({ target, currentBranch, currentHeadSha });
+            }
+            // (b) Local files scan with any-local-files for closed-PR and age/settled/deleted rules.
+            if (input.skipLocalFilesScan !== true) {
+              for (const { target } of inspectedTargets) {
+                const localChanges = yield* inspectLocalChanges(
+                  target.worktreePath,
+                  input.effectiveRules,
+                  target.nestedCheckouts,
+                );
+                if (localChanges !== null) {
+                  const merged = yield* mergeWithSubmoduleUnsaved(
+                    target.worktreePath,
+                    input.effectiveRules,
+                    localChanges,
+                    target.nestedCheckouts,
+                  );
+                  return {
+                    keep: merged.reason,
+                    unsaved: merged,
+                    targetPath: target.worktreePath,
+                  };
+                }
+                const submodules = yield* submoduleRemoval(
+                  target.worktreePath,
+                  input.effectiveRules,
+                  target.nestedCheckouts,
+                );
+                if (submodules.reason !== null) {
+                  return {
+                    keep: submodules.reason,
+                    unsaved: submodules.unsaved ?? null,
+                    targetPath: target.worktreePath,
+                  };
+                }
+              }
+            }
+            // (c) Open-PR check for the worktree's branch and each nested checkout's branch across upstream and fork.
+            let primaryPr: GitManager.GitBranchPullRequest | null = null;
+            let primaryEntry: (typeof inspectedTargets)[number] | undefined;
+            for (const item of inspectedTargets) {
+              if (item.target.isPrimary) primaryEntry = item;
+              const branchToCheck =
+                item.currentBranch ??
+                (item.target.isPrimary && input.detachedPrimary
+                  ? null
+                  : item.target.expectedBranch);
+              if (branchToCheck === null) continue;
+              const pr = yield* gitManager.branchPullRequest(
+                { cwd: item.target.worktreePath, branch: branchToCheck },
+                {
+                  refresh: true,
+                  retryFailure: trigger === "manual",
+                  includeHeadRepository: true,
+                  includeAllHeadRepositoryStates: true,
+                  headSha: item.currentHeadSha,
+                },
+              );
+              if (pr?.state === "open") {
+                return {
+                  keep: "pull request is still open",
+                  unsaved: null,
+                  targetPath: item.target.worktreePath,
+                };
+              }
+              if (item.target.isPrimary) primaryPr = pr;
+            }
+            // (d) For closed-PR reason: PR still closed with headSha matching current HEAD from (a).
+            if (input.reasonKind === "closed-pr") {
+              const primaryBranch = primaryEntry?.currentBranch ?? null;
+              if (primaryEntry === undefined || primaryBranch === null) {
+                return {
+                  keep: "repository or branch changed since check",
+                  unsaved: null,
+                  targetPath: worktreePath,
+                };
+              }
+              const checkedOut =
+                primaryPr?.state === "closed" &&
+                primaryPr.headRef !== primaryBranch &&
+                (yield* gitManager.checkedOutPullRequest({
+                  cwd: primaryEntry.target.worktreePath,
+                  branch: primaryBranch,
+                  url: primaryPr.url,
+                }));
+              if (
+                !closedPullRequestEligible(primaryPr, {
+                  branch: primaryBranch,
+                  headSha: primaryEntry.currentHeadSha,
+                  checkedOut,
+                })
+              ) {
+                return {
+                  keep: "pull request state changed since check",
+                  unsaved: null,
+                  targetPath: primaryEntry.target.worktreePath,
+                };
+              }
+            }
+            // Re-read HEAD after provider lookups to reject commits made during network/CLI calls.
+            for (const { target, currentBranch, currentHeadSha } of inspectedTargets) {
+              const postBranch = yield* readSymbolicBranch(target.worktreePath);
+              const postHeadSha = (yield* git.resolveCommit({
+                cwd: target.worktreePath,
+                revision: "HEAD",
+              })).commitSha;
+              if (postHeadSha !== currentHeadSha || postBranch !== currentBranch) {
+                return {
+                  keep: "commit changed since check",
+                  unsaved: null,
+                  targetPath: target.worktreePath,
+                };
+              }
+            }
+            return { keep: null as string | null, unsaved: null, targetPath: worktreePath };
+          }).pipe(
+            Effect.catch((error) =>
+              Effect.succeed({
+                keep: cleanupFailureReason(error),
+                unsaved: null,
+                targetPath: worktreePath,
+              }),
+            ),
+          );
+        });
         // `projectHead` is the project checkout's commit the merge or unchanged rule passed; null
         // when age, settling or deletion removes the folder whatever its commits. `mergedHead` is
         // set when that commit is on no branch and a merged pull request holds it.
@@ -2526,9 +2713,9 @@ const make = Effect.gen(function* () {
           taskFolder: TaskFolder,
           projectHead: string | null,
           mergedHead?: string,
-          effectiveRules: WorktreeCleanupRules = settings,
-          reverifyBeforeRemove?: Effect.Effect<string | null, GitCommandError>,
+          reasonKind: RemovalReasonKind = "other",
         ) {
+          const effectiveRules = effectiveRulesFor(reasonKind);
           const blockedTaskFolder = yield* blockedSinceCheck();
           if (blockedTaskFolder !== null) return keep(blockedTaskFolder);
           return yield* withWorkspaceLease(
@@ -2547,6 +2734,24 @@ const make = Effect.gen(function* () {
                   readonly statusDigest: string;
                 }
               >();
+              let taskFolderGateChecked = false;
+              let taskFolderGateKeep: string | null = null;
+              const taskFolderTargets = taskFolder.repositories.map((repo) => ({
+                worktreePath: repo.worktreePath,
+                expectedBranch: repo.worktreePath === taskFolder.projectPath ? thread.branch : null,
+                expectedHeadSha: repo.worktreePath === taskFolder.projectPath ? projectHead : null,
+                isPrimary: repo.worktreePath === taskFolder.projectPath,
+                nestedCheckouts: new Set(
+                  taskFolder.repositories
+                    .filter((nested) => inside(repo.worktreePath, nested.worktreePath))
+                    .map((nested) =>
+                      path
+                        .relative(repo.worktreePath, nested.worktreePath)
+                        .split(path.sep)
+                        .join("/"),
+                    ),
+                ),
+              }));
               // Each checkout passes the checks a single worktree does, or it stays.
               const result = yield* taskFolders.remove({
                 root: taskFolder.root,
@@ -2583,16 +2788,23 @@ const make = Effect.gen(function* () {
                     ),
                     Effect.flatMap((inspected) =>
                       Effect.gen(function* () {
-                        if (
-                          phase === "remove" &&
-                          inspected.keep === null &&
-                          reverifyBeforeRemove !== undefined
-                        ) {
-                          const reverifiedReason = yield* reverifyBeforeRemove.pipe(
-                            Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
-                          );
-                          if (reverifiedReason !== null) {
-                            return { ...inspected, keep: reverifiedReason };
+                        if (phase === "remove" && inspected.keep === null) {
+                          if (!taskFolderGateChecked) {
+                            taskFolderGateChecked = true;
+                            const gate = yield* finalRemovalGate({
+                              targets: taskFolderTargets,
+                              reasonKind,
+                              effectiveRules,
+                              detachedPrimary: mergedHead !== undefined,
+                              skipLocalFilesScan: true,
+                            });
+                            taskFolderGateKeep = gate.keep;
+                            if (gate.unsaved !== null) {
+                              unsavedByCheckout.set(gate.targetPath, gate.unsaved);
+                            }
+                          }
+                          if (taskFolderGateKeep !== null) {
+                            return { ...inspected, keep: taskFolderGateKeep };
                           }
                         }
                         return {
@@ -2601,17 +2813,6 @@ const make = Effect.gen(function* () {
                           effectiveRules.worktreeKeepWhen === "any-local-files"
                             ? {
                                 beforeDelete: Effect.gen(function* () {
-                                  if (reverifyBeforeRemove !== undefined) {
-                                    const reverifiedReason = yield* reverifyBeforeRemove;
-                                    if (reverifiedReason !== null) {
-                                      return yield* new GitCommandError({
-                                        operation: "StorageCleanup.beforeDelete",
-                                        command: "git status",
-                                        cwd: checkout.worktreePath,
-                                        detail: reverifiedReason,
-                                      });
-                                    }
-                                  }
                                   const lateChanges = yield* inspectLocalChanges(
                                     checkout.worktreePath,
                                     effectiveRules,
@@ -2845,7 +3046,8 @@ const make = Effect.gen(function* () {
             });
           }
         });
-        if (taskFolder !== null && eligible) return yield* removeTaskFolder(taskFolder, null);
+        if (taskFolder !== null && eligible)
+          return yield* removeTaskFolder(taskFolder, null, undefined, "other");
         // The merge and unchanged rules read the thread's branch in the project checkout.
         if (taskFolder !== null && !taskFolder.projectIsWorktree) {
           yield* continueUnsavedWakeIfActive;
@@ -2871,8 +3073,7 @@ const make = Effect.gen(function* () {
             ? keepChanged
             : continueUnsavedWakeIfActive.pipe(Effect.andThen(Effect.sync(() => keep(reason))));
         const head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
-        let closedPr = false;
-        let ownBranchPullRequest: GitManager.GitBranchPullRequest | null | undefined;
+        let reasonKind: RemovalReasonKind = "other";
         if (!eligible && (unchangedApplies || settings.worktreeOnMerge)) {
           const repositoryCwd = path.resolve(project.workspaceRoot);
           const remotes = yield* git.execute({
@@ -3008,7 +3209,10 @@ const make = Effect.gen(function* () {
               headSha: head.commitSha,
               integrated: false,
             });
-            if (eligible) removalReason = "pull request was merged";
+            if (eligible) {
+              reasonKind = "merged-pr";
+              removalReason = "pull request was merged";
+            }
           } else if (
             !eligible &&
             remote !== null &&
@@ -3022,9 +3226,9 @@ const make = Effect.gen(function* () {
                 retryFailure: trigger === "manual",
                 includeHeadRepository: true,
                 includeAllHeadRepositoryStates: true,
+                headSha: head.commitSha,
               },
             );
-            ownBranchPullRequest = pullRequest;
             const checkedOut =
               (pullRequest?.state === "merged" || pullRequest?.state === "closed") &&
               pullRequest.headRef !== thread.branch &&
@@ -3045,7 +3249,7 @@ const make = Effect.gen(function* () {
                 branch: thread.branch,
                 headSha: head.commitSha,
               });
-            closedPr =
+            const closedPr =
               !mergedPr &&
               closedPullRequestEligible(pullRequest, {
                 branch: thread.branch,
@@ -3054,8 +3258,13 @@ const make = Effect.gen(function* () {
               }) &&
               (yield* isCheckedOutOnBranch(worktreePath, thread.branch));
             eligible = mergedPr || closedPr;
-            if (mergedPr) removalReason = "pull request was merged";
-            else if (closedPr) removalReason = "pull request was closed";
+            if (mergedPr) {
+              reasonKind = "merged-pr";
+              removalReason = "pull request was merged";
+            } else if (closedPr) {
+              reasonKind = "closed-pr";
+              removalReason = "pull request was closed";
+            }
           }
           // Squash and rebase merges leave a subagent's commits off the default branch, so
           // its work counts as shipped when a parent's merged pull request head contains it.
@@ -3098,81 +3307,10 @@ const make = Effect.gen(function* () {
         if (!eligible) {
           return yield* keepNotDue(notDueReason);
         }
-        // Overarching guard: never remove a worktree while its own branch has an open PR (upstream or fork).
-        if (!detached && thread.branch !== null) {
-          const ownPr =
-            ownBranchPullRequest !== undefined
-              ? ownBranchPullRequest
-              : yield* gitManager.branchPullRequest(
-                  { cwd: worktreePath, branch: thread.branch },
-                  {
-                    refresh: true,
-                    retryFailure: trigger === "manual",
-                    includeHeadRepository: true,
-                    includeAllHeadRepositoryStates: true,
-                  },
-                );
-          if (ownPr?.state === "open") {
-            return keep("pull request is still open");
-          }
-        }
-        // Closed-unmerged PR cleanup always uses any-local-files protection under every keepWhen.
-        const removalSettings: WorktreeCleanupRules =
-          closedPr && settings.worktreeKeepWhen !== "any-local-files"
-            ? { ...settings, worktreeKeepWhen: "any-local-files" }
-            : settings;
-        const reverifyClosedPullRequest =
-          closedPr && thread.branch !== null
-            ? Effect.gen(function* () {
-                if (!(yield* isCheckedOutOnBranch(worktreePath, thread.branch!))) {
-                  return "repository or branch changed since check";
-                }
-                const latestPr = yield* gitManager.branchPullRequest(
-                  { cwd: worktreePath, branch: thread.branch! },
-                  {
-                    refresh: true,
-                    retryFailure: trigger === "manual",
-                    includeHeadRepository: true,
-                    includeAllHeadRepositoryStates: true,
-                  },
-                );
-                const latestCheckedOut =
-                  latestPr?.state === "closed" &&
-                  latestPr.headRef !== thread.branch &&
-                  (yield* gitManager.checkedOutPullRequest({
-                    cwd: worktreePath,
-                    branch: thread.branch!,
-                    url: latestPr.url,
-                  }));
-                return closedPullRequestEligible(latestPr, {
-                  branch: thread.branch!,
-                  headSha: head.commitSha,
-                  checkedOut: latestCheckedOut,
-                })
-                  ? null
-                  : "pull request state changed since check";
-              }).pipe(
-                Effect.mapError((error) =>
-                  isGitCommandError(error)
-                    ? error
-                    : new GitCommandError({
-                        operation: "StorageCleanup.reverifyClosedPullRequest",
-                        command: "git",
-                        cwd: worktreePath,
-                        detail: cleanupFailureReason(error),
-                      }),
-                ),
-              )
-            : undefined;
+        const removalSettings = effectiveRulesFor(reasonKind);
         const mergedHead = detached ? head.commitSha : undefined;
         if (taskFolder !== null)
-          return yield* removeTaskFolder(
-            taskFolder,
-            head.commitSha,
-            mergedHead,
-            removalSettings,
-            reverifyClosedPullRequest,
-          );
+          return yield* removeTaskFolder(taskFolder, head.commitSha, mergedHead, reasonKind);
         // A full status walks the whole checkout, so only a removable worktree pays for it.
         const changes = yield* inspectLocalChanges(worktreePath, removalSettings);
         if (changes !== null) {
@@ -3204,41 +3342,41 @@ const make = Effect.gen(function* () {
             if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
             if (yield* branchChanged(worktreePath, thread.branch, mergedHead))
               return keep("repository or branch changed since check");
-            if (
-              (yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" })).commitSha !==
-              head.commitSha
-            )
-              return keep("commit changed since check");
-            if (reverifyClosedPullRequest !== undefined) {
-              const reverifiedReason = yield* reverifyClosedPullRequest;
-              if (reverifiedReason !== null) return keep(reverifiedReason);
-            }
-            const finalChanges = yield* inspectLocalChanges(worktreePath, removalSettings);
-            if (finalChanges !== null) {
-              const merged = yield* mergeWithSubmoduleUnsaved(
-                worktreePath,
-                removalSettings,
-                finalChanges,
-              );
-              yield* maybeWakeForUnsaved({
-                worktreeKey,
-                worktreePath,
-                thread,
-                deleted,
-                checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
-                targets: [
-                  {
-                    worktreePath,
-                    paths: merged.paths,
-                    statusDigest: merged.statusDigest,
-                  },
-                ],
-                paths: merged.paths,
-                complete: merged.complete,
-              });
-              return keep(merged.reason);
-            }
             if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
+            const gate = yield* finalRemovalGate({
+              targets: [
+                {
+                  worktreePath,
+                  expectedBranch: thread.branch,
+                  expectedHeadSha: head.commitSha,
+                  isPrimary: true,
+                },
+              ],
+              reasonKind,
+              effectiveRules: removalSettings,
+              detachedPrimary: detached,
+            });
+            if (gate.keep !== null) {
+              if (gate.unsaved !== null) {
+                yield* maybeWakeForUnsaved({
+                  worktreeKey,
+                  worktreePath,
+                  thread,
+                  deleted,
+                  checkBlocked: blockedSinceCheck().pipe(Effect.orElseSucceed(() => "blocked")),
+                  targets: [
+                    {
+                      worktreePath: gate.targetPath,
+                      paths: gate.unsaved.paths,
+                      statusDigest: gate.unsaved.statusDigest,
+                    },
+                  ],
+                  paths: gate.unsaved.paths,
+                  complete: gate.unsaved.complete,
+                });
+              }
+              return keep(gate.keep);
+            }
             const submodules = yield* submoduleRemoval(worktreePath, removalSettings);
             if (submodules.reason !== null) {
               if (submodules.unsaved !== undefined) {
