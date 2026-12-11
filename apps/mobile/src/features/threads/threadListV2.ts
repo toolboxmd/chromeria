@@ -55,7 +55,12 @@ import {
   resolveThreadActivityTimestamp,
   sortPinnedThreadsByOrderKey,
 } from "@t3tools/client-runtime/state/thread-sort";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  ProjectId,
+  ScopedProjectRef,
+  SidebarThreadSortOrder,
+} from "@t3tools/contracts";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 
 import type { ThreadListProvider } from "../../state/thread-list-environments";
@@ -307,17 +312,65 @@ export function threadListV2RowAccessibilityLabel(
 
 export const resolveThreadListV2RowStatus = resolveThreadListRowStatus;
 
+function parseTimestampMs(isoDate: string): number {
+  const parsed = Date.parse(isoDate);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function sortThreadListV2ActiveRows(
+  threads: readonly EnvironmentThreadShell[],
+  threadSortOrder: SidebarThreadSortOrder | undefined,
+  workingShelfEnabled: boolean,
+  inboxReturnAt?: (thread: EnvironmentThreadShell) => number | undefined,
+  context?: readonly EnvironmentThreadShell[],
+): EnvironmentThreadShell[] {
+  if (!workingShelfEnabled || threadSortOrder === "created_at") {
+    return sortActiveThreadsByOrderKey(threads, threadSortOrder, context);
+  }
+  // The automatic inbox order counts returns from Working and ignores saved drag positions.
+  const inboxRow = (thread: EnvironmentThreadShell) => {
+    const returnedAt = Math.max(
+      parseTimestampMs(thread.createdAt),
+      parseTimestampMs(thread.latestRun?.requestedAt ?? ""),
+      parseTimestampMs(thread.latestRun?.completedAt ?? ""),
+      inboxReturnAt?.(thread) ?? 0,
+    );
+    const unsettledAt =
+      returnedAt > parseTimestampMs(thread.unsettledAt ?? "")
+        ? new Date(returnedAt).toISOString()
+        : thread.unsettledAt;
+    return { ...thread, unsettledAt, activeOrderKey: null, thread };
+  };
+  return sortActiveThreadsByOrderKey(
+    threads.map(inboxRow),
+    "updated_at",
+    // Group members in other sections still hold their group's place.
+    context?.filter((thread) => thread.group).map(inboxRow),
+  ).map(({ thread }) => thread);
+}
+
+/** The Promachos home's projects, whose unpinned threads sit in his shelf. */
+function promachosProjectKeys(refs: ReadonlyArray<ScopedProjectRef> = []): ReadonlySet<string> {
+  return new Set(refs.map((ref) => `${ref.environmentId}:${ref.projectId}`));
+}
+
+/** Canonical card section for Move up/down, independent of search or scope. */
 export function getThreadListV2OrderedSection(input: {
   readonly threads: readonly EnvironmentThreadShell[];
+  readonly promachosHomeRefs?: ReadonlyArray<ScopedProjectRef>;
   readonly section: "pinned" | "active";
   readonly pendingOrder?: PendingThreadOrder | null;
+  readonly threadSortOrder?: SidebarThreadSortOrder;
   readonly now: string;
   readonly delegatedUnderParent?: ReadonlySet<string>;
   readonly settlementEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly snoozeEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly queuedThreadKeys?: ReadonlySet<string>;
+  readonly workingShelfEnabled?: boolean;
+  readonly inboxReturnAt?: (thread: EnvironmentThreadShell) => number | undefined;
 }): EnvironmentThreadShell[] {
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
+  const promachosKeys = promachosProjectKeys(input.promachosHomeRefs);
   const visible = filterVisibleThreadListThreads(input.threads, {
     delegatedUnderParent: input.delegatedUnderParent,
   });
@@ -330,14 +383,24 @@ export function getThreadListV2OrderedSection(input: {
       thread.settledOverride === "settled" &&
       queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`) !== true;
     return (
-      resolveThreadListSection({ snoozed, settled, pinned: thread.pinnedAt != null }) ===
-      input.section
+      resolveThreadListSection({
+        snoozed,
+        settled,
+        pinned: thread.pinnedAt != null,
+        promachos: promachosKeys.has(`${thread.environmentId}:${thread.projectId}`),
+      }) === input.section
     );
   });
   const ordered =
     input.section === "pinned"
       ? sortPinnedThreadsByOrderKey(threads)
-      : sortActiveThreadsByOrderKey(threads, undefined, visible);
+      : sortThreadListV2ActiveRows(
+          threads,
+          input.threadSortOrder,
+          input.workingShelfEnabled === true,
+          input.inboxReturnAt,
+          visible,
+        );
   const pending =
     input.pendingOrder?.section === input.section
       ? reconcilePendingThreadOrder(input.pendingOrder, ordered)
@@ -367,6 +430,10 @@ export interface ThreadListV2Layout {
   readonly hiddenSettledCount: number;
   /** The settled rows the shelf may list, before its visible limit. */
   readonly listedSettledThreads: ReadonlyArray<EnvironmentThreadShell>;
+  /** Promachos home threads matching the current filters, including collapsed rows. */
+  readonly promachosCount: number;
+  readonly promachosShelfHeaderIndex: number | null;
+  /** Working threads folded away by the Working section beta. */
   readonly workingCount: number;
   readonly workingShelfHeaderIndex: number | null;
   readonly snoozedCount: number;
@@ -402,6 +469,15 @@ export interface ThreadListV2PendingListItem {
   readonly showTrailingDivider: boolean;
 }
 
+export interface ThreadListV2PromachosShelfListItem {
+  readonly type: "v2-promachos-shelf";
+  readonly key: "v2-promachos-shelf";
+  readonly count: number;
+  readonly expanded: boolean;
+  /** See the snoozed shelf header's field. */
+  readonly disabled: boolean;
+}
+
 export interface ThreadListV2WorkingShelfListItem {
   readonly type: "v2-working-shelf";
   readonly key: "v2-working-shelf";
@@ -432,6 +508,7 @@ export type ThreadListV2ListItem =
   | ThreadListV2PendingListItem
   | ThreadListV2ProjectFolderListItem
   | ThreadListV2ProjectFolderMoreListItem
+  | ThreadListV2PromachosShelfListItem
   | ThreadListV2WorkingShelfListItem
   | ThreadListV2SnoozedShelfListItem
   | ThreadListV2SettledShelfListItem;
@@ -444,6 +521,7 @@ export function isThreadListV2ListItem(value: {
     value.type === "v2-pending" ||
     value.type === "v2-project-folder" ||
     value.type === "v2-project-folder-more" ||
+    value.type === "v2-promachos-shelf" ||
     value.type === "v2-working-shelf" ||
     value.type === "v2-snoozed-shelf" ||
     value.type === "v2-settled-shelf"
@@ -486,6 +564,13 @@ export function threadListV2ListItemsAreEqual(
     case "v2-project-folder":
     case "v2-project-folder-more":
       return projectFolderListItemsAreEqual(previous, item);
+    case "v2-promachos-shelf":
+      return (
+        previous.type === "v2-promachos-shelf" &&
+        previous.count === item.count &&
+        previous.expanded === item.expanded &&
+        previous.disabled === item.disabled
+      );
     case "v2-working-shelf":
       return (
         previous.type === "v2-working-shelf" &&
@@ -537,7 +622,10 @@ export function buildThreadListV2ListItems(input: {
   readonly items: ReadonlyArray<ThreadListV2Item>;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly projectFolders?: ThreadListV2Layout["projectFolders"];
+  readonly promachosCount?: number;
+  readonly promachosShelfHeaderIndex?: number | null;
   readonly workingCount?: number;
+  readonly promachosShelfExpanded?: boolean;
   readonly workingShelfExpanded?: boolean;
   readonly workingShelfHeaderIndex?: number | null;
   readonly snoozedCount?: number;
@@ -610,7 +698,10 @@ export function buildThreadListV2ListItems(input: {
   const settledCount = input.settledCount ?? 0;
   const settledShelfHeaderIndex = input.settledShelfHeaderIndex ?? null;
   const snoozedEnd = settledShelfHeaderIndex ?? threadItems.length;
-  const workingEnd = snoozedShelfHeaderIndex ?? snoozedEnd;
+  const promachosCount = input.promachosCount ?? 0;
+  const promachosShelfHeaderIndex = input.promachosShelfHeaderIndex ?? null;
+  const promachosEnd = snoozedShelfHeaderIndex ?? snoozedEnd;
+  const workingEnd = promachosShelfHeaderIndex ?? promachosEnd;
   const activeEnd = workingShelfHeaderIndex ?? workingEnd;
   const shelfDisabled = input.shelfPreferencesLoading === true;
   const result: ThreadListV2ListItem[] = [
@@ -628,6 +719,16 @@ export function buildThreadListV2ListItems(input: {
       disabled: shelfDisabled,
     });
     result.push(...threadItems.slice(workingShelfHeaderIndex, workingEnd));
+  }
+  if (promachosShelfHeaderIndex !== null && promachosCount > 0) {
+    result.push({
+      type: "v2-promachos-shelf",
+      key: "v2-promachos-shelf",
+      count: promachosCount,
+      expanded: input.promachosShelfExpanded === true,
+      disabled: shelfDisabled,
+    });
+    result.push(...threadItems.slice(promachosShelfHeaderIndex, promachosEnd));
   }
   if (snoozedShelfHeaderIndex !== null && snoozedCount > 0) {
     result.push({
@@ -664,7 +765,9 @@ const sortSettledThreadsReusingLast = createMemoizedSettledThreadSorter<Environm
 
 export function buildThreadListV2Items(input: {
   readonly pendingOrder?: PendingThreadOrder | null;
+  readonly threadSortOrder?: SidebarThreadSortOrder;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly promachosHomeRefs?: ReadonlyArray<ScopedProjectRef>;
   readonly environmentId: EnvironmentId | null;
   readonly projectRefs?: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
@@ -680,6 +783,9 @@ export function buildThreadListV2Items(input: {
   readonly settledLimit?: number;
   readonly now: string;
   readonly workingShelfEnabled?: boolean;
+  /** Expands the Promachos shelf into cards. Search also reveals matching rows. */
+  readonly promachosShelfExpanded?: boolean;
+  /** Expands the Working shelf into rows. Collapsed is the default. */
   readonly workingShelfExpanded?: boolean;
   readonly projectFolders?: ThreadListV2ProjectFolders | null;
   readonly isWorking?: (thread: EnvironmentThreadShell) => boolean;
@@ -721,6 +827,8 @@ export function buildThreadListV2Items(input: {
     queuedThreadKeys: input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined,
     workingShelfEnabled,
     sortActiveBySend: projectFolders !== null,
+    threadSortOrder: input.threadSortOrder,
+    promachosProjectKeys: promachosProjectKeys(input.promachosHomeRefs),
     isWorking: input.isWorking,
     inboxReturnAt: input.inboxReturnAt,
     sortSettled: sortSettledThreadsReusingLast,
@@ -731,7 +839,7 @@ export function buildThreadListV2Items(input: {
     // the web sidebar do, then threads listed for their messages in the
     // server's order. Each row keeps its shelf's look.
     const { titleMatches, contentMatches } = searchThreadList(
-      filterSearchableThreads(partition.searchableThreads),
+      filterSearchableThreads(partition.searchableThreads, { keepDelegated: true }),
       input.searchQuery,
       input.matchedThreadKeys,
       Date.parse(now),
@@ -770,6 +878,8 @@ export function buildThreadListV2Items(input: {
       })),
       hiddenSettledCount: 0,
       listedSettledThreads: [],
+      promachosCount: 0,
+      promachosShelfHeaderIndex: null,
       workingCount: 0,
       workingShelfHeaderIndex: null,
       snoozedCount: 0,
@@ -785,14 +895,31 @@ export function buildThreadListV2Items(input: {
   const orderedPinned = adjacentGroupMembers(
     applyPendingThreadOrder(partition.pinnedThreads, "pinned", pending),
   );
+  // Chromeria (toolboxmd fork): the user's sort order, and with the Working shelf the inbox order.
   const orderedActive =
-    projectFolders !== null || workingShelfEnabled
+    projectFolders !== null
       ? partition.activeThreads
       : adjacentGroupMembers(
-          applyPendingThreadOrder(partition.activeThreads, "active", pending),
+          applyPendingThreadOrder(
+            sortThreadListV2ActiveRows(
+              partition.activeThreads,
+              input.threadSortOrder,
+              workingShelfEnabled,
+              input.inboxReturnAt,
+              partition.visibleThreads,
+            ),
+            "active",
+            workingShelfEnabled ? null : pending,
+          ),
           true,
         );
   const selectedThreadKey = input.selectedThreadKey ?? null;
+  const visiblePromachos =
+    input.promachosShelfExpanded === true
+      ? partition.promachosThreads
+      : partition.promachosThreads.filter(
+          (thread) => `${thread.environmentId}:${thread.id}` === selectedThreadKey,
+        );
   const shelves = deriveThreadListShelves({
     workingThreads: partition.workingThreads,
     snoozedThreads: partition.snoozedThreads,
@@ -854,6 +981,17 @@ export function buildThreadListV2Items(input: {
       isLast: false,
     });
   }
+  const promachosShelfHeaderIndex = partition.promachosThreads.length > 0 ? items.length : null;
+  for (const thread of visiblePromachos) {
+    items.push({
+      thread,
+      variant: "card",
+      snoozed: false,
+      pinned: false,
+      wokeAt: resolveThreadListV2WokeAt(thread, { now }),
+      isLast: false,
+    });
+  }
   const snoozedShelfHeaderIndex = shelves.snoozedCount > 0 ? items.length : null;
   const visibleSnoozedThreadsGroups = threadGroupRows(shelves.visibleSnoozedThreads);
   for (const thread of shelves.visibleSnoozedThreads) {
@@ -892,6 +1030,8 @@ export function buildThreadListV2Items(input: {
     projectFolders: builtFolders?.folders ?? null,
     hiddenSettledCount: shelves.hiddenSettledCount,
     listedSettledThreads: shelves.listedSettledThreads,
+    promachosCount: partition.promachosThreads.length,
+    promachosShelfHeaderIndex,
     workingCount: shelves.workingCount,
     workingShelfHeaderIndex,
     snoozedCount: shelves.snoozedCount,

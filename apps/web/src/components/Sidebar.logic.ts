@@ -8,6 +8,7 @@ import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import {
   filterVisibleThreadListThreads,
   type ThreadListSection,
+  type VisibleThreadListThread,
 } from "@t3tools/client-runtime/state/thread-list";
 import {
   hasUnseenCompletion,
@@ -209,6 +210,17 @@ export const animateSidebarLayoutChanges: AnimateLayoutChanges = (args) =>
 
 export type SidebarSection = ThreadListSection;
 
+/** Collapsed shelves retain the open thread without expanding or exposing hidden rows to shortcuts. */
+export function visibleSidebarShelfThreads<
+  T extends { readonly environmentId: string; readonly id: string },
+>(threads: readonly T[], expanded: boolean, selectedThreadKey: string | null): readonly T[] {
+  return expanded
+    ? threads
+    : threads.filter((thread) => `${thread.environmentId}:${thread.id}` === selectedThreadKey);
+}
+
+/** Sortable ids: thread rows use their scoped key; structural items use a
+    colon-free prefix: scoped thread keys always contain a colon. */
 const SIDEBAR_MARKER_PREFIX = "sidebar-marker-";
 
 export type SidebarListMarker =
@@ -217,6 +229,7 @@ export type SidebarListMarker =
   | "settled-placeholder"
   | "pinned-divider"
   | "working-header"
+  | "promachos-header"
   | "snoozed-header"
   | "settled-header";
 
@@ -255,6 +268,7 @@ function sectionAtSidebarSlot(items: readonly SidebarListItem[], index: number):
     if (item.kind !== "marker") continue;
     if (item.marker === "pinned-divider") section = "active";
     else if (item.marker === "working-header") section = "working";
+    else if (item.marker === "promachos-header") section = "promachos";
     else if (item.marker === "snoozed-header") section = "snoozed";
     else if (item.marker === "settled-header") section = "settled";
   }
@@ -329,7 +343,7 @@ export function resolveSidebarDropTarget(
   }
   const moved = [...rest.slice(0, at), ...block, ...rest.slice(at)];
   const section = sectionAtSidebarSlot(moved, at);
-  if (section === "working" || section === "snoozed") return null;
+  if (section === "working" || section === "promachos" || section === "snoozed") return null;
   if (active.kind === "group" && (section !== active.section || section === "settled")) return null;
   const pinnedOrder: string[] = [];
   const activeOrder: string[] = [];
@@ -342,6 +356,7 @@ export function resolveSidebarDropTarget(
       if (item.marker === "pinned-divider") currentSection = "active";
       else if (
         item.marker === "working-header" ||
+        item.marker === "promachos-header" ||
         item.marker === "snoozed-header" ||
         item.marker === "settled-header"
       )
@@ -454,7 +469,8 @@ type SidebarThreadDropPlan =
     }
   | {
       readonly kind: "move-active";
-      readonly order: readonly string[];
+      /** Null for a time-ordered move, which writes no position. */
+      readonly order: readonly string[] | null;
       readonly assignments: ReadonlyArray<{ readonly id: string; readonly orderKey: string }>;
       readonly unpin: boolean;
       readonly unsettle: boolean;
@@ -468,7 +484,8 @@ export function resolveSidebarDropVerb(
   from: SidebarSection,
   to: SidebarSection | null,
 ): SidebarDropVerb | null {
-  if (to === null || to === from || to === "working" || to === "snoozed") return null;
+  if (to === null || to === from || to === "working" || to === "promachos" || to === "snoozed")
+    return null;
   if (to === "pinned") return "pin";
   if (to === "settled") return "settle";
   if (from === "pinned") return "unpin";
@@ -584,6 +601,8 @@ export function planSidebarThreadDrop(input: {
   readonly reorderableKeys: ReadonlySet<string>;
   readonly activeOrder: readonly string[];
   readonly activeKeysById: ReadonlyMap<string, string | null | undefined>;
+  /** Fork: Promachos threads return to his time-ordered shelf, not an Active position. */
+  readonly activeTimeOrdered?: boolean;
 }): SidebarThreadDropPlan {
   const {
     activeKey,
@@ -708,6 +727,18 @@ export function planSidebarThreadDrop(input: {
   };
   switch (target.section) {
     case "active": {
+      if (input.activeTimeOrdered) {
+        return activeSection === "active"
+          ? { kind: "none" }
+          : {
+              kind: "move-active",
+              order: null,
+              assignments: [],
+              unpin: activePinned,
+              unsettle: activeSettled,
+              unsnooze: activeSection === "snoozed",
+            };
+      }
       const order = target.activeOrder;
       if (
         activeSection === "active" &&
@@ -848,6 +879,34 @@ export async function deleteSelectedThreadEntries<
   }
 
   return { deletedThreadKeys, firstFailure };
+}
+
+export function isSidebarSubagentThread(
+  thread: Pick<SidebarThreadSummary, "lineage"> & {
+    readonly delegatedFrom?: SidebarThreadSummary["delegatedFrom"];
+  },
+): boolean {
+  return (
+    thread.lineage.relationshipToParent === "subagent" ||
+    (thread.delegatedFrom != null && thread.lineage.relationshipToParent !== "fork")
+  );
+}
+
+/**
+ * Chromeria (toolboxmd fork): while searching, tasks linked environments run for a
+ * listed thread (`delegatedUnderParent`) are listed too; only provider-native
+ * subagents stay under their parent.
+ */
+export function filterSidebarV2VisibleThreads<T extends VisibleThreadListThread>(
+  threads: readonly T[],
+  scopedProjectKeys: ReadonlySet<string> | null,
+  delegatedUnderParent: ReadonlySet<string>,
+  searchQuery = "",
+): T[] {
+  return filterVisibleThreadListThreads(threads, {
+    scopedProjectKeys,
+    ...(searchQuery.trim().length > 0 ? {} : { delegatedUnderParent }),
+  });
 }
 
 export function buildBulkTitleRegenerationContextMenuItem(input: {

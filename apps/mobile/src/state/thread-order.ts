@@ -3,6 +3,8 @@ import { createPendingThreadOrderHold } from "@t3tools/client-runtime/state/thre
 import { Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "./atom-registry";
+import { mobileThreadSortOrderAtom } from "./preferences";
+import { promachosHomeRefsAtom } from "./promachos-home";
 import { environmentServerConfigsAtom } from "./server";
 import { steadyNavigationThreadShellsAtom } from "./threads";
 import { queuedThreadKeysAtom } from "./use-thread-outbox";
@@ -17,6 +19,10 @@ export const { pendingThreadOrderAtom, getPendingThreadOrder, beginPendingThread
     threadsAtom: steadyNavigationThreadShellsAtom,
     serverConfigsAtom: environmentServerConfigsAtom,
     queuedThreadKeysAtom,
+    sectionOptionsAtom: Atom.make((get) => ({
+      threadSortOrder: get(mobileThreadSortOrderAtom),
+      promachosHomeRefs: get(promachosHomeRefsAtom),
+    })),
     label: "mobile:pending-thread-order",
   });
 
