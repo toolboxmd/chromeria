@@ -47,7 +47,7 @@ import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts
 import * as TerminalManager from "./terminal/Manager.ts";
 import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { ServerActivation } from "./serverActivation.ts";
-import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
+import { withGitCheckoutLease, withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import { describe, expect, it } from "@effect/vitest";
 import {
   CheckpointScopeId,
@@ -6858,6 +6858,665 @@ if (operation === "create") {
           expect(yield* fs.exists(worktree)).toBe(true);
           expect(yield* fs.readFileString(`${worktree}/tracked.txt`)).toBe(
             "local unpushed commit B\n",
+          );
+        }),
+      ),
+  );
+
+  // Round 5 real-git regressions: beforeDelete HEAD re-read, locked worktree pre-clean check,
+  // nested checkout workspace leases, and local-files scan after provider lookups in finalRemovalGate.
+  it.live(
+    "keeps a single worktree and a task-folder checkout if HEAD switches to detached and commits right before beforeDelete",
+    () =>
+      Effect.gen(function* () {
+        // 1a) Single worktree: detach + unpushed commit during removeLinkedWorktree's lock check.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const baseFs = yield* FileSystem.FileSystem;
+            let worktreeLockFile: string | undefined;
+            let targetWorktree: string | undefined;
+            let detachedDuringRemoval = false;
+            const hookedFs: FileSystem.FileSystem = {
+              ...baseFs,
+              stat: (filePath) =>
+                Effect.gen(function* () {
+                  if (
+                    !detachedDuringRemoval &&
+                    worktreeLockFile !== undefined &&
+                    targetWorktree !== undefined &&
+                    filePath === worktreeLockFile
+                  ) {
+                    detachedDuringRemoval = true;
+                    NodeChildProcess.execFileSync("git", ["checkout", "--detach", "HEAD"], {
+                      cwd: targetWorktree,
+                    });
+                    NodeFS.writeFileSync(
+                      `${targetWorktree}/tracked.txt`,
+                      "late detached unpushed commit\n",
+                    );
+                    NodeChildProcess.execFileSync(
+                      "git",
+                      ["commit", "-am", "late detached unpushed commit"],
+                      { cwd: targetWorktree },
+                    );
+                  }
+                  return yield* baseFs.stat(filePath);
+                }),
+            };
+            const { service, fs, repo, worktree, command, setBranchPullRequestResolver } =
+              yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup).pipe(
+                Effect.provideService(FileSystem.FileSystem, hookedFs),
+              );
+            const remote = yield* fs.realPath(
+              yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-r5-head-rem-" }),
+            );
+            yield* command(remote, ["init", "--bare", "-b", "main"]);
+            yield* command(repo, ["remote", "add", "origin", remote]);
+            yield* command(repo, ["push", "-u", "origin", "main"]);
+            yield* command(repo, ["remote", "set-head", "origin", "main"]);
+            yield* fs.writeFileString(`${worktree}/tracked.txt`, "merged commit\n");
+            yield* command(worktree, ["commit", "-am", "merged commit"]);
+            yield* command(worktree, ["push", "-u", "origin", "feature"]);
+            const headSha = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+            yield* command(repo, ["merge", "--ff-only", "feature"]);
+            yield* command(repo, ["push", "origin", "main"]);
+
+            const adminDir = (yield* command(worktree, [
+              "rev-parse",
+              "--absolute-git-dir",
+            ])).stdout.trim();
+            targetWorktree = worktree;
+            worktreeLockFile = `${adminDir}/locked`;
+
+            const ownerMap = new Map([[remote, "acme/project"]]);
+            setBranchPullRequestResolver(
+              makeOwnerBranchPrResolver(ownerMap, () => ({
+                "acme/project:feature": {
+                  number: 1501,
+                  title: "Merged PR",
+                  url: "https://github.com/acme/project/pull/1501",
+                  baseRef: "main",
+                  headRef: "feature",
+                  headSha,
+                  state: "merged",
+                  repositoryKey: "github.com/acme/project",
+                  closedAt: null,
+                  mergedAt: "2026-12-10T12:00:00.000Z",
+                  updatedAt: "2026-12-10T12:00:00.000Z",
+                },
+              })),
+            );
+
+            const report = yield* service.runNow;
+            expect(detachedDuringRemoval).toBe(true);
+            expect(report.entries[0]).toMatchObject({
+              outcome: "kept",
+              reason: "Commit changed since check",
+            });
+            expect(yield* fs.exists(worktree)).toBe(true);
+            expect(yield* fs.readFileString(`${worktree}/tracked.txt`)).toBe(
+              "late detached unpushed commit\n",
+            );
+          }),
+        );
+
+        // 1b) Task folder checkout: detach + unpushed commit during removeLinkedWorktree's lock check.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const baseFs = yield* FileSystem.FileSystem;
+            let apiLockFile: string | undefined;
+            let targetApiWorktree: string | undefined;
+            let detachedApiDuringRemoval = false;
+            const hookedFs: FileSystem.FileSystem = {
+              ...baseFs,
+              stat: (filePath) =>
+                Effect.gen(function* () {
+                  if (
+                    !detachedApiDuringRemoval &&
+                    apiLockFile !== undefined &&
+                    targetApiWorktree !== undefined &&
+                    filePath === apiLockFile
+                  ) {
+                    detachedApiDuringRemoval = true;
+                    NodeChildProcess.execFileSync("git", ["checkout", "--detach", "HEAD"], {
+                      cwd: targetApiWorktree,
+                    });
+                    NodeFS.writeFileSync(
+                      `${targetApiWorktree}/tracked.txt`,
+                      "late detached api commit\n",
+                    );
+                    NodeChildProcess.execFileSync(
+                      "git",
+                      ["commit", "-am", "late detached api commit"],
+                      { cwd: targetApiWorktree },
+                    );
+                  }
+                  return yield* baseFs.stat(filePath);
+                }),
+            };
+            const {
+              service,
+              fs,
+              repo,
+              command,
+              setTaskFolders,
+              setThreads,
+              setBranchPullRequestResolver,
+            } = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 1,
+              worktreeOnMerge: false,
+              worktreeOnDelete: false,
+            }).pipe(Effect.provideService(FileSystem.FileSystem, hookedFs));
+            const projectRemote = yield* fs.realPath(
+              yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-r5-tf-head-proj-rem-" }),
+            );
+            yield* command(projectRemote, ["init", "--bare", "-b", "main"]);
+            yield* command(repo, ["remote", "add", "origin", projectRemote]);
+            yield* command(repo, ["push", "-u", "origin", "main"]);
+
+            const apiRemote = yield* fs.realPath(
+              yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-r5-tf-head-api-rem-" }),
+            );
+            yield* command(apiRemote, ["init", "--bare", "-b", "main"]);
+            const apiFolder = `${repo}/dist/api`;
+            yield* fs.makeDirectory(apiFolder, { recursive: true });
+            yield* command(apiFolder, ["init", "-b", "main"]);
+            yield* command(apiFolder, ["config", "user.email", "cleanup@example.test"]);
+            yield* command(apiFolder, ["config", "user.name", "Cleanup test"]);
+            yield* fs.writeFileString(`${apiFolder}/tracked.txt`, "api\n");
+            yield* command(apiFolder, ["add", "."]);
+            yield* command(apiFolder, ["commit", "-m", "initial"]);
+            yield* command(apiFolder, ["remote", "add", "origin", apiRemote]);
+            yield* command(apiFolder, ["push", "-u", "origin", "main"]);
+
+            const context = yield* Layer.build(
+              layerTaskFoldersWithGit({
+                workspaceRoot: repo,
+                trackedFolders: [{ name: "api", path: apiFolder }],
+                thread: null,
+              }).pipe(
+                Layer.provide(
+                  Layer.fresh(GitVcsDriver.layer).pipe(
+                    Layer.provide(Layer.succeed(FileSystem.FileSystem, hookedFs)),
+                    Layer.provide(NodeServices.layer),
+                  ),
+                ),
+                Layer.provide(NodeCrypto.layer),
+                Layer.provide(Layer.succeed(FileSystem.FileSystem, hookedFs)),
+              ),
+            );
+            const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+            const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+            const { taskFolder } = yield* taskFolders.create({
+              plan: plan!,
+              branch: "task-r5-head",
+              projectStart: { refName: "main", baseRefName: "main" },
+              startFromOrigin: false,
+              projectCommands: "permitted",
+            });
+            const projectWorktree = taskFolder.projectPath;
+            const apiWorktree = taskFolder.repositories.find((r) => r.name === "api")!.worktreePath;
+            yield* command(projectWorktree, ["push", "-u", "origin", "task-r5-head"]);
+            yield* command(apiWorktree, ["push", "-u", "origin", "task-r5-head"]);
+
+            const apiAdminDir = (yield* command(apiWorktree, [
+              "rev-parse",
+              "--absolute-git-dir",
+            ])).stdout.trim();
+            targetApiWorktree = apiWorktree;
+            apiLockFile = `${apiAdminDir}/locked`;
+
+            const ownerMap = new Map([
+              [projectRemote, "acme/project"],
+              [apiRemote, "acme/api"],
+            ]);
+            setBranchPullRequestResolver(makeOwnerBranchPrResolver(ownerMap, () => ({})));
+            setTaskFolders(taskFolders);
+            setThreads([
+              shell({
+                branch: "task-r5-head",
+                worktreePath: projectWorktree,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const report = yield* service.runNow;
+            expect(detachedApiDuringRemoval).toBe(true);
+            expect(report.entries.find((e) => e.path === apiWorktree)?.outcome).toBe("kept");
+            expect(yield* fs.exists(apiWorktree)).toBe(true);
+            expect(yield* fs.readFileString(`${apiWorktree}/tracked.txt`)).toBe(
+              "late detached api commit\n",
+            );
+          }),
+        );
+      }),
+  );
+
+  it.live(
+    "does not run git clean -ffdx on a locked worktree under tracked-changes (single worktree and task folder)",
+    () =>
+      Effect.gen(function* () {
+        // 2a) Single locked worktree under tracked-changes keeps notes.txt and .env.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const { service, fs, repo, worktree, command, setBranchPullRequestResolver } =
+              yield* cleanupFixture({
+                ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+                worktreeKeepWhen: "tracked-changes",
+                worktreeOnMerge: true,
+                worktreeAfterDays: null,
+                worktreeOnDelete: false,
+              });
+            const remote = yield* fs.realPath(
+              yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-r5-lock-rem-" }),
+            );
+            yield* command(remote, ["init", "--bare", "-b", "main"]);
+            yield* command(repo, ["remote", "add", "origin", remote]);
+            yield* command(repo, ["push", "-u", "origin", "main"]);
+            yield* command(repo, ["remote", "set-head", "origin", "main"]);
+            yield* fs.writeFileString(`${worktree}/tracked.txt`, "merged\n");
+            yield* command(worktree, ["commit", "-am", "merged"]);
+            yield* command(worktree, ["push", "-u", "origin", "feature"]);
+            const headSha = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+            yield* command(repo, ["merge", "--ff-only", "feature"]);
+            yield* command(repo, ["push", "origin", "main"]);
+
+            yield* fs.writeFileString(`${worktree}/notes.txt`, "keep untracked\n");
+            yield* fs.writeFileString(`${worktree}/.env`, "SECRET=keep\n");
+            yield* command(repo, ["worktree", "lock", worktree]);
+
+            const ownerMap = new Map([[remote, "acme/project"]]);
+            setBranchPullRequestResolver(
+              makeOwnerBranchPrResolver(ownerMap, () => ({
+                "acme/project:feature": {
+                  number: 1502,
+                  title: "Merged PR",
+                  url: "https://github.com/acme/project/pull/1502",
+                  baseRef: "main",
+                  headRef: "feature",
+                  headSha,
+                  state: "merged",
+                  repositoryKey: "github.com/acme/project",
+                  closedAt: null,
+                  mergedAt: "2026-12-10T12:00:00.000Z",
+                  updatedAt: "2026-12-10T12:00:00.000Z",
+                },
+              })),
+            );
+
+            const report = yield* service.runNow;
+            expect(report.entries[0]).toMatchObject({ outcome: "kept" });
+            expect(yield* fs.readFileString(`${worktree}/notes.txt`)).toBe("keep untracked\n");
+            expect(yield* fs.readFileString(`${worktree}/.env`)).toBe("SECRET=keep\n");
+          }),
+        );
+
+        // 2b) Locked task-folder nested checkout under tracked-changes keeps notes.txt and .env.
+        yield* runCleanupTest(
+          Effect.gen(function* () {
+            const {
+              service,
+              fs,
+              repo,
+              command,
+              setTaskFolders,
+              setThreads,
+              setBranchPullRequestResolver,
+            } = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeKeepWhen: "tracked-changes",
+              worktreeOnMerge: true,
+              worktreeAfterDays: null,
+              worktreeOnDelete: false,
+            });
+            const projectRemote = yield* fs.realPath(
+              yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-r5-tflock-proj-rem-" }),
+            );
+            yield* command(projectRemote, ["init", "--bare", "-b", "main"]);
+            yield* command(repo, ["remote", "add", "origin", projectRemote]);
+            yield* command(repo, ["push", "-u", "origin", "main"]);
+            yield* command(repo, ["remote", "set-head", "origin", "main"]);
+
+            const apiRemote = yield* fs.realPath(
+              yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-r5-tflock-api-rem-" }),
+            );
+            yield* command(apiRemote, ["init", "--bare", "-b", "main"]);
+            const apiFolder = `${repo}/dist/api`;
+            yield* fs.makeDirectory(apiFolder, { recursive: true });
+            yield* command(apiFolder, ["init", "-b", "main"]);
+            yield* command(apiFolder, ["config", "user.email", "cleanup@example.test"]);
+            yield* command(apiFolder, ["config", "user.name", "Cleanup test"]);
+            yield* fs.writeFileString(`${apiFolder}/tracked.txt`, "api\n");
+            yield* fs.writeFileString(`${apiFolder}/.gitignore`, ".env\n");
+            yield* command(apiFolder, ["add", "."]);
+            yield* command(apiFolder, ["commit", "-m", "initial"]);
+            yield* command(apiFolder, ["remote", "add", "origin", apiRemote]);
+            yield* command(apiFolder, ["push", "-u", "origin", "main"]);
+
+            const context = yield* Layer.build(
+              layerTaskFoldersWithGit({
+                workspaceRoot: repo,
+                trackedFolders: [{ name: "api", path: apiFolder }],
+                thread: null,
+              }).pipe(
+                Layer.provide(
+                  Layer.fresh(GitVcsDriver.layer).pipe(Layer.provide(NodeServices.layer)),
+                ),
+                Layer.provide(NodeCrypto.layer),
+              ),
+            );
+            const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+            const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+            const { taskFolder } = yield* taskFolders.create({
+              plan: plan!,
+              branch: "task-r5-locked",
+              projectStart: { refName: "main", baseRefName: "main" },
+              startFromOrigin: false,
+              projectCommands: "permitted",
+            });
+            const projectWorktree = taskFolder.projectPath;
+            const apiWorktree = taskFolder.repositories.find((r) => r.name === "api")!.worktreePath;
+            yield* fs.writeFileString(`${projectWorktree}/tracked.txt`, "merged\n");
+            yield* command(projectWorktree, ["commit", "-am", "merged"]);
+            yield* command(projectWorktree, ["push", "-u", "origin", "task-r5-locked"]);
+            const projectHeadSha = (yield* command(projectWorktree, [
+              "rev-parse",
+              "HEAD",
+            ])).stdout.trim();
+            yield* command(repo, ["merge", "--ff-only", "task-r5-locked"]);
+            yield* command(repo, ["push", "origin", "main"]);
+
+            yield* command(apiWorktree, ["push", "-u", "origin", "task-r5-locked"]);
+            yield* fs.writeFileString(`${apiWorktree}/notes.txt`, "keep api untracked\n");
+            yield* fs.writeFileString(`${apiWorktree}/.env`, "API_SECRET=keep\n");
+            yield* command(apiFolder, ["worktree", "lock", apiWorktree]);
+
+            const ownerMap = new Map([
+              [projectRemote, "acme/project"],
+              [apiRemote, "acme/api"],
+            ]);
+            setBranchPullRequestResolver(
+              makeOwnerBranchPrResolver(ownerMap, () => ({
+                "acme/project:task-r5-locked": {
+                  number: 1503,
+                  title: "Merged task-folder PR",
+                  url: "https://github.com/acme/project/pull/1503",
+                  baseRef: "main",
+                  headRef: "task-r5-locked",
+                  headSha: projectHeadSha,
+                  state: "merged",
+                  repositoryKey: "github.com/acme/project",
+                  closedAt: null,
+                  mergedAt: "2026-12-10T12:00:00.000Z",
+                  updatedAt: "2026-12-10T12:00:00.000Z",
+                },
+              })),
+            );
+            setTaskFolders(taskFolders);
+            setThreads([
+              shell({
+                branch: "task-r5-locked",
+                worktreePath: projectWorktree,
+                status: "completed",
+              }),
+            ]);
+
+            const report = yield* service.runNow;
+            expect(report.entries.find((e) => e.path === apiWorktree)?.outcome).toBe("kept");
+            expect(yield* fs.readFileString(`${apiWorktree}/notes.txt`)).toBe(
+              "keep api untracked\n",
+            );
+            expect(yield* fs.readFileString(`${apiWorktree}/.env`)).toBe("API_SECRET=keep\n");
+          }),
+        );
+      }),
+  );
+
+  it.live(
+    "acquires workspace leases for every nested task-folder checkout so concurrent nested git work is excluded",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const {
+            service,
+            fs,
+            repo,
+            command,
+            setTaskFolders,
+            setThreads,
+            setBranchPullRequestResolver,
+          } = yield* cleanupFixture({
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: 1,
+            worktreeOnMerge: false,
+            worktreeOnDelete: false,
+          });
+          const projectRemote = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-r5-lease-proj-rem-" }),
+          );
+          yield* command(projectRemote, ["init", "--bare", "-b", "main"]);
+          yield* command(repo, ["remote", "add", "origin", projectRemote]);
+          yield* command(repo, ["push", "-u", "origin", "main"]);
+
+          const apiRemote = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-r5-lease-api-rem-" }),
+          );
+          yield* command(apiRemote, ["init", "--bare", "-b", "main"]);
+          const apiFolder = `${repo}/dist/api`;
+          yield* fs.makeDirectory(apiFolder, { recursive: true });
+          yield* command(apiFolder, ["init", "-b", "main"]);
+          yield* command(apiFolder, ["config", "user.email", "cleanup@example.test"]);
+          yield* command(apiFolder, ["config", "user.name", "Cleanup test"]);
+          yield* fs.writeFileString(`${apiFolder}/tracked.txt`, "api\n");
+          yield* command(apiFolder, ["add", "."]);
+          yield* command(apiFolder, ["commit", "-m", "initial"]);
+          yield* command(apiFolder, ["remote", "add", "origin", apiRemote]);
+          yield* command(apiFolder, ["push", "-u", "origin", "main"]);
+
+          const context = yield* Layer.build(
+            layerTaskFoldersWithGit({
+              workspaceRoot: repo,
+              trackedFolders: [{ name: "api", path: apiFolder }],
+              thread: null,
+            }).pipe(
+              Layer.provide(
+                Layer.fresh(GitVcsDriver.layer).pipe(Layer.provide(NodeServices.layer)),
+              ),
+              Layer.provide(NodeCrypto.layer),
+            ),
+          );
+          const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+          const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+          const { taskFolder } = yield* taskFolders.create({
+            plan: plan!,
+            branch: "task-r5-lease",
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+          });
+          const projectWorktree = taskFolder.projectPath;
+          const apiWorktree = taskFolder.repositories.find((r) => r.name === "api")!.worktreePath;
+          yield* command(projectWorktree, ["push", "-u", "origin", "task-r5-lease"]);
+          yield* command(apiWorktree, ["push", "-u", "origin", "task-r5-lease"]);
+
+          const insideGate = yield* Deferred.make<void>();
+          const resumeGate = yield* Deferred.make<void>();
+          let pausedOnce = false;
+          setBranchPullRequestResolver((input) =>
+            Effect.gen(function* () {
+              if (!pausedOnce && input.cwd === apiWorktree) {
+                pausedOnce = true;
+                yield* Deferred.succeed(insideGate, undefined);
+                yield* Deferred.await(resumeGate);
+              }
+              return null;
+            }),
+          );
+          setTaskFolders(taskFolders);
+          setThreads([
+            shell({
+              branch: "task-r5-lease",
+              worktreePath: projectWorktree,
+              status: "completed",
+              createdAt: at(-3 * DAY_MS),
+              latestRunCompletedAt: at(-2 * DAY_MS),
+              updatedAt: at(-2 * DAY_MS),
+            }),
+          ]);
+
+          // Pause cleanup inside removeTaskFolder's lease scope, then verify a concurrent git
+          // lease on the nested apiWorktree cannot enter until cleanup releases its leases.
+          const cleanupFiber = yield* service.runNow.pipe(Effect.forkChild);
+          yield* Deferred.await(insideGate);
+          const nestedLeaseEntered = yield* Deferred.make<void>();
+          const nestedOp = yield* withGitCheckoutLease(
+            apiWorktree,
+            Deferred.succeed(nestedLeaseEntered, undefined),
+          ).pipe(Effect.forkChild({ startImmediately: true }));
+          expect(yield* Deferred.isDone(nestedLeaseEntered)).toBe(false);
+
+          yield* Deferred.succeed(resumeGate, undefined);
+          yield* Fiber.join(cleanupFiber);
+          yield* Fiber.join(nestedOp);
+          expect(yield* Deferred.isDone(nestedLeaseEntered)).toBe(true);
+        }),
+      ),
+  );
+
+  it.live(
+    "runs finalRemovalGate local-files scan after provider lookups so a .env written during the last lookup stops approved teardown",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const {
+            service,
+            fs,
+            repo,
+            command,
+            setTaskFolders,
+            setThreads,
+            setBranchPullRequestResolver,
+          } = yield* cleanupFixture({
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: 1,
+            worktreeOnMerge: false,
+            worktreeOnDelete: false,
+          });
+          const projectRemote = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-r5-order-proj-rem-" }),
+          );
+          yield* command(projectRemote, ["init", "--bare", "-b", "main"]);
+          yield* command(repo, ["remote", "add", "origin", projectRemote]);
+
+          const nestedRemote = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-r5-order-nested-rem-" }),
+          );
+          yield* command(nestedRemote, ["init", "--bare", "-b", "main"]);
+          const nestedFolder = `${repo}/nested`;
+          yield* fs.makeDirectory(nestedFolder, { recursive: true });
+          yield* command(nestedFolder, ["init", "-b", "main"]);
+          yield* command(nestedFolder, ["config", "user.email", "cleanup@example.test"]);
+          yield* command(nestedFolder, ["config", "user.name", "Cleanup test"]);
+          yield* fs.writeFileString(`${nestedFolder}/tracked.txt`, "original\n");
+          yield* fs.writeFileString(`${nestedFolder}/.gitignore`, ".env\n");
+          yield* command(nestedFolder, ["add", "."]);
+          yield* command(nestedFolder, ["commit", "-m", "initial"]);
+          yield* command(nestedFolder, ["remote", "add", "origin", nestedRemote]);
+          yield* command(nestedFolder, ["push", "-u", "origin", "main"]);
+
+          yield* command(repo, ["add", "nested"]);
+          yield* fs.writeFileString(
+            `${repo}/layout.cjs`,
+            `const { execFileSync } = require("node:child_process");
+const { unlinkSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { T3_WORKTREE_PROJECT_PATH: project, T3_WORKTREE_BRANCH: branch } = process.env;
+const nested = join(project, "nested");
+const [operation] = process.argv.slice(2);
+if (operation === "create") {
+  execFileSync("git", ["worktree", "add", "-b", branch, project, "main"]);
+  execFileSync("git", ["-C", "nested", "worktree", "add", "-b", branch, nested, "main"]);
+  writeFileSync("teardown-sentinel", "intact");
+} else {
+  unlinkSync("teardown-sentinel");
+}`,
+          );
+          yield* fs.writeFileString(
+            `${repo}/t3.json`,
+            JSON.stringify({
+              worktreeLayout: {
+                create: "node layout.cjs create",
+                remove: "node layout.cjs remove",
+              },
+            }),
+          );
+          yield* command(repo, ["add", "t3.json", "layout.cjs"]);
+          yield* command(repo, ["commit", "-m", "configure layout teardown"]);
+          yield* command(repo, ["push", "-u", "origin", "main"]);
+
+          const context = yield* Layer.build(
+            layerTaskFoldersWithGit({
+              workspaceRoot: repo,
+              trackedFolders: [{ name: "nested", path: nestedFolder }],
+              thread: null,
+            }).pipe(Layer.provide(NodeCrypto.layer)),
+          );
+          yield* Effect.provideContext(approveLayoutCommands, context);
+          const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+          const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+          const { taskFolder } = yield* taskFolders.create({
+            plan: plan!,
+            branch: "task-r5-order",
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+          });
+          expect(yield* fs.exists(`${repo}/teardown-sentinel`)).toBe(true);
+          const projectWorktree = taskFolder.projectPath;
+          const nestedWorktree = taskFolder.repositories.find(
+            (r) => r.name === "nested",
+          )!.worktreePath;
+          yield* command(projectWorktree, ["push", "-u", "origin", "task-r5-order"]);
+          yield* command(nestedWorktree, ["push", "-u", "origin", "task-r5-order"]);
+
+          // TaskFolders runs allGo twice (before and inside runLayoutCommand), checking 2 checkouts
+          // each with 2 gate targets (8 lookups total). Write an ignored .env during the 8th
+          // (final) provider lookup right before worktreeLayout.remove executes.
+          let lookupCount = 0;
+          let wroteEnvDuringLookup = false;
+          setBranchPullRequestResolver((input) =>
+            Effect.sync(() => {
+              lookupCount += 1;
+              if (!wroteEnvDuringLookup && lookupCount === 8 && input.cwd === projectWorktree) {
+                wroteEnvDuringLookup = true;
+                NodeFS.writeFileSync(`${nestedWorktree}/.env`, "SECRET=during-last-lookup\n");
+              }
+              return null;
+            }),
+          );
+          setTaskFolders(taskFolders);
+          setThreads([
+            shell({
+              branch: "task-r5-order",
+              worktreePath: projectWorktree,
+              status: "completed",
+              createdAt: at(-3 * DAY_MS),
+              latestRunCompletedAt: at(-2 * DAY_MS),
+              updatedAt: at(-2 * DAY_MS),
+            }),
+          ]);
+
+          const report = yield* service.runNow;
+          expect(lookupCount).toBeGreaterThanOrEqual(2);
+          expect(wroteEnvDuringLookup).toBe(true);
+          expect(report.entries.some((e) => e.outcome === "removed")).toBe(false);
+          expect(yield* fs.exists(`${repo}/teardown-sentinel`)).toBe(true);
+          expect(yield* fs.readFileString(`${nestedWorktree}/.env`)).toBe(
+            "SECRET=during-last-lookup\n",
           );
         }),
       ),
