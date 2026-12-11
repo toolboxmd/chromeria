@@ -1,5 +1,6 @@
 import {
   isOrchestrationV2WorkActive,
+  type DeviceHostId,
   type DeviceServiceState,
   type OrchestrationV2DomainEvent,
   type ThreadId,
@@ -10,11 +11,13 @@ import {
   turnItemUpdateCanEndBackgroundWork,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -29,6 +32,14 @@ const TERMINAL_RUN_STATUSES = new Set([
   "interrupted",
   "rolled_back",
 ]);
+
+// Bounded quiet-host retries cover transient Wi-Fi adb timeouts and serve-emu cold startup completion.
+const QUIET_HOST_RETRY_DELAYS = [
+  Duration.seconds(5),
+  Duration.seconds(15),
+  Duration.seconds(30),
+  Duration.seconds(60),
+] as const;
 
 export class DeviceMirrorLifecycleReactor extends Context.Service<
   DeviceMirrorLifecycleReactor,
@@ -66,10 +77,14 @@ const targetThreadForEvent = (event: OrchestrationV2DomainEvent): ThreadId | nul
   }
 };
 
-const readyAndroidThreads = (state: DeviceServiceState): ReadonlySet<ThreadId> => {
+const readyAndroidThreadsForHost = (
+  state: DeviceServiceState,
+  hostId?: DeviceHostId,
+): ReadonlySet<ThreadId> => {
   const threads = new Set<ThreadId>();
   for (const session of state.sessions) {
     if (session.platform !== "android") continue;
+    if (hostId !== undefined && session.hostId !== hostId) continue;
     const hostStatus = state.hostStatuses[session.hostId]?.status;
     if (hostStatus !== undefined && hostStatus !== "ready") continue;
     threads.add(session.threadId);
@@ -129,24 +144,119 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const processReadyHosts = Effect.fnUntraced(function* (
+    state: DeviceServiceState,
+    runForThread: (threadId: ThreadId, effect: Effect.Effect<void>) => Effect.Effect<void>,
+    onHostProcessed?: (hostId: DeviceHostId) => Effect.Effect<void>,
+  ) {
+    for (const host of state.hosts) {
+      const hostStatus = state.hostStatuses[host.id]?.status;
+      if (hostStatus !== undefined && hostStatus !== "ready") continue;
+      for (const threadId of readyAndroidThreadsForHost(state, host.id)) {
+        yield* runForThread(
+          threadId,
+          retireIdleThread(threadId).pipe(
+            Effect.andThen(onHostProcessed === undefined ? Effect.void : onHostProcessed(host.id)),
+          ),
+        );
+      }
+      if (onHostProcessed !== undefined) yield* onHostProcessed(host.id);
+    }
+  });
+
   // Retries idle Android session cleanup when a disconnected SSH host transitions back to ready.
   const handleDeviceState: DeviceMirrorLifecycleReactor["Service"]["handleDeviceState"] =
     Effect.fnUntraced(function* (state) {
-      for (const threadId of readyAndroidThreads(state)) {
-        yield* retireIdleThread(threadId);
-      }
+      yield* processReadyHosts(state, (_threadId, effect) => effect);
     });
 
   const start: DeviceMirrorLifecycleReactor["Service"]["start"] = Effect.fn(
     "DeviceMirrorLifecycleReactor.start",
   )(function* () {
-    const threadReactions = yield* KeyedLock.makeRunner<ThreadId>();
+    const scope = yield* Scope.Scope;
+    const threadLock = yield* KeyedLock.make<ThreadId>();
+    const threadFibers = yield* FiberSet.make<void, never>();
+    const runForThreadAsync = (threadId: ThreadId, effect: Effect.Effect<void>) =>
+      FiberSet.run(threadFibers, threadLock.withLock(threadId, effect), {
+        startImmediately: true,
+      }).pipe(Effect.asVoid);
+    const runForThreadSync = (threadId: ThreadId, effect: Effect.Effect<void>) =>
+      threadLock.withLock(threadId, effect);
     const deviceStates = yield* devices.subscribe;
+    const scheduledHostRetries = new Set<DeviceHostId>();
+    const hostRetryEpoch = new Map<DeviceHostId, number>();
+
+    const scheduleHostRetry = Effect.fnUntraced(function* (hostId: DeviceHostId) {
+      if (!(yield* devices.hasPendingAndroidMirrorCleanup(hostId))) return;
+      hostRetryEpoch.set(hostId, (hostRetryEpoch.get(hostId) ?? 0) + 1);
+      if (scheduledHostRetries.has(hostId)) return;
+      scheduledHostRetries.add(hostId);
+      yield* forkParked(
+        Effect.gen(function* () {
+          let epoch = hostRetryEpoch.get(hostId) ?? 0;
+          while (true) {
+            for (const delay of QUIET_HOST_RETRY_DELAYS) {
+              yield* Effect.sleep(delay);
+              if (!(yield* devices.hasPendingAndroidMirrorCleanup(hostId))) return;
+              const current = yield* devices.state;
+              if (!current.hosts.some((host) => host.id === hostId)) return;
+              const hostStatus = current.hostStatuses[hostId]?.status;
+              if (hostStatus !== undefined && hostStatus !== "ready") return;
+              for (const threadId of readyAndroidThreadsForHost(current, hostId)) {
+                yield* runForThreadSync(threadId, retireIdleThread(threadId));
+              }
+              yield* devices.retryPendingAndroidMirrors(hostId).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("retrying pending Android mirror cleanup failed", {
+                    hostId,
+                    cause,
+                  }),
+                ),
+              );
+              if (!(yield* devices.hasPendingAndroidMirrorCleanup(hostId))) return;
+            }
+            const latestEpoch = hostRetryEpoch.get(hostId) ?? 0;
+            if (latestEpoch === epoch) return;
+            epoch = latestEpoch;
+          }
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("scheduled Android mirror cleanup retry failed", {
+              hostId,
+              cause,
+            }),
+          ),
+          Effect.ensuring(
+            Effect.sync(() => {
+              scheduledHostRetries.delete(hostId);
+            }),
+          ),
+        ),
+      ).pipe(Effect.provideService(Scope.Scope, scope));
+    });
 
     yield* forkParked(
       Stream.runForEach(engine.streamDomainEvents, (event) => {
         const threadId = targetThreadForEvent(event);
-        return threadId === null ? Effect.void : threadReactions.run(threadId, handle(event));
+        return threadId === null
+          ? Effect.void
+          : runForThreadAsync(
+              threadId,
+              handle(event).pipe(
+                Effect.andThen(devices.sessionsForThread(threadId)),
+                Effect.flatMap((sessions) =>
+                  Effect.forEach(
+                    new Set(
+                      sessions
+                        .filter((session) => session.platform === "android")
+                        .map((session) => session.hostId),
+                    ),
+                    scheduleHostRetry,
+                    { discard: true },
+                  ),
+                ),
+              ),
+            );
       }).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("device mirror lifecycle event stream failed", { cause }),
@@ -156,13 +266,7 @@ const make = Effect.gen(function* () {
     yield* forkParked(
       Effect.forever(
         PubSub.take(deviceStates).pipe(
-          Effect.flatMap((state) =>
-            Effect.forEach(
-              readyAndroidThreads(state),
-              (threadId) => threadReactions.run(threadId, retireIdleThread(threadId)),
-              { discard: true },
-            ),
-          ),
+          Effect.flatMap((state) => processReadyHosts(state, runForThreadAsync, scheduleHostRetry)),
         ),
       ).pipe(
         Effect.catchCause((cause) =>

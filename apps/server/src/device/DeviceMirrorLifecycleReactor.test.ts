@@ -13,10 +13,15 @@ import {
 } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -95,22 +100,34 @@ const makeHarness = Effect.fn("makeHarness")(function* (
     readonly hostId?: DeviceHostId;
     readonly hostKind?: "local" | "ssh";
     readonly isConnected?: () => boolean;
+    readonly failDeviceInspection?: () => boolean;
+    readonly onDeviceInspection?: () => void;
+    readonly events?: Stream.Stream<OrchestrationV2DomainEvent>;
+    readonly onScreenshot?: Effect.Effect<Uint8Array>;
+    readonly onBoot?: () => Effect.Effect<string>;
+    readonly devicesList?: () => ReadonlyArray<Omit<DeviceSummary, "hostId">>;
+    readonly initialHostProcesses?: ReadonlyArray<readonly [number, string]>;
+    readonly initialDeviceProcesses?: ReadonlyArray<readonly [number, string]>;
   },
 ) {
   const hostId = options?.hostId ?? LOCAL_DEVICE_HOST_ID;
   const hostKind = options?.hostKind ?? "local";
-  const hostProcesses = new Map<number, string>([
-    [
-      7101,
-      `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60`,
+  const hostProcesses = new Map<number, string>(
+    options?.initialHostProcesses ?? [
+      [
+        7101,
+        `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60`,
+      ],
     ],
-  ]);
-  const deviceProcesses = new Map<number, string>([
-    [
-      9101,
-      "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60",
+  );
+  const deviceProcesses = new Map<number, string>(
+    options?.initialDeviceProcesses ?? [
+      [
+        9101,
+        "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d max_fps=60",
+      ],
     ],
-  ]);
+  );
   const releasedSessions: Array<{ session: string; deviceId: string }> = [];
 
   const tv: Omit<DeviceSummary, "hostId"> = {
@@ -137,6 +154,10 @@ const makeHarness = Effect.fn("makeHarness")(function* (
         return { code: 0, stdout: "", stderr: "" };
       }
       if (command === "adb" && args[0] === "-s" && args[2] === "shell") {
+        if (options?.failDeviceInspection?.() === true) {
+          options?.onDeviceInspection?.();
+          return { code: 124, stdout: "", stderr: "adb shell timed out" };
+        }
         if (args[3] === "kill") {
           for (const pid of args
             .slice(4)
@@ -161,11 +182,14 @@ const makeHarness = Effect.fn("makeHarness")(function* (
         releasedSessions.push({ session, deviceId });
       }),
     devices: {
-      list: Effect.succeed({ devices: [tv], detail: undefined }),
-      boot: (device) => Effect.succeed(device.id),
+      list: Effect.sync(() => ({
+        devices: options?.devicesList ? options.devicesList() : [tv],
+        detail: undefined,
+      })),
+      boot: (device) => (options?.onBoot ? options.onBoot() : Effect.succeed(device.id)),
       attach: () => Effect.void,
       shutdown: () => Effect.void,
-      screenshot: () => Effect.succeed(new Uint8Array()),
+      screenshot: () => options?.onScreenshot ?? Effect.succeed(new Uint8Array()),
     },
     run,
     helpers: { serveSimAxSettings: null, serveSimCli: null },
@@ -206,7 +230,7 @@ const makeHarness = Effect.fn("makeHarness")(function* (
           Layer.mergeAll(
             Layer.succeed(DeviceService.DeviceService, devices),
             Layer.mock(Orchestrator.OrchestratorV2)({
-              streamDomainEvents: Stream.empty,
+              streamDomainEvents: options?.events ?? Stream.empty,
             }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
@@ -467,6 +491,118 @@ describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
           expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
           expect(hostProcesses.size).toBe(0);
           expect(deviceProcesses.size).toBe(0);
+        }),
+      ),
+  );
+
+  it.effect(
+    "automatically retries a transient Wi-Fi adb timeout on a quiet local host without further events",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const threadA = ThreadId.make("thread-quiet-adb-timeout");
+          let deviceTimedOut = true;
+          const retryScheduled = yield* Deferred.make<void>();
+          const eventQueue = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+          const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+            [threadA, McpToolAccessTestkit.liveThreadShell(threadA)],
+          ]);
+          const { devices, reactor, deviceProcesses } = yield* makeHarness(shells, {
+            initialHostProcesses: [],
+            initialDeviceProcesses: [
+              [
+                9950,
+                "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d",
+              ],
+            ],
+            failDeviceInspection: () => deviceTimedOut,
+            onDeviceInspection: () => {
+              Deferred.doneUnsafe(retryScheduled, Exit.void);
+            },
+            events: Stream.fromQueue(eventQueue),
+          });
+
+          yield* reactor.start();
+          yield* devices.open(
+            {
+              threadId: threadA,
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: TV_SERIAL,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          );
+
+          // Run ends while Wi-Fi adb returns 124; no further domain or device-state events follow.
+          shells.set(threadA, idleShell(threadA));
+          yield* Queue.offer(eventQueue, makeRunEndedEvent(threadA, "completed"));
+          yield* Deferred.await(retryScheduled);
+          // Let the post-handle scheduleHostRetry park on its first 5s sleep without publishing state.
+          yield* TestClock.adjust("1 seconds");
+          expect(yield* devices.sessionsForThread(threadA)).toHaveLength(1);
+          expect(yield* devices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+          expect(deviceProcesses.has(9950)).toBe(true);
+
+          // Wi-Fi adb recovers on a quiet host; the remaining 4s completes the 5s backoff tick.
+          deviceTimedOut = false;
+          yield* TestClock.adjust("4 seconds");
+          expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
+          expect(yield* devices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
+          expect(deviceProcesses.has(9950)).toBe(false);
+        }),
+      ),
+  );
+
+  it.effect(
+    "stops a delayed scrcpy mirror spawned after a cancelled cold screenshot or interrupted boot warm-up",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const screenshotStarted = yield* Deferred.make<void>();
+          const threadA = ThreadId.make("thread-delayed-cold-startup");
+          const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+            [threadA, idleShell(threadA)],
+          ]);
+          const { devices, reactor, hostProcesses } = yield* makeHarness(shells, {
+            initialHostProcesses: [],
+            initialDeviceProcesses: [],
+            onScreenshot: Deferred.succeed(screenshotStarted, undefined).pipe(
+              Effect.andThen(Effect.never),
+            ),
+          });
+
+          yield* reactor.start();
+          yield* devices.open(
+            {
+              threadId: threadA,
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: TV_SERIAL,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          );
+
+          const shotFiber = yield* Effect.forkChild(
+            devices.screenshot({ hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL }),
+          );
+          yield* Deferred.await(screenshotStarted);
+          yield* devices.close({
+            threadId: threadA,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+          });
+          yield* Fiber.interrupt(shotFiber);
+          yield* TestClock.adjust("1 millis");
+          expect(yield* devices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+
+          // Simulate serve-emu's uncancelled ensure() spawning adb after the immediate finalizer scan.
+          hostProcesses.set(
+            5952,
+            `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d`,
+          );
+          yield* TestClock.adjust("5 seconds");
+          expect(hostProcesses.has(5952)).toBe(false);
+          expect(yield* devices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
         }),
       ),
   );
