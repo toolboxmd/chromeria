@@ -28,8 +28,11 @@ import {
   threadRouteTargetKey,
   type PromachosView,
 } from "./promachosViewSwitch";
-import { promachosHomeRefs, promachosHomes } from "@t3tools/client-runtime/promachos/conversations";
-import { isInPromachosHome } from "@t3tools/shared/promachosHome";
+import {
+  isInPromachosHome,
+  promachosHomeRefs,
+  promachosHomes,
+} from "@t3tools/client-runtime/promachos/conversations";
 
 const PROMACHOS_MODE_STORAGE_KEY = "chromeria:promachos-mode";
 

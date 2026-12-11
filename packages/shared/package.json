@@ -540,10 +540,6 @@
       "types": "./src/promachosFailures.ts",
       "import": "./src/promachosFailures.ts"
     },
-    "./promachosHome": {
-      "types": "./src/promachosHome.ts",
-      "import": "./src/promachosHome.ts"
-    },
     "./runGroups": {
       "types": "./src/runGroups.ts",
       "import": "./src/runGroups.ts"

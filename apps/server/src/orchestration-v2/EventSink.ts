@@ -1451,7 +1451,11 @@ const layerBase: Layer.Layer<
         });
       const matches = (stored: OrchestrationV2StoredEvent) =>
         (provided.threadId === undefined || stored.event.threadId === provided.threadId) &&
-        (provided.eventType === undefined || stored.event.type === provided.eventType);
+        (provided.eventType === undefined || stored.event.type === provided.eventType) &&
+        // Fork (promachos-mode): the failure record stays on the server; clients get red lines.
+        !(
+          provided.bounded === true && stored.event.type === "thread.pull-request-failures-recorded"
+        );
       // Historical replay pages are released as they are consumed. The live
       // subscription stays unbounded and can retain events published during replay.
       const replay = (throughSequence: number) =>

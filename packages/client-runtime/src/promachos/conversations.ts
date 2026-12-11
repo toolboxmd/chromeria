@@ -1,5 +1,4 @@
 import type { EnvironmentId, ScopedProjectRef, ServerSettings } from "@t3tools/contracts";
-import { isInPromachosHome } from "@t3tools/shared/promachosHome";
 
 import {
   isThreadVisibleInNavigation,
@@ -99,6 +98,16 @@ export function promachosMembership(input: {
   if (homes.length < named.length) return "unknown";
   const refs = promachosHomeRefs(input.projects, homes, input.grouping);
   return isInPromachosHome(input.projectRef, refs) ? "in" : "out";
+}
+
+export function isInPromachosHome(
+  projectRef: ScopedProjectRef,
+  homeRefs: ReadonlyArray<ScopedProjectRef>,
+): boolean {
+  return homeRefs.some(
+    (ref) =>
+      ref.environmentId === projectRef.environmentId && ref.projectId === projectRef.projectId,
+  );
 }
 
 /**

@@ -12,6 +12,7 @@ import {
   ThreadId,
   TurnItemId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2StoredEvent,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -19,11 +20,14 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import type * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
-import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
+import { EventSinkV2, type EventSinkV2Error } from "../orchestration-v2/EventSink.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -33,15 +37,15 @@ import {
 } from "../orchestration-v2/threadHistoryPaging.ts";
 import { buildBoundedThreadStreamSnapshot } from "../orchestration-v2/ThreadStream.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
-import { followPromachosFailureLines, refreshPromachosFailureLines } from "./failureLines.ts";
+import {
+  followPromachosFailureLines,
+  refreshPromachosFailureLines,
+  storeInputs,
+} from "./failureLines.ts";
 
 const at = (seconds: number) => DateTime.makeUnsafe(Date.UTC(2026, 11, 10, 10, 0, seconds));
-const environmentId = EnvironmentId.make("promachos-environment");
-const homeProject = ProjectId.make("promachos-home");
-const home = {
-  environmentId,
-  homeRefs: [{ environmentId, projectId: homeProject }],
-};
+// Any project: every thread has red lines, and clients show them in Promachos mode.
+const project = ProjectId.make("any-project");
 const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "gpt-5.4" };
@@ -52,15 +56,22 @@ const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
   openSession: () => Effect.die("No turn runs in these tests"),
 };
+const databaseLayer = SqlitePersistence.layerMemory;
 const harness = (name: string) =>
   Layer.mergeAll(
+    databaseLayer,
     ProviderReplayHarness.layerWithRegistry(
       { name },
       ProviderAdapterRegistry.layerFromAdapters([adapter]),
-      { runEffectWorker: false },
+      { databaseLayer, runEffectWorker: false },
     ),
     IdAllocator.layer,
   );
+
+class InjectedFault extends Schema.TaggedError<InjectedFault>()("InjectedFault", {
+  at: Schema.String,
+}) {}
+type FollowError = InjectedFault | EventSinkV2Error | SqlError.SqlError;
 
 const failedWake = (number: number) => ({
   source: {
@@ -215,13 +226,13 @@ const history = Effect.gen(function* () {
     const run = runPayload(threadId, ordinal, messageId, second, "rolled_back");
     return write(threadId, [{ type: "run.updated", runId: run.id, payload: run }]);
   };
-  /** A conversation in the home, started with no Prism role (the role's model list was empty). */
+  /** A conversation started with no Prism role, in a project no server names as the home. */
   const homeThread = (threadId: ThreadId) =>
     orchestrator.dispatch({
       type: "thread.create",
       commandId: CommandId.make(`create-${threadId}`),
       threadId,
-      projectId: homeProject,
+      projectId: project,
       title: "Home conversation",
       modelSelection,
       runtimeMode: "full-access",
@@ -243,7 +254,7 @@ const lines = (threadId: ThreadId) =>
   });
 
 it.effect(
-  "a home conversation, its real fork and its fork's fork ship the red lines of their whole history",
+  "a conversation outside the home, its real fork and its fork's fork ship the red lines of their whole history",
   () =>
     Effect.gen(function* () {
       const { turn, message, failedCommand, report, homeThread } = yield* history;
@@ -266,7 +277,7 @@ it.effect(
 
       const shipped = (threadId: ThreadId) =>
         Effect.gen(function* () {
-          yield* refreshPromachosFailureLines(threadId, home);
+          yield* refreshPromachosFailureLines(threadId);
           const snapshot = yield* projections.getThreadSnapshotWindow(threadId, {
             rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
             userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
@@ -316,72 +327,216 @@ it.effect("an Undo brings back the line its run reported and takes away the one 
     yield* report(threadId, second, "report-7", "https://github.com/example/app/pull/7", 4);
     const third = yield* turn(threadId, 3, "message-3", 5);
     yield* failedCommand(threadId, third, "shell", 6);
-    yield* refreshPromachosFailureLines(threadId, home);
+    yield* refreshPromachosFailureLines(threadId);
     assert.deepEqual(yield* lines(threadId), ["command:shell"]);
     yield* undo(threadId, 3, "message-3", 7);
-    yield* refreshPromachosFailureLines(threadId, home);
+    yield* refreshPromachosFailureLines(threadId);
     assert.deepEqual(yield* lines(threadId), []);
     yield* undo(threadId, 2, "message-2", 8);
-    yield* refreshPromachosFailureLines(threadId, home);
+    yield* refreshPromachosFailureLines(threadId);
     assert.deepEqual(yield* lines(threadId), ["pull_request:wake-7:github.com/example/app#7"]);
   }).pipe(Effect.provide(harness("promachos-undo"))),
 );
 
-it.effect("a refresh that fails retries with backoff until the lines are current", () =>
+/** Follows red lines over this harness's store, as the server does, with its test hooks. */
+const follow = (
+  options: {
+    readonly events?: (
+      afterSequence: number,
+    ) => Stream.Stream<OrchestrationV2StoredEvent, FollowError>;
+    readonly latestSequence?: Effect.Effect<number, FollowError>;
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const inputs = yield* storeInputs;
+    const refreshed = yield* Queue.unbounded<ThreadId>();
+    const retrying = yield* Queue.unbounded<ThreadId>();
+    const restarted = yield* Queue.unbounded<void>();
+    yield* followPromachosFailureLines<FollowError, never>({
+      ...inputs,
+      // Start from now, as a server that saved its cursor before these tests would.
+      loadCursor: Effect.succeed(null),
+      allThreads: Effect.succeed([]),
+      latestSequence: options.latestSequence ?? inputs.latestSequence,
+      events: options.events ?? inputs.events,
+      refreshed,
+      retrying,
+      restarted,
+    });
+    /** Waits until `threadId`'s lines are current. */
+    const current = (threadId: ThreadId): Effect.Effect<void> =>
+      Queue.take(refreshed).pipe(
+        Effect.flatMap((seen) => (seen === threadId ? Effect.void : current(threadId))),
+      );
+    return { current, retrying, restarted };
+  });
+
+it.effect("an existing fork's lines follow a remote task that fails into its source", () =>
+  Effect.gen(function* () {
+    const { homeThread, write } = yield* history;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const parent = ThreadId.make("remote-parent");
+    yield* homeThread(parent);
+    const runId = RunId.make("remote-parent-run-1");
+    const run = {
+      id: runId,
+      threadId: parent,
+      ordinal: 1,
+      providerInstanceId: instanceId,
+      modelSelection,
+      providerThreadId: null,
+      userMessageId: MessageId.make("remote-parent-message"),
+      rootNodeId: NodeId.make("remote-parent-node"),
+      activeAttemptId: null,
+      status: "running",
+      requestedAt: at(1),
+      startedAt: at(1),
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    yield* write(parent, [
+      {
+        type: "node.updated",
+        runId,
+        nodeId: run.rootNodeId,
+        payload: {
+          id: run.rootNodeId,
+          threadId: parent,
+          runId,
+          parentNodeId: null,
+          rootNodeId: run.rootNodeId,
+          kind: "root_turn",
+          status: "running",
+          countsForRun: true,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          runtimeRequestId: null,
+          checkpointScopeId: null,
+          startedAt: at(1),
+          completedAt: null,
+        },
+      },
+      { type: "run.updated", runId, nodeId: run.rootNodeId, payload: run },
+    ]);
+    yield* orchestrator.dispatch({
+      type: "delegated_task.remote.request",
+      commandId: CommandId.make("remote-request"),
+      parentThreadId: parent,
+      parentRunId: runId,
+      parentNodeId: run.rootNodeId,
+      task: "Run the suite on the box",
+      driver,
+      modelSelection,
+      remoteChild: {
+        environmentId: EnvironmentId.make("environment:box"),
+        threadId: ThreadId.make("thread:on-the-box"),
+        label: "Box",
+      },
+    });
+    yield* write(parent, [
+      {
+        type: "run.updated",
+        runId,
+        nodeId: run.rootNodeId,
+        payload: { ...run, status: "completed", completedAt: at(2) },
+      },
+    ]);
+    const fork = ThreadId.make("remote-parent-fork");
+    yield* orchestrator.dispatch({
+      type: "thread.fork",
+      commandId: CommandId.make("remote-parent-fork"),
+      sourceThreadId: parent,
+      targetThreadId: fork,
+      sourcePoint: { type: "run", runId },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const { current } = yield* follow();
+    const taskId = (yield* orchestrator.getThreadProjection(parent)).subagents[0]!.id;
+    yield* orchestrator.dispatch({
+      type: "delegated_task.remote.complete",
+      commandId: CommandId.make("remote-complete"),
+      parentThreadId: parent,
+      taskId,
+      status: "failed",
+      result: "The suite failed",
+    });
+    yield* current(parent);
+    yield* current(fork);
+    const failed = [`task:${taskId}:`];
+    assert.isTrue((yield* lines(parent)).some((id) => id.startsWith(failed[0]!)));
+    assert.deepEqual(yield* lines(fork), yield* lines(parent));
+  }).pipe(Effect.scoped, Effect.provide(harness("promachos-remote-fork"))),
+);
+
+it.effect("a follower whose start or event stream fails restarts and misses nothing", () =>
   Effect.gen(function* () {
     const { turn, failedCommand, homeThread } = yield* history;
-    const threadId = ThreadId.make("promachos-retry");
+    const eventSink = yield* EventSinkV2;
+    const threadId = ThreadId.make("promachos-restart");
     yield* homeThread(threadId);
     const first = yield* turn(threadId, 1, "message-1", 1);
+    let startFailures = 1;
+    let streamFailures = 1;
+    const { current, restarted } = yield* follow({
+      latestSequence: Effect.suspend((): Effect.Effect<number, FollowError> =>
+        startFailures-- > 0
+          ? Effect.fail(new InjectedFault({ at: "sequence read" }))
+          : eventSink.latestSequence(),
+      ),
+      events: (afterSequence) =>
+        streamFailures-- > 0
+          ? Stream.fail(new InjectedFault({ at: "event stream" }))
+          : eventSink.stream({ afterSequence }),
+    });
+    yield* Queue.take(restarted);
+    yield* TestClock.adjust("1 second");
+    yield* Queue.take(restarted);
+    // The command fails while the follower waits to restart; it picks it up from its cursor.
     yield* failedCommand(threadId, first, "shell", 2);
+    yield* TestClock.adjust("2 seconds");
+    yield* current(threadId);
+    assert.deepEqual(yield* lines(threadId), ["command:shell"]);
+  }).pipe(Effect.scoped, Effect.provide(harness("promachos-restart"))),
+);
+
+it.effect("fresh events do not bring a failing refresh forward past its backoff", () =>
+  Effect.gen(function* () {
+    const { homeThread } = yield* history;
     const store = yield* ProjectionStore.ProjectionStoreV2;
-    let failuresLeft = 2;
+    const failing = ThreadId.make("promachos-failing");
+    const healthy = ThreadId.make("promachos-healthy");
+    yield* homeThread(failing);
+    yield* homeThread(healthy);
+    let attempts = 0;
     const flaky = ProjectionStore.ProjectionStoreV2.of({
       ...store,
       getThreadProjection: (id) =>
-        failuresLeft > 0
+        id === failing
           ? Effect.suspend(() => {
-              failuresLeft -= 1;
+              attempts += 1;
               return Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId: id }));
             })
           : store.getThreadProjection(id),
     });
-    const refreshed = yield* Queue.unbounded<ThreadId>();
-    const retrying = yield* Queue.unbounded<ThreadId>();
-    yield* followPromachosFailureLines({
-      events: Stream.never,
-      initial: [threadId],
-      home: Effect.succeed(home),
-      refreshed,
-      retrying,
+    const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+    let sequence = 0;
+    const touch = (threadId: ThreadId) =>
+      Queue.offer(events, {
+        sequence: ++sequence,
+        event: { type: "subagent.updated", threadId },
+      } as unknown as OrchestrationV2StoredEvent);
+    const { current, retrying } = yield* follow({
+      events: () => Stream.fromQueue(events),
     }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, flaky));
+    yield* touch(failing);
     yield* Queue.take(retrying);
-    yield* TestClock.adjust("1 second");
-    yield* Queue.take(retrying);
-    yield* TestClock.adjust("2 seconds");
-    assert.equal(yield* Queue.take(refreshed), threadId);
-    assert.deepEqual(yield* lines(threadId), ["command:shell"]);
-  }).pipe(Effect.scoped, Effect.provide(harness("promachos-retry"))),
-);
-
-it.effect("a failure written after the startup sequence but before following is refreshed", () =>
-  Effect.gen(function* () {
-    const { turn, failedCommand, homeThread } = yield* history;
-    const eventSink = yield* EventSinkV2;
-    const threadId = ThreadId.make("promachos-gap");
-    yield* homeThread(threadId);
-    const first = yield* turn(threadId, 1, "message-1", 1);
-    // The startup scan ran here and found nothing to do; this failure lands before following.
-    const afterSequence = yield* eventSink.latestSequence();
-    yield* failedCommand(threadId, first, "shell", 2);
-    const refreshed = yield* Queue.unbounded<ThreadId>();
-    yield* followPromachosFailureLines({
-      events: eventSink.stream({ afterSequence }).pipe(Stream.map((stored) => stored.event)),
-      initial: [],
-      home: Effect.succeed(home),
-      refreshed,
-    });
-    assert.equal(yield* Queue.take(refreshed), threadId);
-    assert.deepEqual(yield* lines(threadId), ["command:shell"]);
-  }).pipe(Effect.scoped, Effect.provide(harness("promachos-gap"))),
+    for (let n = 0; n < 11; n += 1) yield* touch(failing);
+    // The healthy thread's refresh comes after the eleven events, with the clock unchanged.
+    yield* touch(healthy);
+    yield* current(healthy);
+    assert.equal(attempts, 1);
+  }).pipe(Effect.scoped, Effect.provide(harness("promachos-backoff"))),
 );

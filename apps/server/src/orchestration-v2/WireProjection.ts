@@ -711,9 +711,6 @@ export function projectThreadProjectionForWire(
 export function projectDomainEventForWire(
   event: OrchestrationV2DomainEvent,
 ): OrchestrationV2DomainEvent {
-  if (event.type === "thread.pull-request-failures-recorded") {
-    return { ...event, payload: { added: [] } };
-  }
   if (event.type === "subagent.updated") {
     const payload = withoutFailureRecord(event.payload);
     return payload === event.payload ? event : { ...event, payload };

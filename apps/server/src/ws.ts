@@ -1513,6 +1513,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           skipUnknownEventTypes: true,
         })
         .pipe(
+          // Fork (promachos-mode): the failure record stays on the server; clients get red lines.
+          Stream.filter((stored) => stored.event.type !== "thread.pull-request-failures-recorded"),
           Stream.map((stored) => ({
             kind: "event" as const,
             sequence: stored.sequence,

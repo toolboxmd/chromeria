@@ -1,12 +1,11 @@
 import {
   isOrchestrationV2WorkActive,
   type OrchestrationV2DomainEvent,
-  type ScopedProjectRef,
+  type OrchestrationV2StoredEvent,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { promachosFailureLines } from "@t3tools/shared/promachosFailures";
-import { isInPromachosHome } from "@t3tools/shared/promachosHome";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -14,13 +13,11 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 
-import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
-import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import { EventSinkV2, type EventSinkV2Error } from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import * as ServerSettings from "../serverSettings.ts";
 
 /** Whether an event can change a thread's red lines. */
 function changesFailureLines(event: OrchestrationV2DomainEvent): boolean {
@@ -47,36 +44,28 @@ function changesFailureLines(event: OrchestrationV2DomainEvent): boolean {
   }
 }
 
+/** The thread a fork inherits rows from, if it does. */
+function inheritedSource(event: OrchestrationV2DomainEvent): ThreadId | null {
+  if (event.type !== "thread.created") return null;
+  const { forkedFrom, lineage } = event.payload;
+  return forkedFrom?.type === "run" && lineage.sideChat !== true ? forkedFrom.threadId : null;
+}
+
 function sameLines(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-/** Where the Promachos home is, as this server names it. */
-interface PromachosHome {
-  readonly environmentId: ScopedProjectRef["environmentId"];
-  readonly homeRefs: ReadonlyArray<ScopedProjectRef>;
-}
-
 /**
- * Fork (promachos-mode): derives a thread's red lines from its whole projection, when the thread
- * shows as a Promachos chat, and records them when they changed. Clients render these lines and
- * never derive them from the history they happened to load.
+ * Fork (promachos-mode): derives a thread's red lines from its whole projection and records them
+ * when they changed. Every thread has them; clients show them only in Promachos mode, and never
+ * derive them from the history they happened to load.
  */
 export const refreshPromachosFailureLines = Effect.fn("PromachosFailureLines.refresh")(function* (
   threadId: ThreadId,
-  home: PromachosHome,
 ) {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const thread = yield* projections.getThread(threadId);
-  if (
-    thread.deletedAt !== null ||
-    !isInPromachosHome(
-      { environmentId: home.environmentId, projectId: thread.projectId },
-      home.homeRefs,
-    )
-  ) {
-    return;
-  }
+  if (thread.deletedAt !== null) return;
   const projection = yield* projections.getThreadProjection(threadId);
   const lines = promachosFailureLines(projection);
   if (sameLines(lines, projection.thread.promachosFailureLines ?? [])) return;
@@ -97,39 +86,104 @@ export const refreshPromachosFailureLines = Effect.fn("PromachosFailureLines.ref
 const backoffMillis = (attempt: number) => Math.min(60_000, 1_000 * 2 ** attempt);
 
 /**
- * Fork (promachos-mode): keeps the red lines of every Promachos chat current. Startup refreshes
- * the home's threads, then each thread an event can change, a thread at a time. A refresh that
- * fails stays pending and retries with backoff until it succeeds.
+ * Fork (promachos-mode): keeps every thread's red lines, and its forks', current. Refreshes and
+ * the follower retry with backoff; the follower resumes from its saved cursor, never skipping.
  */
-export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R, HomeError>(input: {
-  /** Events after the sequence read before `initial`, so no write between them is missed. */
-  readonly events: Stream.Stream<OrchestrationV2DomainEvent, E, R>;
-  readonly initial: ReadonlyArray<ThreadId>;
-  readonly home: Effect.Effect<PromachosHome, HomeError>;
-  /** Hears each thread once its lines are current, and each refresh that will retry. */
+export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(input: {
+  readonly loadCursor: Effect.Effect<number | null, E, R>;
+  readonly saveCursor: (sequence: number) => Effect.Effect<void, E, R>;
+  readonly latestSequence: Effect.Effect<number, E, R>;
+  readonly allThreads: Effect.Effect<ReadonlyArray<ThreadId>, E, R>;
+  /** Every fork that inherits rows, with the thread it inherits them from. */
+  readonly forks: Effect.Effect<
+    ReadonlyArray<{ readonly threadId: ThreadId; readonly sourceThreadId: ThreadId }>,
+    E,
+    R
+  >;
+  readonly events: (afterSequence: number) => Stream.Stream<OrchestrationV2StoredEvent, E, R>;
+  /** Test hooks: each thread once its lines are current, each refresh that will retry, and each
+   * follower restart. */
   readonly refreshed?: Queue.Queue<ThreadId>;
   readonly retrying?: Queue.Queue<ThreadId>;
+  readonly restarted?: Queue.Queue<void>;
 }) {
   const services = yield* Effect.context<
-    ProjectionStore.ProjectionStoreV2 | EventSinkV2 | IdAllocator.IdAllocatorV2
+    ProjectionStore.ProjectionStoreV2 | EventSinkV2 | IdAllocator.IdAllocatorV2 | R
   >();
   const pending = new Map<ThreadId, { readonly attempt: number; readonly dueAt: number }>();
+  const forksOf = new Map<ThreadId, Set<ThreadId>>();
   const wake = yield* Queue.unbounded<void>();
+  let cursor: number | null = null;
+  let savedCursor: number | null = null;
+
+  // A fresh event never brings a thread's retry forward past its backoff.
   const markDirty = Effect.fnUntraced(function* (threadId: ThreadId) {
     const now = yield* Clock.currentTimeMillis;
-    pending.set(threadId, { attempt: pending.get(threadId)?.attempt ?? 0, dueAt: now });
+    const existing = pending.get(threadId);
+    pending.set(threadId, {
+      attempt: existing?.attempt ?? 0,
+      dueAt: Math.max(existing?.dueAt ?? now, now),
+    });
     yield* Queue.offer(wake, undefined);
   });
+  const markWithForks = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const seen = new Set<ThreadId>();
+    const queue = [threadId];
+    while (queue.length > 0) {
+      const next = queue.pop()!;
+      if (seen.has(next)) continue;
+      seen.add(next);
+      yield* markDirty(next);
+      queue.push(...(forksOf.get(next) ?? []));
+    }
+  });
+  const addFork = (threadId: ThreadId, sourceThreadId: ThreadId) => {
+    const forks = forksOf.get(sourceThreadId) ?? new Set<ThreadId>();
+    forks.add(threadId);
+    forksOf.set(sourceThreadId, forks);
+  };
+
+  const followOnce = Effect.gen(function* () {
+    forksOf.clear();
+    for (const fork of yield* input.forks) addFork(fork.threadId, fork.sourceThreadId);
+    if (cursor === null) cursor = yield* input.loadCursor;
+    if (cursor === null) {
+      // Read the sequence before the scan: a write between them is scanned or replayed.
+      const sequence = yield* input.latestSequence;
+      for (const threadId of yield* input.allThreads) yield* markDirty(threadId);
+      cursor = sequence;
+    }
+    yield* Stream.runForEach(input.events(cursor), (stored) =>
+      Effect.gen(function* () {
+        const source = inheritedSource(stored.event);
+        if (source !== null) addFork(stored.event.threadId, source);
+        if (changesFailureLines(stored.event)) yield* markWithForks(stored.event.threadId);
+        cursor = stored.sequence;
+      }),
+    );
+  });
+  const supervise = Effect.gen(function* () {
+    let attempt = 0;
+    while (true) {
+      const before = cursor;
+      const exit = yield* Effect.exit(followOnce);
+      if (cursor !== before) attempt = 0;
+      yield* Effect.logWarning("Promachos failure lines follower stopped; restarting", {
+        cause: Exit.isFailure(exit) ? exit.cause : "the event stream ended",
+      });
+      if (input.restarted !== undefined) yield* Queue.offer(input.restarted, undefined);
+      yield* Effect.sleep(backoffMillis(attempt));
+      attempt += 1;
+    }
+  });
+
   const refreshDue = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     for (const [threadId, entry] of Array.from(pending)) {
       if (entry.dueAt > now) continue;
       pending.delete(threadId);
       const exit = yield* Effect.exit(
-        input.home.pipe(
-          Effect.flatMap((home) => refreshPromachosFailureLines(threadId, home)),
-          Effect.provide(services),
-        ),
+        refreshPromachosFailureLines(threadId).pipe(Effect.provide(services)),
       );
       if (Exit.isSuccess(exit)) {
         if (input.refreshed !== undefined) yield* Queue.offer(input.refreshed, threadId);
@@ -139,11 +193,21 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R, Ho
         threadId,
         cause: exit.cause,
       });
+      const again = pending.get(threadId);
       pending.set(threadId, {
         attempt: entry.attempt + 1,
-        dueAt: (yield* Clock.currentTimeMillis) + backoffMillis(entry.attempt),
+        dueAt: Math.max(
+          again?.dueAt ?? 0,
+          (yield* Clock.currentTimeMillis) + backoffMillis(entry.attempt),
+        ),
       });
       if (input.retrying !== undefined) yield* Queue.offer(input.retrying, threadId);
+    }
+    // Every thread the events up to the cursor touched is current: later starts begin there.
+    if (pending.size === 0 && cursor !== null && cursor !== savedCursor) {
+      const sequence = cursor;
+      const saved = yield* Effect.exit(input.saveCursor(sequence).pipe(Effect.provide(services)));
+      if (Exit.isSuccess(saved)) savedCursor = sequence;
     }
   });
   const waitForWork = Effect.gen(function* () {
@@ -154,51 +218,55 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R, Ho
       Effect.timeoutOrElse({ duration: delay, orElse: () => Effect.void }),
     );
   });
-  for (const threadId of input.initial) yield* markDirty(threadId);
-  yield* Stream.runForEach(input.events, (event) =>
-    changesFailureLines(event) ? markDirty(event.threadId) : Effect.void,
-  ).pipe(
-    Effect.catchCause((cause) =>
-      Effect.logWarning("Promachos failure lines stopped following events", { cause }),
-    ),
-    Effect.forkScoped,
-  );
+
+  yield* supervise.pipe(Effect.provide(services), Effect.forkScoped);
   yield* Effect.andThen(refreshDue, waitForWork).pipe(Effect.forever, Effect.forkScoped);
+});
+
+const CURSOR = "promachos-failure-lines";
+
+/** The follower's inputs over the server's store. */
+export const storeInputs = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const eventSink = yield* EventSinkV2;
+  return {
+    loadCursor: sql<{ readonly last_sequence: number }>`
+      SELECT last_sequence FROM orchestration_v2_projection_metadata
+      WHERE projection_name = ${CURSOR}
+    `.pipe(Effect.map((rows) => rows[0]?.last_sequence ?? null)),
+    saveCursor: Effect.fnUntraced(function* (sequence: number) {
+      const now = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_metadata
+          (projection_name, schema_version, last_sequence, updated_at)
+        VALUES (${CURSOR}, 1, ${sequence}, ${now})
+        ON CONFLICT(projection_name) DO UPDATE SET
+          last_sequence = excluded.last_sequence, updated_at = excluded.updated_at
+      `;
+    }),
+    latestSequence: eventSink.latestSequence(),
+    allThreads: sql<{ readonly thread_id: ThreadId }>`
+      SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
+    `.pipe(Effect.map((rows) => rows.map((row) => row.thread_id))),
+    forks: sql<{ readonly thread_id: ThreadId; readonly source_thread_id: ThreadId }>`
+      SELECT thread_id, json_extract(payload_json, '$.forkedFrom.threadId') AS source_thread_id
+      FROM orchestration_v2_projection_threads
+      WHERE deleted_at IS NULL
+        AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
+        AND json_extract(payload_json, '$.lineage.sideChat') IS NOT 1
+    `.pipe(
+      Effect.map((rows) =>
+        rows.map((row) => ({ threadId: row.thread_id, sourceThreadId: row.source_thread_id })),
+      ),
+    ),
+    events: (afterSequence: number) => eventSink.stream({ afterSequence }),
+  };
 });
 
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const settings = yield* ServerSettings.ServerSettingsService;
-    const environment = yield* ServerEnvironment;
-    const sql = yield* SqlClient.SqlClient;
-    const home = Effect.gen(function* () {
-      const environmentId = yield* environment.getEnvironmentId;
-      const { promachosHome } = yield* settings.getSettings;
-      return {
-        environmentId,
-        homeRefs: promachosHome === null ? [] : [{ environmentId, projectId: promachosHome }],
-      };
-    });
-    // Read the sequence before the scan, then follow events after it: a write between the two
-    // is both scanned or replayed, never neither.
-    const afterSequence = yield* (yield* EventSinkV2).latestSequence();
-    const { homeRefs } = yield* home;
-    const initial =
-      homeRefs.length === 0
-        ? []
-        : yield* sql<{ readonly thread_id: ThreadId }>`
-            SELECT thread_id FROM orchestration_v2_projection_threads
-            WHERE project_id = ${homeRefs[0]!.projectId} AND deleted_at IS NULL
-          `.pipe(Effect.map((rows) => rows.map((row) => row.thread_id)));
-    yield* followPromachosFailureLines({
-      events: orchestrator.streamDomainEventsFrom(afterSequence),
-      initial,
-      home,
-    });
-  }).pipe(
-    Effect.catchCause((cause) =>
-      Effect.logWarning("Promachos failure lines did not start", { cause }),
-    ),
-  ),
+    yield* followPromachosFailureLines<SqlError.SqlError | EventSinkV2Error, never>(
+      yield* storeInputs,
+    );
+  }),
 );

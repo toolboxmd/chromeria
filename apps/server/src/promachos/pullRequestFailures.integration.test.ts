@@ -17,6 +17,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -419,5 +420,45 @@ it.effect("a watch wake reaches the user while its thread cannot be read", () =>
       ),
       [8],
     );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("clients' event streams leave out the failure record", () =>
+  Effect.gen(function* () {
+    const services = yield* Layer.build(
+      Layer.mergeAll(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "failure-record-off-the-wire" },
+          ProviderAdapterRegistry.layerFromAdapters([]),
+          { runEffectWorker: false },
+        ),
+        OrchestrationEventStore.layer,
+        ProjectStore.layer,
+      ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+    );
+    const eventSink = Context.get(services, EventSinkV2);
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("event-thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: at(0),
+          payload: thread,
+        },
+        { id: EventId.make("event-wake"), threadId, occurredAt: at(1), ...failedWake(8, 1) },
+      ] as unknown as ReadonlyArray<OrchestrationV2DomainEvent>,
+    });
+    const throughSequence = yield* eventSink.latestSequence();
+    const types = (bounded: boolean) =>
+      eventSink.stream({ afterSequence: 0, throughSequence, bounded }).pipe(
+        Stream.map((stored) => stored.event.type),
+        Stream.runCollect,
+        Effect.map((collected) => Array.from(collected)),
+      );
+    // The server's own followers read it; a client's stream never carries it.
+    assert.include(yield* types(false), "thread.pull-request-failures-recorded");
+    assert.notInclude(yield* types(true), "thread.pull-request-failures-recorded");
+    assert.include(yield* types(true), "message.updated");
   }).pipe(Effect.scoped),
 );
