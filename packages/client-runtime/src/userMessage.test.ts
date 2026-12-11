@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { ComposerContextId, GuestMessageId } from "@t3tools/contracts";
+import { ComposerContextId, GuestMessageId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 
-import { resolveUserMessageFileCards, resolveUserMessagePresentation } from "./userMessage.ts";
+import {
+  resolveChildRequestNoticeState,
+  resolveUserMessageFileCards,
+  resolveUserMessageGrouping,
+  resolveUserMessagePresentation,
+} from "./userMessage.ts";
 
 describe("resolveUserMessageFileCards", () => {
   const file = {
@@ -89,5 +94,91 @@ describe("resolveUserMessagePresentation", () => {
         },
       }),
     ).toEqual({ text: "Why?", attribution: "guest", scheduledTaskId: undefined, guestName: "Sam" });
+  });
+
+  it("attributes older server-sent restart continuations to T3 Code, not another agent", () => {
+    const text = "Note: the T3 server restarted.";
+    expect(
+      resolveUserMessagePresentation({
+        role: "user",
+        createdBy: "agent",
+        creationSource: "server",
+        text,
+      }),
+    ).toMatchObject({ attribution: "t3code" });
+    for (const creationSource of ["mcp", "provider"] as const) {
+      expect(
+        resolveUserMessagePresentation({ role: "user", createdBy: "agent", creationSource, text }),
+      ).toMatchObject({ attribution: "agent" });
+    }
+    // Fork: the descendant-request relay (childThreads/requestWake.ts) wakes ancestors as the system.
+    const wake = {
+      id: "child-request:thread:child:runtime-request:1:thread:parent",
+      role: "user",
+      creationSource: "server" as const,
+      text: "Descendant thread:child is waiting for an approval (runtime-request:1).",
+    };
+    expect(resolveUserMessagePresentation({ ...wake, createdBy: "system" })).toMatchObject({
+      attribution: "t3code",
+    });
+    // A client send is stamped as the user whatever source and id it claims.
+    expect(resolveUserMessagePresentation({ ...wake, createdBy: "user" })).toMatchObject({
+      attribution: null,
+    });
+    // A wake naming its child is that child's notice; the same claim from a client stays the user's.
+    const childRequest = {
+      childThreadId: ThreadId.make("thread:child"),
+      requestId: RuntimeRequestId.make("runtime-request:1"),
+      kind: "approval" as const,
+    };
+    const notice = { ...wake, context: { childRequest } };
+    expect(resolveUserMessagePresentation({ ...notice, createdBy: "system" })).toEqual({
+      text: wake.text,
+      attribution: "child",
+      scheduledTaskId: undefined,
+      childRequest,
+    });
+    expect(resolveUserMessagePresentation({ ...notice, createdBy: "user" })).toMatchObject({
+      attribution: null,
+    });
+    expect(
+      resolveUserMessageGrouping(
+        { ...notice, createdBy: "system" },
+        { role: "user", text: "hi" },
+        undefined,
+      ).groupedWithPrevious,
+    ).toBe(false);
+  });
+});
+
+describe("resolveChildRequestNoticeState", () => {
+  const requestId = RuntimeRequestId.make("runtime-request:1");
+  const resolved = { kind: "command", status: "resolved" } as const;
+
+  it.each([
+    ["the child's shell still names it", { id: requestId }, undefined, "waiting"],
+    ["the child's detail is not loaded", null, undefined, "unknown"],
+    ["aged out of the child's loaded history", null, null, "settled"],
+    ["the shell names another request", { id: RuntimeRequestId.make("other") }, null, "settled"],
+    ["detail still pending", null, { kind: "command", status: "pending" }, "waiting"],
+    ["accepted", null, { ...resolved, decision: "accept" }, "approved"],
+    ["accepted for the session", null, { ...resolved, decision: "acceptForSession" }, "approved"],
+    ["accepted always", null, { ...resolved, decision: "acceptAlways" }, "approved"],
+    ["declined", null, { ...resolved, decision: "decline" }, "declined"],
+    ["cancelled by its answer", null, { ...resolved, decision: "cancel" }, "declined"],
+    ["resolved without a decision", null, resolved, "answered"],
+    ["a question resolved", null, { kind: "user_input", status: "resolved" }, "answered"],
+    [
+      "a question dismissed",
+      null,
+      { kind: "user_input", status: "resolved", decision: "cancel" },
+      "declined",
+    ],
+    ["expired", null, { kind: "command", status: "expired" }, "closed"],
+    ["cancelled", null, { kind: "user_input", status: "cancelled" }, "closed"],
+  ] as const)("%s", (_name, pendingRuntimeRequest, request, expected) => {
+    expect(resolveChildRequestNoticeState({ requestId, pendingRuntimeRequest, request })).toBe(
+      expected,
+    );
   });
 });
