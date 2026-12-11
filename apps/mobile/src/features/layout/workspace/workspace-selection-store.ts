@@ -13,7 +13,11 @@ import {
   currentNativeLayoutMetrics,
   firstNativeLayoutMetrics,
 } from "../../../native/native-layout-metrics";
-import { loadPreferences, savePreferencesPatch } from "../../../persistence/imperative";
+import {
+  loadPreferences,
+  savePreferencesPatch,
+  updatePreferences,
+} from "../../../persistence/imperative";
 import { rootStackState, type RootStackNavigation } from "../../../lib/root-stack-reset";
 import { workspaceRoutesOf } from "../workspace-overlay-routes";
 import type { ThreadWorkGroupScrollPosition } from "../../threads/thread-feed-scroll-position";
@@ -22,6 +26,15 @@ import { appAtomRegistry } from "../../../state/atom-registry";
 import { environmentPresentations } from "../../../state/presentation";
 import { environmentShell } from "../../../state/shell";
 import { environmentThreadShells, startOpeningEnvironmentThread } from "../../../state/threads";
+import { agentNotificationLaunchRouted } from "../../agent-awareness/notificationNavigation";
+import { promachosConversationMembershipAtom } from "../../promachos/promachosLaunch";
+import { rootNavigationPending } from "../../../lib/rootNavigation";
+import {
+  navigationCustomizationAvailable,
+  resolveHiddenNavigationTabs,
+  type NavigationTab,
+} from "./navigation-tab-order";
+import { resolveWorkspaceLaunch } from "./workspace-launch";
 import {
   rememberedSettingsPage,
   rememberedThreadReopens,
@@ -119,6 +132,8 @@ function sameThread(
 
 /** Marks the chat a tab switch reopened by itself; see `threadReopenedByTab`. */
 export function markWorkspaceThreadReopened(thread: WorkspaceSelections["threads"]) {
+  // Only recorded navigation clears the mark, and Android records none.
+  if (!REMEMBERS) return;
   reopened = thread;
   if (thread) reopenings += 1;
 }
@@ -203,6 +218,12 @@ export function forgetWorkspaceThread(environmentId: EnvironmentId, threadId: Th
   const { threads, ...rest } = selections;
   if (threads && sameThread(threads, { environmentId, threadId })) selections = rest;
   if (reopened && sameThread(reopened, { environmentId, threadId })) reopened = undefined;
+  void updatePreferences((preferences) =>
+    preferences.promachosConversation &&
+    sameThread(preferences.promachosConversation, { environmentId, threadId })
+      ? { promachosConversation: undefined }
+      : {},
+  ).catch(() => undefined);
 }
 
 /** Whether the window lays the workspace out in columns, by the rule the layout itself uses. */
@@ -222,26 +243,67 @@ export function settingsLinkPage() {
   return REMEMBERS && workspaceHasColumns() ? rememberedSettingsPage(selections) : undefined;
 }
 
+let launchTab: NavigationTab | undefined;
+
+/** Fork: the tab a cold start without a link opens on, once `launchWorkspaceURL` has run. */
+export function launchWorkspaceTab() {
+  return launchTab;
+}
+
+function threadURL(thread: { readonly environmentId: string; readonly threadId: string }) {
+  // createURL runs encodeURI over its path, which would encode each segment a second time.
+  return `${Linking.createURL("/")}threads/${encodeURIComponent(thread.environmentId)}/${encodeURIComponent(thread.threadId)}`;
+}
+
 /**
- * Where a cold start without a link opens. A window that starts with columns reopens the last
- * chat beside the list instead of an empty detail column; a compact window opens on the list.
+ * Where a cold start without a link opens: the tab used last (toolboxmd/chromeria#898). A window
+ * that starts with columns reopens the last chat beside the list instead of an empty detail
+ * column; a compact window opens on the list. The Promachos tab reopens its last conversation.
  * It waits for the first layout metrics as long as the workspace itself does.
  */
 export async function launchWorkspaceURL(): Promise<string | null> {
-  if (!REMEMBERS) return null;
-  await hydrateWorkspaceSelections();
-  const thread = selections.threads;
+  const hydrated = hydrateWorkspaceSelections();
+  // A notification or quick action that launched the app queues its page until navigation is ready.
+  await agentNotificationLaunchRouted();
+  const preferences = await loadPreferences().catch(() => null);
+  const launch = resolveWorkspaceLaunch({
+    launchIntent: rootNavigationPending(),
+    lastTab: preferences?.lastWorkspaceTab,
+    hiddenTabs: navigationCustomizationAvailable()
+      ? resolveHiddenNavigationTabs(preferences?.hiddenNavigationTabs)
+      : [],
+    promachosConversation: preferences?.promachosConversation,
+  });
+  launchTab = launch.tab;
+  await hydrated;
+  const thread = launch.promachosConversation ?? (REMEMBERS ? selections.threads : undefined);
   if (!thread) return null;
   const knownWidth = currentNativeLayoutMetrics()?.width ?? Dimensions.get("window").width;
-  if (!(Platform.OS === "ios" && Platform.isPad) && knownWidth < 600) return null;
-  const metrics = firstNativeLayoutMetrics(NATIVE_METRICS_TIMEOUT_MS);
+  if (
+    !launch.promachosConversation &&
+    !(Platform.OS === "ios" && Platform.isPad) &&
+    knownWidth < 600
+  )
+    return null;
+  const metrics = REMEMBERS ? firstNativeLayoutMetrics(NATIVE_METRICS_TIMEOUT_MS) : null;
   // Read the chat's cached copy while the layout metrics are still on their way.
   startOpeningEnvironmentThread(thread.environmentId as EnvironmentId, thread.threadId as ThreadId);
   await metrics;
-  if (!workspaceHasColumns() || !workspaceSelectionCheck.thread(thread)) return null;
+  if (!workspaceSelectionCheck.thread(thread)) return null;
+  if (launch.promachosConversation) {
+    // Unknown reopens it; the chat forgets it if the home turns out to have moved.
+    if (appAtomRegistry.get(promachosConversationMembershipAtom(thread)) !== "out") {
+      markWorkspaceThreadReopened(thread);
+      return threadURL(thread);
+    }
+    void savePreferencesPatch({ promachosConversation: undefined }).catch(() => undefined);
+    return null;
+  }
+  // Other tabs open on their list; Chats reopens its chat only beside the list.
+  if (launch.tab !== undefined && launch.tab !== "threads") return null;
+  if (!workspaceHasColumns()) return null;
   markWorkspaceThreadReopened(thread);
-  // createURL runs encodeURI over its path, which would encode each segment a second time.
-  return `${Linking.createURL("/")}threads/${encodeURIComponent(thread.environmentId)}/${encodeURIComponent(thread.threadId)}`;
+  return threadURL(thread);
 }
 
 /** Whether the workspace shows its first detail page, directly above its list. */

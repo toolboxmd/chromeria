@@ -23,7 +23,7 @@ import {
 } from "@t3tools/contracts";
 import * as Result from "effect/Result";
 import { T, msg, useGT, useMessages } from "gt-react-native";
-import { useRef, useState } from "react";
+import { use, useRef, useState } from "react";
 import { View, type ColorValue } from "react-native";
 
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
@@ -41,6 +41,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { threadHasQueuedMessages, useQueuedThreadKeys } from "../../state/use-thread-outbox";
 import { useHandoffProject } from "./useHandoffProject";
 import { LINK_ACCESS_CHOICES } from "./LinkRequestCard";
+import { feedRowClassName, PromachosChatContext } from "../promachos/PromachosBubbles";
 
 const TITLE = msg("Move this thread");
 const LOCK_SYMBOL: AppSymbolName = { ios: "lock", android: "lock" };
@@ -61,7 +62,13 @@ export function HandoffRequestCard(props: {
   const icon: AppSymbolName =
     display.kind === "pending-elsewhere" ? LOCK_SYMBOL : display.accepted ? "checkmark" : "minus";
   return (
-    <View className="mb-3 min-h-9 flex-row items-center gap-2 px-1">
+    <View
+      className={feedRowClassName(
+        use(PromachosChatContext),
+        "mb-3",
+        "min-h-9 flex-row items-center gap-2 px-1",
+      )}
+    >
       <SymbolView name={icon} size={13} tintColor={props.iconColor} type="monochrome" />
       <Text className="flex-1 font-sans text-sm text-foreground-muted" numberOfLines={2}>
         {m(TITLE)} · {display.label}
@@ -204,7 +211,13 @@ function PendingHandoffRequest(props: {
   };
 
   return (
-    <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">
+    <View
+      className={feedRowClassName(
+        use(PromachosChatContext),
+        "mb-3",
+        "gap-3 rounded-[20px] border border-border bg-card-alt p-4",
+      )}
+    >
       <View className="gap-1">
         <Text className="font-t3-bold text-base text-foreground">
           <T>Move this thread to another machine?</T>

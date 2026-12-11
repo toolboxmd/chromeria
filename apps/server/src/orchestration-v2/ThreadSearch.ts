@@ -35,6 +35,7 @@ import {
   scoreThreadSearch,
   type ThreadSearchSubject,
 } from "@t3tools/shared/paletteSearch";
+import { NO_REPLY_MARKER, presentAssistantReply } from "@t3tools/shared/noReply";
 import { threadSearchPullRequests } from "@t3tools/shared/threadPullRequests";
 import {
   unaccentedMessageSearchText,
@@ -361,6 +362,19 @@ export function buildSearchSnippet(text: string, matchStart: number): string {
   return `${start > 0 ? "…" : ""}${shown.slice(0, end)}${cut ? "…" : ""}`;
 }
 
+// Excludes exact ASCII-trimmed `[[no-reply]]` assistant rows against the stored raw text
+// (never normalized `search_text`, so links like `[&#91;&#91;no-reply&#93;&#93;](url)` stay searchable).
+const nonExactNoReplyAssistantCondition = (sql: SqlClient.SqlClient, row = "messages") => sql`
+  NOT (
+    ${sql.literal(row)}.role = 'assistant'
+    AND json_valid(${sql.literal(row)}.payload_json)
+    AND trim(
+      coalesce(json_extract(${sql.literal(row)}.payload_json, '$.text'), ''),
+      char(32, 9, 10, 13, 12, 11)
+    ) COLLATE BINARY = ${NO_REPLY_MARKER}
+  )
+`;
+
 // Filter hidden subagents and side chats before the hit limit; JS checks word starts and ranking.
 // Both paths narrow Latin tokens with Latin-1 and Extended-A/B/Additional accent variants.
 // Without FTS5 trigrams, or for two-character CJK words, scan the same eligible messages;
@@ -419,8 +433,12 @@ export const messageHitsQuery = (
           INNER JOIN eligible ON eligible.thread_id = messages.thread_id
           WHERE orchestration_v2_message_search MATCH ${match}
             AND orchestration_v2_message_search.rowid >= coalesce((
-              SELECT orchestration_v2_message_search.rowid FROM orchestration_v2_message_search
+              SELECT orchestration_v2_message_search.rowid
+              FROM orchestration_v2_message_search
+              CROSS JOIN orchestration_v2_projection_messages AS candidate
+                ON candidate.rowid = orchestration_v2_message_search.rowid
               WHERE orchestration_v2_message_search MATCH ${match}
+                AND ${nonExactNoReplyAssistantCondition(sql, "candidate")}
               ORDER BY orchestration_v2_message_search.rowid DESC
               LIMIT 1 OFFSET ${MESSAGE_CANDIDATE_LIMIT - 1}
             ), 0)
@@ -430,6 +448,9 @@ export const messageHitsQuery = (
       -- Answers to an agent's question show inside its question card, where
       -- neither find nor a jump can reach them.
       AND messages.message_id NOT LIKE 'async-answer:%'
+      -- Skip exact marker-only assistant rows before the hit limit so silent wakes
+      -- cannot exhaust the candidate budget; JS still classifies every returned row.
+      AND ${nonExactNoReplyAssistantCondition(sql, "messages")}
       -- Nor can they reach a rolled-back turn, or a message of a stopped turn
       -- that no shown item carries, such as a queued prompt that never ran.
       AND NOT EXISTS (
@@ -732,9 +753,20 @@ export const make = Effect.gen(function* () {
     const hitCount = (threadId: ThreadId) => hitCounts.get(threadId) ?? 1;
     const matchMessage = messageMatcher(input.query);
     for (const row of rows) {
+      let visibleText = row.text;
+      if (row.source === "assistant") {
+        // Classify the raw stored text so Markdown links whose plain text equals
+        // `[[no-reply]]` (e.g. `[&#91;&#91;no-reply&#93;&#93;](url)`) are preserved.
+        const presented = presentAssistantReply(row.text, {
+          streaming: false,
+          runHasUser: false,
+        });
+        if (presented.kind !== "text") continue;
+        visibleText = presented.text;
+      }
       // A thread shows a link as its text, so messages are matched as they read. Webhook URL
       // tokens are withheld before matching, so a snippet cut inside the URL has none.
-      const text = withoutWebhookUrlToken(plainSearchText(row.text));
+      const text = withoutWebhookUrlToken(plainSearchText(visibleText));
       const match = matchMessage(text);
       if (match === null) continue;
       const hit = { row, text, quality: match.quality, offset: match.offset };
