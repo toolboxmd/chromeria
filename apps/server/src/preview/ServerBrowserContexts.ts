@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Owns Playwright resources and their idle timer outside the Effect runtime.
 import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import { constVoid } from "effect/Function";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -225,10 +226,17 @@ const WINDOWS_UNIVERSAL_API_CONTRACT_VALUE = "Windows.Foundation.UniversalApiCon
 // Matches `kHighestKnownUniversalApiContractVersion` in Chromium 158 `user_agent_utils.cc`.
 const WINDOWS_HIGHEST_KNOWN_API_CONTRACT_MAJOR = 19;
 
-const readWindowsUniversalApiContractDword = (): number | null => {
+const readWindowsUniversalApiContractDword = (
+  env: NodeJS.ProcessEnv,
+  execFileSync: (
+    file: string,
+    args: ReadonlyArray<string>,
+    options: { readonly encoding: "utf8"; readonly windowsHide: true },
+  ) => string = NodeChildProcess.execFileSync,
+): number | null => {
   try {
-    const output = NodeChildProcess.execFileSync(
-      "reg",
+    const output = execFileSync(
+      windowsSystem32Path(env, "reg.exe"),
       [
         "query",
         WINDOWS_UNIVERSAL_API_CONTRACT_KEY,
@@ -255,6 +263,12 @@ export const hostPlatformVersion = (
     readonly darwinPlist?: string;
     readonly kernelRelease?: string;
     readonly windowsUniversalApiContract?: number | null;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly execFileSync?: (
+      file: string,
+      args: ReadonlyArray<string>,
+      options: { readonly encoding: "utf8"; readonly windowsHide: true },
+    ) => string;
   },
 ): string => {
   const localPlatform = HostProcess.Platform.defaultValue();
@@ -291,8 +305,8 @@ export const hostPlatformVersion = (
       const contractDword =
         source?.windowsUniversalApiContract !== undefined
           ? source.windowsUniversalApiContract
-          : localPlatform === "win32"
-            ? readWindowsUniversalApiContractDword()
+          : source?.execFileSync !== undefined || localPlatform === "win32"
+            ? readWindowsUniversalApiContractDword(source?.env ?? process.env, source?.execFileSync)
             : null;
       if (contractDword !== null) {
         const contractMajor = (contractDword >>> 16) & 0xffff;
@@ -330,6 +344,7 @@ const chromeIdentity = (
     readonly arch: string;
     readonly platformVersion?: string;
   },
+  env?: NodeJS.ProcessEnv,
 ) => {
   const major = fullVersion.split(".", 1)[0]!;
   const grease = greaseBrand(Number(major));
@@ -350,7 +365,9 @@ const chromeIdentity = (
       fullVersionList: brands((value) => (value === major ? fullVersion : `${value}.0.0.0`)),
       fullVersion,
       platform: UA_PLATFORMS[host.platform] ?? "Unknown",
-      platformVersion: host.platformVersion ?? hostPlatformVersion(host.platform),
+      platformVersion:
+        host.platformVersion ??
+        hostPlatformVersion(host.platform, env !== undefined ? { env } : undefined),
       formFactors: ["Desktop"],
       architecture: host.arch.startsWith("arm") ? "arm" : "x86",
       bitness: host.arch.endsWith("64") ? "64" : "32",
@@ -430,7 +447,7 @@ export class ServerBrowserContexts {
 
   constructor(options: Options) {
     this.options = options;
-    this.identity = chromeIdentity(options.version, options.host);
+    this.identity = chromeIdentity(options.version, options.host, options.env);
   }
 
   private async launchOptions() {

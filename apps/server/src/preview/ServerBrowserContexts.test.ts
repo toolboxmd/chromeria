@@ -384,6 +384,30 @@ describe("ServerBrowserContexts", () => {
         windowsUniversalApiContract: null,
       }),
     ).toBe("19.0.0");
+    // Registry lookup resolves reg.exe via windowsSystem32Path (never a bare name) and parses REG_DWORD.
+    const execFileSync = vi.fn(
+      () =>
+        "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\WindowsRuntime\\WellKnownContracts\r\n" +
+        "    Windows.Foundation.UniversalApiContract    REG_DWORD    0xf0001\r\n",
+    );
+    expect(
+      hostPlatformVersion("win32", {
+        kernelRelease: "10.0.22631",
+        env: { SystemRoot: String.raw`D:\Windows` },
+        execFileSync,
+      }),
+    ).toBe("15.1.0");
+    expect(execFileSync).toHaveBeenCalledExactlyOnceWith(
+      String.raw`D:\Windows\System32\reg.exe`,
+      [
+        "query",
+        String.raw`HKLM\SOFTWARE\Microsoft\WindowsRuntime\WellKnownContracts`,
+        "/v",
+        "Windows.Foundation.UniversalApiContract",
+        "/reg:64",
+      ],
+      { encoding: "utf8", windowsHide: true },
+    );
     // Pre-RS5 Windows 10 uses the fixed build mapping.
     expect(hostPlatformVersion("win32", { kernelRelease: "10.0.17134" })).toBe("6.0.0");
     expect(hostPlatformVersion("win32", { kernelRelease: "10.0.10240" })).toBe("1.0.0");
