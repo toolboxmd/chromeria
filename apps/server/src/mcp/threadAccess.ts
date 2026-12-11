@@ -185,7 +185,10 @@ export const loadCaller = Effect.fn("mcp.loadCaller")(function* () {
       scope,
       threads,
       caller: undefined,
-      limits: scope.authority?.ceiling ?? McpInvocationContext.clientModeCeiling(scope.client),
+      limits: McpInvocationContext.applyRuntimeModeCeiling(
+        scope.authority?.ceiling ?? McpInvocationContext.clientModeCeiling(scope.client),
+        scope.runtimeModeCeiling,
+      ),
     } satisfies Caller;
   }
   const caller = yield* threads
@@ -206,9 +209,12 @@ export const loadCaller = Effect.fn("mcp.loadCaller")(function* () {
     scope,
     threads,
     caller,
-    limits: McpInvocationContext.intersectModes(
-      { runtimeMode: caller.runtimeMode, interactionMode: caller.interactionMode },
-      scope.authority?.ceiling ?? scope.legacyPeerCeiling,
+    limits: McpInvocationContext.applyRuntimeModeCeiling(
+      McpInvocationContext.intersectModes(
+        { runtimeMode: caller.runtimeMode, interactionMode: caller.interactionMode },
+        scope.authority?.ceiling ?? scope.legacyPeerCeiling,
+      ),
+      scope.runtimeModeCeiling,
     ),
   } satisfies Caller;
 });

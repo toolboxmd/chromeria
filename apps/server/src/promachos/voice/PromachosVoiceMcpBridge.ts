@@ -133,6 +133,50 @@ function fitSerializedResponse(
   return { response: build(best, true), truncated: true };
 }
 
+/**
+ * Guarantees that EVERY voice MCP response object (success, error, or refusal) serializes
+ * to at most `maxBytes` UTF-8 bytes after JSON encoding.
+ */
+export function boundVoiceMcpResponse(
+  response: Readonly<Record<string, unknown>>,
+  maxBytes = MAX_VOICE_MCP_RESPONSE_BYTES,
+): Readonly<Record<string, unknown>> {
+  if (utf8Bytes(response) <= maxBytes) {
+    return response;
+  }
+
+  const candidate: Record<string, unknown> = { ...response, truncated: true };
+  if (typeof candidate.toolName === "string" && candidate.toolName.length > 200) {
+    candidate.toolName = `${candidate.toolName.slice(0, 180)}...[truncated]`;
+    if (utf8Bytes(candidate) <= maxBytes) {
+      return candidate;
+    }
+  }
+
+  for (const field of ["output", "message", "error"] as const) {
+    if (typeof candidate[field] === "string") {
+      const raw = candidate[field];
+      const baseWithoutField: Record<string, unknown> = { ...candidate };
+      delete baseWithoutField[field];
+      if (utf8Bytes({ ...baseWithoutField, [field]: "" }) <= maxBytes) {
+        return fitSerializedResponse(
+          (text) => ({ ...baseWithoutField, [field]: text, truncated: true }),
+          raw,
+          maxBytes,
+        ).response;
+      }
+    }
+  }
+
+  const minimal: Record<string, unknown> = {
+    status: typeof response.status === "string" ? response.status : "error",
+    ...(typeof response.reason === "string" ? { reason: response.reason } : {}),
+    truncated: true,
+    error: "Response truncated to fit voice MCP size limit.",
+  };
+  return utf8Bytes(minimal) <= maxBytes ? minimal : { status: "error", truncated: true };
+}
+
 function extractMcpText(result: McpSchema.CallToolResult): string {
   const parts: string[] = [];
   for (const item of result.content) {
@@ -329,6 +373,7 @@ const make = Effect.gen(function* () {
             providerSessionId: `promachos-voice:${caller.sessionId}`,
             providerInstanceId: activeRunProviderInstanceId ?? thread.providerInstanceId,
             voiceCall: true,
+            voiceSessionId: caller.sessionId,
           }
         : undefined;
 
@@ -410,9 +455,11 @@ const make = Effect.gen(function* () {
       return results;
     });
 
-  const callTool: PromachosVoiceMcpBridge["Service"]["callTool"] = Effect.fn(
-    "PromachosVoiceMcpBridge.callTool",
-  )(function* (caller, rawName, rawArgs) {
+  const callToolUnbounded = Effect.fn("PromachosVoiceMcpBridge.callToolUnbounded")(function* (
+    caller: PromachosVoiceMcpCaller,
+    rawName: string,
+    rawArgs: Readonly<Record<string, unknown>>,
+  ): Effect.fn.Return<PromachosVoiceMcpCallOutcome> {
     const name = rawName.trim();
     if (name.length === 0) {
       return {
@@ -547,6 +594,7 @@ const make = Effect.gen(function* () {
         ...(typeof rawArgs.interactionMode === "string"
           ? { interactionMode: rawArgs.interactionMode }
           : { interactionMode: thread.interactionMode }),
+        ...(rawArgs.purposeIntent !== undefined ? { purposeIntent: rawArgs.purposeIntent } : {}),
         ...(typeof rawArgs.clientRequestId === "string"
           ? { clientRequestId: rawArgs.clientRequestId }
           : {}),
@@ -683,6 +731,16 @@ const make = Effect.gen(function* () {
       };
     }
     return formatBoundedMcpResult(name, result.success);
+  });
+
+  const callTool: PromachosVoiceMcpBridge["Service"]["callTool"] = Effect.fn(
+    "PromachosVoiceMcpBridge.callTool",
+  )(function* (caller, rawName, rawArgs) {
+    const outcome = yield* callToolUnbounded(caller, rawName, rawArgs);
+    return {
+      ...outcome,
+      response: boundVoiceMcpResponse(outcome.response),
+    };
   });
 
   return PromachosVoiceMcpBridge.of({

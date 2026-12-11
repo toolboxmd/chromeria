@@ -392,18 +392,44 @@ export const connectGeminiLive = Effect.fn("GeminiLiveClient.connect")(
     );
 
     const sendJson = (payload: unknown): Effect.Effect<void, GeminiLiveConnectionError> =>
-      Effect.try({
-        try: () => {
-          if (ws.readyState !== NodeWS.WebSocket.OPEN) {
-            throw new Error("socket not open");
+      Effect.callback<void, GeminiLiveConnectionError>((resume) => {
+        const failSend = () =>
+          resume(
+            Effect.fail(
+              new GeminiLiveConnectionError({
+                code: "send_failed",
+                detail: "Failed to send frame to Gemini Live.",
+              }),
+            ),
+          );
+        if (ws.readyState !== NodeWS.WebSocket.OPEN) {
+          failSend();
+          return;
+        }
+        let encoded: string;
+        try {
+          encoded = encodeUnknownJson(payload);
+        } catch {
+          failSend();
+          return;
+        }
+        let settled = false;
+        const done = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          if (err) {
+            failSend();
+          } else {
+            resume(Effect.void);
           }
-          ws.send(encodeUnknownJson(payload));
-        },
-        catch: () =>
-          new GeminiLiveConnectionError({
-            code: "send_failed",
-            detail: "Failed to send frame to Gemini Live.",
-          }),
+        };
+        try {
+          ws.send(encoded, (err) => {
+            done(err);
+          });
+        } catch (error) {
+          done(error instanceof Error ? error : new Error(String(error)));
+        }
       });
 
     const close = Effect.sync(() => {

@@ -38,7 +38,11 @@ import {
   MAX_PROMACHOS_VOICE_SHELL_TIMEOUT_MS,
 } from "./PromachosVoiceConfig.ts";
 import type { PromachosVoiceContextmdSession } from "./PromachosVoiceContextmd.ts";
-import { PromachosVoiceMcpBridge, voiceMcpToolExclusionReason } from "./PromachosVoiceMcpBridge.ts";
+import {
+  PromachosVoiceMcpBridge,
+  boundVoiceMcpResponse,
+  voiceMcpToolExclusionReason,
+} from "./PromachosVoiceMcpBridge.ts";
 import { deriveVoiceTurnItemRunFacts } from "./PromachosVoiceNarration.ts";
 
 export const MAX_VOICE_READ_FILE_BYTES = 8 * 1024;
@@ -255,7 +259,7 @@ async function readBoundedTextFileHandle(
       totalLines: 1,
       startByte: 0,
       endByte: 0,
-      totalBytes: 0,
+      totalBytes,
       truncated: false,
       reachedEof: true,
     };
@@ -265,6 +269,35 @@ async function readBoundedTextFileHandle(
   const probeLen = Math.min(READ_FILE_BINARY_PROBE_BYTES, totalBytes);
   const probeBuf = Buffer.allocUnsafe(probeLen);
   const probeRead = await fh.read(probeBuf, 0, probeLen, 0);
+  if (probeRead.bytesRead === 0) {
+    // File was truncated to empty between stat() and read(); return empty EOF without looping.
+    if (byteOffset !== undefined && byteOffset > 0) {
+      return {
+        kind: "invalid_byte_offset",
+        totalBytes: 0,
+        error: `Requested byteOffset ${byteOffset} is out of bounds for empty file.`,
+      };
+    }
+    if (startLine !== undefined && startLine > 1) {
+      return {
+        kind: "invalid_line_range",
+        totalLines: 1,
+        error: `Requested line range ${startLine}-${endLine ?? 1} is out of bounds for empty file.`,
+      };
+    }
+    return {
+      kind: "ok",
+      content: "",
+      startLine: 1,
+      endLine: 1,
+      totalLines: 1,
+      startByte: 0,
+      endByte: 0,
+      totalBytes,
+      truncated: false,
+      reachedEof: true,
+    };
+  }
   const probeSlice = probeBuf.subarray(0, probeRead.bytesRead);
   if (hasBinaryNullByte(probeSlice)) {
     return {
@@ -296,10 +329,21 @@ async function readBoundedTextFileHandle(
     const toRead = Math.min(maxBytes + 4, remainingFileBytes);
     const windowBuf = Buffer.allocUnsafe(toRead);
     let filled = 0;
+    let hitEarlyEof = false;
     while (filled < toRead) {
       const res = await fh.read(windowBuf, filled, toRead - filled, byteOffset + filled);
-      if (res.bytesRead === 0) break;
+      if (res.bytesRead === 0) {
+        hitEarlyEof = true;
+        break;
+      }
       filled += res.bytesRead;
+    }
+    if (filled === 0) {
+      return {
+        kind: "invalid_byte_offset",
+        totalBytes: byteOffset,
+        error: `Requested byteOffset ${byteOffset} is at or beyond EOF.`,
+      };
     }
     const actualSlice = windowBuf.subarray(0, filled);
     if (hasBinaryNullByte(actualSlice)) {
@@ -309,7 +353,7 @@ async function readBoundedTextFileHandle(
       };
     }
 
-    const fitsCompletely = byteOffset + filled >= totalBytes && filled <= maxBytes;
+    const fitsCompletely = (hitEarlyEof || byteOffset + filled >= totalBytes) && filled <= maxBytes;
     const emittedBytes = fitsCompletely
       ? filled
       : trimIncompleteTrailingUtf8(
@@ -324,7 +368,7 @@ async function readBoundedTextFileHandle(
       };
     }
     const endByte = byteOffset + emittedBytes;
-    const reachedEof = endByte >= totalBytes;
+    const reachedEof = (hitEarlyEof && emittedBytes === filled) || endByte >= totalBytes;
     const truncated = !reachedEof;
     return {
       kind: "ok",
@@ -419,10 +463,12 @@ async function readBoundedTextFileHandle(
     return "continue";
   };
 
+  let usedProbe = false;
   try {
     outer: while (fileOffset < totalBytes) {
       let chunkSlice: Buffer;
-      if (fileOffset === 0) {
+      if (!usedProbe) {
+        usedProbe = true;
         chunkSlice = probeSlice;
       } else {
         const res = await fh.read(chunkBuf, 0, READ_FILE_CHUNK_BYTES, fileOffset);
@@ -431,6 +477,10 @@ async function readBoundedTextFileHandle(
           break;
         }
         chunkSlice = chunkBuf.subarray(0, res.bytesRead);
+      }
+      if (chunkSlice.byteLength === 0) {
+        reachedEof = true;
+        break;
       }
 
       let cursor = 0;
@@ -494,7 +544,7 @@ async function readBoundedTextFileHandle(
     if (!truncated && !stoppedAtEndLine) {
       reachedEof = true;
       if (currentLine >= effectiveStart && currentLineBytes > 0) {
-        commitCurrentLine(totalBytes, false);
+        commitCurrentLine(fileOffset, false);
       }
     }
   } catch (error) {
@@ -608,7 +658,12 @@ const readBoundedTextFile = (
 ): Effect.Effect<BoundedFileReadResult> =>
   Effect.acquireUseRelease(
     Effect.tryPromise({
-      try: () => NodeFS.promises.open(resolvedPath, "r"),
+      try: () =>
+        // O_NONBLOCK prevents opening a FIFO/named pipe with no writer from blocking the event loop.
+        NodeFS.promises.open(
+          resolvedPath,
+          NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0),
+        ),
       catch: toVoiceFileReadIoError,
     }),
     (fh) =>
@@ -622,10 +677,10 @@ const readBoundedTextFile = (
       if (error.code === "ENOENT" || error.code === "ENOTDIR") {
         return Effect.succeed({ kind: "not_found" });
       }
-      if (error.code === "EISDIR") {
+      if (error.code === "EISDIR" || error.code === "ENXIO") {
         return Effect.succeed({
           kind: "not_a_file",
-          error: `Path is a directory, not a regular file: ${resolvedPath}`,
+          error: `Path is not a regular file (${error.code}): ${resolvedPath}`,
         });
       }
       return Effect.succeed({
@@ -1764,10 +1819,10 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
           name: call.name,
           status: "completed",
           summary: `Found ${tools.length} matching Chromeria MCP tools.`,
-          response: {
+          response: boundVoiceMcpResponse({
             status: "ok",
             tools,
-          },
+          }),
         };
       }
 
@@ -1782,7 +1837,10 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
             name: call.name,
             status: "refused",
             summary: "Missing tool name for t3_tool_call.",
-            response: { status: "refused", error: "name is required and must be non-empty." },
+            response: boundVoiceMcpResponse({
+              status: "refused",
+              error: "name is required and must be non-empty.",
+            }),
           };
         }
         const exclusion = voiceMcpToolExclusionReason(targetName);
@@ -1791,13 +1849,13 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
             id: call.id,
             name: call.name,
             status: "refused",
-            summary: `Tool ${targetName} is excluded from voice.`,
-            response: {
+            summary: `Tool ${targetName.slice(0, 80)} is excluded from voice.`,
+            response: boundVoiceMcpResponse({
               status: "refused",
               reason: "tool_excluded_from_voice",
               toolName: targetName,
               message: exclusion,
-            },
+            }),
           };
         }
         if (mcpBridge === undefined) {
@@ -1806,7 +1864,10 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
             name: call.name,
             status: "refused",
             summary: "Chromeria MCP bridge is unavailable.",
-            response: { status: "refused", error: "Chromeria MCP bridge is not available." },
+            response: boundVoiceMcpResponse({
+              status: "refused",
+              error: "Chromeria MCP bridge is not available.",
+            }),
           };
         }
         const toolArgs = asRecordArg(args, "arguments") ?? {};
@@ -1824,7 +1885,7 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
           name: call.name,
           status: outcome.status,
           summary: outcome.summary,
-          response: outcome.response,
+          response: boundVoiceMcpResponse(outcome.response),
         };
       }
 
@@ -1836,7 +1897,10 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
               name: call.name,
               status: "refused",
               summary: "Chromeria MCP bridge is unavailable.",
-              response: { status: "refused", error: "Chromeria MCP bridge is not available." },
+              response: boundVoiceMcpResponse({
+                status: "refused",
+                error: "Chromeria MCP bridge is not available.",
+              }),
             };
           }
           const outcome = yield* mcpBridge.callTool(
@@ -1853,7 +1917,7 @@ export const executePromachosVoiceToolCall = Effect.fn("PromachosVoice.executeTo
             name: call.name,
             status: outcome.status,
             summary: outcome.summary,
-            response: outcome.response,
+            response: boundVoiceMcpResponse(outcome.response),
           };
         }
         return {

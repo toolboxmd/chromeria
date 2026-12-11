@@ -48,6 +48,11 @@ export interface McpThreadCaller {
    * thread-scoped MCP tools (such as web_search, web_read, and current-project schedule_task).
    */
   readonly voiceCall?: boolean;
+  /**
+   * Server-internal authenticated session id backing an active Promachos voice call.
+   * Used by PeerAuthority to bind idle voice-thread peer forwards to the live revocable session.
+   */
+  readonly voiceSessionId?: string;
 }
 
 export interface McpClientCaller {
@@ -161,6 +166,15 @@ export const withRuntimeModeCeiling = (
     },
   };
 };
+
+/** Narrow a caller's derived mode limits by the server's managed runtime-mode ceiling. */
+export const applyRuntimeModeCeiling = (
+  limits: ClientModes,
+  ceiling: RuntimeMode | undefined,
+): ClientModes =>
+  ceiling === undefined
+    ? limits
+    : intersectModes(limits, { runtimeMode: ceiling, interactionMode: "default" });
 
 /** Thread callers default to their own thread; client callers need thread for tools that act as the caller. */
 /** Intersect mode ceilings without inventing a caller or credential. */

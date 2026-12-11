@@ -408,6 +408,11 @@ export const PROMACHOS_VOICE_TOOL_DECLARATIONS = [
           description:
             "Optional target override (e.g. { environmentId, projectId, model, providerInstanceId }).",
         },
+        purposeIntent: {
+          type: "OBJECT",
+          description:
+            "Optional execution purpose v1 object (required with a GitHub Issue or PR reference when delegating a worker from an idle thread).",
+        },
       },
       required: ["task"],
     },

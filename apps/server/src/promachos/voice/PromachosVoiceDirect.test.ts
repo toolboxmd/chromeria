@@ -37,6 +37,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { HttpRouter, HttpServer } from "effect/http";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
@@ -63,16 +64,23 @@ import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { CodexProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as ProviderReplayHarness from "../../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as PeerAuthority from "../../peer/PeerAuthority.ts";
 import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../../peer/PeerMcpClient.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
 import * as HandoffTestkit from "../../peer/handoff/ThreadHandoff.testkit.ts";
 import * as OrchestrationCommandReceipts from "../../persistence/OrchestrationCommandReceipts.ts";
 import * as OrchestrationEventStore from "../../persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as ProjectCloneTracker from "../../project/ProjectCloneTracker.ts";
+import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
+import * as DocumentText from "../../provider/DocumentText.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as SourceControlRepositoryService from "../../sourceControl/SourceControlRepositoryService.ts";
+import * as ThreadImportService from "../../orchestration-v2/ThreadImportService.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as SecretResolver from "../../secrets/SecretResolver.ts";
@@ -767,6 +775,109 @@ describe("Direct Promachos voice agent (#1272)", () => {
               assert.isAtMost(totalDiskBytesRead, 32 * 1024);
             }
 
+            // 3b-ii. Finding #4: early EOF (file truncated/shrunk after stat) never loops infinitely and never credits unread bytes.
+            const racingPath = NodePath.join(workspace, "racing-rule.md");
+            NodeFS.writeFileSync(racingPath, "line-a\nline-b\n");
+            NodeFS.writeFileSync(
+              NodePath.join(workspace, "library", "racing-rule-guard.md"),
+              [
+                "---",
+                "id: racing-rule-guard",
+                "command: racing-cmd",
+                "must-know-before: true",
+                `target: ${racingPath}`,
+                "---",
+                "Read racing-rule.md in full before running racing-cmd.",
+              ].join("\n"),
+            );
+            {
+              // Case A: stat reports 4096 bytes, but initial probe returns 0 bytes (truncated to empty mid-read).
+              using _emptyProbeSpy = vi
+                .spyOn(NodeFS.promises, "open")
+                .mockImplementation(async (...openArgs) => {
+                  const fh = await realOpen(...openArgs);
+                  const origStat = fh.stat.bind(fh);
+                  fh.stat = (async () => {
+                    const st = await origStat();
+                    return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+                      size: 4096,
+                    });
+                  }) as typeof fh.stat;
+                  fh.read = (async (buf: NodeJS.ArrayBufferView) => ({
+                    bytesRead: 0,
+                    buffer: buf,
+                  })) as typeof fh.read;
+                  return fh;
+                });
+              const emptyProbeRead = yield* executePromachosVoiceToolCall({
+                threadId: fullThreadId,
+                sessionScopes: AuthStandardClientScopes,
+                workspaceRoot: workspace,
+                contextmd,
+                call: { id: "rf-race-empty", name: "read_file", args: { path: "racing-rule.md" } },
+              });
+              assert.equal(emptyProbeRead.status, "completed");
+              assert.equal(emptyProbeRead.response.content, "");
+              assert.equal(emptyProbeRead.response.endByte, 0);
+            }
+            {
+              // Case B: stat reports 4096 bytes, but file shrunk to 14 bytes (probe reads 14 bytes, next read returns 0).
+              using _shrunkSpy = vi
+                .spyOn(NodeFS.promises, "open")
+                .mockImplementation(async (...openArgs) => {
+                  const fh = await realOpen(...openArgs);
+                  const origStat = fh.stat.bind(fh);
+                  fh.stat = (async () => {
+                    const st = await origStat();
+                    return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+                      size: 4096,
+                    });
+                  }) as typeof fh.stat;
+                  return fh;
+                });
+              const shrunkRead = yield* executePromachosVoiceToolCall({
+                threadId: fullThreadId,
+                sessionScopes: AuthStandardClientScopes,
+                workspaceRoot: workspace,
+                contextmd,
+                call: { id: "rf-race-shrunk", name: "read_file", args: { path: "racing-rule.md" } },
+              });
+              assert.equal(shrunkRead.status, "completed");
+              assert.equal(shrunkRead.response.endByte, 14);
+              assert.equal(shrunkRead.response.totalBytes, 4096);
+            }
+            // Neither racing read covered [0, 4096), so must-know-before stays locked!
+            const racingStillBlocked = yield* executePromachosVoiceToolCall({
+              threadId: fullThreadId,
+              sessionScopes: AuthStandardClientScopes,
+              workspaceRoot: workspace,
+              contextmd,
+              call: {
+                id: "rc-racing-blocked",
+                name: "run_command",
+                args: { command: "racing-cmd" },
+              },
+            });
+            assert.equal(racingStillBlocked.status, "refused");
+            assert.equal(racingStillBlocked.response.reason, "contextmd_must_know_before");
+
+            // 3b-iii. Finding #4: FIFO / named pipe with no writer is refused immediately without blocking.
+            if ((yield* HostProcess.Platform) !== "win32") {
+              const fifoPath = NodePath.join(workspace, "no-writer.fifo");
+              const mkfifo = NodeChildProcess.spawnSync("mkfifo", [fifoPath]);
+              if (mkfifo.status === 0) {
+                const fifoRead = yield* executePromachosVoiceToolCall({
+                  threadId: fullThreadId,
+                  sessionScopes: AuthStandardClientScopes,
+                  workspaceRoot: workspace,
+                  contextmd,
+                  call: { id: "rf-fifo", name: "read_file", args: { path: "no-writer.fifo" } },
+                });
+                assert.equal(fifoRead.status, "refused");
+                assert.equal(fifoRead.response.reason, "not_a_file");
+              }
+            }
+
             // 3c. >8 KiB ContextMD must-know-before target files (multi-line AND long single-line) unlock once fully paged.
             const bigRunbookPath = NodePath.join(workspace, "BIG_RUNBOOK.md");
             const bigRunbookLines = Array.from(
@@ -1383,6 +1494,43 @@ describe("Direct Promachos voice agent (#1272)", () => {
               PromachosVoiceMcpBridge.MAX_VOICE_MCP_RESPONSE_BYTES,
             );
 
+            // Finding #5: Oversized excluded/unknown tool refusals must ALSO fit strictly <= 8 KiB serialized JSON.
+            const oversizedExcluded = yield* executePromachosVoiceToolCall({
+              threadId,
+              sessionId: "sess-1",
+              sessionScopes: AuthStandardClientScopes,
+              mcpBridge: bridge,
+              call: {
+                id: "oversized-excl",
+                name: "t3_tool_call",
+                args: { name: `preview_${"x".repeat(10_000)}` },
+              },
+            });
+            assert.equal(oversizedExcluded.status, "refused");
+            assert.equal(oversizedExcluded.response.reason, "tool_excluded_from_voice");
+            assert.isAtMost(
+              Buffer.byteLength(JSON.stringify(oversizedExcluded.response), "utf8"),
+              PromachosVoiceMcpBridge.MAX_VOICE_MCP_RESPONSE_BYTES,
+            );
+
+            const oversizedUnknown = yield* executePromachosVoiceToolCall({
+              threadId,
+              sessionId: "sess-1",
+              sessionScopes: AuthStandardClientScopes,
+              mcpBridge: bridge,
+              call: {
+                id: "oversized-unk",
+                name: "t3_tool_call",
+                args: { name: `unknown_${"y".repeat(10_000)}` },
+              },
+            });
+            assert.equal(oversizedUnknown.status, "refused");
+            assert.equal(oversizedUnknown.response.reason, "tool_not_found");
+            assert.isAtMost(
+              Buffer.byteLength(JSON.stringify(oversizedUnknown.response), "utf8"),
+              PromachosVoiceMcpBridge.MAX_VOICE_MCP_RESPONSE_BYTES,
+            );
+
             const readOnlyDelegate = yield* executePromachosVoiceToolCall({
               threadId,
               sessionId: "sess-ro",
@@ -1762,6 +1910,469 @@ describe("Direct Promachos voice agent (#1272)", () => {
             assert.equal(roSched.status, "refused");
             assert.equal(createdTasks.length, 1);
           }).pipe(Effect.provide(prodLayer));
+        }),
+      ),
+  );
+
+  it.effect(
+    "enforces managed runtimeModeCeiling on full-access MCP writes (t3_project_create) AND supports idle remote delegate_task + task_status through real PeerAuthority with worker-reference and revocation enforcement",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const workspace = yield* withTempDir;
+          const localEnvId = EnvironmentId.make("env-voice-local-auth");
+          const remoteEnvId = EnvironmentId.make("env-voice-remote-peer");
+          const localProjId = ProjectId.make("proj-voice-local-auth");
+          const remoteProjId = ProjectId.make("proj-voice-remote-peer");
+          const threadId = ThreadId.make("thread-voice-idle-peer");
+          const providerInstanceId = ProviderInstanceId.make("codex");
+          const nowIso = IsoDateTime.make("2026-12-11T10:00:00.000Z");
+          const now = DateTime.makeUnsafe(nowIso);
+          const futureExpires = DateTime.makeUnsafe("2027-12-11T10:00:00.000Z");
+
+          const idleThreadShell = {
+            id: threadId,
+            projectId: localProjId,
+            title: "Promachos Idle Peer Voice",
+            modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+            providerInstanceId,
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            branch: null,
+            worktreePath: null,
+            lineage: { parentThreadId: null, relationshipToParent: null },
+            createdBy: "user" as const,
+            creationSource: "server" as const,
+            activeRunId: null,
+            latestRunId: null,
+            archivedAt: null,
+            deletedAt: null,
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          // Part A (Finding #1): managedPolicy.limits.maxRuntimeMode = "auto" MUST refuse full-access-only MCP writes (t3_project_create) even on a stored full-access voice thread.
+          let projectCreateCalls = 0;
+          const ceilingLayer = (() => {
+            const base = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+            const db = SqlitePersistence.layerMemory.pipe(Layer.provide(base));
+            const cfg = ServerConfig.layerTest(workspace, {
+              prefix: "t3-voice-ceiling-",
+            }).pipe(Layer.provide(base));
+            const shared = Layer.mergeAll(
+              base,
+              NodeCrypto.layerDigest,
+              db,
+              cfg,
+              ServerSettingsModule.layerTest(
+                {},
+                {
+                  organization: "Test Org",
+                  lockedSettings: [],
+                  limits: { maxRuntimeMode: "auto" },
+                },
+              ),
+              Layer.mock(ServerEnvironment.ServerEnvironment)({
+                getEnvironmentId: Effect.succeed(localEnvId),
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({}),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: () =>
+                  Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
+              }),
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                getThreadShell: (id) =>
+                  Effect.succeed(id === threadId ? (idleThreadShell as never) : null),
+              }),
+              Layer.mock(ProjectService.ProjectService)({
+                create: () =>
+                  Effect.sync(() => {
+                    projectCreateCalls += 1;
+                    return {} as never;
+                  }),
+              }),
+              Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+              Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                namedProjectsRoot: workspace,
+              }),
+              DocumentText.layer.pipe(Layer.provide(base)),
+              Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({}),
+              Layer.mock(ThreadImportService.ThreadImportService)({}),
+              HandoffTestkit.layerUnused,
+              Layer.mock(PeerForwarding.PeerForwarding)({}),
+              Layer.mock(PeerLinks.PeerLinks)({}),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+              Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+              Layer.mock(BareLaunch.BareLaunch)({}),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+            );
+            const regs = McpHttpServer.layerProjectRegistration.pipe(
+              Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+              Layer.provideMerge(shared),
+            );
+            return PromachosVoiceMcpBridge.layer.pipe(
+              Layer.provide(McpHttpServer.layerInProcessMcpExecutor),
+              Layer.provideMerge(regs),
+            );
+          })();
+
+          yield* Effect.gen(function* () {
+            const bridge = yield* PromachosVoiceMcpBridge.PromachosVoiceMcpBridge;
+            const createRes = yield* executePromachosVoiceToolCall({
+              threadId,
+              sessionId: "sess-ceiling-check",
+              sessionScopes: AuthStandardClientScopes,
+              mcpBridge: bridge,
+              call: {
+                id: "proj-create-ceiling",
+                name: "t3_tool_call",
+                args: {
+                  name: "t3_project_create",
+                  arguments: { title: "Ceiling Test Project", workspaceRoot: workspace },
+                },
+              },
+            });
+            assert.equal(createRes.status, "refused", JSON.stringify(createRes.response));
+            assert.include(JSON.stringify(createRes.response), "full-access");
+            assert.equal(projectCreateCalls, 0);
+          }).pipe(Effect.provide(ceilingLayer));
+
+          // Part B (Finding #2): Idle remote delegate_task + task_status through REAL PeerAuthority + PeerForwarding + SessionStore.
+          const remoteCalls: Array<{
+            readonly tool: string;
+            readonly arguments: Record<string, unknown>;
+            readonly hasAuthority: boolean;
+          }> = [];
+          const peerLinkRecord = {
+            environmentId: remoteEnvId,
+            label: "Bestia",
+            url: "https://bestia.example",
+            launchIdentity: "gen-bestia-1",
+            access: "full-access" as const,
+            expiresAt: futureExpires,
+            lastError: null,
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          const runtimeBase = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+          const dbLayer = SqlitePersistence.layerMemory.pipe(Layer.provide(runtimeBase));
+          const configLayer = ServerConfig.layerTest(workspace, {
+            prefix: "t3-voice-peer-auth-",
+          }).pipe(Layer.provide(runtimeBase));
+          const secretsLayer = ServerSecretStore.layer.pipe(
+            Layer.provide(Layer.mergeAll(configLayer, runtimeBase)),
+          );
+          const envLayer = Layer.succeed(ServerEnvironment.ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(localEnvId),
+            getDescriptor: Effect.succeed({
+              environmentId: localEnvId,
+              label: "Rocky",
+              platform: { os: "darwin" as const, arch: "arm64" as const },
+              serverVersion: "0.0.0-test",
+              capabilities: {
+                repositoryIdentity: true,
+                mcpModeLimitHeader: true,
+                linkFence: true,
+                peerAuthority: 1 as const,
+              },
+            }),
+          });
+          const envIdLayer = Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+            getEnvironmentId: Effect.succeed(localEnvId),
+          });
+          const sessionStoreLayer = SessionStore.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(configLayer, secretsLayer, dbLayer, envIdLayer, runtimeBase),
+            ),
+          );
+          const threadMgmtLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) =>
+              Effect.succeed(id === threadId ? (idleThreadShell as never) : null),
+            getThreadRecords: () => Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
+            getProjectThreadRecords: () =>
+              Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
+          });
+          const projStoreLayer = Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThreadShell: (id) =>
+              Effect.succeed(id === threadId ? (idleThreadShell as never) : null),
+            getThreadRecords: () => Effect.succeed({ thread: idleThreadShell, runs: [] } as never),
+          });
+          const peerLinksLayer = Layer.mock(PeerLinks.PeerLinks)({
+            disabled: undefined,
+            get: (id) =>
+              Effect.succeed(
+                id === remoteEnvId ? Option.some(peerLinkRecord as never) : Option.none(),
+              ),
+            resolve: (id) =>
+              id === remoteEnvId
+                ? Effect.succeed({
+                    link: peerLinkRecord,
+                    token: "peer-token",
+                    accessToken: "peer-token",
+                  } as never)
+                : Effect.fail("not-found" as never),
+          });
+          const peerMcpClientLayer = Layer.mock(PeerMcpClient.PeerMcpClient)({
+            requireRequestProtocol: () =>
+              Effect.succeed({ attachments: true, requests: true, secrets: true } as never),
+            requirePendingRequests: () => Effect.void,
+            call: (req) =>
+              Effect.sync(() => {
+                remoteCalls.push({
+                  tool: req.tool,
+                  arguments: req.arguments as Record<string, unknown>,
+                  hasAuthority: req.authority !== undefined,
+                });
+                if (req.tool === "orchestrator_capabilities") {
+                  return {
+                    executionPurposeVersions: [1],
+                    peerAttachments: 1,
+                    peerRequests: 1,
+                    bareLaunch: true,
+                    toolAllowlist: true,
+                    parentThreadId: null,
+                    inheritedProviderInstanceId: null,
+                    inheritedModel: null,
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    providers: [],
+                    features: {
+                      appOwnedSubagents: true,
+                      asyncPolling: true,
+                      cancellation: true,
+                      batchThreadCreation: true,
+                      threadManagement: true,
+                      incrementalThreadRead: true,
+                      scheduledTasks: true,
+                      maxBatchThreads: 4,
+                    },
+                  } as never;
+                }
+                if (req.tool === "t3_thread_launch") {
+                  return {
+                    threadId: ThreadId.make("thread-remote-auth-1"),
+                    projectId: remoteProjId,
+                    modelSelection: {
+                      instanceId: providerInstanceId,
+                      model: "gpt-5.4",
+                    },
+                    status: "running",
+                    runId: "run-remote-auth-1",
+                  } as never;
+                }
+                if (req.tool === "t3_thread_read") {
+                  return {
+                    thread: {
+                      threadId: ThreadId.make("thread-remote-auth-1"),
+                      projectId: remoteProjId,
+                      title: "Remote researcher",
+                      createdBy: "user",
+                      creationSource: "mcp",
+                      status: "completed",
+                      latestRunId: "run-remote-auth-1",
+                      activeRunId: null,
+                      providerInstanceId,
+                      model: "gpt-5.4",
+                      runtimeMode: "full-access",
+                      interactionMode: "default",
+                      linkedPullRequest: null,
+                      titleRegeneration: null,
+                      branch: null,
+                      worktreePath: null,
+                      parentThreadId: null,
+                      relationshipToParent: null,
+                      runCount: 1,
+                      itemCount: 1,
+                      pendingRequestCount: 0,
+                      archived: false,
+                      settled: false,
+                      settledAt: null,
+                      snoozed: false,
+                      snoozedUntil: null,
+                      createdAt: nowIso,
+                      updatedAt: nowIso,
+                    },
+                    recentRuns: [],
+                    items: [],
+                    nextPosition: null,
+                    hasMore: false,
+                  } as never;
+                }
+                return {} as never;
+              }),
+          });
+
+          const peerCoreDeps = Layer.mergeAll(
+            runtimeBase,
+            NodeCrypto.layerDigest,
+            dbLayer,
+            configLayer,
+            secretsLayer,
+            envLayer,
+            envIdLayer,
+            sessionStoreLayer,
+            ServerSettingsModule.layerTest(),
+            threadMgmtLayer,
+            projStoreLayer,
+            peerLinksLayer,
+            peerMcpClientLayer,
+            Layer.mock(Orchestrator.OrchestratorV2)({}),
+            Layer.mock(ProjectService.ProjectService)({}),
+            Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: workspace,
+            }),
+            DocumentText.layer.pipe(Layer.provide(runtimeBase)),
+            Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({}),
+            Layer.mock(ThreadImportService.ThreadImportService)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            HandoffTestkit.layerUnused,
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(BareLaunch.BareLaunch)({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+          );
+
+          const peerAuthorityLayer = PeerAuthority.layer.pipe(Layer.provideMerge(peerCoreDeps));
+          const peerForwardingLayer = PeerForwarding.layer.pipe(
+            Layer.provideMerge(peerAuthorityLayer),
+          );
+          const peerMcpRegs = Layer.mergeAll(
+            McpHttpServer.layerProjectRegistration,
+            McpHttpServer.layerOrchestratorToolkit,
+          ).pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provideMerge(peerForwardingLayer),
+          );
+          const peerTestLayer = PromachosVoiceMcpBridge.layer.pipe(
+            Layer.provide(McpHttpServer.layerInProcessMcpExecutor),
+            Layer.provideMerge(peerMcpRegs),
+          );
+
+          yield* Effect.gen(function* () {
+            const bridge = yield* PromachosVoiceMcpBridge.PromachosVoiceMcpBridge;
+            const sessions = yield* SessionStore.SessionStore;
+            const issued = yield* sessions.issue({
+              subject: "voice-peer-test",
+              method: "dpop-access-token",
+              scopes: AuthStandardClientScopes,
+              proofKeyThumbprint: "thumb-peer-test",
+              ttl: Duration.hours(1),
+              client: { label: "Voice peer test", deviceType: "desktop" },
+            });
+
+            // 1. Permitted idle remote launch (researcher) succeeds through REAL PeerAuthority + PeerForwarding!
+            const researcherRes = yield* executePromachosVoiceToolCall({
+              threadId,
+              sessionId: issued.sessionId,
+              sessionScopes: issued.scopes,
+              mcpBridge: bridge,
+              call: {
+                id: "peer-del-researcher",
+                name: "delegate_task",
+                args: {
+                  task: "Inspect remote service health",
+                  prismRole: "researcher",
+                  target: { environmentId: remoteEnvId, projectId: remoteProjId },
+                },
+              },
+            });
+            assert.equal(researcherRes.status, "completed", JSON.stringify(researcherRes.response));
+            assert.equal(researcherRes.response.taskId, "thread-remote-auth-1");
+            assert.equal(researcherRes.response.environmentId, remoteEnvId);
+            const launchCall = remoteCalls.find((c) => c.tool === "t3_thread_launch");
+            assert.isDefined(launchCall);
+            assert.equal(launchCall!.hasAuthority, true);
+
+            // 2. Follow-up task_status succeeds through REAL PeerAuthority + PeerForwarding!
+            const statusRes = yield* executePromachosVoiceToolCall({
+              threadId,
+              sessionId: issued.sessionId,
+              sessionScopes: issued.scopes,
+              mcpBridge: bridge,
+              call: {
+                id: "peer-status-1",
+                name: "task_status",
+                args: { taskId: "thread-remote-auth-1" },
+              },
+            });
+            assert.equal(statusRes.status, "completed", JSON.stringify(statusRes.response));
+            assert.isTrue(remoteCalls.some((c) => c.tool === "t3_thread_read" && c.hasAuthority));
+
+            // 3. Idle remote worker launch WITHOUT purposeIntent reference is refused!
+            const workerNoRef = yield* executePromachosVoiceToolCall({
+              threadId,
+              sessionId: issued.sessionId,
+              sessionScopes: issued.scopes,
+              mcpBridge: bridge,
+              call: {
+                id: "peer-worker-noref",
+                name: "delegate_task",
+                args: {
+                  task: "Implement fix remotely",
+                  prismRole: "worker",
+                  target: { environmentId: remoteEnvId, projectId: remoteProjId },
+                },
+              },
+            });
+            assert.equal(workerNoRef.status, "refused");
+            assert.include(JSON.stringify(workerNoRef.response), "reference");
+
+            // 4. Idle remote worker launch WITH explicit purposeIntent reference forwards purposeIntent and succeeds!
+            const purposeIntent = {
+              version: 1,
+              intent: {
+                type: "reference",
+                reference: {
+                  host: "github.com",
+                  repository: "toolboxmd/chromeria",
+                  kind: "issue",
+                  number: 1272,
+                },
+              },
+            };
+            const workerWithRef = yield* executePromachosVoiceToolCall({
+              threadId,
+              sessionId: issued.sessionId,
+              sessionScopes: issued.scopes,
+              mcpBridge: bridge,
+              call: {
+                id: "peer-worker-ref",
+                name: "delegate_task",
+                args: {
+                  task: "Implement #1272 remotely",
+                  prismRole: "worker",
+                  purposeIntent,
+                  target: { environmentId: remoteEnvId, projectId: remoteProjId },
+                },
+              },
+            });
+            assert.equal(workerWithRef.status, "completed", JSON.stringify(workerWithRef.response));
+            const workerLaunch = remoteCalls.findLast((c) => c.tool === "t3_thread_launch");
+            assert.deepEqual(workerLaunch?.arguments.purposeIntent, purposeIntent);
+
+            // 5. Revoking the voice session immediately revokes PeerAuthority for subsequent remote calls!
+            yield* sessions.revoke(issued.sessionId);
+            const revokedStatus = yield* executePromachosVoiceToolCall({
+              threadId,
+              sessionId: issued.sessionId,
+              sessionScopes: issued.scopes,
+              mcpBridge: bridge,
+              call: {
+                id: "peer-status-revoked",
+                name: "task_status",
+                args: { taskId: "thread-remote-auth-1" },
+              },
+            });
+            assert.equal(revokedStatus.status, "refused");
+            assert.include(JSON.stringify(revokedStatus.response), "revoked");
+          }).pipe(Effect.provide(peerTestLayer));
         }),
       ),
   );
@@ -2521,7 +3132,8 @@ describe("Direct Promachos voice agent (#1272)", () => {
             (f) => f.type === "state" && f.state === "listening",
           );
 
-          // 6. Finding #4b: Cue reply arriving during GoAway socket replacement is NOT lost and delivers on conn2.
+          // 6. Finding #3 & #4b: Cue reply is held across turnComplete(IN_PROGRESS) AND survives an async ws.send
+          //    callback failure, delivering on conn2 after GoAway reconnect (and marking served only after send succeeds).
           yield* conn1.sendJson({
             sessionResumptionUpdate: { newHandle: "resume-handle-cue", resumable: true },
           });
@@ -2531,6 +3143,79 @@ describe("Direct Promachos voice agent (#1272)", () => {
             },
           });
           yield* Deferred.await(cue2Entered);
+          // Enter IN_PROGRESS before Cue finishes; releasing Cue must NOT send clientContent during IN_PROGRESS!
+          yield* conn1.sendJson({
+            serverContent: { turnComplete: true, interactionStatus: "IN_PROGRESS" },
+          });
+          yield* takeMatching(
+            client.jsonFrames,
+            (f) => f.type === "state" && f.state === "speaking",
+          );
+          cue2Release.resolve();
+          // Send another audio frame to ensure event loop processed Cue completion while still IN_PROGRESS.
+          yield* conn1.sendJson({
+            serverContent: {
+              modelTurn: {
+                parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: pcmB64 } }],
+              },
+            },
+          });
+          yield* takeMatching(
+            client.jsonFrames,
+            (f) => f.type === "state" && f.state === "speaking",
+          );
+          yield* conn1.sendJson({
+            serverContent: { turnComplete: true, interactionStatus: "IN_PROGRESS" },
+          });
+          assert.isFalse(
+            conn1.received.some((m) => JSON.stringify(m).includes("Check deployment runbook")),
+            "Cue must remain buffered across turnComplete(IN_PROGRESS)",
+          );
+
+          // Simulate an async ws.send callback failure on conn1 when turnComplete(IDLE) attempts to flush Cue!
+          const origWsSend = NodeWS.WebSocket.prototype.send;
+          let failedOnce = false;
+          {
+            using _wsSendSpy = vi
+              .spyOn(NodeWS.WebSocket.prototype, "send")
+              .mockImplementation(function (
+                this: NodeWS.WebSocket,
+                data: unknown,
+                ...rest: unknown[]
+              ) {
+                const maybeCb = rest.at(-1);
+                if (
+                  !failedOnce &&
+                  typeof data === "string" &&
+                  data.includes("Check deployment runbook") &&
+                  typeof maybeCb === "function"
+                ) {
+                  failedOnce = true;
+                  queueMicrotask(() => {
+                    (maybeCb as (err?: Error) => void)(
+                      new Error("simulated async ws.send failure"),
+                    );
+                  });
+                  return;
+                }
+                return (origWsSend as (...args: unknown[]) => unknown).call(this, data, ...rest);
+              } as typeof NodeWS.WebSocket.prototype.send);
+
+            yield* conn1.sendJson({
+              serverContent: { turnComplete: true, interactionStatus: "IDLE" },
+            });
+            yield* takeMatching(
+              client.jsonFrames,
+              (f) => f.type === "state" && f.state === "listening",
+            );
+            assert.isTrue(failedOnce, "Async ws.send failure path should have been triggered");
+            assert.isFalse(
+              conn1.received.some((m) => JSON.stringify(m).includes("Check deployment runbook")),
+              "Failed async ws.send must not deliver or mark Cue served",
+            );
+          }
+
+          // Now trigger GoAway reconnect: the unserved Cue entry MUST flush cleanly on conn2!
           yield* conn1.sendJson({ goAway: { timeLeft: "5s" } });
           yield* takeMatching(
             client.jsonFrames,
@@ -2538,17 +3223,9 @@ describe("Direct Promachos voice agent (#1272)", () => {
           );
           const conn2 = yield* fakeGemini.nextConnection;
           yield* Deferred.await(conn2.setupDeferred);
-
-          // Release Cue while conn1 is retiring and conn2 is waiting for setupComplete!
-          cue2Release.resolve();
-          // Now allow conn2 to complete setup -> Cue must deliver on conn2 (NOT conn1).
           allowConn2Setup.resolve();
           const deliveredCue2 = yield* takeMatching(conn2.messages, (m) => "clientContent" in m);
           assert.include(JSON.stringify(deliveredCue2), "Check deployment runbook");
-          assert.isFalse(
-            conn1.received.some((m) => JSON.stringify(m).includes("Check deployment runbook")),
-            "Retiring socket must not receive Cue injection during reconnect",
-          );
           yield* takeMatching(
             client.jsonFrames,
             (f) => f.type === "state" && f.state === "listening",

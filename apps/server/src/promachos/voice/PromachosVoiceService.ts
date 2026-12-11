@@ -1213,6 +1213,7 @@ const make = Effect.gen(function* () {
         const pendingCueInjections: Array<PromachosVoiceContextmdCueMatch> = [];
         const cueFlushSemaphore = yield* Semaphore.make(1);
         let assistantSpeaking = false;
+        let interactionInProgress = false;
         let reconnectingUpstream = false;
         let deferredIdleAfterTools = false;
         let currentPublishedState: PromachosVoiceConnectionState = "connecting";
@@ -1231,13 +1232,23 @@ const make = Effect.gen(function* () {
             if (
               callEnding ||
               assistantSpeaking ||
+              interactionInProgress ||
               reconnectingUpstream ||
+              activeToolFibers.size > 0 ||
               pendingCueInjections.length === 0
             ) {
               return;
             }
             while (pendingCueInjections.length > 0) {
-              if (callEnding || assistantSpeaking || reconnectingUpstream) return;
+              if (
+                callEnding ||
+                assistantSpeaking ||
+                interactionInProgress ||
+                reconnectingUpstream ||
+                activeToolFibers.size > 0
+              ) {
+                return;
+              }
               const upstream = yield* getActiveUpstream;
               if (upstream === null || retiringConnections.has(upstream.conn)) return;
               const next = pendingCueInjections[0]!;
@@ -1267,9 +1278,11 @@ const make = Effect.gen(function* () {
             deferredIdleAfterTools &&
             !callEnding &&
             !assistantSpeaking &&
+            !interactionInProgress &&
             !reconnectingUpstream
           ) {
             deferredIdleAfterTools = false;
+            yield* flushPendingCueInjections;
             yield* emitState("listening");
           }
         });
@@ -1518,7 +1531,6 @@ const make = Effect.gen(function* () {
             if (cancelledToolIds.has(call.id)) {
               return;
             }
-            yield* flushPendingCueInjections;
             const upstream = yield* getActiveUpstream;
             if (upstream !== null) {
               yield* upstream.conn
@@ -1619,6 +1631,7 @@ const make = Effect.gen(function* () {
             case "interrupted": {
               yield* touchActivity;
               assistantSpeaking = false;
+              interactionInProgress = false;
               deferredIdleAfterTools = false;
               // Flush playback immediately on barge-in without interrupting any coding agent turn!
               yield* sendFrame({ type: "playback_flush", reason: "barge_in" });
@@ -1632,19 +1645,21 @@ const make = Effect.gen(function* () {
               assistantSpeaking = false;
               yield* flushSpeakerBuffer("user");
               yield* flushSpeakerBuffer("assistant");
-              yield* flushPendingCueInjections;
               if (event.interactionStatus === "IN_PROGRESS") {
+                interactionInProgress = true;
                 deferredIdleAfterTools = false;
                 if (currentPublishedState === "listening") {
                   yield* emitState("speaking", "thinking");
                 }
                 return;
               }
+              interactionInProgress = false;
               if (activeToolFibers.size > 0) {
                 deferredIdleAfterTools = true;
                 return;
               }
               deferredIdleAfterTools = false;
+              yield* flushPendingCueInjections;
               yield* emitState("listening");
               return;
             }
@@ -1982,6 +1997,7 @@ const make = Effect.gen(function* () {
               const withoutHandle = handleForReconnect === null;
               reconnectingUpstream = true;
               assistantSpeaking = false;
+              interactionInProgress = false;
               deferredIdleAfterTools = false;
               yield* emitState(
                 "reconnecting",
