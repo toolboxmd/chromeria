@@ -449,7 +449,7 @@ patchedDependencies:
   nitro-ui-navigation@0.4.0: cf8c287e4557257aa6574eff3fe4940deb728d9be3f1b75a6b1850c072a67431
   nitro-ui-renderer@0.4.0: f5eb1d1ae84a15fed1ee67c3d783db8ea9a12458c2f23a4feb3ccf35162b325b
   node-pty@1.2.0-beta.15: ff8117509663fe1d5a07ef2648c324e80a9349b7d90401a00a591702615b8b30
-  playwright-core@1.64.1: b937c0bb26ea02e3b8c9187917e7d43fa2b1f18fa1eb2f0a5870a40bf7c507f6
+  playwright-core@1.64.1: 57a93c40828b697270ac36ebbc22884343ae8405c50b47b9bc774fa367ed2db1
   react-native-gesture-handler@3.5.0: 171379dd378f8f11e9187876dec2116e5cbf5f21cef6576cdde6956518324f98
   react-native-image-viewing@0.2.2: 33fa15c27a8814179b75b49b54004c7d2575e1a76db3988815d5c1253e04905a
   react-native-keyboard-controller@1.23.0: 2ed70ef8fcad54320fc4028dc81b1a4f9df88d5c5add79631462bdd4d24ab13b
@@ -541,7 +541,7 @@ importers:
         version: 2.0.0-samsara.15(typescript@6.0.3)
       playwright-core:
         specifier: 1.64.1
-        version: 1.64.1(patch_hash=b937c0bb26ea02e3b8c9187917e7d43fa2b1f18fa1eb2f0a5870a40bf7c507f6)
+        version: 1.64.1(patch_hash=57a93c40828b697270ac36ebbc22884343ae8405c50b47b9bc774fa367ed2db1)
       react-grab:
         specifier: ^0.1.32
         version: 0.1.44(react@19.3.0)
@@ -1211,7 +1211,7 @@ importers:
         version: 8.0.1
       playwright-core:
         specifier: 1.64.1
-        version: 1.64.1(patch_hash=b937c0bb26ea02e3b8c9187917e7d43fa2b1f18fa1eb2f0a5870a40bf7c507f6)
+        version: 1.64.1(patch_hash=57a93c40828b697270ac36ebbc22884343ae8405c50b47b9bc774fa367ed2db1)
       proper-lockfile:
         specifier: 4.1.2
         version: 4.1.2
@@ -2974,7 +2974,7 @@ importers:
         version: 4.2.0(patch_hash=15c9b2ba13f36064f7632ed935b162b6be2d9ac11b85ad81bcd5cef3b667e8ca)
       playwright-core:
         specifier: 1.64.1
-        version: 1.64.1(patch_hash=b937c0bb26ea02e3b8c9187917e7d43fa2b1f18fa1eb2f0a5870a40bf7c507f6)
+        version: 1.64.1(patch_hash=57a93c40828b697270ac36ebbc22884343ae8405c50b47b9bc774fa367ed2db1)
       plist:
         specifier: 'catalog:'
         version: 3.1.1
@@ -16417,7 +16417,7 @@ snapshots:
   '@e2e-dev/web@0.15.5(e2e@0.24.0(ai@7.0.187(zod@4.6.7)))':
     dependencies:
       e2e: 0.24.0(ai@7.0.187(zod@4.6.7))
-      playwright-core: 1.64.1(patch_hash=b937c0bb26ea02e3b8c9187917e7d43fa2b1f18fa1eb2f0a5870a40bf7c507f6)
+      playwright-core: 1.64.1(patch_hash=57a93c40828b697270ac36ebbc22884343ae8405c50b47b9bc774fa367ed2db1)
 
   '@effect/atom-react@4.2.0(effect@4.2.0(patch_hash=15c9b2ba13f36064f7632ed935b162b6be2d9ac11b85ad81bcd5cef3b667e8ca))(react@19.3.0)(scheduler@0.28.0)':
     dependencies:
@@ -26164,11 +26164,11 @@ snapshots:
       pvutils: 1.1.5
       tslib: 2.8.1
 
-  playwright-core@1.64.1(patch_hash=b937c0bb26ea02e3b8c9187917e7d43fa2b1f18fa1eb2f0a5870a40bf7c507f6): {}
+  playwright-core@1.64.1(patch_hash=57a93c40828b697270ac36ebbc22884343ae8405c50b47b9bc774fa367ed2db1): {}
 
   playwright@1.64.1:
     dependencies:
-      playwright-core: 1.64.1(patch_hash=b937c0bb26ea02e3b8c9187917e7d43fa2b1f18fa1eb2f0a5870a40bf7c507f6)
+      playwright-core: 1.64.1(patch_hash=57a93c40828b697270ac36ebbc22884343ae8405c50b47b9bc774fa367ed2db1)
 
   plist@3.1.0:
     dependencies:

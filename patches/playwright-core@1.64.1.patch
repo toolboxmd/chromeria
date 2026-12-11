@@ -1,5 +1,5 @@
 diff --git a/lib/coreBundle.js b/lib/coreBundle.js
-index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..b3d8e140095e2429c1e56ea4fab1d8707a118841 100644
+index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..996a9e5590d81a9bb0a6297977d0df8cde7d0c1d 100644
 --- a/lib/coreBundle.js
 +++ b/lib/coreBundle.js
 @@ -17300,6 +17300,7 @@ var init_validator = __esm({
@@ -429,9 +429,9 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..b3d8e140095e2429c1e56ea4fab1d870
          else
            worker.workerScriptLoaded();
 -        session._sendMayFail("Runtime.enable");
++        session._sendMayFail(chromeriaSkipRuntime() ? "Console.enable" : "Runtime.enable");
          this._crPage._networkManager.addSession(session, this._page.frameManager.frame(event.targetInfo.parentFrameId ?? this._targetId) ?? void 0).catch(() => {
          });
-+        session._sendMayFail(chromeriaSkipRuntime() ? "Console.enable" : "Runtime.enable");
          session._sendMayFail("Runtime.runIfWaitingForDebugger");
          session._sendMayFail("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
          session.on("Target.attachedToTarget", (event2) => this._onAttachedToTarget(session, event2));
