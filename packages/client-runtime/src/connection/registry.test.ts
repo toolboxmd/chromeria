@@ -864,7 +864,7 @@ describe("EnvironmentRegistry", () => {
             ]);
             return SubscriptionRef.set(discoveryState, {
               ...RelayEnvironmentDiscovery.EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE,
-              listed: true,
+              listedSession: Option.some({ accountId: "account-1" }),
               environments,
             });
           };

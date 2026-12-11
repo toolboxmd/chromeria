@@ -26,6 +26,7 @@ import * as DesktopAppActivation from "../app/DesktopAppActivation.ts";
 import * as DesktopLifecycle from "../app/DesktopLifecycle.ts";
 import * as DesktopLinuxUrlHandler from "../app/DesktopLinuxUrlHandler.ts";
 import * as DesktopClerk from "../app/DesktopClerk.ts";
+import * as DesktopClockFormat from "../app/DesktopClockFormat.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopShutdown from "../app/DesktopShutdown.ts";
 import * as DesktopLegacyLocalStorage from "../app/DesktopLegacyLocalStorage.ts";
@@ -285,6 +286,7 @@ it.effect.each([
       Layer.mock(DesktopLifecycle.DesktopLifecycle, { register: Effect.void }),
       Layer.mock(DesktopLinuxUrlHandler.DesktopLinuxUrlHandler, { register: Effect.void }),
       Layer.mock(DesktopClerk.DesktopClerk, { configure: Effect.void }),
+      Layer.succeed(DesktopClockFormat.DesktopClockFormat, { hourCycle: undefined }),
       Layer.mock(DesktopShellEnvironment.DesktopShellEnvironment, {
         installIntoProcess: Effect.succeed(true),
       }),

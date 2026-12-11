@@ -22,7 +22,6 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 
 const layerTest = TestProviderHost.layer({ runBackgroundWork: false }).pipe(
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   Layer.provideMerge(IdAllocator.layer),
   Layer.provideMerge(McpProviderSessions.layer),
   Layer.provideMerge(ProviderLatestVersions.layer),
@@ -38,6 +37,7 @@ const layerTest = TestProviderHost.layer({ runBackgroundWork: false }).pipe(
       HttpClient.make(() => Effect.die("Disabled Grok must not make an HTTP request")),
     ),
   ),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
 const noSpawner = ChildProcessSpawner.make(() =>
@@ -327,7 +327,8 @@ it.layer(layerTest)("GrokDriver", (it) => {
           "bin",
           "grok",
         );
-        for (const executable of [brewPath, binaryPath]) {
+        const npmPath = path.join(prefix, "bin", "npm");
+        for (const executable of [brewPath, npmPath, binaryPath]) {
           yield* fs.makeDirectory(path.dirname(executable), { recursive: true });
           yield* fs.writeFileString(executable, "#!/bin/sh\n");
           yield* fs.chmod(executable, 0o755);
@@ -337,7 +338,8 @@ it.layer(layerTest)("GrokDriver", (it) => {
           instanceId: ProviderInstanceId.make("grok-node-keg"),
           displayName: "Grok test",
           enabled: false,
-          environment: [],
+          // Only the keg's own brew and npm on PATH, so a host mise is never probed.
+          environment: [{ name: "PATH", value: path.dirname(brewPath), sensitive: false }],
           config: { ...GrokDriver.defaultConfig(), binaryPath },
         });
         const capabilities = yield* instance.snapshot.resolveMaintenance();
