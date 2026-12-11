@@ -88,6 +88,10 @@ import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
 import { withCodexReplayChildMetadata } from "./CodexAdapterV2.testkit.ts";
 import * as CodexAdapterV2Testkit from "./CodexAdapterV2.testkit.ts";
 
+const layerAdapterTest = Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer).pipe(
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
 const decodeNativeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const replayTranscriptJson = Schema.fromJsonString(CodexReplay.CodexAppServerReplayTranscript);
 const encodeReplayTranscriptJson = Schema.encodeEffect(replayTranscriptJson);
@@ -1154,14 +1158,7 @@ describe("CodexAdapterV2 process exit", () => {
       );
     }).pipe(
       Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          NodeCrypto.layer,
-        ),
-      ),
+      Effect.provide(layerAdapterTest),
     ),
   );
 });
@@ -1293,14 +1290,7 @@ describe("CodexAdapterV2 session initialize", () => {
       );
     }).pipe(
       Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          NodeCrypto.layer,
-        ),
-      ),
+      Effect.provide(layerAdapterTest),
     ),
   );
 
@@ -1346,14 +1336,7 @@ describe("CodexAdapterV2 session initialize", () => {
       );
     }).pipe(
       Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          NodeCrypto.layer,
-        ),
-      ),
+      Effect.provide(layerAdapterTest),
     ),
   );
 
@@ -2675,14 +2658,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
   );
 
@@ -2790,14 +2766,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.isBelow(requests.indexOf("thread/inject_items"), requests.indexOf("turn/start"));
       }).pipe(
         Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
   );
 
@@ -2929,14 +2898,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ]);
     }).pipe(
       Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          NodeCrypto.layer,
-        ),
-      ),
+      Effect.provide(layerAdapterTest),
     ),
   );
 
@@ -3125,14 +3087,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.isFalse(yield* harness.hasPendingBackgroundWork);
     }).pipe(
       Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          NodeCrypto.layer,
-        ),
-      ),
+      Effect.provide(layerAdapterTest),
     ),
   );
 
@@ -3629,14 +3584,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       );
     }).pipe(
       Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          NodeCrypto.layer,
-        ),
-      ),
+      Effect.provide(layerAdapterTest),
     ),
   );
 
@@ -3780,14 +3728,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         }
         assert.isEmpty(assistantMessages(harness.events));
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -3870,12 +3811,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         yield* harness.firstTerminal;
       }).pipe(
         Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
-            NodeCrypto.layer,
-          ),
+          layerAdapterTest,
         ),
       ),
     ),
@@ -4072,12 +4008,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ]);
         }).pipe(
           Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              NodeServices.layer,
-              NodeCrypto.layer,
-            ),
+            layerAdapterTest,
           ),
         ),
       ),
@@ -4283,14 +4214,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         yield* harness.awaitTerminal(3);
         assert.lengthOf(requests(), 4);
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -4444,14 +4368,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           "restored T3 context while the compacting native turn was still running",
         );
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -4625,14 +4542,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(items[0]?.id, items[1]?.id);
         assert.equal(harness.terminalEvents()[0]?.status, "completed");
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -4796,14 +4706,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             assert.equal(harness.terminalEvents()[0]?.failure?.message, error.message);
           }
         }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              Layer.merge(NodeServices.layer, NodeCrypto.layer),
-              NodeCrypto.layer,
-            ),
-          ),
+          Effect.provide(layerAdapterTest),
         ),
       ),
   );
@@ -4912,14 +4815,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
   );
 
@@ -5203,14 +5099,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           null,
         ]);
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -5408,14 +5297,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(resumed.status, "idle");
         assert.equal(DateTime.toEpochMillis(resumed.updatedAt), 1782622450000);
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -5511,12 +5393,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           assert.equal(resumed.status, "idle");
         }).pipe(
           Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              NodeServices.layer,
-              NodeCrypto.layer,
-            ),
+            layerAdapterTest,
           ),
         ),
       ),
@@ -6058,14 +5935,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           );
         }
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -6130,14 +6000,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           `thread ${nativeThreadId} already has an active writer`,
         );
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -6313,14 +6176,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.isAbove(resumedCommandIndex, recoveredIndex);
         assert.isAbove(terminalIndex, resumedCommandIndex);
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -6663,14 +6519,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           }
           assert.deepEqual(assistantMessages(harness.events), []);
         }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              Layer.merge(NodeServices.layer, NodeCrypto.layer),
-              NodeCrypto.layer,
-            ),
-          ),
+          Effect.provide(layerAdapterTest),
         ),
       ),
   );
@@ -7224,14 +7073,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.notInclude(encodeUnknownJson(harness.events), result);
     }).pipe(
       Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          NodeCrypto.layer,
-        ),
-      ),
+      Effect.provide(layerAdapterTest),
     ),
   );
 
@@ -7379,14 +7221,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         }
       }).pipe(
         Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
   );
 
@@ -8034,14 +7869,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           assert.equal(harness.terminalEvents()[0]?.status, "completed");
           assert.lengthOf(harness.continuationRequests, 0);
         }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              Layer.merge(NodeServices.layer, NodeCrypto.layer),
-              NodeCrypto.layer,
-            ),
-          ),
+          Effect.provide(layerAdapterTest),
         ),
       );
     },
@@ -8174,7 +8002,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.provide(
-          Layer.mergeAll(Layer.merge(NodeServices.layer, NodeCrypto.layer), NodeCrypto.layer),
+          Layer.merge(NodeServices.layer, NodeCrypto.layer),
         ),
       ),
     );
@@ -8280,7 +8108,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.provide(
-          Layer.mergeAll(Layer.merge(NodeServices.layer, NodeCrypto.layer), NodeCrypto.layer),
+          Layer.merge(NodeServices.layer, NodeCrypto.layer),
         ),
       ),
     ),
@@ -8564,14 +8392,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.isAtLeast(commandUpdates.length, 2, "start + interrupt terminalization");
         assert.equal(commandUpdates[commandUpdates.length - 1]?.turnItem.status, "interrupted");
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -8805,14 +8626,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assertChildProviderTerminalBeforeRoot(harness.events, harness.threadId);
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -9111,14 +8925,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ),
           );
         }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              Layer.merge(NodeServices.layer, NodeCrypto.layer),
-              NodeCrypto.layer,
-            ),
-          ),
+          Effect.provide(layerAdapterTest),
         ),
       ),
   );
@@ -9279,11 +9086,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          ),
+          layerAdapterTest,
         ),
       ),
     ),
@@ -9466,11 +9269,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          ),
+          layerAdapterTest,
         ),
       ),
     ),
@@ -9531,11 +9330,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.isTrue(yield* harness.hasPendingBackgroundWork);
       }).pipe(
         Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          ),
+          layerAdapterTest,
         ),
       ),
     ),
@@ -10123,14 +9918,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           assert.equal(terminal.failure.resetAt, null);
         }
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -10258,14 +10046,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           );
           if (willRetry) assert.equal(terminal.retry?.attempt, 1);
         }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              Layer.merge(NodeServices.layer, NodeCrypto.layer),
-              NodeCrypto.layer,
-            ),
-          ),
+          Effect.provide(layerAdapterTest),
         ),
       ),
   );
@@ -10347,14 +10128,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         if (terminal?.status !== "failed") return;
         assert.equal(terminal.failure.message, message);
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -10454,14 +10228,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
         assert.lengthOf(harness.continuationRequests, 0);
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -10777,14 +10544,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.isBelow(stored.indexOf("Content-Security-Policy"), stored.indexOf("<script>"));
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -11028,14 +10788,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           assert.lengthOf(harness.terminalEvents(), 1);
           assert.isFalse(yield* harness.hasPendingBackgroundWork);
         }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              Layer.merge(NodeServices.layer, NodeCrypto.layer),
-              NodeCrypto.layer,
-            ),
-          ),
+          Effect.provide(layerAdapterTest),
         ),
       ),
   );
@@ -11248,14 +11001,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.include(harness.continuationRequests[0]?.detail, "NATIVE_CHILD_16900_DONE");
         assert.equal(harness.continuationRequests[0]?.delivery, "message_text");
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -11406,14 +11152,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           if (parentStatus === "completed" || parentStatus === "replied-last")
             assert.include(harness.continuationRequests[0]?.detail, "CAPACITY_CHILD_DONE");
         }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              Layer.merge(NodeServices.layer, NodeCrypto.layer),
-              NodeCrypto.layer,
-            ),
-          ),
+          Effect.provide(layerAdapterTest),
         ),
       ),
   );
@@ -11489,14 +11228,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(harness.subagentUpdates().at(-1)?.subagent.result, "CHILD_DURING_SECOND_TURN");
         assert.lengthOf(harness.continuationRequests, 0);
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -11589,14 +11321,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             );
           }
         }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              Layer.merge(NodeServices.layer, NodeCrypto.layer),
-              NodeCrypto.layer,
-            ),
-          ),
+          Effect.provide(layerAdapterTest),
         ),
       ),
   );
@@ -11657,14 +11382,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.lengthOf(harness.continuationRequests, 1);
         assert.include(harness.continuationRequests[0]?.detail, "CODEX_RESUME_DONE");
       }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     ),
   );
@@ -12018,14 +11736,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             );
           }
         }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              Layer.merge(NodeServices.layer, NodeCrypto.layer),
-              NodeCrypto.layer,
-            ),
-          ),
+          Effect.provide(layerAdapterTest),
         ),
       ),
   );
@@ -12306,11 +12017,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ]);
       }).pipe(
         Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          ),
+          layerAdapterTest,
         ),
       ),
   );
@@ -12453,14 +12160,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.deepEqual(snapshot.providerThread.nativeConversationHeadRef, firstTurn.nativeTurnRef);
     }).pipe(
       Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          NodeCrypto.layer,
-        ),
-      ),
+      Effect.provide(layerAdapterTest),
     ),
   );
 
@@ -12676,14 +12376,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.equal(forkedProviderThread.forkedFrom?.providerTurnId, firstTurn.id);
     }).pipe(
       Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
-          NodeCrypto.layer,
-        ),
-      ),
+      Effect.provide(layerAdapterTest),
     ),
   );
 
@@ -12858,12 +12551,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     }).pipe(
       Effect.scoped,
       Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
-          NodeCrypto.layer,
-        ),
+        layerAdapterTest,
       ),
     ),
   );
@@ -13191,14 +12879,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(providerGoals(harness.events).at(-1), "complete");
       }).pipe(
         Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     );
 
@@ -13375,14 +13056,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     );
 
@@ -13443,14 +13117,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     );
 
@@ -13727,14 +13394,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     );
 
@@ -14507,14 +14167,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     );
 
@@ -14549,14 +14202,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     );
 
@@ -14605,14 +14251,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     );
 
@@ -14809,14 +14448,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            NodeCrypto.layer,
-          ),
-        ),
+        Effect.provide(layerAdapterTest),
       ),
     );
   });
@@ -14958,11 +14590,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           }
         }).pipe(
           Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            ),
+            layerAdapterTest,
           ),
         ),
       ),
@@ -15108,11 +14736,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           assert.isFalse(yield* harness.hasPendingBackgroundWork);
         }).pipe(
           Effect.provide(
-            Layer.mergeAll(
-              IdAllocator.layer,
-              McpProviderSessions.layer,
-              Layer.merge(NodeServices.layer, NodeCrypto.layer),
-            ),
+            layerAdapterTest,
           ),
         ),
       ),
@@ -15133,11 +14757,7 @@ describe("CodexAdapterV2 cut-in cohort", () => {
   const rootTurnId = "r7-root-turn";
   const childThreadId = "r7-child";
   const childTurnId = "r7-child-turn";
-  const layers = Layer.mergeAll(
-    IdAllocator.layer,
-    McpProviderSessions.layer,
-    Layer.merge(NodeServices.layer, NodeCrypto.layer),
-  );
+  const layers = layerAdapterTest;
   const goal = (status: string) => ({
     threadId: nativeThreadId,
     objective: "Ship",

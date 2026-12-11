@@ -282,12 +282,8 @@ describe("Grok launch permission mode", () => {
   const layerHost = TestProviderHost.layer().pipe(
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
-  const layerTest = Layer.mergeAll(
-    NodeServices.layer,
-    NodeCrypto.layer,
-    IdAllocator.layer,
-    McpProviderSessions.layer,
-    layerHost,
+  const layerTest = Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, layerHost).pipe(
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
 
   const launchArgs = (runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy) =>
@@ -601,12 +597,8 @@ describe("Grok native questions", () => {
   const layerHost = TestProviderHost.layer().pipe(
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
-  const layerTest = Layer.mergeAll(
-    NodeServices.layer,
-    NodeCrypto.layer,
-    IdAllocator.layer,
-    McpProviderSessions.layer,
-    layerHost,
+  const layerTest = Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, layerHost).pipe(
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
 
   it.live("projects Grok ACP context metadata into the provider thread", () =>

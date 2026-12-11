@@ -289,13 +289,12 @@ it.effect.each(["existing", "managed"] as const)(
       Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
           IdAllocator.layer,
           McpProviderSessions.layer,
           ServerConfig.layerTest(process.cwd(), { prefix: "t3-bare-codex-threads-" }).pipe(
             Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
           ),
-        ),
+        ).pipe(Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
       ),
     ),
 );
