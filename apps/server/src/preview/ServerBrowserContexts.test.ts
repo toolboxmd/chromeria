@@ -365,10 +365,28 @@ describe("ServerBrowserContexts", () => {
       }),
     ).toBe("15.4.0");
     expect(hostPlatformVersion("linux", { kernelRelease: "6.8.0-45-generic" })).toBe("");
-    expect(hostPlatformVersion("win32", { kernelRelease: "10.0.26100" })).toBe("19.0.0");
-    expect(hostPlatformVersion("win32", { kernelRelease: "10.0.22631" })).toBe("15.0.0");
-    expect(hostPlatformVersion("win32", { kernelRelease: "10.0.19045" })).toBe("10.0.0");
+    // Windows 10 RS5+ reads HIWORD.LOWORD.0 from UniversalApiContract DWORD, falling back to 19.0.0.
+    expect(
+      hostPlatformVersion("win32", {
+        kernelRelease: "10.0.19045",
+        windowsUniversalApiContract: 0x000a0000,
+      }),
+    ).toBe("10.0.0");
+    expect(
+      hostPlatformVersion("win32", {
+        kernelRelease: "10.0.22631",
+        windowsUniversalApiContract: 0x000f0001,
+      }),
+    ).toBe("15.1.0");
+    expect(
+      hostPlatformVersion("win32", {
+        kernelRelease: "10.0.19045",
+        windowsUniversalApiContract: null,
+      }),
+    ).toBe("19.0.0");
+    // Pre-RS5 Windows 10 uses the fixed build mapping.
     expect(hostPlatformVersion("win32", { kernelRelease: "10.0.17134" })).toBe("6.0.0");
+    expect(hostPlatformVersion("win32", { kernelRelease: "10.0.10240" })).toBe("1.0.0");
     expect(hostPlatformVersion("win32", { kernelRelease: "6.3.9600" })).toBe("0.3.0");
   });
 

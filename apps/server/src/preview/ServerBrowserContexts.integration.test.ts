@@ -38,17 +38,8 @@ const PAGE = `<!doctype html><script src="/app.js"></script><script>
     await navigator.serviceWorker.register("/service.js");
     (await navigator.serviceWorker.ready).active.postMessage("ua");
     const high = await navigator.userAgentData.getHighEntropyValues(["fullVersionList", "uaFullVersion", "formFactors", "platformVersion"]);
-    let widevine = false;
-    try {
-      await navigator.requestMediaKeySystemAccess("com.widevine.alpha", [{
-        initDataTypes: ["cenc"],
-        videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }],
-      }]);
-      widevine = true;
-    } catch {}
     return {
       webdriver: navigator.webdriver,
-      widevine,
       page: navigator.userAgent,
       brands: navigator.userAgentData.brands.map((brand) => brand.brand),
       fullVersionList: high.fullVersionList,
@@ -340,7 +331,6 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
       type Brands = Array<{ brand: string; version: string }>;
       const seen = await page.evaluate<{
         webdriver: boolean;
-        widevine: boolean;
         page: string;
         brands: string[];
         fullVersionList: Brands;
@@ -352,10 +342,23 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
         shared: [string, Brands];
         service: [string, Brands];
       }>("window.results");
+      const widevine = await page.evaluate<boolean>(
+        `(async () => {
+          try {
+            await navigator.requestMediaKeySystemAccess("com.widevine.alpha", [{
+              initDataTypes: ["cenc"],
+              videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }],
+            }]);
+            return true;
+          } catch {
+            return false;
+          }
+        })()`,
+      );
       const userAgent = pool.identity.userAgent;
       expect(userAgent).toMatch(/ Chrome\/\d+\.0\.0\.0 Safari\/537\.36$/);
       expect(seen.webdriver).toBe(false);
-      expect(seen.widevine).toBe(true);
+      expect(widevine).toBe(true);
       expect(seen.page).toBe(userAgent);
       for (const [name, [workerAgent]] of Object.entries({
         dedicated: seen.dedicated,

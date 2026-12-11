@@ -2,6 +2,7 @@
 import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { constVoid } from "effect/Function";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
@@ -218,14 +219,43 @@ export const greaseBrand = (major: number) => ({
 });
 
 const MACOS_SYSTEM_VERSION_PLIST = "/System/Library/CoreServices/SystemVersion.plist";
+const WINDOWS_UNIVERSAL_API_CONTRACT_KEY =
+  "HKLM\\SOFTWARE\\Microsoft\\WindowsRuntime\\WellKnownContracts";
+const WINDOWS_UNIVERSAL_API_CONTRACT_VALUE = "Windows.Foundation.UniversalApiContract";
+// Matches `kHighestKnownUniversalApiContractVersion` in Chromium 158 `user_agent_utils.cc`.
+const WINDOWS_HIGHEST_KNOWN_API_CONTRACT_MAJOR = 19;
+
+const readWindowsUniversalApiContractDword = (): number | null => {
+  try {
+    const output = NodeChildProcess.execFileSync(
+      "reg",
+      [
+        "query",
+        WINDOWS_UNIVERSAL_API_CONTRACT_KEY,
+        "/v",
+        WINDOWS_UNIVERSAL_API_CONTRACT_VALUE,
+        "/reg:64",
+      ],
+      { encoding: "utf8", windowsHide: true },
+    );
+    const match = /REG_DWORD\s+0x([0-9a-fA-F]+)/i.exec(output);
+    return match?.[1] ? Number.parseInt(match[1], 16) : null;
+  } catch {
+    return null;
+  }
+};
 
 /**
- * Formats a host OS version to match Chrome's `Sec-CH-UA-Platform-Version`
- * (`content/common/user_agent.cc` `GetPlatformVersion`).
+ * Formats a host OS version to match Chrome 158's `Sec-CH-UA-Platform-Version`
+ * (`components/embedder_support/user_agent_utils.cc` `GetPlatformVersion`).
  */
 export const hostPlatformVersion = (
   platform: NodeJS.Platform,
-  source?: { readonly darwinPlist?: string; readonly kernelRelease?: string },
+  source?: {
+    readonly darwinPlist?: string;
+    readonly kernelRelease?: string;
+    readonly windowsUniversalApiContract?: number | null;
+  },
 ): string => {
   const localPlatform = HostProcess.Platform.defaultValue();
   if (platform === "darwin") {
@@ -256,15 +286,22 @@ export const hostPlatformVersion = (
     const major = Number(match[1]);
     const minor = Number(match[2]);
     const build = Number(match[3]);
-    // Matches Chromium's Windows Universal API Contract mapping (user_agent_utils.cc).
-    if (major >= 10) {
-      if (build >= 26100) return "19.0.0";
-      if (build >= 22621) return "15.0.0";
-      if (build >= 22000) return "14.0.0";
-      if (build >= 20348) return "13.0.0";
-      if (build >= 19041) return "10.0.0";
-      if (build >= 18362) return "8.0.0";
-      if (build >= 17763) return "7.0.0";
+    // Matches Chromium 158 `GetUniversalApiContractVersion` (user_agent_utils.cc).
+    if (major > 10 || (major === 10 && build >= 17763)) {
+      const contractDword =
+        source?.windowsUniversalApiContract !== undefined
+          ? source.windowsUniversalApiContract
+          : localPlatform === "win32"
+            ? readWindowsUniversalApiContractDword()
+            : null;
+      if (contractDword !== null) {
+        const contractMajor = (contractDword >>> 16) & 0xffff;
+        const contractMinor = contractDword & 0xffff;
+        return `${contractMajor}.${contractMinor}.0`;
+      }
+      return `${WINDOWS_HIGHEST_KNOWN_API_CONTRACT_MAJOR}.0.0`;
+    }
+    if (major === 10) {
       if (build >= 17134) return "6.0.0";
       if (build >= 16299) return "5.0.0";
       if (build >= 15063) return "4.0.0";
