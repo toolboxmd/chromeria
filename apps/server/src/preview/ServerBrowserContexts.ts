@@ -690,6 +690,14 @@ export class ServerBrowserContexts {
     if (!session) return;
     try {
       await session.send("ServiceWorker.enable").catch(constVoid);
+      // A tab can open while enable is in flight. Stop only if it is still idle.
+      if (
+        this.closing ||
+        this.endingContexts.has(context) ||
+        context.pages().some((open) => open !== page)
+      ) {
+        return;
+      }
       await session.send("ServiceWorker.stopAllWorkers").catch(constVoid);
     } finally {
       await session.detach().catch(constVoid);

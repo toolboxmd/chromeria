@@ -185,6 +185,31 @@ describe("ServerBrowserContexts", () => {
     }
   });
 
+  it("leaves workers running when a tab opens before the stop is sent", async () => {
+    vi.useFakeTimers();
+    try {
+      const human = makeContext();
+      launches.persistent.mockResolvedValue(human as unknown as BrowserContext);
+      const pool = new ServerBrowserContexts({ ...options(), idleProfileTrimMs: 60_000 });
+      await pool.contextFor("default");
+      const tab = await human.newPage();
+      const detach = vi.fn(async () => {});
+      const send = vi.fn(async (method?: string) => {
+        if (method === "ServiceWorker.enable") await human.newPage();
+        return { product: "HeadlessChrome/154.0.8037.92" };
+      });
+      human.newCDPSession.mockResolvedValue({ send, detach });
+      await tab.close();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(send.mock.calls.map(([method]) => method)).toEqual(["ServiceWorker.enable"]);
+      expect(detach).toHaveBeenCalledOnce();
+      expect(human.close).not.toHaveBeenCalled();
+      await pool.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("merges WebAuthn feature flags with Playwright defaults without dropping them", async () => {
     launches.launch.mockImplementation(async () => makeBrowser() as unknown as Browser);
     const macPool = new ServerBrowserContexts(options());
