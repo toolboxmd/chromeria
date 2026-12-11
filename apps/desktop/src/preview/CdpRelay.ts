@@ -159,6 +159,8 @@ export function createCdpRelayConnection(
   const extraNetworkEnabled = new Set<string>();
   const extraRuntimeEnabled = new Set<string>();
   const extraConsoleEnabled = new Set<string>();
+  let mainConsoleEnabled = false;
+  let mainConsoleDisabled = false;
   // Each page session holds one unacknowledged frame and keeps the newest one skipped meanwhile.
   const unackedFrames = new Map<string, number>();
   const skippedFrames = new Map<string, Record<string, unknown>>();
@@ -272,10 +274,29 @@ export function createCdpRelayConnection(
     const child = sessions.get(command.sessionId!) === "page" ? undefined : command.sessionId;
     const owner =
       child === undefined && command.sessionId !== PAGE_SESSION_ID ? command.sessionId : undefined;
+    if (child === undefined) {
+      if (command.method === "Console.enable") {
+        if (owner === undefined) {
+          mainConsoleEnabled = true;
+          mainConsoleDisabled = false;
+        } else {
+          extraConsoleEnabled.add(owner);
+        }
+      } else if (command.method === "Console.disable") {
+        if (owner === undefined) {
+          mainConsoleEnabled = false;
+          mainConsoleDisabled = true;
+        } else {
+          extraConsoleEnabled.delete(owner);
+        }
+        if (mainConsoleEnabled || extraConsoleEnabled.size > 0) {
+          return Promise.resolve({});
+        }
+      }
+    }
     if (owner !== undefined) {
       if (command.method === "Network.enable") extraNetworkEnabled.add(owner);
       else if (command.method === "Runtime.enable") extraRuntimeEnabled.add(owner);
-      else if (command.method === "Console.enable") extraConsoleEnabled.add(owner);
     }
     // Child frames/workers pause on auto-attach until resumed; only the main page can skip this command.
     if (command.method === "Runtime.runIfWaitingForDebugger" && child === undefined) {
@@ -441,7 +462,9 @@ export function createCdpRelayConnection(
       }
       for (const [id, kind] of sessions) {
         if (kind !== "page") continue;
-        if (id !== PAGE_SESSION_ID) {
+        if (id === PAGE_SESSION_ID) {
+          if (EXTRA_PAGE_CONSOLE_EVENTS.has(method) && mainConsoleDisabled) continue;
+        } else {
           if (EXTRA_PAGE_NETWORK_EVENTS.has(method) && !extraNetworkEnabled.has(id)) continue;
           if (EXTRA_PAGE_RUNTIME_EVENTS.has(method) && !extraRuntimeEnabled.has(id)) continue;
           if (EXTRA_PAGE_CONSOLE_EVENTS.has(method) && !extraConsoleEnabled.has(id)) continue;

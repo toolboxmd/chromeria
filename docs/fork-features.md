@@ -4912,9 +4912,11 @@ sources and reasons.
   ],
   "upstreamFiles": [
     "apps/desktop/src/preview/CdpRelay.test.ts",
-    "apps/desktop/src/preview/CdpRelay.ts"
+    "apps/desktop/src/preview/CdpRelay.ts",
+    "third-party-licenses.config.json"
   ],
   "sharedFiles": [
+    ".github/workflows/ci.yml",
     "apps/server/src/preview/ServerBrowserPage.ts",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml"

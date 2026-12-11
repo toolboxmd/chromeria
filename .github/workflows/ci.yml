@@ -649,6 +649,7 @@ jobs:
           --uncached apps/server/src/htmlRender/HtmlRender.test.ts
           --uncached apps/server/src/mcp/WebResearchRender.integration.test.ts
           --uncached apps/server/src/preview/CredentialLogin.integration.test.ts
+          --uncached apps/server/src/preview/PlaywrightRuntimePatch.integration.test.ts
           --uncached apps/server/src/preview/ServerBrowserContexts.integration.test.ts
           --uncached apps/server/src/preview/ServerCookieMirror.integration.test.ts
           --uncached apps/server/src/webResearch/PublicRender.test.ts
