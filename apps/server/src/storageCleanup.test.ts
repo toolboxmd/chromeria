@@ -7521,4 +7521,185 @@ if (operation === "create") {
         }),
       ),
   );
+
+  it.live(
+    "keeps a task folder when a checkout is added after the initial snapshot so it is not removed without its lease",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const {
+            service,
+            fs,
+            repo,
+            command,
+            setTaskFolders,
+            setThreads,
+            setBranchPullRequestResolver,
+          } = yield* cleanupFixture({
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeOnMerge: true,
+            worktreeOnDelete: false,
+            worktreeAfterDays: null,
+          });
+          const projectRemote = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-r6-proj-rem-" }),
+          );
+          yield* command(projectRemote, ["init", "--bare", "-b", "main"]);
+          yield* command(repo, ["remote", "add", "origin", projectRemote]);
+          yield* command(repo, ["push", "-u", "origin", "main"]);
+
+          const makeNestedRepo = (name: string) =>
+            Effect.gen(function* () {
+              const remote = yield* fs.realPath(
+                yield* fs.makeTempDirectoryScoped({ prefix: `cleanup-r6-${name}-rem-` }),
+              );
+              yield* command(remote, ["init", "--bare", "-b", "main"]);
+              const folder = `${repo}/dist/${name}`;
+              yield* fs.makeDirectory(folder, { recursive: true });
+              yield* command(folder, ["init", "-b", "main"]);
+              yield* command(folder, ["config", "user.email", "cleanup@example.test"]);
+              yield* command(folder, ["config", "user.name", "Cleanup test"]);
+              yield* fs.writeFileString(`${folder}/tracked.txt`, `${name}\n`);
+              yield* command(folder, ["add", "."]);
+              yield* command(folder, ["commit", "-m", "initial"]);
+              yield* command(folder, ["remote", "add", "origin", remote]);
+              yield* command(folder, ["push", "-u", "origin", "main"]);
+              return folder;
+            });
+          const apiFolder = yield* makeNestedRepo("api");
+          const webFolder = yield* makeNestedRepo("web");
+
+          const taskFolderState: {
+            workspaceRoot: string;
+            trackedFolders: ReadonlyArray<{ readonly name: string; readonly path: string }>;
+            thread: { worktreePath: string | null; branch: string | null } | null;
+          } = {
+            workspaceRoot: repo,
+            trackedFolders: [
+              { name: "api", path: apiFolder },
+              { name: "web", path: webFolder },
+            ],
+            thread: null,
+          };
+          const context = yield* Layer.build(
+            layerTaskFoldersWithGit(taskFolderState).pipe(
+              Layer.provide(
+                Layer.fresh(GitVcsDriver.layer).pipe(Layer.provide(NodeServices.layer)),
+              ),
+              Layer.provide(NodeCrypto.layer),
+            ),
+          );
+          const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+          const plan = yield* taskFolders.plan({
+            projectId: ProjectId.make("project-1"),
+            repositories: [{ path: apiFolder }],
+          });
+          const { taskFolder } = yield* taskFolders.create({
+            plan: plan!,
+            branch: "task-r6-added-repo",
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+          });
+          const projectWorktree = taskFolder.projectPath;
+          const apiWorktree = taskFolder.repositories.find((r) => r.name === "api")!.worktreePath;
+          taskFolderState.thread = {
+            worktreePath: projectWorktree,
+            branch: "task-r6-added-repo",
+          };
+          yield* fs.writeFileString(`${projectWorktree}/feature.txt`, "shipped\n");
+          yield* command(projectWorktree, ["add", "feature.txt"]);
+          yield* command(projectWorktree, ["commit", "-m", "feature commit"]);
+          yield* command(projectWorktree, ["push", "-u", "origin", "task-r6-added-repo"]);
+          yield* command(apiWorktree, ["push", "-u", "origin", "task-r6-added-repo"]);
+          const projectHeadSha = (yield* command(projectWorktree, [
+            "rev-parse",
+            "HEAD",
+          ])).stdout.trim();
+
+          let addedWeb = false;
+          let webWorktree: string | null = null;
+          const webLeaseHeld = yield* Deferred.make<void>();
+          const releaseWebLease = yield* Deferred.make<void>();
+          let webLeaseFiber: Fiber.Fiber<void, never> | null = null;
+
+          // After cleanup reads its initial task-folder snapshot (only api), add the web checkout
+          // during the pre-lease eligibility lookup and hold its git checkout lease concurrently.
+          setBranchPullRequestResolver((input) =>
+            Effect.gen(function* () {
+              if (!addedWeb && input.cwd === projectWorktree) {
+                addedWeb = true;
+                const updated = yield* taskFolders
+                  .addRepository({
+                    threadId: ThreadId.make("thread-1"),
+                    repositoryPath: webFolder,
+                  })
+                  .pipe(Effect.orDie);
+                webWorktree = updated.repositories.find((r) => r.name === "web")!.worktreePath;
+                yield* command(webWorktree, ["push", "-u", "origin", "task-r6-added-repo"]).pipe(
+                  Effect.orDie,
+                );
+                const leasedWebPath = webWorktree;
+                webLeaseFiber = yield* withGitCheckoutLease(
+                  leasedWebPath,
+                  Deferred.succeed(webLeaseHeld, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseWebLease)),
+                  ),
+                ).pipe(Effect.forkDetach({ startImmediately: true }));
+                yield* Deferred.await(webLeaseHeld);
+              }
+              if (input.cwd === projectWorktree && input.branch === "task-r6-added-repo") {
+                return {
+                  number: 601,
+                  title: "Merged task-r6-added-repo",
+                  url: "https://github.com/example/project/pull/601",
+                  baseRef: "main",
+                  headRef: "task-r6-added-repo",
+                  state: "merged" as const,
+                  headSha: projectHeadSha,
+                  repositoryKey: "example/project",
+                  mergedAt: "2026-12-10T12:00:00.000Z",
+                  updatedAt: "2026-12-10T12:00:00.000Z",
+                };
+              }
+              return null;
+            }),
+          );
+          setTaskFolders(taskFolders);
+          setThreads([
+            shell({
+              branch: "task-r6-added-repo",
+              worktreePath: projectWorktree,
+              status: "completed",
+              createdAt: at(-3 * DAY_MS),
+              latestRunCompletedAt: at(-2 * DAY_MS),
+              updatedAt: at(-2 * DAY_MS),
+            }),
+          ]);
+
+          const report = yield* service.runNow.pipe(
+            Effect.ensuring(
+              Effect.suspend(() =>
+                Deferred.succeed(releaseWebLease, undefined).pipe(
+                  Effect.andThen(webLeaseFiber === null ? Effect.void : Fiber.join(webLeaseFiber)),
+                  Effect.ignore,
+                ),
+              ),
+            ),
+          );
+
+          expect(addedWeb).toBe(true);
+          expect(webWorktree).not.toBeNull();
+          expect(report.entries.some((e) => e.outcome === "removed")).toBe(false);
+          expect(yield* fs.exists(webWorktree!)).toBe(true);
+          expect(yield* fs.exists(apiWorktree)).toBe(true);
+          expect(yield* fs.exists(projectWorktree)).toBe(true);
+          expect(
+            report.entries.some(
+              (e) => e.outcome === "kept" && e.reason.toLowerCase().includes("lease"),
+            ),
+          ).toBe(true);
+        }),
+      ),
+  );
 });

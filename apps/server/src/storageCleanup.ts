@@ -3053,12 +3053,31 @@ const make = Effect.gen(function* () {
             taskFolder.projectPath,
             ...taskFolder.repositories.map((repo) => repo.worktreePath),
           ]);
+          const leasedSet = new Set(leasePaths);
           return yield* withWorkspaceLeases(
             leasePaths,
             Effect.gen(function* () {
               const blockedSinceLease = yield* blockedSinceCheck();
               if (blockedSinceLease !== null) return keep(blockedSinceLease);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
+              const currentTaskFolder = yield* taskFolders.find(taskFolder.root);
+              if (
+                currentTaskFolder === null ||
+                currentTaskFolder.root !== taskFolder.root ||
+                currentTaskFolder.projectPath !== taskFolder.projectPath ||
+                currentTaskFolder.projectIsWorktree !== taskFolder.projectIsWorktree
+              ) {
+                return keep("task folder changed since lease");
+              }
+              const currentLeasePaths = yield* collectLeasePaths([
+                worktreePath,
+                currentTaskFolder.root,
+                currentTaskFolder.projectPath,
+                ...currentTaskFolder.repositories.map((repo) => repo.worktreePath),
+              ]);
+              if (currentLeasePaths.some((leasePath) => !leasedSet.has(leasePath))) {
+                return keep("task folder checkouts changed since lease");
+              }
               const checkoutBytes = new Map<string, number | null>();
               const adminDirs = new Map<string, string>();
               const unsavedByCheckout = new Map<
@@ -3070,25 +3089,25 @@ const make = Effect.gen(function* () {
                 }
               >();
               const projectCheckoutEntry =
-                taskFolder.projectIsWorktree &&
-                !taskFolder.repositories.some(
-                  (repo) => repo.worktreePath === taskFolder.projectPath,
+                currentTaskFolder.projectIsWorktree &&
+                !currentTaskFolder.repositories.some(
+                  (repo) => repo.worktreePath === currentTaskFolder.projectPath,
                 )
                   ? {
-                      worktreePath: taskFolder.projectPath,
-                      repositoryPath: taskFolder.projectRoot,
+                      worktreePath: currentTaskFolder.projectPath,
+                      repositoryPath: currentTaskFolder.projectRoot,
                     }
                   : null;
               const taskFolderCheckouts: ReadonlyArray<{
                 readonly worktreePath: string;
                 readonly repositoryPath: string;
               }> = [
-                ...taskFolder.repositories,
+                ...currentTaskFolder.repositories,
                 ...(projectCheckoutEntry !== null ? [projectCheckoutEntry] : []),
               ];
-              const primaryCheckoutEntry = taskFolder.projectIsWorktree
+              const primaryCheckoutEntry = currentTaskFolder.projectIsWorktree
                 ? (taskFolderCheckouts.find(
-                    (checkout) => checkout.worktreePath === taskFolder.projectPath,
+                    (checkout) => checkout.worktreePath === currentTaskFolder.projectPath,
                   ) ?? null)
                 : null;
               const nestedCheckoutsFor = (checkoutPath: string) =>
@@ -3104,7 +3123,8 @@ const make = Effect.gen(function* () {
                 checkLocalFiles: boolean,
               ) => {
                 const isPrimary =
-                  taskFolder.projectIsWorktree && checkout.worktreePath === taskFolder.projectPath;
+                  currentTaskFolder.projectIsWorktree &&
+                  checkout.worktreePath === currentTaskFolder.projectPath;
                 return {
                   worktreePath: checkout.worktreePath,
                   repositoryPath: checkout.repositoryPath,
@@ -3118,11 +3138,20 @@ const make = Effect.gen(function* () {
               };
               // Each checkout passes the checks a single worktree does, or it stays.
               const result = yield* taskFolders.remove({
-                root: taskFolder.root,
+                root: currentTaskFolder.root,
                 force: false,
                 forget: deleted,
                 projectCommands: TaskFolders.projectCommandsForLink(thread.linkOrigin),
                 inspect: (checkout, phase) => {
+                  const resolvedCheckoutPath = path.resolve(checkout.worktreePath);
+                  if (!leasedSet.has(resolvedCheckoutPath)) {
+                    return Effect.succeed({
+                      keep: "task folder checkouts changed since lease",
+                      force: false,
+                      bytes: null,
+                      unsaved: null,
+                    });
+                  }
                   const nestedCheckouts = nestedCheckoutsFor(checkout.worktreePath);
                   return worktreeAdminDir(checkout.worktreePath).pipe(
                     Effect.map((adminDir) => adminDirs.set(checkout.worktreePath, adminDir)),
@@ -3135,10 +3164,12 @@ const make = Effect.gen(function* () {
                         settingsChangedSinceCheck,
                         projectHead === null
                           ? Effect.succeed(null)
-                          : unshippedReason(taskFolder, checkout, projectHead),
+                          : unshippedReason(currentTaskFolder, checkout, projectHead),
                         // Removed before the checkout holding them, which then sees their gitlinks gone.
                         nestedCheckouts,
-                        checkout.worktreePath === taskFolder.projectPath ? mergedHead : undefined,
+                        checkout.worktreePath === currentTaskFolder.projectPath
+                          ? mergedHead
+                          : undefined,
                       ),
                     ),
                     Effect.flatMap((inspected) =>
