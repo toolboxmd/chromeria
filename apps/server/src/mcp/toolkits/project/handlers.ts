@@ -87,7 +87,6 @@ import { ProjectToolkit } from "./tools.ts";
 const isBareLaunchError = Schema.is(BareLaunchError);
 const isToolPolicyError = Schema.is(ToolPolicyError);
 const isRuntimeModeAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
-const isPurposeAdmissionError = Schema.is(PurposeAdmissionError);
 
 const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
   namespace: string,
@@ -104,12 +103,6 @@ const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
 
 function launchFailure(error: ThreadLaunch.ThreadLaunchError) {
   if (isRuntimeModeAboveCeilingError(error.cause)) return dispatchFailure(error.cause);
-  if (isPurposeAdmissionError(error.cause)) {
-    return new OrchestratorMcpFailure({
-      code: "invalid_request",
-      message: error.cause.message,
-    });
-  }
   return new OrchestratorMcpFailure({
     code:
       isBareLaunchError(error.cause) || isToolPolicyError(error.cause)
@@ -462,118 +455,51 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 Effect.mapError(unavailable),
               );
         const startsRun = Boolean(input.message?.trim()) || attachments.length > 0;
-        let callerRunId = McpInvocationContext.callingRunIdForShell(
-          caller ?? null,
-          scope.thread?.providerInstanceId,
-        );
-        let callerAmbiguous = false;
-        if (
-          caller !== undefined &&
-          callerRunId === null &&
-          McpInvocationContext.isLiveCallerShell(caller, scope.thread?.providerInstanceId)
-        ) {
-          const { turnItems, subagents } = yield* context.threads
-            .getThreadRecords(caller.id, ["turnItems", "subagents"])
-            .pipe(Effect.mapError(unavailable));
-          callerRunId = McpInvocationContext.callingRunIdForShell(
-            caller,
-            scope.thread?.providerInstanceId,
-            { turnItems, subagents },
-          );
-          if (callerRunId === null) {
-            callerAmbiguous = true;
-            callerRunId = caller.activeRunId ?? caller.latestRunId;
-          }
-        }
         const effectiveDelegatedFrom =
           scope.client?.linked === true ? input.delegatedFrom : undefined;
         let effectivePurposeIntent = input.purposeIntent;
-        let effectivePurposeParentRun =
-          caller === undefined || callerRunId === null
-            ? undefined
-            : { threadId: caller.id, runId: callerRunId };
         if (input.prismRole === "worker" && startsRun) {
-          const existingLaunch = launchedBefore
-            ? yield* context.threads.getThreadRecords(threadId, ["runs", "messages"]).pipe(
-                Effect.map((records) => ({
-                  run: records.runs.find((run) => run.userMessageId === messageId),
-                  message: records.messages.find((message) => message.id === messageId),
-                })),
-                Effect.mapError(unavailable),
-              )
-            : undefined;
-          const alreadyAdmittedRun =
-            existingLaunch?.run !== undefined ||
-            (launchedBefore &&
-              (yield* context.threads.hasReceipt(CommandId.make(`${commandId}:initial-message`))));
-          if (alreadyAdmittedRun) {
+          const isAdmittedRetry = () =>
+            !launchedBefore
+              ? Effect.succeed(false)
+              : Effect.gen(function* () {
+                  const { runs } = yield* context.threads
+                    .getThreadRecords(threadId, ["runs"])
+                    .pipe(Effect.mapError(unavailable));
+                  if (runs.some((run) => run.userMessageId === messageId)) return true;
+                  return yield* context.threads.hasReceipt(
+                    CommandId.make(`${commandId}:initial-message`),
+                  );
+                });
+          const linkedRemotePurpose = effectiveDelegatedFrom?.purposeLaunch?.purpose;
+          if (linkedRemotePurpose !== undefined) {
+            if (linkedRemotePurpose.scope.type !== "single" && !(yield* isAdmittedRetry())) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,
+              });
+            }
+          } else if (effectivePurposeIntent?.intent.type !== "reference") {
+            let callerSingle = false;
             if (
               (effectivePurposeIntent === undefined ||
                 effectivePurposeIntent.intent.type === "inherit") &&
-              existingLaunch?.message?.purposeIntent?.intent.type === "inherit"
+              caller?.activeRunId != null
             ) {
-              effectivePurposeIntent = existingLaunch.message.purposeIntent;
-              if (existingLaunch.run?.purpose?.provenance.type === "parent_run") {
-                effectivePurposeParentRun = {
-                  threadId: existingLaunch.run.purpose.provenance.threadId,
-                  runId: existingLaunch.run.purpose.provenance.runId,
-                };
-              }
+              const callerRecords = yield* context.threads
+                .getThreadRecords(caller.id, ["runs"])
+                .pipe(Effect.mapError(unavailable));
+              const callerRun = callerRecords.runs.find((run) => run.id === caller.activeRunId);
+              callerSingle =
+                callerRun !== undefined && executionPurposeOf(callerRun).scope.type === "single";
             }
-          } else {
-            const linkedRemotePurpose = effectiveDelegatedFrom?.purposeLaunch?.purpose;
-            if (linkedRemotePurpose !== undefined) {
-              if (linkedRemotePurpose.scope.type !== "single") {
-                return yield* new OrchestratorMcpFailure({
-                  code: "invalid_request",
-                  message: new PurposeAdmissionError({ reason: "worker_reference_required" })
-                    .message,
-                });
-              }
-            } else if (effectivePurposeIntent?.intent.type !== "reference") {
-              let callerSingle = false;
-              if (
-                !callerAmbiguous &&
-                (effectivePurposeIntent === undefined ||
-                  effectivePurposeIntent.intent.type === "inherit") &&
-                caller !== undefined &&
-                callerRunId !== null
-              ) {
-                const baseCallerRecords = yield* context.threads
-                  .getThreadRecords(caller.id, ["runs", "providerThreads", "subagents"])
-                  .pipe(Effect.mapError(unavailable));
-                const callerRecords = McpInvocationContext.needsTurnItemsForSubagentConflict(
-                  caller.id,
-                  scope.thread?.providerInstanceId,
-                  baseCallerRecords,
-                )
-                  ? {
-                      ...baseCallerRecords,
-                      turnItems: (yield* context.threads
-                        .getThreadRecords(caller.id, ["turnItems"])
-                        .pipe(Effect.mapError(unavailable))).turnItems,
-                    }
-                  : baseCallerRecords;
-                const callerRun = callerRecords.runs.find((run) => run.id === callerRunId);
-                callerSingle =
-                  callerRun !== undefined &&
-                  !McpInvocationContext.hasConflictingBackgroundSubagent(
-                    caller.id,
-                    scope.thread?.providerInstanceId,
-                    callerRunId,
-                    callerRecords,
-                  ) &&
-                  executionPurposeOf(callerRun).scope.type === "single";
-              }
-              if (callerSingle) {
-                effectivePurposeIntent = { version: 1, intent: { type: "inherit" } };
-              } else {
-                return yield* new OrchestratorMcpFailure({
-                  code: "invalid_request",
-                  message: new PurposeAdmissionError({ reason: "worker_reference_required" })
-                    .message,
-                });
-              }
+            if (callerSingle) {
+              effectivePurposeIntent = { version: 1, intent: { type: "inherit" } };
+            } else if (!(yield* isAdmittedRetry())) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,
+              });
             }
           }
         }
@@ -588,9 +514,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               interactionMode,
               createdBy: "agent",
               purposeIntent: effectivePurposeIntent,
-              ...(effectivePurposeParentRun === undefined
+              ...(caller?.activeRunId == null
                 ? {}
-                : { purposeParentRun: effectivePurposeParentRun }),
+                : { purposeParentRun: { threadId: caller.id, runId: caller.activeRunId } }),
               ...(effectiveDelegatedFrom === undefined
                 ? {}
                 : { delegatedFrom: effectiveDelegatedFrom }),
@@ -811,9 +737,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               }
               return yield* ThreadMessageIntake.launchThread({
                 purposeIntent: effectivePurposeIntent,
-                ...(effectivePurposeParentRun === undefined
+                ...(caller?.activeRunId == null
                   ? {}
-                  : { purposeParentRun: effectivePurposeParentRun }),
+                  : { purposeParentRun: { threadId: caller.id, runId: caller.activeRunId } }),
                 commandId,
                 threadId,
                 ...(input.tools === undefined ? {} : { tools: input.tools }),
@@ -871,23 +797,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ...(linkOrigin === undefined || input.workflowRun === undefined
                   ? {}
                   : { workflowRun: input.workflowRun }),
-                ...(callerAmbiguous &&
-                effectiveDelegatedFrom?.purposeLaunch === undefined &&
-                effectivePurposeIntent?.intent.type === "inherit" &&
-                effectivePurposeParentRun !== undefined
-                  ? {
-                      purposeSource: {
-                        version: 1 as const,
-                        scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-                        provenance: {
-                          type: "parent_run" as const,
-                          threadId: effectivePurposeParentRun.threadId,
-                          runId: effectivePurposeParentRun.runId,
-                        },
-                      },
-                    }
-                  : {}),
-                ...(input.prismRole === "worker" ? { requirePurposeReference: true } : {}),
               }).pipe(
                 Effect.mapError((error) => {
                   if (error._tag === "AttachmentClaimError") {
