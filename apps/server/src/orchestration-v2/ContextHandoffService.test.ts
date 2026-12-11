@@ -33,6 +33,8 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
 
+const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
+
 it.effect(
   "every history entry point refuses bare text transfer, including either side of a fork delta",
   () =>
@@ -75,7 +77,7 @@ it.effect(
         ContextHandoffService.layer.pipe(
           Layer.provide(
             Layer.mergeAll(
-              IdAllocator.layer,
+              layerIdAllocator,
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThread: (id) =>
                   Effect.succeed({
@@ -96,7 +98,7 @@ const layerTest = ContextHandoffService.layer.pipe(
       getThread: (id) => Effect.succeed(idleThreadProjection(liveThreadShell(id)).thread),
     }),
   ),
-  Layer.provide(IdAllocator.layer),
+  Layer.provide(layerIdAllocator),
   Layer.provide(NodeCrypto.layerSecureRandom),
 );
 
@@ -544,7 +546,7 @@ it.effect(
       const layerWithVoice = ContextHandoffService.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
-            IdAllocator.layer,
+            layerIdAllocator,
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getThread: (id) => Effect.succeed(idleThreadProjection(liveThreadShell(id)).thread),
             }),
@@ -746,7 +748,7 @@ it.effect(
       const layerWithVoice = ContextHandoffService.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
-            IdAllocator.layer,
+            layerIdAllocator,
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getThread: (id) => Effect.succeed(idleThreadProjection(liveThreadShell(id)).thread),
             }),
@@ -888,7 +890,7 @@ it.effect(
       const layerFailingBoundary = ContextHandoffService.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
-            IdAllocator.layer,
+            layerIdAllocator,
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getThread: (id) => Effect.succeed(idleThreadProjection(liveThreadShell(id)).thread),
             }),

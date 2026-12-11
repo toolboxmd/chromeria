@@ -60,6 +60,8 @@ import { continueRestartedRun } from "./RestartContinuation.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 
+const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
+
 const providers = [
   ["codex", CodexProviderCapabilitiesV2],
   ["claudeAgent", ClaudeProviderCapabilitiesV2],
@@ -173,7 +175,7 @@ const recovery = ProviderRuntimeRecovery.ProviderRuntimeRecoveryService.use((ser
     ProviderRuntimeRecovery.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
-          IdAllocator.layer,
+          layerIdAllocator,
           ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
         ),
       ),
@@ -193,7 +195,7 @@ it.effect.each(["none", "restart-cut", "user-stop"] as const)(
       ProviderAdapterRegistry.layerSingle(
         unfinishedAdapter(ProviderDriverKind.make("codex"), CodexProviderCapabilitiesV2),
       ),
-      { runEffectWorker: false, runContinuationWorker: false },
+      { runEffectWorker: false },
     );
     const services = ThreadManagement.layer.pipe(
       Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
@@ -321,7 +323,7 @@ it.effect.each([
       ProviderAdapterRegistry.layerSingle(
         unfinishedAdapter(ProviderDriverKind.make("codex"), CodexProviderCapabilitiesV2),
       ),
-      { databaseLayer: database, runEffectWorker: false, runContinuationWorker: false },
+      { databaseLayer: database, runEffectWorker: false },
     );
     const services = ThreadManagement.layer.pipe(
       Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
@@ -538,7 +540,7 @@ it.live(
         const runtime = ProviderReplayHarness.layerWithRegistry(
           { name: "restart-result-parent" },
           registry,
-          { runEffectWorker: false, runContinuationWorker: true },
+          { runEffectWorker: false },
         );
         const services = Layer.mergeAll(
           OrchestratorMcpService.layer.pipe(
@@ -966,7 +968,7 @@ it.live.each(
             return sourceId;
           }).pipe(
             Effect.provide(
-              Layer.mergeAll(layer(originalPath), NodeServices.layer, IdAllocator.layer),
+              Layer.mergeAll(layer(originalPath), NodeServices.layer, layerIdAllocator),
             ),
           ),
         );

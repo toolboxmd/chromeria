@@ -34,6 +34,8 @@ import * as WorktreeSetupTracker from "../../project/WorktreeSetupTracker.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
+import * as PrismStreamClock from "../../prism/streamClock.ts";
 import * as ContextmdServing from "../../contextmd/ContextmdServing.ts";
 import * as TextGeneration from "../../textGeneration/TextGeneration.ts";
 import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
@@ -221,6 +223,12 @@ export interface ProviderReplayLayerOptions {
    * orchestrator offers. It is a reference, so the layer's type cannot name it.
    */
   readonly continuationRequests?: Layer.Layer<never>;
+  /** Fork: tests that exercise the last-attempt failure path without retry backoff. */
+  readonly effectWorkerOptions?: Pick<EffectWorker.OrchestrationEffectWorkerOptions, "maxAttempts">;
+  /** Fork: replaces the installation gate, such as to hold a provider install open. */
+  readonly installationGateLayer?:
+    | Layer.Layer<ProviderInstallationGate.ProviderInstallationGate>
+    | undefined;
 }
 
 export function runOrchestratorV2ProviderReplayScenario<
@@ -350,6 +358,15 @@ export function layerWithRegistry<Error>(
       Layer.provide(Layer.merge(RuntimeLayer.layerEventSink, ProjectionStore.layer)),
     ),
     Layer.mock(TextGeneration.TextGeneration)(options.textGeneration ?? {}),
+    options.installationGateLayer ?? ProviderInstallationGate.layer,
+    // Fork: replays stay independent of the production stream clock; tests may provide hooks.
+    Layer.succeed(PrismStreamClock.StreamClock, {
+      beginAttempt: () => Effect.void,
+      observe: () => Effect.void,
+      endAttempt: () => Effect.void,
+      liveness: Effect.succeed([]),
+      healthySamples: Effect.succeed([]),
+    }),
     // Fork: never the user's ContextMD serving config.
     ContextmdServing.layer.pipe(
       Layer.provide(
@@ -409,6 +426,11 @@ export function layerWithRegistry<Error>(
     ),
     Layer.provide(options.databaseLayer ?? SqlitePersistence.layerMemory),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provide(
+      options.effectWorkerOptions?.maxAttempts === undefined
+        ? Layer.empty
+        : Layer.succeed(EffectWorker.EffectWorkerMaxAttempts, options.effectWorkerOptions.maxAttempts),
+    ),
   );
 
   if (options.runEffectWorker === false) {

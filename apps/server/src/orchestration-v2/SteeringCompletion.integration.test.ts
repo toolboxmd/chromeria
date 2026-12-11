@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProviderTurnAnalytics } from "../telemetry/ProviderUsageAnalytics.ts";
 import { appendScheduledRunSettlement } from "../scheduledTaskChecks/runPrompt.ts";
@@ -77,6 +78,8 @@ import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+
+const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
 
 const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
@@ -5456,7 +5459,7 @@ it.effect.each([
       const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService.pipe(
         Effect.provide(
           ProviderRuntimeRecovery.layer.pipe(
-            Layer.provide(Layer.mergeAll(ServerSettings.layerTest(), IdAllocator.layer)),
+            Layer.provide(Layer.mergeAll(ServerSettings.layerTest(), layerIdAllocator)),
           ),
         ),
       );
@@ -5795,7 +5798,7 @@ it.effect.each([
                   Layer.provide(
                     Layer.mergeAll(
                       ServerSettings.layerTest({ continueThreadsAfterServerUpdate: scheduled }),
-                      IdAllocator.layer,
+                      layerIdAllocator,
                     ),
                   ),
                 ),

@@ -21,6 +21,8 @@ import * as ProjectionStore from "../ProjectionStore.ts";
 import { runOrchestratorV2Scenario } from "./OrchestratorScenario.ts";
 import { layerProviderReplay } from "./ProviderReplayHarness.ts";
 
+const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
+
 it.effect.each(["tool_call_workspace_never", "subagent_v2_nested"])(
   "persists the recorded command states and complete transcript: %s",
   (name) =>
@@ -44,7 +46,7 @@ it.effect.each(["tool_call_workspace_never", "subagent_v2_nested"])(
         fixtureInput: input,
         driver: driver.driver,
         modelSelection: driver.modelSelection,
-      }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
+      }).pipe(Effect.provide(layerIdAllocator), provideDeterministicTestRuntime);
       const scenario = {
         name: fixture.name,
         transcript,

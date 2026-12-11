@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
@@ -12,25 +13,33 @@ import {
   ThreadId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Notification,
+  type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderContinuationService from "./ProviderContinuationService.ts";
+import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+
+const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
 
 const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
@@ -38,6 +47,65 @@ const modelSelection = { instanceId, model: "gpt-5.4" };
 const projectId = ProjectId.make("project:provider-continuation");
 const threadId = ThreadId.make("thread:provider-continuation");
 const providerThreadId = ProviderThreadId.make("provider-thread:continuation");
+
+// Fork: mock-based cases kept from before upstream moved this suite onto the replay harness.
+const parentRunId = RunId.make("run-provider-continuation-parent");
+const delegatedMessageId = MessageId.make("message-provider-continuation-delegated");
+const projection = {
+  thread: { archivedAt: null, deletedAt: null },
+  messages: [],
+} as unknown as OrchestrationV2ThreadProjection;
+
+const request = (
+  dispatchIfCurrent?: ProviderContinuationRequests.ProviderContinuationRequest["dispatchIfCurrent"],
+  detail: string | null = null,
+): ProviderContinuationRequests.ProviderContinuationRequest => ({
+  threadId,
+  providerThreadId,
+  driver,
+  detail,
+  ...(dispatchIfCurrent === undefined ? {} : { dispatchIfCurrent }),
+});
+
+const delegatedProjection = (disposition: "open" | "stopped" | "disposed" = "open") =>
+  ({
+    ...projection,
+    runs: [
+      {
+        id: parentRunId,
+        delegatedCompletion: {
+          disposition,
+          nextGeneration: 2,
+          delivery: {
+            generation: 1,
+            messageId: delegatedMessageId,
+            taskIds: ["node-provider-continuation-first", "node-provider-continuation-second"],
+          },
+        },
+      },
+    ],
+  }) as unknown as OrchestrationV2ThreadProjection;
+
+function layerTest(input: {
+  readonly dispatched: Queue.Queue<unknown>;
+  readonly getThreadRecords: () => Effect.Effect<OrchestrationV2ThreadProjection>;
+  readonly beforeDispatch?: (threadId: ThreadId) => Effect.Effect<void>;
+}) {
+  const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+    getThreadRecords: input.getThreadRecords,
+    dispatch: (command) =>
+      (
+        ("threadId" in command ? input.beforeDispatch?.(command.threadId) : undefined) ??
+        Effect.void
+      ).pipe(Effect.andThen(Queue.offer(input.dispatched, command)), Effect.as({} as never)),
+  });
+  const layerWorker = ProviderContinuationService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(layerIdAllocator, ProviderContinuationRequests.layer, layerThreads),
+    ),
+  );
+  return Layer.merge(ProviderContinuationRequests.layer, layerWorker);
+}
 
 const idleAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
   instanceId,
@@ -130,7 +198,7 @@ describe("ProviderContinuationService", () => {
       });
       const worker = ProviderContinuationService.layer.pipe(
         Layer.provide(
-          Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+          Layer.mergeAll(layerIdAllocator, ProviderContinuationRequests.layer, layerThreads),
         ),
       );
       yield* Effect.gen(function* () {
@@ -167,7 +235,7 @@ describe("ProviderContinuationService", () => {
   );
 
   it.effect(
-    "a project-disabled instance refuses a delegated-completion wake exactly once, disposes it, and never retries",
+    "a project-disabled instance refuses a delegated-completion wake once and folds other waiting results into its disposal",
     () => {
       return Effect.gen(function* () {
         const attempts = yield* Ref.make(0);
@@ -235,7 +303,7 @@ describe("ProviderContinuationService", () => {
         });
         const layerWorker = ProviderContinuationService.layer.pipe(
           Layer.provide(
-            Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+            Layer.mergeAll(layerIdAllocator, ProviderContinuationRequests.layer, layerThreads),
           ),
         );
 

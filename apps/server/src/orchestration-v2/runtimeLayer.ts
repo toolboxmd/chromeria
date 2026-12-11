@@ -158,8 +158,9 @@ const layerProviderEventIngestorBase = ProviderEventIngestor.layer.pipe(
     ),
   ),
 );
+// Fork: the stream clock is a leaf, so replay tests keep the no-op clock or provide their own.
 const layerProviderEventIngestorProvided = PrismProviderEventIngestor.layer.pipe(
-  Layer.provide(Layer.mergeAll(layerProviderEventIngestorBase, layerPrismStreamClockProvided)),
+  Layer.provide(layerProviderEventIngestorBase),
 );
 
 const layerCheckpointServiceProvided = CheckpointService.layer.pipe(
@@ -185,7 +186,6 @@ const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
       layerEventSink,
       IdAllocator.layer,
       layerProviderEventIngestorProvided,
-      ProviderInstallationGate.layer,
       ThreadCommandExecutor.layer,
     ),
   ),
@@ -207,7 +207,6 @@ const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
       layerProviderEventIngestorProvided,
       TurnItemPositionStore.layer,
       ThreadCommandExecutor.layer,
-      layerPrismStreamClockProvided,
     ),
   ),
 );
@@ -506,10 +505,13 @@ const layerLeaves = Layer.mergeAll(
   ProjectionStore.layer,
   CommandOutputHub.layer.pipe(Layer.provide(Layer.merge(layerEventSink, ProjectionStore.layer))),
   TextGeneration.layer.pipe(Layer.provide(ProviderInstallationGate.layer)),
+  // Fork: a leaf so replay tests can hold an installation update open on the same gate.
+  ProviderInstallationGate.layer,
   // Terminal launch restores through it, so turn start still runs setup.
   layerThreadWorktreeRestore,
   // Fork: reads the user's ContextMD serving config, so tests provide their own.
   ContextmdServing.layer,
+  layerPrismStreamClockProvided,
 );
 
 export const layer = Layer.mergeAll(layerCore, layerEventSink, EffectOutbox.layer).pipe(

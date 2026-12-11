@@ -51,6 +51,8 @@ import * as RuntimePolicy from "./RuntimePolicy.ts";
 import { layerNoTaskFolders } from "./ProviderTurnStartService.testkit.ts";
 import * as ContextmdServing from "../contextmd/ContextmdServing.ts";
 
+const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
+
 const unrelatedProject = Option.some({
   workspaceRoot: "/nonexistent/t3-rollback-project",
 } as never);
@@ -111,7 +113,7 @@ it.effect.each(["waiting"])(
             discardRepositorySnapshots: () => Effect.void,
           }),
           Layer.mock(EventSink.EventSinkV2)({}),
-          IdAllocator.layer,
+          layerIdAllocator,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getThread,
             getCheckpointRollbackContext,
@@ -303,7 +305,7 @@ it.effect.each([
                 return [];
               }),
           }),
-          IdAllocator.layer,
+          layerIdAllocator,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getThread: () => Effect.succeed(projection.thread),
             getCheckpointRollbackContext: () => Effect.succeed(projection),
@@ -532,7 +534,7 @@ it.effect.each([{ restoreFiles: true, status: "ready" }])(
                 ),
             }),
             Layer.mock(EventSink.EventSinkV2)({ write: () => Effect.succeed([]) }),
-            IdAllocator.layer,
+            layerIdAllocator,
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getThread: () => Effect.succeed(projection.thread),
               getCheckpointRollbackContext: () => Effect.succeed(projection),
@@ -860,7 +862,7 @@ const seedRollbackHistory = Effect.gen(function* () {
     Layer.provide(
       Layer.mergeAll(
         ThreadCommandExecutor.layer,
-        IdAllocator.layer,
+        layerIdAllocator,
         Layer.mock(CheckpointService.CheckpointServiceV2)({
           restore: ({ targets }) =>
             Effect.sync(() => {
@@ -1237,7 +1239,7 @@ it.effect.each([
               return [];
             }),
         }),
-        IdAllocator.layer,
+        layerIdAllocator,
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getThreadRecords: () => Effect.succeed(projection),
           getThread: () => Effect.succeed(projection.thread),

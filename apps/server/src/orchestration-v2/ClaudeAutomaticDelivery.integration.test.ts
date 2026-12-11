@@ -55,6 +55,8 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 
+const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
+
 const sessionId = "automatic-delivery-session";
 const settings = Schema.decodeSync(ClaudeSettings)({});
 const decodeScheduledTask = Schema.decodeEffect(ScheduledTaskUpsertInput);
@@ -518,7 +520,7 @@ it.effect.each(["active", "completed-before-effect", "completed-before-effect-se
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
-            IdAllocator.layer,
+            layerIdAllocator,
             McpProviderSessions.layer,
             Layer.merge(NodeServices.layer, NodeCrypto.layer),
           ),
@@ -1003,7 +1005,7 @@ it.effect("completes a reused Claude child after its resuming attempt ends in th
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
-          IdAllocator.layer,
+          layerIdAllocator,
           McpProviderSessions.layer,
           Layer.merge(NodeServices.layer, NodeCrypto.layer),
         ),
@@ -1291,7 +1293,7 @@ it.effect("keeps a native Claude child running until failed-close retry detaches
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
-          IdAllocator.layer,
+          layerIdAllocator,
           McpProviderSessions.layer,
           Layer.merge(NodeServices.layer, NodeCrypto.layer),
         ),
@@ -1974,7 +1976,7 @@ it.effect.each([
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
-          IdAllocator.layer,
+          layerIdAllocator,
           McpProviderSessions.layer,
           Layer.merge(NodeServices.layer, NodeCrypto.layer),
         ),
@@ -2251,13 +2253,13 @@ it.effect("offers a continuation for a later wake after a queued continuation is
         ProviderReplayHarness.layerWithRegistry(
           { name: "claude-cancelled-continuation" },
           registry,
-          { runEffectWorker: false, runContinuationWorker: true },
+          { runEffectWorker: false },
         ),
       ),
     );
   }).pipe(
     Effect.provide(
-        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer).pipe(
+        Layer.mergeAll(layerIdAllocator, McpProviderSessions.layer).pipe(
           Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       ),
     ),
@@ -2505,13 +2507,13 @@ const exitWhileIdle = (options: {
           ProviderReplayHarness.layerWithRegistry(
             { name: "claude-idle-exit-awaited-task" },
             registry,
-            { runEffectWorker: false, runContinuationWorker: true },
+            { runEffectWorker: false },
           ),
         ),
       );
     }).pipe(
       Effect.provide(
-        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer).pipe(
+        Layer.mergeAll(layerIdAllocator, McpProviderSessions.layer).pipe(
           Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         ),
       ),

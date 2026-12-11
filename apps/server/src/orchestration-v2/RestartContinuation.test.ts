@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it, vi } from "@effect/vitest";
 import {
   MessageId,
@@ -31,6 +32,8 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+
+const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
 
 const threadId = ThreadId.make("thread:restart");
 const runId = RunId.make("run:restart");
@@ -226,7 +229,7 @@ it.effect.each([
                 return Effect.succeed({ committed: true, cancelledEffectCount: 1 } as never);
               },
             }),
-            IdAllocator.layer,
+            layerIdAllocator,
             Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
               runRecoveryOnce: Effect.succeed(false),
             }),
@@ -293,7 +296,7 @@ it.effect("lets a cut blocking delegate_task wake its parent like an async task"
               return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
             },
           }),
-          IdAllocator.layer,
+          layerIdAllocator,
           Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
             get: () => Effect.succeedNone,
@@ -361,7 +364,7 @@ it.effect.each(["running", "waiting"])(
                 return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
               },
             }),
-            IdAllocator.layer,
+            layerIdAllocator,
             Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
             Layer.mock(EffectOutbox.EffectOutboxV2)({
               get: () => Effect.succeedNone,
@@ -587,7 +590,7 @@ it.effect.each([
                     return { committed: true, cancelledEffectCount: 0 } as never;
                   }),
               }),
-              IdAllocator.layer,
+              layerIdAllocator,
               Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
                 runRecoveryOnce: Effect.succeed(false),
               }),
@@ -705,7 +708,7 @@ it.effect("does not cancel or resume a run that completes while shutdown intent 
                 return { committed: true, cancelledEffectCount: 0 } as never;
               }),
           }),
-          IdAllocator.layer,
+          layerIdAllocator,
           Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
             runRecoveryOnce: Effect.succeed(false),
           }),
@@ -807,7 +810,7 @@ it.effect.each([
               return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
             },
           }),
-          IdAllocator.layer,
+          layerIdAllocator,
           Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
             get: (id) => {
@@ -1049,7 +1052,7 @@ it.effect("prepares later threads' continuations when one thread fails", () =>
                 return [];
               }),
           }),
-          IdAllocator.layer,
+          layerIdAllocator,
           Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
           Layer.mock(EffectOutbox.EffectOutboxV2)({ get: () => Effect.succeedNone }),
         ),
@@ -1144,7 +1147,7 @@ it.effect("prepares independent continuations together and waits for durable wri
                 return [];
               }),
           }),
-          IdAllocator.layer,
+          layerIdAllocator,
           Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
           Layer.mock(EffectOutbox.EffectOutboxV2)({}),
         ),

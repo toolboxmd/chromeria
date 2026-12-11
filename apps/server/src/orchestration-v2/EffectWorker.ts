@@ -925,6 +925,12 @@ export interface OrchestrationEffectWorkerOptions {
   readonly maxAttempts?: number;
 }
 
+/** Fork: attempts before an effect fails; replay tests lower it to reach the last-attempt path. */
+export class EffectWorkerMaxAttempts extends Context.Reference<number>(
+  "t3/orchestration-v2/EffectWorker/EffectWorkerMaxAttempts",
+  { defaultValue: () => 5 },
+) {}
+
 export const layerWithOptions = (
   options: OrchestrationEffectWorkerOptions = {},
 ): Layer.Layer<
@@ -939,7 +945,7 @@ export const layerWithOptions = (
       const executor = yield* OrchestrationEffectExecutorV2;
       const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
       const workerId = options.workerId ?? `orchestration-v2:${process.pid}`;
-      const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
+      const maxAttempts = Math.max(1, options.maxAttempts ?? (yield* EffectWorkerMaxAttempts));
       const wasCancelled = (effectId: string) =>
         outbox.get(effectId).pipe(
           Effect.map(

@@ -82,6 +82,8 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { isThreadRetired } from "../childThreads/retirement.ts";
 import { pendingStoppedDelegatedTasks } from "./RestartBackgroundNote.ts";
 
+const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
+
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "gpt-5.1-codex" };
 const adapter = {
@@ -847,7 +849,7 @@ it.effect.each(["archived", "disabled"] as const)(
         }
         yield* Layer.build(
           ProviderContinuationService.layer.pipe(
-            Layer.provide(IdAllocator.layer),
+            Layer.provide(layerIdAllocator),
             Layer.provide(
               Layer.fresh(ThreadManagementService.layer).pipe(
                 Layer.provide(
@@ -999,7 +1001,7 @@ it.effect.each(["before-stop", "after-stop", "after-resume"] as const)(
         const delivered = yield* Deferred.make<void>();
         yield* Layer.build(
           ProviderContinuationService.layer.pipe(
-            Layer.provide(IdAllocator.layer),
+            Layer.provide(layerIdAllocator),
             Layer.provide(
               Layer.succeed(ThreadManagementService.ThreadManagementService, {
                 ...threads,
@@ -4297,7 +4299,7 @@ it.effect("a queued completion survives startup held until queue.resume", () =>
         (run) => run.userMessageId === MessageId.make(`message:${parentId}:resume unread result`),
       )!;
       yield* completeRunWithoutProvider(parentId, resumeRun.id, "late-resume-finished");
-      const recovery = yield* ProviderRuntimeRecovery.make.pipe(Effect.provide(IdAllocator.layer));
+      const recovery = yield* ProviderRuntimeRecovery.make.pipe(Effect.provide(layerIdAllocator));
       yield* runOrderedV2StartupPhases({
         importLegacyShells: Effect.void,
         recover: recovery.recover,
@@ -4642,7 +4644,7 @@ it.effect.each(["live", "startup", "preparing-restart"] as const)(
         yield* orchestrator.recoverDelegatedTask(siblingId, { sourceRunId: siblingRun.id });
         if (phase !== "live") {
           const recovery = yield* ProviderRuntimeRecovery.make.pipe(
-            Effect.provide(IdAllocator.layer),
+            Effect.provide(layerIdAllocator),
           );
           yield* runOrderedV2StartupPhases({
             importLegacyShells: Effect.void,
@@ -4771,7 +4773,7 @@ it.effect("review r4: provider-failure queue hold is inherited by a later comple
       )!;
       assert.equal(wake.status, "queued");
       yield* completeRunWithoutProvider(parentId, busy.id, "r4-separate-turn-completed");
-      const recovery = yield* ProviderRuntimeRecovery.make.pipe(Effect.provide(IdAllocator.layer));
+      const recovery = yield* ProviderRuntimeRecovery.make.pipe(Effect.provide(layerIdAllocator));
       yield* runOrderedV2StartupPhases({
         importLegacyShells: Effect.void,
         recover: recovery.recover,

@@ -35,6 +35,8 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 
+const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
+
 // `it.live` keeps a real clock: each reconcile gets a fresh command id, so the
 // second recover cannot hide behind command receipt dedup.
 
@@ -42,7 +44,7 @@ const layerStores = Layer.mergeAll(
   EventStore.layer,
   ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
   EffectOutbox.layer,
-  IdAllocator.layer,
+  layerIdAllocator,
 ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
 const layerTest = ProviderRuntimeRecovery.layer.pipe(
   Layer.provideMerge(EventSink.layer.pipe(Layer.provideMerge(layerStores))),

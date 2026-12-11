@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodePath from "@effect/platform-node/NodePath";
 import { layerNoTaskFolders } from "./ProviderTurnStartService.testkit.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -44,6 +45,8 @@ import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+
+const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
 
 /** External native-runtime and store ports, with the real turn-start owner and projector. */
 function harness(
@@ -474,7 +477,7 @@ function harness(
           Layer.provide(NodeServices.layer),
         ),
         ServerSettings.layerTest(),
-        IdAllocator.layer,
+        layerIdAllocator,
         FileSystem.layerNoop({}),
         Layer.mock(BareLaunch.BareLaunch)({ deliveryText: additions }),
         layerNoTaskFolders,

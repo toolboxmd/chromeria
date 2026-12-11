@@ -75,6 +75,8 @@ import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import { readProviderReplayTranscript } from "@t3tools/provider-testing/replayTranscript";
 
+const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom));
+
 const threadId = ThreadId.make("target-thread");
 const projectId = ProjectId.make("project:urgent-restart");
 const senderThreadId = ThreadId.make("sender-thread");
@@ -1573,7 +1575,7 @@ const makeOpenCode2Boundary = Effect.fn("makeOpenCode2UrgentStopBoundary")(funct
   ).pipe(
     Layer.provide(
       Layer.mergeAll(
-        IdAllocator.layer,
+        layerIdAllocator,
         Layer.merge(NodeServices.layer, NodeCrypto.layer),
         TestProviderHost.layer().pipe(
           Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
@@ -1614,7 +1616,7 @@ const makeOpenCode2Boundary = Effect.fn("makeOpenCode2UrgentStopBoundary")(funct
 });
 
 const provideTestServices = Layer.mergeAll(
-  IdAllocator.layer,
+  layerIdAllocator,
   McpProviderSessions.layer,
   TestProviderHost.layer().pipe(Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   Layer.merge(NodeServices.layer, NodeCrypto.layer),
