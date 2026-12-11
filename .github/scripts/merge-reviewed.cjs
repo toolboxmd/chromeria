@@ -45,7 +45,19 @@ function gateBlock(pr, runs, checks, statuses) {
   if (
     !checks.length ||
     checks.some(
-      (check) => check.status !== "completed" || !["success", "skipped"].includes(check.conclusion),
+      (check) =>
+        (check.status !== "completed" || !["success", "skipped"].includes(check.conclusion)) &&
+        !(
+          check.status === "completed" &&
+          check.conclusion === "failure" &&
+          checks.some(
+            (other) =>
+              other.name === check.name &&
+              other.started_at > check.started_at &&
+              other.status === "completed" &&
+              other.conclusion === "success",
+          )
+        ),
     )
   )
     return "missing or non-green check";
