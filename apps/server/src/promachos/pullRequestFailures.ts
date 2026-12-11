@@ -4,6 +4,7 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2PullRequestFailure,
+  type OrchestrationV2Run,
   type ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -86,20 +87,26 @@ export const withPullRequestFailureRecords = Effect.fnUntraced(function* <E, R>(
 });
 
 /**
- * Fork (promachos-mode): the part of a source's record a fork carries, the failures recorded by
- * the end of the run it forks at, as it inherits that run's rows. A side chat shows only its own.
+ * Fork (promachos-mode): a source's record cut by run, as its inherited rows are: a wake of its
+ * own counts only if it ran in the fork's run or before. Inherited failures always come along.
  */
 export function forkedPullRequestFailures(
-  source: Pick<OrchestrationV2AppThread, "pullRequestFailures">,
-  sourceRun: { readonly completedAt: DateTime.Utc | null } | null,
+  source: {
+    readonly thread: Pick<OrchestrationV2AppThread, "pullRequestFailures">;
+    readonly messages: ReadonlyArray<Pick<OrchestrationV2ConversationMessage, "id" | "runId">>;
+    readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "ordinal" | "userMessageId">>;
+  },
+  sourceRun: Pick<OrchestrationV2Run, "ordinal"> | null,
   sideChat: boolean,
 ): FailureRecord {
-  if (source.pullRequestFailures === undefined) return undefined;
-  if (sourceRun === null || sideChat) return undefined;
-  const end = sourceRun.completedAt;
-  return end === null
-    ? source.pullRequestFailures
-    : source.pullRequestFailures.filter(
-        (failure) => Date.parse(failure.failedAt) <= end.epochMilliseconds,
-      );
+  const record = source.thread.pullRequestFailures;
+  if (record === undefined || sourceRun === null || sideChat) return undefined;
+  return record.filter((failure) => {
+    const wake = source.messages.find((message) => message.id === failure.wakeId);
+    if (wake === undefined) return true;
+    const run =
+      source.runs.find((candidate) => candidate.id === wake.runId) ??
+      source.runs.find((candidate) => candidate.userMessageId === wake.id);
+    return run !== undefined && run.ordinal <= sourceRun.ordinal;
+  });
 }

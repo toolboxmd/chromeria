@@ -7584,6 +7584,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         "providerThreads",
         "providerTurns",
         "attempts",
+        // Fork (promachos-mode): which run each watch wake ran in, to cut the failure record.
+        "messages",
       ])
       .pipe(
         Effect.mapError(

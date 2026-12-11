@@ -52,7 +52,10 @@ export function forkableSourceRunStatusError(
 
 export interface ThreadForkServiceV2Shape {
   readonly plan: (input: {
-    readonly sourceProjection: Pick<OrchestrationV2ThreadProjection, "thread">;
+    readonly sourceProjection: Pick<
+      OrchestrationV2ThreadProjection,
+      "thread" | "messages" | "runs"
+    >;
     /** Null only for a side chat whose parent has no stable run yet. */
     readonly sourceRun: OrchestrationV2Run | null;
     readonly sourceProviderThread: OrchestrationV2ProviderThread | undefined;
@@ -122,7 +125,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         ),
         // Fork (promachos-mode): the failure record through the run the fork starts from.
         pullRequestFailures: forkedPullRequestFailures(
-          input.sourceProjection.thread,
+          input.sourceProjection,
           sourceRun,
           input.sideChat === true,
         ),

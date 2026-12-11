@@ -287,30 +287,45 @@ it.effect("marks only requested forks as side chats and inherits parent permissi
   }),
 );
 
-// Fork (promachos-mode): a fork carries the failures recorded through its run, then keeps its own.
+// Fork (promachos-mode): a fork carries the failures whose wakes ran through its run.
 it.effect("carries the source's pull request failures through the run it forks at", () =>
   Effect.gen(function* () {
     const sourceRun = makeSourceRun("completed");
-    const failure = (number: number, failedAt: DateTime.Utc) => ({
+    const failure = (number: number) => ({
       wakeId: `wake-${number}`,
       host: "github.com",
       repository: "example/app",
       number,
       summary: `#${number}: checks failed`,
-      failedAt: DateTime.formatIso(failedAt),
+      failedAt: DateTime.formatIso(sourceCreatedAt),
       sequence: number,
     });
-    const before = failure(7, sourceCreatedAt);
     const source = makeSourceProjection(sourceRun);
+    const laterRun = {
+      ...sourceRun,
+      id: RunId.make("run:later"),
+      ordinal: 2,
+      userMessageId: MessageId.make("wake-8"),
+    };
     const withRecord = {
       ...source,
+      // #7's wake was steered into the fork's run; #8's starts a later one; #9 came from an
+      // earlier source, so this thread has no message for it.
+      messages: [
+        { id: MessageId.make("wake-7"), runId: sourceRunId },
+        { id: MessageId.make("wake-8"), runId: null },
+      ] as unknown as typeof source.messages,
+      runs: [sourceRun, laterRun],
       thread: {
         ...source.thread,
-        pullRequestFailures: [before, failure(8, DateTime.add(snoozedAt, { minutes: 1 }))],
+        pullRequestFailures: [failure(7), failure(8), failure(9)],
       },
     };
     const fork = yield* planFork(sourceRun, withRecord);
-    assert.deepEqual(fork.targetThread.pullRequestFailures, [before]);
+    assert.deepEqual(
+      fork.targetThread.pullRequestFailures?.map((entry) => entry.number),
+      [7, 9],
+    );
     const sideChat = yield* planFork(sourceRun, withRecord, { sideChat: true });
     assert.isUndefined(sideChat.targetThread.pullRequestFailures);
   }),

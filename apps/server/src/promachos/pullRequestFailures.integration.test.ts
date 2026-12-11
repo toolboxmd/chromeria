@@ -53,14 +53,14 @@ const thread = Schema.decodeSync(OrchestrationV2AppThread)({
   lastVisitedAt: null,
   deletedAt: null,
 });
-const run = (ordinal: number, completedAt: DateTime.Utc) => ({
+const run = (ordinal: number, completedAt: DateTime.Utc, userMessageId = `message-${ordinal}`) => ({
   id: RunId.make(`run-${ordinal}`),
   threadId,
   ordinal,
   providerInstanceId: instanceId,
   modelSelection: { instanceId, model: "gpt-5.4" },
   providerThreadId: null,
-  userMessageId: MessageId.make(`message-${ordinal}`),
+  userMessageId: MessageId.make(userMessageId),
   rootNodeId: NodeId.make(`node-${ordinal}`),
   activeAttemptId: null,
   status: "completed",
@@ -131,8 +131,11 @@ it.effect("a fork at run 2 keeps #13, reported in run 3 and followed by fifty mo
         })) as unknown as ReadonlyArray<OrchestrationV2DomainEvent>,
       });
     yield* write([{ type: "thread.created", payload: thread }]);
+    // #13's wake starts run 2.
     yield* write([failedWake(13, 1)]);
-    yield* write([{ type: "run.created", runId: RunId.make("run-2"), payload: run(2, at(5)) }]);
+    yield* write([
+      { type: "run.created", runId: RunId.make("run-2"), payload: run(2, at(5), "wake-13") },
+    ]);
     // Run 3 reports #13; fifty more pull requests fail after it.
     yield* write([{ type: "run.created", runId: RunId.make("run-3"), payload: run(3, at(10)) }]);
     yield* write([
@@ -169,6 +172,13 @@ it.effect("a fork at run 2 keeps #13, reported in run 3 and followed by fifty mo
     ]);
     for (let number = 100; number < 150; number += 1) {
       yield* write([failedWake(number, 20)]);
+      yield* write([
+        {
+          type: "run.created",
+          runId: RunId.make(`run-${number}`),
+          payload: run(number, at(20), `wake-${number}`),
+        },
+      ]);
     }
     const source = yield* projections.getThreadProjection(threadId);
     assert.lengthOf(source.thread.pullRequestFailures ?? [], 51);
@@ -187,6 +197,99 @@ it.effect("a fork at run 2 keeps #13, reported in run 3 and followed by fifty mo
     assert.deepEqual(
       fork.targetThread.pullRequestFailures?.map((failure) => failure.number),
       [13],
+    );
+  }).pipe(Effect.scoped),
+);
+
+const reportOf = (number: number, runId: RunId, minute: number) => ({
+  type: "turn-item.updated",
+  runId,
+  payload: {
+    id: TurnItemId.make(`report-${number}`),
+    threadId,
+    runId,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    title: null,
+    ordinal: 1,
+    status: "completed",
+    startedAt: at(minute),
+    completedAt: at(minute),
+    updatedAt: at(minute),
+    type: "dynamic_tool",
+    toolName: "mcp__t3-code__send_to_user",
+    input: {},
+    output: {
+      statusLine: {
+        kind: "failed",
+        text: `#${number} failed`,
+        job: { kind: "pull_request", id: `https://github.com/example/app/pull/${number}` },
+      },
+    },
+  },
+});
+
+it.effect("a fork at run 1 leaves behind a wake queued during run 1 and reported in run 2", () =>
+  Effect.gen(function* () {
+    const services = yield* Layer.build(
+      Layer.mergeAll(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "queued-pull-request-failure" },
+          ProviderAdapterRegistry.layerFromAdapters([]),
+          { runEffectWorker: false },
+        ),
+        OrchestrationEventStore.layer,
+        ProjectStore.layer,
+        ThreadForkService.layer,
+      ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+    );
+    const eventSink = Context.get(services, EventSinkV2);
+    const projections = Context.get(services, ProjectionStore.ProjectionStoreV2);
+    let written = 0;
+    const write = (events: ReadonlyArray<Record<string, unknown>>) =>
+      eventSink.write({
+        events: events.map((event) => ({
+          id: EventId.make(`event-${++written}`),
+          threadId,
+          occurredAt: at(0),
+          ...event,
+        })) as unknown as ReadonlyArray<OrchestrationV2DomainEvent>,
+      });
+    yield* write([{ type: "thread.created", payload: thread }]);
+    yield* write([{ type: "run.created", runId: RunId.make("run-1"), payload: run(1, at(5)) }]);
+    // At 10:02, while run 1 is busy, #7 fails; its wake waits for run 1, then starts run 2,
+    // which reports it.
+    yield* write([failedWake(7, 2)]);
+    yield* write([
+      { type: "run.created", runId: RunId.make("run-2"), payload: run(2, at(8), "wake-7") },
+    ]);
+    yield* write([reportOf(7, RunId.make("run-2"), 8)]);
+    const source = yield* projections.getThreadProjection(threadId);
+    assert.deepEqual(
+      source.thread.pullRequestFailures?.map((failure) => failure.number),
+      [7],
+    );
+    const forkAt = (runId: string) =>
+      Context.get(services, ThreadForkService.ThreadForkServiceV2).plan({
+        sourceProjection: source,
+        sourceRun: source.runs.find((candidate) => candidate.id === RunId.make(runId))!,
+        sourceProviderThread: undefined,
+        canonicalSourcePoint: { threadId, runId: RunId.make(runId) },
+        transferId: ContextTransferId.make(`transfer-${runId}`),
+        targetThreadId: ThreadId.make(`fork-${runId}`),
+        createdBy: "user",
+        creationSource: "web",
+        createdAt: at(30),
+      });
+    // Neither the failure nor its report belongs to run 1, so the fork at run 1 has no red line.
+    assert.deepEqual((yield* forkAt("run-1")).targetThread.pullRequestFailures, []);
+    // A fork at run 2 carries both.
+    assert.deepEqual(
+      (yield* forkAt("run-2")).targetThread.pullRequestFailures?.map((failure) => failure.number),
+      [7],
     );
   }).pipe(Effect.scoped),
 );
