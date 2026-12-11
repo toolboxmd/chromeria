@@ -101,6 +101,7 @@ import {
   CheckpointScopeId,
   CheckpointId,
   EnvironmentId,
+  isStrictIsoDateTime,
   PeerTaskSnapshotRequest,
   ProviderRequestKind,
   ThreadId,
@@ -2257,16 +2258,20 @@ const decodeRemotePendingRequestEntry = Schema.decodeUnknownOption(
   Schema.Struct({
     request: Schema.Unknown,
     snapshotObservedAt: Schema.optional(Schema.Unknown),
-    taskUpdatedAt: Schema.optional(Schema.Unknown),
+    taskStartedAt: Schema.optional(Schema.Unknown),
   }),
 );
 
 function firstValidUtc(...candidates: ReadonlyArray<unknown>): Option.Option<DateTime.Utc> {
   for (const candidate of candidates) {
     if (DateTime.isDateTime(candidate)) {
-      return Option.some(DateTime.toUtc(candidate));
+      const utc = DateTime.toUtc(candidate);
+      if (utc.epochMilliseconds >= 0 && utc.epochMilliseconds <= Date.UTC(2100, 0, 1)) {
+        return Option.some(utc);
+      }
+      continue;
     }
-    if (typeof candidate === "string") {
+    if (isStrictIsoDateTime(candidate)) {
       const parsed = DateTime.make(candidate);
       if (Option.isSome(parsed)) return parsed;
     }
@@ -2292,7 +2297,7 @@ function toRemotePendingAwarenessItem(
 
 function remotePendingRequestsSummary(
   tasks: ReadonlyArray<OrchestrationV2Subagent>,
-  fallbackThreadUpdatedAt?: DateTime.Utc,
+  fallbackThreadCreatedAt?: DateTime.Utc,
 ): RemotePendingRequestsSummary {
   const items: SubagentRequestAwareness[] = [];
   for (const task of tasks) {
@@ -2305,8 +2310,8 @@ function remotePendingRequestsSummary(
       continue;
     const fallbackTimes: ReadonlyArray<unknown> = [
       remote.snapshot?.observedAt,
-      task.updatedAt,
-      fallbackThreadUpdatedAt,
+      task.startedAt,
+      fallbackThreadCreatedAt,
     ];
     for (const request of remote.snapshot?.requests ?? []) {
       const item = toRemotePendingAwarenessItem(request, fallbackTimes);
@@ -2318,7 +2323,7 @@ function remotePendingRequestsSummary(
 
 function decodeRemotePendingRequestsRow(
   raw: string | null,
-  fallbackThreadUpdatedAt?: DateTime.Utc,
+  fallbackThreadCreatedAt?: DateTime.Utc,
 ): RemotePendingRequestsSummary {
   if (raw === null) return { kind: null, requests: [] };
   const parsed = decodeRemotePendingRequestArray(raw);
@@ -2329,8 +2334,8 @@ function decodeRemotePendingRequestsRow(
     if (Option.isNone(entry)) continue;
     const item = toRemotePendingAwarenessItem(entry.value.request, [
       entry.value.snapshotObservedAt,
-      entry.value.taskUpdatedAt,
-      fallbackThreadUpdatedAt,
+      entry.value.taskStartedAt,
+      fallbackThreadCreatedAt,
     ]);
     if (item !== null) items.push(item);
   }
@@ -2513,7 +2518,7 @@ export function threadShellFromProjection(
     // initial hydration and streaming updates independent of transcript size.
     remotePendingRequest: remotePendingRequestsSummary(
       projection.subagents,
-      projection.thread.updatedAt,
+      projection.thread.createdAt,
     ).kind,
     latestVisibleMessage: conversationPreviewFromProjection(projection),
     latestUserMessageAt: latestUserMessage?.updatedAt ?? null,
@@ -10975,7 +10980,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   'snapshotObservedAt', CASE WHEN json_valid(task.payload_json)
                     THEN json_extract(task.payload_json,'$.remoteChild.snapshot.observedAt')
                   END,
-                  'taskUpdatedAt', task.updated_at
+                  'taskStartedAt', task.started_at
                 ))
                 FROM orchestration_v2_projection_subagents task,
                   json_each(
@@ -11862,7 +11867,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         });
         const remotePending = decodeRemotePendingRequestsRow(
           row.remote_pending_requests_json,
-          thread.updatedAt,
+          thread.createdAt,
         );
         return {
           thread,
@@ -13504,7 +13509,7 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
               .map((t) => {
                 const remotePending = remotePendingRequestsSummary(
                   state.projections.get(t.id)?.subagents ?? [],
-                  t.updatedAt,
+                  state.projections.get(t.id)?.thread.createdAt,
                 );
                 return {
                   id: t.id,

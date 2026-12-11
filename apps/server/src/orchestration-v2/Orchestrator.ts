@@ -13547,6 +13547,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     const completedStatus = observation?.result?.status ?? command.status;
     const completedResult = observation?.result?.text ?? command.result;
+    const observedAtByParent = DateTime.formatIso(yield* DateTime.now);
     const followedRemote =
       observation === undefined
         ? task.remoteChild
@@ -13560,6 +13561,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 : mergeRemoteSnapshotFirstObservedAt(
                     task.remoteChild?.snapshot,
                     observation.snapshot,
+                    observedAtByParent,
                   ),
             ...(task.remoteChild?.originalResult !== undefined
               ? {}
@@ -14052,6 +14054,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               snapshot: mergeRemoteSnapshotFirstObservedAt(
                 remote.snapshot,
                 command.observation.snapshot,
+                DateTime.formatIso(now),
               ),
             }),
         // Lost is final: nothing here reaches the thread there again.

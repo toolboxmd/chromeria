@@ -2,7 +2,13 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, NodeId, OrchestratorMcpFailure, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  mergeRemoteSnapshotFirstObservedAt,
+  NodeId,
+  OrchestratorMcpFailure,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -57,6 +63,7 @@ const toolkit = Toolkit.make(
 /** The calling environment, as the mocked links see it. */
 const layerHere = Layer.mock(ServerEnvironment.ServerEnvironment)({
   getDescriptor: Effect.succeed(descriptorOf("environment-a", "A")),
+  getEnvironmentId: Effect.succeed(EnvironmentId.make("environment-a")),
 });
 
 /** One `probe` call to a linked peer at a remote address, answered by `http`. */
@@ -776,4 +783,128 @@ it.effect.each([
     // A lost transport says nothing lasting about the link, so the listing stays clean.
     expect(outcomes).toEqual([]);
   }).pipe(Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect(
+  "strips inbound remote firstObservedAt before decoding lifecycle observations so invalid or spoofed remote timestamps never reject or poison requests",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const box = descriptorOf("environment-box", "Box");
+        const observationPayload = JSON.stringify({
+          type: "observation",
+          observation: {
+            cursor: 1,
+            snapshot: {
+              sequence: 1,
+              observedAt: "2026-09-04T12:01:00.000Z",
+              title: "Remote worker",
+              workState: "working",
+              pendingChildren: 0,
+              queuedRuns: 0,
+              recoveryWaiting: false,
+              incomplete: false,
+              executionSettled: false,
+              pendingQuestions: 0,
+              requestCount: 2,
+              requests: [
+                {
+                  environmentId: "environment-box",
+                  threadId: "thread-remote",
+                  requestId: "req-numeric-first-observed",
+                  revision: 1,
+                  kind: "command",
+                  responseType: "live",
+                  firstObservedAt: 17,
+                },
+                {
+                  environmentId: "environment-box",
+                  threadId: "thread-remote",
+                  requestId: "req-spoofed-first-observed",
+                  revision: 1,
+                  kind: "command",
+                  responseType: "live",
+                  firstObservedAt: "2000-01-01T00:00:00.000Z",
+                },
+              ],
+            },
+          },
+        });
+        const http = HttpClient.make((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(
+                request.url.includes("capabilities")
+                  ? JSON.stringify({ lifecycleVersion: 1, lifecycleOutcomes: 1 })
+                  : observationPayload,
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+            ),
+          ),
+        );
+        const link = {
+          environmentId: box.environmentId,
+          label: box.label,
+          urls: ["https://peer.example"],
+          access: "auto" as const,
+          linkedAt: DateTime.makeUnsafe(0),
+          expiresAt: DateTime.makeUnsafe(1),
+          lastReachedAt: null,
+          lastError: null,
+          launchIdentity: "fixture",
+        };
+        const context = yield* Layer.build(
+          PeerMcpClient.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(HttpClient.HttpClient, http),
+                layerHere,
+                Layer.mock(PeerLinks.PeerLinks)({
+                  get: () => Effect.succeedSome(link),
+                  resolve: () =>
+                    Effect.succeed({
+                      link,
+                      url: "https://peer.example",
+                      token: "fixture",
+                      capabilities: box.capabilities,
+                    }),
+                  recordOutcome: () => Effect.void,
+                }),
+              ),
+            ),
+          ),
+        );
+        const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+        const result = yield* client.taskLifecycle!(box.environmentId, "fixture", {
+          pair: {
+            parentEnvironmentId: EnvironmentId.make("environment-a"),
+            parentThreadId: ThreadId.make("thread-parent"),
+            taskId: NodeId.make("task-1"),
+            childEnvironmentId: box.environmentId,
+            childThreadId: ThreadId.make("thread-remote"),
+            childRunId: null,
+          },
+          operation: { type: "observe", after: 0, afterSnapshot: 0, wait: false },
+        });
+        expect(result.type).toBe("observation");
+        if (result.type !== "observation") return;
+        expect(result.observation.snapshot.requests.map((r) => r.requestId)).toEqual([
+          "req-numeric-first-observed",
+          "req-spoofed-first-observed",
+        ]);
+        expect(result.observation.snapshot.requests.map((r) => r.firstObservedAt)).toEqual([
+          undefined,
+          undefined,
+        ]);
+
+        const parentNow = "2026-09-04T12:05:00.000Z";
+        const merged = mergeRemoteSnapshotFirstObservedAt(
+          undefined,
+          result.observation.snapshot,
+          parentNow,
+        );
+        expect(merged.requests.map((r) => r.firstObservedAt)).toEqual([parentNow, parentNow]);
+      }),
+    ).pipe(Effect.provide(NodeCrypto.layer)),
 );
