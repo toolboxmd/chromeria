@@ -141,6 +141,9 @@ const makeHarness = Effect.fn("makeHarness")(function* (
 
   const run: DeviceHost.DeviceHostReady["run"] = (command, args) =>
     Effect.sync(() => {
+      if ((command === process.execPath || command === "node") && args[0] === "-e") {
+        return { code: 0, stdout: " V..... libx264 H.264", stderr: "" };
+      }
       if (command === "ps") {
         const lines = [...hostProcesses.entries()].map(
           ([pid, cmd]) => `${String(pid).padStart(5)} ${cmd}`,
@@ -553,22 +556,149 @@ describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
       ),
   );
 
+  it.effect("stops a delayed scrcpy mirror spawned after a cancelled cold screenshot", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const screenshotStarted = yield* Deferred.make<void>();
+        const threadA = ThreadId.make("thread-delayed-cold-startup");
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+          [threadA, idleShell(threadA)],
+        ]);
+        const { devices, reactor, hostProcesses } = yield* makeHarness(shells, {
+          initialHostProcesses: [],
+          initialDeviceProcesses: [],
+          onScreenshot: Deferred.succeed(screenshotStarted, undefined).pipe(
+            Effect.andThen(Effect.never),
+          ),
+        });
+
+        yield* reactor.start();
+        yield* devices.open(
+          {
+            threadId: threadA,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+
+        const shotFiber = yield* Effect.forkChild(
+          devices.screenshot({ hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL }),
+        );
+        yield* Deferred.await(screenshotStarted);
+        yield* devices.close({
+          threadId: threadA,
+          hostId: LOCAL_DEVICE_HOST_ID,
+          deviceId: TV_SERIAL,
+        });
+        yield* Fiber.interrupt(shotFiber);
+        yield* TestClock.adjust("1 millis");
+        expect(yield* devices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+
+        // Simulate serve-emu's uncancelled ensure() spawning adb after the immediate finalizer scan.
+        hostProcesses.set(
+          5952,
+          `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d`,
+        );
+        yield* TestClock.adjust("5 seconds");
+        expect(hostProcesses.has(5952)).toBe(false);
+        expect(yield* devices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
+      }),
+    ),
+  );
+
   it.effect(
-    "stops a delayed scrcpy mirror spawned after a cancelled cold screenshot or interrupted boot warm-up",
+    "stops a delayed scrcpy mirror spawned after a degraded boot succeeds and the run ends",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const screenshotStarted = yield* Deferred.make<void>();
-          const threadA = ThreadId.make("thread-delayed-cold-startup");
+          const threadA = ThreadId.make("thread-degraded-boot-success");
+          const avdId = DeviceId.make("Pixel_9_Pro");
+          const emuSerial = DeviceId.make("emulator-5554");
+          let booted = false;
+          const eventQueue = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
           const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
-            [threadA, idleShell(threadA)],
+            [threadA, McpToolAccessTestkit.liveThreadShell(threadA)],
           ]);
           const { devices, reactor, hostProcesses } = yield* makeHarness(shells, {
             initialHostProcesses: [],
             initialDeviceProcesses: [],
-            onScreenshot: Deferred.succeed(screenshotStarted, undefined).pipe(
-              Effect.andThen(Effect.never),
-            ),
+            events: Stream.fromQueue(eventQueue),
+            devicesList: () =>
+              booted
+                ? [
+                    {
+                      id: emuSerial,
+                      name: "Pixel 9 Pro",
+                      platform: "android",
+                      version: "Android 15",
+                      booted: true,
+                      physical: false,
+                    },
+                  ]
+                : [
+                    {
+                      id: avdId,
+                      name: "Pixel 9 Pro",
+                      platform: "android",
+                      version: "Android 15",
+                      booted: false,
+                      physical: false,
+                    },
+                  ],
+            onBoot: () =>
+              Effect.sync(() => {
+                // boot() returns even if warmAndroidStream timed out before scrcpy spawned.
+                booted = true;
+                return emuSerial;
+              }),
+          });
+
+          yield* reactor.start();
+          yield* devices.open(
+            {
+              threadId: threadA,
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: avdId,
+              platform: "android",
+            },
+            { openedByAgent: true },
+          );
+
+          shells.set(threadA, idleShell(threadA));
+          yield* Queue.offer(eventQueue, makeRunEndedEvent(threadA, "completed"));
+          yield* TestClock.adjust("1 millis");
+          expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
+          expect(yield* devices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
+
+          // Simulate warmAndroidStream's uncancelled ensure() spawning scrcpy after session retirement.
+          hostProcesses.set(
+            5953,
+            `adb -s ${emuSerial} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-3e4f5a6b.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=3e4f5a6b`,
+          );
+          yield* TestClock.adjust("5 seconds");
+          expect(hostProcesses.has(5953)).toBe(false);
+          expect(yield* devices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
+        }),
+      ),
+  );
+
+  it.effect(
+    "stops a delayed scrcpy mirror spawned after an unconfirmed device-selected viewer stream ends on run end",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const threadA = ThreadId.make("thread-unconfirmed-viewer-stream");
+          const streamConnected = yield* Deferred.make<void>();
+          const eventQueue = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+          const shells = new Map<ThreadId, OrchestrationV2ThreadShell | null>([
+            [threadA, McpToolAccessTestkit.liveThreadShell(threadA)],
+          ]);
+          const { devices, reactor, hostProcesses } = yield* makeHarness(shells, {
+            initialHostProcesses: [],
+            initialDeviceProcesses: [],
+            events: Stream.fromQueue(eventQueue),
           });
 
           yield* reactor.start();
@@ -582,26 +712,35 @@ describe("DeviceMirrorLifecycleReactor (Issue #1231)", () => {
             { openedByAgent: true },
           );
 
-          const shotFiber = yield* Effect.forkChild(
-            devices.screenshot({ hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL }),
+          // Viewer connects to /vendor/serve-emu/ws?device=TV_SERIAL, passes 101, and has not
+          // received a frame (confirmStartup not called) when the agent's run ends.
+          const streamFiber = yield* Effect.forkChild(
+            devices.trackAndroidMirrorStream!(
+              LOCAL_DEVICE_HOST_ID,
+              TV_SERIAL,
+              ({ sessionEnded, trackHandshake }) =>
+                Effect.gen(function* () {
+                  yield* trackHandshake(Deferred.succeed(streamConnected, undefined));
+                  yield* sessionEnded;
+                }),
+            ),
           );
-          yield* Deferred.await(screenshotStarted);
-          yield* devices.close({
-            threadId: threadA,
-            hostId: LOCAL_DEVICE_HOST_ID,
-            deviceId: TV_SERIAL,
-          });
-          yield* Fiber.interrupt(shotFiber);
+          yield* Deferred.await(streamConnected);
+
+          shells.set(threadA, idleShell(threadA));
+          yield* Queue.offer(eventQueue, makeRunEndedEvent(threadA, "completed"));
+          yield* Fiber.join(streamFiber);
           yield* TestClock.adjust("1 millis");
+          expect(yield* devices.sessionsForThread(threadA)).toEqual([]);
           expect(yield* devices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(true);
 
-          // Simulate serve-emu's uncancelled ensure() spawning adb after the immediate finalizer scan.
+          // Simulate serve-emu's uncancelled ensure() spawning scrcpy after viewer disconnect.
           hostProcesses.set(
-            5952,
-            `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d`,
+            5954,
+            `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-4f5a6b7c.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=4f5a6b7c`,
           );
           yield* TestClock.adjust("5 seconds");
-          expect(hostProcesses.has(5952)).toBe(false);
+          expect(hostProcesses.has(5954)).toBe(false);
           expect(yield* devices.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(false);
         }),
       ),

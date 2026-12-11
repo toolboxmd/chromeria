@@ -1,5 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
   DeviceHostId,
   DeviceId,
   EnvironmentId,
@@ -9,14 +12,20 @@ import {
   type DeviceSummary,
 } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeWS from "@effect/platform-node/NodeWS";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import { HttpRouter, HttpServer } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 import { McpSchema, McpServer } from "effect/ai";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -26,6 +35,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceHost from "./DeviceHost.ts";
+import * as DeviceHubProxy from "./DeviceHubProxy.ts";
 import * as DeviceService from "./DeviceService.ts";
 import {
   makeLocalMirrorRunner,
@@ -1292,6 +1302,233 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
             },
           ],
         });
+      }),
+  );
+
+  it.effect(
+    "defers idle retirement while an Android viewer stream handshake is in flight and stops its mirror once connected",
+    () =>
+      Effect.gen(function* () {
+        const settingsLayer = yield* makeSettingsLayer;
+        const streamHost = makeFakeAndroidHost({
+          hostProcesses: [],
+          deviceProcesses: [[TV_SERIAL, []]],
+        });
+        const streamService = yield* DeviceService.makeWithHosts(
+          new Map([[streamHost.host.id, streamHost.host]]),
+        ).pipe(Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)));
+        const streamThread = ThreadId.make("thread-panel-stream-race");
+        yield* streamService.open(
+          {
+            threadId: streamThread,
+            hostId: LOCAL_DEVICE_HOST_ID,
+            deviceId: TV_SERIAL,
+            platform: "android",
+          },
+          { openedByAgent: true },
+        );
+        const handshakeStarted = yield* Deferred.make<void>();
+        const releaseHandshake = yield* Deferred.make<void>();
+        const handshakeDone = yield* Deferred.make<void>();
+        const streamFiber = yield* Effect.forkChild(
+          streamService.trackAndroidMirrorStream!(
+            LOCAL_DEVICE_HOST_ID,
+            TV_SERIAL,
+            ({ sessionEnded, trackHandshake, confirmStartup }) =>
+              Effect.gen(function* () {
+                yield* trackHandshake(
+                  Deferred.succeed(handshakeStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseHandshake)),
+                    Effect.andThen(
+                      Effect.sync(() => {
+                        streamHost.mirrorState.hostProcesses.set(
+                          85,
+                          `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-85858585.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=85858585`,
+                        );
+                      }),
+                    ),
+                  ),
+                );
+                confirmStartup();
+                yield* Deferred.succeed(handshakeDone, undefined);
+                yield* sessionEnded;
+              }),
+          ),
+        );
+        yield* Deferred.await(handshakeStarted);
+        const deferredIdle = yield* streamService.closeIdleAgentSessions(
+          streamThread,
+          Effect.succeed(true),
+        );
+        expect(deferredIdle.closedSessions).toEqual([]);
+        expect(yield* streamService.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(
+          true,
+        );
+        yield* Deferred.succeed(releaseHandshake, undefined);
+        yield* Deferred.await(handshakeDone);
+        const retiredAfterHandshake = yield* streamService.closeIdleAgentSessions(
+          streamThread,
+          Effect.succeed(true),
+        );
+        yield* Fiber.join(streamFiber);
+        expect(retiredAfterHandshake.closedSessions).toHaveLength(1);
+        expect(streamHost.mirrorState.hostProcesses.has(85)).toBe(false);
+        expect(yield* streamService.hasPendingAndroidMirrorCleanup(LOCAL_DEVICE_HOST_ID)).toBe(
+          false,
+        );
+      }),
+  );
+
+  it.effect(
+    "DeviceHubProxy closes rawUpstream before trackAndroidMirrorStream releases and tracks confirmStartup accurately",
+    () =>
+      Effect.gen(function* () {
+        let sendInitialFrame = true;
+        const confirmedStates: boolean[] = [];
+        const hubConnected = Promise.withResolvers<void>();
+        let currentSessionEnded = yield* Deferred.make<void>();
+        let currentUpstreamClosed = Promise.withResolvers<void>();
+        let currentCleanupDone = yield* Deferred.make<void>();
+
+        const hub = yield* Effect.acquireRelease(
+          Effect.sync(() => new NodeWS.WebSocketServer({ host: "127.0.0.1", port: 0 })),
+          (server) =>
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  for (const client of server.clients) client.terminate();
+                  server.close(() => resolve());
+                }),
+            ),
+        );
+        if (!hub.address()) {
+          yield* Effect.promise(
+            () => new Promise<void>((resolve) => hub.once("listening", resolve)),
+          );
+        }
+        const address = hub.address();
+        if (typeof address !== "object" || !address) throw new Error("Missing hub port");
+        let secondConnected = Promise.withResolvers<void>();
+        let connectionCount = 0;
+        hub.on("connection", (socket) => {
+          connectionCount++;
+          const closed = currentUpstreamClosed;
+          socket.once("close", closed.resolve);
+          if (sendInitialFrame) {
+            socket.send(Uint8Array.of(0x01, 0x02));
+          }
+          if (connectionCount === 1) {
+            hubConnected.resolve();
+          } else {
+            secondConnected.resolve();
+          }
+        });
+
+        const services = yield* Layer.build(
+          HttpRouter.serve(DeviceHubProxy.layer, { disableListenLog: true }).pipe(
+            Layer.provideMerge(NodeHttpServer.layerTest),
+            Layer.provide(
+              Layer.mock(SessionStore.SessionStore, {
+                cookieName: "test",
+                legacyCookieName: undefined,
+                awaitInvalidation: () => Effect.never,
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
+                authenticateWebSocketUpgrade: () =>
+                  Effect.succeed({
+                    sessionId: AuthSessionId.make("test"),
+                    subject: "test",
+                    method: "bearer-access-token",
+                    scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                  }),
+              } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]),
+            ),
+            Layer.provide(
+              Layer.mock(DeviceService.DeviceService)({
+                currentReadiness: () =>
+                  Effect.succeed({
+                    hostId: LOCAL_DEVICE_HOST_ID,
+                    hub: { origin: `http://127.0.0.1:${address.port}` },
+                  } as DeviceService.DeviceReadiness),
+                trackAndroidMirrorStream: (_hostId, _deviceId, run) => {
+                  let confirmed = false;
+                  const ended = currentSessionEnded;
+                  const upstreamClosed = currentUpstreamClosed.promise;
+                  const cleanupDone = currentCleanupDone;
+                  return Effect.acquireUseRelease(
+                    Effect.void,
+                    () =>
+                      run({
+                        sessionEnded: Deferred.await(ended),
+                        trackHandshake: (effect) => effect,
+                        confirmStartup: () => {
+                          confirmed = true;
+                        },
+                      }),
+                    // Awaiting upstreamClosed INSIDE trackAndroidMirrorStream's release proves
+                    // rawUpstream is closed before release runs (outer-scope release would deadlock).
+                    () =>
+                      Effect.promise(() => upstreamClosed).pipe(
+                        Effect.andThen(
+                          Effect.sync(() => {
+                            confirmedStates.push(confirmed);
+                          }),
+                        ),
+                        Effect.andThen(Deferred.succeed(cleanupDone, undefined)),
+                      ),
+                  );
+                },
+              }),
+            ),
+          ),
+        );
+        const origin = HttpServer.formatAddress(
+          Context.get(services, HttpServer.HttpServer).address,
+        ).replace(/^http/, "ws");
+
+        // Subcase A: hub sends a frame after 101 -> confirmStartup called, and rawUpstream closes before cleanup.
+        const firstFrame = Promise.withResolvers<void>();
+        const client1 = yield* Effect.acquireRelease(
+          Effect.sync(
+            () =>
+              new WebSocket(
+                `${origin}/api/device-hub/vendor/serve-emu/ws?device=${encodeURIComponent(OTHER_SERIAL)}&wsTicket=test`,
+              ),
+          ),
+          (socket) => Effect.sync(() => socket.close()),
+        );
+        client1.addEventListener("message", () => firstFrame.resolve(), { once: true });
+        yield* Effect.promise(() => hubConnected.promise);
+        yield* Effect.promise(() => firstFrame.promise);
+        yield* Deferred.succeed(currentSessionEnded, undefined);
+        yield* Deferred.await(currentCleanupDone);
+        expect(confirmedStates).toEqual([true]);
+
+        // Subcase B: hub accepts 101 but router.ensure never sends a frame before sessionEnded ->
+        // confirmStartup stays false and rawUpstream still closes before cleanup.
+        sendInitialFrame = false;
+        currentSessionEnded = yield* Deferred.make<void>();
+        currentUpstreamClosed = Promise.withResolvers<void>();
+        currentCleanupDone = yield* Deferred.make<void>();
+        secondConnected = Promise.withResolvers<void>();
+        const client2Opened = Promise.withResolvers<void>();
+        const client2 = yield* Effect.acquireRelease(
+          Effect.sync(
+            () =>
+              new WebSocket(
+                `${origin}/api/device-hub/vendor/serve-emu/ws?device=${encodeURIComponent(OTHER_SERIAL)}&wsTicket=test`,
+              ),
+          ),
+          (socket) => Effect.sync(() => socket.close()),
+        );
+        client2.addEventListener("open", () => client2Opened.resolve(), { once: true });
+        yield* Effect.promise(() => secondConnected.promise);
+        yield* Effect.promise(() => client2Opened.promise);
+        yield* Deferred.succeed(currentSessionEnded, undefined);
+        yield* Deferred.await(currentCleanupDone);
+        expect(confirmedStates).toEqual([true, false]);
       }),
   );
 });

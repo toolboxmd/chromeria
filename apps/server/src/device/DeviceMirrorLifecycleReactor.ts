@@ -39,6 +39,8 @@ const QUIET_HOST_RETRY_DELAYS = [
   Duration.seconds(15),
   Duration.seconds(30),
   Duration.seconds(60),
+  Duration.seconds(60),
+  Duration.seconds(60),
 ] as const;
 
 export class DeviceMirrorLifecycleReactor extends Context.Service<

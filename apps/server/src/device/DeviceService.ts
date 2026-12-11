@@ -314,6 +314,18 @@ export class DeviceService extends Context.Service<
       hostId?: DeviceHostId,
     ) => Effect.Effect<ReadonlyArray<DeviceMirrorStopResult>>;
     readonly hasPendingAndroidMirrorCleanup: (hostId: DeviceHostId) => Effect.Effect<boolean>;
+    /** Tracks a proxied Android stream, tearing it down if its sessions retire and stopping any leftover mirror on exit. */
+    readonly trackAndroidMirrorStream?: <A, E, R>(
+      hostId: DeviceHostId,
+      deviceId: DeviceId,
+      run: (controls: {
+        readonly sessionEnded: Effect.Effect<void>;
+        readonly trackHandshake: <B, E2, R2>(
+          effect: Effect.Effect<B, E2, R2>,
+        ) => Effect.Effect<B, E2, R2>;
+        readonly confirmStartup: () => void;
+      }) => Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
     readonly shutdown: (input: DeviceShutdownInput) => Effect.Effect<void, DeviceError>;
     readonly detail: (input: DeviceDetailInput) => Effect.Effect<DeviceDetail, DeviceError>;
     readonly action: (input: DeviceActionInput) => Effect.Effect<DeviceDetail, DeviceError>;
@@ -473,7 +485,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const commandOwners = new Map<DeviceSession, { namespace: string; generation: string }>();
   const commandCaptures = new Map<string, { directory: string; outputPath: string }>();
   const agentOwnedSessions = new WeakSet<DeviceSession>();
-  const COLD_STARTUP_RECHECK_MS = 105_000;
+  // serve-emu allows up to 30s locate + 30s hash + 45s JAR prep + 35s forward retries + discovery.
+  const ANDROID_STARTUP_CONFIRM_WINDOW_MS = 180_000;
   const pendingMirrorCleanups = new Map<
     string,
     {
@@ -484,7 +497,76 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       readonly keepCheckingUntilMs?: number;
     }
   >();
-  const failedStartupUntil = new Map<string, number>();
+  interface AndroidMirrorActivityTracker {
+    inFlight: number;
+    completions: number;
+    cleanupRequested: boolean;
+    unconfirmedStartupUntilMs: number;
+  }
+  const androidMirrorActivity = new WeakMap<
+    DeviceHost.DeviceHost["Service"],
+    Map<DeviceId, AndroidMirrorActivityTracker>
+  >();
+  const getAndroidActivityTracker = (
+    host: DeviceHost.DeviceHost["Service"],
+    deviceId: DeviceId,
+  ): AndroidMirrorActivityTracker => {
+    let byDevice = androidMirrorActivity.get(host);
+    if (byDevice === undefined) {
+      byDevice = new Map();
+      androidMirrorActivity.set(host, byDevice);
+    }
+    let tracker = byDevice.get(deviceId);
+    if (tracker === undefined) {
+      tracker = {
+        inFlight: 0,
+        completions: 0,
+        cleanupRequested: false,
+        unconfirmedStartupUntilMs: 0,
+      };
+      byDevice.set(deviceId, tracker);
+    }
+    return tracker;
+  };
+  const pruneAndroidActivityTracker = (
+    host: DeviceHost.DeviceHost["Service"],
+    deviceId: DeviceId,
+    now: number,
+  ) => {
+    const byDevice = androidMirrorActivity.get(host);
+    if (byDevice === undefined) return;
+    const tracker = byDevice.get(deviceId);
+    if (
+      tracker !== undefined &&
+      tracker.inFlight === 0 &&
+      !tracker.cleanupRequested &&
+      tracker.unconfirmedStartupUntilMs <= now
+    ) {
+      byDevice.delete(deviceId);
+    }
+  };
+  const markUnconfirmedAndroidStartup = (
+    host: DeviceHost.DeviceHost["Service"],
+    deviceId: DeviceId,
+    untilMs: number,
+  ) => {
+    const tracker = getAndroidActivityTracker(host, deviceId);
+    tracker.unconfirmedStartupUntilMs = Math.max(tracker.unconfirmedStartupUntilMs, untilMs);
+  };
+  const clearUnconfirmedAndroidStartup = (
+    host: DeviceHost.DeviceHost["Service"],
+    deviceId: DeviceId,
+  ) => {
+    const byDevice = androidMirrorActivity.get(host);
+    if (byDevice === undefined) return;
+    const tracker = byDevice.get(deviceId);
+    if (tracker !== undefined) {
+      tracker.unconfirmedStartupUntilMs = 0;
+      if (tracker.inFlight === 0 && !tracker.cleanupRequested) {
+        byDevice.delete(deviceId);
+      }
+    }
+  };
   const inFlightAgentOpensByThread = new Map<ThreadId, number>();
   const trackAgentOpen = <A, E, R>(
     threadId: ThreadId,
@@ -1433,6 +1515,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                   yield* recheckAction;
                   yield* Effect.forEach(previous, retireCommandSession, { discard: true });
                   const request = yield* CurrentRequest;
+                  const bootStartupDeadline =
+                    bootStarted && trackBootWarmup
+                      ? (yield* Clock.currentTimeMillis) + ANDROID_STARTUP_CONFIRM_WINDOW_MS
+                      : 0;
                   yield* publish((current) => {
                     const replaced = current.sessions.find(
                       (existing) =>
@@ -1445,7 +1531,9 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                     const published = openedAs === undefined ? session : { ...session, openedAs };
                     const mirrorKey = `${published.hostId}\u0000${published.deviceId}`;
                     pendingMirrorCleanups.delete(mirrorKey);
-                    failedStartupUntil.delete(mirrorKey);
+                    if (bootStartupDeadline > 0) {
+                      markUnconfirmedAndroidStartup(host, published.deviceId, bootStartupDeadline);
+                    }
                     const keepsUserOwnership =
                       replaced !== undefined && !agentOwnedSessions.has(replaced);
                     if (openedByAgent && !keepsUserOwnership) {
@@ -1487,15 +1575,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                     }
                   }
                   if (targetId !== undefined) {
-                    const key = `${host.id}\u0000${targetId}`;
-                    const deadline = (yield* Clock.currentTimeMillis) + COLD_STARTUP_RECHECK_MS;
-                    failedStartupUntil.set(
-                      key,
-                      Math.max(failedStartupUntil.get(key) ?? 0, deadline),
-                    );
-                    yield* cleanupUnusedAndroidMirrorOnHost(host, host.id, targetId, {
-                      keepCheckingUntilMs: deadline,
-                    });
+                    const deadline =
+                      (yield* Clock.currentTimeMillis) + ANDROID_STARTUP_CONFIRM_WINDOW_MS;
+                    markUnconfirmedAndroidStartup(host, targetId, deadline);
+                    yield* cleanupUnusedAndroidMirrorOnHost(host, host.id, targetId);
                   }
                 }).pipe(Effect.ignore);
               }),
@@ -1550,32 +1633,59 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   ): Effect.fn.Return<{
     readonly result: DeviceMirrorStopResult | undefined;
     readonly verified: boolean;
+    readonly unconfirmedStartupUntilMs: number;
   }> {
     const host = hosts.get(hostId);
-    if (!host) return { result: undefined, verified: true };
+    if (!host) return { result: undefined, verified: true, unconfirmedStartupUntilMs: 0 };
     const ready = yield* host.current;
-    if (yield* isUpstreamHost(host, ready)) return { result: undefined, verified: true };
+    if (yield* isUpstreamHost(host, ready)) {
+      return { result: undefined, verified: true, unconfirmedStartupUntilMs: 0 };
+    }
     const run =
       ready?.run ??
       (hostId === LOCAL_DEVICE_HOST_ID && Option.isSome(commandRunner)
         ? makeLocalMirrorRunner(commandRunner.value, hostPlatform, hostEnvironment)
         : undefined);
-    if (!run) return { result: undefined, verified: false };
-    const stopped = yield* stopAndroidMirror(
-      run,
-      deviceId,
-      hostId === LOCAL_DEVICE_HOST_ID ? { hostPlatform } : undefined,
-    );
+    if (!run) return { result: undefined, verified: false, unconfirmedStartupUntilMs: 0 };
+    const tracker = getAndroidActivityTracker(host, deviceId);
+    const hadActivityBefore = tracker.inFlight > 0;
+    const completedBefore = tracker.completions;
+    if (tracker.inFlight > 0) tracker.cleanupRequested = true;
+    const runStop = () =>
+      stopAndroidMirror(
+        run,
+        deviceId,
+        hostId === LOCAL_DEVICE_HOST_ID ? { hostPlatform } : undefined,
+      );
+    let stopped = yield* runStop();
+    const stoppedHostPids = new Set<number>(stopped.hostPids);
+    const stoppedDevicePids = new Set<number>(stopped.devicePids);
+    const completedAfter = tracker.completions;
+    let activityInFlight = tracker.inFlight > 0;
+    // If an activity completed while stopAndroidMirror was inspecting, re-scan once so any
+    // lazily started scrcpy process is caught before close reports verified.
+    if (!activityInFlight && (hadActivityBefore || completedAfter !== completedBefore)) {
+      const rescanCompletedBefore = completedAfter;
+      const rescan = yield* runStop();
+      for (const pid of rescan.hostPids) stoppedHostPids.add(pid);
+      for (const pid of rescan.devicePids) stoppedDevicePids.add(pid);
+      stopped = rescan;
+      activityInFlight = tracker.inFlight > 0 || tracker.completions !== rescanCompletedBefore;
+    }
+    if (tracker.inFlight > 0) tracker.cleanupRequested = true;
+    const verified = stopped.verified && !activityInFlight;
     const result =
-      stopped.hostPids.length === 0 && stopped.devicePids.length === 0
+      stoppedHostPids.size === 0 && stoppedDevicePids.size === 0
         ? undefined
         : {
             hostId,
             deviceId,
-            hostPids: [...stopped.hostPids],
-            devicePids: [...stopped.devicePids],
+            hostPids: [...stoppedHostPids],
+            devicePids: [...stoppedDevicePids],
           };
-    return { result, verified: stopped.verified };
+    const unconfirmedStartupUntilMs = tracker.unconfirmedStartupUntilMs;
+    pruneAndroidActivityTracker(host, deviceId, yield* Clock.currentTimeMillis);
+    return { result, verified, unconfirmedStartupUntilMs };
   });
 
   const reconcileMirrorCleanup = (
@@ -1583,22 +1693,24 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     host: DeviceHost.DeviceHost["Service"],
     hostId: DeviceHostId,
     deviceId: DeviceId,
-    outcome: { readonly result: DeviceMirrorStopResult | undefined; readonly verified: boolean },
+    outcome: {
+      readonly result: DeviceMirrorStopResult | undefined;
+      readonly verified: boolean;
+      readonly unconfirmedStartupUntilMs: number;
+    },
     now: number,
-    options?: { readonly keepCheckingUntilMs?: number },
   ): boolean => {
     if (!outcome.verified) {
       pendingMirrorCleanups.set(key, { hostId, deviceId, host });
       return true;
     }
     if (outcome.result !== undefined) {
-      failedStartupUntil.delete(key);
+      clearUnconfirmedAndroidStartup(host, deviceId);
       pendingMirrorCleanups.delete(key);
       return false;
     }
     const keepUntil = Math.max(
-      options?.keepCheckingUntilMs ?? 0,
-      failedStartupUntil.get(key) ?? 0,
+      outcome.unconfirmedStartupUntilMs,
       pendingMirrorCleanups.get(key)?.keepCheckingUntilMs ?? 0,
     );
     if (keepUntil > now) {
@@ -1610,7 +1722,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       });
       return true;
     }
-    failedStartupUntil.delete(key);
+    clearUnconfirmedAndroidStartup(host, deviceId);
     pendingMirrorCleanups.delete(key);
     return false;
   };
@@ -1636,7 +1748,6 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       const host = hosts.get(candidate.hostId);
       if (!host) {
         pendingMirrorCleanups.delete(key);
-        failedStartupUntil.delete(key);
         continue;
       }
       const outcome = yield* stopMirrorForHostDevice(candidate.hostId, candidate.deviceId);
@@ -1651,7 +1762,6 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     host: DeviceHost.DeviceHost["Service"],
     hostId: DeviceHostId,
     deviceId: DeviceId,
-    options?: { readonly keepCheckingUntilMs?: number },
   ) =>
     lifecycleLock.withPermit(
       Effect.gen(function* () {
@@ -1662,17 +1772,131 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             (session) => session.hostId === hostId && session.deviceId === deviceId,
           )
         ) {
+          const hasDeferredForHost = [...pendingMirrorCleanups.values()].some(
+            (entry) =>
+              entry.hostId === hostId && entry.host === host && entry.deferredSession !== undefined,
+          );
+          if (hasDeferredForHost) {
+            yield* publish((current) => current);
+          }
           return;
         }
         const key = `${hostId}\u0000${deviceId}`;
         const outcome = yield* stopMirrorForHostDevice(hostId, deviceId);
         const now = yield* Clock.currentTimeMillis;
-        const queued = reconcileMirrorCleanup(key, host, hostId, deviceId, outcome, now, options);
+        const queued = reconcileMirrorCleanup(key, host, hostId, deviceId, outcome, now);
         if (queued) {
           yield* publish((current) => current);
         }
       }),
     );
+
+  const trackAndroidMirrorActivityForHost = <A, E, R>(
+    host: DeviceHost.DeviceHost["Service"],
+    hostId: DeviceHostId,
+    deviceId: DeviceId,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const tracker = getAndroidActivityTracker(host, deviceId);
+        tracker.inFlight++;
+        return tracker;
+      }),
+      () => effect,
+      (tracker, exit) =>
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          tracker.inFlight = Math.max(0, tracker.inFlight - 1);
+          tracker.completions++;
+          if (Exit.isFailure(exit)) {
+            tracker.unconfirmedStartupUntilMs = Math.max(
+              tracker.unconfirmedStartupUntilMs,
+              now + ANDROID_STARTUP_CONFIRM_WINDOW_MS,
+            );
+          }
+          if (tracker.inFlight > 0) return;
+          const requested = tracker.cleanupRequested;
+          tracker.cleanupRequested = false;
+          if (!requested) {
+            const { state } = yield* SynchronizedRef.get(stateRef);
+            const stillOpen = state.sessions.some(
+              (session) => session.hostId === hostId && session.deviceId === deviceId,
+            );
+            if (stillOpen) {
+              pruneAndroidActivityTracker(host, deviceId, now);
+              return;
+            }
+          }
+          yield* cleanupUnusedAndroidMirrorOnHost(host, hostId, deviceId);
+          pruneAndroidActivityTracker(host, deviceId, yield* Clock.currentTimeMillis);
+        }).pipe(Effect.ignore),
+    );
+
+  const trackAndroidMirrorStream: NonNullable<
+    DeviceService["Service"]["trackAndroidMirrorStream"]
+  > = Effect.fnUntraced(function* (hostId, deviceId, run) {
+    const host = hosts.get(hostId);
+    if (host === undefined) {
+      return yield* run({
+        sessionEnded: Effect.never,
+        trackHandshake: (effect) => effect,
+        confirmStartup: () => {},
+      });
+    }
+    const ready = yield* host.current;
+    if (yield* isUpstreamHost(host, ready)) {
+      return yield* run({
+        sessionEnded: Effect.never,
+        trackHandshake: (effect) => effect,
+        confirmStartup: () => {},
+      });
+    }
+    const matchesSession = (session: DeviceSession) =>
+      session.hostId === hostId && session.deviceId === deviceId;
+    const hadSessionAtStart = (yield* SynchronizedRef.get(stateRef)).state.sessions.some(
+      matchesSession,
+    );
+    const sessionEnded: Effect.Effect<void> = !hadSessionAtStart
+      ? Effect.never
+      : Effect.scoped(
+          Effect.gen(function* () {
+            const subscription = yield* PubSub.subscribe(statePubSub);
+            const checkGone = () =>
+              SynchronizedRef.get(stateRef).pipe(
+                Effect.map(({ state }) => !state.sessions.some(matchesSession)),
+              );
+            if (yield* checkGone()) return;
+            while (true) {
+              const next = yield* PubSub.take(subscription);
+              if (!next.sessions.some(matchesSession)) {
+                return;
+              }
+            }
+          }),
+        );
+    let startupConfirmed = false;
+    return yield* Effect.acquireUseRelease(
+      Effect.void,
+      () =>
+        run({
+          sessionEnded,
+          trackHandshake: (effect) =>
+            trackAndroidMirrorActivityForHost(host, hostId, deviceId, effect),
+          confirmStartup: () => {
+            startupConfirmed = true;
+          },
+        }),
+      () =>
+        Effect.gen(function* () {
+          if (!startupConfirmed) {
+            const deadline = (yield* Clock.currentTimeMillis) + ANDROID_STARTUP_CONFIRM_WINDOW_MS;
+            markUnconfirmedAndroidStartup(host, deviceId, deadline);
+          }
+          yield* cleanupUnusedAndroidMirrorOnHost(host, hostId, deviceId);
+        }).pipe(Effect.ignore),
+    );
+  });
 
   const retryPendingAndroidMirrors: DeviceService["Service"]["retryPendingAndroidMirrors"] =
     Effect.fn("DeviceService.retryPendingAndroidMirrors")(function* (hostId) {
@@ -1694,7 +1918,6 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             for (const [key, entry] of entries) {
               if (hosts.get(entry.hostId) !== entry.host) {
                 pendingMirrorCleanups.delete(key);
-                failedStartupUntil.delete(key);
                 continue;
               }
               if (
@@ -1883,7 +2106,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         for (const target of shutdownTargets) {
           yield* shutdownDevice(target.ready, target.session.deviceId, target.session.platform);
           pendingMirrorCleanups.delete(target.key);
-          failedStartupUntil.delete(target.key);
+          const targetHost = hosts.get(target.session.hostId);
+          if (targetHost) clearUnconfirmedAndroidStartup(targetHost, target.session.deviceId);
         }
         yield* publish((current) => ({
           ...current,
@@ -1960,6 +2184,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             {
               readonly result: DeviceMirrorStopResult | undefined;
               readonly verified: boolean;
+              readonly unconfirmedStartupUntilMs: number;
             }
           >();
           const retired: Array<DeviceSession> = [];
@@ -2060,7 +2285,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       yield* shutdownDevice(ready, input.deviceId, input.platform);
       const shutdownKey = `${host.id}\u0000${input.deviceId}`;
       pendingMirrorCleanups.delete(shutdownKey);
-      failedStartupUntil.delete(shutdownKey);
+      clearUnconfirmedAndroidStartup(host, input.deviceId);
       yield* refreshAfterShutdown(ready);
     },
     commandLock.withPermit,
@@ -2074,24 +2299,11 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         device.platform === "android" && !(yield* isUpstreamHost(host, ready));
       const bytes = yield* !trackAndroidMirror
         ? ready.devices.screenshot(device)
-        : ready.devices.screenshot(device).pipe(
-            Effect.onExit((exit) =>
-              Effect.gen(function* () {
-                const key = `${ready.hostId}\u0000${device.id}`;
-                let keepCheckingUntilMs: number | undefined;
-                if (Exit.isFailure(exit)) {
-                  const deadline = (yield* Clock.currentTimeMillis) + COLD_STARTUP_RECHECK_MS;
-                  failedStartupUntil.set(key, Math.max(failedStartupUntil.get(key) ?? 0, deadline));
-                  keepCheckingUntilMs = deadline;
-                }
-                yield* cleanupUnusedAndroidMirrorOnHost(
-                  host,
-                  ready.hostId,
-                  device.id,
-                  keepCheckingUntilMs === undefined ? undefined : { keepCheckingUntilMs },
-                );
-              }).pipe(Effect.ignore),
-            ),
+        : trackAndroidMirrorActivityForHost(
+            host,
+            ready.hostId,
+            device.id,
+            ready.devices.screenshot(device),
           );
       const png = extractPng(bytes);
       if (png === undefined) {
@@ -3160,6 +3372,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       closeIdleAgentSessions,
       retryPendingAndroidMirrors,
       hasPendingAndroidMirrorCleanup,
+      trackAndroidMirrorStream,
       shutdown,
       detail,
       action,
@@ -3197,10 +3410,6 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         if (!unchanged(entry.hostId) || hosts.get(entry.hostId) !== entry.host) {
           pendingMirrorCleanups.delete(key);
         }
-      }
-      for (const key of failedStartupUntil.keys()) {
-        const hostId = key.slice(0, key.indexOf("\u0000")) as DeviceHostId;
-        if (!unchanged(hostId)) failedStartupUntil.delete(key);
       }
       yield* Effect.forEach(
         [...commandOwners.keys()].filter((session) => !unchanged(session.hostId)),
