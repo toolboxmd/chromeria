@@ -19,7 +19,6 @@ import {
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
   DeviceHostUnavailableError,
-  DeviceId,
   DeviceOperationError,
   OrchestratorMcpFailure,
   AuthSessionId,
@@ -50,7 +49,6 @@ import * as Option from "effect/Option";
 import {
   HttpClient,
   HttpClientRequest,
-  HttpClientResponse,
   HttpMethod,
   HttpRouter,
   HttpServerRequest,
@@ -539,12 +537,6 @@ export const layerApi = HttpApiBuilder.group(
   }),
 );
 
-const decodeDeviceIdOption = Schema.decodeUnknownOption(DeviceId);
-const ServeEmuDevicesResponse = Schema.Struct({
-  ok: Schema.Boolean,
-  defaultSerial: Schema.NullOr(DeviceId),
-});
-
 const ALLOWED_PATHS: ReadonlyArray<RegExp> = [
   /^\/api\/devices$/,
   /^\/vendor\/serve-sim\/api$/,
@@ -814,72 +806,55 @@ const proxyWebSocket = Effect.fn("DeviceHubProxy.proxyWebSocket")(function* (
   recheck: Effect.Effect<void, ViewerAccessError> = Effect.void,
   invalidated: Effect.Effect<void, ViewerAccessError> = Effect.never,
   viewerInput?: ViewerInput,
-  trackHandshake?: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>,
-  onUpstreamChunk?: () => void,
 ) {
   yield* recheck;
   const incoming = NodeHttpServerRequest.toIncomingMessage(request);
   delete incoming.headers["sec-websocket-extensions"];
   const transport = incoming.socket;
   const client = yield* request.upgrade;
+  const rawUpstream = yield* Effect.acquireRelease(
+    Effect.sync(
+      () =>
+        new NodeWS.WebSocket(upstreamUrl, [...protocols], {
+          perMessageDeflate: false,
+          maxPayload: MAX_SOCKET_BUFFER_BYTES,
+          ...(Object.keys(headers).length > 0 ? { headers: { ...headers } } : {}),
+        }),
+    ),
+    (socket) => Effect.sync(() => socket.close()),
+  );
+  const upstream = yield* Socket.fromWebSocket(Effect.succeed(rawUpstream), {
+    openTimeout: "10 seconds",
+    highWaterMark: MAX_SOCKET_BUFFER_BYTES,
+  }).pipe(Effect.provide(upstreamWebSocketConstructor));
   yield* Effect.scoped(
     Effect.gen(function* () {
-      const rawUpstream = yield* Effect.acquireRelease(
-        Effect.sync(
-          () =>
-            new NodeWS.WebSocket(upstreamUrl, [...protocols], {
-              perMessageDeflate: false,
-              maxPayload: MAX_SOCKET_BUFFER_BYTES,
-              ...(Object.keys(headers).length > 0 ? { headers: { ...headers } } : {}),
-            }),
-        ),
-        (socket) => {
-          if (socket.readyState === NodeWS.WebSocket.CLOSED) return Effect.void;
-          if (socket.readyState === NodeWS.WebSocket.CONNECTING) {
-            return Effect.sync(() => {
-              const ignoreError = () => {};
-              socket.on("error", ignoreError);
-              socket.once("close", () => socket.off("error", ignoreError));
-              socket.terminate();
-            });
-          }
-          return Effect.callback<void>((resume) => {
-            const ignoreError = () => {};
-            const onClose = () => {
-              socket.off("error", ignoreError);
-              resume(Effect.void);
-            };
-            socket.on("error", ignoreError);
-            socket.once("close", onClose);
-            if (socket.readyState === NodeWS.WebSocket.OPEN) {
-              socket.close();
-            }
-            return Effect.sync(() => {
-              socket.off("close", onClose);
-              if (socket.readyState === NodeWS.WebSocket.CLOSED) {
-                socket.off("error", ignoreError);
-              } else {
-                socket.once("close", () => socket.off("error", ignoreError));
-                socket.terminate();
-              }
-            });
-          }).pipe(Effect.timeoutOption("500 millis"), Effect.asVoid);
-        },
-      );
-      const upstream = yield* Socket.fromWebSocket(Effect.succeed(rawUpstream), {
-        openTimeout: "10 seconds",
-        highWaterMark: MAX_SOCKET_BUFFER_BYTES,
-      }).pipe(Effect.provide(upstreamWebSocketConstructor));
-      return yield* Effect.raceFirst(
-        Effect.gen(function* () {
-          // Open the hub before admitting source input. A synchronous client may
-          // send its first frame as soon as its own upgrade completes.
-          const openUpstream = trackHandshake ? trackHandshake(upstream.reader) : upstream.reader;
-          const upstreamReader = yield* openUpstream;
-          const clientReader = yield* client.reader;
-          const writeToClient = yield* client.writer;
-          const flushClient = Effect.callback<void, Socket.SocketError>((resume) => {
-            transport.write(new Uint8Array(0), (cause) =>
+      // Open the hub before admitting source input. A synchronous client may
+      // send its first frame as soon as its own upgrade completes.
+      const upstreamReader = yield* upstream.reader;
+      const clientReader = yield* client.reader;
+      const writeToClient = yield* client.writer;
+      const flushClient = Effect.callback<void, Socket.SocketError>((resume) => {
+        transport.write(new Uint8Array(0), (cause) =>
+          resume(
+            cause
+              ? Effect.fail(
+                  new Socket.SocketError({ reason: new Socket.SocketWriteError({ cause }) }),
+                )
+              : Effect.void,
+          ),
+        );
+      });
+      // Socket.Writer.write queues synchronously. Wait for the actual Node write
+      // completion before pulling another frame; neither hop grows an extra queue.
+      const clientSink = {
+        write: (chunk: Uint8Array | string) =>
+          writeToClient.write(chunk).pipe(Effect.andThen(flushClient)),
+      };
+      const upstreamSink = {
+        write: (chunk: Uint8Array | string) =>
+          Effect.callback<void, Socket.SocketError>((resume) => {
+            rawUpstream.send(chunk, (cause) =>
               resume(
                 cause
                   ? Effect.fail(
@@ -888,50 +863,22 @@ const proxyWebSocket = Effect.fn("DeviceHubProxy.proxyWebSocket")(function* (
                   : Effect.void,
               ),
             );
-          });
-          // Socket.Writer.write queues synchronously. Wait for the actual Node write
-          // completion before pulling another frame; neither hop grows an extra queue.
-          const clientSink = {
-            write: (chunk: Uint8Array | string) =>
-              writeToClient.write(chunk).pipe(Effect.andThen(flushClient)),
-          };
-          const upstreamSink = {
-            write: (chunk: Uint8Array | string) =>
-              Effect.callback<void, Socket.SocketError>((resume) => {
-                rawUpstream.send(chunk, (cause) =>
-                  resume(
-                    cause
-                      ? Effect.fail(
-                          new Socket.SocketError({
-                            reason: new Socket.SocketWriteError({ cause }),
-                          }),
-                        )
-                      : Effect.void,
-                  ),
-                );
-              }),
-          };
-          // Whichever side closes first ends the other via scope teardown: a close
-          // fails the pull with a SocketError, which loses the race.
-          return yield* Effect.raceFirst(
-            pumpFrames(
-              upstreamReader,
-              clientSink,
-              recheck,
-              () => transport.writableLength,
-              undefined,
-              onUpstreamChunk,
-            ),
-            pumpFrames(
-              clientReader,
-              upstreamSink,
-              recheck,
-              () => rawUpstream.bufferedAmount,
-              viewerInput,
-            ),
-          );
-        }),
-        invalidated,
+          }),
+      };
+      // Whichever side closes first ends the other via scope teardown: a close
+      // fails the pull with a SocketError, which loses the race.
+      return yield* Effect.raceFirst(
+        Effect.raceFirst(
+          pumpFrames(upstreamReader, clientSink, recheck, () => transport.writableLength),
+          invalidated,
+        ),
+        pumpFrames(
+          clientReader,
+          upstreamSink,
+          recheck,
+          () => rawUpstream.bufferedAmount,
+          viewerInput,
+        ),
       );
     }),
   ).pipe(
@@ -951,12 +898,10 @@ const pumpFrames =
     recheck: Effect.Effect<void, ViewerAccessError>,
     bufferedBytes: () => number,
     viewerInput?: ViewerInput,
-    onChunk?: () => void,
   ) {
     const { pull } = source;
     while (true) {
       const chunks = yield* pull;
-      if (chunks.length > 0) onChunk?.();
       for (const chunk of chunks) {
         const bytes = typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
         if (bufferedBytes() + bytes + 14 > MAX_SOCKET_BUFFER_BYTES) return yield* Effect.interrupt;
@@ -1201,30 +1146,12 @@ const handler = Effect.gen(function* () {
   if (peerTicket !== undefined) upstreamSearch.set("viewerTicket", peerTicket);
   const search = upstreamSearch.size > 0 ? `?${upstreamSearch.toString()}` : "";
   const screenshotDevice = upstreamSearch.get("device");
-  const isServeEmuDeviceRoute =
-    peerTicket === undefined &&
-    hubPath.startsWith("/vendor/serve-emu/") &&
-    hubPath !== "/vendor/serve-emu/api/devices";
-  const parsedAndroidMirrorDevice =
-    isServeEmuDeviceRoute && screenshotDevice !== null
-      ? decodeDeviceIdOption(screenshotDevice)
-      : undefined;
-  if (parsedAndroidMirrorDevice !== undefined && Option.isNone(parsedAndroidMirrorDevice)) {
-    return HttpServerResponse.text("Invalid device selector", { status: 400 });
-  }
-  const androidMirrorDevice =
-    parsedAndroidMirrorDevice !== undefined && Option.isSome(parsedAndroidMirrorDevice)
-      ? parsedAndroidMirrorDevice.value
-      : undefined;
   if (
     peerTicket === undefined &&
     screenshotDevice &&
     ["/vendor/serve-sim/api/screenshot", "/vendor/serve-emu/api/screenshot"].includes(hubPath)
   ) {
-    const { png } = yield* devices.screenshot({
-      hostId: ready.hostId,
-      deviceId: androidMirrorDevice ?? screenshotDevice,
-    });
+    const { png } = yield* devices.screenshot({ hostId: ready.hostId, deviceId: screenshotDevice });
     return HttpServerResponse.uint8Array(png, {
       contentType: "image/png",
       headers: { "cache-control": "no-store, no-transform" },
@@ -1242,71 +1169,7 @@ const handler = Effect.gen(function* () {
   const upstreamHeaders =
     routed?.headers ??
     (ready.hub.token === undefined ? undefined : { authorization: `Bearer ${ready.hub.token}` });
-  const hasStreamTracker =
-    Object.hasOwn(devices, "trackAndroidMirrorStream") &&
-    typeof devices.trackAndroidMirrorStream === "function";
-  const hasActivityTracker =
-    Object.hasOwn(devices, "trackAndroidMirrorActivity") &&
-    typeof devices.trackAndroidMirrorActivity === "function";
-  // Upstream-routed cloud hosts (EAS/Simlock) own their own preview origin and auth; never
-  // query ready.hub.origin for serve-emu defaultSerial or track local scrcpy mirrors for them.
-  const trackLocalServeEmuMirror = isServeEmuDeviceRoute && ready.upstream === undefined;
   if (upgrade) {
-    if (trackLocalServeEmuMirror && hubPath === "/vendor/serve-emu/ws" && hasStreamTracker) {
-      let wsDevice = androidMirrorDevice;
-      let wsUpstreamUrl = upstreamUrl;
-      if (wsDevice === undefined) {
-        // Resolve serve-emu's default serial without starting capture and pin it onto the WS URL
-        // so retirement tracks the exact device this socket streams without disconnecting others.
-        const httpClientOpt = yield* Effect.serviceOption(HttpClient.HttpClient);
-        if (Option.isNone(httpClientOpt)) {
-          return HttpServerResponse.text("Device selector is required", { status: 400 });
-        }
-        const devicesReq = HttpClientRequest.get(
-          `${ready.hub.origin}/vendor/serve-emu/api/devices`,
-        ).pipe(upstreamHeaders ? HttpClientRequest.setHeaders(upstreamHeaders) : (req) => req);
-        const resolved = yield* HttpClient.withScope(httpClientOpt.value)
-          .execute(devicesReq)
-          .pipe(
-            Effect.flatMap((res) =>
-              res.status >= 200 && res.status < 300
-                ? HttpClientResponse.schemaBodyJson(ServeEmuDevicesResponse)(res).pipe(
-                    Effect.option,
-                  )
-                : Effect.succeedNone,
-            ),
-            Effect.timeoutOption("5 seconds"),
-            Effect.option,
-          );
-        const devicesPayload = Option.flatten(Option.flatten(resolved));
-        if (Option.isNone(devicesPayload)) {
-          return HttpServerResponse.text("Device selector is required", { status: 400 });
-        }
-        if (devicesPayload.value.defaultSerial === null) {
-          return HttpServerResponse.text("No booted Android device found", { status: 503 });
-        }
-        wsDevice = devicesPayload.value.defaultSerial;
-        const pinnedSearch = new URLSearchParams(upstreamSearch);
-        pinnedSearch.set("device", wsDevice);
-        wsUpstreamUrl = `${ready.hub.origin}${hubPath}?${pinnedSearch.toString()}`;
-      }
-      return yield* devices.trackAndroidMirrorStream!(
-        ready.hostId,
-        wsDevice,
-        ({ sessionEnded, trackHandshake, confirmStartup }) =>
-          proxyWebSocket(
-            request,
-            wsUpstreamUrl.replace(/^http/, "ws"),
-            routed?.protocols,
-            upstreamHeaders,
-            recheck,
-            Effect.raceFirst(invalidated, sessionEnded),
-            viewerInput,
-            trackHandshake,
-            confirmStartup,
-          ),
-      );
-    }
     return yield* proxyWebSocket(
       request,
       upstreamUrl.replace(/^http/, "ws"),
@@ -1315,13 +1178,6 @@ const handler = Effect.gen(function* () {
       recheck,
       invalidated,
       viewerInput,
-    );
-  }
-  if (trackLocalServeEmuMirror && hasActivityTracker) {
-    return yield* devices.trackAndroidMirrorActivity!(
-      ready.hostId,
-      androidMirrorDevice,
-      proxyHttp(request, upstreamUrl, upstreamHeaders, recheck, invalidated, viewerInput),
     );
   }
   return yield* proxyHttp(request, upstreamUrl, upstreamHeaders, recheck, invalidated, viewerInput);
