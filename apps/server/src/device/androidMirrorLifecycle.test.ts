@@ -59,10 +59,16 @@ const makeFakeAndroidHost = (initial: {
   readonly ignoreSigtermHostPids?: ReadonlySet<number>;
   readonly ignoreSigtermDevicePids?: ReadonlySet<number>;
   readonly hasUpstream?: boolean;
+  readonly onBoot?: (device: {
+    readonly id: DeviceId;
+    readonly name: string;
+  }) => Effect.Effect<string>;
   readonly onAttach?: Effect.Effect<void>;
   readonly onShutdown?: () => void;
+  readonly onScreenshot?: Effect.Effect<Uint8Array>;
   readonly devicesList?: () => ReadonlyArray<Omit<DeviceSummary, "hostId">>;
   readonly failProcessInspection?: () => boolean;
+  readonly failDeviceInspection?: () => boolean;
 }) => {
   const hostId = initial.id ?? LOCAL_DEVICE_HOST_ID;
   const hostKind = initial.kind ?? "local";
@@ -95,6 +101,9 @@ const makeFakeAndroidHost = (initial: {
         (command === "ps" || (command === "adb" && args[2] === "shell"))
       ) {
         return { code: 1, stdout: "", stderr: "transient inspection failure" };
+      }
+      if (initial.failDeviceInspection?.() === true && command === "adb" && args[2] === "shell") {
+        return { code: 124, stdout: "", stderr: "adb shell timed out" };
       }
       if (args[0] === "-e" && args[1]?.includes("SERVE_EMU_FFMPEG")) {
         return { code: 0, stdout: " V..... libx264", stderr: "" };
@@ -158,14 +167,14 @@ const makeFakeAndroidHost = (initial: {
         devices: initial.devicesList ? initial.devicesList() : [tv],
         detail: undefined,
       })),
-      boot: (device) => Effect.succeed(device.id),
+      boot: (device) => (initial.onBoot ? initial.onBoot(device) : Effect.succeed(device.id)),
       attach: () => initial.onAttach ?? Effect.void,
       shutdown: (device) =>
         Effect.sync(() => {
           mirrorState.shutdowns.push({ id: device.id, platform: device.platform });
           initial.onShutdown?.();
         }),
-      screenshot: () => Effect.succeed(new Uint8Array()),
+      screenshot: () => initial.onScreenshot ?? Effect.succeed(new Uint8Array()),
     },
     run,
     helpers: { serveSimAxSettings: null, serveSimCli: null },
@@ -278,7 +287,7 @@ describe("stopAndroidMirror", () => {
       yield* TestClock.adjust("250 millis");
       const summary = yield* Fiber.join(fiber);
 
-      expect(summary).toEqual({ hostPids: [6001], devicePids: [8001] });
+      expect(summary).toEqual({ hostPids: [6001], devicePids: [8001], verified: true });
       expect(mirrorState.hostProcesses.size).toBe(0);
       expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.size).toBe(0);
       expect(
@@ -325,7 +334,7 @@ describe("stopAndroidMirror", () => {
 
         const summary = yield* stopAndroidMirror(ready.run, TV_SERIAL);
 
-        expect(summary).toEqual({ hostPids: [], devicePids: [8101] });
+        expect(summary).toEqual({ hostPids: [], devicePids: [8101], verified: true });
         expect(mirrorState.hostProcesses.has(6050)).toBe(true);
         expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.has(8101)).toBe(false);
         expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.has(8102)).toBe(true);
@@ -374,7 +383,7 @@ describe("stopAndroidMirror", () => {
           });
 
         const summary = yield* stopAndroidMirror(run, TV_SERIAL);
-        expect(summary).toEqual({ hostPids: [], devicePids: [] });
+        expect(summary).toEqual({ hostPids: [], devicePids: [], verified: false });
       }),
   );
 
@@ -434,7 +443,7 @@ describe("stopAndroidMirror", () => {
           });
 
         const summary = yield* stopAndroidMirror(run, TV_SERIAL, { hostPlatform: "win32" });
-        expect(summary).toEqual({ hostPids: [4101], devicePids: [8201] });
+        expect(summary).toEqual({ hostPids: [4101], devicePids: [8201], verified: true });
         expect(winProcs.size).toBe(0);
         expect(deviceProcs.size).toBe(0);
         expect(commands.some((entry) => entry.command === "ps")).toBe(false);
@@ -1123,6 +1132,166 @@ describe("Android scrcpy mirror lifecycle (Issue #1231)", () => {
         expect(response.isError).toBe(true);
         expect(local.mirrorState.hostProcesses.has(5501)).toBe(true);
         expect(remote.mirrorState.hostProcesses.has(5502)).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "stops a mirror lazily started by an in-flight screenshot that finishes after close returns",
+    () =>
+      Effect.gen(function* () {
+        const screenshotStarted = yield* Deferred.make<void>();
+        const finishScreenshot = yield* Deferred.make<void>();
+        const minimalPng = new Uint8Array([
+          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+          0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+          0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ]);
+        const { host, mirrorState } = makeFakeAndroidHost({
+          onScreenshot: Deferred.succeed(screenshotStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(finishScreenshot)),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                mirrorState.hostProcesses.set(
+                  5950,
+                  `adb -s ${TV_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d`,
+                );
+              }),
+            ),
+            Effect.as(minimalPng),
+          ),
+        });
+
+        const settingsLayer = yield* makeSettingsLayer;
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]])).pipe(
+          Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)),
+        );
+        const threadId = ThreadId.make("thread-cold-screenshot");
+        yield* service.open(
+          { threadId, hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL, platform: "android" },
+          { openedByAgent: true },
+        );
+
+        const shotFiber = yield* Effect.forkChild(
+          service.screenshot({ hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL }),
+        );
+        yield* Deferred.await(screenshotStarted);
+
+        yield* service.close({ threadId, hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL });
+        yield* Deferred.succeed(finishScreenshot, undefined);
+        yield* Fiber.join(shotFiber);
+
+        expect(yield* service.sessionsForThread(threadId)).toEqual([]);
+        expect(mirrorState.hostProcesses.has(5950)).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "stops an Android mirror warmed during boot when open is interrupted before session publication",
+    () =>
+      Effect.gen(function* () {
+        const warmupStarted = yield* Deferred.make<void>();
+        const avdId = DeviceId.make("Pixel_9_Pro");
+        let booted = false;
+        const { host, mirrorState } = makeFakeAndroidHost({
+          devicesList: () => [
+            {
+              id: booted ? OTHER_SERIAL : avdId,
+              name: "Pixel 9 Pro",
+              platform: "android",
+              version: "Android 15",
+              booted,
+              physical: false,
+            },
+          ],
+          onBoot: () =>
+            Effect.sync(() => {
+              booted = true;
+              mirrorState.hostProcesses.set(
+                5951,
+                `adb -s ${OTHER_SERIAL} shell CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d`,
+              );
+            }).pipe(
+              Effect.andThen(Deferred.succeed(warmupStarted, undefined)),
+              Effect.andThen(Effect.never),
+            ),
+        });
+
+        const settingsLayer = yield* makeSettingsLayer;
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]])).pipe(
+          Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)),
+        );
+        const threadId = ThreadId.make("thread-interrupted-boot");
+        const openFiber = yield* Effect.forkChild(
+          service.open(
+            { threadId, hostId: LOCAL_DEVICE_HOST_ID, deviceId: avdId, platform: "android" },
+            { openedByAgent: true },
+          ),
+        );
+        yield* Deferred.await(warmupStarted);
+        yield* Fiber.interrupt(openFiber);
+
+        expect(yield* service.sessionsForThread(threadId)).toEqual([]);
+        expect(mirrorState.hostProcesses.has(5951)).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "retains an idle agent session when Wi-Fi adb inspection times out so a later retry stops the orphaned server",
+    () =>
+      Effect.gen(function* () {
+        let deviceTimedOut = true;
+        const { host, mirrorState } = makeFakeAndroidHost({
+          deviceProcesses: [
+            [
+              TV_SERIAL,
+              [
+                [
+                  9950,
+                  "CLASSPATH=/data/local/tmp/serve-emu-scrcpy-1d08dd3d.jar app_process / com.genymobile.scrcpy.Server 4.0 scid=1d08dd3d",
+                ],
+              ],
+            ],
+          ],
+          failDeviceInspection: () => deviceTimedOut,
+        });
+
+        const settingsLayer = yield* makeSettingsLayer;
+        const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]])).pipe(
+          Effect.provide(Layer.mergeAll(settingsLayer, NodeCrypto.layer)),
+        );
+        const threadId = ThreadId.make("thread-adb-timeout");
+        yield* service.open(
+          { threadId, hostId: LOCAL_DEVICE_HOST_ID, deviceId: TV_SERIAL, platform: "android" },
+          { openedByAgent: true },
+        );
+
+        const first = yield* service.closeIdleAgentSessions(threadId, Effect.succeed(true));
+        expect(first).toEqual({ closedSessions: [], stoppedMirrors: [] });
+        expect(yield* service.sessionsForThread(threadId)).toHaveLength(1);
+        expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.has(9950)).toBe(true);
+
+        deviceTimedOut = false;
+        const retried = yield* service.closeIdleAgentSessions(threadId, Effect.succeed(true));
+        expect(yield* service.sessionsForThread(threadId)).toEqual([]);
+        expect(mirrorState.deviceProcesses.get(TV_SERIAL)?.has(9950)).toBe(false);
+        expect(retried).toEqual({
+          closedSessions: [
+            {
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: TV_SERIAL,
+              platform: "android",
+              shutdown: false,
+            },
+          ],
+          stoppedMirrors: [
+            {
+              hostId: LOCAL_DEVICE_HOST_ID,
+              deviceId: TV_SERIAL,
+              hostPids: [],
+              devicePids: [9950],
+            },
+          ],
+        });
       }),
   );
 });

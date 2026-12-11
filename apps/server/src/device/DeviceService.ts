@@ -1324,109 +1324,154 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                 });
               }
             }
-            if (!device.booted && input.boot !== false) {
-              const booting = { ...device, threadId: input.threadId };
-              yield* publish((current) => ({
-                ...current,
-                bootingDevices: [
-                  ...(current.bootingDevices ?? []).filter(
-                    (entry) => entry.hostId !== booting.hostId || entry.id !== booting.id,
-                  ),
-                  booting,
-                ],
-              }));
-              yield* recheckAction;
-              const bootedId = yield* ready.devices.boot(device, context).pipe(
-                Effect.ensuring(
-                  publish((current) => ({
-                    ...current,
-                    bootingDevices: (current.bootingDevices ?? []).filter(
+            const trackBootWarmup =
+              !device.booted &&
+              input.boot !== false &&
+              device.platform === "android" &&
+              !(yield* isUpstreamHost(host, ready));
+            const originalDevice = device;
+            let warmedAndroidDeviceId: DeviceId | undefined;
+            let bootStarted = false;
+            let sessionPublished = false;
+            return yield* Effect.gen(function* () {
+              let targetDevice = originalDevice;
+              if (!targetDevice.booted && input.boot !== false) {
+                const booting = { ...targetDevice, threadId: input.threadId };
+                yield* publish((current) => ({
+                  ...current,
+                  bootingDevices: [
+                    ...(current.bootingDevices ?? []).filter(
                       (entry) => entry.hostId !== booting.hostId || entry.id !== booting.id,
                     ),
-                  })),
-                ),
-              );
-              state = yield* refresh(ready);
-              const bootedPlatform = device.platform;
-              const status = state.hostStatuses[host.id];
-              // Retained entries predate the boot, so only a complete listing confirms the booted device.
-              const refreshed = status?.incompletePlatforms?.includes(bootedPlatform)
-                ? undefined
-                : bootedPlatform === "android" && status?.androidDiscoveryIncomplete === true
-                  ? findDevice(state, host.id, bootedId)
-                  : (findDevice(state, host.id, bootedId) ?? findDevice(state, host.id, device.id));
-              if (!refreshed) {
-                return yield* missingAfterRefresh(state, host.id, bootedId, bootedPlatform);
-              }
-              device = refreshed;
-            } else if (device.booted) {
-              yield* recheckAction;
-              yield* ready.devices.attach(device);
-            }
-            if (hosts.get(host.id) !== host)
-              return yield* new DeviceHostUnavailableError({
-                hostId: host.id,
-                hostLabel: host.label,
-                reason: "Host configuration changed. Retry the operation.",
-              });
-            const openedAt = DateTime.formatIso(yield* DateTime.now);
-            const session: DeviceSession = {
-              threadId: input.threadId,
-              hostId: host.id,
-              deviceId: device.id,
-              ...(device.id === input.deviceId ? {} : { openedAs: input.deviceId }),
-              platform: device.platform,
-              openedAt,
-              toolSessionId: yield* random.uuidV4(),
-            };
-            yield* lifecycleLock.withPermit(
-              Effect.gen(function* () {
-                if (!(yield* readDeviceSettings).enabled)
-                  return yield* new DeviceHostUnavailableError({
-                    hostId: host.id,
-                    hostLabel: host.label,
-                    reason: "Device support was turned off while the device was opening.",
-                  });
-                const previous = (yield* SynchronizedRef.get(stateRef)).state.sessions.filter(
-                  (existing) =>
-                    existing.threadId === session.threadId &&
-                    existing.hostId === session.hostId &&
-                    existing.deviceId === session.deviceId,
-                );
+                    booting,
+                  ],
+                }));
                 yield* recheckAction;
-                yield* Effect.forEach(previous, retireCommandSession, { discard: true });
-                const request = yield* CurrentRequest;
-                yield* publish((current) => {
-                  const replaced = current.sessions.find(
+                if (trackBootWarmup) {
+                  bootStarted = true;
+                  if (originalDevice.physical || /^emulator-\d+$/.test(originalDevice.id)) {
+                    warmedAndroidDeviceId = originalDevice.id;
+                  }
+                }
+                const bootedId = yield* ready.devices.boot(targetDevice, context).pipe(
+                  Effect.ensuring(
+                    publish((current) => ({
+                      ...current,
+                      bootingDevices: (current.bootingDevices ?? []).filter(
+                        (entry) => entry.hostId !== booting.hostId || entry.id !== booting.id,
+                      ),
+                    })),
+                  ),
+                );
+                if (trackBootWarmup) warmedAndroidDeviceId = DeviceId.make(bootedId);
+                state = yield* refresh(ready);
+                const bootedPlatform = targetDevice.platform;
+                const status = state.hostStatuses[host.id];
+                // Retained entries predate the boot, so only a complete listing confirms the booted device.
+                const refreshed = status?.incompletePlatforms?.includes(bootedPlatform)
+                  ? undefined
+                  : bootedPlatform === "android" && status?.androidDiscoveryIncomplete === true
+                    ? findDevice(state, host.id, bootedId)
+                    : (findDevice(state, host.id, bootedId) ??
+                      findDevice(state, host.id, targetDevice.id));
+                if (!refreshed) {
+                  return yield* missingAfterRefresh(state, host.id, bootedId, bootedPlatform);
+                }
+                targetDevice = refreshed;
+                if (trackBootWarmup) warmedAndroidDeviceId = targetDevice.id;
+              } else if (targetDevice.booted) {
+                yield* recheckAction;
+                yield* ready.devices.attach(targetDevice);
+              }
+              if (hosts.get(host.id) !== host)
+                return yield* new DeviceHostUnavailableError({
+                  hostId: host.id,
+                  hostLabel: host.label,
+                  reason: "Host configuration changed. Retry the operation.",
+                });
+              const openedAt = DateTime.formatIso(yield* DateTime.now);
+              const session: DeviceSession = {
+                threadId: input.threadId,
+                hostId: host.id,
+                deviceId: targetDevice.id,
+                ...(targetDevice.id === input.deviceId ? {} : { openedAs: input.deviceId }),
+                platform: targetDevice.platform,
+                openedAt,
+                toolSessionId: yield* random.uuidV4(),
+              };
+              yield* lifecycleLock.withPermit(
+                Effect.gen(function* () {
+                  if (!(yield* readDeviceSettings).enabled)
+                    return yield* new DeviceHostUnavailableError({
+                      hostId: host.id,
+                      hostLabel: host.label,
+                      reason: "Device support was turned off while the device was opening.",
+                    });
+                  const previous = (yield* SynchronizedRef.get(stateRef)).state.sessions.filter(
                     (existing) =>
                       existing.threadId === session.threadId &&
                       existing.hostId === session.hostId &&
                       existing.deviceId === session.deviceId,
                   );
-                  // Reopening by the booted id keeps the id the device was first opened as.
-                  const openedAs = session.openedAs ?? replaced?.openedAs;
-                  const published = openedAs === undefined ? session : { ...session, openedAs };
-                  const keepsUserOwnership =
-                    replaced !== undefined && !agentOwnedSessions.has(replaced);
-                  if (openedByAgent && !keepsUserOwnership) {
-                    agentOwnedSessions.add(published);
+                  yield* recheckAction;
+                  yield* Effect.forEach(previous, retireCommandSession, { discard: true });
+                  const request = yield* CurrentRequest;
+                  yield* publish((current) => {
+                    const replaced = current.sessions.find(
+                      (existing) =>
+                        existing.threadId === session.threadId &&
+                        existing.hostId === session.hostId &&
+                        existing.deviceId === session.deviceId,
+                    );
+                    // Reopening by the booted id keeps the id the device was first opened as.
+                    const openedAs = session.openedAs ?? replaced?.openedAs;
+                    const published = openedAs === undefined ? session : { ...session, openedAs };
+                    const keepsUserOwnership =
+                      replaced !== undefined && !agentOwnedSessions.has(replaced);
+                    if (openedByAgent && !keepsUserOwnership) {
+                      agentOwnedSessions.add(published);
+                    }
+                    if (Option.isSome(caller) && request !== undefined)
+                      commandOwners.set(published, {
+                        namespace: requestNamespace(caller.value),
+                        generation: request.generation,
+                      });
+                    return {
+                      ...current,
+                      sessions: [
+                        ...current.sessions.filter((existing) => existing !== replaced),
+                        published,
+                      ],
+                    };
+                  });
+                  sessionPublished = true;
+                }),
+              );
+              return session;
+            }).pipe(
+              Effect.onExit((exit) => {
+                if (!Exit.isFailure(exit) || !bootStarted || sessionPublished) return Effect.void;
+                return Effect.gen(function* () {
+                  let targetId = warmedAndroidDeviceId;
+                  if (targetId === undefined && hosts.get(host.id) === host) {
+                    const listed = yield* ready.devices.list.pipe(Effect.option);
+                    if (Option.isSome(listed)) {
+                      const matches = listed.value.devices.filter(
+                        (candidate) =>
+                          candidate.platform === "android" &&
+                          !candidate.physical &&
+                          candidate.booted &&
+                          candidate.name === originalDevice.name,
+                      );
+                      if (matches.length === 1) targetId = matches[0]!.id;
+                    }
                   }
-                  if (Option.isSome(caller) && request !== undefined)
-                    commandOwners.set(published, {
-                      namespace: requestNamespace(caller.value),
-                      generation: request.generation,
-                    });
-                  return {
-                    ...current,
-                    sessions: [
-                      ...current.sessions.filter((existing) => existing !== replaced),
-                      published,
-                    ],
-                  };
-                });
+                  if (targetId !== undefined) {
+                    yield* cleanupUnusedAndroidMirrorOnHost(host, host.id, targetId);
+                  }
+                }).pipe(Effect.ignore);
               }),
             );
-            return session;
           }),
         ),
       );
@@ -1474,29 +1519,35 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const stopMirrorForHostDevice = Effect.fn("DeviceService.stopMirrorForHostDevice")(function* (
     hostId: DeviceHostId,
     deviceId: DeviceId,
-  ): Effect.fn.Return<DeviceMirrorStopResult | undefined> {
+  ): Effect.fn.Return<{
+    readonly result: DeviceMirrorStopResult | undefined;
+    readonly verified: boolean;
+  }> {
     const host = hosts.get(hostId);
-    if (!host) return undefined;
+    if (!host) return { result: undefined, verified: true };
     const ready = yield* host.current;
-    if (yield* isUpstreamHost(host, ready)) return undefined;
+    if (yield* isUpstreamHost(host, ready)) return { result: undefined, verified: true };
     const run =
       ready?.run ??
       (hostId === LOCAL_DEVICE_HOST_ID && Option.isSome(commandRunner)
         ? makeLocalMirrorRunner(commandRunner.value, hostPlatform, hostEnvironment)
         : undefined);
-    if (!run) return undefined;
+    if (!run) return { result: undefined, verified: false };
     const stopped = yield* stopAndroidMirror(
       run,
       deviceId,
       hostId === LOCAL_DEVICE_HOST_ID ? { hostPlatform } : undefined,
     );
-    if (stopped.hostPids.length === 0 && stopped.devicePids.length === 0) return undefined;
-    return {
-      hostId,
-      deviceId,
-      hostPids: [...stopped.hostPids],
-      devicePids: [...stopped.devicePids],
-    };
+    const result =
+      stopped.hostPids.length === 0 && stopped.devicePids.length === 0
+        ? undefined
+        : {
+            hostId,
+            deviceId,
+            hostPids: [...stopped.hostPids],
+            devicePids: [...stopped.devicePids],
+          };
+    return { result, verified: stopped.verified };
   });
 
   const stopUnusedAndroidMirrors = Effect.fn("DeviceService.stopUnusedAndroidMirrors")(function* (
@@ -1517,11 +1568,31 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       ) {
         continue;
       }
-      const stopped = yield* stopMirrorForHostDevice(candidate.hostId, candidate.deviceId);
-      if (stopped !== undefined) results.push(stopped);
+      const { result } = yield* stopMirrorForHostDevice(candidate.hostId, candidate.deviceId);
+      if (result !== undefined) results.push(result);
     }
     return results;
   });
+
+  const cleanupUnusedAndroidMirrorOnHost = (
+    host: DeviceHost.DeviceHost["Service"],
+    hostId: DeviceHostId,
+    deviceId: DeviceId,
+  ) =>
+    lifecycleLock.withPermit(
+      Effect.gen(function* () {
+        if (hosts.get(hostId) !== host) return;
+        const { state } = yield* SynchronizedRef.get(stateRef);
+        if (
+          state.sessions.some(
+            (session) => session.hostId === hostId && session.deviceId === deviceId,
+          )
+        ) {
+          return;
+        }
+        yield* stopUnusedAndroidMirrors([{ hostId, deviceId }], state.sessions);
+      }),
+    );
 
   const close: DeviceService["Service"]["close"] = Effect.fn("DeviceService.close")(function* (
     input,
@@ -1726,7 +1797,18 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           if (!(yield* isIdle)) {
             return { closedSessions: [], stoppedMirrors: [] };
           }
+          const remainingOtherSessions = state.sessions.filter(
+            (session) => !candidates.includes(session),
+          );
+          const mirrorOutcomes = new Map<
+            string,
+            {
+              readonly result: DeviceMirrorStopResult | undefined;
+              readonly verified: boolean;
+            }
+          >();
           const retired: Array<DeviceSession> = [];
+          const stoppedMirrors: Array<DeviceMirrorStopResult> = [];
           for (const session of candidates) {
             const host = hosts.get(session.hostId);
             if (!host) {
@@ -1737,6 +1819,26 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             // Never automatically detach billed cloud/pool leases without an explicit shutdown.
             if (yield* isUpstreamHost(host, ready)) continue;
             if (!ready && (yield* host.summary).kind === "ssh") continue;
+            const heldByAnotherSession = remainingOtherSessions.some(
+              (other) => other.hostId === session.hostId && other.deviceId === session.deviceId,
+            );
+            if (!heldByAnotherSession) {
+              const key = `${session.hostId}\u0000${session.deviceId}`;
+              let outcome = mirrorOutcomes.get(key);
+              if (outcome === undefined) {
+                outcome = yield* stopMirrorForHostDevice(session.hostId, session.deviceId);
+                mirrorOutcomes.set(key, outcome);
+                if (outcome.result !== undefined) stoppedMirrors.push(outcome.result);
+              }
+              if (!outcome.verified) {
+                // Keep the session so a later idle/device-state pass retries once adb recovers.
+                yield* Effect.logWarning(
+                  "Deferring retirement of idle agent session after unverified mirror cleanup",
+                  { threadId, hostId: session.hostId, deviceId: session.deviceId },
+                );
+                continue;
+              }
+            }
             if (ready?.releaseAgentSession) {
               const name = yield* agentDeviceSession(
                 session.threadId,
@@ -1760,16 +1862,12 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             retired.push(session);
           }
           if (retired.length === 0) {
-            return { closedSessions: [], stoppedMirrors: [] };
+            return { closedSessions: [], stoppedMirrors };
           }
-          const next = yield* publish((current) => ({
+          yield* publish((current) => ({
             ...current,
             sessions: current.sessions.filter((session) => !retired.includes(session)),
           }));
-          const stoppedMirrors = yield* stopUnusedAndroidMirrors(
-            retired.map((session) => ({ hostId: session.hostId, deviceId: session.deviceId })),
-            next.sessions,
-          );
           return {
             closedSessions: retired.map((session) => ({
               hostId: session.hostId,
@@ -1804,9 +1902,19 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
 
   const screenshot: DeviceService["Service"]["screenshot"] = Effect.fn("DeviceService.screenshot")(
     function* (input) {
-      const { ready, device } = yield* resolveDevice(input.hostId, input.deviceId);
+      const { host, ready, device } = yield* resolveDevice(input.hostId, input.deviceId);
       yield* recheckAction;
-      const bytes = yield* ready.devices.screenshot(device);
+      const trackAndroidMirror =
+        device.platform === "android" && !(yield* isUpstreamHost(host, ready));
+      const bytes = yield* !trackAndroidMirror
+        ? ready.devices.screenshot(device)
+        : ready.devices
+            .screenshot(device)
+            .pipe(
+              Effect.ensuring(
+                cleanupUnusedAndroidMirrorOnHost(host, ready.hostId, device.id).pipe(Effect.ignore),
+              ),
+            );
       const png = extractPng(bytes);
       if (png === undefined) {
         return yield* new DeviceOperationError({

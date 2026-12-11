@@ -29,6 +29,7 @@ export interface ScrcpyProcessInfo {
 export interface AndroidMirrorStopSummary {
   readonly hostPids: ReadonlyArray<number>;
   readonly devicePids: ReadonlyArray<number>;
+  readonly verified: boolean;
 }
 
 type ProcessListResult =
@@ -222,26 +223,33 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
   }
 
   if (initialHostProcesses.length === 0 && initialDeviceProcesses.length === 0) {
-    return { hostPids: [], devicePids: [] };
+    return { hostPids: [], devicePids: [], verified: initialHost.ok && initialDevice.ok };
   }
 
   const initialHostPids = [...new Set(initialHostProcesses.map((proc) => proc.pid))];
   const unconfirmedHostPids = new Set(initialHostPids);
+  let hostVerified = initialHost.ok;
 
   if (initialHostPids.length > 0) {
     yield* signalHostPids(initialHostPids, false);
     const afterTerm = yield* listHost();
-    if (afterTerm.ok) {
+    if (!afterTerm.ok) {
+      hostVerified = false;
+    } else {
       confirmGone(unconfirmedHostPids, afterTerm.processes);
       if (unconfirmedHostPids.size > 0) {
         yield* Effect.sleep(TERM_GRACE_PERIOD);
         const afterGrace = yield* listHost();
-        if (afterGrace.ok) {
+        if (!afterGrace.ok) {
+          hostVerified = false;
+        } else {
           confirmGone(unconfirmedHostPids, afterGrace.processes);
           if (unconfirmedHostPids.size > 0) {
             yield* signalHostPids([...unconfirmedHostPids], true);
             const afterKill = yield* listHost();
-            if (afterKill.ok) {
+            if (!afterKill.ok) {
+              hostVerified = false;
+            } else {
               confirmGone(unconfirmedHostPids, afterKill.processes);
             }
           }
@@ -252,12 +260,16 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
 
   const observedDevicePids = new Set(initialDeviceProcesses.map((proc) => proc.pid));
   const unconfirmedDevicePids = new Set(observedDevicePids);
+  let deviceVerified = initialDevice.ok;
 
   // Re-check the device after host termination: adbd often tears down app_process on its own,
   // while orphaned or Wi-Fi adb sessions can leave com.genymobile.scrcpy.Server running.
   const deviceAfterHost = initialHostPids.length > 0 ? yield* listDevice() : initialDevice;
   let remainingDeviceProcesses: ReadonlyArray<ScrcpyProcessInfo> = [];
-  if (deviceAfterHost.ok) {
+  if (!deviceAfterHost.ok) {
+    deviceVerified = false;
+  } else {
+    deviceVerified = true;
     for (const proc of deviceAfterHost.processes) {
       if (!observedDevicePids.has(proc.pid)) {
         observedDevicePids.add(proc.pid);
@@ -275,13 +287,17 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
       timeoutMs: COMMAND_TIMEOUT_MS,
     });
     const afterTerm = yield* listDevice();
-    if (afterTerm.ok) {
+    if (!afterTerm.ok) {
+      deviceVerified = false;
+    } else {
       confirmGone(unconfirmedDevicePids, afterTerm.processes);
       let stillAlive = targetDevicePids.filter((pid) => unconfirmedDevicePids.has(pid));
       if (stillAlive.length > 0) {
         yield* Effect.sleep(TERM_GRACE_PERIOD);
         const afterGrace = yield* listDevice();
-        if (afterGrace.ok) {
+        if (!afterGrace.ok) {
+          deviceVerified = false;
+        } else {
           confirmGone(unconfirmedDevicePids, afterGrace.processes);
           stillAlive = targetDevicePids.filter((pid) => unconfirmedDevicePids.has(pid));
           if (stillAlive.length > 0) {
@@ -289,7 +305,9 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
               timeoutMs: COMMAND_TIMEOUT_MS,
             });
             const afterKill = yield* listDevice();
-            if (afterKill.ok) {
+            if (!afterKill.ok) {
+              deviceVerified = false;
+            } else {
               confirmGone(unconfirmedDevicePids, afterKill.processes);
             }
           }
@@ -318,7 +336,13 @@ export const stopAndroidMirror = Effect.fn("androidMirrorLifecycle.stopAndroidMi
     });
   }
 
-  return { hostPids, devicePids };
+  const verified =
+    hostVerified &&
+    deviceVerified &&
+    unconfirmedHostPids.size === 0 &&
+    unconfirmedDevicePids.size === 0;
+
+  return { hostPids, devicePids, verified };
 });
 
 /** Runs mirror cleanup commands locally when the local device hub has not started yet. */
