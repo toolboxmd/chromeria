@@ -7,7 +7,9 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -63,8 +65,13 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
     readonly beforeInitialize?: Effect.Effect<void>;
     readonly forwardCallback?: Effect.Effect<void, ProviderSetupError>;
     readonly codeLogin?: boolean;
+    readonly profileDirectory?: string;
   } = {},
 ) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const profileDirectory =
+    options.profileDirectory ?? path.join(yield* fs.makeTempDirectoryScoped(), "profile");
   const loginCodes: string[] = [];
   const loginCode = yield* Deferred.make<void>();
   const authenticated = yield* Deferred.make<void, AcpErrors.AcpError>();
@@ -79,6 +86,7 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
   let catalog = ["previous-account-model"];
   const auth = yield* makeAntigravityAuth({
     instanceId,
+    profileDirectory,
     makeRuntime: (input) =>
       Effect.gen(function* () {
         receiveAuthorizationUrl = input.onAuthorizationUrl;
@@ -399,7 +407,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
 
   it.effect("sign-out closes admission and every process before fresh native logout", () =>
     Effect.gen(function* () {
-      const harness = yield* makeHarness();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = path.join(yield* fs.makeTempDirectoryScoped(), "instance");
+      const helperAcp = path.join(`${profileDirectory}-helper`, "antigravity-acp");
+      yield* fs.makeDirectory(helperAcp, { recursive: true });
+      const helperToken = path.join(helperAcp, "acp_token.json");
+      yield* fs.writeFileString(helperToken, "Windows copy fixture");
+      const stagingDirectory = path.join(helperAcp, "t3-auth-fixture");
+      yield* fs.makeDirectory(stagingDirectory);
+      const stagedToken = path.join(stagingDirectory, "antigravity-oauth-token");
+      yield* fs.writeFileString(stagedToken, "interrupted Windows copy fixture");
+      const harness = yield* makeHarness({ profileDirectory });
       const processScope = yield* Scope.make();
       yield* Effect.addFinalizer(() => Scope.close(processScope, Exit.void));
       const stop = Effect.gen(function* () {
@@ -419,6 +438,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
       });
       const result = yield* harness.auth.controller.logout(stopSessions);
       assert.equal(result.phase, "idle");
+      assert.isFalse(yield* fs.exists(helperToken));
+      assert.isFalse(yield* fs.exists(stagedToken));
       assert.deepEqual(harness.events, [
         "sessions-stop",
         "chat-close",
