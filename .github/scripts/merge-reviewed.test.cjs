@@ -74,6 +74,23 @@ test("a fresh successful run replaces only a finished failure of the same workfl
   assert.ok(gateBlock(pr, [failed, ...runs], [{ ...green, conclusion: "failure" }], [review]));
 });
 
+test("a newer successful check replaces an older failed check of the same name", () => {
+  const failed = {
+    name: "Fork Stack Model",
+    started_at: "2026-12-11T20:31:36Z",
+    ...green,
+    conclusion: "failure",
+  };
+  const passed = { name: failed.name, started_at: "2026-12-11T20:33:26Z", ...green };
+  assert.equal(gateBlock(pr, runs, [failed, passed], [review]), undefined);
+  assert.equal(gateBlock(pr, runs, [passed, failed], [review]), undefined);
+  assert.ok(
+    gateBlock(pr, runs, [{ ...failed, started_at: "2026-12-11T20:34:26Z" }, passed], [review]),
+  );
+  assert.ok(gateBlock(pr, runs, [failed, { ...passed, name: "other" }], [review]));
+  assert.ok(gateBlock(pr, runs, [failed, { ...passed, status: "in_progress" }], [review]));
+});
+
 for (const [name, payload] of Object.entries({
   schedule: {},
   status: { sha },
