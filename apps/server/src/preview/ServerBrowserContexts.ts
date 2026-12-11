@@ -56,12 +56,45 @@ export const agentColorScheme = (localHour: number) =>
 
 const BADGE_STUB = `if (typeof WorkerNavigator === "function") for (const name of ["setAppBadge", "clearAppBadge"]) WorkerNavigator.prototype[name] = () => Promise.resolve();`;
 
-// No viewing client can answer a server tab's native authenticator prompt. Blocking all
-// RP IDs via Chromium's FIDO filter rejects WebAuthn with NotAllowedError before
-// authenticator selection, keeping UVPAA false and all page-visible JS APIs native.
-const WEBAUTHN_BLOCK_FLAG = `--enable-features=WebAuthenticationFilter:json/${encodeURIComponent(
+// Block all WebAuthn RP IDs in Chromium's FIDO filter so requests reject with NotAllowedError
+// while page-visible JS APIs stay native; disabling WebAuthenticationUseNativeWinApi on Windows
+// prevents Windows Hello from advertising UVPAA true.
+const WEBAUTHN_BLOCK_FEATURE = `WebAuthenticationFilter:json/${encodeURIComponent(
   JSON.stringify({ filters: [{ rp_id: "*", action: "block" }] }),
 )}`;
+const WIN_WEBAUTHN_FEATURE = "WebAuthenticationUseNativeWinApi";
+
+// Playwright appends options.args without merging feature flags, and Chromium keeps only the last
+// switch value; append to Playwright's defaults so flags like CDPScreenshotNewSurface stay active.
+const mergePlaywrightFeatureFlags = (
+  chromium: unknown,
+  additions: {
+    readonly enable: ReadonlyArray<string>;
+    readonly disable: ReadonlyArray<string>;
+  },
+): Array<string> => {
+  const { _connection: connection } = chromium as {
+    readonly _connection?: {
+      readonly toImpl?: (client: unknown) => {
+        readonly _innerDefaultArgs?: (options: { readonly headless: boolean }) => string[];
+      };
+    };
+  };
+  const defaults = connection?.toImpl?.(chromium)?._innerDefaultArgs?.({ headless: true }) ?? [];
+  const merge = (flag: string, extra: ReadonlyArray<string>) => {
+    if (extra.length === 0) return [];
+    const prefix = `${flag}=`;
+    const base = defaults
+      .filter((arg) => arg.startsWith(prefix))
+      .flatMap((arg) => arg.slice(prefix.length).split(","))
+      .filter(Boolean);
+    return [`${prefix}${[...new Set([...base, ...extra])].join(",")}`];
+  };
+  return [
+    ...merge("--enable-features", additions.enable),
+    ...merge("--disable-features", additions.disable),
+  ];
+};
 
 interface CdpSession {
   send(method: string, params?: object): Promise<unknown>;
@@ -289,6 +322,7 @@ export class ServerBrowserContexts {
   private async launchOptions() {
     const executable = await this.options.executable();
     const env = this.options.env ?? process.env;
+    const { chromium } = loadPlaywright();
     return {
       executable,
       env,
@@ -299,7 +333,10 @@ export class ServerBrowserContexts {
         // Chrome divides screen geometry by the device scale, so use physical pixels.
         `--screen-info={${1920 * RENDER_SCALE}x${1080 * RENDER_SCALE} workAreaBottom=${48 * RENDER_SCALE}}`,
         "--disable-blink-features=AutomationControlled",
-        WEBAUTHN_BLOCK_FLAG,
+        ...mergePlaywrightFeatureFlags(chromium, {
+          enable: [WEBAUTHN_BLOCK_FEATURE],
+          disable: this.options.host.platform === "win32" ? [WIN_WEBAUTHN_FEATURE] : [],
+        }),
         // New headless picks a hardware GL backend on its own on macOS; Linux needs Vulkan named.
         ...(this.options.host.platform === "linux" ? ["--use-angle=vulkan"] : []),
       ],

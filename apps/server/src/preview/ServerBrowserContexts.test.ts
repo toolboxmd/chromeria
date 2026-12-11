@@ -134,6 +134,29 @@ describe("ServerBrowserContexts", () => {
     }
   });
 
+  it("merges WebAuthn feature flags with Playwright defaults without dropping them", async () => {
+    launches.launch.mockImplementation(async () => makeBrowser() as unknown as Browser);
+    const macPool = new ServerBrowserContexts(options());
+    await macPool.contextFor("default", "agent");
+    const macArgs = launches.launch.mock.calls[0]?.[0]?.args ?? [];
+    const macEnable = macArgs.find((arg) => arg.startsWith("--enable-features="));
+    expect(macEnable).toContain("CDPScreenshotNewSurface");
+    expect(macEnable).toContain("WebAuthenticationFilter:json/");
+    expect(macArgs.find((arg) => arg.startsWith("--disable-features="))).toBeUndefined();
+    await macPool.close();
+
+    const winPool = new ServerBrowserContexts({
+      ...options(),
+      host: { platform: "win32", arch: "x64" },
+    });
+    await winPool.contextFor("default", "agent");
+    const winArgs = launches.launch.mock.calls[1]?.[0]?.args ?? [];
+    const winDisable = winArgs.find((arg) => arg.startsWith("--disable-features="));
+    expect(winDisable).toContain("WebAuthenticationUseNativeWinApi");
+    expect(winDisable).toContain("ThirdPartyStoragePartitioning");
+    await winPool.close();
+  });
+
   it("lazily shares one browser across concurrent isolated sessions and reuses each context", async () => {
     const browser = makeBrowser();
     const launch = Promise.withResolvers<Browser>();
