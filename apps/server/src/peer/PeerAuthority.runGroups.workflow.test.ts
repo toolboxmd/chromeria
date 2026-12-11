@@ -129,6 +129,18 @@ const committedWakes = (node: Node, parentId: ThreadId, taskIds: ReadonlyArray<N
     ),
   );
 
+/**
+ * Snapshots that still show a group-cancel intent and no Stop. A follower observation
+ * copies the open intent under its own command; only the command that stamped
+ * `groupCancelId` admitted the cancel.
+ */
+const openCancelIntents = (node: Node, parentId: ThreadId) =>
+  Context.get(node.database, SqlClient.SqlClient)<{
+    readonly command_id: string;
+    readonly group_cancel_id: string;
+    readonly request_id: string;
+  }>`SELECT command_id, json_extract(payload_json,'$.remoteChild.cancelIntent.groupCancelId') AS group_cancel_id, json_extract(payload_json,'$.remoteChild.cancelIntent.requestId') AS request_id FROM orchestration_events WHERE stream_id=${parentId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.remoteChild.cancelIntent.groupCancelId') IS NOT NULL AND json_extract(payload_json,'$.remoteChild.stop') IS NULL`;
+
 /** Stops the destination recorded: one `peer-task-stop:*` command each. */
 const destinationStops = (node: Node) =>
   Context.get(node.database, SqlClient.SqlClient)<{
@@ -237,13 +249,12 @@ it.live(
         });
         expect(cancel.isError, json(cancel.content)).not.toBe(true);
         // The group cancel records every member's intent in one command, with its reason.
-        const sql = Context.get(a.database, SqlClient.SqlClient);
-        const intents = yield* sql<{
-          readonly command_id: string;
-          readonly request_id: string;
-        }>`SELECT command_id, json_extract(payload_json,'$.remoteChild.cancelIntent.requestId') AS request_id FROM orchestration_events WHERE stream_id=${parentId} AND event_type='subagent.updated' AND json_extract(payload_json,'$.remoteChild.cancelIntent.groupCancelId') IS NOT NULL AND json_extract(payload_json,'$.remoteChild.stop') IS NULL`;
-        expect(new Set(intents.map((row) => row.command_id)).size).toBe(1);
-        expect(intents.map((row) => row.request_id).toSorted()).toEqual(
+        // A snapshot can commit while that intent is still open and carry it under the
+        // snapshot's own command. The admitting command is the one that stamped groupCancelId.
+        const intents = yield* openCancelIntents(a, parentId);
+        const admitted = intents.filter((row) => row.command_id === row.group_cancel_id);
+        expect(new Set(admitted.map((row) => row.command_id)).size).toBe(1);
+        expect(admitted.map((row) => row.request_id).toSorted()).toEqual(
           [0, 1]
             .map(
               (index) =>
@@ -268,6 +279,33 @@ it.live(
           yield* recorded(a, parentId, task.id, (current) => current.result !== null);
         expect((yield* committedWakes(a, parentId, ids(members))).size).toBe(0);
         expect(yield* destinationStops(b)).toBe(2);
+      }),
+    ).pipe(Effect.provide(services)),
+);
+
+it.live(
+  "runGroups751: a snapshot committed while a group cancel is open is not a second cancel command",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { a, b, parentId } = yield* pair("rg-cancel-echo");
+        // No follower yet, so nothing records a Stop between the admission and this snapshot.
+        const { groupId, members } = yield* recordUnsent(a, b, parentId, "rg-cancel-echo");
+        yield* admitGroupCancel(a, parentId, groupId, members, "rg-cancel-echo");
+        yield* a.orchestrator.dispatch({
+          type: "delegated_task.remote.observe",
+          commandId: CommandId.make("command:rg-cancel-echo"),
+          parentThreadId: parentId,
+          taskId: members[0]!.id,
+          availability: "current",
+        });
+        const intents = yield* openCancelIntents(a, parentId);
+        // The old read counted this snapshot's command and failed with `expected 2 to be 1`.
+        expect(new Set(intents.map((row) => row.command_id)).size).toBe(2);
+        const admitted = intents.filter((row) => row.command_id === row.group_cancel_id);
+        expect(new Set(admitted.map((row) => row.command_id)).size).toBe(1);
+        expect(admitted).toHaveLength(2);
+        expect(intents.some((row) => row.command_id !== row.group_cancel_id)).toBe(true);
       }),
     ).pipe(Effect.provide(services)),
 );
