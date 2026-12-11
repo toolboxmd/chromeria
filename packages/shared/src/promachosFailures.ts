@@ -49,36 +49,25 @@ interface PullRequestFailureKey {
   readonly host: string;
   readonly repository: string;
   readonly number: number;
-  readonly sequence?: number | undefined;
 }
 
-const pullRequestFailureKey = (failure: PullRequestFailureKey) =>
+/** Identifies one failure in a pull request failure record: one wake, one pull request. */
+export const pullRequestFailureKey = (failure: PullRequestFailureKey) =>
   `${failure.wakeId}\u0000${failure.host}/${failure.repository}#${failure.number}`;
 
-/** A thread's pull request failure record after a `thread.pull-request-failures-recorded`. */
+/**
+ * A thread's pull request failure record after a `thread.pull-request-failures-recorded`: it only
+ * grows, and keeps the first entry for a wake and pull request.
+ */
 export function applyPullRequestFailuresRecorded<Failure extends PullRequestFailureKey>(
   existing: ReadonlyArray<Failure> | undefined,
-  recorded: {
-    readonly added: ReadonlyArray<Failure>;
-    readonly evicted: ReadonlyArray<PullRequestFailureKey>;
-  },
+  recorded: { readonly added: ReadonlyArray<Failure> },
 ): ReadonlyArray<Failure> {
-  const evicted = new Set(recorded.evicted.map(pullRequestFailureKey));
-  const byKey = new Map<string, Failure>();
-  for (const failure of existing ?? []) {
-    if (!evicted.has(pullRequestFailureKey(failure)))
-      byKey.set(pullRequestFailureKey(failure), failure);
-  }
-  // One failure per wake and pull request, at the earliest write that listed it: a backfill of
-  // a wake's history may land after a later version of the wake was recorded.
-  for (const failure of recorded.added) {
-    const key = pullRequestFailureKey(failure);
-    const known = byKey.get(key);
-    if (known === undefined || (failure.sequence ?? Infinity) < (known.sequence ?? Infinity)) {
-      byKey.set(key, failure);
-    }
-  }
-  return [...byKey.values()];
+  const known = new Set((existing ?? []).map(pullRequestFailureKey));
+  return [
+    ...(existing ?? []),
+    ...recorded.added.filter((failure) => !known.has(pullRequestFailureKey(failure))),
+  ];
 }
 
 /** Any other thread write keeps the failure record: only its own event changes it. */

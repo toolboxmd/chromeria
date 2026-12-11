@@ -44,7 +44,6 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { withWriteSequence } from "../promachos/writeSequence.ts";
 import { withPullRequestFailureRecords } from "../promachos/pullRequestFailures.ts";
-import { failureReports } from "@t3tools/shared/promachosFailures";
 import * as SqlError from "effect/sql/SqlError";
 
 import { readStopDescendantIds } from "../childThreads/stopDescendants.ts";
@@ -452,15 +451,6 @@ const layerBase: Layer.Layer<
         });
       });
 
-    // Fork (promachos-mode): without the reports nothing counts as reported, so every failure stays.
-    const loadFailureReports = (threadId: ThreadId) =>
-      projectionStore
-        .getThreadRecords(threadId, ["turnItems"], { turnItemTypes: ["dynamic_tool"] })
-        .pipe(
-          Effect.map((records) => failureReports(records.turnItems)),
-          Effect.orElseSucceed(() => []),
-        );
-
     const normalizeEvents = (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
       moveTurnItemToEnd?: OrchestrationV2TurnItem["id"],
@@ -517,11 +507,10 @@ const layerBase: Layer.Layer<
         `;
         const base = last?.seq ?? 0;
         // Fork (promachos-mode): a watch wake's failures join its thread's record as it is written.
-        const recorded = yield* withPullRequestFailureRecords(
-          normalized,
-          base,
-          (threadId) => projectionStore.getThread(threadId).pipe(Effect.orElseSucceed(() => null)),
-          loadFailureReports,
+        const recorded = yield* withPullRequestFailureRecords(normalized, base, (threadId) =>
+          projectionStore
+            .getThread(threadId)
+            .pipe(Effect.map((thread) => thread.pullRequestFailures)),
         );
         const rowIndex = new Map(normalized.map((event, index) => [event, index]));
         return recorded.map((event, index) => {

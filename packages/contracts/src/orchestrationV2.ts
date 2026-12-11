@@ -679,14 +679,6 @@ export type OrchestrationV2PullRequestFailure = typeof OrchestrationV2PullReques
  */
 export const OrchestrationV2PullRequestFailuresRecorded = Schema.Struct({
   added: Schema.Array(OrchestrationV2PullRequestFailure),
-  evicted: Schema.Array(
-    Schema.Struct({
-      wakeId: TrimmedNonEmptyString,
-      host: TrimmedNonEmptyString,
-      repository: TrimmedNonEmptyString,
-      number: PositiveInt,
-    }),
-  ),
 });
 export type OrchestrationV2PullRequestFailuresRecorded =
   typeof OrchestrationV2PullRequestFailuresRecorded.Type;

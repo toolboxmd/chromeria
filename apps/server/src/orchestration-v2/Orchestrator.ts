@@ -262,7 +262,6 @@ import {
 } from "./RunGroups.ts";
 import { runGroupMembers } from "@t3tools/shared/runGroups";
 import { failuresDiffer, recordTaskFailure } from "../promachos/taskFailures.ts";
-import { failureReports } from "@t3tools/shared/promachosFailures";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { AgentBatchUnlinkState, selectedPrRemovalPlan } from "./selectedPrRemoval.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -2036,14 +2035,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
   // Fork (promachos-mode): status-line reports, read only when a task's failure record is full.
-  const loadFailureReports = (threadId: ThreadId) =>
-    projectionStore
-      .getThreadRecords(threadId, ["turnItems"], { turnItemTypes: ["dynamic_tool"] })
-      .pipe(
-        Effect.map((records) => failureReports(records.turnItems)),
-        // Without the reports nothing counts as reported, so every failure stays.
-        Effect.orElseSucceed(() => []),
-      );
   const prismRecovery = yield* PrismRecovery.RecoveryHooks;
   const wightAdmission = yield* WightAdmission.AdmissionHooks;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
@@ -13547,7 +13538,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const { completionDelivery: priorDelivery, ...unobserved } = task;
     const followUp = task.result !== null && observation !== undefined;
-    const failureRecord = yield* recordTaskFailure(
+    const failureRecord = recordTaskFailure(
       task,
       observation?.result === undefined
         ? null
@@ -13556,7 +13547,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             status: observation.result.status,
             completedAt: DateTime.formatIso(now),
           },
-      loadFailureReports(command.parentThreadId),
     );
     const updatedTask: OrchestrationV2Subagent = {
       ...(followUp &&
@@ -20045,11 +20035,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const keepsUnreadResult = explicitlyStopped && observedDelivery?.state === "pending";
       const failureRecord = keepsUnreadResult
         ? {}
-        : yield* recordTaskFailure(
-            task,
-            { runId: childRun.id, status: terminalStatus, completedAt: DateTime.formatIso(now) },
-            loadFailureReports(parentThreadId),
-          );
+        : recordTaskFailure(task, {
+            runId: childRun.id,
+            status: terminalStatus,
+            completedAt: DateTime.formatIso(now),
+          });
       const updatedTask: OrchestrationV2Subagent = {
         ...resultTask,
         ...(keepsUnreadResult

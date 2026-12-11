@@ -613,11 +613,6 @@ describe("red failure lines", () => {
       red: ["pull_request:w1:github.com/example/app#7"],
     },
     {
-      name: "a pre-upgrade queued failed wake the server backfilled",
-      prFailures: [prFailure("message:old-wake", 4, 1)],
-      red: ["pull_request:message:old-wake:github.com/example/app#1"],
-    },
-    {
       name: "a reply that crash recovery cancelled without new text does not answer a failure",
       runs: [run("run-1", "cancelled")],
       turnItems: [
