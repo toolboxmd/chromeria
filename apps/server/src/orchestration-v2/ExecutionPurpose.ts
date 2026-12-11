@@ -2,6 +2,7 @@ import { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import {
   type ExecutionPurpose,
   type ExecutionPurposeScope,
+  type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2Run,
   type OrchestrationV2RuntimeRequest,
   type ThreadId,
@@ -151,16 +152,19 @@ export const resolvePurposeIntent = Effect.fnUntraced(function* (input: {
 });
 
 /**
- * Every delegation entry point resolves here: an omitted intent inherits a
- * scoped parent run's reference, records unknown_cause when the parent run is
- * deliberately unscoped, and can require a single Issue/PR reference for
- * worker starts.
+ * Every delegation entry point resolves here. Omitted intent, and explicit
+ * inherit while a finished run's background subagent is still on this process,
+ * records unknown_cause for a deliberately unscoped parent. Workers can
+ * require one Issue or PR reference.
  */
 export const resolveDelegatedPurposeIntent = Effect.fnUntraced(function* (input: {
   readonly intent: PurposeIntent | undefined;
   readonly selection: PurposeSelection | undefined;
   readonly parentThreadId: ThreadId;
   readonly parentRun: Pick<OrchestrationV2Run, "id" | "purpose">;
+  readonly pendingBackgroundTasks?:
+    | ReadonlyArray<Pick<OrchestrationV2PendingBackgroundTask, "kind" | "runId">>
+    | undefined;
   readonly requireReference?: boolean | undefined;
 }) {
   if (
@@ -172,10 +176,21 @@ export const resolveDelegatedPurposeIntent = Effect.fnUntraced(function* (input:
     return yield* new PurposeAdmissionError({ reason: "worker_reference_required" });
   }
   const parentScope = executionPurposeOf(input.parentRun).scope;
-  const inheritedScope: ExecutionPurposeScope =
-    input.intent === undefined &&
+  // The projection stamps a subagent with the run it started under and does not
+  // look up a missing one. Explicit inherit must not copy a later deliberate run.
+  const finishedBackgroundLaunch =
+    input.intent?.intent.type === "inherit" &&
     parentScope.type === "unscoped" &&
-    parentScope.reason === "deliberate"
+    parentScope.reason === "deliberate" &&
+    input.pendingBackgroundTasks?.some(
+      (task) =>
+        task.kind === "subagent" && task.runId !== undefined && task.runId !== input.parentRun.id,
+    ) === true;
+  const inheritedScope: ExecutionPurposeScope =
+    finishedBackgroundLaunch ||
+    (input.intent === undefined &&
+      parentScope.type === "unscoped" &&
+      parentScope.reason === "deliberate")
       ? { type: "unscoped", reason: "unknown_cause" }
       : parentScope;
   const resolved = yield* resolvePurposeIntent({

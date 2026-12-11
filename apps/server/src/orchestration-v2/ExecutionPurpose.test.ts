@@ -67,6 +67,61 @@ it.effect("records unknown_cause when omitting intent from a deliberately unscop
 );
 
 it.effect(
+  "records unknown_cause when a finished run's background subagent inherits a later deliberate run",
+  () =>
+    Effect.gen(function* () {
+      const launchRunId = RunId.make("run:launch");
+      const laterRun = {
+        id: parentRunId,
+        purpose: {
+          version: 1 as const,
+          scope: unscoped,
+          provenance: { type: "declared" as const },
+        },
+      };
+      const inherited = yield* resolveDelegatedPurposeIntent({
+        intent: { version: 1, intent: { type: "inherit" } },
+        selection: { revision: 1, scope: issue },
+        parentThreadId,
+        parentRun: laterRun,
+        pendingBackgroundTasks: [{ kind: "subagent", runId: launchRunId }],
+      });
+      expect(inherited.purpose).toEqual({
+        version: 1,
+        scope: { type: "unscoped", reason: "unknown_cause" },
+        provenance: { type: "parent_run", threadId: parentThreadId, runId: parentRunId },
+      });
+
+      const sameRun = yield* resolveDelegatedPurposeIntent({
+        intent: { version: 1, intent: { type: "inherit" } },
+        selection: { revision: 1, scope: issue },
+        parentThreadId,
+        parentRun: laterRun,
+        pendingBackgroundTasks: [{ kind: "subagent", runId: parentRunId }],
+      });
+      expect(sameRun.purpose.scope).toEqual(unscoped);
+
+      const unstamped = yield* resolveDelegatedPurposeIntent({
+        intent: { version: 1, intent: { type: "inherit" } },
+        selection: { revision: 1, scope: issue },
+        parentThreadId,
+        parentRun: laterRun,
+        pendingBackgroundTasks: [{ kind: "subagent" }],
+      });
+      expect(unstamped.purpose.scope).toEqual(unscoped);
+
+      const command = yield* resolveDelegatedPurposeIntent({
+        intent: { version: 1, intent: { type: "inherit" } },
+        selection: { revision: 1, scope: issue },
+        parentThreadId,
+        parentRun: laterRun,
+        pendingBackgroundTasks: [{ kind: "command", runId: launchRunId }],
+      });
+      expect(command.purpose.scope).toEqual(unscoped);
+    }),
+);
+
+it.effect(
   "refuses worker delegation without a task reference and inherits when parent has one",
   () =>
     Effect.gen(function* () {

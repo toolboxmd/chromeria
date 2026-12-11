@@ -12436,6 +12436,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         selection: parentProjection.thread.purposeSelection,
         parentThreadId: command.parentThreadId,
         parentRun,
+        pendingBackgroundTasks: parentProjection.providerThreads.flatMap(
+          (thread) => thread.pendingBackgroundTasks ?? [],
+        ),
       }).pipe(mapDispatchError(command));
       const now = command.createdAt ?? (yield* DateTime.now);
       const idSeed = { commandId: member?.idSeed ?? command.commandId };
