@@ -94,6 +94,7 @@ const order = [
   "promachos-voice",
   "device-mirror-lifecycle",
   "worktree-unsaved-cleanup",
+  "playwright-runtime-patch",
   "fork-maintenance",
 ];
 
