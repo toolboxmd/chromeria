@@ -1,4 +1,3 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Models the worker boundary without reading any real Keychain.
 import * as NodeEvents from "node:events";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";

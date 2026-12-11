@@ -1,4 +1,3 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Runs the app-window signing script against synthetic IndexedDB and a real WebCrypto key.
 import * as NodeVM from "node:vm";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { computeDpopJwkThumbprint, verifyDpopProof, DpopPublicJwk } from "@t3tools/shared/dpop";

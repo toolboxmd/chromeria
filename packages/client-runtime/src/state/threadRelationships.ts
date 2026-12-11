@@ -46,7 +46,7 @@ export function threadRelationshipNodeKey(
   threadId: ThreadId,
   environmentId: EnvironmentId | null,
 ): string {
-  return environmentId === null ? `${threadId}` : `${environmentId}\u001f${threadId}`;
+  return environmentId === null ? threadId : `${environmentId}\u001f${threadId}`;
 }
 
 export function getThreadRelationshipNode(

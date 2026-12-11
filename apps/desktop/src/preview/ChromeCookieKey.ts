@@ -54,7 +54,10 @@ export const readChromeCookieKey = Effect.fnUntraced(function* (
       keychainService: "Chrome Safe Storage",
       keychainAccount: "Chrome",
       linuxSecretApplication: undefined,
-    }).pipe(Effect.mapError(() => new CookieMirrorError({ reason: "unavailable" })));
+    }).pipe(
+      // oxlint-disable-next-line t3code/require-error-cause -- keychain failures can hold the key, so they are dropped
+      Effect.mapError(() => new CookieMirrorError({ reason: "unavailable" })),
+    );
   }
   return yield* Effect.scoped(
     Effect.gen(function* () {
@@ -82,6 +85,7 @@ export const readChromeCookieKey = Effect.fnUntraced(function* (
   ).pipe(
     Effect.timeout("15 seconds"),
     // Spawn and command failures can contain stdout, stderr or argv.
+    // oxlint-disable-next-line t3code/require-error-cause -- keychain and command failures can hold the key or its command output, so they are dropped
     Effect.catchCause(() => new CookieMirrorError({ reason: "unavailable" })),
   );
 });

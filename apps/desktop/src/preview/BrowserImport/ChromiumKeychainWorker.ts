@@ -1,4 +1,3 @@
-// oxlint-disable effecttsgo/node-builtin-import -- The synchronous native Keychain binding must run outside Electron main.
 import * as NodeWorkerThreads from "node:worker_threads";
 import * as Keyring from "@napi-rs/keyring";
 

@@ -945,6 +945,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
                 .pipe(
                   Effect.mapError(
                     () =>
+                      // oxlint-disable-next-line t3code/require-error-cause -- a signing failure can describe the private key, so only the reason leaves
                       new ConnectionBlockedError({
                         reason: "authentication",
                         detail: "Could not authorize browser mirroring.",

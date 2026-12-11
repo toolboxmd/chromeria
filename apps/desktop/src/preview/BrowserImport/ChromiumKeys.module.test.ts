@@ -1,4 +1,3 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Models a native module-load failure on the worker boundary.
 import * as NodeEvents from "node:events";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

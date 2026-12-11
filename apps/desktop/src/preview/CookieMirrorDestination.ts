@@ -180,6 +180,7 @@ export const makeCookieMirrorDestinationResolver = Effect.gen(function* () {
       }
       return yield* new CookieMirrorError({ reason: "forbidden" });
     },
+    // oxlint-disable-next-line t3code/require-error-cause -- authorization failures can hold bearer tokens or DPoP proofs, so they are dropped
     Effect.catchCause(() => new CookieMirrorError({ reason: "forbidden" })),
   );
   return (environmentId: string) => run(resolve(environmentId));

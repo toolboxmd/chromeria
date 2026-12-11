@@ -3139,6 +3139,7 @@ export const make = Effect.gen(function* () {
         // Arming auto-merge is the wait. If the repository cannot arm it, say so and do not merge.
         return action === "merge" && ci.kind === "wait"
           ? yield* sent.pipe(
+              // oxlint-disable-next-line t3code/require-error-cause -- the error carries only the checks still pending, which the caller shows instead
               Effect.mapError(() => new GitHubMergeWaitingError({ names: [...ci.names] })),
             )
           : yield* sent;

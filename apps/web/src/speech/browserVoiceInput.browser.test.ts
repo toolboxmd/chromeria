@@ -33,7 +33,7 @@ vi.mock("../connection/runtime", async () => {
         readonly rejectedAccessToken?: string;
       }) => import("effect/Effect").Effect<AuthorizedHttp>;
     }
-    // oxlint-disable-next-line effecttsgo/deterministic-keys
+    // oxlint-disable-next-line effecttsgo/deterministic-keys -- mirrors the real service key so the mocked module stays the same service
   >()("@t3tools/client-runtime/authorization/service/RemoteEnvironmentAuthorization") {}
   return {
     connectionAtomRuntime: Atom.runtime(
