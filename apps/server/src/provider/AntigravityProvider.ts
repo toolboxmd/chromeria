@@ -4,6 +4,7 @@ import {
   ProviderDriverKind,
   type AntigravitySettings,
   type ProviderSetupError,
+  type ProviderUsageAccess,
   type RuntimeMode,
   type ServerProvider,
   type ServerProviderModel,
@@ -45,6 +46,7 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import {
+  blockedUsageAccessLimits,
   resolveUsageLimitsAfterProbe,
   withUsageAccess,
 } from "@t3tools/provider-core/server/usageLimits";
@@ -240,8 +242,8 @@ interface AntigravityProviderOptions {
   >;
   readonly supportsTextGeneration: Effect.Effect<boolean>;
   readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
-  /** Whether the user lets `probeUsage` read the sign-in. Absent means not allowed. */
-  readonly usageAccess?: Effect.Effect<boolean>;
+  /** Whether the user lets `probeUsage` read the sign-in. Absent means not yet chosen. */
+  readonly usageAccess?: Effect.Effect<ProviderUsageAccess | undefined>;
   readonly clearUsage?: Effect.Effect<void>;
   /** The signed-in Google account's email, read only with usage access. */
   readonly readAccountEmail?: Effect.Effect<string | undefined>;
@@ -361,21 +363,25 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const scope = yield* Effect.scope;
   // API-key and Agent Platform sign-ins have no quota: the probe reports them unsupported
   // without reading a sign-in, so they never ask for access.
-  const usageAccess = usesCredentials
-    ? Effect.succeed(true)
-    : (options.usageAccess ?? Effect.succeed(false));
+  const usageAccess: Effect.Effect<ProviderUsageAccess | undefined> = usesCredentials
+    ? Effect.succeed("allowed")
+    : (options.usageAccess ?? Effect.undefined);
   const readAccountEmail = usageAccess.pipe(
-    Effect.flatMap((allowed) =>
-      allowed && options.readAccountEmail ? options.readAccountEmail : Effect.undefined,
+    Effect.flatMap((access) =>
+      access === "allowed" && options.readAccountEmail ? options.readAccountEmail : Effect.undefined,
     ),
   );
   let lastUsageReadAt: number | undefined;
   // Session starts whose account change has not yet published its cleared limits. A read that
   // fails before then would keep the previous account's windows, so reads wait for it.
   let pendingAccountClears = 0;
+  // Fork: the managed refresh skips limits published as unsupported, so a grant after a denial reads here.
+  let deniedUsagePublished = false;
   const refreshUsage = Effect.fn("AntigravityProvider.refreshUsage")(function* (throttled = false) {
     if (!options.probeUsage || (yield* PublishingUsage)) return;
-    if (!(yield* usageAccess)) return yield* denyUsage;
+    // Fork: usage access is tri-state; only an explicit grant reads the sign-in.
+    const access = yield* usageAccess;
+    if (access !== "allowed") return yield* denyUsage(access);
     if (pendingAccountClears > 0) return;
     const now = yield* Clock.currentTimeMillis;
     if (
@@ -386,6 +392,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       return;
     }
     lastUsageReadAt = now;
+    deniedUsagePublished = false;
     yield* FiberHandle.run(
       usageRead,
       withUsageAccess(usageAccess, options.probeUsage).pipe(
@@ -422,17 +429,32 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   });
   // Publishes directly: the health check that publishes a read can hang for 90 seconds or fail.
   // Also resets the throttle, so a new grant reads at once.
-  const denyUsage = Effect.gen(function* () {
+  // Fork: unset access asks for a grant; an explicit denial reports limits as unsupported.
+  const denyUsage = Effect.fn("AntigravityProvider.denyUsage")(function* (
+    access: Exclude<ProviderUsageAccess | undefined, "allowed">,
+  ) {
     yield* resetUsage;
-    const checkedAt = DateTime.formatIso(yield* DateTime.now);
-    const denied = { checkedAt, windows: [], needsUsageAccess: true } as const;
+    const blocked = yield* blockedUsageAccessLimits(access);
     const changed = yield* SubscriptionRef.modify(metadata, (state) => {
-      if (state.draft.usageLimits?.needsUsageAccess) return [false, state] as const;
+      const current = state.draft.usageLimits;
+      const unchanged =
+        access === "denied"
+          ? current?.unavailable?.reason === "unsupported"
+          : current?.needsUsageAccess === true;
+      if (unchanged) return [false, state] as const;
       // The address is read with usage access, so it goes with it.
       const { email: _email, ...auth } = state.draft.auth;
-      return [true, { ...state, draft: { ...state.draft, auth, usageLimits: denied } }] as const;
+      return [true, { ...state, draft: { ...state.draft, auth, usageLimits: blocked } }] as const;
     });
-    if (changed) yield* (yield* Deferred.await(applyUsageLimits))(denied);
+    deniedUsagePublished = access === "denied";
+    if (changed) {
+      const { checkedAt } = blocked;
+      yield* (yield* Deferred.await(applyUsageLimits))(
+        access === "denied"
+          ? { checkedAt, windows: [], usageAccessDenied: true }
+          : { checkedAt, windows: [], needsUsageAccess: true },
+      );
+    }
   });
 
   const checkProvider = Effect.fn("checkAntigravityProvider")(function* () {
@@ -801,9 +823,15 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       // agy, so only a user's refresh skips the interval, and it joins a read already running.
       refreshUsage: ({ fresh = false } = {}) =>
         usageAccess.pipe(
-          Effect.flatMap((allowed) => {
-            if (!allowed && options.probeUsage && settings.enabled) return denyUsage;
+          Effect.flatMap((access) => {
+            if (access !== "allowed" && options.probeUsage && settings.enabled) {
+              return denyUsage(access);
+            }
             if (fresh) lastUsageReadAt = undefined;
+            if (deniedUsagePublished) {
+              deniedUsagePublished = false;
+              return refreshUsage();
+            }
             return managed.refreshUsage?.() ?? Effect.void;
           }),
         ),
