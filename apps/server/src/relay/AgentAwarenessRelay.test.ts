@@ -1651,6 +1651,10 @@ it.effect(
       yield* TestClock.adjust("1 second");
       yield* restartedWithDiscoveryFailure.relay.drain;
       assert.equal(failedFirstUnscopedRead, true);
+      // Gate stays holding across the first failed catch-up until the retry succeeds.
+      assert.deepEqual(restartedWithDiscoveryFailure.publications, []);
+      yield* TestClock.adjust("5 seconds");
+      yield* restartedWithDiscoveryFailure.relay.drain;
       assert.deepEqual(
         restartedWithDiscoveryFailure.publications.map((publication) => publication.state?.phase),
         ["waiting_for_approval"],
@@ -2309,7 +2313,7 @@ it.effect(
       yield* restarted.relay.drain;
       yield* TestClock.adjust("1 second");
       yield* restarted.relay.drain;
-      yield* TestClock.adjust("10 seconds");
+      yield* TestClock.adjust("2 minutes");
       yield* restarted.relay.drain;
 
       const sideChatRename: OrchestrationV2DomainEvent = {
@@ -3544,8 +3548,8 @@ describe("publishes a local subagent approval before catch-up when a sibling has
           [healthySubagentId],
         );
 
-        // Startup catch-up completes cleanly in main's [parent, child] order, publishing the
-        // parent approval once without duplicating or dropping it.
+        // Two-phase startup catch-up ingests the waiting child before publishing the parent,
+        // emitting waiting_for_approval once without a transient running dip.
         yield* TestClock.adjust("1 second");
         yield* relay.drain;
         assert.deepEqual(
@@ -3553,10 +3557,7 @@ describe("publishes a local subagent approval before catch-up when a sibling has
             threadId: publication.state?.threadId,
             phase: publication.state?.phase,
           })),
-          [
-            { threadId: THREAD_ID, phase: "running" },
-            { threadId: THREAD_ID, phase: "waiting_for_approval" },
-          ],
+          [{ threadId: THREAD_ID, phase: "waiting_for_approval" }],
         );
       }).pipe(
         Effect.provide(
@@ -6188,7 +6189,7 @@ describe("filters expired remote waits before selection so they never hide a liv
 
         assert.deepEqual(
           startupRun.publications.map((p) => p.state?.phase),
-          ["running", "waiting_for_approval"],
+          ["waiting_for_approval"],
         );
       }).pipe(
         Effect.provide(
@@ -6842,7 +6843,8 @@ describe("filters expired remote waits before selection so they never hide a liv
           ],
         );
 
-        // Restart after the remote wait is answered matches main's fresh catch-up exactly.
+        // Restart after the remote wait is answered publishes the waiting state directly via
+        // two-phase catch-up without main's transient startup running dip.
         const restartAfterAnswer = yield* makeTestRelay({
           getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
         });
@@ -6854,15 +6856,7 @@ describe("filters expired remote waits before selection so they never hide a liv
             phase: p.state?.phase,
             updatedAt: p.state?.updatedAt,
           })),
-          localSource === "parent-local"
-            ? [{ phase: "waiting_for_approval", updatedAt: DateTime.formatIso(remoteAnsweredTime) }]
-            : [
-                { phase: "running", updatedAt: DateTime.formatIso(remoteAnsweredTime) },
-                {
-                  phase: "waiting_for_approval",
-                  updatedAt: DateTime.formatIso(remoteAnsweredTime),
-                },
-              ],
+          [{ phase: "waiting_for_approval", updatedAt: DateTime.formatIso(remoteAnsweredTime) }],
         );
 
         // 3. Subsequent heartbeat sweep stays quiet on main's waiting shadow.
@@ -7188,7 +7182,8 @@ describe("filters expired remote waits before selection so they never hide a liv
           [{ phase: "waiting_for_approval", updatedAt: DateTime.formatIso(sept2Time) }],
         );
 
-        // Restart after the remote wait's 24h TTL has expired matches main's fresh catch-up.
+        // Restart after the remote wait's 24h TTL has expired publishes waiting_for_approval
+        // directly via two-phase catch-up without main's transient startup running dip.
         const restartAfterTtl = yield* makeTestRelay({
           getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
         });
@@ -7200,12 +7195,7 @@ describe("filters expired remote waits before selection so they never hide a liv
             phase: p.state?.phase,
             updatedAt: p.state?.updatedAt,
           })),
-          localSource === "parent-local"
-            ? [{ phase: "waiting_for_approval", updatedAt: DateTime.formatIso(remoteLiveTime) }]
-            : [
-                { phase: "running", updatedAt: DateTime.formatIso(remoteLiveTime) },
-                { phase: "waiting_for_approval", updatedAt: DateTime.formatIso(remoteLiveTime) },
-              ],
+          [{ phase: "waiting_for_approval", updatedAt: DateTime.formatIso(remoteLiveTime) }],
         );
 
         // 3. Another heartbeat sweep stays quiet on main's waiting shadow.
@@ -7452,8 +7442,8 @@ describe("filters expired remote waits before selection so they never hide a liv
           [THREAD_ID, childThreadId],
         );
 
-        // Cold startup catch-up must match main (running -> waiting_for_approval) and never
-        // emit the remote waiting_for_input before the local child's catch-up runs.
+        // Cold startup catch-up ingests the local child first so it emits waiting_for_approval
+        // directly and never leaks the remote waiting_for_input or a transient running dip.
         const firstRun = yield* makeTestRelay({
           getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
         });
@@ -7462,7 +7452,7 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* firstRun.relay.drain;
         assert.deepEqual(
           firstRun.publications.map((p) => p.state?.phase),
-          ["running", "waiting_for_approval"],
+          ["waiting_for_approval"],
         );
 
         // A second restart against the same store produces the exact same sequence.
@@ -7474,7 +7464,7 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* restartRun.relay.drain;
         assert.deepEqual(
           restartRun.publications.map((p) => p.state?.phase),
-          ["running", "waiting_for_approval"],
+          ["waiting_for_approval"],
         );
       }).pipe(
         Effect.provide(
@@ -7808,7 +7798,8 @@ describe("filters expired remote waits before selection so they never hide a liv
           ],
         );
 
-        // 3. Restart after the parent rename matches main's fresh catch-up identically.
+        // 3. Restart after the parent rename emits the final waiting state directly via two-phase
+        // catch-up without main's transient startup running dip.
         const restartedRun = yield* makeTestRelay({
           getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
         });
@@ -7822,11 +7813,6 @@ describe("filters expired remote waits before selection so they never hide a liv
             updatedAt: p.state?.updatedAt,
           })),
           [
-            {
-              phase: "running",
-              threadTitle: "Renamed parent",
-              updatedAt: DateTime.formatIso(parentRenameTime),
-            },
             {
               phase: "waiting_for_approval",
               threadTitle: "Renamed parent",
@@ -8951,32 +8937,58 @@ describe("filters expired remote waits before selection so they never hide a liv
               yield* Queue.offer(fullDomainEvents, renameEvent);
               yield* Effect.yieldNow;
               yield* fullLiveRun.relay.drain;
+              // Accepted Round 32 delta: two-phase startup catch-up ingests children before
+              // publishing parents, dropping main's transient startup running publication on
+              // the 3 none/* local-child traces while keeping final state, timestamp, and Android
+              // alert id identical. Every other trace (21/24) matches main byte-for-byte.
+              const omitsStartupRunningDip = parentMode === "none" && childMode !== "none";
+              if (omitsStartupRunningDip) {
+                assert.equal(
+                  expectedMain.live[0]?.state?.phase,
+                  "running",
+                  `expected transient startup running on main oracle for ${traceKey}`,
+                );
+              }
+              const expectedLive = omitsStartupRunningDip
+                ? expectedMain.live.slice(1)
+                : expectedMain.live;
               assert.deepEqual<unknown>(
                 fullLiveRun.publications.map(stripProof),
-                expectedMain.live,
+                expectedLive,
                 `full publication stream vs main 59b2d2480e5 for ${traceKey}`,
               );
               assert.deepEqual(
                 fullLiveRun.publications.map(androidIdTuple),
-                expectedMain.live.map(androidIdTuple),
+                expectedLive.map(androidIdTuple),
                 `Android id tuples vs main 59b2d2480e5 for ${traceKey}`,
               );
 
-              // Restart on the same SQLite rows must match real main 59b2d2480e5 identically.
+              // Restart on the same SQLite rows must match real main 59b2d2480e5 identically
+              // (with the same accepted omitted transient startup running on the 3 none/* traces).
               const fullRestartRun = yield* makeTestRelay({
                 getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
               });
               yield* fullRestartRun.relay.start();
               yield* TestClock.adjust("1 second");
               yield* fullRestartRun.relay.drain;
+              if (omitsStartupRunningDip) {
+                assert.equal(
+                  expectedMain.restart[0]?.state?.phase,
+                  "running",
+                  `expected transient restart running on main oracle for ${traceKey}`,
+                );
+              }
+              const expectedRestart = omitsStartupRunningDip
+                ? expectedMain.restart.slice(1)
+                : expectedMain.restart;
               assert.deepEqual<unknown>(
                 fullRestartRun.publications.map(stripProof),
-                expectedMain.restart,
+                expectedRestart,
                 `restart publication stream vs main 59b2d2480e5 for ${traceKey}`,
               );
               assert.deepEqual(
                 fullRestartRun.publications.map(androidIdTuple),
-                expectedMain.restart.map(androidIdTuple),
+                expectedRestart.map(androidIdTuple),
                 `restart Android id tuples vs main 59b2d2480e5 for ${traceKey}`,
               );
             }).pipe(
@@ -9796,7 +9808,7 @@ describe("filters expired remote waits before selection so they never hide a liv
 
         const expectedPhases: Array<RelayAgentActivityState["phase"]> =
           scenario === "two-local-children-renamed-expired-plus-live"
-            ? ["running", "waiting_for_approval"]
+            ? ["waiting_for_approval"]
             : ["waiting_for_input"];
 
         const firstRun = yield* makeTestRelay({
@@ -12565,6 +12577,9 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* store.apply(renameEvent);
         yield* Queue.offer(events, renameEvent);
         yield* Queue.take(pulls);
+        // Catch-up stays failing on the corrupt child row; after the 2-minute max hold the gate
+        // lifts in degraded mode and flushes main's running@12:00Z without leaking the remote wait.
+        yield* TestClock.adjust("2 minutes");
         yield* run.relay.drain;
 
         assert.deepEqual(
@@ -12892,9 +12907,35 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* store.apply(renameA1);
         yield* Queue.offer(coldEvents, renameA1);
         yield* Queue.take(coldPulls);
+        // Global catch-up fails on B's leap-second secret card; after the 2-minute max hold
+        // coldRun enters degraded mode (main's running, remote layer off until a catch-up succeeds).
+        yield* TestClock.adjust("2 minutes");
         yield* coldRun.relay.drain;
         assert.deepEqual(
           coldRun.publications
+            .filter((p) => p.state?.threadId === forkAId)
+            .map((p) => ({
+              phase: p.state?.phase,
+              updatedAt: p.state?.updatedAt,
+              threadTitle: p.state?.threadTitle,
+            })),
+          [
+            {
+              phase: "running",
+              updatedAt: DateTime.formatIso(rename1Time),
+              threadTitle: "Fork A renamed",
+            },
+          ],
+        );
+
+        // Direct publication on A with B still corrupt runs Layer 2 root discovery and keeps A's
+        // live remote waiting_for_approval@11:55Z (sibling B's unreadable row only vetoes B's owner).
+        const directRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* directRun.relay.publishThread(forkAId);
+        assert.deepEqual(
+          directRun.publications
             .filter((p) => p.state?.threadId === forkAId)
             .map((p) => ({
               phase: p.state?.phase,
@@ -13126,6 +13167,8 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* store.apply(renameA4);
         yield* Queue.offer(controlEvents, renameA4);
         yield* Queue.take(controlPulls);
+        // Corrupt child row aborts global catch-up; degraded mode after max hold publishes main's running.
+        yield* TestClock.adjust("2 minutes");
         yield* controlRun.relay.drain;
         assert.deepEqual(
           controlRun.publications
@@ -13960,7 +14003,7 @@ describe("filters expired remote waits before selection so they never hide a liv
           `initial running relay on ${scenario} leaked remote ${remotePhase}: ${JSON.stringify(initialPhases)}`,
         );
         if (scenario === "archived-readable-padded") {
-          assert.deepEqual(initialPhases, ["running", "waiting_for_input"]);
+          assert.deepEqual(initialPhases, ["waiting_for_input"]);
         }
 
         yield* TestClock.setTime(DateTime.toEpochMillis(renameTime));
@@ -13974,6 +14017,9 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* store.apply(renameA);
         yield* Queue.offer(runningEvents, renameA);
         yield* Queue.take(runningPulls);
+        if (scenario === "archived-unreadable-padded") {
+          yield* TestClock.adjust("2 minutes");
+        }
         yield* runningRelay.relay.drain;
 
         const runningPhases = runningRelay.publications
@@ -14021,7 +14067,7 @@ describe("filters expired remote waits before selection so they never hide a liv
           `fresh relay on ${scenario} leaked remote ${remotePhase}: ${JSON.stringify(freshPhases)}`,
         );
         if (scenario === "archived-readable-padded") {
-          assert.deepEqual(freshPhases, ["running", "waiting_for_input"]);
+          assert.deepEqual(freshPhases, ["waiting_for_input"]);
         } else if (scenario === "archived-unreadable-padded") {
           // On main, C's corrupt secret card aborts the catch-up batch so startup publishes nothing;
           // a subsequent thread publish on A still resolves C through archived padded P and emits
@@ -15131,6 +15177,683 @@ describe("filters expired remote waits before selection so they never hide a liv
               Layer.provide(NodeCrypto.layerDigest),
               Layer.provideMerge(SqlitePersistence.layerMemory),
             ),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "ingests dirty local children before publishing parents on startup catch-up so a pre-catch-up child rename never emits a running dip",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const t0 = DateTime.makeUnsafe("2026-09-04T11:00:00.000Z");
+        const approvalTime = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+        const restartTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const childRenameTime = DateTime.makeUnsafe("2026-09-04T12:00:01.000Z");
+        yield* TestClock.setTime(DateTime.toEpochMillis(restartTime));
+
+        const parentId = THREAD_ID;
+        const childId = ThreadId.make("thread-r32-local-child");
+        const parentRunId = RunId.make("run:r32:parent");
+        const childRunId = RunId.make("run:r32:child");
+        const childNodeId = NodeId.make("node:r32:child");
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
+
+        const parentPayload = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: parentId,
+          projectId: PROJECT_ID,
+          title: "Running parent",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+          forkedFrom: null,
+          createdAt: t0,
+          updatedAt: t0,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        const childPayload = {
+          ...parentPayload,
+          id: childId,
+          title: "Waiting child",
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: parentId,
+            relationshipToParent: "subagent" as const,
+          },
+        };
+
+        yield* store.apply({
+          id: EventId.make("event:r32:parent-created"),
+          type: "thread.created",
+          threadId: parentId,
+          occurredAt: t0,
+          payload: parentPayload,
+        });
+        yield* store.apply({
+          id: EventId.make("event:r32:parent-run"),
+          type: "run.created",
+          threadId: parentId,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: t0,
+          payload: {
+            id: parentRunId,
+            threadId: parentId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:r32:parent"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: t0,
+            startedAt: t0,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:r32:child-created"),
+          type: "thread.created",
+          threadId: childId,
+          occurredAt: t0,
+          payload: childPayload,
+        });
+        yield* store.apply({
+          id: EventId.make("event:r32:child-run"),
+          type: "run.created",
+          threadId: childId,
+          runId: childRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: t0,
+          payload: {
+            id: childRunId,
+            threadId: childId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:r32:child"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: t0,
+            startedAt: t0,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:r32:child-approval"),
+          type: "runtime-request.updated",
+          threadId: childId,
+          runId: childRunId,
+          nodeId: childNodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: approvalTime,
+          payload: {
+            id: RuntimeRequestId.make("req:r32:child-cmd"),
+            nodeId: childNodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: approvalTime,
+            resolvedAt: null,
+          },
+        });
+
+        // Restarted relay receives the child's rename BEFORE the 1-second startup catch-up fires.
+        // Main publishes only waiting_for_approval@12:00:01Z (zero running -> approval alert).
+        const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const pulls = yield* Queue.unbounded<void>();
+        const restarted = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromEffectRepeat(
+            Queue.offer(pulls, undefined).pipe(Effect.andThen(Queue.take(events))),
+          ),
+        });
+        yield* restarted.relay.start();
+        yield* Queue.take(pulls);
+
+        const renameChild: OrchestrationV2DomainEvent = {
+          id: EventId.make("event:r32:child-rename"),
+          type: "thread.metadata-updated",
+          threadId: childId,
+          occurredAt: childRenameTime,
+          payload: { ...childPayload, title: "Waiting child renamed", updatedAt: childRenameTime },
+        };
+        yield* store.apply(renameChild);
+        yield* Queue.offer(events, renameChild);
+        yield* Queue.take(pulls);
+        yield* restarted.relay.drain;
+
+        assert.deepEqual(restarted.publications, []);
+
+        yield* TestClock.adjust("1 second");
+        yield* restarted.relay.drain;
+
+        assert.deepEqual(
+          restarted.publications.map((p) => ({
+            threadId: p.state?.threadId,
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [
+            {
+              threadId: parentId,
+              phase: "waiting_for_approval",
+              updatedAt: DateTime.formatIso(childRenameTime),
+            },
+          ],
+        );
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each(["typed-failure", "defect", "hang", "missing-url"] as const)(
+    "holds startup gate across %s on first catch-up, avoids repeated attention transitions on recovery, and falls back to degraded main-only mode after max hold",
+    (failureMode) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const t0 = DateTime.makeUnsafe("2026-09-04T11:00:00.000Z");
+        const remoteTime = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+        const restartTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const parentId = THREAD_ID;
+        const localChildId = ThreadId.make(`thread-r32-local-${failureMode}`);
+        const remoteChildId = ThreadId.make(`thread-r32-remote-${failureMode}`);
+        const parentRunId = RunId.make(`run:r32:${failureMode}:parent`);
+        const localChildRunId = RunId.make(`run:r32:${failureMode}:local-child`);
+        const localChildNodeId = NodeId.make(`node:r32:${failureMode}:local-child`);
+        const remoteChildRunId = RunId.make(`run:r32:${failureMode}:remote-child`);
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
+
+        const parentPayload = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: parentId,
+          projectId: PROJECT_ID,
+          title: "Parent",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+          forkedFrom: null,
+          createdAt: t0,
+          updatedAt: t0,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+
+        yield* store.apply({
+          id: EventId.make(`event:r32:${failureMode}:parent-created`),
+          type: "thread.created",
+          threadId: parentId,
+          occurredAt: t0,
+          payload: parentPayload,
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r32:${failureMode}:parent-run`),
+          type: "run.created",
+          threadId: parentId,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: t0,
+          payload: {
+            id: parentRunId,
+            threadId: parentId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:r32:${failureMode}:parent`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: t0,
+            startedAt: t0,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        // Phase A uses a local waiting child so dropping the gate publishes partial running@rename
+        // before approval@11:55Z.
+        yield* store.apply({
+          id: EventId.make(`event:r32:${failureMode}:local-child-created`),
+          type: "thread.created",
+          threadId: localChildId,
+          occurredAt: t0,
+          payload: {
+            ...parentPayload,
+            id: localChildId,
+            title: "Local waiting child",
+            lineage: {
+              rootThreadId: parentId,
+              parentThreadId: parentId,
+              relationshipToParent: "subagent" as const,
+            },
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r32:${failureMode}:local-child-run`),
+          type: "run.created",
+          threadId: localChildId,
+          runId: localChildRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: t0,
+          payload: {
+            id: localChildRunId,
+            threadId: localChildId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:r32:${failureMode}:local-child`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: t0,
+            startedAt: t0,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r32:${failureMode}:local-child-approval`),
+          type: "runtime-request.updated",
+          threadId: localChildId,
+          runId: localChildRunId,
+          nodeId: localChildNodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: remoteTime,
+          payload: {
+            id: RuntimeRequestId.make(`req:r32:${failureMode}:local`),
+            nodeId: localChildNodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: remoteTime,
+            resolvedAt: null,
+          },
+        });
+
+        const linkSecrets = (secrets: ServerSecretStore.ServerSecretStore["Service"]) =>
+          Effect.all([
+            secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, new TextEncoder().encode("true")),
+            secrets.set(RELAY_URL_SECRET, new TextEncoder().encode("https://relay.example.test")),
+            secrets.set(
+              RELAY_ISSUER_SECRET,
+              new TextEncoder().encode("https://relay.example.test"),
+            ),
+            secrets.set(
+              RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
+              new TextEncoder().encode("credential-1"),
+            ),
+          ]);
+
+        const makeSnapshotWrapper = (shouldFail: () => boolean) =>
+          ((threadId, snapshotOptions) => {
+            if (threadId === undefined && snapshotOptions?.completedAfter !== undefined) {
+              if (shouldFail()) {
+                if (failureMode === "typed-failure") {
+                  return Effect.fail(
+                    new ProjectionStore.ProjectionStoreReadError({
+                      threadId: parentId,
+                      cause: new Error("injected global snapshot failure"),
+                    }),
+                  );
+                }
+                if (failureMode === "defect") {
+                  return Effect.die(new Error("injected global snapshot defect"));
+                }
+                if (failureMode === "hang") {
+                  return Effect.never;
+                }
+              }
+            }
+            return store.getAgentAwarenessSnapshot(threadId, snapshotOptions);
+          }) satisfies ProjectionStore.ProjectionStoreV2["Service"]["getAgentAwarenessSnapshot"];
+
+        // Phase A: failure/missing URL on first sweep, real event arrives before recovery,
+        // then recovery succeeds before the 2-minute max hold with zero repeated transitions.
+        yield* TestClock.setTime(DateTime.toEpochMillis(restartTime));
+        let failPhaseA = failureMode !== "missing-url";
+        const eventsA = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const pullsA = yield* Queue.unbounded<void>();
+        const phaseA = yield* makeTestRelay({
+          linked: failureMode !== "missing-url",
+          getAgentAwarenessSnapshot: makeSnapshotWrapper(() => failPhaseA),
+          domainEvents: Stream.fromEffectRepeat(
+            Queue.offer(pullsA, undefined).pipe(Effect.andThen(Queue.take(eventsA))),
+          ),
+        });
+        yield* phaseA.relay.start();
+        yield* Queue.take(pullsA);
+
+        // First sweep fires at +1s (and for hang, times out at +30s).
+        yield* TestClock.adjust("1 second");
+        if (failureMode === "hang") {
+          yield* TestClock.adjust("30 seconds");
+        }
+        yield* phaseA.relay.drain;
+
+        if (failureMode === "missing-url") {
+          yield* linkSecrets(phaseA.secrets);
+        }
+        const renameTimeA = DateTime.makeUnsafe("2026-09-04T12:00:32.000Z");
+        const renameEventA: OrchestrationV2DomainEvent = {
+          id: EventId.make(`event:r32:${failureMode}:rename-a`),
+          type: "thread.metadata-updated",
+          threadId: parentId,
+          occurredAt: renameTimeA,
+          payload: { ...parentPayload, title: "Parent renamed A", updatedAt: renameTimeA },
+        };
+        yield* store.apply(renameEventA);
+        yield* Queue.offer(eventsA, renameEventA);
+        yield* Queue.take(pullsA);
+        yield* phaseA.relay.drain;
+
+        // Gate must still be holding: zero partial running publication before a successful scan.
+        assert.deepEqual(phaseA.publications, []);
+
+        // Allow the next retry (+5s backoff) to succeed.
+        failPhaseA = false;
+        yield* TestClock.adjust("5 seconds");
+        yield* phaseA.relay.drain;
+
+        assert.deepEqual(
+          phaseA.publications.map((p) => ({
+            threadId: p.state?.threadId,
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [
+            {
+              threadId: parentId,
+              phase: "waiting_for_approval",
+              updatedAt: DateTime.formatIso(renameTimeA),
+            },
+          ],
+        );
+
+        // Resolve the local child wait and add a remote waiting child for Phase B so degraded
+        // mode proves main's output (running, remote layer off) and recovery restores remote waits.
+        yield* store.apply({
+          id: EventId.make(`event:r32:${failureMode}:local-child-resolved`),
+          type: "runtime-request.updated",
+          threadId: localChildId,
+          runId: localChildRunId,
+          nodeId: localChildNodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: restartTime,
+          payload: {
+            id: RuntimeRequestId.make(`req:r32:${failureMode}:local`),
+            nodeId: localChildNodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "command",
+            status: "resolved",
+            responseCapability: { type: "message" },
+            createdAt: remoteTime,
+            resolvedAt: restartTime,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r32:${failureMode}:remote-child-created`),
+          type: "thread.created",
+          threadId: remoteChildId,
+          occurredAt: t0,
+          payload: {
+            ...parentPayload,
+            id: remoteChildId,
+            title: "Remote child",
+            lineage: {
+              rootThreadId: parentId,
+              parentThreadId: parentId,
+              relationshipToParent: "subagent" as const,
+            },
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r32:${failureMode}:remote-child-run`),
+          type: "run.created",
+          threadId: remoteChildId,
+          runId: remoteChildRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: t0,
+          payload: {
+            id: remoteChildRunId,
+            threadId: remoteChildId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:r32:${failureMode}:remote-child`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: t0,
+            startedAt: t0,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r32:${failureMode}:remote-child-remote`),
+          type: "subagent.updated",
+          threadId: remoteChildId,
+          runId: remoteChildRunId,
+          nodeId: NodeId.make(`subagent:r32:${failureMode}`),
+          driver,
+          providerInstanceId,
+          occurredAt: remoteTime,
+          payload: {
+            id: NodeId.make(`subagent:r32:${failureMode}`),
+            threadId: remoteChildId,
+            runId: remoteChildRunId,
+            parentNodeId: NodeId.make(`node:r32:${failureMode}`),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Remote approval",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "running",
+            result: null,
+            startedAt: remoteTime,
+            completedAt: null,
+            updatedAt: remoteTime,
+            remoteChild: {
+              environmentId: EnvironmentId.make(`env:r32:${failureMode}`),
+              threadId: ThreadId.make(`thread:r32:${failureMode}:remote`),
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(remoteTime),
+                title: "Remote worker",
+                workState: "working",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: 0,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: EnvironmentId.make(`env:r32:${failureMode}`),
+                    threadId: ThreadId.make(`thread:r32:${failureMode}:remote`),
+                    requestId: RuntimeRequestId.make(`req:r32:${failureMode}`),
+                    revision: 1,
+                    kind: "command",
+                    responseType: "live",
+                    firstObservedAt: DateTime.formatIso(remoteTime),
+                  },
+                ],
+              },
+            },
+          },
+        });
+
+        // Phase B: failure/missing URL persists past the 2-minute max hold -> lifts into
+        // degraded mode (main's output only, remote layer off), then recovers to full state.
+        yield* TestClock.setTime(DateTime.toEpochMillis(restartTime));
+        let failPhaseB = failureMode !== "missing-url";
+        const eventsB = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const pullsB = yield* Queue.unbounded<void>();
+        const phaseB = yield* makeTestRelay({
+          linked: failureMode !== "missing-url",
+          getAgentAwarenessSnapshot: makeSnapshotWrapper(() => failPhaseB),
+          domainEvents: Stream.fromEffectRepeat(
+            Queue.offer(pullsB, undefined).pipe(Effect.andThen(Queue.take(eventsB))),
+          ),
+        });
+        yield* phaseB.relay.start();
+        yield* Queue.take(pullsB);
+
+        yield* TestClock.adjust("1 second");
+        yield* phaseB.relay.drain;
+
+        const renameTimeB1 = DateTime.makeUnsafe("2026-09-04T12:00:02.000Z");
+        const renameEventB1: OrchestrationV2DomainEvent = {
+          id: EventId.make(`event:r32:${failureMode}:rename-b1`),
+          type: "thread.metadata-updated",
+          threadId: parentId,
+          occurredAt: renameTimeB1,
+          payload: { ...parentPayload, title: "Parent renamed B1", updatedAt: renameTimeB1 },
+        };
+        yield* store.apply(renameEventB1);
+        yield* Queue.offer(eventsB, renameEventB1);
+        yield* Queue.take(pullsB);
+        yield* phaseB.relay.drain;
+        assert.deepEqual(phaseB.publications, []);
+
+        // Advance past the 2-minute max hold in steps so retries/timeouts and the deadline fire.
+        yield* TestClock.adjust("30 seconds");
+        yield* TestClock.adjust("30 seconds");
+        yield* TestClock.adjust("30 seconds");
+        yield* TestClock.adjust("30 seconds");
+        yield* phaseB.relay.drain;
+
+        if (failureMode === "missing-url") {
+          assert.deepEqual(phaseB.publications, []);
+          yield* linkSecrets(phaseB.secrets);
+        } else {
+          // Degraded mode must publish main's exact output (running, remote layer off).
+          assert.deepEqual(
+            phaseB.publications.map((p) => ({
+              threadId: p.state?.threadId,
+              phase: p.state?.phase,
+            })),
+            [{ threadId: parentId, phase: "running" }],
+          );
+        }
+
+        // A real event in degraded mode keeps using main's output with the remote layer off.
+        const renameTimeB2 = DateTime.makeUnsafe("2026-09-04T12:02:10.000Z");
+        const renameEventB2: OrchestrationV2DomainEvent = {
+          id: EventId.make(`event:r32:${failureMode}:rename-b2`),
+          type: "thread.metadata-updated",
+          threadId: parentId,
+          occurredAt: renameTimeB2,
+          payload: { ...parentPayload, title: "Parent renamed B2", updatedAt: renameTimeB2 },
+        };
+        yield* store.apply(renameEventB2);
+        yield* Queue.offer(eventsB, renameEventB2);
+        yield* Queue.take(pullsB);
+        yield* phaseB.relay.drain;
+
+        assert.equal(
+          phaseB.publications.every((p) => p.state?.phase === "running"),
+          true,
+        );
+        assert.equal(phaseB.publications.length >= 1, true);
+
+        // Now recover catch-up; two-phase flush turns the remote layer back on and publishes full state.
+        failPhaseB = false;
+        yield* phaseB.relay.requestCatchUp();
+        yield* TestClock.adjust("1 minute");
+        yield* phaseB.relay.drain;
+
+        const lastPublication = phaseB.publications.at(-1);
+        assert.deepEqual(
+          {
+            threadId: lastPublication?.state?.threadId,
+            phase: lastPublication?.state?.phase,
+            updatedAt: lastPublication?.state?.updatedAt,
+          },
+          {
+            threadId: parentId,
+            phase: "waiting_for_approval",
+            updatedAt: DateTime.formatIso(remoteTime),
+          },
+        );
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
           ),
         ),
       ),
