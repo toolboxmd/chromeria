@@ -226,10 +226,14 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
   hideCompactToggle: boolean;
   keepFullHistory: boolean;
   onToggleKeepFullHistory: () => void;
+  plainSend?: boolean;
+  emptyPrimaryAction?: React.ReactNode;
 }) {
   return (
     <>
       <ComposerPrimaryActions
+        plainSend={props.plainSend === true}
+        emptyPrimaryAction={props.emptyPrimaryAction}
         compact={props.compact}
         canOperateThread={props.canOperateThread}
         pendingAction={props.pendingAction}

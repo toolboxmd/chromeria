@@ -37,6 +37,8 @@ export function SettingsRow(props: {
   const onPress = () => {
     if (props.target) {
       if (inList) openSettings(navigation, props.target);
+      // Narrowed first: TypeScript cannot check navigate against a union of more than 25 names.
+      else if (props.target === "SettingsThreadRows") navigation.navigate(props.target);
       else navigation.navigate(props.target);
     } else if (props.fullScreenTarget) {
       navigation.navigate(props.fullScreenTarget);
