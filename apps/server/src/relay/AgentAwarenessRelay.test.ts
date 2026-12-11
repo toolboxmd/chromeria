@@ -13139,4 +13139,447 @@ describe("filters expired remote waits before selection so they never hide a liv
         ),
       ),
   );
+
+  it.effect.each(["archived-intermediary", "corrupt-intermediary"] as const)(
+    "walks owner chain through archived and unreadable intermediaries without schema-decoding intermediates (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const remoteLiveTime = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+        const localLiveTime = DateTime.makeUnsafe("2026-09-04T11:58:00.000Z");
+        const catchUpTime = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
+        const renameTime = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+        yield* TestClock.setTime(DateTime.toEpochMillis(catchUpTime));
+
+        const threadAId = THREAD_ID;
+        const threadARunId = RunId.make(`run:r28:${scenario}:a`);
+        const sideChatPId = ThreadId.make(`thread:r28:${scenario}:p`);
+        const sideChatPRunId = RunId.make(`run:r28:${scenario}:p`);
+        const subagentCId = ThreadId.make(`thread:r28:${scenario}:c`);
+        const subagentCRunId = RunId.make(`run:r28:${scenario}:c`);
+        const secretItemCId = TurnItemId.make(`item:r28:${scenario}:c-secret`);
+        const secretNodeCId = NodeId.make(`node:r28:${scenario}:c-secret`);
+        const cmdReqCId = RuntimeRequestId.make(`req:r28:${scenario}:c-cmd`);
+        const cmdNodeCId = NodeId.make(`node:r28:${scenario}:c-cmd`);
+
+        const threadAPayload = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: threadAId,
+          projectId: PROJECT_ID,
+          title: "Thread A",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            rootThreadId: threadAId,
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+          forkedFrom: null,
+          createdAt: sept2Time,
+          updatedAt: sept2Time,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        yield* store.apply({
+          id: EventId.make(`event:r28:${scenario}:a-created`),
+          type: "thread.created",
+          threadId: threadAId,
+          occurredAt: sept2Time,
+          payload: threadAPayload,
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r28:${scenario}:a-run`),
+          type: "run.created",
+          threadId: threadAId,
+          runId: threadARunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: threadARunId,
+            threadId: threadAId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:r28:${scenario}:a`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        // Thread A has a live remote wait at 11:55Z: opposite phase from C's repaired wait so
+        // remote takeover vs main's rolled-up local wait is unmistakable.
+        const remoteKind = scenario === "archived-intermediary" ? "command" : "user_input";
+        yield* store.apply({
+          id: EventId.make(`event:r28:${scenario}:a-remote`),
+          type: "subagent.updated",
+          threadId: threadAId,
+          runId: threadARunId,
+          nodeId: NodeId.make(`subagent:r28:${scenario}:a-remote`),
+          driver,
+          providerInstanceId,
+          occurredAt: remoteLiveTime,
+          payload: {
+            id: NodeId.make(`subagent:r28:${scenario}:a-remote`),
+            threadId: threadAId,
+            runId: threadARunId,
+            parentNodeId: NodeId.make(`node:r28:${scenario}:a-remote`),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Thread A remote wait",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "running",
+            result: null,
+            startedAt: remoteLiveTime,
+            completedAt: null,
+            updatedAt: remoteLiveTime,
+            remoteChild: {
+              environmentId: EnvironmentId.make(`env:r28:${scenario}`),
+              threadId: ThreadId.make(`thread:r28:${scenario}:remote`),
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(remoteLiveTime),
+                title: "Remote worker",
+                workState: "working",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: remoteKind === "user_input" ? 1 : 0,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: EnvironmentId.make(`env:r28:${scenario}`),
+                    threadId: ThreadId.make(`thread:r28:${scenario}:remote`),
+                    requestId: RuntimeRequestId.make(`req:r28:${scenario}:remote`),
+                    revision: 1,
+                    kind: remoteKind,
+                    responseType: "live",
+                    firstObservedAt: DateTime.formatIso(remoteLiveTime),
+                  },
+                ],
+              },
+            },
+          },
+        });
+
+        // Side chat P under A: archived in scenario 1; active & completed with leap-second
+        // createdAt in scenario 2.
+        yield* store.apply({
+          id: EventId.make(`event:r28:${scenario}:p-created`),
+          type: "thread.created",
+          threadId: sideChatPId,
+          occurredAt: sept2Time,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: sideChatPId,
+            projectId: PROJECT_ID,
+            title: "Side chat P",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: threadAId,
+              parentThreadId: threadAId,
+              relationshipToParent: null,
+              sideChat: true,
+            },
+            forkedFrom: null,
+            createdAt: sept2Time,
+            updatedAt: sept2Time,
+            archivedAt: scenario === "archived-intermediary" ? sept2Time : null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r28:${scenario}:p-run`),
+          type: "run.created",
+          threadId: sideChatPId,
+          runId: sideChatPRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: sideChatPRunId,
+            threadId: sideChatPId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:r28:${scenario}:p`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: sept2Time,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        // Active subagent C under side chat P.
+        yield* store.apply({
+          id: EventId.make(`event:r28:${scenario}:c-created`),
+          type: "thread.created",
+          threadId: subagentCId,
+          occurredAt: localLiveTime,
+          payload: {
+            createdBy: "agent",
+            creationSource: "mcp",
+            id: subagentCId,
+            projectId: PROJECT_ID,
+            title: "Subagent C",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: threadAId,
+              parentThreadId: sideChatPId,
+              relationshipToParent: "subagent",
+            },
+            forkedFrom: null,
+            createdAt: localLiveTime,
+            updatedAt: localLiveTime,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r28:${scenario}:c-run`),
+          type: "run.created",
+          threadId: subagentCId,
+          runId: subagentCRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: localLiveTime,
+          payload: {
+            id: subagentCRunId,
+            threadId: subagentCId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:r28:${scenario}:c`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: localLiveTime,
+            startedAt: localLiveTime,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        if (scenario === "archived-intermediary") {
+          yield* store.apply({
+            id: EventId.make(`event:r28:${scenario}:c-secret`),
+            type: "turn-item.updated",
+            threadId: subagentCId,
+            runId: subagentCRunId,
+            nodeId: secretNodeCId,
+            driver,
+            providerInstanceId,
+            occurredAt: localLiveTime,
+            payload: {
+              id: secretItemCId,
+              threadId: subagentCId,
+              runId: subagentCRunId,
+              nodeId: secretNodeCId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "waiting",
+              title: "Subagent secret",
+              startedAt: localLiveTime,
+              completedAt: null,
+              updatedAt: localLiveTime,
+              type: "secret_request",
+              label: "Subagent secret",
+              reason: "Need token",
+              secretStatus: "pending",
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_set(payload_json, '$.startedAt', '2026-09-02T23:59:60Z')
+            WHERE turn_item_id = ${secretItemCId}
+          `;
+        } else {
+          yield* store.apply({
+            id: EventId.make(`event:r28:${scenario}:c-cmd`),
+            type: "runtime-request.updated",
+            threadId: subagentCId,
+            runId: subagentCRunId,
+            nodeId: cmdNodeCId,
+            driver,
+            providerInstanceId,
+            occurredAt: localLiveTime,
+            payload: {
+              id: cmdReqCId,
+              nodeId: cmdNodeCId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "command",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: localLiveTime,
+              resolvedAt: null,
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_set(payload_json, '$.createdAt', '2026-09-02T23:59:60Z')
+            WHERE thread_id = ${sideChatPId}
+          `;
+        }
+
+        // 1. Broken state: A's rename at 12:01Z must publish main's running@12:01Z (never A's
+        // remote wait at 11:55Z), because C rolls up to A through P.
+        const brokenEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const brokenPulls = yield* Queue.unbounded<void>();
+        const brokenRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromEffectRepeat(
+            Queue.offer(brokenPulls, undefined).pipe(Effect.andThen(Queue.take(brokenEvents))),
+          ),
+        });
+        yield* brokenRun.relay.start();
+        yield* Queue.take(brokenPulls);
+        yield* TestClock.adjust("1 second");
+        yield* brokenRun.relay.drain;
+
+        yield* TestClock.setTime(DateTime.toEpochMillis(renameTime));
+        const renameA: OrchestrationV2DomainEvent = {
+          id: EventId.make(`event:r28:${scenario}:a-rename`),
+          type: "thread.metadata-updated",
+          threadId: threadAId,
+          occurredAt: renameTime,
+          payload: { ...threadAPayload, title: "Thread A renamed", updatedAt: renameTime },
+        };
+        yield* store.apply(renameA);
+        yield* Queue.offer(brokenEvents, renameA);
+        yield* Queue.take(brokenPulls);
+        yield* brokenRun.relay.drain;
+
+        const brokenFinal = brokenRun.publications
+          .filter((p) => p.state?.threadId === threadAId)
+          .at(-1);
+        assert.deepEqual(
+          {
+            phase: brokenFinal?.state?.phase,
+            updatedAt: brokenFinal?.state?.updatedAt,
+            threadTitle: brokenFinal?.state?.threadTitle,
+          },
+          {
+            phase: "running",
+            updatedAt: DateTime.formatIso(renameTime),
+            threadTitle: "Thread A renamed",
+          },
+        );
+        assert.isFalse(
+          brokenRun.publications.some(
+            (p) =>
+              p.state?.phase === "waiting_for_approval" || p.state?.phase === "waiting_for_input",
+          ),
+          `expected no remote wait publication on ${scenario}, got ${JSON.stringify(
+            brokenRun.publications.map((p) => ({
+              phase: p.state?.phase,
+              updatedAt: p.state?.updatedAt,
+            })),
+          )}`,
+        );
+
+        // 2. Repaired control: fix the leap-second timestamp -> main reaches C through P (even
+        // while P remains archived in scenario 1) and publishes C's local wait, not A's remote wait.
+        if (scenario === "archived-intermediary") {
+          yield* sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_set(payload_json, '$.startedAt', ${DateTime.formatIso(localLiveTime)})
+            WHERE turn_item_id = ${secretItemCId}
+          `;
+        } else {
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_set(payload_json, '$.createdAt', ${DateTime.formatIso(sept2Time)})
+            WHERE thread_id = ${sideChatPId}
+          `;
+        }
+        const repairedRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* repairedRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* repairedRun.relay.drain;
+
+        const expectedLocalPhase =
+          scenario === "archived-intermediary" ? "waiting_for_input" : "waiting_for_approval";
+        const remotePhase =
+          scenario === "archived-intermediary" ? "waiting_for_approval" : "waiting_for_input";
+        const repairedPhases = repairedRun.publications
+          .filter((p) => p.state?.threadId === threadAId)
+          .map((p) => p.state?.phase);
+        assert.isFalse(
+          repairedPhases.includes(remotePhase),
+          `repaired ${scenario} leaked remote ${remotePhase}: ${JSON.stringify(repairedPhases)}`,
+        );
+        assert.strictEqual(repairedPhases.at(-1), expectedLocalPhase);
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
 });

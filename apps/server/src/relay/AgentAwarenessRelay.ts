@@ -1,6 +1,7 @@
-import type {
-  AgentAwarenessThread,
-  LocalPendingWaitAwareness,
+import {
+  rollsUpToParentAwareness,
+  type AgentAwarenessThread,
+  type LocalPendingWaitAwareness,
 } from "../orchestration-v2/ProjectionStore.ts";
 import {
   isListedThreadLineage,
@@ -1218,16 +1219,35 @@ export const make = Effect.gen(function* () {
   ) {
     const seen = new Set<ThreadId>([child.id]);
     let current: AgentAwarenessThread | null = child;
-    while (
-      current?.lineage.relationshipToParent === "subagent" ||
-      current?.lineage.sideChat === true
-    ) {
+    while (current !== null && rollsUpToParentAwareness(current.lineage)) {
       const parentId: ThreadId | null = current.lineage.parentThreadId;
       if (parentId === null || seen.has(parentId)) return null;
       seen.add(parentId);
       current = knownById?.get(parentId) ?? (yield* readAwarenessThread(parentId));
     }
     return current?.id ?? null;
+  });
+
+  const resolveChildOwnerThreadId = Effect.fnUntraced(function* (
+    child: AgentAwarenessThread,
+    knownById?: ReadonlyMap<ThreadId, AgentAwarenessThread>,
+  ) {
+    if (child.ownerThreadId !== undefined) {
+      return child.ownerThreadId !== null && child.ownerThreadId !== child.id
+        ? child.ownerThreadId
+        : null;
+    }
+    return yield* findTopLevelThreadId(child, knownById).pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterruptsOnly(cause),
+        (cause) =>
+          Effect.logWarning("skipping waiting child whose parent chain could not be read", {
+            threadId: child.id,
+            parentThreadId: child.lineage.parentThreadId,
+            cause: Cause.pretty(cause),
+          }).pipe(Effect.as(null)),
+      ),
+    );
   });
 
   const trackSubagentRequest = Effect.fnUntraced(function* (
@@ -1238,13 +1258,20 @@ export const make = Effect.gen(function* () {
     const previous = subagentRequests.get(threadId);
     const hasDurableLocalWait = hasAnyLocalChildWait(threadShell);
     const previousDurableParent = durableLocalChildParents.get(threadId);
+    const shellOwnerThreadId =
+      threadShell !== null &&
+      threadShell.ownerThreadId !== undefined &&
+      threadShell.ownerThreadId !== null &&
+      threadShell.ownerThreadId !== threadId
+        ? threadShell.ownerThreadId
+        : null;
     // An unchanged wait still republishes its parent: a relink catch-up reaches it only here.
     if (threadShell === null || requestId === undefined) {
       if (hasDurableLocalWait && threadShell !== null) {
         const topLevelThreadId =
           previousDurableParent ??
           previous?.topLevelThreadId ??
-          (yield* findTopLevelThreadId(threadShell));
+          (yield* resolveChildOwnerThreadId(threadShell));
         if (topLevelThreadId !== null) {
           durableLocalChildParents.set(threadId, topLevelThreadId);
           if (previous !== undefined) {
@@ -1265,8 +1292,19 @@ export const make = Effect.gen(function* () {
       }
       return;
     }
+    if (hasDurableLocalWait && shellOwnerThreadId !== null) {
+      durableLocalChildParents.set(threadId, shellOwnerThreadId);
+    }
     const topLevelThreadId =
-      previous?.topLevelThreadId ?? (yield* findTopLevelThreadId(threadShell));
+      previous?.topLevelThreadId ??
+      (yield* findTopLevelThreadId(threadShell).pipe(
+        Effect.tapCause((cause) => {
+          if (Cause.hasInterruptsOnly(cause) || shellOwnerThreadId === null) {
+            return Effect.void;
+          }
+          return enqueueTopLevelPublish(shellOwnerThreadId);
+        }),
+      ));
     if (topLevelThreadId === null) return;
     subagentRequests.set(threadId, { topLevelThreadId, requestId });
     durableLocalChildParents.set(threadId, topLevelThreadId);
@@ -1314,7 +1352,7 @@ export const make = Effect.gen(function* () {
     for (const thread of knownThreads) knownById.set(thread.id, thread);
     for (const thread of candidates) knownById.set(thread.id, thread);
     for (const candidate of candidates) {
-      if (isListedThreadLineage(candidate.lineage)) continue;
+      if (!rollsUpToParentAwareness(candidate.lineage)) continue;
       const hasRemoteWait =
         candidate.archivedAt === null && (candidate.remotePendingRequests?.length ?? 0) > 0;
       const hasLocalWait = hasAnyLocalChildWait(candidate);
@@ -1322,17 +1360,7 @@ export const make = Effect.gen(function* () {
       const needsRemoteRecord = hasRemoteWait && !remoteChildParents.has(candidate.id);
       const needsLocalRecord = hasLocalWait && !durableLocalChildParents.has(candidate.id);
       if (!needsRemoteRecord && !needsLocalRecord) continue;
-      const topLevelThreadId = yield* findTopLevelThreadId(candidate, knownById).pipe(
-        Effect.catchCauseIf(
-          (cause) => !Cause.hasInterruptsOnly(cause),
-          (cause) =>
-            Effect.logWarning("skipping waiting child whose parent chain could not be read", {
-              threadId: candidate.id,
-              parentThreadId: candidate.lineage.parentThreadId,
-              cause: Cause.pretty(cause),
-            }).pipe(Effect.as(null)),
-        ),
-      );
+      const topLevelThreadId = yield* resolveChildOwnerThreadId(candidate, knownById);
       if (topLevelThreadId !== null) {
         if (needsRemoteRecord) {
           remoteChildParents.set(candidate.id, topLevelThreadId);
@@ -1478,7 +1506,8 @@ export const make = Effect.gen(function* () {
       yield* enqueueTopLevelPublish(previousTopLevelThreadId);
       return;
     }
-    const topLevelThreadId = previousTopLevelThreadId ?? (yield* findTopLevelThreadId(threadShell));
+    const topLevelThreadId =
+      previousTopLevelThreadId ?? (yield* resolveChildOwnerThreadId(threadShell));
     if (topLevelThreadId === null) return;
     remoteChildParents.set(threadId, topLevelThreadId);
     yield* enqueueTopLevelPublish(topLevelThreadId);

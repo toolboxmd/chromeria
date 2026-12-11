@@ -1609,6 +1609,8 @@ export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
   > & {
     readonly remotePendingRequests?: ReadonlyArray<SubagentRequestAwareness>;
     readonly localPendingWaits?: ReadonlyArray<LocalPendingWaitAwareness>;
+    /** Top-level awareness owner resolved through raw lineage without schema-decoding intermediates. */
+    readonly ownerThreadId?: ThreadId | null;
   };
 
 type ShellThreadRow = {
@@ -2360,10 +2362,20 @@ function decodeRemotePendingRequestsRow(raw: string | null): RemotePendingReques
   return summarizeRemotePendingRequests(entries);
 }
 
-function readRawThreadLineage(payloadJson: string): {
+export function rollsUpToParentAwareness(lineage: {
+  readonly relationshipToParent?: string | null | undefined;
+  readonly sideChat?: boolean | undefined;
+}): boolean {
+  return lineage.relationshipToParent === "subagent" || lineage.sideChat === true;
+}
+
+interface RawThreadLineage {
   readonly parentThreadId: ThreadId | null;
-  readonly isListed: boolean;
-} | null {
+  readonly relationshipToParent: string | null;
+  readonly sideChat: boolean;
+}
+
+function readRawThreadLineage(payloadJson: string): RawThreadLineage | null {
   try {
     const parsed: unknown = JSON.parse(payloadJson);
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
@@ -2374,8 +2386,10 @@ function readRawThreadLineage(payloadJson: string): {
       typeof record.parentThreadId === "string" && record.parentThreadId.length > 0
         ? ThreadId.make(record.parentThreadId)
         : null;
-    const isListed = record.relationshipToParent !== "subagent" && record.sideChat !== true;
-    return { parentThreadId, isListed };
+    const relationshipToParent =
+      typeof record.relationshipToParent === "string" ? record.relationshipToParent : null;
+    const sideChat = record.sideChat === true;
+    return { parentThreadId, relationshipToParent, sideChat };
   } catch {
     return null;
   }
@@ -12589,54 +12603,100 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       },
     );
 
-    const resolveUnreadableAwarenessThread = Effect.fnUntraced(function* (
+    // Walk parentThreadId matching main's rollup (archived intermediaries included, raw lineage JSON
+    // only so corrupt fields on intermediates never break the chain). Stop at the last reached thread
+    // if a link is missing or unparseable.
+    const resolveAwarenessOwnerThread = Effect.fnUntraced(function* (
       id: ThreadId,
+      knownOwnLineage?: RawThreadLineage,
+      knownLineageById?: Map<
+        ThreadId,
+        { readonly found: boolean; readonly lineage: RawThreadLineage | null }
+      >,
     ): Effect.fn.Return<UnreadableAwarenessThread> {
-      const ownRows = yield* sql<{ readonly payload_json: string }>`
-        SELECT payload_json
-        FROM orchestration_v2_projection_threads
-        WHERE thread_id = ${id}
-        LIMIT 1
-      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly payload_json: string }>));
+      const readLineage = Effect.fnUntraced(function* (targetId: ThreadId): Effect.fn.Return<{
+        readonly found: boolean;
+        readonly lineage: RawThreadLineage | null;
+      }> {
+        const cached = knownLineageById?.get(targetId);
+        if (cached !== undefined) return cached;
+        const rows = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${targetId}
+            AND deleted_at IS NULL
+          LIMIT 1
+        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly payload_json: string }>));
+        const row = rows[0];
+        if (row === undefined) {
+          const entry = { found: false, lineage: null };
+          knownLineageById?.set(targetId, entry);
+          return entry;
+        }
+        const entry = { found: true, lineage: readRawThreadLineage(row.payload_json) };
+        knownLineageById?.set(targetId, entry);
+        return entry;
+      });
+
       const ownLineage =
-        ownRows[0] !== undefined ? readRawThreadLineage(ownRows[0].payload_json) : null;
+        knownOwnLineage !== undefined ? knownOwnLineage : (yield* readLineage(id)).lineage;
       if (ownLineage === null) {
         return { threadId: id, parentThreadId: null, ownerThreadId: id };
       }
-      if (ownLineage.isListed) {
-        // Listed threads (including forks sharing a root) own only themselves, never siblings or root.
-        return { threadId: id, parentThreadId: ownLineage.parentThreadId, ownerThreadId: id };
-      }
       const seen = new Set<ThreadId>([id]);
-      let nextParentId = ownLineage.parentThreadId;
-      let nearestReadableAncestor: ThreadId | null = null;
-      let ownerThreadId: ThreadId | null = null;
-      while (nextParentId !== null && !seen.has(nextParentId)) {
+      let lastReachedId: ThreadId = id;
+      let currentLineage: RawThreadLineage = ownLineage;
+      while (rollsUpToParentAwareness(currentLineage)) {
+        const nextParentId = currentLineage.parentThreadId;
+        if (nextParentId === null || seen.has(nextParentId)) break;
         seen.add(nextParentId);
-        const parentRows = yield* sql<{ readonly payload_json: string }>`
-          SELECT payload_json
-          FROM orchestration_v2_projection_threads
-          WHERE thread_id = ${nextParentId}
-            AND deleted_at IS NULL
-            AND archived_at IS NULL
-          LIMIT 1
-        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly payload_json: string }>));
-        const parentRow = parentRows[0];
-        if (parentRow === undefined) break;
-        const parentLineage = readRawThreadLineage(parentRow.payload_json);
-        if (parentLineage === null) break;
-        nearestReadableAncestor = nextParentId;
-        if (parentLineage.isListed) {
-          ownerThreadId = nextParentId;
-          break;
-        }
-        nextParentId = parentLineage.parentThreadId;
+        const parent = yield* readLineage(nextParentId);
+        if (!parent.found) break;
+        lastReachedId = nextParentId;
+        if (parent.lineage === null) break;
+        currentLineage = parent.lineage;
       }
       return {
         threadId: id,
         parentThreadId: ownLineage.parentThreadId,
-        ownerThreadId: ownerThreadId ?? nearestReadableAncestor ?? ownLineage.parentThreadId ?? id,
+        ownerThreadId: lastReachedId,
       };
+    });
+
+    const attachAwarenessOwnerThreadIds = Effect.fnUntraced(function* (
+      awarenessThreads: ReadonlyArray<AgentAwarenessThread>,
+    ): Effect.fn.Return<ReadonlyArray<AgentAwarenessThread>> {
+      if (!awarenessThreads.some((thread) => rollsUpToParentAwareness(thread.lineage))) {
+        return awarenessThreads;
+      }
+      const knownLineageById = new Map<
+        ThreadId,
+        { readonly found: boolean; readonly lineage: RawThreadLineage | null }
+      >();
+      for (const thread of awarenessThreads) {
+        knownLineageById.set(thread.id, {
+          found: true,
+          lineage: {
+            parentThreadId: thread.lineage.parentThreadId,
+            relationshipToParent: thread.lineage.relationshipToParent,
+            sideChat: thread.lineage.sideChat === true,
+          },
+        });
+      }
+      const enriched: Array<AgentAwarenessThread> = [];
+      for (const thread of awarenessThreads) {
+        if (!rollsUpToParentAwareness(thread.lineage)) {
+          enriched.push(thread);
+          continue;
+        }
+        const resolved = yield* resolveAwarenessOwnerThread(
+          thread.id,
+          knownLineageById.get(thread.id)?.lineage ?? undefined,
+          knownLineageById,
+        );
+        enriched.push({ ...thread, ownerThreadId: resolved.ownerThreadId });
+      }
+      return enriched;
     });
 
     const readSingleAwarenessThreadIsolated = (id: ThreadId) =>
@@ -12662,7 +12722,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 threadId: id,
                 cause: Cause.pretty(cause),
               }).pipe(
-                Effect.andThen(resolveUnreadableAwarenessThread(id)),
+                Effect.andThen(resolveAwarenessOwnerThread(id)),
                 Effect.map((unreadable) => ({
                   _tag: "unreadable" as const,
                   unreadable,
@@ -12738,7 +12798,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               }
             }
           }
-          return unreadableThreads.length > 0 ? { threads, unreadableThreads } : { threads };
+          const enrichedThreads = yield* attachAwarenessOwnerThreadIds(threads);
+          return unreadableThreads.length > 0
+            ? { threads: enrichedThreads, unreadableThreads }
+            : { threads: enrichedThreads };
         }
 
         if (threadId === undefined && options?.completedAfter !== undefined) {
@@ -12855,7 +12918,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             (row) => !mainCandidateIds.has(row.thread_id),
           );
           if (extraRemoteCandidates.length === 0) {
-            return { threads: mainThreads };
+            return { threads: yield* attachAwarenessOwnerThreadIds(mainThreads) };
           }
           const remoteListedThreads: Array<AgentAwarenessThread> = [];
           const remoteChildThreads: Array<AgentAwarenessThread> = [];
@@ -12866,10 +12929,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             if (decoded._tag === "unreadable") continue;
             for (const thread of decoded.threads) {
               if ((thread.remotePendingRequests?.length ?? 0) === 0) continue;
-              if (
-                thread.lineage.relationshipToParent === "subagent" ||
-                thread.lineage.sideChat === true
-              ) {
+              if (rollsUpToParentAwareness(thread.lineage)) {
                 remoteChildThreads.push(thread);
               } else {
                 remoteListedThreads.push(thread);
@@ -12877,17 +12937,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             }
           }
           if (remoteListedThreads.length === 0 && remoteChildThreads.length === 0) {
-            return { threads: mainThreads };
+            return { threads: yield* attachAwarenessOwnerThreadIds(mainThreads) };
           }
           const mainListedThreads = mainThreads.filter((thread) => !mainChildIds.has(thread.id));
           const mainChildThreads = mainThreads.filter((thread) => mainChildIds.has(thread.id));
           return {
-            threads: [
+            threads: yield* attachAwarenessOwnerThreadIds([
               ...mainListedThreads,
               ...remoteListedThreads,
               ...mainChildThreads,
               ...remoteChildThreads,
-            ],
+            ]),
           };
         }
 
@@ -12901,7 +12961,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           }),
         );
         const threads = yield* decodeAwarenessRowBundle(bundle);
-        return { threads };
+        return {
+          threads: threadId !== undefined ? yield* attachAwarenessOwnerThreadIds(threads) : threads,
+        };
       },
       Effect.mapError(shellSnapshotReadError),
     );
