@@ -814,20 +814,18 @@ const IssueRow = memo(function IssueRow({
     >
       {/* The glyph of the status the row names, where it names one. */}
       <IssueStatusGlyph status={reason?.kind === "status" ? reason.status : status} />
+      {/* Covers the row, so the title, second line and update time open the Issue. The second
+          line's own link comes later in the DOM and stays clickable above it. */}
+      <button
+        type="button"
+        aria-current={selected ? "true" : undefined}
+        aria-label={entry.title}
+        className="absolute inset-0"
+        onClick={() => onOpen(entry)}
+      />
       <PullRequestRowLines
         number={<span className={PULL_REQUEST_ROW_NUMBER_CLASS}>#{entry.number}</span>}
-        title={
-          <button
-            type="button"
-            aria-current={selected ? "true" : undefined}
-            // Its hit area covers the row, so the second line and the update time open the Issue
-            // too. Only the title is inside it: the second line holds a link of its own.
-            className="block max-w-full truncate text-left after:absolute after:inset-0"
-            onClick={() => onOpen(entry)}
-          >
-            {entry.title}
-          </button>
-        }
+        title={entry.title}
         status={
           <>
             {showGroupLabel ? (
