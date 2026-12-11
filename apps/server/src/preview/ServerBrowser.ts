@@ -2113,7 +2113,7 @@ const make = Effect.gen(function* () {
                   const site = siteOf(response.url());
                   if (
                     site !== undefined &&
-                    maySelfResolveChallenge(verdict) &&
+                    maySelfResolveChallenge(verdict, html) &&
                     !tab.closing &&
                     siteHolds.covering(siteHoldScope(tab), tab.threadId, site).length === 0
                   ) {
