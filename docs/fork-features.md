@@ -4112,7 +4112,7 @@ sources and reasons.
 ```json
 {
   "id": "stacked-merge-worktree-cleanup",
-  "purpose": "Merge cleanup removes a worktree whose pull request merged into a stack parent or other non-default base, when the PR names the worktree's exact head. Drop when upstream accepts merged stacked pull requests.",
+  "purpose": "Merge cleanup is on by default, accepts pull requests merged into a stack parent or other non-default base, and removes worktrees for closed-unmerged PRs when the PR names the worktree's exact pushed head (preserving branches). Drop when upstream matches these defaults and rules.",
   "issues": ["https://github.com/toolboxmd/chromeria/issues/197"],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/688"],
   "newFiles": ["apps/server/src/fork/stackedMergeCleanup.ts"],
@@ -4120,9 +4120,16 @@ sources and reasons.
   "sharedFiles": [
     "apps/server/src/storageCleanup.ts",
     "apps/server/src/storageCleanup.test.ts",
-    "docs/user/project-settings.md"
+    "docs/user/project-settings.md",
+    "packages/contracts/src/settings.ts",
+    "packages/contracts/src/settings.test.ts"
   ],
-  "keywords": ["storageCleanupPullRequestMerged", "stack parent", "worktreeOnMerge"]
+  "keywords": [
+    "storageCleanupPullRequestMerged",
+    "closedPullRequestEligible",
+    "stack parent",
+    "worktreeOnMerge"
+  ]
 }
 ```
 

@@ -53,7 +53,7 @@ import {
   matchesCompiledRegenerablePath,
   mayContainRegenerableChild,
 } from "./fork/regenerableIgnoredPaths.ts";
-import { stackedPullRequestMerged } from "./fork/stackedMergeCleanup.ts";
+import { closedPullRequestEligible, stackedPullRequestMerged } from "./fork/stackedMergeCleanup.ts";
 import {
   type FingerprintEntry,
   handleUnsavedWorktreeWake,
@@ -2954,13 +2954,21 @@ const make = Effect.gen(function* () {
               cwd: worktreePath,
               commit: head.commitSha,
             });
-            eligible = storageCleanupPullRequestMerged(pullRequest, {
+            const mergedPr = storageCleanupPullRequestMerged(pullRequest, {
               branch: pullRequest?.headRef ?? "",
               defaultBranch: branch,
               headSha: head.commitSha,
               integrated: false,
             });
-            if (eligible) removalReason = "pull request was merged";
+            const closedPr =
+              !mergedPr &&
+              closedPullRequestEligible(pullRequest, {
+                branch: pullRequest?.headRef ?? "",
+                headSha: head.commitSha,
+              });
+            eligible = mergedPr || closedPr;
+            if (mergedPr) removalReason = "pull request was merged";
+            else if (closedPr) removalReason = "pull request was closed";
           } else if (
             !eligible &&
             remote !== null &&
@@ -2972,14 +2980,14 @@ const make = Effect.gen(function* () {
               { refresh: true, retryFailure: trigger === "manual", includeHeadRepository: true },
             );
             const checkedOut =
-              pullRequest?.state === "merged" &&
+              (pullRequest?.state === "merged" || pullRequest?.state === "closed") &&
               pullRequest.headRef !== thread.branch &&
               (yield* gitManager.checkedOutPullRequest({
                 cwd: worktreePath,
                 branch: thread.branch,
                 url: pullRequest.url,
               }));
-            eligible =
+            const mergedPr =
               storageCleanupPullRequestMerged(pullRequest, {
                 branch: thread.branch,
                 defaultBranch: branch,
@@ -2991,7 +2999,16 @@ const make = Effect.gen(function* () {
                 branch: thread.branch,
                 headSha: head.commitSha,
               });
-            if (eligible) removalReason = "pull request was merged";
+            const closedPr =
+              !mergedPr &&
+              closedPullRequestEligible(pullRequest, {
+                branch: thread.branch,
+                headSha: head.commitSha,
+                checkedOut,
+              });
+            eligible = mergedPr || closedPr;
+            if (mergedPr) removalReason = "pull request was merged";
+            else if (closedPr) removalReason = "pull request was closed";
           }
           // Squash and rebase merges leave a subagent's commits off the default branch, so
           // its work counts as shipped when a parent's merged pull request head contains it.

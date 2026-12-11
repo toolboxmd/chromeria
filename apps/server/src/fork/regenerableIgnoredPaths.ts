@@ -16,10 +16,14 @@ export const BUILTIN_REGENERABLE_IGNORED_PATHS: ReadonlyArray<string> = [
   ".cache/",
   "__pycache__/",
   ".venv/",
+  ".pytest_cache/",
+  ".ruff_cache/",
   "target/",
   "coverage/",
   ".vite-hooks/",
   ".t3/",
+  ".expo/",
+  "*.tsbuildinfo",
 ];
 
 interface CompiledPattern {

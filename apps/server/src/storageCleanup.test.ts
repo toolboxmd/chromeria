@@ -1586,6 +1586,7 @@ describe("subagent worktree ownership", () => {
       yield* TestClock.setTime(NOW_MS);
       const fixture = yield* cleanupFixture({
         ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        worktreeOnMerge: false,
         worktreeSettledAfterDays: scenario === "immediate" ? 0 : 8,
       });
       const root = shell({
@@ -1898,6 +1899,7 @@ describe("subagent worktree ownership", () => {
       fixture.setSettings({
         storageCleanup: {
           ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnMerge: false,
           worktreeSettledAfterDays: scenario === "recent-inactive" ? null : 8,
           worktreeAfterDays: scenario === "recent-inactive" ? 8 : null,
         },
@@ -2741,6 +2743,7 @@ describe("storage cleanup reports and local file policies", () => {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* cleanupFixture({
           ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnMerge: false,
           worktreeAfterDays: days,
           worktreeOnDelete: true,
         });
@@ -3571,7 +3574,7 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           const { service, fs, repo, worktree, dispatchedCommands } = yield* mergedWorktreeFixture;
           yield* fs.writeFileString(
             `${repo}/.git/info/exclude`,
-            ".gradle/\nbuild/\n.next/\n.turbo/\n.cache/\n__pycache__/\n.venv/\ntarget/\ncoverage/\n.vite-hooks/\n.t3/\n",
+            ".gradle/\nbuild/\n.next/\n.turbo/\n.cache/\n__pycache__/\n.venv/\n.pytest_cache/\n.ruff_cache/\ntarget/\ncoverage/\n.vite-hooks/\n.t3/\n.expo/\n*.tsbuildinfo\n",
           );
           for (const dir of [
             "node_modules/pkg",
@@ -3583,14 +3586,19 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
             ".cache",
             "__pycache__",
             ".venv/bin",
+            ".pytest_cache/v",
+            ".ruff_cache/0.1",
             "target/debug",
             "coverage",
             ".vite-hooks/_",
             ".t3/userdata",
+            ".expo/web",
           ]) {
             yield* fs.makeDirectory(`${worktree}/${dir}`, { recursive: true });
             yield* fs.writeFileString(`${worktree}/${dir}/artifact`, "cached\n");
           }
+          yield* fs.makeDirectory(`${worktree}/packages/shared`, { recursive: true });
+          yield* fs.writeFileString(`${worktree}/packages/shared/tsconfig.tsbuildinfo`, "{}\n");
 
           const report = yield* service.runNow;
           expect(report.entries[0]).toMatchObject({
@@ -5045,5 +5053,124 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
           }),
         );
       }),
+  );
+});
+
+describe("closed-unmerged pull request cleanup (#197)", () => {
+  const pullRequestFixture = (state: "closed" | "open") =>
+    Effect.gen(function* () {
+      // Uses DEFAULT_SERVER_SETTINGS.storageCleanup directly to verify default-on cleanup.
+      const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+      const { fs, repo, worktree, command, setBranchPullRequests } = fixture;
+      const remote = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-closed-rem-" }),
+      );
+      yield* command(remote, ["init", "--bare", "-b", "main"]);
+      yield* command(repo, ["remote", "add", "origin", remote]);
+      yield* command(repo, ["push", "-u", "origin", "main"]);
+      yield* command(repo, ["remote", "set-head", "origin", "main"]);
+      yield* fs.writeFileString(`${worktree}/tracked.txt`, "pr commit\n");
+      yield* command(worktree, ["commit", "-am", "pr commit"]);
+      yield* command(worktree, ["push", "-u", "origin", "feature"]);
+      const headSha = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+      setBranchPullRequests({
+        feature: {
+          number: 1201,
+          title: state === "closed" ? "Closed PR" : "Open PR",
+          url: "https://github.com/acme/repo/pull/1201",
+          baseRef: "main",
+          headRef: "feature",
+          headSha,
+          state,
+          repositoryKey: null,
+          closedAt: state === "closed" ? "2026-12-10T12:00:00.000Z" : null,
+          mergedAt: null,
+          updatedAt: "2026-12-10T12:00:00.000Z",
+        },
+      });
+      return fixture;
+    });
+
+  it.live(
+    "removes a clean pushed worktree whose PR was closed without merge under default settings, ignoring regenerable output and keeping the branch",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, repo, worktree, command } = yield* pullRequestFixture("closed");
+          yield* fs.writeFileString(
+            `${repo}/.git/info/exclude`,
+            "node_modules/\n.venv/\n__pycache__/\n.vite-hooks/\n*.tsbuildinfo\n.pytest_cache/\n.ruff_cache/\n.t3/\ndist/\n.expo/\n",
+          );
+          for (const dir of [
+            "node_modules/pkg",
+            ".venv/bin",
+            "__pycache__",
+            ".vite-hooks/_",
+            ".pytest_cache/v",
+            ".ruff_cache/0.1",
+            ".t3/userdata",
+            "dist",
+            ".expo/web",
+          ]) {
+            yield* fs.makeDirectory(`${worktree}/${dir}`, { recursive: true });
+            yield* fs.writeFileString(`${worktree}/${dir}/cached`, "1\n");
+          }
+          yield* fs.writeFileString(`${worktree}/tsconfig.tsbuildinfo`, "{}\n");
+
+          const report = yield* service.runNow;
+          expect(report.entries[0]).toMatchObject({
+            outcome: "removed",
+            reason: "Pull request was closed",
+          });
+          expect(yield* fs.exists(worktree)).toBe(false);
+          // Branch must never be deleted.
+          expect(
+            (yield* command(repo, ["show-ref", "--verify", "refs/heads/feature"])).stdout.trim(),
+          ).not.toBe("");
+        }),
+      ),
+  );
+
+  it.live("keeps a closed-unmerged PR worktree that has an unpushed local commit", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree, command } = yield* pullRequestFixture("closed");
+        yield* fs.writeFileString(`${worktree}/tracked.txt`, "unpushed follow-up\n");
+        yield* command(worktree, ["commit", "-am", "unpushed follow-up"]);
+
+        const report = yield* service.runNow;
+        expect(report.entries[0]).toMatchObject({ outcome: "kept", reason: "Not merged" });
+        expect(yield* fs.exists(worktree)).toBe(true);
+        expect(yield* fs.readFileString(`${worktree}/tracked.txt`)).toBe("unpushed follow-up\n");
+      }),
+    ),
+  );
+
+  it.live.each([
+    ["a tracked edit", "tracked.txt", "Has uncommitted changes (1 file)"],
+    ["an untracked file", "notes.txt", "Has uncommitted changes (1 file)"],
+  ] as const)("keeps a closed-unmerged PR worktree with %s", ([_name, file, reason]) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree } = yield* pullRequestFixture("closed");
+        yield* fs.writeFileString(`${worktree}/${file}`, "dirty local work\n");
+
+        const report = yield* service.runNow;
+        expect(report.entries[0]).toMatchObject({ outcome: "kept", reason });
+        expect(yield* fs.readFileString(`${worktree}/${file}`)).toBe("dirty local work\n");
+      }),
+    ),
+  );
+
+  it.live("keeps a clean pushed worktree whose PR is still open", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree } = yield* pullRequestFixture("open");
+
+        const report = yield* service.runNow;
+        expect(report.entries[0]).toMatchObject({ outcome: "kept", reason: "Not merged" });
+        expect(yield* fs.exists(worktree)).toBe(true);
+      }),
+    ),
   );
 });

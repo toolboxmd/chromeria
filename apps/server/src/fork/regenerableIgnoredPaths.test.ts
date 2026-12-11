@@ -8,13 +8,24 @@ import {
 } from "./regenerableIgnoredPaths.ts";
 
 describe("regenerableIgnoredPaths", () => {
-  it("matches every built-in regenerable directory at root, nested, and descendant levels", () => {
-    for (const dir of BUILTIN_REGENERABLE_IGNORED_PATHS) {
-      expect(isRegenerableIgnoredPath(dir)).toBe(true);
-      expect(isRegenerableIgnoredPath(`apps/web/${dir}`)).toBe(true);
-      expect(isRegenerableIgnoredPath(`${dir}nested/file.txt`)).toBe(true);
-      expect(isRegenerableIgnoredPath(`packages/foo/${dir}a/b.js`)).toBe(true);
+  it("matches every built-in regenerable pattern at root, nested, and descendant levels", () => {
+    for (const pattern of BUILTIN_REGENERABLE_IGNORED_PATHS) {
+      if (pattern.endsWith("/")) {
+        expect(isRegenerableIgnoredPath(pattern)).toBe(true);
+        expect(isRegenerableIgnoredPath(`apps/web/${pattern}`)).toBe(true);
+        expect(isRegenerableIgnoredPath(`${pattern}nested/file.txt`)).toBe(true);
+        expect(isRegenerableIgnoredPath(`packages/foo/${pattern}a/b.js`)).toBe(true);
+      } else {
+        const sample = pattern.replaceAll("*", "tsconfig");
+        expect(isRegenerableIgnoredPath(sample)).toBe(true);
+        expect(isRegenerableIgnoredPath(`packages/shared/${sample}`)).toBe(true);
+      }
     }
+    expect(isRegenerableIgnoredPath("tsconfig.tsbuildinfo")).toBe(true);
+    expect(isRegenerableIgnoredPath("packages/shared/tsconfig.tsbuildinfo")).toBe(true);
+    expect(isRegenerableIgnoredPath(".pytest_cache/")).toBe(true);
+    expect(isRegenerableIgnoredPath(".ruff_cache/")).toBe(true);
+    expect(isRegenerableIgnoredPath(".expo/")).toBe(true);
   });
 
   it("keeps non-regenerable ignored files and directories", () => {
