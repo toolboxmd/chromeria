@@ -577,24 +577,41 @@ export class ServerBrowserContexts {
     const key = JSON.stringify([profileId, isolationKey ?? null]);
     const cached = this.contexts.get(key);
     if (cached) return cached;
-    const cleared = this.clearing.get(key)?.catch(constVoid) ?? Promise.resolve();
-    const pending = cleared
-      .then(() => {
+    const clearing = this.clearing.get(key);
+    // A failed clear puts the live context back. Return that instead of launching another.
+    const owned: { promise?: Promise<BrowserContext> } = {};
+    const adoptLive = (): Promise<BrowserContext> | undefined => {
+      const live = this.contexts.get(key);
+      return live && live !== owned.promise ? live : undefined;
+    };
+    const pending = (clearing ?? Promise.resolve())
+      .then(adoptLive, adoptLive)
+      .then((restored) => {
+        if (restored) return { context: restored, adopted: true };
         if (this.closing) throw new Error("The preview browser is closed.");
-        return this.createContext(profileId, isolationKey);
+        return this.createContext(profileId, isolationKey).then((context) => ({
+          context,
+          adopted: false,
+        }));
       })
-      .then(async (context) => {
-        context.on("close", () => {
-          this.endingContexts.add(context);
-          if (this.contexts.get(key) === pending) this.contexts.delete(key);
-          this.options.onContextClose?.(context);
-        });
+      .then(async ({ context, adopted }) => {
+        // A clear drops the cache while launch is in flight. The listener still has to
+        // land on a context we created, or a failed close puts it back unwatched.
+        if (!adopted) {
+          context.on("close", () => {
+            this.endingContexts.add(context);
+            if (this.contexts.get(key) === owned.promise) this.contexts.delete(key);
+            this.options.onContextClose?.(context);
+          });
+        }
+        if (adopted || this.contexts.get(key) !== owned.promise) return context;
         if (this.closing) {
           await context.close().catch(constVoid);
           throw new Error("The preview browser is closed.");
         }
         return context;
       });
+    owned.promise = pending;
     this.contexts.set(key, pending);
     void pending.catch(() => {
       if (this.contexts.get(key) === pending) this.contexts.delete(key);
@@ -611,17 +628,18 @@ export class ServerBrowserContexts {
     await NodeFSP.mkdir(directory, { recursive: true });
     const { executable, ...options } = await this.launchOptions();
     const { chromium } = loadPlaywright();
-    const context = await this.launch(executable, (executablePath) =>
-      chromium.launchPersistentContext(directory, {
+    // release() runs after this callback returns, so a Chrome exit during it is visible here.
+    let closed = false;
+    const context = await this.launch(executable, async (executablePath) => {
+      const launched = await chromium.launchPersistentContext(directory, {
         ...options,
         ...contextOptions,
         executablePath,
-      }),
-    );
-    // The caller listens for close only once this returns, so a close meanwhile fails the start.
-    let closed = false;
-    context.once("close", () => {
-      closed = true;
+      });
+      launched.once("close", () => {
+        closed = true;
+      });
+      return launched;
     });
     try {
       const [first, ...rest] = context.pages();
@@ -639,7 +657,12 @@ export class ServerBrowserContexts {
       return context;
     } catch (error) {
       this.endingContexts.add(context);
-      await context.close().catch(constVoid);
+      try {
+        await context.close();
+      } catch (closeError) {
+        if (closeError instanceof Error) closeError.cause ??= error;
+        throw closeError;
+      }
       throw error;
     }
   }
@@ -769,8 +792,18 @@ export class ServerBrowserContexts {
       if (pending) {
         this.contexts.delete(key);
         const context = await pending.catch(() => undefined);
-        if (context) this.endingContexts.add(context);
-        await context?.close();
+        if (context) {
+          this.endingContexts.add(context);
+          try {
+            await context.close();
+          } catch (cause) {
+            // Chrome is still alive. Keep the context so a retry closes it
+            // instead of deleting the profile directory underneath it.
+            this.endingContexts.delete(context);
+            this.contexts.set(key, pending);
+            throw cause;
+          }
+        }
       }
       await NodeFSP.rm(this.profileDirectory(profileId), { recursive: true, force: true });
     })();
