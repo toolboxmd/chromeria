@@ -2,11 +2,6 @@ import { TOOL_POLICY_MODE_ERROR } from "@t3tools/provider-core/server/toolPolicy
 import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
 import { pendingResponseAdmission } from "../childThreads/pendingResponseAdmission.ts";
 import { ForkCommandInterceptor } from "../fork/ForkCommandInterceptor.ts";
-import {
-  callingRunIdForShell,
-  hasConflictingBackgroundSubagent,
-  needsTurnItemsForSubagentConflict,
-} from "../mcp/McpInvocationContext.ts";
 import * as ExecutionPurpose from "./ExecutionPurpose.ts";
 import {
   executionPurposeOf,
@@ -12360,38 +12355,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* Ref.update(effects, (existing) => [...existing, pendingEffect]);
   });
 
-  // A native background subagent keeps working, and delegating, after its originating run settles.
-  const backgroundSubagentOutlivesRun = Effect.fn("orchestrationV2.backgroundSubagentOutlivesRun")(
-    function* (run: OrchestrationV2Run) {
-      const shell = yield* projectionStore
-        .getThreadShell(run.threadId)
-        .pipe(
-          Effect.mapError(
-            (cause) => new OrchestratorProjectionError({ threadId: run.threadId, cause }),
-          ),
-        );
-      if (
-        shell === null ||
-        shell.archivedAt !== null ||
-        shell.activeRunId !== null ||
-        !hasPendingBackgroundSubagent(shell.pendingBackgroundTasks, run.providerInstanceId)
-      ) {
-        return false;
-      }
-      let ownerRunId = callingRunIdForShell(shell, run.providerInstanceId);
-      if (ownerRunId === null) {
-        const { turnItems, subagents } = yield* projectionStore
-          .getThreadRecords(run.threadId, ["turnItems", "subagents"])
-          .pipe(
-            Effect.mapError(
-              (cause) => new OrchestratorProjectionError({ threadId: run.threadId, cause }),
-            ),
-          );
-        ownerRunId = callingRunIdForShell(shell, run.providerInstanceId, { turnItems, subagents });
-      }
-      return ownerRunId !== null ? ownerRunId === run.id : shell.latestRunId === run.id;
-    },
-  );
+  // A native background subagent keeps working, and delegating, after the latest run settles.
+  const backgroundSubagentOutlivesRun = (run: OrchestrationV2Run) =>
+    projectionStore.getThreadShell(run.threadId).pipe(
+      Effect.map(
+        (shell) =>
+          shell !== null &&
+          shell.archivedAt === null &&
+          shell.activeRunId === null &&
+          shell.latestRunId === run.id &&
+          hasPendingBackgroundSubagent(shell.pendingBackgroundTasks, run.providerInstanceId),
+      ),
+      Effect.mapError(
+        (cause) => new OrchestratorProjectionError({ threadId: run.threadId, cause }),
+      ),
+    );
 
   const dispatchDelegatedTaskRequest = Effect.fn("orchestrationV2.dispatch.delegatedTaskRequest")(
     function* (
@@ -12453,91 +12431,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
-      let conflictingBackgroundSubagent = command.parentPurposeAmbiguous === true;
-      if (!conflictingBackgroundSubagent) {
-        const pendingProviderThreadRows = yield* forkSql`
-          SELECT 1
-          FROM orchestration_v2_projection_provider_threads
-          WHERE thread_id = ${command.parentThreadId}
-            AND CASE WHEN json_valid(payload_json)
-              THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
-              ELSE 0 END
-          LIMIT 1
-        `.pipe(
-          Effect.mapError(
-            (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-          ),
-        );
-        if (pendingProviderThreadRows.length > 0) {
-          const baseBackgroundRecords = yield* projectionStore
-            .getThreadRecords(command.parentThreadId, ["providerThreads", "subagents"])
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-              ),
-            );
-          const parentBackgroundRecords = needsTurnItemsForSubagentConflict(
-            command.parentThreadId,
-            parentRun.providerInstanceId,
-            baseBackgroundRecords,
-          )
-            ? {
-                ...baseBackgroundRecords,
-                turnItems: (yield* projectionStore
-                  .getThreadRecords(command.parentThreadId, ["turnItems"])
-                  .pipe(
-                    Effect.mapError(
-                      (cause) =>
-                        new OrchestratorProjectionError({
-                          threadId: command.parentThreadId,
-                          cause,
-                        }),
-                    ),
-                  )).turnItems,
-              }
-            : baseBackgroundRecords;
-          conflictingBackgroundSubagent = hasConflictingBackgroundSubagent(
-            command.parentThreadId,
-            parentRun.providerInstanceId,
-            parentRun.id,
-            parentBackgroundRecords,
-          );
-        } else {
-          const conflictingNativeRows = yield* forkSql`
-            SELECT 1
-            FROM orchestration_v2_projection_subagents
-            WHERE thread_id = ${command.parentThreadId}
-              AND status IN ('pending', 'running', 'waiting')
-              AND origin = 'provider_native'
-              AND provider_instance_id = ${parentRun.providerInstanceId}
-              AND (run_id IS NULL OR run_id != ${parentRun.id})
-            LIMIT 1
-          `.pipe(
-            Effect.mapError(
-              (cause) =>
-                new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-            ),
-          );
-          conflictingBackgroundSubagent = conflictingNativeRows.length > 0;
-        }
-      }
-      const effectivePurposeParentRun = conflictingBackgroundSubagent
-        ? {
-            id: parentRun.id,
-            purpose: {
-              version: 1 as const,
-              scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-              provenance: { type: "legacy" as const },
-            },
-          }
-        : parentRun;
       const delegatedPurpose = yield* ExecutionPurpose.resolveDelegatedPurposeIntent({
         intent: command.purposeIntent,
         selection: parentProjection.thread.purposeSelection,
         parentThreadId: command.parentThreadId,
-        parentRun: effectivePurposeParentRun,
-        requireReference: command.requirePurposeReference === true,
+        parentRun,
       }).pipe(mapDispatchError(command));
       const now = command.createdAt ?? (yield* DateTime.now);
       const idSeed = { commandId: member?.idSeed ?? command.commandId };
@@ -13199,7 +13097,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       parentRun === undefined ||
       (followsUp
         ? parentRun.id !== followUpOwnerRun(parentProjection.runs)?.id
-        : !isActiveRun(parentRun) && !(yield* backgroundSubagentOutlivesRun(parentRun))) ||
+        : !isActiveRun(parentRun)) ||
       parentRun.rootNodeId === null
     ) {
       return yield* new OrchestratorDispatchError({
@@ -13215,59 +13113,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Parent run ${command.parentRunId} is stopping.`,
       });
     }
-    let remoteParentAmbiguous = command.parentPurposeAmbiguous === true;
-    if (!remoteParentAmbiguous) {
-      const baseRemoteBackgroundRecords = {
-        providerThreads: (yield* projectionStore
-          .getThreadRecords(command.parentThreadId, ["providerThreads"])
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-            ),
-          )).providerThreads,
-        subagents: parentProjection.subagents,
-      };
-      const remoteParentBackgroundRecords = needsTurnItemsForSubagentConflict(
-        command.parentThreadId,
-        parentRun.providerInstanceId,
-        baseRemoteBackgroundRecords,
-      )
-        ? {
-            ...baseRemoteBackgroundRecords,
-            turnItems: (yield* projectionStore
-              .getThreadRecords(command.parentThreadId, ["turnItems"])
-              .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-                ),
-              )).turnItems,
-          }
-        : baseRemoteBackgroundRecords;
-      remoteParentAmbiguous = hasConflictingBackgroundSubagent(
-        command.parentThreadId,
-        parentRun.providerInstanceId,
-        parentRun.id,
-        remoteParentBackgroundRecords,
-      );
-    }
-    const effectiveRemotePurposeParentRun = remoteParentAmbiguous
-      ? {
-          id: parentRun.id,
-          purpose: {
-            version: 1 as const,
-            scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-            provenance: { type: "legacy" as const },
-          },
-        }
-      : parentRun;
     const resolvedRemotePurpose = yield* ExecutionPurpose.resolveDelegatedPurposeIntent({
       intent: command.purposeIntent,
       selection: parentProjection.thread.purposeSelection,
       parentThreadId: command.parentThreadId,
-      parentRun: effectiveRemotePurposeParentRun,
-      requireReference: command.requirePurposeReference === true,
+      parentRun,
     }).pipe(mapDispatchError(command));
     const remotePurposeLaunch = command.remoteChild.launch?.delegatedFrom.purposeLaunch;
     // A launch recorded before omission inherited carries no evidence and stays legacy there.

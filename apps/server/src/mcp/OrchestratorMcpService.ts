@@ -129,11 +129,11 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
-import * as SqlClient from "effect/sql/SqlClient";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Layer from "effect/Layer";
+import type * as SqlClient from "effect/sql/SqlClient";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -184,12 +184,9 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ScheduledTaskChecks from "../scheduledTaskChecks/ScheduledTaskChecks.ts";
 import {
   applyRuntimeModeCeiling,
-  callingRunIdForShell,
   clientModeCeiling,
-  hasConflictingBackgroundSubagent,
   isLiveCallerShell,
   intersectModes,
-  needsTurnItemsForSubagentConflict,
   type McpInvocationScope,
   type McpThreadInvocationScope,
   requireThreadScope,
@@ -1889,88 +1886,8 @@ const make = Effect.gen(function* () {
       : Effect.void;
   };
 
-  // Returns the parentRun to use for worker purpose admission: if another run's live background
-  // subagent shares this provider session alongside an active run, ownership is ambiguous and
-  // implicit inheritance from the active run is refused.
-  const sqlOption = yield* Effect.serviceOption(SqlClient.SqlClient);
-  const purposeParentRunForWorker = Effect.fn("OrchestratorMcpService.purposeParentRunForWorker")(
-    function* (
-      scope: McpInvocationScope,
-      threadId: ThreadId,
-      parentRun: OrchestrationV2Run,
-    ): Effect.fn.Return<Pick<OrchestrationV2Run, "id" | "purpose">, OrchestratorMcpFailure> {
-      const providerInstanceId = scope.thread?.providerInstanceId;
-      const { providerThreads } = yield* loadThreadRecords(threadId, ["providerThreads"]);
-      const hasProviderPendingSubagent = (providerThreads ?? []).some(
-        (pt) =>
-          pt.appThreadId === threadId &&
-          pt.providerInstanceId === providerInstanceId &&
-          (pt.pendingBackgroundTasks ?? []).some((task) => task.kind === "subagent"),
-      );
-      let conflicting = false;
-      if (!hasProviderPendingSubagent && Option.isSome(sqlOption)) {
-        const rows = yield* sqlOption.value`
-          SELECT 1
-          FROM orchestration_v2_projection_subagents
-          WHERE thread_id = ${threadId}
-            AND status IN ('pending', 'running', 'waiting')
-            AND origin = 'provider_native'
-            AND provider_instance_id = ${providerInstanceId ?? ""}
-            AND (run_id IS NULL OR run_id != ${parentRun.id})
-          LIMIT 1
-        `.pipe(Effect.mapError((cause) => failure("orchestration_error", errorMessage(cause))));
-        conflicting = rows.length > 0;
-      } else {
-        const { subagents } = yield* loadThreadRecords(threadId, ["subagents"]);
-        const base = { providerThreads, subagents };
-        const records = needsTurnItemsForSubagentConflict(threadId, providerInstanceId, base)
-          ? {
-              ...base,
-              turnItems: (yield* loadThreadRecords(threadId, ["turnItems"])).turnItems,
-            }
-          : base;
-        conflicting = hasConflictingBackgroundSubagent(
-          threadId,
-          providerInstanceId,
-          parentRun.id,
-          records,
-        );
-      }
-      if (!conflicting) {
-        return parentRun;
-      }
-      return {
-        id: parentRun.id,
-        purpose: {
-          version: 1,
-          scope: { type: "unscoped", reason: "unknown_cause" },
-          provenance: { type: "legacy" },
-        },
-      };
-    },
-  );
-
-  // Prefer a running/queued/stopping run; when none is running (e.g. only a `waiting` run
-  // awaits checkpoint), check whether a live background subagent owns an earlier run first.
-  const resolveParentRun = Effect.fn("OrchestratorMcpService.resolveParentRun")(function* (
-    scope: McpInvocationScope,
-    parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
-  ) {
-    const running = parent.runs
-      .filter(
-        (run) =>
-          run.status === "preparing" || run.status === "starting" || run.status === "running",
-      )
-      .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-    if (running !== undefined) return { run: running, ambiguous: false } as const;
-    const background = yield* backgroundSubagentRun(scope, parent.thread.id);
-    if (background !== undefined) return background;
-    const latest = ThreadManagementService.latestActiveRun(parent);
-    return latest === undefined ? undefined : ({ run: latest, ambiguous: false } as const);
-  });
-
   // A background subagent keeps calling tools after the run that started it settles. Its
-  // delegations join that originating run only when pending subagents identify one unambiguously.
+  // delegations join that latest run, whose completion cohort wakes the thread once they finish.
   const backgroundSubagentRun = Effect.fn("OrchestratorMcpService.backgroundSubagentRun")(
     function* (scope: McpInvocationScope, threadId: ThreadId) {
       const shell = yield* threadManagement
@@ -1978,36 +1895,15 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(threadManagementFailure));
       if (
         shell?.activeRunId !== null ||
+        shell.latestRunId === null ||
         !isLiveCallerShell(shell, scope.thread?.providerInstanceId)
       ) {
         return undefined;
       }
-      let runId = callingRunIdForShell(shell, scope.thread?.providerInstanceId);
-      if (runId === null) {
-        const { turnItems, subagents } = yield* loadThreadRecords(threadId, [
-          "turnItems",
-          "subagents",
-        ]);
-        runId = callingRunIdForShell(shell, scope.thread?.providerInstanceId, {
-          turnItems,
-          subagents,
-        });
-      }
-      let ambiguous = false;
-      if (runId === null) {
-        // Multiple or unresolved live background subagents keep the caller live; fall back to
-        // the latest run as structural parent while preserving ambiguity for purpose admission.
-        ambiguous = true;
-        runId = shell.latestRunId;
-      }
-      if (runId === null) {
-        return undefined;
-      }
       const { runs } = yield* loadThreadRecords(threadId, ["runs"], {
-        runIds: [runId],
+        runIds: [shell.latestRunId],
       });
-      const run = runs[0];
-      return run === undefined ? undefined : ({ run, ambiguous } as const);
+      return runs[0];
     },
   );
 
@@ -3273,9 +3169,7 @@ const make = Effect.gen(function* () {
             : readRunGroup(scope, groupId, members);
         }
         const { parent } = yield* loadThreadCaller(callerScope, "delegate_task");
-        const resolvedParent = yield* resolveParentRun(scope, parent);
-        const parentRun = resolvedParent?.run;
-        const parentRunAmbiguous = resolvedParent?.ambiguous === true;
+        const parentRun = ThreadManagementService.latestActiveRun(parent);
         if (
           parentRun === undefined ||
           parentRun.rootNodeId === null ||
@@ -3339,7 +3233,6 @@ const make = Effect.gen(function* () {
           .dispatch({
             type: "delegated_task.group.request",
             ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
-            ...(parentRunAmbiguous ? { parentPurposeAmbiguous: true } : {}),
             createdBy: "agent",
             creationSource: "mcp",
             commandId,
@@ -4450,39 +4343,6 @@ const make = Effect.gen(function* () {
               operation: "delegate-task",
             }),
           ));
-        const acceptedRemote =
-          input.clientRequestId !== undefined &&
-          (yield* remoteDelegation.acceptedAsTask(scope, input.clientRequestId));
-        const placementRole =
-          input.prismRole === undefined
-            ? Prism.delegatedPrismRole(input.role)
-            : admitDelegateRole(input.prismRole, acceptedHere || acceptedRemote);
-        if (placementRole === "worker" && !acceptedHere && !acceptedRemote) {
-          const { parent } = yield* loadThreadCaller(callerScope, "delegate_task");
-          const resolvedParent = yield* resolveParentRun(scope, parent);
-          if (resolvedParent !== undefined) {
-            const purposeParentRun =
-              input.purposeIntent?.intent.type === "reference"
-                ? resolvedParent.run
-                : resolvedParent.ambiguous
-                  ? {
-                      id: resolvedParent.run.id,
-                      purpose: {
-                        version: 1 as const,
-                        scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-                        provenance: { type: "legacy" as const },
-                      },
-                    }
-                  : yield* purposeParentRunForWorker(scope, parent.thread.id, resolvedParent.run);
-            yield* resolveDelegatedPurposeIntent({
-              intent: input.purposeIntent,
-              selection: parent.thread.purposeSelection,
-              parentThreadId: parent.thread.id,
-              parentRun: purposeParentRun,
-              requireReference: true,
-            }).pipe(Effect.mapError((error) => failure("invalid_request", error.message)));
-          }
-        }
         const taskId = yield* delegationPlacement.value.delegate(scope, input, acceptedHere);
         if (taskId !== undefined)
           return yield* input.mode === "wait"
@@ -4499,9 +4359,9 @@ const make = Effect.gen(function* () {
           "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
         );
       }
-      const resolvedParent = yield* resolveParentRun(scope, parent);
-      const parentRun = resolvedParent?.run;
-      const parentRunAmbiguous = resolvedParent?.ambiguous === true;
+      const parentRun =
+        ThreadManagementService.latestActiveRun(parent) ??
+        (yield* backgroundSubagentRun(scope, parent.thread.id));
       if (
         parentRun === undefined ||
         parentRun.rootNodeId === null ||
@@ -4555,24 +4415,11 @@ const make = Effect.gen(function* () {
       if (prismRole === undefined)
         return yield* failure("invalid_request", PRISM_DELEGATE_ROLE_ERROR);
       if (prismRole === "worker" && !isRetryOfAcceptedDelegation) {
-        const purposeParentRun =
-          input.purposeIntent?.intent.type === "reference"
-            ? parentRun
-            : parentRunAmbiguous
-              ? {
-                  id: parentRun.id,
-                  purpose: {
-                    version: 1 as const,
-                    scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-                    provenance: { type: "legacy" as const },
-                  },
-                }
-              : yield* purposeParentRunForWorker(scope, parent.thread.id, parentRun);
         yield* resolveDelegatedPurposeIntent({
           intent: input.purposeIntent,
           selection: parent.thread.purposeSelection,
           parentThreadId: parent.thread.id,
-          parentRun: purposeParentRun,
+          parentRun,
           requireReference: true,
         }).pipe(Effect.mapError((error) => failure("invalid_request", error.message)));
       }
@@ -4806,10 +4653,6 @@ const make = Effect.gen(function* () {
               type: "delegated_task.request",
               ...(resolvedTools === undefined ? {} : { tools: resolvedTools }),
               ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
-              ...(parentRunAmbiguous ? { parentPurposeAmbiguous: true } : {}),
-              ...(prismRole === "worker" && !isRetryOfAcceptedDelegation
-                ? { requirePurposeReference: true }
-                : {}),
               createdBy: "agent",
               creationSource: "mcp",
               commandId,

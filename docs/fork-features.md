@@ -3514,7 +3514,8 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/issues/982",
     "https://github.com/toolboxmd/chromeria/issues/983",
     "https://github.com/toolboxmd/chromeria/issues/1056",
-    "https://github.com/toolboxmd/chromeria/issues/1200"
+    "https://github.com/toolboxmd/chromeria/issues/1200",
+    "https://github.com/toolboxmd/chromeria/issues/1282"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/pull/388",

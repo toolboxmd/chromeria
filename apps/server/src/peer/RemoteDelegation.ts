@@ -22,8 +22,6 @@ import {
 } from "@t3tools/contracts";
 import * as Prism from "../prism/PrismService.ts";
 import * as PurposeAdmission from "../orchestration-v2/ExecutionPurpose.ts";
-
-const isPurposeAdmissionError = Schema.is(PurposeAdmission.PurposeAdmissionError);
 import {
   CommandId,
   type EnvironmentId,
@@ -375,96 +373,19 @@ const make = Effect.gen(function* () {
   const delegateGroup: RemoteDelegation["Service"]["delegateGroup"] = Effect.fn(
     "RemoteDelegation.delegateGroup",
   )(function* (scope, input, group) {
-    const parentBase = yield* threads
-      .getThreadRecords(scope.thread.threadId, ["runs", "providerThreads", "subagents"])
-      .pipe(
-        Effect.mapError(
-          () =>
-            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; any failed read is reported as thread not found
-            new OrchestratorMcpFailure({
-              code: "thread_not_found",
-              message: "The calling thread was not found.",
-            }),
-        ),
-      );
-    let parent: typeof parentBase & {
-      readonly turnItems?: ReadonlyArray<
-        Pick<import("@t3tools/contracts").OrchestrationV2TurnItem, "id" | "runId" | "nativeItemRef">
-      >;
-    } = McpInvocationContext.needsTurnItemsForSubagentConflict(
-      scope.thread.threadId,
-      scope.thread.providerInstanceId,
-      parentBase,
-    )
-      ? {
-          ...parentBase,
-          turnItems: (yield* threads.getThreadRecords(scope.thread.threadId, ["turnItems"]).pipe(
-            Effect.mapError(
-              () =>
-                new OrchestratorMcpFailure({
-                  code: "thread_not_found",
-                  message: "The calling thread was not found.",
-                }),
-            ),
-          )).turnItems,
-        }
-      : parentBase;
-    let parentRun = parent.runs
-      .filter(
-        (run) =>
-          run.status === "preparing" || run.status === "starting" || run.status === "running",
-      )
+    const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
+      Effect.mapError(
+        () =>
+          // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; any failed read is reported as thread not found
+          new OrchestratorMcpFailure({
+            code: "thread_not_found",
+            message: "The calling thread was not found.",
+          }),
+      ),
+    );
+    const parentRun = parent.runs
+      .filter(ThreadManagement.isActiveRun)
       .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-    let parentAmbiguous = false;
-    if (parentRun === undefined) {
-      const shell = yield* threads.getThreadShell(scope.thread.threadId).pipe(
-        Effect.mapError(
-          () =>
-            new OrchestratorMcpFailure({
-              code: "thread_not_found",
-              message: "The calling thread was not found.",
-            }),
-        ),
-      );
-      let bgRunId = McpInvocationContext.callingRunIdForShell(
-        shell,
-        scope.thread.providerInstanceId,
-        parent,
-      );
-      if (
-        bgRunId === null &&
-        McpInvocationContext.isLiveCallerShell(shell, scope.thread.providerInstanceId)
-      ) {
-        if (!("turnItems" in parent)) {
-          const { turnItems } = yield* threads
-            .getThreadRecords(scope.thread.threadId, ["turnItems"])
-            .pipe(
-              Effect.mapError(
-                () =>
-                  new OrchestratorMcpFailure({
-                    code: "thread_not_found",
-                    message: "The calling thread was not found.",
-                  }),
-              ),
-            );
-          parent = { ...parent, turnItems };
-          bgRunId = McpInvocationContext.callingRunIdForShell(
-            shell,
-            scope.thread.providerInstanceId,
-            parent,
-          );
-        }
-        if (bgRunId === null && shell?.activeRunId === null) {
-          parentAmbiguous = true;
-          bgRunId = shell.latestRunId;
-        }
-      }
-      parentRun =
-        (bgRunId === null ? undefined : parent.runs.find((run) => run.id === bgRunId)) ??
-        parent.runs
-          .filter(ThreadManagement.isActiveRun)
-          .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-    }
     if (
       parentRun === undefined ||
       parentRun.rootNodeId === null ||
@@ -529,29 +450,11 @@ const make = Effect.gen(function* () {
         supportedRuntimeModes: color.supportedRuntimeModes,
       }).pipe(Effect.map((runtimeMode) => ({ ...color, runtimeMode }))),
     );
-    const parentPurposeAmbiguous =
-      parentAmbiguous ||
-      McpInvocationContext.hasConflictingBackgroundSubagent(
-        scope.thread.threadId,
-        scope.thread.providerInstanceId,
-        parentRun.id,
-        parent,
-      );
-    const purposeParentRun = parentPurposeAmbiguous
-      ? {
-          id: parentRun.id,
-          purpose: {
-            version: 1 as const,
-            scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-            provenance: { type: "legacy" as const },
-          },
-        }
-      : parentRun;
     const resolvedPurpose = yield* PurposeAdmission.resolveDelegatedPurposeIntent({
       intent: input.purposeIntent,
       selection: parent.thread.purposeSelection,
       parentThreadId: parent.thread.id,
-      parentRun: purposeParentRun,
+      parentRun,
     }).pipe(
       Effect.mapError(
         (error) => new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
@@ -606,7 +509,6 @@ const make = Effect.gen(function* () {
           .dispatch({
             type: "delegated_task.remote.group.request",
             ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
-            ...(parentPurposeAmbiguous ? { parentPurposeAmbiguous: true } : {}),
             commandId: group.commandId,
             parentThreadId: scope.thread.threadId,
             parentRunId: parentRun.id,
@@ -659,98 +561,18 @@ const make = Effect.gen(function* () {
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
     function* (scope, input) {
-      const parentBase = yield* threads
-        .getThreadRecords(scope.thread.threadId, ["runs", "providerThreads", "subagents"])
-        .pipe(
-          Effect.mapError(
-            () =>
-              new OrchestratorMcpFailure({
-                code: "thread_not_found",
-                message: "The calling thread was not found.",
-              }),
-          ),
-        );
-      let parent: typeof parentBase & {
-        readonly turnItems?: ReadonlyArray<
-          Pick<
-            import("@t3tools/contracts").OrchestrationV2TurnItem,
-            "id" | "runId" | "nativeItemRef"
-          >
-        >;
-      } = McpInvocationContext.needsTurnItemsForSubagentConflict(
-        scope.thread.threadId,
-        scope.thread.providerInstanceId,
-        parentBase,
-      )
-        ? {
-            ...parentBase,
-            turnItems: (yield* threads.getThreadRecords(scope.thread.threadId, ["turnItems"]).pipe(
-              Effect.mapError(
-                () =>
-                  new OrchestratorMcpFailure({
-                    code: "thread_not_found",
-                    message: "The calling thread was not found.",
-                  }),
-              ),
-            )).turnItems,
-          }
-        : parentBase;
-      let parentRun = parent.runs
-        .filter(
-          (run) =>
-            run.status === "preparing" || run.status === "starting" || run.status === "running",
-        )
+      const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "thread_not_found",
+              message: "The calling thread was not found.",
+            }),
+        ),
+      );
+      const parentRun = parent.runs
+        .filter(ThreadManagement.isActiveRun)
         .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-      let parentAmbiguous = false;
-      if (parentRun === undefined) {
-        const shell = yield* threads.getThreadShell(scope.thread.threadId).pipe(
-          Effect.mapError(
-            () =>
-              new OrchestratorMcpFailure({
-                code: "thread_not_found",
-                message: "The calling thread was not found.",
-              }),
-          ),
-        );
-        let bgRunId = McpInvocationContext.callingRunIdForShell(
-          shell,
-          scope.thread.providerInstanceId,
-          parent,
-        );
-        if (
-          bgRunId === null &&
-          McpInvocationContext.isLiveCallerShell(shell, scope.thread.providerInstanceId)
-        ) {
-          if (!("turnItems" in parent)) {
-            const { turnItems } = yield* threads
-              .getThreadRecords(scope.thread.threadId, ["turnItems"])
-              .pipe(
-                Effect.mapError(
-                  () =>
-                    new OrchestratorMcpFailure({
-                      code: "thread_not_found",
-                      message: "The calling thread was not found.",
-                    }),
-                ),
-              );
-            parent = { ...parent, turnItems };
-            bgRunId = McpInvocationContext.callingRunIdForShell(
-              shell,
-              scope.thread.providerInstanceId,
-              parent,
-            );
-          }
-          if (bgRunId === null && shell?.activeRunId === null) {
-            parentAmbiguous = true;
-            bgRunId = shell.latestRunId;
-          }
-        }
-        parentRun =
-          (bgRunId === null ? undefined : parent.runs.find((run) => run.id === bgRunId)) ??
-          parent.runs
-            .filter(ThreadManagement.isActiveRun)
-            .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-      }
       if (
         parentRun === undefined ||
         parentRun.rootNodeId === null ||
@@ -882,29 +704,11 @@ const make = Effect.gen(function* () {
           code: "invalid_request",
           message: PRISM_DELEGATE_ROLE_ERROR,
         });
-      const parentPurposeAmbiguous =
-        parentAmbiguous ||
-        McpInvocationContext.hasConflictingBackgroundSubagent(
-          scope.thread.threadId,
-          scope.thread.providerInstanceId,
-          parentRun.id,
-          parent,
-        );
-      const purposeParentRun = parentPurposeAmbiguous
-        ? {
-            id: parentRun.id,
-            purpose: {
-              version: 1 as const,
-              scope: { type: "unscoped" as const, reason: "unknown_cause" as const },
-              provenance: { type: "legacy" as const },
-            },
-          }
-        : parentRun;
       const resolvedPurpose = yield* PurposeAdmission.resolveDelegatedPurposeIntent({
         intent: input.purposeIntent,
         selection: parent.thread.purposeSelection,
         parentThreadId: parent.thread.id,
-        parentRun: purposeParentRun,
+        parentRun,
         requireReference: prismRole === "worker" && !isRetry,
       }).pipe(
         Effect.mapError(
@@ -1006,8 +810,6 @@ const make = Effect.gen(function* () {
         .dispatch({
           type: "delegated_task.remote.request",
           ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
-          ...(parentPurposeAmbiguous ? { parentPurposeAmbiguous: true } : {}),
-          ...(prismRole === "worker" && !isRetry ? { requirePurposeReference: true } : {}),
           commandId,
           parentThreadId: scope.thread.threadId,
           parentRunId: parentRun.id,
@@ -1021,21 +823,13 @@ const make = Effect.gen(function* () {
           completionWake: input.mode === "wait" ? "settled_only" : "always",
         })
         .pipe(
-          Effect.mapError((error) => {
-            if (
-              error._tag === "OrchestratorDispatchError" &&
-              isPurposeAdmissionError(error.cause)
-            ) {
-              return new OrchestratorMcpFailure({
-                code: "invalid_request",
-                message: error.cause.message,
-              });
-            }
-            return new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: `Unable to record the delegated task: ${error.message}`,
-            });
-          }),
+          Effect.mapError(
+            (error) =>
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: `Unable to record the delegated task: ${error.message}`,
+              }),
+          ),
         );
       const taskEvent = recorded.storedEvents.find(
         (stored) => stored.event.type === "subagent.updated",
