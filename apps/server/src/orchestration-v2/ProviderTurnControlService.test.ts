@@ -184,6 +184,7 @@ function layerProjectionStore(
       getPlan: () => Effect.die("unused"),
       hasUnpairedRunInterruptRequest: () => Effect.die("unused interrupt read"),
       hasRunInterruptRequest: () => Effect.die("unused stop read"),
+      earlierRunningNativeSubagents: () => Effect.die("unused earlier native subagent read"),
       getRunProviderRecords: () => Effect.die("unused run provider read"),
       getRunCardRecords: () => Effect.die("unused run card read"),
       getThreadAttachmentIds: () => Effect.die("Unused attachment lookup"),

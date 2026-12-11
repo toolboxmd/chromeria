@@ -12431,14 +12431,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
+      const nativeSubagents = yield* projectionStore
+        .earlierRunningNativeSubagents(command.parentThreadId, parentRun.id)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+          ),
+        );
       const delegatedPurpose = yield* ExecutionPurpose.resolveDelegatedPurposeIntent({
         intent: command.purposeIntent,
         selection: parentProjection.thread.purposeSelection,
         parentThreadId: command.parentThreadId,
         parentRun,
-        pendingBackgroundTasks: parentProjection.providerThreads.flatMap(
-          (thread) => thread.pendingBackgroundTasks ?? [],
-        ),
+        nativeSubagents,
       }).pipe(mapDispatchError(command));
       const now = command.createdAt ?? (yield* DateTime.now);
       const idSeed = { commandId: member?.idSeed ?? command.commandId };
@@ -13121,6 +13126,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       selection: parentProjection.thread.purposeSelection,
       parentThreadId: command.parentThreadId,
       parentRun,
+      nativeSubagents: parentProjection.subagents,
     }).pipe(mapDispatchError(command));
     const remotePurposeLaunch = command.remoteChild.launch?.delegatedFrom.purposeLaunch;
     // A launch recorded before omission inherited carries no evidence and stays legacy there.

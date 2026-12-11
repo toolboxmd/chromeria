@@ -985,6 +985,14 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     runId: RunId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  /** Running provider-native subagent of another run. Seeks by status, so ended tasks stay unread. */
+  readonly earlierRunningNativeSubagents: (
+    threadId: ThreadId,
+    parentRunId: RunId,
+  ) => Effect.Effect<
+    ReadonlyArray<Pick<OrchestrationV2Subagent, "origin" | "status" | "runId">>,
+    ProjectionStoreV2Error
+  >;
   /** One run and node with the run's provider thread, active attempt and provider turn, read together. */
   readonly getRunProviderRecords: (
     threadId: ThreadId,
@@ -7865,6 +7873,28 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
     );
 
+    const earlierRunningNativeSubagents: ProjectionStoreV2Shape["earlierRunningNativeSubagents"] =
+      Effect.fn("ProjectionStore.earlierRunningNativeSubagents")(
+        function* (threadId, parentRunId) {
+          const rows = yield* sql<{
+            readonly status: "pending" | "running";
+            readonly run_id: string;
+          }>`
+          SELECT status, run_id FROM orchestration_v2_projection_subagents
+            INDEXED BY orchestration_v2_projection_subagents_settled_idx
+          WHERE thread_id = ${threadId} AND status IN ('pending', 'running')
+            AND origin = 'provider_native' AND run_id IS NOT NULL AND run_id != ${parentRunId}
+          LIMIT 1`;
+          return rows.map((row) => ({
+            origin: "provider_native" as const,
+            status: row.status,
+            runId: RunId.make(row.run_id),
+          }));
+        },
+        (effect, threadId, _parentRunId) =>
+          sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
+      );
+
     const isNodeStored: ProjectionStoreV2Shape["isNodeStored"] = Effect.fn(
       "ProjectionStore.isNodeStored",
       { attributes: routineSpan },
@@ -13504,6 +13534,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),
       hasUnpairedRunInterruptRequest: readOnReader(hasUnpairedRunInterruptRequest),
       hasRunInterruptRequest: readOnReader(hasRunInterruptRequest),
+      earlierRunningNativeSubagents: readOnReader(earlierRunningNativeSubagents),
       getRunProviderRecords: readOnReader(getRunProviderRecords),
       getRunCardRecords: readOnReader(getRunCardRecords),
       isNodeStored: readOnReader(isNodeStored),
@@ -14506,6 +14537,20 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
           return projection.turnItems.some(
             (item) => item.runId === runId && item.type === "run_interrupt_request",
           );
+        },
+      ),
+      earlierRunningNativeSubagents: Effect.fn("ProjectionStore.earlierRunningNativeSubagents")(
+        function* (threadId, parentRunId) {
+          const projection = yield* service.getThreadProjection(threadId);
+          return projection.subagents
+            .filter(
+              (task) =>
+                task.origin === "provider_native" &&
+                (task.status === "running" || task.status === "pending") &&
+                task.runId !== null &&
+                task.runId !== parentRunId,
+            )
+            .slice(0, 1);
         },
       ),
       getRunProviderRecords: Effect.fn("ProjectionStore.getRunProviderRecords")(

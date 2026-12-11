@@ -67,57 +67,38 @@ it.effect("records unknown_cause when omitting intent from a deliberately unscop
 );
 
 it.effect(
-  "records unknown_cause when a finished run's background subagent inherits a later deliberate run",
+  "records unknown_cause when a finished run's native subagent inherits a later deliberate run",
   () =>
     Effect.gen(function* () {
       const launchRunId = RunId.make("run:launch");
-      const laterRun = {
-        id: parentRunId,
-        purpose: {
-          version: 1 as const,
-          scope: unscoped,
-          provenance: { type: "declared" as const },
-        },
+      const scopeOf = (
+        nativeSubagents: Parameters<typeof resolveDelegatedPurposeIntent>[0]["nativeSubagents"],
+      ) =>
+        resolveDelegatedPurposeIntent({
+          intent: { version: 1, intent: { type: "inherit" } },
+          selection: { revision: 1, scope: issue },
+          parentThreadId,
+          parentRun: {
+            id: parentRunId,
+            purpose: { version: 1, scope: unscoped, provenance: { type: "declared" } },
+          },
+          nativeSubagents,
+        }).pipe(Effect.map((resolved) => resolved.purpose));
+      const running = {
+        origin: "provider_native" as const,
+        status: "running" as const,
+        runId: launchRunId,
       };
-      const inherited = yield* resolveDelegatedPurposeIntent({
-        intent: { version: 1, intent: { type: "inherit" } },
-        selection: { revision: 1, scope: issue },
-        parentThreadId,
-        parentRun: laterRun,
-        pendingBackgroundTasks: [{ kind: "subagent", runId: launchRunId }],
+      const inherited = yield* scopeOf([running]);
+      expect(inherited.scope).toEqual({ type: "unscoped", reason: "unknown_cause" });
+      expect(inherited.provenance).toEqual({
+        type: "parent_run",
+        threadId: parentThreadId,
+        runId: parentRunId,
       });
-      expect(inherited.purpose).toEqual({
-        version: 1,
-        scope: { type: "unscoped", reason: "unknown_cause" },
-        provenance: { type: "parent_run", threadId: parentThreadId, runId: parentRunId },
-      });
-
-      const sameRun = yield* resolveDelegatedPurposeIntent({
-        intent: { version: 1, intent: { type: "inherit" } },
-        selection: { revision: 1, scope: issue },
-        parentThreadId,
-        parentRun: laterRun,
-        pendingBackgroundTasks: [{ kind: "subagent", runId: parentRunId }],
-      });
-      expect(sameRun.purpose.scope).toEqual(unscoped);
-
-      const unstamped = yield* resolveDelegatedPurposeIntent({
-        intent: { version: 1, intent: { type: "inherit" } },
-        selection: { revision: 1, scope: issue },
-        parentThreadId,
-        parentRun: laterRun,
-        pendingBackgroundTasks: [{ kind: "subagent" }],
-      });
-      expect(unstamped.purpose.scope).toEqual(unscoped);
-
-      const command = yield* resolveDelegatedPurposeIntent({
-        intent: { version: 1, intent: { type: "inherit" } },
-        selection: { revision: 1, scope: issue },
-        parentThreadId,
-        parentRun: laterRun,
-        pendingBackgroundTasks: [{ kind: "command", runId: launchRunId }],
-      });
-      expect(command.purpose.scope).toEqual(unscoped);
+      expect((yield* scopeOf([{ ...running, runId: parentRunId }])).scope).toEqual(unscoped);
+      expect((yield* scopeOf([{ ...running, status: "completed" }])).scope).toEqual(unscoped);
+      expect((yield* scopeOf([{ ...running, origin: "app_owned" }])).scope).toEqual(unscoped);
     }),
 );
 
