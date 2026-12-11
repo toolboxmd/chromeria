@@ -242,6 +242,30 @@ export class PromachosFailureLines extends Context.Service<
 
 const CURSOR = "promachos-failure-lines";
 
+const FORK_SOURCE = (alias: string) =>
+  `CASE WHEN json_valid(${alias}.payload_json) THEN json_extract(${alias}.payload_json, '$.forkedFrom.threadId') END`;
+const INHERITS = (alias: string) =>
+  `json_extract(${alias}.payload_json, '$.forkedFrom.type') = 'run' AND json_extract(${alias}.payload_json, '$.lineage.sideChat') IS NOT 1`;
+
+/**
+ * Fork (promachos-mode): every live fork inheriting a thread's rows, walking the indexed
+ * fork-source link (forkFailureLinesSchema.ts) through deleted forks, which still pass rows on.
+ * The unary plus keeps each recursive step on the index instead of scanning every thread.
+ */
+export const FORKS_OF_SQL = `
+  WITH RECURSIVE descendants(thread_id, deleted_at) AS (
+    SELECT fork.thread_id, fork.deleted_at FROM orchestration_v2_projection_threads AS fork
+    WHERE ${FORK_SOURCE("fork")} = ? AND ${INHERITS("fork")}
+    UNION
+    SELECT fork.thread_id, fork.deleted_at
+    FROM descendants
+    JOIN orchestration_v2_projection_threads AS fork
+      ON ${FORK_SOURCE("fork")} = +descendants.thread_id
+    WHERE ${INHERITS("fork")}
+  )
+  SELECT thread_id FROM descendants WHERE deleted_at IS NULL
+`;
+
 /** The follower's inputs over the server's store. */
 export const storeInputs = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -262,26 +286,8 @@ export const storeInputs = Effect.gen(function* () {
       `;
     }),
     latestSequence: eventSink.latestSequence(),
-    // Every fork inheriting the thread's rows, along the indexed fork-source link (see
-    // forkFailureLinesSchema.ts). Deleted forks in between still pass rows on, so the walk goes
-    // through them; only live forks are refreshed.
     forksOf: Effect.fnUntraced(function* (threadId: ThreadId) {
-      const rows = yield* sql<{ readonly thread_id: ThreadId }>`
-        WITH RECURSIVE descendants(thread_id, deleted_at) AS (
-          SELECT thread_id, deleted_at FROM orchestration_v2_projection_threads
-          WHERE CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.forkedFrom.threadId') END = ${threadId}
-            AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
-            AND json_extract(payload_json, '$.lineage.sideChat') IS NOT 1
-          UNION
-          SELECT fork.thread_id, fork.deleted_at
-          FROM descendants
-          JOIN orchestration_v2_projection_threads AS fork
-            ON CASE WHEN json_valid(fork.payload_json) THEN json_extract(fork.payload_json, '$.forkedFrom.threadId') END = descendants.thread_id
-          WHERE json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
-            AND json_extract(fork.payload_json, '$.lineage.sideChat') IS NOT 1
-        )
-        SELECT thread_id FROM descendants WHERE deleted_at IS NULL
-      `;
+      const rows = yield* sql.unsafe<{ readonly thread_id: ThreadId }>(FORKS_OF_SQL, [threadId]);
       return rows.map((row) => row.thread_id);
     }),
     computed: (threadId: ThreadId) =>

@@ -22,6 +22,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -41,6 +42,7 @@ import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderRepl
 import {
   followPromachosFailureLines,
   refreshPromachosFailureLines,
+  FORKS_OF_SQL,
   storeInputs,
 } from "./failureLines.ts";
 
@@ -623,4 +625,29 @@ it.effect("an open while the follower has no cursor is redone once it has one", 
     yield* current(threadId);
     assert.deepEqual(yield* lines(threadId), ["command:shell"]);
   }).pipe(Effect.scoped, Effect.provide(harness("promachos-provisional"))),
+);
+
+it.effect(
+  "walking forks searches the fork-source index at every step and never scans threads",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${FORKS_OF_SQL}`,
+        ["any-thread"],
+      );
+      const steps = plan.map((row) => row.detail);
+      assert.isFalse(
+        steps.some((step) => /^SCAN fork\b/u.test(step)),
+        steps.join("\n"),
+      );
+      // The seed and the recursive step each search the index.
+      assert.isAtLeast(
+        steps.filter((step) =>
+          /^SEARCH fork USING INDEX fork_projection_threads_fork_source_idx\b/u.test(step),
+        ).length,
+        2,
+        steps.join("\n"),
+      );
+    }).pipe(Effect.provide(databaseLayer)),
 );
