@@ -570,16 +570,25 @@ export class ServerBrowserContexts {
     const key = JSON.stringify([profileId, isolationKey ?? null]);
     const cached = this.contexts.get(key);
     if (cached) return cached;
-    const cleared = this.clearing.get(key)?.catch(constVoid) ?? Promise.resolve();
-    const pending = cleared
-      .then(() => {
+    const clearing = this.clearing.get(key);
+    // A failed clear puts the live context back. Return that instead of launching another.
+    const owned: { promise?: Promise<BrowserContext> } = {};
+    const adoptLive = (): Promise<BrowserContext> | undefined => {
+      const live = this.contexts.get(key);
+      return live && live !== owned.promise ? live : undefined;
+    };
+    const pending = (clearing ?? Promise.resolve())
+      .then(adoptLive, adoptLive)
+      .then((restored) => {
+        if (restored) return restored;
         if (this.closing) throw new Error("The preview browser is closed.");
         return this.createContext(profileId, isolationKey);
       })
       .then(async (context) => {
+        if (this.contexts.get(key) !== owned.promise) return context;
         context.on("close", () => {
           this.endingContexts.add(context);
-          if (this.contexts.get(key) === pending) this.contexts.delete(key);
+          if (this.contexts.get(key) === owned.promise) this.contexts.delete(key);
           this.options.onContextClose?.(context);
         });
         if (this.closing) {
@@ -588,6 +597,7 @@ export class ServerBrowserContexts {
         }
         return context;
       });
+    owned.promise = pending;
     this.contexts.set(key, pending);
     void pending.catch(() => {
       if (this.contexts.get(key) === pending) this.contexts.delete(key);
@@ -715,7 +725,7 @@ export class ServerBrowserContexts {
             // Chrome is still alive. Keep the context so a retry closes it
             // instead of deleting the profile directory underneath it.
             this.endingContexts.delete(context);
-            if (!this.contexts.has(key)) this.contexts.set(key, pending);
+            this.contexts.set(key, pending);
             throw cause;
           }
         }

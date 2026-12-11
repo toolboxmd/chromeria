@@ -241,15 +241,25 @@ describe("ServerBrowserContexts", () => {
 
   it("leaves the profile directory in place when close fails, and a retry does not delete a live profile", async () => {
     const human = makeContext();
-    human.close.mockRejectedValueOnce(new Error("close failed"));
-    human.close.mockRejectedValueOnce(new Error("close failed"));
-    launches.persistent.mockResolvedValue(human as unknown as BrowserContext);
+    const replacement = makeContext();
+    let overlapped: Promise<BrowserContext> | undefined;
+    launches.persistent
+      .mockResolvedValueOnce(human as unknown as BrowserContext)
+      .mockResolvedValue(replacement as unknown as BrowserContext);
     const pool = new ServerBrowserContexts(options());
-    await pool.contextFor("work-team");
+    human.close.mockImplementationOnce(() => {
+      overlapped = pool.contextFor("work-team");
+      return Promise.reject(new Error("close failed"));
+    });
+    human.close.mockRejectedValueOnce(new Error("close failed"));
+    const context = await pool.contextFor("work-team");
     await expect(pool.clearProfile("work-team")).rejects.toThrow("close failed");
     expect(launches.rm).not.toHaveBeenCalled();
+    expect(launches.persistent).toHaveBeenCalledOnce();
+    await expect(overlapped).resolves.toBe(context);
     await expect(pool.clearProfile("work-team")).rejects.toThrow("close failed");
     expect(human.close).toHaveBeenCalledTimes(2);
+    expect(replacement.close).not.toHaveBeenCalled();
     expect(launches.rm).not.toHaveBeenCalled();
     await pool.clearProfile("work-team");
     expect(human.close).toHaveBeenCalledTimes(3);
