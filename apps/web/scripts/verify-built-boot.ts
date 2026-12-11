@@ -16,17 +16,15 @@ if (!NodeFS.existsSync(NodePath.join(distDir, "index.html"))) {
   process.exit(1);
 }
 
+// Chromeria's playwright-core patch omits CDP Runtime.enable by default; keep Runtime enabled here
+// so CI and release boot checks retain page, caught console.error, and worker exception stacks.
+process.env.CHROMERIA_PLAYWRIGHT_KEEP_RUNTIME = "1";
+
 const browser = await chromium.launch();
 try {
   const page = await browser.newPage();
   const errors: string[] = [];
-  // Chromeria's playwright-core patch omits Runtime.enable by default; enable it on a dedicated
-  // CDP session here so boot-check failures still print full uncaught exception stacks.
-  const cdp = await page.context().newCDPSession(page);
-  cdp.on("Runtime.exceptionThrown", ({ exceptionDetails }) => {
-    errors.push(exceptionDetails.exception?.description ?? exceptionDetails.text);
-  });
-  await cdp.send("Runtime.enable");
+  page.on("pageerror", (error) => errors.push(error.stack ?? error.message));
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
   });
