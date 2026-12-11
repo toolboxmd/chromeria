@@ -716,6 +716,10 @@ export const make = Effect.gen(function* () {
   // during the pause publish their latest state once when it ends.
   let publishPausedUntilMs = 0;
   const pausedThreads = new Set<ThreadId>();
+  // Hold event-driven publications until the initial startup catch-up completes so restarted
+  // relays seed all open children before publishing any dirty thread's final state once.
+  let startupCatchUpPending = false;
+  const startupDirtyThreads = new Set<ThreadId>();
   const pausePublishing = Effect.fnUntraced(function* (
     threadId: ThreadId,
     retryAfterSeconds: number,
@@ -1672,14 +1676,18 @@ export const make = Effect.gen(function* () {
       projects: projectSnapshot.projects,
       threads: activitySnapshot.threads,
     });
-    if (activeThreadIds.length === 0) {
+    const dirtyThreadIds = startupCatchUpPending ? [...startupDirtyThreads] : [];
+    startupDirtyThreads.clear();
+    startupCatchUpPending = false;
+    const threadIdsToPublish = [...new Set([...activeThreadIds, ...dirtyThreadIds])];
+    if (threadIdsToPublish.length === 0) {
       yield* Effect.logDebug("agent activity snapshot has no publishable threads");
       return "published" as const;
     }
     yield* Effect.logInfo("publishing active agent activity snapshot", {
-      count: activeThreadIds.length,
+      count: threadIdsToPublish.length,
     });
-    yield* Effect.forEach(activeThreadIds, enqueueThreadPublish, { discard: true });
+    yield* Effect.forEach(threadIdsToPublish, enqueueThreadPublish, { discard: true });
     yield* worker.drain;
     return "published" as const;
   });
@@ -1707,6 +1715,14 @@ export const make = Effect.gen(function* () {
         unlinkedRetryDelayMs = 5_000;
         yield* Queue.take(catchUpRequests);
         continue;
+      }
+      if (startupCatchUpPending) {
+        startupCatchUpPending = false;
+        const dirtyThreadIds = [...startupDirtyThreads];
+        startupDirtyThreads.clear();
+        if (result === "failed" && dirtyThreadIds.length > 0) {
+          yield* Effect.forEach(dirtyThreadIds, enqueueThreadPublish, { discard: true });
+        }
       }
       const retryDelayMs = result === "unlinked" ? unlinkedRetryDelayMs : 5_000;
       yield* Effect.race(Effect.sleep(retryDelayMs), Queue.take(catchUpRequests));
@@ -1755,6 +1771,8 @@ export const make = Effect.gen(function* () {
           });
           break;
       }
+      startupCatchUpPending = true;
+      startupDirtyThreads.clear();
       yield* forkParked(
         Effect.sleep("1 second").pipe(
           Effect.andThen(publishActiveThreadsWhenConfigured(startupState !== "enabled")),
@@ -1765,6 +1783,7 @@ export const make = Effect.gen(function* () {
           Effect.sleep(RELAY_AGENT_ACTIVITY_HEARTBEAT_INTERVAL_MS).pipe(
             Effect.andThen(
               Effect.gen(function* () {
+                if (startupCatchUpPending) return;
                 // Marked before any enqueue yields, so a thread that finishes meanwhile stays gone.
                 const threadIds = [...heartbeatDueByWorkingThread.keys()];
                 for (const threadId of threadIds) heartbeatDueByWorkingThread.set(threadId, true);
@@ -1797,6 +1816,16 @@ export const make = Effect.gen(function* () {
           const threadId = eventThreadId(event);
           if (!shouldPublishAgentAwarenessEvent(event)) {
             return Effect.void;
+          }
+          if (startupCatchUpPending) {
+            startupDirtyThreads.add(threadId);
+            return Effect.logDebug(
+              "agent activity publishing marked thread dirty until startup catch-up completes",
+              {
+                eventType: event.type,
+                threadId,
+              },
+            );
           }
           return Effect.logDebug("agent activity publishing queued thread publish", {
             eventType: event.type,

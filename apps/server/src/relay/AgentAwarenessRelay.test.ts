@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
+  ContextTransferId,
   EnvironmentId,
   EventId,
   mergeRemoteSnapshotFirstObservedAt,
@@ -49,7 +50,10 @@ import {
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadForkService from "../orchestration-v2/ThreadForkService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import "../persistence/forkV1Backfills.ts";
+import { importedLineageRepairs } from "../childThreads/lineageBackfill.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as AgentAwarenessRelay from "./AgentAwarenessRelay.ts";
@@ -602,6 +606,8 @@ describe("AgentAwarenessRelay", () => {
       });
       yield* relay.start();
       yield* Queue.take(pulls);
+      yield* TestClock.adjust("1 second");
+      yield* relay.drain;
       const runId = RunId.make("run:child-secret-card");
       // Recording a secret card emits only this event for the child.
       yield* Queue.offer(events, {
@@ -1641,10 +1647,10 @@ it.effect(
       yield* Queue.offer(discoveryFailureEvents, renameEvent);
       yield* Effect.yieldNow;
       yield* restartedWithDiscoveryFailure.relay.drain;
-      assert.equal(failedFirstUnscopedRead, true);
       assert.deepEqual(restartedWithDiscoveryFailure.publications, []);
       yield* TestClock.adjust("1 second");
       yield* restartedWithDiscoveryFailure.relay.drain;
+      assert.equal(failedFirstUnscopedRead, true);
       assert.deepEqual(
         restartedWithDiscoveryFailure.publications.map((publication) => publication.state?.phase),
         ["waiting_for_approval"],
@@ -2817,6 +2823,8 @@ it.effect(
         domainEvents: Stream.fromQueue(domainEvents),
       });
       yield* relay.start();
+      yield* TestClock.adjust("1 second");
+      yield* relay.drain;
 
       // 1. Parent publishes waiting_for_approval for the side chat's remote request.
       const pendingEvent = makeRemoteSubagentEvent("event:unreadable-tracked:pending", 1, t1, true);
@@ -2829,7 +2837,10 @@ it.effect(
           threadId: publication.state?.threadId,
           phase: publication.state?.phase,
         })),
-        [{ threadId: THREAD_ID, phase: "waiting_for_approval" }],
+        [
+          { threadId: THREAD_ID, phase: "running" },
+          { threadId: THREAD_ID, phase: "waiting_for_approval" },
+        ],
       );
 
       // 2. The side chat row becomes unreadable, then a real subagent.updated with requests: [] arrives.
@@ -2854,6 +2865,7 @@ it.effect(
           phase: publication.state?.phase,
         })),
         [
+          { threadId: THREAD_ID, phase: "running" },
           { threadId: THREAD_ID, phase: "waiting_for_approval" },
           { threadId: THREAD_ID, phase: "running" },
         ],
@@ -2891,6 +2903,7 @@ it.effect(
           phase: publication.state?.phase,
         })),
         [
+          { threadId: THREAD_ID, phase: "running" },
           { threadId: THREAD_ID, phase: "waiting_for_approval" },
           { threadId: THREAD_ID, phase: "running" },
           { threadId: THREAD_ID, phase: "waiting_for_input" },
@@ -3519,13 +3532,8 @@ describe("publishes a local subagent approval before catch-up when a sibling has
         yield* Effect.yieldNow;
         yield* relay.drain;
 
-        assert.deepEqual(
-          publications.map((publication) => ({
-            threadId: publication.state?.threadId,
-            phase: publication.state?.phase,
-          })),
-          [{ threadId: THREAD_ID, phase: "waiting_for_approval" }],
-        );
+        // Before startup catch-up completes, events only mark threads dirty.
+        assert.deepEqual(publications, []);
 
         // Root discovery itself also isolates the malformed sibling and returns the healthy child.
         const rootDiscovery = yield* store.getAgentAwarenessSnapshot(undefined, {
@@ -3536,7 +3544,8 @@ describe("publishes a local subagent approval before catch-up when a sibling has
           [healthySubagentId],
         );
 
-        // Startup catch-up completes cleanly without duplicating or dropping the parent approval.
+        // Startup catch-up completes cleanly in main's [parent, child] order, publishing the
+        // parent approval once without duplicating or dropping it.
         yield* TestClock.adjust("1 second");
         yield* relay.drain;
         assert.deepEqual(
@@ -3544,7 +3553,10 @@ describe("publishes a local subagent approval before catch-up when a sibling has
             threadId: publication.state?.threadId,
             phase: publication.state?.phase,
           })),
-          [{ threadId: THREAD_ID, phase: "waiting_for_approval" }],
+          [
+            { threadId: THREAD_ID, phase: "running" },
+            { threadId: THREAD_ID, phase: "waiting_for_approval" },
+          ],
         );
       }).pipe(
         Effect.provide(
@@ -14758,6 +14770,367 @@ describe("filters expired remote waits before selection so they never hide a liv
           ProjectionStore.layer.pipe(
             Layer.provide(NodeCrypto.layerDigest),
             Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "holds startup event-driven publishes until catch-up completes so imported lineage root gaps never emit a duplicate approval transition",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const forkService = yield* ThreadForkService.ThreadForkServiceV2;
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const remoteLiveTime = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+        const startTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const renameTime = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+        yield* TestClock.setTime(DateTime.toEpochMillis(startTime));
+
+        const threadAId = THREAD_ID;
+        const threadPId = ThreadId.make(`sub.${threadAId}.parent`);
+        const sideChatCId = ThreadId.make("thread-r31-sidechat-c");
+        const runAId = RunId.make("run:r31:a");
+        const runPId = RunId.make("run:r31:p");
+        const runCId = RunId.make("run:r31:c");
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
+
+        const threadAPayload = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: threadAId,
+          projectId: PROJECT_ID,
+          title: "Thread A",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            rootThreadId: threadAId,
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+          forkedFrom: null,
+          createdAt: sept2Time,
+          updatedAt: sept2Time,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        const threadPPayload = {
+          ...threadAPayload,
+          id: threadPId,
+          title: "Imported V1 thread P",
+          historyOrigin: "v1_import" as const,
+          lineage: {
+            rootThreadId: threadPId,
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+        };
+
+        yield* store.apply({
+          id: EventId.make("event:r31:a-created"),
+          type: "thread.created",
+          threadId: threadAId,
+          occurredAt: sept2Time,
+          payload: threadAPayload,
+        });
+        yield* store.apply({
+          id: EventId.make("event:r31:a-run"),
+          type: "run.created",
+          threadId: threadAId,
+          runId: runAId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: runAId,
+            threadId: threadAId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:r31:a"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:r31:p-created"),
+          type: "thread.created",
+          threadId: threadPId,
+          occurredAt: sept2Time,
+          payload: threadPPayload,
+        });
+        yield* store.apply({
+          id: EventId.make("event:r31:p-run"),
+          type: "run.created",
+          threadId: threadPId,
+          runId: runPId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: runPId,
+            threadId: threadPId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:r31:p"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: sept2Time,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        // 1. Real writer: ThreadForkServiceV2.plan({ sideChat: true }) creates side chat C under
+        // V1-imported thread P, storing C.lineage.rootThreadId = P.
+        const forkPlan = yield* forkService.plan({
+          sourceProjection: { thread: threadPPayload },
+          sourceRun: null,
+          sourceProviderThread: undefined,
+          canonicalSourcePoint: { threadId: threadPId },
+          transferId: ContextTransferId.make("transfer:r31:c"),
+          targetThreadId: sideChatCId,
+          title: "Side chat C",
+          sideChat: true,
+          createdBy: "user",
+          creationSource: "web",
+          createdAt: sept2Time,
+        });
+        assert.strictEqual(forkPlan.targetThread.lineage.rootThreadId, threadPId);
+        yield* store.apply({
+          id: EventId.make("event:r31:c-created"),
+          type: "thread.created",
+          threadId: sideChatCId,
+          occurredAt: sept2Time,
+          payload: forkPlan.targetThread,
+        });
+
+        // 2. Real writer: importedLineageRepairs moves P under A (root A) and leaves C's root as P.
+        const repairs = importedLineageRepairs([
+          threadAPayload,
+          threadPPayload,
+          forkPlan.targetThread,
+        ]);
+        assert.strictEqual(repairs.length, 1);
+        assert.strictEqual(repairs[0]?.id, threadPId);
+        assert.strictEqual(repairs[0]?.lineage.parentThreadId, threadAId);
+        assert.strictEqual(repairs[0]?.lineage.rootThreadId, threadAId);
+        yield* store.apply({
+          id: EventId.make("event:r31:p-repaired"),
+          type: "thread.metadata-updated",
+          threadId: threadPId,
+          occurredAt: sept2Time,
+          payload: repairs[0]!,
+        });
+
+        // 3. C has a live remote command approval at 11:55Z.
+        yield* store.apply({
+          id: EventId.make("event:r31:c-run"),
+          type: "run.created",
+          threadId: sideChatCId,
+          runId: runCId,
+          driver,
+          providerInstanceId,
+          occurredAt: remoteLiveTime,
+          payload: {
+            id: runCId,
+            threadId: sideChatCId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:r31:c"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: remoteLiveTime,
+            startedAt: remoteLiveTime,
+            completedAt: remoteLiveTime,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:r31:c-remote"),
+          type: "subagent.updated",
+          threadId: sideChatCId,
+          runId: runCId,
+          nodeId: NodeId.make("subagent:r31:c-remote"),
+          driver,
+          providerInstanceId,
+          occurredAt: remoteLiveTime,
+          payload: {
+            id: NodeId.make("subagent:r31:c-remote"),
+            threadId: sideChatCId,
+            runId: runCId,
+            parentNodeId: NodeId.make("node:r31:c-remote"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Side chat C remote wait",
+            title: "Remote worker on C",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "running",
+            result: null,
+            startedAt: remoteLiveTime,
+            completedAt: null,
+            updatedAt: remoteLiveTime,
+            remoteChild: {
+              environmentId: EnvironmentId.make("env:r31"),
+              threadId: ThreadId.make("thread:r31:remote"),
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(remoteLiveTime),
+                title: "Remote worker on C",
+                workState: "working",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: 0,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: EnvironmentId.make("env:r31"),
+                    threadId: ThreadId.make("thread:r31:remote"),
+                    requestId: RuntimeRequestId.make("req:r31:remote"),
+                    revision: 1,
+                    kind: "command",
+                    responseType: "live",
+                    firstObservedAt: DateTime.formatIso(remoteLiveTime),
+                  },
+                ],
+              },
+            },
+          },
+        });
+
+        // 4. Running relay: catches up at 12:00Z, then receives A's 12:01Z rename with zero
+        // running dip and zero second approval transition.
+        const runningEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const runningPulls = yield* Queue.unbounded<void>();
+        const runningRelay = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromEffectRepeat(
+            Queue.offer(runningPulls, undefined).pipe(Effect.andThen(Queue.take(runningEvents))),
+          ),
+        });
+        yield* runningRelay.relay.start();
+        yield* Queue.take(runningPulls);
+        yield* TestClock.adjust("1 second");
+        yield* runningRelay.relay.drain;
+
+        yield* TestClock.setTime(DateTime.toEpochMillis(renameTime));
+        const renameA: OrchestrationV2DomainEvent = {
+          id: EventId.make("event:r31:a-rename"),
+          type: "thread.metadata-updated",
+          threadId: threadAId,
+          occurredAt: renameTime,
+          payload: { ...threadAPayload, title: "Thread A renamed", updatedAt: renameTime },
+        };
+        yield* store.apply(renameA);
+        yield* Queue.offer(runningEvents, renameA);
+        yield* Queue.take(runningPulls);
+        yield* runningRelay.relay.drain;
+
+        const runningPhases = runningRelay.publications
+          .filter((p) => p.state?.threadId === threadAId)
+          .map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+            threadTitle: p.state?.threadTitle,
+          }));
+        assert.deepEqual(runningPhases, [
+          {
+            phase: "waiting_for_approval",
+            updatedAt: DateTime.formatIso(remoteLiveTime),
+            threadTitle: "Thread A",
+          },
+          {
+            phase: "waiting_for_approval",
+            updatedAt: DateTime.formatIso(remoteLiveTime),
+            threadTitle: "Thread A renamed",
+          },
+        ]);
+
+        // 5. Restarted relay: receives A's 12:01Z rename BEFORE the 1-second startup catch-up
+        // timer fires. It must hold publication until catch-up completes, then emit only
+        // waiting_for_approval@11:55Z ("Thread A renamed") with no running -> approval transition.
+        const restartedEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const restartedPulls = yield* Queue.unbounded<void>();
+        const restartedRelay = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromEffectRepeat(
+            Queue.offer(restartedPulls, undefined).pipe(
+              Effect.andThen(Queue.take(restartedEvents)),
+            ),
+          ),
+        });
+        yield* restartedRelay.relay.start();
+        yield* Queue.take(restartedPulls);
+        yield* Queue.offer(restartedEvents, renameA);
+        yield* Queue.take(restartedPulls);
+        yield* restartedRelay.relay.drain;
+
+        assert.deepEqual(restartedRelay.publications, []);
+
+        yield* TestClock.adjust("1 second");
+        yield* restartedRelay.relay.drain;
+
+        const restartedPhases = restartedRelay.publications
+          .filter((p) => p.state?.threadId === threadAId)
+          .map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+            threadTitle: p.state?.threadTitle,
+          }));
+        assert.deepEqual(restartedPhases, [
+          {
+            phase: "waiting_for_approval",
+            updatedAt: DateTime.formatIso(remoteLiveTime),
+            threadTitle: "Thread A renamed",
+          },
+        ]);
+        assert.deepEqual(restartedPhases.at(-1), runningPhases.at(-1));
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ThreadForkService.layer,
+            ProjectionStore.layer.pipe(
+              Layer.provide(NodeCrypto.layerDigest),
+              Layer.provideMerge(SqlitePersistence.layerMemory),
+            ),
           ),
         ),
       ),
