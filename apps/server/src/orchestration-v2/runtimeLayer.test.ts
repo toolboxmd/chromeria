@@ -1,3 +1,16 @@
+import { FetchHttpClient } from "effect/http";
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
+import * as ProcessRunner from "../processRunner.ts";
+import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
+import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import * as SourceControlBuiltInDrivers from "../sourceControl/builtInDrivers.ts";
+import * as ServerSourceControlHost from "../sourceControl/ServerSourceControlHost.ts";
+import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as PubSub from "effect/PubSub";
+import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
+import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
@@ -27,7 +40,6 @@ import {
   CheckpointId,
   CheckpointRef,
   CommandId,
-  ContextTransferId,
   EventId,
   IssueTrackerKind,
   MessageId,
@@ -116,8 +128,6 @@ import * as PreviewManager from "../preview/Manager.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
-import * as CommandReceiptStore from "./CommandReceiptStore.ts";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -158,10 +168,6 @@ const layerProjectEnrichmentNoop = Layer.succeed(
   },
 );
 
-const layerServerEnvironmentTest = Layer.succeed(ServerEnvironment.ServerEnvironment, {
-  getEnvironmentId: Effect.succeed(EnvironmentId.make("runtime-layer-test")),
-  getDescriptor: Effect.die("unused ServerEnvironment.getDescriptor"),
-});
 
 const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-orchestration-v2-runtime-layer-",
@@ -337,6 +343,58 @@ const layerGitWorkflowTest = Layer.merge(
   layerNoTaskFolders,
 );
 
+const watchedPullRequestDetail = (input: {
+  readonly projectId: ProjectId;
+  readonly number: number;
+  readonly at: string;
+}): PullRequestDetail => ({
+  provider: SourceControlProviderKind.make("github"),
+  capabilities: {
+    diff: true,
+    comment: true,
+    actions: [],
+    mergeMethods: [],
+    search: false,
+    checksAlwaysReport: true,
+    review: { inlineComment: false, reply: false, resolve: false, verdicts: [] },
+    reviewers: { request: false, listCandidates: false },
+  },
+  viewerPermissions: {
+    actions: [],
+    comment: true,
+    resolve: true,
+    verdicts: [],
+    requestReviewers: false,
+  },
+  projectId: input.projectId,
+  projectTitle: "Watch wake",
+  workspaceRoot: "/workspace/watch",
+  repository: "pingdotgg/t3code",
+  number: input.number,
+  title: "Watched pull request",
+  body: "",
+  url: `https://github.com/pingdotgg/t3code/pull/${input.number}`,
+  author: { login: "agent-user", name: null, avatarUrl: null },
+  state: "open",
+  isDraft: false,
+  mergeability: "mergeable",
+  additions: 1,
+  deletions: 0,
+  changedFiles: 1,
+  headBranch: "feature",
+  headSha: "abc1234def",
+  baseBranch: "main",
+  createdAt: input.at,
+  updatedAt: input.at,
+  mergedAt: null,
+  closedAt: null,
+  reviewers: [],
+  labels: [],
+  checks: [{ name: "lint", status: "failure", description: null, url: null }],
+  mergeCapabilities: { merge: true, squash: true, rebase: true },
+  viewer: "agent-user",
+});
+
 const seedProject = (input: {
   readonly projectId: ProjectId;
   readonly title: string;
@@ -415,13 +473,13 @@ const layerTest = Layer.mergeAll(
   Layer.provide(layerServerConfig),
   Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
-  Layer.provide(layerGitWorkflowTest),
-  Layer.provide(layerProjectServiceTest),
   Layer.provide(layerPlatformTest),
 );
 
 const layerLegacyImportTest = Layer.merge(RuntimeLayer.layer, layerProjectionReplayTest).pipe(
   Layer.provide(Layer.mock(BareProviders.ProviderRegistry)({})),
+  Layer.provide(layerGitWorkflowTest),
+  Layer.provide(layerProjectServiceTest),
   Layer.provide(McpSessionRegistryTestkit.layer),
   Layer.provide(McpProviderSessions.layer),
   Layer.provideMerge(SqlitePersistence.layerMemory),
@@ -432,15 +490,30 @@ const layerLegacyImportTest = Layer.merge(RuntimeLayer.layer, layerProjectionRep
   Layer.provide(layerPlatformTest),
 );
 
-const layerTerminalManagerTest = Layer.effect(
-  TerminalManager.TerminalManager,
-  Effect.flatMap(ServerConfig.ServerConfig, (config) =>
-    TerminalManager.makeWithOptions({
-      logsDir: config.terminalLogsDir,
-      ptyAdapter: { spawn: () => Effect.die("unused pty") },
-    }),
+const layerScheduledTasksTest = ScheduledTaskService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      ManagedPolicy.layerTest(),
+      Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+      // The orchestrator depends on this layer, so read the shell from its projection.
+      Layer.unwrap(
+        ProjectionStore.ProjectionStoreV2.pipe(
+          Effect.map(({ getThreadShell }) =>
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (threadId) => getThreadShell(threadId).pipe(Effect.orDie),
+            }),
+          ),
+        ),
+      ).pipe(Layer.provide(ProjectionStore.layer)),
+      Layer.mock(SecretRequests.SecretRequests)({}),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+        namedProjectsRoot: "/projects",
+        isScratchProject: () => Effect.succeed(false),
+      }),
+      Scheduler.layer,
+    ),
   ),
-).pipe(Layer.provide(ProcessRunner.layer));
+);
 const bootedSimulatorReady: DeviceHost.DeviceHostAgentReady = {
   nodePath: process.execPath,
   hub: { origin: "http://device.test" },
@@ -536,6 +609,7 @@ const layerProjectDeletionTest = Layer.mergeAll(
     }),
   ),
   Layer.provideMerge(layerResourceCleanupTest),
+  Layer.provide(layerGitWorkflowTest),
   Layer.provide(McpSessionRegistryTestkit.layer),
   Layer.provide(McpProviderSessions.layer),
   Layer.provide(Layer.mock(BareLaunch.BareLaunch)({})),
@@ -1215,6 +1289,7 @@ const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
       subscribeChanges: Effect.never,
     }),
   ),
+  Layer.provide(layerGitWorkflowTest),
   Layer.provide(McpSessionRegistryTestkit.layer),
   Layer.provide(McpProviderSessions.layer),
   Layer.provideMerge(SqlitePersistence.layerMemory),
@@ -9389,29 +9464,16 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
 });
 
 const layerWorkflowAgentThreadsDependencies = Layer.mergeAll(
-  layerThreadLaunchBase,
-  ThreadIssueService.layer,
-  PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer)),
-).pipe(
-  Layer.provideMerge(
-    Layer.mergeAll(
-      ProviderRegistry.layerEmpty,
-      layerTerminalManagerTest,
-      TextGeneration.layer.pipe(Layer.provide(ProviderInstallationGate.layer)),
-      ServerSecretStore.layer,
-      layerServerEnvironmentTest,
-      layerCheckpointStoreTest,
-      layerGitWorkflowTest,
-    ),
-  ),
-  Layer.provideMerge(
-    Layer.mergeAll(
-      ServerSettings.layerTest(),
-      layerTestProviderInstanceRegistry,
-      layerPlatformTest,
-    ),
-  ),
-  Layer.provide(Layer.mergeAll(NodeCrypto.layer, NodeServices.layer, layerServerConfig)),
+  Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+  Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+  Layer.mock(PeerLinks.PeerLinks)({}),
+  Layer.mock(PeerMcpClient.PeerMcpClient)({}),
+  Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+  Layer.mock(ServerEnvironment.ServerEnvironment)({
+    getEnvironmentId: Effect.succeed(EnvironmentId.make("workflow-agents")),
+  }),
+  NodeCrypto.layer,
+  ServerSettings.layerTest(),
 );
 
 const layerWorkflowAgentThreads = WorkflowAgentThreads.layer.pipe(
@@ -10378,27 +10440,29 @@ it.layer(layerSharedApplicationDataPlaneTest)("shared application data plane", (
 });
 
 it.layer(layerTest)("usage-limit recovery", (it) => {
-  it.effect.each(["resume", "archive", "stop", "manual-snooze"] as const)(
-    "guards a scheduled usage-limit continuation against %s",
-    (scenario) =>
+  it.effect.each(["interrupted", "usage_limit"] as const)(
+    "manually resumes an %s run ahead of its queued message only once",
+    (reason) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const events = yield* EventSink.EventSinkV2;
-        const threadId = ThreadId.make(`recovery:${scenario}`);
-        const projectId = ProjectId.make(`recovery:project:${scenario}`);
+        const threadId = ThreadId.make(`manual-resume:${reason}`);
+        const projectId = ProjectId.make(`manual-resume:project:${reason}`);
+        const now = yield* DateTime.now;
+        const createdAt = DateTime.formatIso(now);
         yield* seedProject({
           projectId,
-          title: "Recovery project",
+          title: "Resume project",
           workspaceRoot: process.cwd(),
           defaultModelSelection: modelSelection,
-          createdAt: DateTime.formatIso(yield* DateTime.now),
+          createdAt,
         });
         yield* orchestrator.dispatch({
           type: "thread.create",
-          commandId: CommandId.make(`recovery:create:${scenario}`),
+          commandId: CommandId.make(`manual-resume:create:${reason}`),
           threadId,
           projectId,
-          title: "Limited thread",
+          title: "Interrupted thread",
           modelSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
@@ -11639,3 +11703,4 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
     );
   },
 );
+
