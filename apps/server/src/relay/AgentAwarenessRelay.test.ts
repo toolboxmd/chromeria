@@ -7412,4 +7412,588 @@ describe("filters expired remote waits before selection so they never hide a liv
         ),
       ),
   );
+
+  it.effect(
+    "keeps running and never republishes an expired local child wait when the parent is renamed after a remote wait is answered, before and after restart",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const preRemoteTime = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+        const remoteLiveTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const remoteAnsweredTime = DateTime.makeUnsafe("2026-09-04T12:10:00.000Z");
+        const parentRenameTime = DateTime.makeUnsafe("2026-09-04T12:12:00.000Z");
+        const parentRunId = RunId.make("run:rename-after-fallback:parent");
+        const childThreadId = ThreadId.make("thread:rename-after-fallback:child");
+        const childRunId = RunId.make("run:rename-after-fallback:child");
+        const childReqNodeId = NodeId.make("node:rename-after-fallback:child-req");
+        const childReqId = RuntimeRequestId.make("req:rename-after-fallback:child");
+        const remoteTaskId = NodeId.make("subagent:rename-after-fallback:remote");
+        const remoteEnvId = EnvironmentId.make("env:rename-after-fallback");
+        const remoteThreadId = ThreadId.make("thread:remote-rename-after-fallback");
+        yield* TestClock.setTime(DateTime.toEpochMillis(preRemoteTime));
+
+        const parentThreadPayload = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: THREAD_ID,
+          projectId: PROJECT_ID,
+          title: "Parent thread",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+          forkedFrom: null,
+          createdAt: sept2Time,
+          updatedAt: sept2Time,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        yield* store.apply({
+          id: EventId.make("event:rename-after-fallback:parent-create"),
+          type: "thread.created",
+          threadId: THREAD_ID,
+          occurredAt: sept2Time,
+          payload: parentThreadPayload,
+        });
+        yield* store.apply({
+          id: EventId.make("event:rename-after-fallback:parent-run"),
+          type: "run.created",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: parentRunId,
+            threadId: THREAD_ID,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:rename-after-fallback:parent"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:rename-after-fallback:child-create"),
+          type: "thread.created",
+          threadId: childThreadId,
+          occurredAt: sept2Time,
+          payload: {
+            createdBy: "agent",
+            creationSource: "web",
+            id: childThreadId,
+            projectId: PROJECT_ID,
+            title: "Local child subagent",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: THREAD_ID,
+              parentThreadId: THREAD_ID,
+              relationshipToParent: "subagent",
+            },
+            forkedFrom: null,
+            createdAt: sept2Time,
+            updatedAt: sept2Time,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:rename-after-fallback:child-run"),
+          type: "run.created",
+          threadId: childThreadId,
+          runId: childRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: childRunId,
+            threadId: childThreadId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:rename-after-fallback:child"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "waiting",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:rename-after-fallback:child-req"),
+          type: "runtime-request.updated",
+          threadId: childThreadId,
+          runId: childRunId,
+          nodeId: childReqNodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: childReqId,
+            nodeId: childReqNodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: sept2Time,
+            resolvedAt: null,
+          },
+        });
+
+        const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const liveRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromQueue(domainEvents),
+        });
+        yield* liveRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* liveRun.relay.drain;
+
+        // 1. Remote wait opens at 12:00Z, then is answered at 12:10Z -> fallback to running.
+        yield* TestClock.setTime(DateTime.toEpochMillis(remoteLiveTime));
+        yield* liveRun.relay.drain;
+        const countBeforeRemote = liveRun.publications.length;
+        const remoteOpenEvent: OrchestrationV2DomainEvent = {
+          id: EventId.make("event:rename-after-fallback:remote-open"),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: remoteTaskId,
+          driver,
+          providerInstanceId,
+          occurredAt: remoteLiveTime,
+          payload: {
+            id: remoteTaskId,
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            parentNodeId: NodeId.make("node:rename-after-fallback:remote"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Remote question",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "running",
+            result: null,
+            startedAt: remoteLiveTime,
+            completedAt: null,
+            updatedAt: remoteLiveTime,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(remoteLiveTime),
+                title: "Remote worker",
+                workState: "working",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: 1,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: remoteEnvId,
+                    threadId: remoteThreadId,
+                    requestId: RuntimeRequestId.make("req:rename-after-fallback:remote"),
+                    revision: 1,
+                    kind: "user_input",
+                    responseType: "live",
+                    firstObservedAt: DateTime.formatIso(remoteLiveTime),
+                  },
+                ],
+              },
+            },
+          },
+        };
+        yield* store.apply(remoteOpenEvent);
+        yield* Queue.offer(domainEvents, remoteOpenEvent);
+        yield* Effect.yieldNow;
+        yield* liveRun.relay.drain;
+
+        yield* TestClock.setTime(DateTime.toEpochMillis(remoteAnsweredTime));
+        yield* liveRun.relay.drain;
+        const remoteAnsweredEvent: OrchestrationV2DomainEvent = {
+          ...remoteOpenEvent,
+          id: EventId.make("event:rename-after-fallback:remote-answered"),
+          occurredAt: remoteAnsweredTime,
+          payload: {
+            ...remoteOpenEvent.payload,
+            updatedAt: remoteAnsweredTime,
+            remoteChild: {
+              ...remoteOpenEvent.payload.remoteChild!,
+              snapshot: {
+                ...remoteOpenEvent.payload.remoteChild!.snapshot!,
+                sequence: 2,
+                observedAt: DateTime.formatIso(remoteAnsweredTime),
+                pendingQuestions: 0,
+                requestCount: 0,
+                requests: [],
+              },
+            },
+          },
+        };
+        yield* store.apply(remoteAnsweredEvent);
+        yield* Queue.offer(domainEvents, remoteAnsweredEvent);
+        yield* Effect.yieldNow;
+        yield* liveRun.relay.drain;
+
+        // 2. Renaming the parent at 12:12Z updates threadTitle on running without resurrecting
+        // the expired Sept 2 local child wait.
+        yield* TestClock.setTime(DateTime.toEpochMillis(parentRenameTime));
+        yield* liveRun.relay.drain;
+        const countBeforeRename = liveRun.publications.length;
+        const parentRenameEvent: OrchestrationV2DomainEvent = {
+          id: EventId.make("event:rename-after-fallback:parent-rename"),
+          type: "thread.metadata-updated",
+          threadId: THREAD_ID,
+          occurredAt: parentRenameTime,
+          payload: {
+            ...parentThreadPayload,
+            title: "Renamed parent",
+            updatedAt: parentRenameTime,
+          },
+        };
+        yield* store.apply(parentRenameEvent);
+        yield* Queue.offer(domainEvents, parentRenameEvent);
+        yield* Effect.yieldNow;
+        yield* liveRun.relay.drain;
+        assert.deepEqual(
+          liveRun.publications.slice(countBeforeRemote, countBeforeRemote + 2).map((p) => ({
+            phase: p.state?.phase,
+            threadTitle: p.state?.threadTitle,
+          })),
+          [
+            { phase: "waiting_for_input", threadTitle: "Parent thread" },
+            { phase: "running", threadTitle: "Parent thread" },
+          ],
+        );
+        assert.deepEqual(
+          liveRun.publications.slice(countBeforeRename).map((p) => ({
+            phase: p.state?.phase,
+            threadTitle: p.state?.threadTitle,
+          })),
+          [{ phase: "running", threadTitle: "Renamed parent" }],
+        );
+
+        // 3. Restart after the parent rename produces the exact same running state.
+        const restartedRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartedRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartedRun.relay.drain;
+        assert.deepEqual(
+          restartedRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            threadTitle: p.state?.threadTitle,
+          })),
+          [{ phase: "running", threadTitle: "Renamed parent" }],
+        );
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "keeps a live remote approval ahead of an expired parent pendingRuntimeRequest when the parent is renamed, before and after restart",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const remoteLiveTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const parentRenameTime = DateTime.makeUnsafe("2026-09-04T12:05:00.000Z");
+        const parentRunId = RunId.make("run:rename-expired-parent:parent");
+        const parentReqNodeId = NodeId.make("node:rename-expired-parent:req");
+        const parentReqId = RuntimeRequestId.make("req:rename-expired-parent:req");
+        const remoteTaskId = NodeId.make("subagent:rename-expired-parent:remote");
+        const remoteEnvId = EnvironmentId.make("env:rename-expired-parent");
+        const remoteThreadId = ThreadId.make("thread:remote-rename-expired-parent");
+        yield* TestClock.setTime(DateTime.toEpochMillis(remoteLiveTime));
+
+        const parentThreadPayload = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: THREAD_ID,
+          projectId: PROJECT_ID,
+          title: "Parent thread",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+          forkedFrom: null,
+          createdAt: sept2Time,
+          updatedAt: sept2Time,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        yield* store.apply({
+          id: EventId.make("event:rename-expired-parent:parent-create"),
+          type: "thread.created",
+          threadId: THREAD_ID,
+          occurredAt: sept2Time,
+          payload: parentThreadPayload,
+        });
+        yield* store.apply({
+          id: EventId.make("event:rename-expired-parent:parent-run"),
+          type: "run.created",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: parentRunId,
+            threadId: THREAD_ID,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:rename-expired-parent:parent"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "waiting",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:rename-expired-parent:parent-req"),
+          type: "runtime-request.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: parentReqNodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: parentReqId,
+            nodeId: parentReqNodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "user_input",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: sept2Time,
+            resolvedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:rename-expired-parent:remote-approval"),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: remoteTaskId,
+          driver,
+          providerInstanceId,
+          occurredAt: remoteLiveTime,
+          payload: {
+            id: remoteTaskId,
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            parentNodeId: NodeId.make("node:rename-expired-parent:remote"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Live remote approval",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "running",
+            result: null,
+            startedAt: remoteLiveTime,
+            completedAt: null,
+            updatedAt: remoteLiveTime,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(remoteLiveTime),
+                title: "Remote worker",
+                workState: "working",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: 0,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: remoteEnvId,
+                    threadId: remoteThreadId,
+                    requestId: RuntimeRequestId.make("req:rename-expired-parent:remote"),
+                    revision: 1,
+                    kind: "command",
+                    responseType: "live",
+                    firstObservedAt: DateTime.formatIso(remoteLiveTime),
+                  },
+                ],
+              },
+            },
+          },
+        });
+
+        // 1. Startup publishes the live remote approval at 12:00Z over the expired parent input.
+        const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const liveRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromQueue(domainEvents),
+        });
+        yield* liveRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* liveRun.relay.drain;
+        assert.deepEqual(
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            threadTitle: p.state?.threadTitle,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [
+            {
+              phase: "waiting_for_approval",
+              threadTitle: "Parent thread",
+              updatedAt: DateTime.formatIso(remoteLiveTime),
+            },
+          ],
+        );
+
+        // 2. Renaming the parent at 12:05Z must keep the live remote approval with its original
+        // 12:00Z timestamp and never treat the expired Sept 2 parent wait as live.
+        yield* TestClock.setTime(DateTime.toEpochMillis(parentRenameTime));
+        yield* liveRun.relay.drain;
+        const parentRenameEvent: OrchestrationV2DomainEvent = {
+          id: EventId.make("event:rename-expired-parent:parent-rename"),
+          type: "thread.metadata-updated",
+          threadId: THREAD_ID,
+          occurredAt: parentRenameTime,
+          payload: {
+            ...parentThreadPayload,
+            title: "Renamed parent",
+            updatedAt: parentRenameTime,
+          },
+        };
+        yield* store.apply(parentRenameEvent);
+        yield* Queue.offer(domainEvents, parentRenameEvent);
+        yield* Effect.yieldNow;
+        yield* liveRun.relay.drain;
+        assert.deepEqual(
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            threadTitle: p.state?.threadTitle,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [
+            {
+              phase: "waiting_for_approval",
+              threadTitle: "Parent thread",
+              updatedAt: DateTime.formatIso(remoteLiveTime),
+            },
+            {
+              phase: "waiting_for_approval",
+              threadTitle: "Renamed parent",
+              updatedAt: DateTime.formatIso(remoteLiveTime),
+            },
+          ],
+        );
+
+        // 3. Restart after the parent rename produces the exact same live remote approval.
+        const restartedRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartedRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartedRun.relay.drain;
+        assert.deepEqual(
+          restartedRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            threadTitle: p.state?.threadTitle,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [
+            {
+              phase: "waiting_for_approval",
+              threadTitle: "Renamed parent",
+              updatedAt: DateTime.formatIso(remoteLiveTime),
+            },
+          ],
+        );
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
 });
