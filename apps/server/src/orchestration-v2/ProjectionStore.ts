@@ -1,4 +1,7 @@
-import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
+import type {
+  ProjectThreadAwarenessV2Input,
+  SubagentRequestAwareness,
+} from "@t3tools/shared/agentAwareness";
 import {
   isIntermediateCheckpointBaseline,
   findProviderHandoffAtRewindBoundary,
@@ -76,6 +79,7 @@ import {
   isKeepWarmPingMessage,
   isQueuedProviderThreadPlaceholder,
   OrchestrationV2AppThreadJson as OrchestrationV2AppThreadJsonSchema,
+  OrchestrationV2AppThreadLineage,
   OrchestrationV2CheckpointJson as OrchestrationV2CheckpointJsonSchema,
   OrchestrationV2CheckpointScopeJson as OrchestrationV2CheckpointScopeJsonSchema,
   OrchestrationV2ContextHandoffJson as OrchestrationV2ContextHandoffJsonSchema,
@@ -98,6 +102,9 @@ import {
   CheckpointScopeId,
   CheckpointId,
   EnvironmentId,
+  isStrictIsoDateTime,
+  PeerTaskSnapshotRequest,
+  ProviderRequestKind,
   ThreadId,
   TurnItemId,
   NodeId,
@@ -119,10 +126,12 @@ import {
   delegatedFollowupRecoveryQuery,
   pendingDelegatedChildQuery,
 } from "../childThreads/delegatedFollowupQueries.ts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -777,9 +786,17 @@ export interface ProjectionStoreV2Shape {
     options?: {
       /** Limits catch-up scans to active listed threads that may be live or completed after this UTC ISO cutoff, plus live subagent children. */
       readonly completedAfter?: string;
+      /** Limits startup child discovery to active subagent and side-chat children sharing this lineage.rootThreadId. */
+      readonly rootThreadId?: ThreadId;
+      /** Resolves raw-lineage ownerThreadId on targeted single-thread reads without schema-decoding intermediates. */
+      readonly includeOwner?: boolean;
     },
   ) => Effect.Effect<
-    { readonly threads: ReadonlyArray<AgentAwarenessThread> },
+    {
+      readonly threads: ReadonlyArray<AgentAwarenessThread>;
+      /** Present candidate rows whose local data failed to read or decode, attributed to their parentThreadId owner (never siblings sharing a root). */
+      readonly unreadableThreads?: ReadonlyArray<UnreadableAwarenessThread>;
+    },
     ProjectionStoreV2Error
   >;
   readonly getShellSnapshot: (
@@ -1566,6 +1583,19 @@ type ShellPendingTurnItem = OrchestrationV2TurnItem & {
   readonly owedDelivery?: boolean;
 };
 
+export interface UnreadableAwarenessThread {
+  readonly threadId: ThreadId;
+  readonly parentThreadId: ThreadId | null;
+  readonly ownerThreadId: ThreadId | null;
+}
+
+export interface LocalPendingWaitAwareness {
+  readonly kind: OrchestrationV2PendingRuntimeRequestSummary["kind"];
+  readonly userOnly?: boolean;
+  /** Raw stored timestamp string (never normalized via DateTime.make before strict ISO checks). */
+  readonly durableCreatedAt: string | null;
+}
+
 export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
   Pick<
     OrchestrationV2ThreadShell,
@@ -1579,7 +1609,12 @@ export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
     | "activeRunId"
     | "latestRunId"
     | "hasActionableProposedPlan"
-  >;
+  > & {
+    readonly remotePendingRequests?: ReadonlyArray<SubagentRequestAwareness>;
+    readonly localPendingWaits?: ReadonlyArray<LocalPendingWaitAwareness>;
+    /** Top-level awareness owner resolved through raw lineage without schema-decoding intermediates. */
+    readonly ownerThreadId?: ThreadId | null;
+  };
 
 type ShellThreadRow = {
   readonly fork_run_ids_json: string | null;
@@ -1608,7 +1643,7 @@ type ShellThreadRow = {
   readonly blocking_run_background_wake: number;
   readonly blocking_failure_payload_json: string | null;
   readonly pending_request_payload_json: string | null;
-  readonly remote_pending_request_kind: "approval" | "user_input" | null;
+  readonly remote_pending_requests_json: string | null;
   readonly pending_secret_request_payload_json: string | null;
   readonly pending_link_request_payload_json: string | null;
   readonly latest_user_message_at: string | null;
@@ -2194,34 +2229,257 @@ const waitsOnUser = (
     linkCardStillAsks(item, latestUserAuthoredMessageAt) &&
     linkCardStillAsks(item, latestCompletedRunRequestedAt)) ||
   (item.type === "secret_request" && item.runId !== null && liveRunIds.has(item.runId));
-function remotePendingRequestKind(
-  tasks: ReadonlyArray<OrchestrationV2Subagent>,
-): "approval" | "user_input" | null {
+interface RemotePendingRequestsSummary {
+  readonly kind: "approval" | "user_input" | null;
+  readonly requests: ReadonlyArray<SubagentRequestAwareness>;
+}
+
+interface DecodedRemotePendingRequest {
+  readonly kind: "approval" | "user_input";
+  readonly awareness: SubagentRequestAwareness | null;
+}
+
+function summarizeRemotePendingRequests(
+  entries: ReadonlyArray<DecodedRemotePendingRequest>,
+): RemotePendingRequestsSummary {
+  if (entries.length === 0) return { kind: null, requests: [] };
   let kind: "approval" | "user_input" | null = null;
+  const byId = new Map<string, SubagentRequestAwareness>();
+  for (const entry of entries) {
+    if (entry.kind === "approval") {
+      kind = "approval";
+    } else if (kind === null) {
+      kind = "user_input";
+    }
+    const item = entry.awareness;
+    if (item === null) continue;
+    const existing = byId.get(item.requestId);
+    if (
+      existing === undefined ||
+      DateTime.isGreaterThan(item.updatedAt, existing.updatedAt) ||
+      (existing.waitsForInput === true && item.waitsForInput !== true)
+    ) {
+      byId.set(item.requestId, item);
+    }
+  }
+  const requests = [...byId.values()].toSorted((left, right) =>
+    left.requestId.localeCompare(right.requestId),
+  );
+  return { kind, requests };
+}
+
+const RemotePendingAwarenessRequestKind = Schema.Union([
+  ProviderRequestKind,
+  Schema.Literal("user_input"),
+]);
+// Validate only the identity and live-wait fields awareness needs; malformed optional metadata
+// (firstObservedAt, detail, route, revision) falls back instead of dropping a well-formed request.
+const decodeRemotePendingAwarenessRequest = Schema.decodeUnknownOption(
+  Schema.Struct({
+    environmentId: PeerTaskSnapshotRequest.fields.environmentId,
+    threadId: PeerTaskSnapshotRequest.fields.threadId,
+    requestId: PeerTaskSnapshotRequest.fields.requestId,
+    kind: RemotePendingAwarenessRequestKind,
+    responseType: Schema.Literal("live"),
+    firstObservedAt: Schema.optional(Schema.Unknown),
+  }),
+);
+const decodeRemotePendingRequestArray = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.Unknown)),
+);
+const decodeRemotePendingRequestEntry = Schema.decodeUnknownOption(
+  Schema.Struct({
+    request: Schema.Unknown,
+    snapshotObservedAt: Schema.optional(Schema.Unknown),
+  }),
+);
+
+function firstValidUtc(...candidates: ReadonlyArray<unknown>): Option.Option<DateTime.Utc> {
+  for (const candidate of candidates) {
+    if (isStrictIsoDateTime(candidate)) {
+      const parsed = DateTime.make(candidate);
+      if (Option.isSome(parsed)) return parsed;
+    }
+  }
+  return Option.none();
+}
+
+function toRemotePendingDecodedRequest(
+  rawRequest: unknown,
+  snapshotObservedAt: unknown,
+): DecodedRemotePendingRequest | null {
+  const decoded = decodeRemotePendingAwarenessRequest(rawRequest);
+  if (Option.isNone(decoded)) return null;
+  const request = decoded.value;
+  const waitsForInput = request.kind === "user_input";
+  // Awareness publication requires a parent-stamped firstObservedAt or a strictly valid
+  // snapshot.observedAt; pre-upgrade rows with neither stay visible in the thread shell and
+  // alert once the next snapshot merge stamps firstObservedAt from the parent clock.
+  const updatedAt = firstValidUtc(request.firstObservedAt, snapshotObservedAt);
+  return {
+    kind: waitsForInput ? "user_input" : "approval",
+    awareness: Option.isSome(updatedAt)
+      ? {
+          requestId: `remote:${request.environmentId}:${request.threadId}:${request.requestId}`,
+          updatedAt: updatedAt.value,
+          waitsForInput,
+        }
+      : null,
+  };
+}
+
+function remotePendingRequestsSummary(
+  tasks: ReadonlyArray<OrchestrationV2Subagent>,
+): RemotePendingRequestsSummary {
+  const entries: DecodedRemotePendingRequest[] = [];
   for (const task of tasks) {
     const remote = task.remoteChild;
     if (
       task.completionDelivery?.state === "disposed" ||
       remote?.stop !== undefined ||
-      remote?.availability !== "current"
+      (remote?.availability !== "current" && remote?.availability !== "stale")
     )
       continue;
     for (const request of remote.snapshot?.requests ?? []) {
-      if (
-        request.responseType !== "live" ||
-        request.kind === "auth_refresh" ||
-        request.kind === "dynamic_tool_call"
-      )
-        continue;
-      if (request.kind !== "user_input") return "approval";
-      kind = "user_input";
+      const entry = toRemotePendingDecodedRequest(request, remote.snapshot?.observedAt);
+      if (entry !== null) entries.push(entry);
     }
   }
-  return kind;
+  return summarizeRemotePendingRequests(entries);
+}
+
+function decodeRemotePendingRequestsRow(raw: string | null): RemotePendingRequestsSummary {
+  if (raw === null) return { kind: null, requests: [] };
+  const parsed = decodeRemotePendingRequestArray(raw);
+  if (Option.isNone(parsed)) return { kind: null, requests: [] };
+  const entries: DecodedRemotePendingRequest[] = [];
+  for (const rawEntry of parsed.value) {
+    const entry = decodeRemotePendingRequestEntry(rawEntry);
+    if (Option.isNone(entry)) continue;
+    const decoded = toRemotePendingDecodedRequest(
+      entry.value.request,
+      entry.value.snapshotObservedAt,
+    );
+    if (decoded !== null) entries.push(decoded);
+  }
+  return summarizeRemotePendingRequests(entries);
+}
+
+export function rollsUpToParentAwareness(lineage: {
+  readonly relationshipToParent?: string | null | undefined;
+  readonly sideChat?: boolean | undefined;
+}): boolean {
+  return lineage.relationshipToParent === "subagent" || lineage.sideChat === true;
+}
+
+interface RawThreadLineage {
+  readonly parentThreadId: ThreadId | null;
+  readonly relationshipToParent: string | null;
+  readonly sideChat: boolean;
+}
+
+const decodeLineageParentThreadId = Schema.decodeUnknownOption(
+  OrchestrationV2AppThreadLineage.fields.parentThreadId,
+);
+const decodeLineageRelationship = Schema.decodeUnknownOption(
+  OrchestrationV2AppThreadLineage.fields.relationshipToParent,
+);
+const decodeLineageSideChat = Schema.decodeUnknownOption(Schema.UndefinedOr(Schema.Boolean));
+
+function decodeRawThreadLineage(lineageJson: string | null): RawThreadLineage | null {
+  if (lineageJson === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(lineageJson);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    const parentThreadId = decodeLineageParentThreadId(record.parentThreadId);
+    const relationshipToParent = decodeLineageRelationship(record.relationshipToParent);
+    const sideChat = decodeLineageSideChat(record.sideChat);
+    if (
+      Option.isNone(parentThreadId) ||
+      Option.isNone(relationshipToParent) ||
+      Option.isNone(sideChat)
+    ) {
+      return null;
+    }
+    return {
+      parentThreadId: parentThreadId.value,
+      relationshipToParent: relationshipToParent.value,
+      sideChat: sideChat.value === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function rawStoredTimestampString(
+  payloadJson: string,
+  field: "createdAt" | "startedAt",
+): string | null {
+  try {
+    const parsed: unknown = JSON.parse(payloadJson);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const value = (parsed as Record<string, unknown>)[field];
+      return typeof value === "string" ? value : null;
+    }
+  } catch {
+    // Malformed JSON is handled by schema decoding below.
+  }
+  return null;
 }
 
 const linkCardStillAsks = (item: OrchestrationV2TurnItem, movedOnAt: DateTime.Utc | null) =>
   movedOnAt === null || !DateTime.isGreaterThan(movedOnAt, item.startedAt ?? item.updatedAt);
+
+function localPendingWaitsFromProjection(
+  projection: OrchestrationV2ThreadProjection,
+): ReadonlyArray<LocalPendingWaitAwareness> {
+  const runs = projection.runs.filter((run) => !isSilentRunForShell(run, projection));
+  const liveRunIds = new Set(runs.filter(isActivityRunForShell).map((run) => run.id));
+  const latestUserAuthoredMessageAt =
+    projection.messages
+      .filter(
+        (message) =>
+          message.role === "user" &&
+          !isSilentPrompt(message) &&
+          message.createdBy === "user" &&
+          message.scheduledTaskId === undefined,
+      )
+      .toSorted(
+        (left, right) =>
+          DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
+      )[0]?.updatedAt ?? null;
+  const latestCompletedRunRequestedAt =
+    runs
+      .filter((run) => run.status === "completed")
+      .toSorted(
+        (left, right) =>
+          DateTime.toEpochMillis(right.requestedAt) - DateTime.toEpochMillis(left.requestedAt),
+      )[0]?.requestedAt ?? null;
+  const waits: Array<LocalPendingWaitAwareness> = [];
+  for (const request of projection.runtimeRequests) {
+    if (request.status !== "pending") continue;
+    waits.push({
+      kind: request.kind,
+      durableCreatedAt: DateTime.formatIso(request.createdAt),
+    });
+  }
+  for (const item of projection.turnItems) {
+    if (
+      item.status !== "waiting" ||
+      !waitsOnUser(item, liveRunIds, latestUserAuthoredMessageAt, latestCompletedRunRequestedAt) ||
+      secretRequestAsPendingInput(item) === null
+    ) {
+      continue;
+    }
+    waits.push({
+      kind: "user_input",
+      userOnly: true,
+      durableCreatedAt: item.startedAt !== null ? DateTime.formatIso(item.startedAt) : null,
+    });
+  }
+  return waits;
+}
 
 export function threadShellFromProjection(
   projection: OrchestrationV2ThreadProjection,
@@ -2394,7 +2652,7 @@ export function threadShellFromProjection(
     pendingGuestMessageCount: pendingGuestMessageCount(projection.thread.guestShare),
     // Thread detail owns message bodies. Keeping them out of shell rows makes
     // initial hydration and streaming updates independent of transcript size.
-    remotePendingRequest: remotePendingRequestKind(projection.subagents),
+    remotePendingRequest: remotePendingRequestsSummary(projection.subagents).kind,
     latestVisibleMessage: conversationPreviewFromProjection(projection),
     latestUserMessageAt: latestUserMessage?.updatedAt ?? null,
     latestUserAuthoredMessageAt,
@@ -2554,6 +2812,7 @@ type ShellThreadState = {
   readonly usageLimitResetAt: OrchestrationV2ThreadShell["usageLimitResetAt"];
   readonly pendingRuntimeRequest: OrchestrationV2PendingRuntimeRequestSummary | null;
   readonly remotePendingRequest?: "approval" | "user_input" | null;
+  readonly remotePendingRequests?: ReadonlyArray<SubagentRequestAwareness>;
   readonly latestUserMessageAt: DateTime.Utc | null;
   readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
   readonly latestVisibleMessage: OrchestrationV2ThreadShell["latestVisibleMessage"];
@@ -10849,17 +11108,35 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 LIMIT 1
               ) AS pending_request_payload_json,
               (
-                SELECT CASE WHEN json_extract(request.value,'$.kind')='user_input' THEN 'user_input' ELSE 'approval' END
+                SELECT json_group_array(json_object(
+                  'request', CASE WHEN request.type='object' THEN json(request.value) END,
+                  'snapshotObservedAt', CASE WHEN json_valid(task.payload_json)
+                    THEN json_extract(task.payload_json,'$.remoteChild.snapshot.observedAt')
+                  END
+                ))
                 FROM orchestration_v2_projection_subagents task,
-                  json_each(task.payload_json,'$.remoteChild.snapshot.requests') request
+                  json_each(
+                    CASE WHEN json_valid(task.payload_json)
+                      AND json_type(task.payload_json,'$.remoteChild.snapshot.requests')='array'
+                      THEN task.payload_json ELSE '{}' END,
+                    '$.remoteChild.snapshot.requests'
+                  ) request
                 WHERE task.thread_id=t.thread_id
-                  AND json_extract(task.payload_json,'$.remoteChild.availability')='current'
-                  AND json_extract(task.payload_json,'$.remoteChild.stop') IS NULL
-                  AND COALESCE(json_extract(task.payload_json,'$.completionDelivery.state'),'')<>'disposed'
-                  AND json_extract(request.value,'$.responseType')='live'
-                  AND json_extract(request.value,'$.kind') NOT IN ('auth_refresh','dynamic_tool_call')
-                ORDER BY CASE WHEN json_extract(request.value,'$.kind')='user_input' THEN 1 ELSE 0 END LIMIT 1
-              ) AS remote_pending_request_kind,
+                  AND request.type='object'
+                  AND CASE WHEN json_valid(task.payload_json)
+                    THEN json_extract(task.payload_json,'$.remoteChild.availability')
+                    END IN ('current','stale')
+                  AND CASE WHEN json_valid(task.payload_json)
+                    THEN json_extract(task.payload_json,'$.remoteChild.stop')
+                    END IS NULL
+                  AND COALESCE(task.completion_delivery_state,'')<>'disposed'
+                  AND CASE WHEN request.type='object'
+                    THEN json_extract(request.value,'$.responseType')
+                    END='live'
+                  AND CASE WHEN request.type='object'
+                    THEN json_extract(request.value,'$.kind')
+                    END IN ('command','file-read','file-change','mcp-elicitation','permission','user_input')
+              ) AS remote_pending_requests_json,
               (
                 SELECT secret.payload_json
                 -- Keep runs outermost and read only live items, so a running run's settled
@@ -11720,6 +11997,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           turnItems: pendingTurnItems.filter((item) => item.owedDelivery !== true),
           activeProviderThreadId: thread.activeProviderThreadId,
         });
+        const remotePending = decodeRemotePendingRequestsRow(row.remote_pending_requests_json);
         return {
           thread,
           latestRunId,
@@ -11753,7 +12031,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             row.last_error,
           ),
           pendingRuntimeRequest,
-          remotePendingRequest: row.remote_pending_request_kind,
+          remotePendingRequest: remotePending.kind,
+          remotePendingRequests: remotePending.requests,
           latestUserMessageAt:
             row.latest_user_message_at === null
               ? null
@@ -11984,6 +12263,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         THEN json_array_length(provider_thread.payload_json, '$.pendingBackgroundTasks') > 0
         ELSE 0 END
     `;
+    // Plain-column correlated lookup so candidate queries touch no JSON and SQLite seeks
+    // orchestration_v2_projection_subagents_thread_idx instead of scanning all subagent rows.
+    const hasOpenRemoteSubagentSql = sql`
+      EXISTS (
+        SELECT 1
+        FROM orchestration_v2_projection_subagents task
+          INDEXED BY orchestration_v2_projection_subagents_thread_idx
+        WHERE task.thread_id = t.thread_id
+          AND task.child_thread_id IS NULL
+          AND COALESCE(task.completion_delivery_state, '') <> 'disposed'
+      )
+    `;
     const mayBeLiveSql = sql`
       t.thread_id IN (
         SELECT r.thread_id FROM orchestration_v2_projection_runs r
@@ -12022,28 +12313,582 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       OR CASE WHEN ${indexedField("$.pullRequests[0]", "json_type")} IS NOT NULL
         THEN EXISTS (
           SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') link
-          WHERE json_type(link.value, '$.watch') IS NOT NULL
+          WHERE CASE WHEN link.type = 'object' THEN json_type(link.value, '$.watch') END IS NOT NULL
         )
         ELSE 0 END
     `;
+
+    const sideChatPendingTasksSql = sql`
+      t.thread_id IN (
+        SELECT provider_thread.thread_id
+        FROM orchestration_v2_projection_provider_threads provider_thread,
+          json_each(CASE WHEN json_valid(provider_thread.payload_json)
+            THEN provider_thread.payload_json ELSE '{}' END,
+            '$.pendingBackgroundTasks') task
+        WHERE ${providerThreadHasPendingTasksSql}
+          AND CASE WHEN task.type = 'object'
+            THEN json_extract(task.value, '$.needsUserAction')
+          END = 1
+      )
+    `;
+
+    const isRelevantRootChildAwareness = (thread: AgentAwarenessThread): boolean => {
+      if (thread.lineage.relationshipToParent === "subagent") {
+        const runStatus = thread.activityRunStatus ?? thread.status;
+        return (
+          runStatus === "queued" ||
+          runStatus === "preparing" ||
+          runStatus === "starting" ||
+          runStatus === "running" ||
+          runStatus === "waiting" ||
+          thread.pendingRuntimeRequest !== null ||
+          (thread.localPendingWaits?.length ?? 0) > 0 ||
+          (thread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+          (thread.remotePendingRequests?.length ?? 0) > 0
+        );
+      }
+      if (thread.lineage.sideChat === true) {
+        return (
+          (thread.pendingBackgroundTasks ?? []).some((task) => task.needsUserAction === true) ||
+          (thread.remotePendingRequests?.length ?? 0) > 0
+        );
+      }
+      return false;
+    };
+
+    const readAwarenessRowBundle = Effect.fn("ProjectionStore.readAwarenessRowBundle")(function* (
+      threadRows: ReadonlyArray<ShellThreadRow>,
+    ) {
+      const ids = threadRows.map((row) => ThreadId.make(row.thread_id));
+      const providerThreadRows = ids.length === 0 ? [] : yield* selectShellProviderThreadRows(ids);
+      const pendingTurnItemRows =
+        ids.length === 0
+          ? []
+          : yield* selectShellPendingTurnItemRows(
+              ids,
+              threadRows.flatMap((row) =>
+                row.active_run_id !== null && row.active_run_status === "running"
+                  ? [row.active_run_id]
+                  : [],
+              ),
+            );
+      const pendingChildRows = ids.length === 0 ? [] : yield* pendingDelegatedChildQuery(sql, ids);
+      const pendingRuntimeRequestRows =
+        ids.length === 0
+          ? ([] as ReadonlyArray<PayloadRow & { readonly thread_id: string }>)
+          : yield* sql<PayloadRow & { readonly thread_id: string }>`
+              SELECT request.thread_id, request.payload_json
+              FROM orchestration_v2_projection_runtime_requests request
+              WHERE request.thread_id IN ${sql.in(ids)}
+                AND request.status = 'pending'
+            `;
+      const pendingSecretCardRows =
+        ids.length === 0
+          ? ([] as ReadonlyArray<PayloadRow & { readonly thread_id: string }>)
+          : yield* sql<PayloadRow & { readonly thread_id: string }>`
+              SELECT secret.thread_id, secret.payload_json
+              FROM orchestration_v2_projection_runs r
+                INDEXED BY orchestration_v2_projection_runs_thread_status_idx
+              CROSS JOIN orchestration_v2_projection_turn_items secret
+                INDEXED BY orchestration_v2_projection_turn_items_active_run_idx
+              WHERE r.thread_id IN ${sql.in(ids)}
+                AND r.status IN ('preparing', 'starting', 'running', 'waiting')
+                AND secret.thread_id = r.thread_id AND secret.run_id = r.run_id
+                AND secret.status IN ('pending', 'running', 'waiting')
+                AND secret.type = 'secret_request' AND secret.status = 'waiting'
+            `;
+      const pendingLinkCardRows =
+        ids.length === 0
+          ? ([] as ReadonlyArray<PayloadRow & { readonly thread_id: string }>)
+          : yield* sql<PayloadRow & { readonly thread_id: string }>`
+              SELECT link.thread_id, link.payload_json
+              FROM orchestration_v2_projection_turn_items link
+                INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
+              WHERE link.thread_id IN ${sql.in(ids)}
+                AND link.type = 'link_request' AND link.status = 'waiting'
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs later
+                  WHERE later.thread_id = link.thread_id AND later.status = 'completed'
+                    AND later.requested_at > COALESCE(
+                      CASE WHEN json_valid(link.payload_json)
+                        THEN json_extract(link.payload_json, '$.startedAt')
+                      END,
+                      link.updated_at
+                    )
+                    AND NOT ${isSilentShellRun("later")}
+                )
+            `;
+      return {
+        threadRows,
+        providerThreadRows,
+        pendingTurnItemRows,
+        pendingChildRows,
+        pendingRuntimeRequestRows,
+        pendingSecretCardRows,
+        pendingLinkCardRows,
+      };
+    });
+
+    const decodeAwarenessRowBundle = Effect.fn("ProjectionStore.decodeAwarenessRowBundle")(
+      function* (bundle: {
+        readonly threadRows: ReadonlyArray<ShellThreadRow>;
+        readonly providerThreadRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+        readonly pendingTurnItemRows: ReadonlyArray<ShellPendingTurnItemRow>;
+        readonly pendingChildRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+        readonly pendingRuntimeRequestRows: ReadonlyArray<
+          PayloadRow & { readonly thread_id: string }
+        >;
+        readonly pendingSecretCardRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+        readonly pendingLinkCardRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+      }) {
+        if (bundle.threadRows.length === 0) {
+          return [] as ReadonlyArray<AgentAwarenessThread>;
+        }
+        const {
+          providerThreadsByThreadId,
+          pendingTurnItemsByThreadId,
+          pendingChildTasksByThreadId,
+        } = yield* pendingBackgroundDataByThreadId({
+          providerThreadRows: bundle.providerThreadRows,
+          pendingTurnItemRows: bundle.pendingTurnItemRows,
+          pendingChildRows: bundle.pendingChildRows,
+        });
+        const pendingRuntimeRequestRowsByThreadId = new Map<
+          string,
+          Array<PayloadRow & { readonly thread_id: string }>
+        >();
+        for (const reqRow of bundle.pendingRuntimeRequestRows) {
+          const existing = pendingRuntimeRequestRowsByThreadId.get(reqRow.thread_id);
+          if (existing) existing.push(reqRow);
+          else pendingRuntimeRequestRowsByThreadId.set(reqRow.thread_id, [reqRow]);
+        }
+        const pendingSecretCardRowsByThreadId = new Map<
+          string,
+          Array<PayloadRow & { readonly thread_id: string }>
+        >();
+        for (const cardRow of bundle.pendingSecretCardRows) {
+          const existing = pendingSecretCardRowsByThreadId.get(cardRow.thread_id);
+          if (existing) existing.push(cardRow);
+          else pendingSecretCardRowsByThreadId.set(cardRow.thread_id, [cardRow]);
+        }
+        const pendingLinkCardRowsByThreadId = new Map<
+          string,
+          Array<PayloadRow & { readonly thread_id: string }>
+        >();
+        for (const cardRow of bundle.pendingLinkCardRows) {
+          const existing = pendingLinkCardRowsByThreadId.get(cardRow.thread_id);
+          if (existing) existing.push(cardRow);
+          else pendingLinkCardRowsByThreadId.set(cardRow.thread_id, [cardRow]);
+        }
+        return yield* Effect.forEach(bundle.threadRows, (row) =>
+          Effect.gen(function* () {
+            const state = yield* shellThreadStateFromRow({
+              row,
+              // Awareness never consumes timeline counts or inherited fork history.
+              runsByThreadId: new Map(),
+              itemCountsByThreadId: new Map(),
+              shellItemCountsByThreadId: new Map(),
+              providerThreadsByThreadId,
+              pendingTurnItemsByThreadId,
+              pendingChildTasksByThreadId,
+              latestPreviewByThreadId: new Map(),
+            });
+            const localPendingWaits: Array<LocalPendingWaitAwareness> = [];
+            for (const reqRow of pendingRuntimeRequestRowsByThreadId.get(row.thread_id) ?? []) {
+              const req = yield* decodeRuntimeRequestPayload(reqRow.payload_json).pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "treating malformed pending runtime request as live for awareness liveness",
+                      {
+                        threadId: row.thread_id,
+                        cause: Cause.pretty(cause),
+                      },
+                    ).pipe(Effect.as(null)),
+                ),
+              );
+              if (req === null) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: null,
+                });
+                continue;
+              }
+              localPendingWaits.push({
+                kind: req.kind,
+                durableCreatedAt: rawStoredTimestampString(reqRow.payload_json, "createdAt"),
+              });
+            }
+            for (const cardRow of pendingSecretCardRowsByThreadId.get(row.thread_id) ?? []) {
+              const item = yield* decodeTurnItemPayload(cardRow.payload_json).pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "treating malformed waiting secret_request card as live for awareness liveness",
+                      {
+                        threadId: row.thread_id,
+                        cause: Cause.pretty(cause),
+                      },
+                    ).pipe(Effect.as(null)),
+                ),
+              );
+              if (item === null) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: null,
+                });
+                continue;
+              }
+              if (secretRequestAsPendingInput(item) !== null) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: rawStoredTimestampString(cardRow.payload_json, "startedAt"),
+                });
+              }
+            }
+            for (const cardRow of pendingLinkCardRowsByThreadId.get(row.thread_id) ?? []) {
+              const item = yield* decodeTurnItemPayload(cardRow.payload_json).pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "treating malformed waiting link_request card as live for awareness liveness",
+                      {
+                        threadId: row.thread_id,
+                        cause: Cause.pretty(cause),
+                      },
+                    ).pipe(Effect.as(null)),
+                ),
+              );
+              if (item === null) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: null,
+                });
+                continue;
+              }
+              if (
+                item.type === "link_request" &&
+                linkCardStillAsks(item, state.latestUserAuthoredMessageAt) &&
+                secretRequestAsPendingInput(item) !== null
+              ) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: rawStoredTimestampString(cardRow.payload_json, "startedAt"),
+                });
+              }
+            }
+            return {
+              id: state.thread.id,
+              projectId: state.thread.projectId,
+              creationSource: state.thread.creationSource,
+              archivedAt: state.thread.archivedAt,
+              snoozedUntil: state.thread.snoozedUntil ?? null,
+              snoozedAt: state.thread.snoozedAt ?? null,
+              pendingGuestMessageCount: pendingGuestMessageCount(state.thread.guestShare),
+              activeRunId: state.activeRunId,
+              latestRunId: state.latestRunId,
+              hasActionableProposedPlan: state.hasActionableProposedPlan,
+              title: state.thread.title,
+              lineage: state.thread.lineage,
+              ...(state.thread.delegatedFrom == null
+                ? {}
+                : { delegatedFrom: state.thread.delegatedFrom }),
+              modelSelection: state.thread.modelSelection,
+              settledOverride: state.thread.settledOverride,
+              updatedAt: state.updatedAt,
+              status: state.latestRunStatus,
+              activityRunStatus: state.activityRunStatus,
+              latestRunCompletedAt: state.latestRunCompletedAt,
+              latestRunStopRequested: state.latestRunStopRequested,
+              latestRunBackgroundWake: state.latestRunBackgroundWake,
+              pendingRuntimeRequest: state.pendingRuntimeRequest,
+              localPendingWaits,
+              pendingBackgroundTasks: state.pendingBackgroundTasks,
+              remotePendingRequest: state.remotePendingRequest ?? null,
+              remotePendingRequests: state.remotePendingRequests ?? [],
+            } satisfies AgentAwarenessThread;
+          }),
+        );
+      },
+    );
+
+    interface AwarenessOwnerWalkMemo {
+      readonly lineageById: Map<
+        ThreadId,
+        { readonly found: boolean; readonly lineage: RawThreadLineage | null }
+      >;
+      readonly ownerById: Map<ThreadId, ThreadId>;
+    }
+
+    // Walk parentThreadId matching main's rollup (archived intermediaries included, decoding only
+    // raw $.lineage fields with main's schemas so corrupt fields elsewhere never break the chain).
+    // Stop at the last reached thread on a missing or undecodable link, memoizing each node once.
+    const resolveAwarenessOwnerThread = Effect.fnUntraced(function* (
+      id: ThreadId,
+      knownOwnLineage?: RawThreadLineage,
+      memo?: AwarenessOwnerWalkMemo,
+    ): Effect.fn.Return<UnreadableAwarenessThread> {
+      const readLineage = Effect.fnUntraced(function* (targetId: ThreadId): Effect.fn.Return<{
+        readonly found: boolean;
+        readonly lineage: RawThreadLineage | null;
+      }> {
+        const cached = memo?.lineageById.get(targetId);
+        if (cached !== undefined) return cached;
+        const rows = yield* sql<{ readonly lineage_json: string | null }>`
+          SELECT
+            CASE
+              WHEN json_valid(payload_json) AND json_type(payload_json, '$.lineage') = 'object'
+              THEN json_extract(payload_json, '$.lineage')
+              ELSE NULL
+            END AS lineage_json
+          FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${targetId}
+            AND deleted_at IS NULL
+          LIMIT 1
+        `.pipe(
+          Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly lineage_json: string | null }>),
+        );
+        const row = rows[0];
+        if (row === undefined) {
+          const entry = { found: false, lineage: null };
+          memo?.lineageById.set(targetId, entry);
+          return entry;
+        }
+        const entry = { found: true, lineage: decodeRawThreadLineage(row.lineage_json) };
+        memo?.lineageById.set(targetId, entry);
+        return entry;
+      });
+
+      const ownLineage =
+        knownOwnLineage !== undefined ? knownOwnLineage : (yield* readLineage(id)).lineage;
+      if (ownLineage === null) {
+        memo?.ownerById.set(id, id);
+        return { threadId: id, parentThreadId: null, ownerThreadId: id };
+      }
+      const cachedOwner = memo?.ownerById.get(id);
+      if (cachedOwner !== undefined) {
+        return {
+          threadId: id,
+          parentThreadId: ownLineage.parentThreadId,
+          ownerThreadId: cachedOwner,
+        };
+      }
+      const seen = new Set<ThreadId>([id]);
+      const walked: Array<ThreadId> = [id];
+      let lastReachedId: ThreadId = id;
+      let currentLineage: RawThreadLineage = ownLineage;
+      let resolvedOwner: ThreadId | null = null;
+      let hitCycle = false;
+      while (rollsUpToParentAwareness(currentLineage)) {
+        const nextParentId = currentLineage.parentThreadId;
+        if (nextParentId === null) break;
+        if (seen.has(nextParentId)) {
+          hitCycle = true;
+          break;
+        }
+        const memoParentOwner = memo?.ownerById.get(nextParentId);
+        if (memoParentOwner !== undefined) {
+          resolvedOwner = memoParentOwner;
+          break;
+        }
+        seen.add(nextParentId);
+        const parent = yield* readLineage(nextParentId);
+        if (!parent.found) break;
+        lastReachedId = nextParentId;
+        walked.push(nextParentId);
+        if (parent.lineage === null) break;
+        currentLineage = parent.lineage;
+      }
+      const ownerThreadId = resolvedOwner ?? lastReachedId;
+      if (!hitCycle && memo !== undefined) {
+        for (const nodeId of walked) {
+          memo.ownerById.set(nodeId, ownerThreadId);
+        }
+      }
+      return {
+        threadId: id,
+        parentThreadId: ownLineage.parentThreadId,
+        ownerThreadId,
+      };
+    });
+
+    const attachAwarenessOwnerThreadIds = Effect.fnUntraced(function* (
+      awarenessThreads: ReadonlyArray<AgentAwarenessThread>,
+      sharedMemo?: AwarenessOwnerWalkMemo,
+    ): Effect.fn.Return<ReadonlyArray<AgentAwarenessThread>> {
+      if (!awarenessThreads.some((thread) => rollsUpToParentAwareness(thread.lineage))) {
+        return awarenessThreads;
+      }
+      const memo: AwarenessOwnerWalkMemo = sharedMemo ?? {
+        lineageById: new Map(),
+        ownerById: new Map(),
+      };
+      for (const thread of awarenessThreads) {
+        memo.lineageById.set(thread.id, {
+          found: true,
+          lineage: {
+            parentThreadId: thread.lineage.parentThreadId,
+            relationshipToParent: thread.lineage.relationshipToParent,
+            sideChat: thread.lineage.sideChat === true,
+          },
+        });
+      }
+      const enriched: Array<AgentAwarenessThread> = [];
+      for (const thread of awarenessThreads) {
+        if (!rollsUpToParentAwareness(thread.lineage)) {
+          enriched.push(thread);
+          continue;
+        }
+        const resolved = yield* resolveAwarenessOwnerThread(
+          thread.id,
+          memo.lineageById.get(thread.id)?.lineage ?? undefined,
+          memo,
+        );
+        enriched.push({ ...thread, ownerThreadId: resolved.ownerThreadId });
+      }
+      return enriched;
+    });
+
+    const readSingleAwarenessThreadIsolated = (id: ThreadId) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const threadRows = yield* selectShellThreadRows(id, { location: "active" });
+            return yield* readAwarenessRowBundle(threadRows);
+          }),
+        )
+        .pipe(
+          Effect.flatMap(decodeAwarenessRowBundle),
+          Effect.map(
+            (threads) =>
+              ({ _tag: "ok" as const, threads }) as
+                | { readonly _tag: "ok"; readonly threads: ReadonlyArray<AgentAwarenessThread> }
+                | { readonly _tag: "unreadable"; readonly threadId: ThreadId },
+          ),
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("reporting unreadable awareness thread", {
+                threadId: id,
+                cause: Cause.pretty(cause),
+              }).pipe(
+                Effect.as({
+                  _tag: "unreadable" as const,
+                  threadId: id,
+                }),
+              ),
+          ),
+        );
 
     const getAgentAwarenessSnapshot = Effect.fn("ProjectionStore.getAgentAwarenessSnapshot")(
       function* (
         threadId?: ThreadId,
         options?: {
           readonly completedAfter?: string;
+          readonly rootThreadId?: ThreadId;
+          readonly includeOwner?: boolean;
         },
       ) {
-        const { threadRows, providerThreadRows, pendingTurnItemRows, pendingChildRows } =
-          yield* sql.withTransaction(
+        if (threadId === undefined && options?.rootThreadId !== undefined) {
+          const rootThreadId = options.rootThreadId;
+          // Select candidate child ids using only the rootThreadId index and plain columns (no
+          // row JSON parsing); JSON decoding and filtering happen inside each thread's isolated read.
+          const candidates = yield* sql<{
+            readonly thread_id: string;
+          }>`
+            SELECT t.thread_id
+            FROM orchestration_v2_projection_threads t
+            WHERE t.deleted_at IS NULL
+              AND t.archived_at IS NULL
+              AND ${indexedField("$.lineage.rootThreadId")} = ${rootThreadId}
+              AND t.thread_id <> ${rootThreadId}
+              AND (
+                t.thread_id IN (
+                  SELECT r.thread_id FROM orchestration_v2_projection_runs r
+                  WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                )
+                OR t.thread_id IN (
+                  SELECT request.thread_id FROM orchestration_v2_projection_runtime_requests request
+                  WHERE request.status = 'pending'
+                )
+                OR t.thread_id IN (
+                  SELECT item.thread_id
+                  FROM orchestration_v2_projection_turn_items item ${PENDING_ITEMS_INDEX}
+                  WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+                    AND item.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
+                )
+                OR t.thread_id IN (
+                  SELECT link_request.thread_id
+                  FROM orchestration_v2_projection_turn_items link_request
+                    INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
+                  WHERE link_request.type = 'link_request'
+                    AND link_request.status = 'waiting'
+                )
+                OR EXISTS (
+                  SELECT 1
+                  FROM orchestration_v2_projection_provider_threads provider_thread
+                  WHERE provider_thread.thread_id = t.thread_id
+                )
+                OR ${hasOpenRemoteSubagentSql}
+              )
+          `;
+          const results = yield* Effect.forEach(candidates, (row) =>
+            readSingleAwarenessThreadIsolated(ThreadId.make(row.thread_id)),
+          );
+          const threads: Array<AgentAwarenessThread> = [];
+          const unreadableIds: Array<ThreadId> = [];
+          const ownerMemo: AwarenessOwnerWalkMemo = {
+            lineageById: new Map(),
+            ownerById: new Map(),
+          };
+          for (const result of results) {
+            if (result._tag === "unreadable") {
+              unreadableIds.push(result.threadId);
+            } else {
+              for (const thread of result.threads) {
+                ownerMemo.lineageById.set(thread.id, {
+                  found: true,
+                  lineage: {
+                    parentThreadId: thread.lineage.parentThreadId,
+                    relationshipToParent: thread.lineage.relationshipToParent,
+                    sideChat: thread.lineage.sideChat === true,
+                  },
+                });
+                if (isRelevantRootChildAwareness(thread)) {
+                  threads.push(thread);
+                }
+              }
+            }
+          }
+          const enrichedThreads = yield* attachAwarenessOwnerThreadIds(threads, ownerMemo);
+          const unreadableThreads = yield* Effect.forEach(unreadableIds, (unreadableId) =>
+            resolveAwarenessOwnerThread(unreadableId, undefined, ownerMemo),
+          );
+          return unreadableThreads.length > 0
+            ? { threads: enrichedThreads, unreadableThreads }
+            : { threads: enrichedThreads };
+        }
+
+        if (threadId === undefined && options?.completedAfter !== undefined) {
+          const completedAfter = options.completedAfter;
+          const {
+            bundle: mainBundle,
+            mainCandidateIds,
+            mainChildIds,
+          } = yield* sql.withTransaction(
             Effect.gen(function* () {
-              let threadRows: ReadonlyArray<ShellThreadRow>;
-              if (threadId === undefined && options?.completedAfter !== undefined) {
-                const completedAfter = options.completedAfter;
-                const candidates = yield* sql<{
-                  readonly thread_id: string;
-                  readonly is_child: number;
-                }>`
+              const candidates = yield* sql<{
+                readonly thread_id: string;
+                readonly is_child: number;
+              }>`
                 SELECT t.thread_id, 0 AS is_child
                 FROM orchestration_v2_projection_threads t
                 WHERE t.deleted_at IS NULL
@@ -12079,115 +12924,122 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND t.archived_at IS NULL
                   AND ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'
                   AND ${indexedField("$.lineage.sideChat")} = 1
-                  AND t.thread_id IN (
-                    SELECT provider_thread.thread_id
-                    FROM orchestration_v2_projection_provider_threads provider_thread,
-                      json_each(CASE WHEN json_valid(provider_thread.payload_json)
-                        THEN provider_thread.payload_json ELSE '{}' END,
-                        '$.pendingBackgroundTasks') task
-                    WHERE ${providerThreadHasPendingTasksSql}
-                      AND json_extract(task.value, '$.needsUserAction') = 1
-                  )
+                  AND ${sideChatPendingTasksSql}
               `;
-                if (candidates.length === 0) {
-                  return {
-                    threadRows: [],
-                    providerThreadRows: [],
-                    pendingTurnItemRows: [],
-                    pendingChildRows: [],
-                  };
-                }
-                const candidateIds = candidates.map((row) => ThreadId.make(row.thread_id));
-                const childIds = new Set(
-                  candidates.flatMap((row) => (row.is_child === 1 ? [row.thread_id] : [])),
-                );
-                const fetchedRows = yield* selectShellThreadRows(undefined, {
-                  location: "active",
-                  threadIds: candidateIds,
-                });
-                threadRows =
-                  childIds.size === 0
-                    ? fetchedRows
-                    : [
-                        ...fetchedRows.filter((row) => !childIds.has(row.thread_id)),
-                        ...fetchedRows.filter((row) => childIds.has(row.thread_id)),
-                      ];
-              } else {
-                threadRows = yield* selectShellThreadRows(
-                  threadId,
-                  threadId === undefined ? { location: "active", listedOnly: true } : {},
-                );
+              const mainCandidateIds = new Set(candidates.map((row) => row.thread_id));
+              const mainChildIds = new Set(
+                candidates.flatMap((row) => (row.is_child === 1 ? [row.thread_id] : [])),
+              );
+              if (candidates.length === 0) {
+                return {
+                  bundle: {
+                    threadRows: [] as ReadonlyArray<ShellThreadRow>,
+                    providerThreadRows: [] as ReadonlyArray<
+                      PayloadRow & { readonly thread_id: string }
+                    >,
+                    pendingTurnItemRows: [] as ReadonlyArray<ShellPendingTurnItemRow>,
+                    pendingChildRows: [] as ReadonlyArray<
+                      PayloadRow & { readonly thread_id: string }
+                    >,
+                    pendingRuntimeRequestRows: [] as ReadonlyArray<
+                      PayloadRow & { readonly thread_id: string }
+                    >,
+                    pendingSecretCardRows: [] as ReadonlyArray<
+                      PayloadRow & { readonly thread_id: string }
+                    >,
+                    pendingLinkCardRows: [] as ReadonlyArray<
+                      PayloadRow & { readonly thread_id: string }
+                    >,
+                  },
+                  mainCandidateIds,
+                  mainChildIds,
+                };
               }
-              const ids = threadRows.map((row) => ThreadId.make(row.thread_id));
-              const providerThreadRows =
-                ids.length === 0 ? [] : yield* selectShellProviderThreadRows(ids);
-              const pendingTurnItemRows =
-                ids.length === 0
-                  ? []
-                  : yield* selectShellPendingTurnItemRows(
-                      ids,
-                      threadRows.flatMap((row) =>
-                        row.active_run_id !== null && row.active_run_status === "running"
-                          ? [row.active_run_id]
-                          : [],
-                      ),
-                    );
-              const pendingChildRows =
-                ids.length === 0 ? [] : yield* pendingDelegatedChildQuery(sql, ids);
-              return { threadRows, providerThreadRows, pendingTurnItemRows, pendingChildRows };
+              const candidateIds = candidates.map((row) => ThreadId.make(row.thread_id));
+              const fetchedRows = yield* selectShellThreadRows(undefined, {
+                location: "active",
+                threadIds: candidateIds,
+              });
+              const threadRows =
+                mainChildIds.size === 0
+                  ? fetchedRows
+                  : [
+                      ...fetchedRows.filter((row) => !mainChildIds.has(row.thread_id)),
+                      ...fetchedRows.filter((row) => mainChildIds.has(row.thread_id)),
+                    ];
+              return {
+                bundle: yield* readAwarenessRowBundle(threadRows),
+                mainCandidateIds,
+                mainChildIds,
+              };
             }),
           );
-        const {
-          providerThreadsByThreadId,
-          pendingTurnItemsByThreadId,
-          pendingChildTasksByThreadId,
-        } = yield* pendingBackgroundDataByThreadId({
-          providerThreadRows,
-          pendingTurnItemRows,
-          pendingChildRows,
-        });
-        const threads = yield* Effect.forEach(threadRows, (row) =>
-          shellThreadStateFromRow({
-            row,
-            // Awareness never consumes timeline counts or inherited fork history.
-            runsByThreadId: new Map(),
-            itemCountsByThreadId: new Map(),
-            shellItemCountsByThreadId: new Map(),
-            providerThreadsByThreadId,
-            pendingTurnItemsByThreadId,
-            pendingChildTasksByThreadId,
-            latestPreviewByThreadId: new Map(),
-          }).pipe(
-            Effect.map((state): AgentAwarenessThread => ({
-              id: state.thread.id,
-              projectId: state.thread.projectId,
-              creationSource: state.thread.creationSource,
-              archivedAt: state.thread.archivedAt,
-              snoozedUntil: state.thread.snoozedUntil ?? null,
-              snoozedAt: state.thread.snoozedAt ?? null,
-              pendingGuestMessageCount: pendingGuestMessageCount(state.thread.guestShare),
-              activeRunId: state.activeRunId,
-              latestRunId: state.latestRunId,
-              hasActionableProposedPlan: state.hasActionableProposedPlan,
-              title: state.thread.title,
-              lineage: state.thread.lineage,
-              ...(state.thread.delegatedFrom == null
-                ? {}
-                : { delegatedFrom: state.thread.delegatedFrom }),
-              modelSelection: state.thread.modelSelection,
-              settledOverride: state.thread.settledOverride,
-              updatedAt: state.updatedAt,
-              status: state.latestRunStatus,
-              activityRunStatus: state.activityRunStatus,
-              latestRunCompletedAt: state.latestRunCompletedAt,
-              latestRunStopRequested: state.latestRunStopRequested,
-              latestRunBackgroundWake: state.latestRunBackgroundWake,
-              pendingRuntimeRequest: state.pendingRuntimeRequest,
-              pendingBackgroundTasks: state.pendingBackgroundTasks,
-            })),
-          ),
+          const mainThreads = yield* decodeAwarenessRowBundle(mainBundle);
+
+          // Select remote-only candidate ids from plain columns only (no JSON), then decode and
+          // filter each thread individually so any corrupt row or malformed element skips only it.
+          const remoteCandidates = yield* sql<{
+            readonly thread_id: string;
+          }>`
+            SELECT t.thread_id
+            FROM orchestration_v2_projection_threads t
+            WHERE t.deleted_at IS NULL
+              AND t.archived_at IS NULL
+              AND ${hasOpenRemoteSubagentSql}
+          `;
+          const extraRemoteCandidates = remoteCandidates.filter(
+            (row) => !mainCandidateIds.has(row.thread_id),
+          );
+          if (extraRemoteCandidates.length === 0) {
+            return { threads: yield* attachAwarenessOwnerThreadIds(mainThreads) };
+          }
+          const remoteListedThreads: Array<AgentAwarenessThread> = [];
+          const remoteChildThreads: Array<AgentAwarenessThread> = [];
+          for (const candidate of extraRemoteCandidates) {
+            const decoded = yield* readSingleAwarenessThreadIsolated(
+              ThreadId.make(candidate.thread_id),
+            );
+            if (decoded._tag === "unreadable") continue;
+            for (const thread of decoded.threads) {
+              if ((thread.remotePendingRequests?.length ?? 0) === 0) continue;
+              if (rollsUpToParentAwareness(thread.lineage)) {
+                remoteChildThreads.push(thread);
+              } else {
+                remoteListedThreads.push(thread);
+              }
+            }
+          }
+          if (remoteListedThreads.length === 0 && remoteChildThreads.length === 0) {
+            return { threads: yield* attachAwarenessOwnerThreadIds(mainThreads) };
+          }
+          const mainListedThreads = mainThreads.filter((thread) => !mainChildIds.has(thread.id));
+          const mainChildThreads = mainThreads.filter((thread) => mainChildIds.has(thread.id));
+          return {
+            threads: yield* attachAwarenessOwnerThreadIds([
+              ...mainListedThreads,
+              ...remoteListedThreads,
+              ...mainChildThreads,
+              ...remoteChildThreads,
+            ]),
+          };
+        }
+
+        const bundle = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const threadRows = yield* selectShellThreadRows(
+              threadId,
+              threadId === undefined ? { location: "active", listedOnly: true } : {},
+            );
+            return yield* readAwarenessRowBundle(threadRows);
+          }),
         );
-        return { threads };
+        const threads = yield* decodeAwarenessRowBundle(bundle);
+        return {
+          threads:
+            threadId !== undefined && options?.includeOwner === true
+              ? yield* attachAwarenessOwnerThreadIds(threads)
+              : threads,
+        };
       },
       Effect.mapError(shellSnapshotReadError),
     );
@@ -13140,35 +13992,54 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
           };
         },
       ),
-      getAgentAwarenessSnapshot: (threadId) =>
-        service.getShellSnapshot().pipe(
-          Effect.map((snapshot) => ({
+      getAgentAwarenessSnapshot: (threadId, options) =>
+        Effect.zip(service.getShellSnapshot(), Ref.get(replayState)).pipe(
+          Effect.map(([snapshot, state]) => ({
             snapshotSequence: snapshot.snapshotSequence,
             threads: [...snapshot.threads, ...snapshot.archivedThreads]
-              .filter((t) => threadId === undefined || t.id === threadId)
-              .map((t) => ({
-                id: t.id,
-                projectId: t.projectId,
-                creationSource: t.creationSource,
-                archivedAt: t.archivedAt,
-                activeRunId: t.activeRunId,
-                latestRunId: t.latestRunId,
-                hasActionableProposedPlan: t.hasActionableProposedPlan,
-                title: t.title,
-                lineage: t.lineage,
-                modelSelection: t.modelSelection,
-                settledOverride: t.settledOverride,
-                updatedAt: t.updatedAt,
-                status: t.status,
-                activityRunStatus: t.activityRunStatus,
-                latestRunCompletedAt: t.latestRunCompletedAt,
-                latestRunStopRequested: t.latestRunStopRequested,
-                pendingRuntimeRequest: t.pendingRuntimeRequest,
-                pendingBackgroundTasks: t.pendingBackgroundTasks,
-                ...(t.remotePendingRequest === undefined
-                  ? {}
-                  : { remotePendingRequest: t.remotePendingRequest }),
-              })),
+              .filter((t) => {
+                if (threadId !== undefined) return t.id === threadId;
+                if (options?.rootThreadId !== undefined) {
+                  return (
+                    t.archivedAt === null &&
+                    t.lineage.rootThreadId === options.rootThreadId &&
+                    (t.lineage.relationshipToParent === "subagent" || t.lineage.sideChat === true)
+                  );
+                }
+                return true;
+              })
+              .map((t) => {
+                const projection = state.projections.get(t.id);
+                const subagents = projection?.subagents ?? [];
+                const remotePending = remotePendingRequestsSummary(subagents);
+                const localPendingWaits =
+                  projection !== undefined ? localPendingWaitsFromProjection(projection) : [];
+                return {
+                  id: t.id,
+                  projectId: t.projectId,
+                  creationSource: t.creationSource,
+                  archivedAt: t.archivedAt,
+                  activeRunId: t.activeRunId,
+                  latestRunId: t.latestRunId,
+                  hasActionableProposedPlan: t.hasActionableProposedPlan,
+                  title: t.title,
+                  lineage: t.lineage,
+                  modelSelection: t.modelSelection,
+                  settledOverride: t.settledOverride,
+                  updatedAt: t.updatedAt,
+                  status: t.status,
+                  activityRunStatus: t.activityRunStatus,
+                  latestRunCompletedAt: t.latestRunCompletedAt,
+                  latestRunStopRequested: t.latestRunStopRequested,
+                  pendingRuntimeRequest: t.pendingRuntimeRequest,
+                  localPendingWaits,
+                  pendingBackgroundTasks: t.pendingBackgroundTasks,
+                  ...(t.remotePendingRequest === undefined
+                    ? {}
+                    : { remotePendingRequest: t.remotePendingRequest }),
+                  remotePendingRequests: remotePending.requests,
+                };
+              }),
           })),
         ),
       getLimitRecoveryWakeAt: (now) =>

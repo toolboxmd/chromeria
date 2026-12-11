@@ -12,6 +12,7 @@ import {
   executionPurposeOf,
   executionPurposesEqual,
   ExecutionPurposeDelivery,
+  mergeRemoteSnapshotFirstObservedAt,
   normalizeTrackingReference,
   purposeScopesEqual,
   purposeScopesJoinable,
@@ -13546,6 +13547,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     const completedStatus = observation?.result?.status ?? command.status;
     const completedResult = observation?.result?.text ?? command.result;
+    const observedAtByParent = DateTime.formatIso(yield* DateTime.now);
     const followedRemote =
       observation === undefined
         ? task.remoteChild
@@ -13556,7 +13558,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             snapshot:
               (task.remoteChild?.snapshot?.sequence ?? 0) > observation.snapshot.sequence
                 ? task.remoteChild!.snapshot!
-                : observation.snapshot,
+                : mergeRemoteSnapshotFirstObservedAt(
+                    task.remoteChild?.snapshot,
+                    observation.snapshot,
+                    observedAtByParent,
+                  ),
             ...(task.remoteChild?.originalResult !== undefined
               ? {}
               : task.result !== null
@@ -14043,7 +14049,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...unintended,
         ...(command.observation === undefined
           ? {}
-          : { cursor: command.observation.cursor, snapshot: command.observation.snapshot }),
+          : {
+              cursor: command.observation.cursor,
+              snapshot: mergeRemoteSnapshotFirstObservedAt(
+                remote.snapshot,
+                command.observation.snapshot,
+                DateTime.formatIso(now),
+              ),
+            }),
         // Lost is final: nothing here reaches the thread there again.
         ...(command.availability === undefined || remote.availability === "lost"
           ? {}

@@ -3,46 +3,18 @@ import type {
   RelayAgentActivityAggregateState,
   RelayAgentActivityState,
 } from "@t3tools/contracts/relay";
-import * as DateTime from "effect/DateTime";
-import * as Option from "effect/Option";
+import {
+  agentActivityExpiresAt,
+  isExpiredAgentActivityState,
+  MAX_AGENT_ACTIVITY_ROW_TTL_MS,
+} from "@t3tools/shared/agentAwareness";
 
 import type { ApnsNotificationPayload } from "./apnsDeliveryJobs.ts";
 
+export { agentActivityExpiresAt, isExpiredAgentActivityState, MAX_AGENT_ACTIVITY_ROW_TTL_MS };
+
 export function isTerminalPhase(state: RelayAgentActivityState): boolean {
   return state.phase === "completed" || state.phase === "failed";
-}
-
-// Dead environments never publish terminal states; expire their rows so activeCount cannot remain inflated.
-const RUNNING_AGENT_ACTIVITY_ROW_TTL_MS = 2 * 60 * 60 * 1_000;
-const WAITING_AGENT_ACTIVITY_ROW_TTL_MS = 24 * 60 * 60 * 1_000;
-export const MAX_AGENT_ACTIVITY_ROW_TTL_MS = Math.max(
-  RUNNING_AGENT_ACTIVITY_ROW_TTL_MS,
-  WAITING_AGENT_ACTIVITY_ROW_TTL_MS,
-);
-
-export function agentActivityExpiresAt(
-  state: Pick<RelayAgentActivityState, "phase" | "updatedAt">,
-): number {
-  const updatedAtMs = Option.match(DateTime.make(state.updatedAt), {
-    onNone: () => Number.NaN,
-    onSome: (dt) => dt.epochMilliseconds,
-  });
-  if (Number.isNaN(updatedAtMs)) {
-    return Number.NaN;
-  }
-  const ttlMs =
-    state.phase === "running" || state.phase === "starting"
-      ? RUNNING_AGENT_ACTIVITY_ROW_TTL_MS
-      : WAITING_AGENT_ACTIVITY_ROW_TTL_MS;
-  return updatedAtMs + ttlMs;
-}
-
-export function isExpiredAgentActivityState(
-  state: RelayAgentActivityState,
-  nowMs: number,
-): boolean {
-  const expiresAt = agentActivityExpiresAt(state);
-  return !Number.isFinite(expiresAt) || nowMs > expiresAt;
 }
 
 export const MAX_SUMMARY_TEXT_LENGTH = 120;

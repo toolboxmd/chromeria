@@ -5,12 +5,39 @@ import {
   type TurnItemId,
   WS_METHODS,
 } from "@t3tools/contracts";
-import type * as Atom from "effect/reactivity/Atom";
+import * as Atom from "effect/reactivity/Atom";
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import type { LinkedThreadTarget } from "../linkedThread.ts";
 import type { ThreadStructureTurnItem } from "./models.ts";
 import { createEnvironmentRpcCommand, createEnvironmentRpcQueryAtomFamily } from "./runtime.ts";
 import type { SubagentChildTarget } from "./threadRelationships.ts";
+
+export interface RemoteTaskLiveReachability {
+  readonly availability: string | undefined;
+  readonly reachable: boolean;
+}
+
+export const EMPTY_REMOTE_TASK_REACHABILITY_ATOM = Atom.make<RemoteTaskLiveReachability | null>(
+  null,
+).pipe(Atom.keepAlive);
+
+export function remoteTaskReachabilityKey(
+  environmentId: EnvironmentId,
+  task: Pick<OrchestrationV2Subagent, "id" | "threadId">,
+): string {
+  return `${environmentId}:${task.threadId}:${task.id}`;
+}
+
+export function resolveRemoteTaskUnreachable(
+  task: Pick<OrchestrationV2Subagent, "remoteChild"> | null | undefined,
+  liveReachability?: RemoteTaskLiveReachability | null,
+): boolean {
+  const availability = task?.remoteChild?.availability;
+  if (liveReachability != null && liveReachability.availability === availability) {
+    return !liveReachability.reachable;
+  }
+  return availability === "stale";
+}
 
 /** Queries remain on the parent's authenticated environment; no destination profile is needed. */
 export function createRemoteTaskState<R, E>(
@@ -32,7 +59,10 @@ export function createRemoteTaskState<R, E>(
     label: "remote-tasks:read-request",
     tag: WS_METHODS.remoteTaskRequestRead,
   });
-  return { view, stop, request, readRequest };
+  const reachability = Atom.family((_key: string) =>
+    Atom.make<RemoteTaskLiveReachability | null>(null).pipe(Atom.keepAlive),
+  );
+  return { view, stop, request, readRequest, reachability };
 }
 
 /** Acknowledged remote launches support the source-owned viewer. */
@@ -44,6 +74,76 @@ export function hasSourceRemoteTaskView(
   return (
     task?.remoteChild?.threadId !== undefined && task.remoteChild.launch?.lifecycleVersion === 1
   );
+}
+
+/** A remote child whose last observed live request still awaits the user, including while its link is transiently stale. */
+export function hasPendingRemoteRequest(
+  task: Pick<OrchestrationV2Subagent, "remoteChild" | "completionDelivery">,
+): boolean {
+  const remote = task.remoteChild;
+  if (
+    task.completionDelivery?.state === "disposed" ||
+    remote?.stop !== undefined ||
+    (remote?.availability !== "current" && remote?.availability !== "stale")
+  ) {
+    return false;
+  }
+  return (
+    remote.snapshot?.requests.some(
+      (request) =>
+        request.responseType === "live" &&
+        request.kind !== "auth_refresh" &&
+        request.kind !== "dynamic_tool_call",
+    ) ?? false
+  );
+}
+
+export function isRemoteTaskUnreachable(
+  task: Pick<OrchestrationV2Subagent, "remoteChild"> | null | undefined,
+): boolean {
+  return task?.remoteChild?.availability === "stale";
+}
+
+/** Orders pending remote tasks so reachable requests precede unreachable ones. */
+export function selectPendingRemoteTasks(
+  tasks: ReadonlyArray<OrchestrationV2Subagent> | undefined,
+  isUnreachable: (task: OrchestrationV2Subagent) => boolean = isRemoteTaskUnreachable,
+): ReadonlyArray<OrchestrationV2Subagent> {
+  if (tasks === undefined || tasks.length === 0) return [];
+  const reachable: OrchestrationV2Subagent[] = [];
+  const unreachable: OrchestrationV2Subagent[] = [];
+  for (const task of tasks) {
+    if (!hasPendingRemoteRequest(task)) continue;
+    if (isUnreachable(task)) unreachable.push(task);
+    else reachable.push(task);
+  }
+  return [...reachable, ...unreachable];
+}
+
+/** Picks the primary pending remote task using live reachability so reachable siblings precede unreachable ones. */
+export function selectPrimaryPendingRemoteTask(
+  environmentId: EnvironmentId | null,
+  tasks: ReadonlyArray<OrchestrationV2Subagent> | undefined,
+  getReachability: (key: string) => RemoteTaskLiveReachability | null,
+): {
+  readonly task: OrchestrationV2Subagent | null;
+  readonly unreachable: boolean;
+} {
+  if (tasks === undefined || tasks.length === 0) {
+    return { task: null, unreachable: false };
+  }
+  const isUnreachable = (task: OrchestrationV2Subagent) =>
+    resolveRemoteTaskUnreachable(
+      task,
+      environmentId === null
+        ? null
+        : getReachability(remoteTaskReachabilityKey(environmentId, task)),
+    );
+  const task = selectPendingRemoteTasks(tasks, isUnreachable)[0] ?? null;
+  return {
+    task,
+    unreachable: task === null ? false : isUnreachable(task),
+  };
 }
 
 export function findBackgroundSubagentItem(

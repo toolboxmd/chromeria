@@ -1,7 +1,12 @@
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { useAtom, useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import {
+  EMPTY_REMOTE_TASK_REACHABILITY_ATOM,
+  remoteTaskReachabilityKey,
+  resolveRemoteTaskUnreachable,
+} from "@t3tools/client-runtime/state/remote-tasks";
 import { AsyncResult } from "effect/reactivity";
 import { T, useGT, Var } from "gt-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   EnvironmentId,
   OrchestrationV2Subagent,
@@ -22,6 +27,10 @@ export function RemotePendingRequest(props: {
   request: PeerTaskSnapshot["requests"][number];
   onResolved: () => void;
   destinationLabel?: string;
+  availability?: NonNullable<OrchestrationV2Subagent["remoteChild"]>["availability"];
+  unreachable?: boolean;
+  onRefresh?: () => void;
+  refreshSignal?: number;
 }) {
   const gt = useGT();
   const base = {
@@ -37,6 +46,11 @@ export function RemotePendingRequest(props: {
   });
   const result = useAtomValue(query);
   const refresh = useAtomRefresh(query);
+  const hasSharedReachability = remoteTasks.reachability !== undefined;
+  const reachabilityAtom =
+    remoteTasks.reachability?.(remoteTaskReachabilityKey(props.environmentId, props.task)) ??
+    EMPTY_REMOTE_TASK_REACHABILITY_ATOM;
+  const [liveReachability, setLiveReachability] = useAtom(reachabilityAtom);
   const respond = useAtomCommand(remoteTasks.request);
   const mayRespond = useAtomValue(remoteTasks.request.permissionAtom(props.environmentId));
   const [showDetails, setShowDetails] = useState(false);
@@ -44,8 +58,68 @@ export function RemotePendingRequest(props: {
   const [key, setKey] = useState(randomUUID);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const previousAvailabilityRef = useRef(props.availability);
+  const previousRefreshSignalRef = useRef(props.refreshSignal);
+  const invalidatedResultRef = useRef<typeof result | null>(null);
+  const lastReportedResultRef = useRef<typeof result | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Refresh the live request RPC when persisted availability changes or the parent viewer refreshes.
+  useEffect(() => {
+    if (
+      previousAvailabilityRef.current === props.availability &&
+      previousRefreshSignalRef.current === props.refreshSignal
+    ) {
+      return;
+    }
+    previousAvailabilityRef.current = props.availability;
+    previousRefreshSignalRef.current = props.refreshSignal;
+    invalidatedResultRef.current = result;
+    lastReportedResultRef.current = null;
+    refresh();
+  }, [props.availability, props.refreshSignal, refresh, result]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Share settled live read reachability with the viewer header and composer banner.
+  useEffect(() => {
+    if (!hasSharedReachability) return;
+    if (result.waiting || result === invalidatedResultRef.current) return;
+    if (result === lastReportedResultRef.current) return;
+    if (AsyncResult.isSuccess(result) && "kind" in result.value) {
+      invalidatedResultRef.current = null;
+      lastReportedResultRef.current = result;
+      if (
+        liveReachability !== null &&
+        liveReachability.availability === props.availability &&
+        liveReachability.reachable === true
+      ) {
+        return;
+      }
+      setLiveReachability({ availability: props.availability, reachable: true });
+    } else if (AsyncResult.isFailure(result)) {
+      invalidatedResultRef.current = null;
+      lastReportedResultRef.current = result;
+      if (
+        liveReachability !== null &&
+        liveReachability.availability === props.availability &&
+        liveReachability.reachable === false
+      ) {
+        return;
+      }
+      setLiveReachability({ availability: props.availability, reachable: false });
+    }
+  }, [hasSharedReachability, liveReachability, props.availability, result, setLiveReachability]);
   const content = AsyncResult.isSuccess(result) && "kind" in result.value ? result.value : null;
   const unavailable = content?.responseType === "not_resumable";
+  const unreachable =
+    props.availability !== undefined
+      ? resolveRemoteTaskUnreachable(
+          {
+            remoteChild: {
+              availability: props.availability,
+            } as OrchestrationV2Subagent["remoteChild"],
+          },
+          liveReachability,
+        )
+      : props.unreachable === true && !(content !== null && !result.waiting);
+  const isApproval =
+    content !== null ? content.kind === "approval" : props.request.kind !== "user_input";
   const complete =
     content?.kind !== "user-input" ||
     content.questions.every((question) => {
@@ -59,7 +133,7 @@ export function RemotePendingRequest(props: {
       );
     });
   const act = async (type: "respond" | "dismiss", decision?: ProviderApprovalDecision) => {
-    if (!content || content.revision === undefined || busy) return;
+    if (unreachable || !content || content.revision === undefined || busy) return;
     setBusy(true);
     setError(null);
     const outcome = await respond({
@@ -99,18 +173,26 @@ export function RemotePendingRequest(props: {
       className="space-y-4 rounded-xl border border-border bg-card p-4"
     >
       <p className="text-sm font-medium text-muted-foreground">
-        {content?.kind === "approval"
+        {isApproval
           ? gt`Approval requested`
           : gt({ context: "heading for a question an agent asks" })`Question`}
         {props.destinationLabel ? ` · ${props.destinationLabel}` : ""}
       </p>
+      {unreachable ? (
+        <p role="alert">
+          <T>
+            Remote environment is unreachable. Refresh when the link recovers to answer this
+            request.
+          </T>
+        </p>
+      ) : null}
       {unavailable ? (
         <p role="alert">
           {content?.unavailableReason ??
             gt`This request can no longer be answered. Start or continue the task to ask again.`}
         </p>
       ) : null}
-      {AsyncResult.isFailure(result) ? (
+      {!unreachable && AsyncResult.isFailure(result) ? (
         <p role="alert">
           <T>This request changed or is unavailable. Refresh to check its current state.</T>
         </p>
@@ -146,7 +228,7 @@ export function RemotePendingRequest(props: {
                           size="sm-multiline"
                           variant={selected ? "default" : "outline"}
                           aria-pressed={selected}
-                          disabled={busy || !mayRespond}
+                          disabled={busy || !mayRespond || unreachable}
                           onClick={() =>
                             setAnswers((current) => {
                               const previous = current[question.id] ?? question.initialAnswer;
@@ -191,7 +273,7 @@ export function RemotePendingRequest(props: {
                     onChange={(event) =>
                       setAnswers((current) => ({ ...current, [question.id]: event.target.value }))
                     }
-                    disabled={busy || !mayRespond}
+                    disabled={busy || !mayRespond || unreachable}
                   />
                 ) : (
                   <Input
@@ -201,7 +283,7 @@ export function RemotePendingRequest(props: {
                     onChange={(event) =>
                       setAnswers((current) => ({ ...current, [question.id]: event.target.value }))
                     }
-                    disabled={busy || !mayRespond}
+                    disabled={busy || !mayRespond || unreachable}
                   />
                 )}
               </div>
@@ -224,7 +306,13 @@ export function RemotePendingRequest(props: {
               <div key={option.decision}>
                 <Button
                   variant="outline"
-                  disabled={busy || !mayRespond || content.revision === undefined || unavailable}
+                  disabled={
+                    busy ||
+                    !mayRespond ||
+                    unreachable ||
+                    content.revision === undefined ||
+                    unavailable
+                  }
                   onClick={() => void act("respond", option.decision)}
                 >
                   {option.label}
@@ -239,7 +327,12 @@ export function RemotePendingRequest(props: {
         {content?.kind === "user-input" ? (
           <Button
             disabled={
-              busy || !mayRespond || content.revision === undefined || unavailable || !complete
+              busy ||
+              !mayRespond ||
+              unreachable ||
+              content.revision === undefined ||
+              unavailable ||
+              !complete
             }
             onClick={() => void act("respond")}
           >
@@ -249,7 +342,9 @@ export function RemotePendingRequest(props: {
         {content?.kind === "user-input" && props.request.responseType === "message" ? (
           <Button
             variant="outline"
-            disabled={busy || !mayRespond || content.revision === undefined || unavailable}
+            disabled={
+              busy || !mayRespond || unreachable || content.revision === undefined || unavailable
+            }
             onClick={() => void act("dismiss")}
           >
             <T>Dismiss question</T>
@@ -261,6 +356,7 @@ export function RemotePendingRequest(props: {
           onClick={() => {
             setKey(randomUUID());
             refresh();
+            props.onRefresh?.();
           }}
         >
           <T>Refresh request</T>

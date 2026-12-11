@@ -10877,6 +10877,7 @@
   "2809aeaf6482b9b8": "Votre réponse",
   "6713a9c1ace88f21": "Envoi de la réponse…",
   "e72fde0355deef79": "Envoyer la réponse",
+  "3b9861f981fcb45b": "L’environnement distant est inaccessible. Actualisez lorsque le lien est rétabli pour répondre à cette demande.",
   "e620de12fa4bfcba": "Cette demande a changé ou est indisponible. Actualisez pour vérifier son état actuel.",
   "148143323d397f09": "Ignorer la question",
   "b9fac056b33f0839": "Actualiser la demande",
@@ -10916,9 +10917,12 @@
     }
   ],
   "ff735b99247a40ab": "Environnement distant",
+  "efdd188269ad8684": "à jour",
+  "29d462dd59827c1e": "non pris en charge",
+  "d69fcbde8846e8ae": "perdu",
+  "aa8133601c117462": "inaccessible",
   "617f2e0fc1088a60": "Tâche déléguée distante",
   "a361a3d135445c5f": ["par ", ["label"]],
-  "1a03a49aaef6fcfd": "obsolète",
   "915c92ecde05b381": "En attente",
   "37b2d58bf0d91e49": [
     [
@@ -11071,6 +11075,7 @@
   "ec4a8e73f4673cde": "Ignorer l’avis de changement de branche",
   "c186a804cc67f057": "Ouvrir l’approbation",
   "f7a70ef48552c98f": "Ouvrir la question",
+  "02ab797f815d566c": "Tâche distante inaccessible",
   "e0a7f20a1ff37bea": "Une tâche distante attend une saisie",
   "76dd64150d5cf903": "Tâche déléguée",
   "160429f89d0ea1e3": "Ouvrir la demande",

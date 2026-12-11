@@ -473,6 +473,11 @@ vi.mock("../../components/ui/Sheet", () => ({
   ),
 }));
 
+import {
+  remoteTaskReachabilityKey,
+  resolveRemoteTaskUnreachable,
+  type RemoteTaskLiveReachability,
+} from "@t3tools/client-runtime/state/remote-tasks";
 import { RemoteTaskViewer } from "./RemoteTaskViewer";
 
 it("keeps source-only navigation and pagination qualified while revealing task diagnostics on demand", async () => {
@@ -608,6 +613,205 @@ it("keeps source-only navigation and pagination qualified while revealing task d
       environmentId: "A-only-profile",
       input: { parentThreadId: "A-parent", taskId: "A-task", after: 0, textOffset: 0 },
     });
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    registry.dispose();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("syncs mobile reachability across pill, viewer, and card on Refresh and refreshes on availability change", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const registry = AtomRegistry.make();
+  const calls: RemotePendingRequestInput[] = [];
+  const command = Object.assign(
+    createRuntimeCommand(Atom.runtime(Layer.empty), {
+      label: "isolated remote client RPC",
+      execute: (input: { environmentId: EnvironmentId; input: RemotePendingRequestInput }) =>
+        Effect.sync(() => {
+          calls.push(input.input);
+          return { sequence: 5 };
+        }),
+    }),
+    { permissionAtom: () => Atom.make(true) },
+  );
+  const stop = Object.assign(
+    createRuntimeCommand(Atom.runtime(Layer.empty), {
+      label: "source stop RPC",
+      execute: () => Effect.void,
+    }),
+    { permissionAtom: () => Atom.make(false) },
+  );
+  const reachability = Atom.family((_key: string) =>
+    Atom.make<RemoteTaskLiveReachability | null>(null).pipe(Atom.keepAlive),
+  );
+  let recovered = false;
+  let viewReads = 0;
+  let requestReads = 0;
+  const viewAtom = Atom.make(() => {
+    viewReads += 1;
+    return recovered
+      ? AsyncResult.success({
+          taskId: NodeId.make("A-task"),
+          environmentId: EnvironmentId.make("C-private-id"),
+          threadId: ThreadId.make("C-private-thread"),
+          snapshot: {
+            sequence: 4,
+            observedAt: "2026-10-18T12:00:00Z",
+            title: "Build worker",
+            workState: "working" as const,
+            pendingChildren: 0,
+            queuedRuns: 0,
+            recoveryWaiting: false,
+            incomplete: false,
+            executionSettled: false,
+            pendingQuestions: 0,
+            requestCount: 1,
+            requests: [
+              {
+                environmentId: EnvironmentId.make("C-private-id"),
+                threadId: ThreadId.make("C-private-thread"),
+                requestId: RuntimeRequestId.make("C-stale-approval"),
+                revision: 4,
+                kind: "command" as const,
+                responseType: "live" as const,
+              },
+            ],
+          },
+          childrenTruncated: false,
+          children: [],
+          messages: [],
+          nextCursor: null,
+          nextTextOffset: null,
+        })
+      : AsyncResult.fail("Remote peer unreachable");
+  });
+  const readAtom = Atom.make(() => {
+    requestReads += 1;
+    return recovered
+      ? AsyncResult.success({
+          requestId: RuntimeRequestId.make("C-stale-approval"),
+          kind: "approval" as const,
+          requestKind: "command",
+          prompt: "Run build command?",
+          revision: 4,
+        })
+      : AsyncResult.fail("Remote peer unreachable");
+  });
+  state.getRemote = () => ({
+    view: () => viewAtom,
+    readRequest: () => readAtom,
+    request: command,
+    stop,
+    reachability,
+  });
+  const makeTask = (availability: "current" | "stale") => ({
+    id: NodeId.make("A-task"),
+    threadId: ThreadId.make("A-parent"),
+    title: "Build worker",
+    result: null,
+    remoteChild: {
+      environmentId: EnvironmentId.make("C-private-id"),
+      threadId: ThreadId.make("C-private-thread"),
+      label: "Build machine",
+      availability,
+      snapshot: {
+        sequence: 4,
+        observedAt: "2026-10-18T12:00:00Z",
+        title: "Build worker",
+        workState: "working" as const,
+        pendingChildren: 0,
+        queuedRuns: 0,
+        recoveryWaiting: false,
+        incomplete: false,
+        executionSettled: false,
+        pendingQuestions: 0,
+        requestCount: 1,
+        requests: [
+          {
+            environmentId: EnvironmentId.make("C-private-id"),
+            threadId: ThreadId.make("C-private-thread"),
+            requestId: RuntimeRequestId.make("C-stale-approval"),
+            revision: 4,
+            kind: "command" as const,
+            responseType: "live" as const,
+          },
+        ],
+      },
+    },
+  });
+  const envId = EnvironmentId.make("A-only-profile");
+  const staleTask = makeTask("stale");
+  const reachKey = remoteTaskReachabilityKey(envId, staleTask);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const button = (label: string) =>
+    [...container.querySelectorAll("button")].find((node) => node.textContent?.includes(label));
+  try {
+    await act(async () => {
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <RemoteTaskViewer environmentId={envId} task={staleTask} onClose={() => {}} />
+        </RegistryContext.Provider>,
+      );
+    });
+    expect(container.textContent).toContain("Build machine · unreachable");
+    expect(container.textContent).toContain("Approval requested");
+    expect(container.textContent).toContain(
+      "Remote environment is unreachable. Refresh when the link recovers to answer this request.",
+    );
+    expect(resolveRemoteTaskUnreachable(staleTask, registry.get(reachability(reachKey)))).toBe(
+      true,
+    );
+    expect(button("Approve")).toBeUndefined();
+    const refresh = button("Refresh request");
+    expect(refresh?.disabled).toBe(false);
+
+    recovered = true;
+    await act(async () => refresh!.click());
+    expect(container.textContent).toContain("Build machine · current");
+    expect(container.textContent).not.toContain("Build machine · unreachable");
+    expect(container.textContent).not.toContain(
+      "Remote environment is unreachable. Refresh when the link recovers to answer this request.",
+    );
+    expect(resolveRemoteTaskUnreachable(staleTask, registry.get(reachability(reachKey)))).toBe(
+      false,
+    );
+    const approve = button("Approve");
+    expect(approve?.disabled).toBe(false);
+    await act(async () => approve!.click());
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.operation).toMatchObject({
+      type: "respond",
+      decision: "accept",
+      expectedRevision: 4,
+    });
+
+    await act(async () => {
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <RemoteTaskViewer environmentId={envId} task={makeTask("current")} onClose={() => {}} />
+        </RegistryContext.Provider>,
+      );
+    });
+    const viewReadsBeforeDrop = viewReads;
+    const requestReadsBeforeDrop = requestReads;
+    recovered = false;
+    await act(async () => {
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <RemoteTaskViewer environmentId={envId} task={makeTask("stale")} onClose={() => {}} />
+        </RegistryContext.Provider>,
+      );
+    });
+    expect(viewReads).toBeGreaterThan(viewReadsBeforeDrop);
+    expect(requestReads).toBeGreaterThan(requestReadsBeforeDrop);
+    expect(container.textContent).toContain("Build machine · unreachable");
+    expect(resolveRemoteTaskUnreachable(staleTask, registry.get(reachability(reachKey)))).toBe(
+      true,
+    );
   } finally {
     await act(async () => root.unmount());
     container.remove();
