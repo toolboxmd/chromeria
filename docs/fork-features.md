@@ -972,6 +972,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/contracts/src/people.ts"
   ],
   "upstreamFiles": [
+    "apps/web/src/components/settings/AuthorizedClientsSettings.browser.test.tsx",
     "apps/server/src/auth/EnvironmentAuth.test.ts",
     "apps/server/src/auth/EnvironmentAuth.ts",
     "apps/server/src/auth/SessionStore.test.ts",
