@@ -4894,3 +4894,34 @@ sources and reasons.
   ]
 }
 ```
+
+## playwright-runtime-patch
+
+```json
+{
+  "id": "playwright-runtime-patch",
+  "purpose": "Stop Playwright from sending CDP Runtime.enable on Chromium frames and workers so pages cannot detect CDP via console serialization, resolving contexts lazily via DOM.describeNode/DOM.resolveNode and preserving console capture via Console.enable.",
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/993",
+    "https://github.com/toolboxmd/chromeria/issues/998"
+  ],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1278"],
+  "newFiles": [
+    "apps/server/src/preview/PlaywrightRuntimePatch.integration.test.ts",
+    "patches/playwright-core@1.64.1.patch"
+  ],
+  "upstreamFiles": [
+    "apps/desktop/src/preview/CdpRelay.test.ts",
+    "apps/desktop/src/preview/CdpRelay.ts",
+    "apps/web/scripts/verify-built-boot.ts",
+    "third-party-licenses.config.json"
+  ],
+  "sharedFiles": [
+    ".github/workflows/ci.yml",
+    "apps/server/src/preview/ServerBrowserPage.ts",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml"
+  ],
+  "keywords": ["playwright-core", "Runtime.enable", "Console.enable", "rebrowser-patches"]
+}
+```
