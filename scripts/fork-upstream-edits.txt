@@ -91,6 +91,8 @@ apps/server/src/serverRuntimeStartup.ts
 apps/server/src/serverSettings.test.ts
 apps/server/src/serverSettings.ts
 apps/server/src/policy/managedSettings.ts
+apps/server/src/git/GitManager.test.ts
+apps/server/src/git/GitManager.ts
 apps/server/src/git/GitWorkflowService.ts
 apps/server/src/vcs/GitVcsDriver.ts
 apps/server/src/vcs/GitVcsDriverCore.test.ts
@@ -976,6 +978,7 @@ apps/web/src/components/settings/customModelEditor.logic.ts
 apps/web/src/components/usage/UsageAccessReads.tsx
 packages/client-runtime/src/providerClients.ts
 packages/contracts/src/model.ts
+packages/contracts/src/server.test.ts
 packages/contracts/src/settings.test.ts
 packages/provider-testing/src/fakeCli.ts
 scripts/knip-check.ts

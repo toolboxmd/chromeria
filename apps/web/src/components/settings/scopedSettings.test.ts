@@ -405,7 +405,7 @@ describe("scoped settings writes", () => {
               worktreeAfterDays: 30,
               worktreeSettledAfterDays: null,
               worktreeOnDelete: true,
-              worktreeOnMerge: false,
+              worktreeOnMerge: true,
               worktreeUnchanged: false,
               worktreeKeepWhen: "any-local-files",
               regenerableIgnoredPaths: [],

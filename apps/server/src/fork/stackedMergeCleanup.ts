@@ -16,3 +16,22 @@ export function stackedPullRequestMerged(
     pullRequest.headSha === worktree.headSha
   );
 }
+
+/**
+ * Closed-unmerged PRs are removable only when the PR names the exact pushed head;
+ * local-change inspection still guards unsaved files and branches are never deleted.
+ */
+export function closedPullRequestEligible(
+  pullRequest: Pick<GitManager.GitBranchPullRequest, "state" | "headRef" | "headSha"> | null,
+  worktree: {
+    readonly branch: string;
+    readonly headSha: string;
+    readonly checkedOut?: boolean;
+  },
+): boolean {
+  return (
+    pullRequest?.state === "closed" &&
+    (pullRequest.headRef === worktree.branch || worktree.checkedOut === true) &&
+    pullRequest.headSha === worktree.headSha
+  );
+}
