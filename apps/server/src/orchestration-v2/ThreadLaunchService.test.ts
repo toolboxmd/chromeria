@@ -395,10 +395,9 @@ function makeHarness(options: HarnessOptions = {}) {
       layerOutbox,
       layerDatabase,
       layerExternalServices,
-      Layer.merge(NodeServices.layer, NodeCrypto.layer),
       Layer.mock(GitVcsDriver.GitVcsDriver)(options.gitVcs ?? {}),
       ProjectStore.layer.pipe(Layer.provide(layerDatabase)),
-    ),
+    ).pipe(Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
     createWorktree,
     removeWorktree,
     deleteLocalBranch,
@@ -1452,13 +1451,10 @@ it.effect.each(["stable", "upstream/release"])(
           Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "launch-remote-git-" })),
           Layer.provideMerge(
             Layer.merge(
-              Layer.mergeAll(Layer.merge(NodeServices.layer, NodeCrypto.layer), NodeCrypto.layer),
+              Layer.merge(NodeServices.layer, NodeCrypto.layer),
               DocumentText.layer.pipe(
                 Layer.provide(
-                  Layer.mergeAll(
-                    Layer.merge(NodeServices.layer, NodeCrypto.layer),
-                    NodeCrypto.layer,
-                  ),
+                  Layer.merge(NodeServices.layer, NodeCrypto.layer),
                 ),
               ),
             ),
