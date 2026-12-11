@@ -12630,8 +12630,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     AND item.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
                 )
                 OR t.thread_id IN (
-                  SELECT link_request.thread_id FROM orchestration_v2_projection_turn_items link_request
-                  WHERE link_request.type IN ('link_request', 'secret_request')
+                  SELECT link_request.thread_id
+                  FROM orchestration_v2_projection_turn_items link_request
+                    INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
+                  WHERE link_request.type = 'link_request'
                     AND link_request.status = 'waiting'
                 )
                 OR EXISTS (

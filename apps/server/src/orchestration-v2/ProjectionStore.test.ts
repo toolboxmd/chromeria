@@ -13204,6 +13204,18 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           ),
           `Expected subagents thread_id index seek in per-parent discovery query, got: ${rootPlan.join(" | ")}`,
         );
+        assert.isTrue(
+          rootPlan.some((detail) =>
+            detail.includes("orchestration_v2_projection_turn_items_waiting_link_idx"),
+          ),
+          `Expected waiting_link partial index in per-parent discovery query, got: ${rootPlan.join(" | ")}`,
+        );
+        assert.isFalse(
+          rootPlan.some((detail) =>
+            detail.includes("orchestration_v2_projection_turn_items_thread_type_idx"),
+          ),
+          `Expected per-parent discovery query not to scan the full turn_items thread_type index, got: ${rootPlan.join(" | ")}`,
+        );
       }),
   );
 
