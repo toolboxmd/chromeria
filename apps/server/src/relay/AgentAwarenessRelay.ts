@@ -548,19 +548,18 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
     project: input.project.value,
     thread: { ...input.thread.value, remotePendingRequest: null },
   };
-  const parentOnlyState = projectThreadAwarenessV2(awarenessInput);
   const state = projectThreadAwarenessV2({
     ...awarenessInput,
     pendingSubagentRequest: input.pendingSubagentRequest,
   });
   const childDrivesWait =
-    input.pendingSubagentRequest !== null && state?.phase !== parentOnlyState?.phase;
-  const effectiveState = childDrivesWait ? state : parentOnlyState;
+    input.pendingSubagentRequest !== null &&
+    state?.phase !== projectThreadAwarenessV2(awarenessInput)?.phase;
   return {
     projectId: input.thread.value.projectId,
-    state: snoozedCompletion(input.thread.value, effectiveState)
+    state: snoozedCompletion(input.thread.value, state)
       ? null
-      : sanitizeRelayAgentActivityState(effectiveState),
+      : sanitizeRelayAgentActivityState(state),
     subagentWait: childDrivesWait ? input.pendingSubagentRequest : null,
     reason: "snapshot",
   };
@@ -1657,25 +1656,38 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  const publishActiveThreadsUnsafe = Effect.gen(function* () {
+  type PreparedCatchUp =
+    | { readonly status: "unlinked" | "disabled" | "failed" }
+    | {
+        readonly status: "ready";
+        readonly threadIdsToPublish: ReadonlyArray<ThreadId>;
+        readonly deferredLocalChildren: ReadonlyMap<ThreadId, AgentAwarenessThread | null>;
+        readonly knownById: ReadonlyMap<ThreadId, AgentAwarenessThread>;
+      };
+
+  const prepareActiveThreadsCatchUp = Effect.gen(function* (): Effect.fn.Return<
+    PreparedCatchUp,
+    | Effect.Error<ReturnType<typeof threads.getAgentAwarenessSnapshot>>
+    | Effect.Error<typeof projects.snapshot>
+  > {
     const relayUrl = yield* readSecretString(RELAY_URL_SECRET).pipe(
       Effect.orElseSucceed(() => null),
     );
     if (!relayUrl) {
       yield* Effect.logDebug("agent activity snapshot skipped; relay link credentials unavailable");
-      return "unlinked" as const;
+      return { status: "unlinked" as const };
     }
     const publishAgentActivity = yield* readPublishAgentActivityEnabled.pipe(
       Effect.orElseSucceed(() => false),
     );
     if (!publishAgentActivity) {
       yield* Effect.logDebug("agent activity snapshot skipped; publication disabled");
-      return "disabled" as const;
+      return { status: "disabled" as const };
     }
     const relayConfig = yield* readRelayConfig.pipe(Effect.orElseSucceed(() => null));
     if (!relayConfig) {
       yield* Effect.logDebug("agent activity snapshot skipped; relay link credentials unavailable");
-      return "unlinked" as const;
+      return { status: "unlinked" as const };
     }
     const environmentId = yield* serverEnvironment.getEnvironmentId;
     const projectSnapshot = yield* projects.snapshot;
@@ -1716,8 +1728,22 @@ export const make = Effect.gen(function* () {
     for (const thread of activitySnapshot.threads) {
       knownById.set(thread.id, thread);
     }
+    const projectById = new Map(projectSnapshot.projects.map((project) => [project.id, project]));
+    const isParentWaitingOnItsOwn = (thread: AgentAwarenessThread): boolean => {
+      if (thread.archivedAt !== null) return false;
+      const project = projectById.get(thread.projectId);
+      if (!project) return false;
+      const parentOnly = projectThreadAwarenessV2({
+        environmentId,
+        project,
+        thread: { ...thread, remotePendingRequest: null },
+      });
+      return parentOnly !== null && isWaitingPhase(parentOnly.phase);
+    };
     const publishedStateByThread = yield* Ref.get(publishedStateByThreadRef);
     const publishedTargets = new Set<ThreadId>();
+    const seenWaitingListedOwners = new Set<ThreadId>();
+    const deferredLocalChildren = new Map<ThreadId, AgentAwarenessThread | null>();
     const recordAffectedOwner = (ownerId: ThreadId) =>
       Effect.sync(() => {
         publishedTargets.add(ownerId);
@@ -1727,23 +1753,43 @@ export const make = Effect.gen(function* () {
       childShell: AgentAwarenessThread | null,
     ) {
       const ownerMemo = new Map<ThreadId, ThreadId | null>();
-      yield* trackSubagentRequest(
-        childId,
-        childShell,
-        ownerMemo,
-        knownById,
-        recordAffectedOwner,
-      ).pipe(
-        Effect.catchCauseIf(
-          (cause) => !Cause.hasInterruptsOnly(cause),
-          (cause) =>
-            Effect.logWarning("skipping child local wait rollup during catch-up ingest", {
-              threadId: childId,
-              cause: Cause.pretty(cause),
-            }),
-        ),
-      );
       yield* trackRemoteChildWaits(childId, childShell, ownerMemo, knownById, recordAffectedOwner);
+      if (childShell !== null && hasAnyLocalChildWait(childShell)) {
+        const durableOwner = yield* resolveChildOwnerThreadId(childShell, knownById, ownerMemo);
+        if (durableOwner !== null) {
+          durableLocalChildParents.set(childId, durableOwner);
+        }
+      }
+      const localOwner =
+        childShell === null
+          ? (subagentRequests.get(childId)?.topLevelThreadId ?? null)
+          : yield* findTopLevelThreadId(childShell, knownById).pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                () => Effect.succeed(null),
+              ),
+            );
+      if (localOwner !== null && seenWaitingListedOwners.has(localOwner)) {
+        deferredLocalChildren.set(childId, childShell);
+      } else {
+        deferredLocalChildren.delete(childId);
+        yield* trackSubagentRequest(
+          childId,
+          childShell,
+          ownerMemo,
+          knownById,
+          recordAffectedOwner,
+        ).pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("skipping child local wait rollup during catch-up ingest", {
+                threadId: childId,
+                cause: Cause.pretty(cause),
+              }),
+          ),
+        );
+      }
       if (hasLivePublishedState(publishedStateByThread, childId)) {
         publishedTargets.add(childId);
       }
@@ -1772,29 +1818,37 @@ export const make = Effect.gen(function* () {
     }
 
     const activeIdSet = new Set<ThreadId>(activeThreadIds);
-    const dirtyIdSet = new Set<ThreadId>([...initialDirtyIds, ...duringSnapshotDirtyIds]);
-    const ingestedChildIds = new Set<ThreadId>();
-    for (const thread of activitySnapshot.threads) {
-      const latest = knownById.get(thread.id) ?? thread;
-      if (!isListedThreadLineage(latest.lineage) || rollsUpToParentAwareness(latest.lineage)) {
-        ingestedChildIds.add(latest.id);
-        yield* ingestChild(latest.id, latest);
-      } else if (activeIdSet.has(latest.id) || dirtyIdSet.has(latest.id)) {
-        publishedTargets.add(latest.id);
-      }
-    }
-    for (const dirtyId of dirtyIdSet) {
-      if (ingestedChildIds.has(dirtyId)) continue;
+    const orderedDirtyIds = [...new Set<ThreadId>([...initialDirtyIds, ...duringSnapshotDirtyIds])];
+    const processedIds = new Set<ThreadId>();
+    // Replay dirty threads in event arrival order first so pre-catch-up child events enter main's
+    // tracking before their parent projects, while snapshot-order parent-first waits keep main's order.
+    for (const dirtyId of orderedDirtyIds) {
+      processedIds.add(dirtyId);
       const shell = knownById.get(dirtyId) ?? null;
       if (
         shell === null ||
         !isListedThreadLineage(shell.lineage) ||
         rollsUpToParentAwareness(shell.lineage)
       ) {
-        ingestedChildIds.add(dirtyId);
         yield* ingestChild(dirtyId, shell);
       } else {
         publishedTargets.add(dirtyId);
+        if (isParentWaitingOnItsOwn(shell)) {
+          seenWaitingListedOwners.add(dirtyId);
+        }
+      }
+    }
+    for (const thread of activitySnapshot.threads) {
+      if (processedIds.has(thread.id)) continue;
+      processedIds.add(thread.id);
+      const latest = knownById.get(thread.id) ?? thread;
+      if (!isListedThreadLineage(latest.lineage) || rollsUpToParentAwareness(latest.lineage)) {
+        yield* ingestChild(latest.id, latest);
+      } else if (activeIdSet.has(latest.id)) {
+        publishedTargets.add(latest.id);
+        if (isParentWaitingOnItsOwn(latest)) {
+          seenWaitingListedOwners.add(latest.id);
+        }
       }
     }
     for (;;) {
@@ -1832,6 +1886,9 @@ export const make = Effect.gen(function* () {
           yield* ingestChild(tailId, shell);
         } else {
           publishedTargets.add(tailId);
+          if (isParentWaitingOnItsOwn(shell)) {
+            seenWaitingListedOwners.add(tailId);
+          }
         }
       }
     }
@@ -1843,17 +1900,46 @@ export const make = Effect.gen(function* () {
       yield* Fiber.interrupt(holdFiber);
     }
 
-    const threadIdsToPublish = [...publishedTargets];
-    if (threadIdsToPublish.length === 0) {
+    return {
+      status: "ready" as const,
+      threadIdsToPublish: [...publishedTargets],
+      deferredLocalChildren,
+      knownById,
+    };
+  });
+
+  const flushPreparedCatchUp = Effect.fnUntraced(function* (prepared: {
+    readonly threadIdsToPublish: ReadonlyArray<ThreadId>;
+    readonly deferredLocalChildren: ReadonlyMap<ThreadId, AgentAwarenessThread | null>;
+    readonly knownById: ReadonlyMap<ThreadId, AgentAwarenessThread>;
+  }) {
+    if (prepared.threadIdsToPublish.length === 0 && prepared.deferredLocalChildren.size === 0) {
       yield* Effect.logDebug("agent activity snapshot has no publishable threads");
-      return "published" as const;
+      return;
     }
-    yield* Effect.logInfo("publishing active agent activity snapshot", {
-      count: threadIdsToPublish.length,
-    });
-    yield* Effect.forEach(threadIdsToPublish, enqueueThreadPublish, { discard: true });
-    yield* worker.drain;
-    return "published" as const;
+    if (prepared.threadIdsToPublish.length > 0) {
+      yield* Effect.logInfo("publishing active agent activity snapshot", {
+        count: prepared.threadIdsToPublish.length,
+      });
+      yield* Effect.forEach(prepared.threadIdsToPublish, enqueueThreadPublish, { discard: true });
+      yield* worker.drain;
+    }
+    if (prepared.deferredLocalChildren.size > 0) {
+      for (const [childId, childShell] of prepared.deferredLocalChildren) {
+        const ownerMemo = new Map<ThreadId, ThreadId | null>();
+        yield* trackSubagentRequest(childId, childShell, ownerMemo, prepared.knownById).pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("skipping deferred child local wait rollup after catch-up", {
+                threadId: childId,
+                cause: Cause.pretty(cause),
+              }),
+          ),
+        );
+      }
+      yield* worker.drain;
+    }
   });
 
   const enterDegradedStartupMode = Effect.fnUntraced(function* () {
@@ -1918,25 +2004,35 @@ export const make = Effect.gen(function* () {
     let unlinkedRetryDelayMs = CATCH_UP_RETRY_INITIAL_DELAY_MS;
     let failedRetryDelayMs = CATCH_UP_RETRY_INITIAL_DELAY_MS;
     while (true) {
-      const result = yield* publishActiveThreadsUnsafe.pipe(
+      const prepared: PreparedCatchUp = yield* prepareActiveThreadsCatchUp.pipe(
         Effect.timeoutOption(STARTUP_CATCH_UP_TIMEOUT_MS),
-        Effect.flatMap((timed) => {
+        Effect.flatMap((timed): Effect.Effect<PreparedCatchUp> => {
           if (Option.isSome(timed)) {
             return Effect.succeed(timed.value);
           }
           return Effect.logWarning("agent activity catch-up timed out", {
             timeoutMs: STARTUP_CATCH_UP_TIMEOUT_MS,
-          }).pipe(Effect.as("failed" as const));
+          }).pipe(Effect.as({ status: "failed" as const }));
         }),
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
-          (cause) =>
+          (cause): Effect.Effect<PreparedCatchUp> =>
             Effect.logWarning("agent activity catch-up failed", {
               cause: Cause.pretty(cause),
-            }).pipe(Effect.as("failed" as const)),
+            }).pipe(Effect.as({ status: "failed" as const })),
         ),
       );
-      if (result === "published") {
+      if (prepared.status === "ready") {
+        // Drain publish worker outside the 30s catch-up timeout so slow HTTP publishes never retry catch-up.
+        yield* flushPreparedCatchUp(prepared).pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("agent activity catch-up flush failed", {
+                cause: Cause.pretty(cause),
+              }),
+          ),
+        );
         if (logEnabledWhenReady) {
           const relayConfig = yield* readRelayConfig.pipe(Effect.orElseSucceed(() => null));
           yield* Effect.logInfo("agent activity publishing enabled after link reconciliation", {
@@ -1950,15 +2046,15 @@ export const make = Effect.gen(function* () {
         continue;
       }
       const retryDelayMs =
-        result === "unlinked"
+        prepared.status === "unlinked"
           ? unlinkedRetryDelayMs
-          : result === "failed"
+          : prepared.status === "failed"
             ? failedRetryDelayMs
             : CATCH_UP_RETRY_INITIAL_DELAY_MS;
       yield* Effect.race(Effect.sleep(retryDelayMs), Queue.take(catchUpRequests));
-      if (result === "unlinked") {
+      if (prepared.status === "unlinked") {
         unlinkedRetryDelayMs = Math.min(unlinkedRetryDelayMs * 2, CATCH_UP_RETRY_MAX_DELAY_MS);
-      } else if (result === "failed") {
+      } else if (prepared.status === "failed") {
         failedRetryDelayMs = Math.min(failedRetryDelayMs * 2, CATCH_UP_RETRY_MAX_DELAY_MS);
       }
     }

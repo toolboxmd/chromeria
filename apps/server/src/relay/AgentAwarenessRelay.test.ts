@@ -15858,4 +15858,259 @@ describe("filters expired remote waits before selection so they never hide a liv
         ),
       ),
   );
+
+  it.effect.each(["holding", "ready", "degraded"] as const)(
+    "uses main's projection timestamp when parent and rolled-up child share a waiting phase across %s mode",
+    (mode) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const parentWaitTime = DateTime.makeUnsafe("2026-09-02T11:00:00.000Z");
+        const childWaitTime = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+        const restartTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const childRenameTime = DateTime.makeUnsafe("2026-09-04T12:00:00.500Z");
+        yield* TestClock.setTime(DateTime.toEpochMillis(restartTime));
+
+        const parentId = THREAD_ID;
+        const childId = ThreadId.make(`thread-r33-child-${mode}`);
+        const parentRunId = RunId.make(`run:r33:${mode}:parent`);
+        const parentNodeId = NodeId.make(`node:r33:${mode}:parent`);
+        const childRunId = RunId.make(`run:r33:${mode}:child`);
+        const childNodeId = NodeId.make(`node:r33:${mode}:child`);
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
+
+        const parentPayload = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: parentId,
+          projectId: PROJECT_ID,
+          title: "Parent with expired approval",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+          forkedFrom: null,
+          createdAt: parentWaitTime,
+          updatedAt: parentWaitTime,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        const childPayload = {
+          ...parentPayload,
+          id: childId,
+          title: "Child with live approval",
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: parentId,
+            relationshipToParent: "subagent" as const,
+          },
+          createdAt: childWaitTime,
+          updatedAt: childWaitTime,
+        };
+
+        const seedParentAndChild = Effect.gen(function* () {
+          yield* store.apply({
+            id: EventId.make(`event:r33:${mode}:parent-created`),
+            type: "thread.created",
+            threadId: parentId,
+            occurredAt: parentWaitTime,
+            payload: parentPayload,
+          });
+          yield* store.apply({
+            id: EventId.make(`event:r33:${mode}:parent-run`),
+            type: "run.created",
+            threadId: parentId,
+            runId: parentRunId,
+            driver,
+            providerInstanceId,
+            occurredAt: parentWaitTime,
+            payload: {
+              id: parentRunId,
+              threadId: parentId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:r33:${mode}:parent`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "waiting",
+              requestedAt: parentWaitTime,
+              startedAt: parentWaitTime,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:r33:${mode}:parent-approval`),
+            type: "runtime-request.updated",
+            threadId: parentId,
+            runId: parentRunId,
+            nodeId: parentNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: parentWaitTime,
+            payload: {
+              id: RuntimeRequestId.make(`req:r33:${mode}:parent-cmd`),
+              nodeId: parentNodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "command",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: parentWaitTime,
+              resolvedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:r33:${mode}:child-created`),
+            type: "thread.created",
+            threadId: childId,
+            occurredAt: childWaitTime,
+            payload: childPayload,
+          });
+          yield* store.apply({
+            id: EventId.make(`event:r33:${mode}:child-run`),
+            type: "run.created",
+            threadId: childId,
+            runId: childRunId,
+            driver,
+            providerInstanceId,
+            occurredAt: childWaitTime,
+            payload: {
+              id: childRunId,
+              threadId: childId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:r33:${mode}:child`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "waiting",
+              requestedAt: childWaitTime,
+              startedAt: childWaitTime,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:r33:${mode}:child-approval`),
+            type: "runtime-request.updated",
+            threadId: childId,
+            runId: childRunId,
+            nodeId: childNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: childWaitTime,
+            payload: {
+              id: RuntimeRequestId.make(`req:r33:${mode}:child-cmd`),
+              nodeId: childNodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "command",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: childWaitTime,
+              resolvedAt: null,
+            },
+          });
+        });
+
+        if (mode !== "ready") {
+          yield* seedParentAndChild;
+        }
+
+        const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const pulls = yield* Queue.unbounded<void>();
+        const run = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: (threadId, snapshotOptions) => {
+            if (
+              mode === "degraded" &&
+              threadId === undefined &&
+              snapshotOptions?.completedAfter !== undefined
+            ) {
+              return Effect.fail(
+                new ProjectionStore.ProjectionStoreReadError({
+                  threadId: parentId,
+                  cause: new Error("persistent catch-up failure for degraded mode"),
+                }),
+              );
+            }
+            return store.getAgentAwarenessSnapshot(threadId, snapshotOptions);
+          },
+          domainEvents: Stream.fromEffectRepeat(
+            Queue.offer(pulls, undefined).pipe(Effect.andThen(Queue.take(events))),
+          ),
+        });
+        yield* run.relay.start();
+        yield* Queue.take(pulls);
+
+        if (mode === "ready") {
+          // Complete initial catch-up on empty store so startupGate is "ready".
+          yield* TestClock.adjust("1 second");
+          yield* run.relay.drain;
+          yield* seedParentAndChild;
+        }
+
+        const renameChild: OrchestrationV2DomainEvent = {
+          id: EventId.make(`event:r33:${mode}:child-rename`),
+          type: "thread.metadata-updated",
+          threadId: childId,
+          occurredAt: childRenameTime,
+          payload: { ...childPayload, title: "Child renamed", updatedAt: childRenameTime },
+        };
+        yield* store.apply(renameChild);
+        yield* Queue.offer(events, renameChild);
+        yield* Queue.take(pulls);
+        yield* run.relay.drain;
+
+        if (mode === "holding") {
+          assert.deepEqual(run.publications, []);
+          yield* TestClock.adjust("1 second");
+          yield* run.relay.drain;
+        } else if (mode === "degraded") {
+          assert.deepEqual(run.publications, []);
+          yield* TestClock.adjust("2 minutes");
+          yield* run.relay.drain;
+        }
+
+        // Main sends waiting_for_approval@2026-09-04T12:00:00.500Z (live), never Sept 2 11:00Z.
+        assert.deepEqual(
+          run.publications.map((p) => ({
+            threadId: p.state?.threadId,
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [
+            {
+              threadId: parentId,
+              phase: "waiting_for_approval",
+              updatedAt: DateTime.formatIso(childRenameTime),
+            },
+          ],
+        );
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
 });
