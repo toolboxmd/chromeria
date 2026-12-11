@@ -5,14 +5,8 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2PullRequestFailure,
   type OrchestrationV2Run,
-  type ThreadId,
 } from "@t3tools/contracts";
-import {
-  applyPullRequestFailuresRecorded,
-  pullRequestFailureKey,
-} from "@t3tools/shared/promachosFailures";
 import * as DateTime from "effect/DateTime";
-import * as Effect from "effect/Effect";
 
 type FailureRecord = OrchestrationV2AppThread["pullRequestFailures"];
 
@@ -49,32 +43,21 @@ function wakePullRequestFailures(
 }
 
 /**
- * Fork (promachos-mode): inside the write transaction, follows each write of a watch wake message
- * that reports a pull request failing with the entries it adds to its thread's append-only record,
- * at that write's sequence. Whatever command wrote the wake, its failures are recorded when it is
- * first persisted; pruning, restamping, promotion and cancellation never remove one.
+ * Fork (promachos-mode): follows each write of a watch wake message that reports a pull request
+ * failing with an append to its thread's record, at that write's sequence. It reads nothing, so a
+ * wake is never lost to the record; the projection keeps one entry per wake and pull request.
  */
-export const withPullRequestFailureRecords = Effect.fnUntraced(function* <E, R>(
+export function withPullRequestFailureRecords(
   events: ReadonlyArray<OrchestrationV2DomainEvent>,
   /** The store sequence before the first of `events`. */
   base: number,
-  loadRecord: (threadId: ThreadId) => Effect.Effect<FailureRecord, E, R>,
-) {
+): ReadonlyArray<OrchestrationV2DomainEvent> {
   const out: Array<OrchestrationV2DomainEvent> = [];
-  const records = new Map<ThreadId, FailureRecord>();
   for (const event of events) {
     out.push(event);
     if (event.type !== "message.updated") continue;
-    const failures = wakePullRequestFailures(event.payload, base + out.length);
-    if (failures.length === 0) continue;
-    const record = records.has(event.threadId)
-      ? records.get(event.threadId)!
-      : yield* loadRecord(event.threadId);
-    records.set(event.threadId, record);
-    const known = new Set((record ?? []).map(pullRequestFailureKey));
-    const added = failures.filter((failure) => !known.has(pullRequestFailureKey(failure)));
+    const added = wakePullRequestFailures(event.payload, base + out.length);
     if (added.length === 0) continue;
-    records.set(event.threadId, applyPullRequestFailuresRecorded(record, { added }));
     out.push({
       id: EventId.make(`${event.id}:pull-request-failures`),
       type: "thread.pull-request-failures-recorded",
@@ -84,29 +67,36 @@ export const withPullRequestFailureRecords = Effect.fnUntraced(function* <E, R>(
     });
   }
   return out;
-});
+}
 
 /**
- * Fork (promachos-mode): a source's record cut by run, as its inherited rows are: a wake of its
- * own counts only if it ran in the fork's run or before. Inherited failures always come along.
+ * Fork (promachos-mode): a source's record cut as its fork history is: a wake of its own counts
+ * only if it ran in a run the fork inherits, one at or before the fork's run and not undone.
+ * Failures the source inherited from its own source always come along.
  */
 export function forkedPullRequestFailures(
   source: {
     readonly thread: Pick<OrchestrationV2AppThread, "pullRequestFailures">;
+    /** The source's watch wake messages its record names. */
     readonly messages: ReadonlyArray<Pick<OrchestrationV2ConversationMessage, "id" | "runId">>;
-    readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "ordinal" | "userMessageId">>;
+    readonly runs: ReadonlyArray<
+      Pick<OrchestrationV2Run, "id" | "ordinal" | "status" | "userMessageId">
+    >;
   },
   sourceRun: Pick<OrchestrationV2Run, "ordinal"> | null,
   sideChat: boolean,
 ): FailureRecord {
   const record = source.thread.pullRequestFailures;
   if (record === undefined || sourceRun === null || sideChat) return undefined;
+  // The same membership the projection stores as the fork's inherited runs.
+  const inherited = (run: (typeof source.runs)[number]) =>
+    run.ordinal <= sourceRun.ordinal && run.status !== "rolled_back";
   return record.filter((failure) => {
     const wake = source.messages.find((message) => message.id === failure.wakeId);
-    if (wake === undefined) return true;
     const run =
-      source.runs.find((candidate) => candidate.id === wake.runId) ??
-      source.runs.find((candidate) => candidate.userMessageId === wake.id);
-    return run !== undefined && run.ordinal <= sourceRun.ordinal;
+      source.runs.find((candidate) => wake !== undefined && candidate.id === wake.runId) ??
+      source.runs.find((candidate) => candidate.userMessageId === failure.wakeId);
+    if (wake === undefined && run === undefined) return true;
+    return run !== undefined && inherited(run);
   });
 }

@@ -123,12 +123,14 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         pullRequests: input.sourceProjection.thread.pullRequests?.map(
           ({ watch: _watch, ...link }) => link,
         ),
-        // Fork (promachos-mode): the failure record through the run the fork starts from.
+        // Fork (promachos-mode): the failure record through the run the fork starts from; its red
+        // lines are derived again for the fork.
         pullRequestFailures: forkedPullRequestFailures(
           input.sourceProjection,
           sourceRun,
           input.sideChat === true,
         ),
+        promachosFailureLines: undefined,
         createdBy: input.createdBy,
         creationSource: input.creationSource,
         id: input.targetThreadId,

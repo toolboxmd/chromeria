@@ -27,6 +27,7 @@ import {
   promachosTimelineRows,
 } from "./promachosTimeline";
 import { promachosFailureNotices } from "@t3tools/client-runtime/promachos/jobs";
+import { promachosFailureLines } from "@t3tools/shared/promachosFailures";
 
 const at = (n: number) => `2026-01-01T00:00:${String(n).padStart(2, "0")}Z`;
 function message(
@@ -655,11 +656,14 @@ describe("Promachos V2 timeline", () => {
     const first = member("m1", "completed");
     const second = member("m2", "failed");
     // A fork has no records of its own: the red line comes from the rows it shows.
-    const failures = promachosFailureNotices({
+    // The server derives the lines; the client renders them.
+    const lines = promachosFailureLines({
+      thread: {},
       subagents: [],
       runs: [],
       turnItems: [first.item, second.item],
-    } as unknown as Parameters<typeof promachosFailureNotices>[0]);
+    } as unknown as Parameters<typeof promachosFailureLines>[0]);
+    const failures = promachosFailureNotices({ thread: { promachosFailureLines: lines } });
     const rows = promachosTimelineRows(
       [
         {

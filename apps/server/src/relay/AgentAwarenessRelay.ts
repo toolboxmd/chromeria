@@ -125,6 +125,7 @@ function shouldPublishAgentAwarenessEvent(
     case "thread.visited":
     case "thread.visit-recorded":
     case "thread.pull-request-failures-recorded":
+    case "thread.promachos-failure-lines-updated":
     case "thread.marked-unread":
     case "thread.runtime-mode-updated":
     case "thread.interaction-mode-updated":

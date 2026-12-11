@@ -11,11 +11,11 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { promachosFailureLines } from "@t3tools/shared/promachosFailures";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   promachosFailureNotices,
-  promachosUnreportedFailures,
   promachosJobItems,
   promachosJobLabel,
   promachosJobs,
@@ -785,20 +785,23 @@ describe("red failure lines", () => {
         subagents: subagents as ReadonlyArray<OrchestrationV2Subagent>,
         turnItems,
       });
-      const unreported = promachosUnreportedFailures({
+      const lines = promachosFailureLines({
         ...base,
         thread: { ...base.thread, pullRequestFailures: prFailures },
         runs: caseRuns,
         visibleTurnItems: visible.map((item) => ({ item })),
-      } as unknown as Parameters<typeof promachosUnreportedFailures>[0]);
-      expect(unreported.map((occurrence) => occurrence.id).sort()).toEqual([...red].sort());
+      } as unknown as Parameters<typeof promachosFailureLines>[0]);
+      expect(lines.map((line) => line.id).sort()).toEqual([...red].sort());
     },
   );
 
   it("folds a job's oldest red lines past twenty into +N more", () => {
-    const notices = promachosFailureNotices(
-      source({ subagents: [task("t1", "failed", { completedAt: at(0), failures: many })] }),
+    const lines = promachosFailureLines(
+      source({
+        subagents: [task("t1", "failed", { completedAt: at(0), failures: many })],
+      }) as unknown as Parameters<typeof promachosFailureLines>[0],
     );
+    const notices = promachosFailureNotices({ thread: { promachosFailureLines: lines } });
     expect(notices).toHaveLength(20);
     expect(notices[0]?.notice.label).toBe("Task t1 failed, +1 more");
     expect(notices[1]?.notice.label).toBe("Task t1 failed");

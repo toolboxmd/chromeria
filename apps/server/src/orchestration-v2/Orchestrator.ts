@@ -7584,8 +7584,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         "providerThreads",
         "providerTurns",
         "attempts",
-        // Fork (promachos-mode): which run each watch wake ran in, to cut the failure record.
-        "messages",
       ])
       .pipe(
         Effect.mapError(
@@ -7698,9 +7696,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const madeGroup =
       groupsFork && sourceGroup === undefined ? newGroupFor(sourceProjection.thread) : undefined;
     const group = groupsFork ? (sourceGroup ?? madeGroup) : undefined;
+    // Fork (promachos-mode): the watch wakes behind the source's failure record, to cut it by run.
+    const failureWakeIds = (sourceProjection.thread.pullRequestFailures ?? []).map((failure) =>
+      MessageId.make(failure.wakeId),
+    );
+    const failureWakes =
+      failureWakeIds.length === 0
+        ? []
+        : [
+            ...(yield* projectionStore
+              .getMessagesById(sourceProjection.thread.id, failureWakeIds)
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestratorProjectionError({
+                      threadId: sourceProjection.thread.id,
+                      cause,
+                    }),
+                ),
+              )).values(),
+          ];
     const { targetThread, transfer } = yield* threadForkService
       .plan({
-        sourceProjection,
+        sourceProjection: { ...sourceProjection, messages: failureWakes },
         sourceRun,
         sourceProviderThread,
         sourceTokenUsage:

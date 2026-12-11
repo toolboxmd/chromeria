@@ -2,6 +2,7 @@ import "~/index.css";
 
 import { type LegendListRef } from "@legendapp/list/react";
 import { promachosFailureNotices, promachosJobs } from "@t3tools/client-runtime/promachos/jobs";
+import { promachosFailureLines } from "@t3tools/shared/promachosFailures";
 import {
   MessageId,
   NodeId,
@@ -228,7 +229,13 @@ it("shows a quiet Promachos chat with status lines, a red failure line and the n
   await using screen = await render(
     <MessagesTimeline
       presentation="promachos"
-      promachosFailures={promachosFailureNotices(projection)}
+      promachosFailures={promachosFailureNotices({
+        thread: {
+          promachosFailureLines: promachosFailureLines(
+            projection as unknown as Parameters<typeof promachosFailureLines>[0],
+          ),
+        },
+      })}
       {...timelineProps(timelineEntries)}
     />,
     { container: promachosContainer },

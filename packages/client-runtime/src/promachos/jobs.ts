@@ -1,7 +1,6 @@
 import {
   isOrchestrationV2WorkActive,
-  NodeId,
-  type OrchestrationV2RemoteTaskChild,
+  type OrchestrationV2PromachosFailureLine as FailureLine,
   type OrchestrationV2Subagent,
 } from "@t3tools/contracts";
 import {
@@ -9,7 +8,6 @@ import {
   pullRequestWatchTaskId,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runGroupMembers } from "@t3tools/shared/runGroups";
-import { failureReports, isFailureReported } from "@t3tools/shared/promachosFailures";
 import { statusLineFromToolItem, type StatusLine } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 import { mFallback, msg, plural, part, type M } from "gt-i18n";
@@ -319,213 +317,6 @@ export function promachosJobLabel(job: PromachosJob, resolve: M = mFallback): st
   return detail ? `${job.title}: ${detail}` : job.title;
 }
 
-export type PromachosFailureKind = "task" | "pull_request" | "command";
-
-/**
- * One failure, the only thing a red line is drawn from: a task's failed run (recorded by the
- * server), a failed pull request watch wake, or a failed command nobody answered. Its id stays the
- * same however often the chat is read, and `sequence` is the store-wide write sequence it was
- * written at, which a fork keeps.
- */
-export interface PromachosFailureOccurrence {
-  readonly id: string;
-  readonly kind: PromachosFailureKind;
-  readonly failedAt: string;
-  readonly sequence: number;
-  /** The jobs a status line names to report it; null when any failed or needs_you line does. */
-  readonly jobIds: ReadonlyArray<string> | null;
-  readonly title: string;
-  readonly taskId: string | null;
-  readonly open: SubagentChildTarget | null;
-  readonly remoteChild: OrchestrationV2RemoteTaskChild | undefined;
-}
-
-type FailureSource = Pick<ThreadStructure, "turnItems" | "subagents" | "runs"> &
-  Partial<Pick<ThreadStructure, "visibleTurnItems">> & {
-    readonly thread?: Pick<ThreadStructure["thread"], "pullRequests" | "pullRequestFailures">;
-  };
-
-type FailureTask = Pick<
-  OrchestrationV2Subagent,
-  "title" | "prompt" | "childThreadId" | "remoteChild" | "status" | "completedAt" | "failures"
-> & {
-  readonly id: string;
-  readonly runGroupId?: string | undefined;
-  readonly updatedAt?: DateTime.Utc;
-};
-
-/** The thread's own and inherited items once each: a fork shows its source's rows too. */
-function shownItems(source: FailureSource): ReadonlyArray<ThreadStructureTurnItem> {
-  const byId = new Map<string, ThreadStructureTurnItem>();
-  for (const item of source.turnItems) byId.set(String(item.id), item);
-  for (const visible of source.visibleTurnItems ?? []) {
-    if (!byId.has(String(visible.item.id))) byId.set(String(visible.item.id), visible.item);
-  }
-  return [...byId.values()];
-}
-
-function taskOccurrences(
-  task: FailureTask,
-  /** The sequence of the task's row's latest write, for a failure recorded without one. */
-  rowSequence: number,
-): ReadonlyArray<PromachosFailureOccurrence> {
-  const occurrence = (
-    id: string,
-    failedAt: string,
-    sequence: number,
-    runGroupId: string | undefined,
-  ): PromachosFailureOccurrence => ({
-    id: `task:${task.id}:${id}`,
-    kind: "task",
-    failedAt,
-    sequence,
-    jobIds: [task.id, ...(runGroupId === undefined ? [] : [runGroupId])],
-    title: taskTitle(task),
-    taskId: task.id,
-    open: subagentChildTarget(task),
-    remoteChild: task.remoteChild,
-  });
-  if (task.failures !== undefined) {
-    return task.failures.map((failure) =>
-      occurrence(
-        failure.runId,
-        failure.completedAt,
-        failure.sequence ?? rowSequence,
-        failure.runGroupId ?? task.runGroupId,
-      ),
-    );
-  }
-  const occurrences: PromachosFailureOccurrence[] = [];
-  // Before `failures`, and for a provider's own subagent, a failure is only the task's status.
-  if (task.status === "failed" && task.completedAt !== null) {
-    const failedAt = DateTime.formatIso(task.completedAt);
-    occurrences.push(occurrence(`at:${failedAt}`, failedAt, rowSequence, task.runGroupId));
-  }
-  // A remote follow-up failure from before `failures` lives only in its latest result.
-  const latest = task.remoteChild?.latestResult;
-  if (
-    task.updatedAt !== undefined &&
-    latest?.status === "failed" &&
-    latest.runId !== task.remoteChild?.originalResult?.runId
-  ) {
-    occurrences.push(
-      occurrence(latest.runId, DateTime.formatIso(task.updatedAt), rowSequence, task.runGroupId),
-    );
-  }
-  return occurrences;
-}
-
-function pullRequestUrl(
-  source: FailureSource,
-  stamp: { readonly host: string; readonly repository: string; readonly number: number },
-): string {
-  return (
-    (source.thread?.pullRequests ?? []).find(
-      (link) =>
-        link.host === stamp.host &&
-        link.repository === stamp.repository &&
-        link.number === stamp.number,
-    )?.url ?? `https://${stamp.host}/${stamp.repository}/pull/${stamp.number}`
-  );
-}
-
-const ACTIVE_RUN = new Set(["queued", "preparing", "starting", "running", "waiting"]);
-
-/** Every failure the chat shows or once showed, oldest first, before any report. */
-function promachosFailureOccurrences(
-  source: FailureSource,
-): ReadonlyArray<PromachosFailureOccurrence> {
-  const items = shownItems(source);
-  const byId = new Map<string, PromachosFailureOccurrence>();
-  const add = (occurrence: PromachosFailureOccurrence) => {
-    if (!byId.has(occurrence.id)) byId.set(occurrence.id, occurrence);
-  };
-  const rowSequences = new Map<string, number>();
-  for (const item of items) {
-    if (item.type === "subagent")
-      rowSequences.set(String(item.subagentId), item.writeSequence ?? 0);
-  }
-  // The thread's own records are authoritative; a fork has only the rows it inherited.
-  const recordIds = new Set(source.subagents.map((task) => String(task.id)));
-  for (const task of source.subagents) {
-    const id = String(task.id);
-    for (const occurrence of taskOccurrences({ ...task, id }, rowSequences.get(id) ?? 0)) {
-      add(occurrence);
-    }
-  }
-  const activeRuns = new Set(
-    source.runs.filter((run) => ACTIVE_RUN.has(run.status)).map((run) => String(run.id)),
-  );
-  for (const item of items) {
-    if (item.type === "subagent" && !recordIds.has(String(item.subagentId))) {
-      const id = String(item.subagentId);
-      for (const occurrence of taskOccurrences({ ...item, id }, item.writeSequence ?? 0)) {
-        add(occurrence);
-      }
-    }
-    // A failed command counts once its run ends, unless the agent replied after it in that run.
-    // A run this thread does not list is a source's, which ended before the fork.
-    if (item.type === "command_execution" && item.status === "failed") {
-      const sequence = item.writeSequence ?? 0;
-      const answered = items.some(
-        (other) =>
-          other.type === "assistant_message" &&
-          other.runId === item.runId &&
-          // Only a finished reply begun after the failure answers it; a cut one never does.
-          other.status === "completed" &&
-          (other.writeSequence ?? 0) > sequence,
-      );
-      const ended = item.completedAt ?? item.startedAt;
-      if (!activeRuns.has(String(item.runId)) && !answered && ended !== null) {
-        add({
-          id: `command:${item.id}`,
-          kind: "command",
-          failedAt: DateTime.formatIso(ended),
-          sequence,
-          jobIds: null,
-          title: cleanTitle(item.title || item.input),
-          taskId: null,
-          open: null,
-          remoteChild: undefined,
-        });
-      }
-    }
-  }
-  // The thread's append-only record, the only source of pull request failures: every pull request
-  // a watch wake reported failing, kept however the wake is later pruned, restamped, promoted or
-  // cancelled. A fork carries its source's record through the run it forked at.
-  for (const failure of source.thread?.pullRequestFailures ?? []) {
-    add({
-      id: `pull_request:${failure.wakeId}:${failure.host}/${failure.repository}#${failure.number}`,
-      kind: "pull_request",
-      failedAt: failure.failedAt,
-      sequence: failure.sequence ?? 0,
-      jobIds: [pullRequestUrl(source, failure)],
-      title: cleanTitle(failure.summary),
-      taskId: null,
-      open: null,
-      remoteChild: undefined,
-    });
-  }
-  return [...byId.values()].sort(
-    (left, right) => Date.parse(left.failedAt) - Date.parse(right.failedAt),
-  );
-}
-
-function cleanTitle(text: string): string {
-  return text.replace(/\s+/gu, " ").trim();
-}
-
-/** The failures no status line has reported yet: the red lines. */
-export function promachosUnreportedFailures(
-  source: FailureSource,
-): ReadonlyArray<PromachosFailureOccurrence> {
-  const reports = failureReports(shownItems(source));
-  return promachosFailureOccurrences(source).filter(
-    (occurrence) => !isFailureReported(occurrence, reports),
-  );
-}
-
 // More red lines than this for one job fold their oldest into "+N more".
 const SHOWN_FAILURES_PER_JOB = 20;
 
@@ -535,57 +326,58 @@ export interface PromachosFailureNotice {
   readonly notice: PromachosNotice;
 }
 
-/** The red lines as chat notices, placed where each failure happened. */
+/**
+ * The red lines as chat notices, placed where each failure happened. The server derives the lines
+ * from the whole thread, so a client that loaded only recent history still shows every one.
+ */
 export function promachosFailureNotices(
-  source: FailureSource,
+  source: {
+    readonly thread: { readonly promachosFailureLines?: ReadonlyArray<FailureLine> | undefined };
+  },
   resolve: M = mFallback,
 ): ReadonlyArray<PromachosFailureNotice> {
-  const unreported = promachosUnreportedFailures(source);
-  const perJob = new Map<string, PromachosFailureOccurrence[]>();
-  for (const occurrence of unreported) {
-    const job = occurrence.jobIds?.[0] ?? occurrence.id;
-    perJob.set(job, [...(perJob.get(job) ?? []), occurrence]);
-  }
+  const lines = source.thread.promachosFailureLines ?? [];
+  const perJob = new Map<string, FailureLine[]>();
+  for (const line of lines) perJob.set(line.job, [...(perJob.get(line.job) ?? []), line]);
   const hidden = new Map<string, number>();
-  for (const occurrences of perJob.values()) {
-    const folded = occurrences.length - SHOWN_FAILURES_PER_JOB;
+  for (const jobLines of perJob.values()) {
+    const folded = jobLines.length - SHOWN_FAILURES_PER_JOB;
     if (folded <= 0) continue;
-    for (const occurrence of occurrences.slice(0, folded)) hidden.set(occurrence.id, 0);
-    hidden.set(occurrences[folded]!.id, folded);
+    for (const line of jobLines.slice(0, folded)) hidden.set(line.id, 0);
+    hidden.set(jobLines[folded]!.id, folded);
   }
-  return unreported.flatMap((occurrence) => {
-    const more = hidden.get(occurrence.id);
+  return lines.flatMap((line) => {
+    const more = hidden.get(line.id);
     if (more === 0) return [];
+    const title = line.kind === "task" ? formatSubagentDisplayTitle(line.title) : line.title;
     const label =
-      occurrence.kind === "task"
+      line.kind === "task"
         ? more === undefined
-          ? resolve(msg`${{ title: occurrence.title }} failed`)
-          : resolve(msg`${{ title: occurrence.title }} failed, +${{ count: more }} more`)
+          ? resolve(msg`${{ title }} failed`)
+          : resolve(msg`${{ title }} failed, +${{ count: more }} more`)
         : more === undefined
-          ? occurrence.title
-          : resolve(msg`${{ title: occurrence.title }}, +${{ count: more }} more`);
+          ? title
+          : resolve(msg`${{ title }}, +${{ count: more }} more`);
+    const open = line.task === undefined ? null : subagentChildTarget(line.task);
     return [
       {
-        key: occurrence.id,
-        failedAt: occurrence.failedAt,
+        key: line.id,
+        failedAt: line.failedAt,
         notice: {
           label,
           tone: "failed" as const,
           alert: true as const,
-          ...(occurrence.taskId === null
+          ...(line.task === undefined
             ? {}
             : {
                 target: {
-                  subagentId: NodeId.make(occurrence.taskId),
-                  ...(occurrence.open === null
+                  subagentId: line.task.subagentId,
+                  ...(open === null
                     ? {}
-                    : {
-                        threadId: occurrence.open.threadId,
-                        environmentId: occurrence.open.environmentId,
-                      }),
-                  ...(occurrence.remoteChild === undefined
+                    : { threadId: open.threadId, environmentId: open.environmentId }),
+                  ...(line.task.remoteChild === undefined
                     ? {}
-                    : { remoteChild: occurrence.remoteChild }),
+                    : { remoteChild: line.task.remoteChild }),
                 },
               }),
         },

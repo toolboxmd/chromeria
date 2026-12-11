@@ -525,11 +525,29 @@ function projectTurnItemForWireBase(item: OrchestrationV2TurnItem): Orchestratio
   }
 }
 
+// Fork (promachos-mode): failure records stay on the server; clients get the red lines derived
+// from them.
+function withoutFailureRecord<T extends { readonly failures?: unknown }>(value: T): T {
+  if (value.failures === undefined) return value;
+  const { failures: _, ...rest } = value;
+  return rest as T;
+}
+
+function withoutPullRequestFailures<T extends { readonly pullRequestFailures?: unknown }>(
+  thread: T,
+): T {
+  if (thread.pullRequestFailures === undefined) return thread;
+  const { pullRequestFailures: _, ...rest } = thread;
+  return rest as T;
+}
+
 export function projectTurnItemForWire(
   item: OrchestrationV2TurnItem,
   options?: WireProjectionOptions,
 ): OrchestrationV2TurnItem {
-  const projected = projectTurnItemForWireBase(item);
+  const projected = projectTurnItemForWireBase(
+    item.type === "subagent" ? withoutFailureRecord(item) : item,
+  );
   return options?.compactItemBodies === true ? compactTurnItemBodyForWire(projected) : projected;
 }
 
@@ -674,13 +692,14 @@ export function projectThreadProjectionForWire(
     projectedById.set(key, projected);
     return projected;
   };
+  const subagents = projection.subagents.map(withoutFailureRecord);
   return {
     ...projection,
+    thread: withoutPullRequestFailures(projection.thread),
     checkpoints: projection.checkpoints.map(projectRewindCheckpoint),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
-    ...(options?.compactItemBodies === true
-      ? { subagents: projection.subagents.map(compactSubagentRecordForWire) }
-      : {}),
+    subagents:
+      options?.compactItemBodies === true ? subagents.map(compactSubagentRecordForWire) : subagents,
     turnItems: projection.turnItems.map(project),
     visibleTurnItems: projection.visibleTurnItems.map((row) => ({
       ...row,
@@ -692,6 +711,24 @@ export function projectThreadProjectionForWire(
 export function projectDomainEventForWire(
   event: OrchestrationV2DomainEvent,
 ): OrchestrationV2DomainEvent {
+  if (event.type === "thread.pull-request-failures-recorded") {
+    return { ...event, payload: { added: [] } };
+  }
+  if (event.type === "subagent.updated") {
+    const payload = withoutFailureRecord(event.payload);
+    return payload === event.payload ? event : { ...event, payload };
+  }
+  if (
+    event.type.startsWith("thread.") &&
+    typeof event.payload === "object" &&
+    event.payload !== null &&
+    "pullRequestFailures" in event.payload
+  ) {
+    return {
+      ...event,
+      payload: withoutPullRequestFailures(event.payload),
+    } as OrchestrationV2DomainEvent;
+  }
   return event.type === "turn-item.updated"
     ? { ...event, payload: projectTurnItemForWire(event.payload) }
     : event.type === "context-handoff.updated"

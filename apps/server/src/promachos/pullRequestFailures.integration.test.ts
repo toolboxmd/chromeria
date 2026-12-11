@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   ContextTransferId,
@@ -19,7 +20,10 @@ import * as Schema from "effect/Schema";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -290,6 +294,130 @@ it.effect("a fork at run 1 leaves behind a wake queued during run 1 and reported
     assert.deepEqual(
       (yield* forkAt("run-2")).targetThread.pullRequestFailures?.map((failure) => failure.number),
       [7],
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a fork after an Undo leaves behind the failure of the undone run", () =>
+  Effect.gen(function* () {
+    const services = yield* Layer.build(
+      Layer.mergeAll(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "undone-pull-request-failure" },
+          ProviderAdapterRegistry.layerFromAdapters([]),
+          { runEffectWorker: false },
+        ),
+        OrchestrationEventStore.layer,
+        ProjectStore.layer,
+        ThreadForkService.layer,
+      ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+    );
+    const eventSink = Context.get(services, EventSinkV2);
+    const projections = Context.get(services, ProjectionStore.ProjectionStoreV2);
+    let written = 0;
+    const write = (events: ReadonlyArray<Record<string, unknown>>) =>
+      eventSink.write({
+        events: events.map((event) => ({
+          id: EventId.make(`event-${++written}`),
+          threadId,
+          occurredAt: at(0),
+          ...event,
+        })) as unknown as ReadonlyArray<OrchestrationV2DomainEvent>,
+      });
+    yield* write([{ type: "thread.created", payload: thread }]);
+    // Run 5 is #8's wake and reports it; the user undoes run 5, then run 6 runs.
+    yield* write([failedWake(8, 5)]);
+    yield* write([
+      { type: "run.created", runId: RunId.make("run-5"), payload: run(5, at(6), "wake-8") },
+    ]);
+    yield* write([reportOf(8, RunId.make("run-5"), 7)]);
+    yield* write([
+      {
+        type: "run.updated",
+        runId: RunId.make("run-5"),
+        payload: { ...run(5, at(6), "wake-8"), status: "rolled_back" },
+      },
+    ]);
+    yield* write([{ type: "run.created", runId: RunId.make("run-6"), payload: run(6, at(9)) }]);
+    const source = yield* projections.getThreadProjection(threadId);
+    const fork = yield* Context.get(services, ThreadForkService.ThreadForkServiceV2).plan({
+      sourceProjection: source,
+      sourceRun: source.runs.find((candidate) => candidate.id === RunId.make("run-6"))!,
+      sourceProviderThread: undefined,
+      canonicalSourcePoint: { threadId, runId: RunId.make("run-6") },
+      transferId: ContextTransferId.make("transfer-undo"),
+      targetThreadId: ThreadId.make("fork-after-undo"),
+      createdBy: "user",
+      creationSource: "web",
+      createdAt: at(30),
+    });
+    // The fork inherits neither run 5's report nor its failure.
+    assert.deepEqual(fork.targetThread.pullRequestFailures, []);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a watch wake reaches the user while its thread cannot be read", () =>
+  Effect.gen(function* () {
+    let threadReadsFail = false;
+    // Reads of the thread fail, as a busy or damaged store's might; writes still work.
+    const flakyThreadReads = Layer.effect(
+      ProjectionStore.ProjectionStoreV2,
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        return ProjectionStore.ProjectionStoreV2.of({
+          ...store,
+          getThread: (id) =>
+            threadReadsFail
+              ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId: id }))
+              : store.getThread(id),
+        });
+      }),
+    ).pipe(Layer.provide(ProjectionStore.layer));
+    const services = yield* Layer.build(
+      Layer.mergeAll(
+        EventSink.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              flakyThreadReads,
+              EventStore.layerFromOrchestrationEventStore.pipe(
+                Layer.provide(
+                  Layer.mergeAll(OrchestrationEventStore.layer, OrchestrationCommandReceipts.layer),
+                ),
+              ),
+            ),
+          ),
+        ),
+        ProjectionStore.layer,
+      ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory), Layer.provide(NodeCrypto.layer)),
+    );
+    const eventSink = Context.get(services, EventSinkV2);
+    const projections = Context.get(services, ProjectionStore.ProjectionStoreV2);
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("event-thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: at(0),
+          payload: thread,
+        },
+      ] as unknown as ReadonlyArray<OrchestrationV2DomainEvent>,
+    });
+    threadReadsFail = true;
+    // The watch gives up on #8 and tells the user, as the watch reactor does.
+    yield* eventSink.write({
+      events: [
+        { id: EventId.make("event-stop"), threadId, occurredAt: at(1), ...failedWake(8, 1) },
+      ] as unknown as ReadonlyArray<OrchestrationV2DomainEvent>,
+    });
+    threadReadsFail = false;
+    const wake = yield* projections.getMessagesById(threadId, [MessageId.make("wake-8")]);
+    assert.equal(wake.get(MessageId.make("wake-8"))?.notification?.summary, "#8: checks failed");
+    assert.deepEqual(
+      (yield* projections.getThread(threadId)).pullRequestFailures?.map(
+        (failure) => failure.number,
+      ),
+      [8],
     );
   }).pipe(Effect.scoped),
 );

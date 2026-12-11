@@ -1,4 +1,5 @@
 import { promachosFailureNotices, promachosJobs } from "@t3tools/client-runtime/promachos/jobs";
+import { promachosFailureLines } from "@t3tools/shared/promachosFailures";
 import {
   buildThreadFeed,
   deriveThreadFeedPresentation,
@@ -261,7 +262,13 @@ describe("mobile Promachos live line and failure lines", () => {
     );
     const rows = promachosFeedRows(
       deriveThreadFeedPresentation(feed, null, promachosRunIds(feed), promachosWorkGroupIds(feed)),
-      promachosFailureNotices(projection),
+      promachosFailureNotices({
+        thread: {
+          promachosFailureLines: promachosFailureLines(
+            projection as unknown as Parameters<typeof promachosFailureLines>[0],
+          ),
+        },
+      }),
     );
     const notices = rows.flatMap((row) =>
       row.type === "thinking" && row.id.startsWith(PROMACHOS_NOTICE_ROW_PREFIX)

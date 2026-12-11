@@ -507,11 +507,7 @@ const layerBase: Layer.Layer<
         `;
         const base = last?.seq ?? 0;
         // Fork (promachos-mode): a watch wake's failures join its thread's record as it is written.
-        const recorded = yield* withPullRequestFailureRecords(normalized, base, (threadId) =>
-          projectionStore
-            .getThread(threadId)
-            .pipe(Effect.map((thread) => thread.pullRequestFailures)),
-        );
+        const recorded = withPullRequestFailureRecords(normalized, base);
         const rowIndex = new Map(normalized.map((event, index) => [event, index]));
         return recorded.map((event, index) => {
           const row = rowIndex.get(event);

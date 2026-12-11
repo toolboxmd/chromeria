@@ -674,14 +674,42 @@ export const OrchestrationV2PullRequestFailure = Schema.Struct({
 export type OrchestrationV2PullRequestFailure = typeof OrchestrationV2PullRequestFailure.Type;
 
 /**
- * Fork (promachos-mode): failures a pull request watch recorded, and reported ones the bound
- * dropped. The only write to a thread's `pullRequestFailures`; other thread events keep it.
+ * Fork (promachos-mode): the pull requests a watch wake reported failing, written with every write
+ * of the wake. The only write to a thread's `pullRequestFailures`, which keeps one entry per wake
+ * and pull request at its earliest sequence; other thread events keep it.
  */
 export const OrchestrationV2PullRequestFailuresRecorded = Schema.Struct({
   added: Schema.Array(OrchestrationV2PullRequestFailure),
 });
 export type OrchestrationV2PullRequestFailuresRecorded =
   typeof OrchestrationV2PullRequestFailuresRecorded.Type;
+
+/**
+ * Fork (promachos-mode): one red line, a failure no status line has reported yet. The server
+ * derives these from the whole thread, so a client that loaded only recent history still shows
+ * every one.
+ */
+export const OrchestrationV2PromachosFailureLine = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  kind: Schema.Literals(["task", "pull_request", "command"]),
+  failedAt: IsoDateTime,
+  title: Schema.String,
+  /** The job its "+N more" fold groups it under. */
+  job: Schema.String,
+  task: Schema.optional(
+    Schema.Struct({
+      subagentId: NodeId,
+      childThreadId: Schema.NullOr(ThreadId),
+      remoteChild: Schema.optional(
+        Schema.suspend(
+          (): Schema.Codec<OrchestrationV2RemoteTaskChild, OrchestrationV2RemoteTaskChildEncoded> =>
+            OrchestrationV2RemoteTaskChild,
+        ),
+      ),
+    }),
+  ),
+});
+export type OrchestrationV2PromachosFailureLine = typeof OrchestrationV2PromachosFailureLine.Type;
 
 export const OrchestrationV2AppThread = Schema.Struct({
   purposeSelection: Schema.optional(PurposeSelection),
@@ -706,6 +734,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
   /** Fork (promachos-mode): pull request failures, for red failure lines. */
   pullRequestFailures: Schema.optional(Schema.Array(OrchestrationV2PullRequestFailure)),
+  /** Fork (promachos-mode): the red lines, derived on the server; only their own event sets them. */
+  promachosFailureLines: Schema.optional(Schema.Array(OrchestrationV2PromachosFailureLine)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   /** Issues linked to this thread; optional so pre-linking servers still decode. */
   issues: Schema.optional(Schema.Array(ThreadIssueLink)),
@@ -1388,6 +1418,7 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
   stopCount: Schema.optional(NonNegativeInt),
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
+type OrchestrationV2RemoteTaskChildEncoded = typeof OrchestrationV2RemoteTaskChild.Encoded;
 
 /**
  * Wire-only, for clients that opted in with `acceptDedupedBodies` or `dedupeBodies=1`: the field
@@ -2774,6 +2805,11 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("thread.promachos-failure-lines-updated"),
+    payload: Schema.Struct({ lines: Schema.Array(OrchestrationV2PromachosFailureLine) }),
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
     type: Schema.Literal("run.created"),
     payload: OrchestrationV2Run,
   }),
@@ -3928,6 +3964,11 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
     ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("thread.pull-request-failures-recorded"),
     payload: OrchestrationV2PullRequestFailuresRecorded,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("thread.promachos-failure-lines-updated"),
+    payload: Schema.Struct({ lines: Schema.Array(OrchestrationV2PromachosFailureLine) }),
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
