@@ -56,17 +56,24 @@ export const agentColorScheme = (localHour: number) =>
 
 const BADGE_STUB = `if (typeof WorkerNavigator === "function") for (const name of ["setAppBadge", "clearAppBadge"]) WorkerNavigator.prototype[name] = () => Promise.resolve();`;
 
-// No viewing client can answer a server tab's native authenticator prompt. A USB
-// virtual authenticator whose user verification always fails rejects WebAuthn with
-// NotAllowedError while keeping UVPAA false and leaving page-visible JS APIs native.
-const REJECTING_VIRTUAL_AUTHENTICATOR = {
-  protocol: "ctap2",
-  transport: "usb",
-  hasResidentKey: false,
-  hasUserVerification: true,
-  isUserVerified: false,
-  automaticPresenceSimulation: true,
-} as const;
+// Reject WebAuthn via CDP so page-visible JS APIs stay native. The CTAP2 USB authenticator
+// rejects default/cross-platform get and create; the U2F internal one rejects internal-transport
+// get assertions without flipping UVPAA to true (a CTAP2 internal authenticator cannot do both).
+const REJECTING_VIRTUAL_AUTHENTICATORS = [
+  {
+    protocol: "ctap2",
+    transport: "usb",
+    hasResidentKey: false,
+    hasUserVerification: true,
+    isUserVerified: false,
+    automaticPresenceSimulation: true,
+  },
+  {
+    protocol: "u2f",
+    transport: "internal",
+    automaticPresenceSimulation: true,
+  },
+] as const;
 
 interface CdpSession {
   send(method: string, params?: object): Promise<unknown>;
@@ -109,9 +116,9 @@ const prepareChildTargets = (client: Browser | BrowserContext, identity: ChromeI
         if (!webauthnConfigured && method === "Page.enable") {
           webauthnConfigured = true;
           void send("WebAuthn.enable", { enableUI: false }).catch(constVoid);
-          void send("WebAuthn.addVirtualAuthenticator", {
-            options: REJECTING_VIRTUAL_AUTHENTICATOR,
-          }).catch(constVoid);
+          for (const options of REJECTING_VIRTUAL_AUTHENTICATORS) {
+            void send("WebAuthn.addVirtualAuthenticator", { options }).catch(constVoid);
+          }
         }
         if (method === "Runtime.runIfWaitingForDebugger") {
           void send("Runtime.evaluate", { expression: BADGE_STUB }).catch(constVoid);

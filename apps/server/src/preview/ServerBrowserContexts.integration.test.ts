@@ -184,6 +184,10 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
             new Promise((resolve) => setTimeout(() => resolve("pending"), 2000)),
           ]);
           const get = await result(navigator.credentials.get({publicKey: {challenge: new Uint8Array(32)}}));
+          const getInternal = await result(navigator.credentials.get({publicKey: {
+            challenge: new Uint8Array(32),
+            allowCredentials: [{type: "public-key", id: new Uint8Array([1, 2, 3, 4]), transports: ["internal"]}],
+          }}));
           const conditional = await result(navigator.credentials.get({mediation: "conditional", publicKey: {challenge: new Uint8Array(32)}}));
           const create = await result(navigator.credentials.create({publicKey: {
             challenge: new Uint8Array(32), rp: {name: "Test"},
@@ -191,7 +195,7 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
             pubKeyCredParams: [{type: "public-key", alg: -7}],
           }}));
           return {
-            get, conditional, create, elapsed: performance.now() - start,
+            get, getInternal, conditional, create, elapsed: performance.now() - start,
             uvpaa: await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(),
             unsupported: await result(navigator.credentials.create({})),
             getToString: navigator.credentials.get.toString(),
@@ -201,14 +205,11 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
           };
         })();
       </script>`;
-        await context.route(`${origin}/webauthn*`, (route) =>
+        const { port } = new URL(origin);
+        // *.localhost origins are trustworthy loopback contexts with no TLS errors,
+        // so removing the CDP virtual authenticators makes these checks hang instead of passing.
+        await context.route(`http://*.localhost:${port}/webauthn*`, (route) =>
           route.fulfill({ contentType: "text/html", body: document }),
-        );
-        await context.route("https://**.test/**", (route) =>
-          route.fulfill({
-            contentType: "text/html",
-            body: document,
-          }),
         );
         const page = await context.newPage();
         const expectFrameResults = async (
@@ -218,6 +219,7 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
           const seen = await frame.evaluate<{ elapsed: number }>("window.results");
           expect(seen).toMatchObject({
             get: "NotAllowedError",
+            getInternal: "NotAllowedError",
             conditional: "NotAllowedError",
             create: "NotAllowedError",
             uvpaa: false,
@@ -230,15 +232,12 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
           });
           expect(seen.elapsed).toBeLessThan(2000);
         };
-        // localhost has no TLS errors, so a missing virtual authenticator hangs instead of rejecting.
-        for (const url of [`${origin}/webauthn`, "https://main.example.test/second"]) {
-          await page.goto(url);
+        for (const host of ["main", "second"]) {
+          await page.goto(`http://${host}.localhost:${port}/webauthn`);
           await expectFrameResults(page.mainFrame());
           // Chromium allows one active WebAuthn request per tab, so verify child frames sequentially.
-          for (const frameUrl of [
-            "https://main.example.test/frame",
-            "https://child.other.test/frame",
-          ]) {
+          for (const frameHost of [host, "child"]) {
+            const frameUrl = `http://${frameHost}.localhost:${port}/webauthn-frame`;
             await page.evaluate(`new Promise((resolve, reject) => {
               const frame = document.createElement("iframe");
               frame.allow = "publickey-credentials-get *; publickey-credentials-create *";
