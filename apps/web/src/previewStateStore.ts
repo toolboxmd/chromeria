@@ -41,6 +41,8 @@ export interface ThreadPreviewState {
   desktopByTabId: Record<string, DesktopPreviewOverlay>;
   recentlySeenUrls: string[];
   listLoaded: boolean;
+  /** Receive order of the last server list; 0 before one arrives. */
+  listSeq: number;
   serverEpoch: string | null;
   serverRevision: number;
 }
@@ -55,6 +57,7 @@ const EMPTY_THREAD_PREVIEW_STATE: ThreadPreviewState = Object.freeze({
   desktopByTabId: {},
   recentlySeenUrls: [] as string[],
   listLoaded: false,
+  listSeq: 0,
   serverEpoch: null,
   serverRevision: 0,
 });
@@ -310,10 +313,16 @@ export function updatePreviewServerSnapshot(
   });
 }
 
+// Shared by every thread and never reset, so any two receipts compare.
+let receivedLists = 0;
+
 export function reconcilePreviewServerSessions(
   ref: ScopedThreadRef,
   result: PreviewListResult,
 ): void {
+  // Every list counts as received, even one whose content an earlier event already superseded.
+  const listSeq = ++receivedLists;
+  updateThreadPreviewState(ref, (current) => ({ ...current, listSeq }));
   updateThreadPreviewState(ref, (current) => {
     const sameServer = current.serverEpoch === result.serverEpoch;
     if (sameServer && result.revision < current.serverRevision) {

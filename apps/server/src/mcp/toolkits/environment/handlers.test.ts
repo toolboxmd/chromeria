@@ -1,4 +1,5 @@
 import { expect, it } from "@effect/vitest";
+import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import {
   CALM_HOST_PRESSURE,
   DEFAULT_SERVER_SETTINGS,
@@ -12,10 +13,10 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as Environment from "../../../environment/ServerEnvironment.ts";
-import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpSignIn from "../../../mcpApps/McpSignIn.ts";
@@ -289,4 +290,31 @@ it("preferences cuts writing-style instructions at a whole grapheme", () => {
     customInstructions: "a".repeat(3999),
     truncated: true,
   });
+});
+
+it("accepts a linked environment's read that predates host resources and Auto balance", () => {
+  const decode = Schema.decodeUnknownSync(
+    EnvironmentToolkit.tools.t3_environment_read.successSchema,
+  );
+  const { loadBalancing, ...olderPreferences } =
+    EnvironmentHandlers.preferences(DEFAULT_SERVER_SETTINGS);
+  expect(loadBalancing).toEqual({ enabled: false, weights: {} });
+  const identity = {
+    environmentId,
+    label: "Test",
+    serverVersion: "0.0.0",
+    platform: { os: "linux", arch: "x64" },
+    preferences: olderPreferences,
+  };
+  const older = decode(identity);
+  expect(older.hostResources).toBeUndefined();
+  expect(older.preferences.loadBalancing).toBeUndefined();
+  const hostResources = {
+    sampledAt: 1_700_000_000_000,
+    cpuUtilization: null,
+    cpuCount: 4,
+    availableMemoryBytes: 1024,
+    totalMemoryBytes: 2048,
+  };
+  expect(decode({ ...identity, hostResources }).hostResources).toEqual(hostResources);
 });
