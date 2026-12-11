@@ -1310,7 +1310,6 @@ export const make = Effect.gen(function* () {
     candidates: ReadonlyArray<AgentAwarenessThread>,
     knownThreads: ReadonlyArray<AgentAwarenessThread> = candidates,
   ) {
-    let hasUnreadableAncestor = false;
     const knownById = new Map<ThreadId, AgentAwarenessThread>();
     for (const thread of knownThreads) knownById.set(thread.id, thread);
     for (const thread of candidates) knownById.set(thread.id, thread);
@@ -1326,14 +1325,12 @@ export const make = Effect.gen(function* () {
       const topLevelThreadId = yield* findTopLevelThreadId(candidate, knownById).pipe(
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
-          (cause) => {
-            hasUnreadableAncestor = true;
-            return Effect.logWarning("treating child with unreadable parent chain as local veto", {
+          (cause) =>
+            Effect.logWarning("skipping waiting child whose parent chain could not be read", {
               threadId: candidate.id,
               parentThreadId: candidate.lineage.parentThreadId,
               cause: Cause.pretty(cause),
-            }).pipe(Effect.as(null));
-          },
+            }).pipe(Effect.as(null)),
         ),
       );
       if (topLevelThreadId !== null) {
@@ -1345,7 +1342,6 @@ export const make = Effect.gen(function* () {
         }
       }
     }
-    return hasUnreadableAncestor;
   });
 
   // Layer 2 reads store-backed local child waits before deciding whether a remote wait may
@@ -1452,15 +1448,20 @@ export const make = Effect.gen(function* () {
       return false;
     }
     const activitySnapshot = yield* threads.getAgentAwarenessSnapshot(undefined, { rootThreadId });
-    const hasUnreadableAncestor = yield* recordRemoteWaitingChildren(activitySnapshot.threads, [
-      parentThread,
-    ]);
-    const unreadableThreadIds = activitySnapshot.unreadableThreadIds ?? [];
-    for (const unreadableChildId of unreadableThreadIds) {
-      durableLocalChildParents.set(unreadableChildId, parentThread.id);
+    yield* recordRemoteWaitingChildren(activitySnapshot.threads, [parentThread]);
+    const unreadableThreads = activitySnapshot.unreadableThreads ?? [];
+    let hasUnreadableForThisParent = false;
+    for (const unreadable of unreadableThreads) {
+      if (unreadable.ownerThreadId === null) continue;
+      if (unreadable.ownerThreadId === parentThread.id) {
+        hasUnreadableForThisParent = true;
+      }
+      if (unreadable.ownerThreadId !== unreadable.threadId) {
+        durableLocalChildParents.set(unreadable.threadId, unreadable.ownerThreadId);
+      }
     }
     seededRemoteRootThreadIds.add(rootThreadId);
-    return unreadableThreadIds.length > 0 || hasUnreadableAncestor;
+    return hasUnreadableForThisParent;
   });
 
   const trackRemoteChildWaits = Effect.fnUntraced(function* (

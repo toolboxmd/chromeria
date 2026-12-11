@@ -791,8 +791,8 @@ export interface ProjectionStoreV2Shape {
   ) => Effect.Effect<
     {
       readonly threads: ReadonlyArray<AgentAwarenessThread>;
-      /** Present candidate child ids whose local rows failed to read or decode (veto, never absence). */
-      readonly unreadableThreadIds?: ReadonlyArray<ThreadId>;
+      /** Present candidate rows whose local data failed to read or decode, attributed to their parentThreadId owner (never siblings sharing a root). */
+      readonly unreadableThreads?: ReadonlyArray<UnreadableAwarenessThread>;
     },
     ProjectionStoreV2Error
   >;
@@ -1580,6 +1580,12 @@ type ShellPendingTurnItem = OrchestrationV2TurnItem & {
   readonly owedDelivery?: boolean;
 };
 
+export interface UnreadableAwarenessThread {
+  readonly threadId: ThreadId;
+  readonly parentThreadId: ThreadId | null;
+  readonly ownerThreadId: ThreadId | null;
+}
+
 export interface LocalPendingWaitAwareness {
   readonly kind: OrchestrationV2PendingRuntimeRequestSummary["kind"];
   readonly userOnly?: boolean;
@@ -2352,6 +2358,27 @@ function decodeRemotePendingRequestsRow(raw: string | null): RemotePendingReques
     if (decoded !== null) entries.push(decoded);
   }
   return summarizeRemotePendingRequests(entries);
+}
+
+function readRawThreadLineage(payloadJson: string): {
+  readonly parentThreadId: ThreadId | null;
+  readonly isListed: boolean;
+} | null {
+  try {
+    const parsed: unknown = JSON.parse(payloadJson);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const lineage = (parsed as Record<string, unknown>).lineage;
+    if (lineage === null || typeof lineage !== "object" || Array.isArray(lineage)) return null;
+    const record = lineage as Record<string, unknown>;
+    const parentThreadId =
+      typeof record.parentThreadId === "string" && record.parentThreadId.length > 0
+        ? ThreadId.make(record.parentThreadId)
+        : null;
+    const isListed = record.relationshipToParent !== "subagent" && record.sideChat !== true;
+    return { parentThreadId, isListed };
+  } catch {
+    return null;
+  }
 }
 
 function rawStoredTimestampString(
@@ -12562,6 +12589,56 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       },
     );
 
+    const resolveUnreadableAwarenessThread = Effect.fnUntraced(function* (
+      id: ThreadId,
+    ): Effect.fn.Return<UnreadableAwarenessThread> {
+      const ownRows = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json
+        FROM orchestration_v2_projection_threads
+        WHERE thread_id = ${id}
+        LIMIT 1
+      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly payload_json: string }>));
+      const ownLineage =
+        ownRows[0] !== undefined ? readRawThreadLineage(ownRows[0].payload_json) : null;
+      if (ownLineage === null) {
+        return { threadId: id, parentThreadId: null, ownerThreadId: id };
+      }
+      if (ownLineage.isListed) {
+        // Listed threads (including forks sharing a root) own only themselves, never siblings or root.
+        return { threadId: id, parentThreadId: ownLineage.parentThreadId, ownerThreadId: id };
+      }
+      const seen = new Set<ThreadId>([id]);
+      let nextParentId = ownLineage.parentThreadId;
+      let nearestReadableAncestor: ThreadId | null = null;
+      let ownerThreadId: ThreadId | null = null;
+      while (nextParentId !== null && !seen.has(nextParentId)) {
+        seen.add(nextParentId);
+        const parentRows = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${nextParentId}
+            AND deleted_at IS NULL
+            AND archived_at IS NULL
+          LIMIT 1
+        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly payload_json: string }>));
+        const parentRow = parentRows[0];
+        if (parentRow === undefined) break;
+        const parentLineage = readRawThreadLineage(parentRow.payload_json);
+        if (parentLineage === null) break;
+        nearestReadableAncestor = nextParentId;
+        if (parentLineage.isListed) {
+          ownerThreadId = nextParentId;
+          break;
+        }
+        nextParentId = parentLineage.parentThreadId;
+      }
+      return {
+        threadId: id,
+        parentThreadId: ownLineage.parentThreadId,
+        ownerThreadId: ownerThreadId ?? nearestReadableAncestor ?? ownLineage.parentThreadId ?? id,
+      };
+    });
+
     const readSingleAwarenessThreadIsolated = (id: ThreadId) =>
       sql
         .withTransaction(
@@ -12576,7 +12653,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             (threads) =>
               ({ _tag: "ok" as const, threads }) as
                 | { readonly _tag: "ok"; readonly threads: ReadonlyArray<AgentAwarenessThread> }
-                | { readonly _tag: "unreadable"; readonly threadId: ThreadId },
+                | { readonly _tag: "unreadable"; readonly unreadable: UnreadableAwarenessThread },
           ),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
@@ -12585,10 +12662,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 threadId: id,
                 cause: Cause.pretty(cause),
               }).pipe(
-                Effect.as({
+                Effect.andThen(resolveUnreadableAwarenessThread(id)),
+                Effect.map((unreadable) => ({
                   _tag: "unreadable" as const,
-                  threadId: id,
-                }),
+                  unreadable,
+                })),
               ),
           ),
         );
@@ -12648,10 +12726,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             readSingleAwarenessThreadIsolated(ThreadId.make(row.thread_id)),
           );
           const threads: Array<AgentAwarenessThread> = [];
-          const unreadableThreadIds: Array<ThreadId> = [];
+          const unreadableThreads: Array<UnreadableAwarenessThread> = [];
           for (const result of results) {
             if (result._tag === "unreadable") {
-              unreadableThreadIds.push(result.threadId);
+              unreadableThreads.push(result.unreadable);
             } else {
               for (const thread of result.threads) {
                 if (isRelevantRootChildAwareness(thread)) {
@@ -12660,7 +12738,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               }
             }
           }
-          return unreadableThreadIds.length > 0 ? { threads, unreadableThreadIds } : { threads };
+          return unreadableThreads.length > 0 ? { threads, unreadableThreads } : { threads };
         }
 
         if (threadId === undefined && options?.completedAfter !== undefined) {

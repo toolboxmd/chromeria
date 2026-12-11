@@ -2253,7 +2253,13 @@ it.effect(
         discovery.threads.map((thread) => thread.id),
         [sideChatId],
       );
-      assert.deepEqual(discovery.unreadableThreadIds, [corruptSubagentId]);
+      assert.deepEqual(
+        discovery.unreadableThreads?.map((entry) => ({
+          threadId: entry.threadId,
+          ownerThreadId: entry.ownerThreadId,
+        })),
+        [{ threadId: corruptSubagentId, ownerThreadId: THREAD_ID }],
+      );
       const events1 = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
       const restarted = yield* makeTestRelay({
         getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
@@ -12563,11 +12569,567 @@ describe("filters expired remote waits before selection so they never hide a liv
           ],
         );
 
-        // Discovery must report the child as present and unreadable, never drop it.
+        // Discovery must report the child as present and unreadable with its owner, never drop it.
         const discovery = yield* store.getAgentAwarenessSnapshot(undefined, {
           rootThreadId: THREAD_ID,
         });
-        assert.deepEqual(discovery.unreadableThreadIds, [childThreadId]);
+        assert.deepEqual(
+          discovery.unreadableThreads?.map((entry) => ({
+            threadId: entry.threadId,
+            parentThreadId: entry.parentThreadId,
+            ownerThreadId: entry.ownerThreadId,
+          })),
+          [{ threadId: childThreadId, parentThreadId: THREAD_ID, ownerThreadId: THREAD_ID }],
+        );
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "applies unreadable-row veto only to its parentThreadId owner, never to sibling forks sharing a root",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const remoteLiveTime = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+        const catchUpTime = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
+        const rename1Time = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const rename2Time = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+        yield* TestClock.setTime(DateTime.toEpochMillis(catchUpTime));
+
+        const rootId = THREAD_ID;
+        const rootRunId = RunId.make("run:r27:root");
+        const forkAId = ThreadId.make("thread:r27:fork-a");
+        const forkARunId = RunId.make("run:r27:fork-a");
+        const forkBId = ThreadId.make("thread:r27:fork-b");
+        const forkBRunId = RunId.make("run:r27:fork-b");
+        const secretItemBId = TurnItemId.make("item:r27:fork-b-secret");
+        const secretNodeBId = NodeId.make("node:r27:fork-b-secret");
+
+        const makeListedPayload = (
+          id: ThreadId,
+          title: string,
+          parentThreadId: ThreadId | null,
+        ) => ({
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id,
+          projectId: PROJECT_ID,
+          title,
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            rootThreadId: rootId,
+            parentThreadId,
+            relationshipToParent: parentThreadId === null ? null : ("fork" as const),
+          },
+          forkedFrom: null,
+          createdAt: sept2Time,
+          updatedAt: sept2Time,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        });
+
+        const forkAPayload = makeListedPayload(forkAId, "Fork A", rootId);
+        yield* store.apply({
+          id: EventId.make("event:r27:root-created"),
+          type: "thread.created",
+          threadId: rootId,
+          occurredAt: sept2Time,
+          payload: makeListedPayload(rootId, "Root thread", null),
+        });
+        yield* store.apply({
+          id: EventId.make("event:r27:root-run"),
+          type: "run.created",
+          threadId: rootId,
+          runId: rootRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: rootRunId,
+            threadId: rootId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:r27:root"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: sept2Time,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:r27:fork-a-created"),
+          type: "thread.created",
+          threadId: forkAId,
+          occurredAt: sept2Time,
+          payload: forkAPayload,
+        });
+        yield* store.apply({
+          id: EventId.make("event:r27:fork-a-run"),
+          type: "run.created",
+          threadId: forkAId,
+          runId: forkARunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: forkARunId,
+            threadId: forkAId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:r27:fork-a"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        // Fork A has only a live remote command approval at 11:55Z.
+        yield* store.apply({
+          id: EventId.make("event:r27:fork-a-remote"),
+          type: "subagent.updated",
+          threadId: forkAId,
+          runId: forkARunId,
+          nodeId: NodeId.make("subagent:r27:fork-a-remote"),
+          driver,
+          providerInstanceId,
+          occurredAt: remoteLiveTime,
+          payload: {
+            id: NodeId.make("subagent:r27:fork-a-remote"),
+            threadId: forkAId,
+            runId: forkARunId,
+            parentNodeId: NodeId.make("node:r27:fork-a-remote"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Fork A remote approval",
+            title: "Remote worker A",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "running",
+            result: null,
+            startedAt: remoteLiveTime,
+            completedAt: null,
+            updatedAt: remoteLiveTime,
+            remoteChild: {
+              environmentId: EnvironmentId.make("env:r27-a"),
+              threadId: ThreadId.make("thread:r27-remote-a"),
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(remoteLiveTime),
+                title: "Remote worker A",
+                workState: "working",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: 0,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: EnvironmentId.make("env:r27-a"),
+                    threadId: ThreadId.make("thread:r27-remote-a"),
+                    requestId: RuntimeRequestId.make("req:r27-a"),
+                    revision: 1,
+                    kind: "command",
+                    responseType: "live",
+                    firstObservedAt: DateTime.formatIso(remoteLiveTime),
+                  },
+                ],
+              },
+            },
+          },
+        });
+
+        // Sibling listed fork B (also parentThreadId = root) with a waiting secret card.
+        yield* store.apply({
+          id: EventId.make("event:r27:fork-b-created"),
+          type: "thread.created",
+          threadId: forkBId,
+          occurredAt: sept2Time,
+          payload: makeListedPayload(forkBId, "Fork B", rootId),
+        });
+        yield* store.apply({
+          id: EventId.make("event:r27:fork-b-run"),
+          type: "run.created",
+          threadId: forkBId,
+          runId: forkBRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: forkBRunId,
+            threadId: forkBId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:r27:fork-b"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:r27:fork-b-secret"),
+          type: "turn-item.updated",
+          threadId: forkBId,
+          runId: forkBRunId,
+          nodeId: secretNodeBId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: secretItemBId,
+            threadId: forkBId,
+            runId: forkBRunId,
+            nodeId: secretNodeBId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "waiting",
+            title: "API key",
+            startedAt: sept2Time,
+            completedAt: null,
+            updatedAt: sept2Time,
+            type: "secret_request",
+            label: "API key",
+            reason: "Need token",
+            secretStatus: "pending",
+          },
+        });
+
+        // 1. Corrupt B's secret card startedAt to a leap second. Cold catch-up + rename of A must
+        // keep A's live remote waiting_for_approval@11:55Z (never suppressed by sibling B).
+        yield* sql`
+          UPDATE orchestration_v2_projection_turn_items
+          SET payload_json = json_set(payload_json, '$.startedAt', '2026-09-02T23:59:60Z')
+          WHERE turn_item_id = ${secretItemBId}
+        `;
+
+        const coldEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const coldPulls = yield* Queue.unbounded<void>();
+        const coldRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromEffectRepeat(
+            Queue.offer(coldPulls, undefined).pipe(Effect.andThen(Queue.take(coldEvents))),
+          ),
+        });
+        yield* coldRun.relay.start();
+        yield* Queue.take(coldPulls);
+        yield* TestClock.adjust("1 second");
+        yield* coldRun.relay.drain;
+        // On real main, catch-up fails on B's leap-second secret card -> [] before the rename.
+        assert.deepEqual(coldRun.publications, []);
+
+        yield* TestClock.setTime(DateTime.toEpochMillis(rename1Time));
+        const renameA1: OrchestrationV2DomainEvent = {
+          id: EventId.make("event:r27:fork-a-rename-1"),
+          type: "thread.metadata-updated",
+          threadId: forkAId,
+          occurredAt: rename1Time,
+          payload: { ...forkAPayload, title: "Fork A renamed", updatedAt: rename1Time },
+        };
+        yield* store.apply(renameA1);
+        yield* Queue.offer(coldEvents, renameA1);
+        yield* Queue.take(coldPulls);
+        yield* coldRun.relay.drain;
+        assert.deepEqual(
+          coldRun.publications
+            .filter((p) => p.state?.threadId === forkAId)
+            .map((p) => ({
+              phase: p.state?.phase,
+              updatedAt: p.state?.updatedAt,
+              threadTitle: p.state?.threadTitle,
+            })),
+          [
+            {
+              phase: "waiting_for_approval",
+              updatedAt: DateTime.formatIso(remoteLiveTime),
+              threadTitle: "Fork A renamed",
+            },
+          ],
+        );
+
+        // 2. Corrupt-then-repair of B on a running relay must never flip A back and forth.
+        yield* sql`
+          UPDATE orchestration_v2_projection_turn_items
+          SET payload_json = json_set(payload_json, '$.startedAt', ${DateTime.formatIso(sept2Time)})
+          WHERE turn_item_id = ${secretItemBId}
+        `;
+        yield* TestClock.setTime(DateTime.toEpochMillis(catchUpTime));
+        const runningEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const runningPulls = yield* Queue.unbounded<void>();
+        const runningRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromEffectRepeat(
+            Queue.offer(runningPulls, undefined).pipe(Effect.andThen(Queue.take(runningEvents))),
+          ),
+        });
+        yield* runningRun.relay.start();
+        yield* Queue.take(runningPulls);
+        yield* TestClock.adjust("1 second");
+        yield* runningRun.relay.drain;
+        assert.deepEqual(
+          runningRun.publications
+            .filter((p) => p.state?.threadId === forkAId)
+            .map((p) => ({ phase: p.state?.phase, updatedAt: p.state?.updatedAt })),
+          [{ phase: "waiting_for_approval", updatedAt: DateTime.formatIso(remoteLiveTime) }],
+        );
+
+        // Corrupt B, rename A -> A stays waiting_for_approval@11:55Z.
+        yield* sql`
+          UPDATE orchestration_v2_projection_turn_items
+          SET payload_json = json_set(payload_json, '$.startedAt', '2026-09-02T23:59:60Z')
+          WHERE turn_item_id = ${secretItemBId}
+        `;
+        yield* TestClock.setTime(DateTime.toEpochMillis(rename1Time));
+        const renameA2: OrchestrationV2DomainEvent = {
+          id: EventId.make("event:r27:fork-a-rename-2"),
+          type: "thread.metadata-updated",
+          threadId: forkAId,
+          occurredAt: rename1Time,
+          payload: { ...forkAPayload, title: "Fork A while B corrupt", updatedAt: rename1Time },
+        };
+        yield* store.apply(renameA2);
+        yield* Queue.offer(runningEvents, renameA2);
+        yield* Queue.take(runningPulls);
+        yield* runningRun.relay.drain;
+
+        // Repair B, rename A again -> A stays waiting_for_approval@11:55Z (never flipped to running).
+        yield* sql`
+          UPDATE orchestration_v2_projection_turn_items
+          SET payload_json = json_set(payload_json, '$.startedAt', ${DateTime.formatIso(sept2Time)})
+          WHERE turn_item_id = ${secretItemBId}
+        `;
+        yield* TestClock.setTime(DateTime.toEpochMillis(rename2Time));
+        const renameA3: OrchestrationV2DomainEvent = {
+          id: EventId.make("event:r27:fork-a-rename-3"),
+          type: "thread.metadata-updated",
+          threadId: forkAId,
+          occurredAt: rename2Time,
+          payload: { ...forkAPayload, title: "Fork A after B repaired", updatedAt: rename2Time },
+        };
+        yield* store.apply(renameA3);
+        yield* Queue.offer(runningEvents, renameA3);
+        yield* Queue.take(runningPulls);
+        yield* runningRun.relay.drain;
+
+        assert.deepEqual(
+          runningRun.publications
+            .filter((p) => p.state?.threadId === forkAId)
+            .map((p) => ({
+              phase: p.state?.phase,
+              updatedAt: p.state?.updatedAt,
+              threadTitle: p.state?.threadTitle,
+            })),
+          [
+            {
+              phase: "waiting_for_approval",
+              updatedAt: DateTime.formatIso(remoteLiveTime),
+              threadTitle: "Fork A renamed",
+            },
+            {
+              phase: "waiting_for_approval",
+              updatedAt: DateTime.formatIso(remoteLiveTime),
+              threadTitle: "Fork A while B corrupt",
+            },
+            {
+              phase: "waiting_for_approval",
+              updatedAt: DateTime.formatIso(remoteLiveTime),
+              threadTitle: "Fork A after B repaired",
+            },
+          ],
+        );
+
+        // 3. Control: when the unreadable secret card really is A's child subagent, A IS vetoed
+        // to main's running@12:01Z, while sibling B's own remote wait is unaffected.
+        const childAId = ThreadId.make("thread:r27:child-of-a");
+        const childARunId = RunId.make("run:r27:child-of-a");
+        const secretItemAId = TurnItemId.make("item:r27:child-a-secret");
+        const secretNodeAId = NodeId.make("node:r27:child-a-secret");
+        yield* store.apply({
+          id: EventId.make("event:r27:child-a-created"),
+          type: "thread.created",
+          threadId: childAId,
+          occurredAt: sept2Time,
+          payload: {
+            createdBy: "agent",
+            creationSource: "mcp",
+            id: childAId,
+            projectId: PROJECT_ID,
+            title: "Child of A",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: rootId,
+              parentThreadId: forkAId,
+              relationshipToParent: "subagent",
+            },
+            forkedFrom: null,
+            createdAt: sept2Time,
+            updatedAt: sept2Time,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:r27:child-a-run"),
+          type: "run.created",
+          threadId: childAId,
+          runId: childARunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: childARunId,
+            threadId: childAId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:r27:child-a"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:r27:child-a-secret"),
+          type: "turn-item.updated",
+          threadId: childAId,
+          runId: childARunId,
+          nodeId: secretNodeAId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: secretItemAId,
+            threadId: childAId,
+            runId: childARunId,
+            nodeId: secretNodeAId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "waiting",
+            title: "Child secret",
+            startedAt: sept2Time,
+            completedAt: null,
+            updatedAt: sept2Time,
+            type: "secret_request",
+            label: "Child secret",
+            reason: "Need child token",
+            secretStatus: "pending",
+          },
+        });
+        yield* sql`
+          UPDATE orchestration_v2_projection_turn_items
+          SET payload_json = json_set(payload_json, '$.startedAt', '2026-09-02T23:59:60Z')
+          WHERE turn_item_id = ${secretItemAId}
+        `;
+
+        const controlEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const controlPulls = yield* Queue.unbounded<void>();
+        const controlRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromEffectRepeat(
+            Queue.offer(controlPulls, undefined).pipe(Effect.andThen(Queue.take(controlEvents))),
+          ),
+        });
+        yield* controlRun.relay.start();
+        yield* Queue.take(controlPulls);
+        yield* TestClock.adjust("1 second");
+        yield* controlRun.relay.drain;
+        assert.deepEqual(controlRun.publications, []);
+
+        const renameA4: OrchestrationV2DomainEvent = {
+          id: EventId.make("event:r27:fork-a-rename-4"),
+          type: "thread.metadata-updated",
+          threadId: forkAId,
+          occurredAt: rename2Time,
+          payload: { ...forkAPayload, title: "Fork A with corrupt child", updatedAt: rename2Time },
+        };
+        yield* store.apply(renameA4);
+        yield* Queue.offer(controlEvents, renameA4);
+        yield* Queue.take(controlPulls);
+        yield* controlRun.relay.drain;
+        assert.deepEqual(
+          controlRun.publications
+            .filter((p) => p.state?.threadId === forkAId)
+            .map((p) => ({
+              phase: p.state?.phase,
+              updatedAt: p.state?.updatedAt,
+              threadTitle: p.state?.threadTitle,
+            })),
+          [
+            {
+              phase: "running",
+              updatedAt: DateTime.formatIso(rename2Time),
+              threadTitle: "Fork A with corrupt child",
+            },
+          ],
+        );
       }).pipe(
         Effect.provide(
           ProjectionStore.layer.pipe(
