@@ -5,6 +5,7 @@ import type {
 import {
   isListedThreadLineage,
   isProviderNativeSubagentThread,
+  isStrictIsoDateTime,
   type EnvironmentId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2TurnItem,
@@ -383,9 +384,20 @@ function localRuntimeWaitsOf(
     {
       kind: thread.pendingRuntimeRequest.kind,
       ...(thread.pendingRuntimeRequest.userOnly === true ? { userOnly: true } : {}),
-      durableCreatedAt: thread.pendingRuntimeRequest.createdAt,
+      durableCreatedAt: DateTime.formatIso(thread.pendingRuntimeRequest.createdAt),
     },
   ];
+}
+
+function durableLocalTimeIsLive(
+  rawTimestamp: string | null | undefined,
+  waitsForInput: boolean,
+  nowMs: number,
+): boolean {
+  if (!isStrictIsoDateTime(rawTimestamp)) return true;
+  const parsed = DateTime.make(rawTimestamp);
+  if (Option.isNone(parsed)) return true;
+  return !isExpiredWait({ updatedAt: parsed.value, waitsForInput }, nowMs);
 }
 
 function hasAnyLocalChildWait(thread: AgentAwarenessThread | null): boolean {
@@ -401,30 +413,18 @@ function hasAnyLocalChildWait(thread: AgentAwarenessThread | null): boolean {
 }
 
 // Local state is live if ANY local wait on the parent (every pending runtime request, secret/link
-// card, and needsUserAction background task) is live by its own durable creation time (or undated).
-// Never fall back to thread.updatedAt or item.updatedAt.
+// card, and needsUserAction background task) is live by its own strict ISO durable creation time
+// (or undated / failing strict ISO validation). Never fall back to thread.updatedAt or item.updatedAt.
 function hasLiveParentLocalWait(thread: AgentAwarenessThread, nowMs: number): boolean {
   for (const wait of localRuntimeWaitsOf(thread)) {
     if (wait.kind === "auth_refresh") continue;
-    const phase = wait.kind === "user_input" ? "waiting_for_input" : "waiting_for_approval";
-    if (
-      wait.durableCreatedAt === null ||
-      !isExpiredAgentActivityState(
-        { phase, updatedAt: DateTime.formatIso(wait.durableCreatedAt) },
-        nowMs,
-      )
-    ) {
+    if (durableLocalTimeIsLive(wait.durableCreatedAt, wait.kind === "user_input", nowMs)) {
       return true;
     }
   }
   for (const task of thread.pendingBackgroundTasks ?? []) {
     if (task.needsUserAction !== true) continue;
-    const parsed =
-      task.needsUserActionAt !== undefined ? DateTime.make(task.needsUserActionAt) : Option.none();
-    if (
-      Option.isNone(parsed) ||
-      !isExpiredWait({ updatedAt: parsed.value, waitsForInput: true }, nowMs)
-    ) {
+    if (durableLocalTimeIsLive(task.needsUserActionAt, true, nowMs)) {
       return true;
     }
   }
@@ -439,27 +439,14 @@ function durableLocalChildWaitIsLive(thread: AgentAwarenessThread, nowMs: number
     for (const wait of localRuntimeWaitsOf(thread)) {
       if (wait.kind === "auth_refresh") continue;
       if (wait.kind === "user_input" && wait.userOnly !== true) continue;
-      if (
-        wait.durableCreatedAt === null ||
-        !isExpiredWait(
-          { updatedAt: wait.durableCreatedAt, waitsForInput: wait.kind === "user_input" },
-          nowMs,
-        )
-      ) {
+      if (durableLocalTimeIsLive(wait.durableCreatedAt, wait.kind === "user_input", nowMs)) {
         return true;
       }
     }
   }
   for (const candidate of thread.pendingBackgroundTasks ?? []) {
     if (candidate.needsUserAction !== true) continue;
-    const parsed =
-      candidate.needsUserActionAt !== undefined
-        ? DateTime.make(candidate.needsUserActionAt)
-        : Option.none();
-    if (
-      Option.isNone(parsed) ||
-      !isExpiredWait({ updatedAt: parsed.value, waitsForInput: true }, nowMs)
-    ) {
+    if (durableLocalTimeIsLive(candidate.needsUserActionAt, true, nowMs)) {
       return true;
     }
   }

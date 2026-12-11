@@ -1579,7 +1579,8 @@ type ShellPendingTurnItem = OrchestrationV2TurnItem & {
 export interface LocalPendingWaitAwareness {
   readonly kind: OrchestrationV2PendingRuntimeRequestSummary["kind"];
   readonly userOnly?: boolean;
-  readonly durableCreatedAt: DateTime.Utc | null;
+  /** Raw stored timestamp string (never normalized via DateTime.make before strict ISO checks). */
+  readonly durableCreatedAt: string | null;
 }
 
 export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
@@ -2349,6 +2350,22 @@ function decodeRemotePendingRequestsRow(raw: string | null): RemotePendingReques
   return summarizeRemotePendingRequests(entries);
 }
 
+function rawStoredTimestampString(
+  payloadJson: string,
+  field: "createdAt" | "startedAt",
+): string | null {
+  try {
+    const parsed: unknown = JSON.parse(payloadJson);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const value = (parsed as Record<string, unknown>)[field];
+      return typeof value === "string" ? value : null;
+    }
+  } catch {
+    // Malformed JSON is handled by schema decoding below.
+  }
+  return null;
+}
+
 const linkCardStillAsks = (item: OrchestrationV2TurnItem, movedOnAt: DateTime.Utc | null) =>
   movedOnAt === null || !DateTime.isGreaterThan(movedOnAt, item.startedAt ?? item.updatedAt);
 
@@ -2382,7 +2399,7 @@ function localPendingWaitsFromProjection(
     if (request.status !== "pending") continue;
     waits.push({
       kind: request.kind,
-      durableCreatedAt: request.createdAt,
+      durableCreatedAt: DateTime.formatIso(request.createdAt),
     });
   }
   for (const item of projection.turnItems) {
@@ -2396,7 +2413,7 @@ function localPendingWaitsFromProjection(
     waits.push({
       kind: "user_input",
       userOnly: true,
-      durableCreatedAt: item.startedAt,
+      durableCreatedAt: item.startedAt !== null ? DateTime.formatIso(item.startedAt) : null,
     });
   }
   return waits;
@@ -12439,7 +12456,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               }
               localPendingWaits.push({
                 kind: req.kind,
-                durableCreatedAt: req.createdAt,
+                durableCreatedAt: rawStoredTimestampString(reqRow.payload_json, "createdAt"),
               });
             }
             for (const cardRow of pendingSecretCardRowsByThreadId.get(row.thread_id) ?? []) {
@@ -12468,7 +12485,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 localPendingWaits.push({
                   kind: "user_input",
                   userOnly: true,
-                  durableCreatedAt: item.startedAt,
+                  durableCreatedAt: rawStoredTimestampString(cardRow.payload_json, "startedAt"),
                 });
               }
             }
@@ -12502,7 +12519,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 localPendingWaits.push({
                   kind: "user_input",
                   userOnly: true,
-                  durableCreatedAt: item.startedAt,
+                  durableCreatedAt: rawStoredTimestampString(cardRow.payload_json, "startedAt"),
                 });
               }
             }

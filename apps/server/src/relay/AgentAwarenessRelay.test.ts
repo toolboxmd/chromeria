@@ -11727,4 +11727,452 @@ describe("filters expired remote waits before selection so they never hide a liv
         ),
       ),
   );
+
+  it.effect.each(
+    (["runtime-request", "secret_request", "link_request", "background"] as const).flatMap(
+      (source) =>
+        (["parent", "child"] as const).flatMap((owner) =>
+          (
+            [
+              { rawTimestamp: "0", expectLocalWins: true },
+              { rawTimestamp: "2026-02-31T12:00:00Z", expectLocalWins: true },
+              { rawTimestamp: "1969-12-31T23:59:59Z", expectLocalWins: true },
+              { rawTimestamp: "2026-09-02T12:00:00Z", expectLocalWins: false },
+            ] as const
+          ).map(({ rawTimestamp, expectLocalWins }) => ({
+            label: `${owner} ${source} '${rawTimestamp}'`,
+            owner,
+            source,
+            rawTimestamp,
+            expectLocalWins,
+          })),
+        ),
+    ),
+  )(
+    "applies strict ISO validation to all local durable time sources ($label)",
+    ({ owner, source, rawTimestamp, expectLocalWins }) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const remoteLiveTime = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+        const nowTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        yield* TestClock.setTime(DateTime.toEpochMillis(nowTime));
+
+        const parentRunId = RunId.make("run:r24:parent");
+        const parentPtId = ProviderThreadId.make("pt:r24:parent");
+        const childThreadId = ThreadId.make("thread:r24:child");
+        const childRunId = RunId.make("run:r24:child");
+        const childPtId = ProviderThreadId.make("pt:r24:child");
+
+        yield* store.apply({
+          id: EventId.make("event:r24:parent-created"),
+          type: "thread.created",
+          threadId: THREAD_ID,
+          occurredAt: sept2Time,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: THREAD_ID,
+            projectId: PROJECT_ID,
+            title: "Parent thread",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId:
+              owner === "parent" && source === "background" ? parentPtId : null,
+            lineage: {
+              rootThreadId: THREAD_ID,
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+            forkedFrom: null,
+            createdAt: sept2Time,
+            updatedAt: sept2Time,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:r24:parent-run"),
+          type: "run.created",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: parentRunId,
+            threadId: THREAD_ID,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:r24:parent"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: owner === "parent" && source === "background" ? "waiting" : "running",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        // For parent runtime-request we test user_input.createdAt (local waiting_for_input vs remote
+        // approval); for child runtime-request we test command.createdAt (subagents surface command
+        // approvals, not non-userOnly user_input, so local waiting_for_approval vs remote question).
+        const localIsApproval = owner === "child" && source === "runtime-request";
+        const remoteKind = localIsApproval ? "user_input" : "command";
+        const expectedLocalPhase = localIsApproval ? "waiting_for_approval" : "waiting_for_input";
+        const remotePhase = localIsApproval ? "waiting_for_input" : "waiting_for_approval";
+        const remoteTaskId = NodeId.make("subagent:r24:remote");
+        const remoteEnvId = EnvironmentId.make("env:r24-remote");
+        const remoteThreadId = ThreadId.make("thread:r24-remote");
+
+        yield* store.apply({
+          id: EventId.make("event:r24:remote-open"),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: remoteTaskId,
+          driver,
+          providerInstanceId,
+          occurredAt: remoteLiveTime,
+          payload: {
+            id: remoteTaskId,
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            parentNodeId: NodeId.make("node:r24:remote"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Direct live remote wait",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "running",
+            result: null,
+            startedAt: remoteLiveTime,
+            completedAt: null,
+            updatedAt: remoteLiveTime,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(remoteLiveTime),
+                title: "Remote worker",
+                workState: "working",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: remoteKind === "user_input" ? 1 : 0,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: remoteEnvId,
+                    threadId: remoteThreadId,
+                    requestId: RuntimeRequestId.make("req:r24-remote"),
+                    revision: 1,
+                    kind: remoteKind,
+                    responseType: "live",
+                    firstObservedAt: DateTime.formatIso(remoteLiveTime),
+                  },
+                ],
+              },
+            },
+          },
+        });
+
+        const targetThreadId = owner === "parent" ? THREAD_ID : childThreadId;
+        const targetRunId = owner === "parent" ? parentRunId : childRunId;
+        const targetPtId = owner === "parent" ? parentPtId : childPtId;
+
+        if (owner === "child") {
+          yield* store.apply({
+            id: EventId.make("event:r24:child-created"),
+            type: "thread.created",
+            threadId: childThreadId,
+            occurredAt: sept2Time,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: childThreadId,
+              projectId: PROJECT_ID,
+              title: "Local child",
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: source === "background" ? childPtId : null,
+              lineage: {
+                rootThreadId: THREAD_ID,
+                parentThreadId: THREAD_ID,
+                relationshipToParent: "subagent",
+              },
+              forkedFrom: null,
+              createdAt: sept2Time,
+              updatedAt: sept2Time,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make("event:r24:child-run"),
+            type: "run.created",
+            threadId: childThreadId,
+            runId: childRunId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: childRunId,
+              threadId: childThreadId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make("msg:r24:child"),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: source === "background" ? "waiting" : "running",
+              requestedAt: sept2Time,
+              startedAt: sept2Time,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+        }
+
+        if (source === "background") {
+          // Real provider-thread.updated event path (no manual SQL corruption): verify both
+          // early publish on the running relay and a fresh catch-up on the persisted SQLite rows.
+          const bgEvent: OrchestrationV2DomainEvent = {
+            id: EventId.make("event:r24:pt"),
+            type: "provider-thread.updated",
+            threadId: targetThreadId,
+            runId: targetRunId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: targetPtId,
+              appThreadId: targetThreadId,
+              providerSessionId: null,
+              driver,
+              providerInstanceId,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              status: "active",
+              firstRunOrdinal: 1,
+              createdAt: sept2Time,
+              updatedAt: sept2Time,
+              pendingBackgroundTasks: [
+                {
+                  taskId: `bg-${owner}`,
+                  kind: "command",
+                  description: "Needs user action",
+                  needsUserAction: true,
+                  needsUserActionAt: rawTimestamp,
+                },
+              ],
+            },
+          };
+          const liveEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+          const livePulls = yield* Queue.unbounded<void>();
+          const liveRun = yield* makeTestRelay({
+            getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+            domainEvents: Stream.fromEffectRepeat(
+              Queue.offer(livePulls, undefined).pipe(Effect.andThen(Queue.take(liveEvents))),
+            ),
+          });
+          yield* liveRun.relay.start();
+          yield* Queue.take(livePulls);
+          yield* TestClock.adjust("1 second");
+          yield* liveRun.relay.drain;
+          liveRun.publications.length = 0;
+
+          yield* store.apply(bgEvent);
+          yield* Queue.offer(liveEvents, bgEvent);
+          yield* Queue.take(livePulls);
+          yield* liveRun.relay.drain;
+
+          const livePhases = liveRun.publications.map((p) => p.state?.phase);
+          if (expectLocalWins) {
+            assert.isFalse(
+              livePhases.includes(remotePhase),
+              `early publish (${owner} background '${rawTimestamp}') leaked remote ${remotePhase}: ${JSON.stringify(livePhases)}`,
+            );
+            assert.strictEqual(livePhases.at(-1), expectedLocalPhase);
+          } else {
+            assert.isFalse(
+              livePhases.includes(expectedLocalPhase),
+              `early publish (${owner} background expired control) unexpectedly published local ${expectedLocalPhase}: ${JSON.stringify(livePhases)}`,
+            );
+          }
+        } else if (source === "runtime-request") {
+          const reqId = RuntimeRequestId.make(`req:r24:${owner}`);
+          const reqNodeId = NodeId.make(`node:r24:req:${owner}`);
+          yield* store.apply({
+            id: EventId.make("event:r24:req"),
+            type: "runtime-request.updated",
+            threadId: targetThreadId,
+            runId: targetRunId,
+            nodeId: reqNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: reqId,
+              nodeId: reqNodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: localIsApproval ? "command" : "user_input",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: sept2Time,
+              resolvedAt: null,
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_runtime_requests
+            SET payload_json = json_set(payload_json, '$.createdAt', ${rawTimestamp})
+            WHERE runtime_request_id = ${reqId}
+          `;
+        } else if (source === "secret_request") {
+          const itemId = TurnItemId.make(`item:r24:secret:${owner}`);
+          const itemNodeId = NodeId.make(`node:r24:secret:${owner}`);
+          yield* store.apply({
+            id: EventId.make("event:r24:secret"),
+            type: "turn-item.updated",
+            threadId: targetThreadId,
+            runId: targetRunId,
+            nodeId: itemNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: itemId,
+              threadId: targetThreadId,
+              runId: targetRunId,
+              nodeId: itemNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "waiting",
+              title: "API key",
+              startedAt: sept2Time,
+              completedAt: null,
+              updatedAt: sept2Time,
+              type: "secret_request",
+              label: "API key",
+              reason: "Need token",
+              secretStatus: "pending",
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_set(payload_json, '$.startedAt', ${rawTimestamp})
+            WHERE turn_item_id = ${itemId}
+          `;
+        } else {
+          const itemId = TurnItemId.make(`item:r24:link:${owner}`);
+          const itemNodeId = NodeId.make(`node:r24:link:${owner}`);
+          yield* store.apply({
+            id: EventId.make("event:r24:link"),
+            type: "turn-item.updated",
+            threadId: targetThreadId,
+            runId: targetRunId,
+            nodeId: itemNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: itemId,
+              threadId: targetThreadId,
+              runId: targetRunId,
+              nodeId: itemNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "waiting",
+              title: "Connect account",
+              startedAt: sept2Time,
+              completedAt: null,
+              updatedAt: sept2Time,
+              type: "link_request",
+              url: "https://example.com/auth",
+              label: "Connect account",
+              reason: "Sign in",
+              linkStatus: "pending",
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_set(payload_json, '$.startedAt', ${rawTimestamp})
+            WHERE turn_item_id = ${itemId}
+          `;
+        }
+
+        // Fresh startup catch-up on real SQLite rows.
+        const freshRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* freshRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* freshRun.relay.drain;
+
+        const phases = freshRun.publications.map((p) => p.state?.phase);
+        if (expectLocalWins) {
+          assert.isFalse(
+            phases.includes(remotePhase),
+            `expected local ${owner} ${source} wait ('${rawTimestamp}') to beat remote ${remotePhase}, got ${JSON.stringify(phases)}`,
+          );
+          assert.strictEqual(phases.at(-1), expectedLocalPhase);
+        } else {
+          assert.deepEqual(phases, [remotePhase]);
+        }
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
 });
