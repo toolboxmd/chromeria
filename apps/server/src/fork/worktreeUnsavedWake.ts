@@ -29,8 +29,6 @@ const UNSAVED_WAKE_INTERVAL_MS = 86_400_000;
 const UNSAVED_WAKE_MAX_ATTEMPTS = 3;
 const MAX_FINGERPRINT_ENTRIES = 5_000;
 const MAX_FINGERPRINT_DEPTH = 16;
-const MAX_CONTENT_HASH_FILE_BYTES = 64 * 1024;
-const MAX_CONTENT_HASH_TOTAL_BYTES = 4 * 1024 * 1024;
 const MAX_LISTED_PATHS = 20;
 
 export const WorktreeUnsavedWakeRecord = Schema.Struct({
@@ -139,7 +137,6 @@ const computeUnsavedFilesFingerprint = Effect.fn("WorktreeUnsavedWake.fingerprin
   const compiledRegenerable = compileRegenerablePatterns(extraRegenerablePatterns);
   const hash = NodeCrypto.createHash("sha256");
   let count = 0;
-  let contentBytesRead = 0;
   let complete = true;
 
   const visit = async (root: string, rel: string, depth: number): Promise<void> => {
@@ -165,14 +162,7 @@ const computeUnsavedFilesFingerprint = Effect.fn("WorktreeUnsavedWake.fingerprin
     }
     if (stat.isSymbolicLink()) {
       count++;
-      let linkTarget: string;
-      try {
-        linkTarget = await NodeFSP.readlink(fullPath);
-      } catch {
-        complete = false;
-        return;
-      }
-      hash.update(`symlink\0${normalizedRel}\0${linkTarget}\0${stat.mtimeMs}\0${stat.ctimeMs}\n`);
+      hash.update(`symlink\0${normalizedRel}\0${stat.mtimeMs}\n`);
       return;
     }
     if (stat.isDirectory()) {
@@ -195,21 +185,7 @@ const computeUnsavedFilesFingerprint = Effect.fn("WorktreeUnsavedWake.fingerprin
       return;
     }
     count++;
-    hash.update(`file\0${normalizedRel}\0${stat.size}\0${stat.mtimeMs}\0${stat.ctimeMs}\n`);
-    if (
-      stat.isFile() &&
-      stat.size <= MAX_CONTENT_HASH_FILE_BYTES &&
-      contentBytesRead + stat.size <= MAX_CONTENT_HASH_TOTAL_BYTES
-    ) {
-      try {
-        const content = await NodeFSP.readFile(fullPath);
-        contentBytesRead += content.byteLength;
-        hash.update(content);
-        hash.update("\0");
-      } catch {
-        complete = false;
-      }
-    }
+    hash.update(`file\0${normalizedRel}\0${stat.size}\0${stat.mtimeMs}\n`);
   };
 
   yield* Effect.tryPromise({
