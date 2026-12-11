@@ -56,6 +56,46 @@ export const agentColorScheme = (localHour: number) =>
 
 const BADGE_STUB = `if (typeof WorkerNavigator === "function") for (const name of ["setAppBadge", "clearAppBadge"]) WorkerNavigator.prototype[name] = () => Promise.resolve();`;
 
+// Block all WebAuthn RP IDs in Chromium's FIDO filter so requests reject with NotAllowedError
+// while page-visible JS APIs stay native; disabling WebAuthenticationUseNativeWinApi on Windows
+// prevents Windows Hello from advertising UVPAA true.
+const WEBAUTHN_BLOCK_FEATURE = `WebAuthenticationFilter:json/${encodeURIComponent(
+  JSON.stringify({ filters: [{ rp_id: "*", action: "block" }] }),
+)}`;
+const WIN_WEBAUTHN_FEATURE = "WebAuthenticationUseNativeWinApi";
+
+// Playwright appends options.args without merging feature flags, and Chromium keeps only the last
+// switch value; append to Playwright's defaults so flags like CDPScreenshotNewSurface stay active.
+const mergePlaywrightFeatureFlags = (
+  chromium: unknown,
+  additions: {
+    readonly enable: ReadonlyArray<string>;
+    readonly disable: ReadonlyArray<string>;
+  },
+): Array<string> => {
+  const { _connection: connection } = chromium as {
+    readonly _connection?: {
+      readonly toImpl?: (client: unknown) => {
+        readonly _innerDefaultArgs?: (options: { readonly headless: boolean }) => string[];
+      };
+    };
+  };
+  const defaults = connection?.toImpl?.(chromium)?._innerDefaultArgs?.({ headless: true }) ?? [];
+  const merge = (flag: string, extra: ReadonlyArray<string>) => {
+    if (extra.length === 0) return [];
+    const prefix = `${flag}=`;
+    const base = defaults
+      .filter((arg) => arg.startsWith(prefix))
+      .flatMap((arg) => arg.slice(prefix.length).split(","))
+      .filter(Boolean);
+    return [`${prefix}${[...new Set([...base, ...extra])].join(",")}`];
+  };
+  return [
+    ...merge("--enable-features", additions.enable),
+    ...merge("--disable-features", additions.disable),
+  ];
+};
+
 interface CdpSession {
   send(method: string, params?: object): Promise<unknown>;
   createChildSession(...args: ReadonlyArray<unknown>): CdpSession;
@@ -282,6 +322,7 @@ export class ServerBrowserContexts {
   private async launchOptions() {
     const executable = await this.options.executable();
     const env = this.options.env ?? process.env;
+    const { chromium } = loadPlaywright();
     return {
       executable,
       env,
@@ -292,6 +333,10 @@ export class ServerBrowserContexts {
         // Chrome divides screen geometry by the device scale, so use physical pixels.
         `--screen-info={${1920 * RENDER_SCALE}x${1080 * RENDER_SCALE} workAreaBottom=${48 * RENDER_SCALE}}`,
         "--disable-blink-features=AutomationControlled",
+        ...mergePlaywrightFeatureFlags(chromium, {
+          enable: [WEBAUTHN_BLOCK_FEATURE],
+          disable: this.options.host.platform === "win32" ? [WIN_WEBAUTHN_FEATURE] : [],
+        }),
         // New headless picks a hardware GL backend on its own on macOS; Linux needs Vulkan named.
         ...(this.options.host.platform === "linux" ? ["--use-angle=vulkan"] : []),
       ],
@@ -392,32 +437,6 @@ export class ServerBrowserContexts {
         return this.createContext(profileId, isolationKey);
       })
       .then(async (context) => {
-        try {
-          // No viewing client can answer a server tab's native authenticator prompt.
-          // A context init script reaches every navigation and child frame before site code.
-          await context.addInitScript(`(() => {
-            if (typeof CredentialsContainer !== "undefined") {
-              for (const method of ["get", "create"]) {
-                const original = CredentialsContainer.prototype[method];
-                CredentialsContainer.prototype[method] = function (...args) {
-                  if (args[0]?.publicKey !== undefined) {
-                    return Promise.reject(new DOMException(
-                      "Authenticators are unavailable in server browser tabs.", "NotAllowedError"
-                    ));
-                  }
-                  return Reflect.apply(original, this, args);
-                };
-              }
-            }
-            if (typeof PublicKeyCredential !== "undefined") {
-              PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = () => Promise.resolve(false);
-            }
-          })()`);
-        } catch (error) {
-          this.endingContexts.add(context);
-          await context.close().catch(constVoid);
-          throw error;
-        }
         context.on("close", () => {
           this.endingContexts.add(context);
           if (this.contexts.get(key) === pending) this.contexts.delete(key);
