@@ -12,45 +12,21 @@ import { statusLineFromToolItem } from "./toolOutput.ts";
 /**
  * Fork (promachos-mode): what clears a red failure line: a `failed`/`needs_you` status line written
  * after it that names its job, or any such line for a failure no job names. "After" compares the
- * store-wide write sequences, never wall clocks.
+ * store-wide write sequences, never wall clocks. Kept as the latest such line per job, so each
+ * failure is checked in constant time.
  */
-export interface FailureReport {
-  readonly kind: string;
-  readonly jobId: string | undefined;
-  readonly sequence: number;
+interface Reports {
+  /** The latest sequence of any reporting line. */
+  readonly any: number;
+  readonly byJob: ReadonlyMap<string, number>;
 }
 
-interface ReportItem {
-  readonly type: string;
-  readonly status: string;
-  readonly writeSequence?: number | undefined;
-  readonly toolName?: string | null;
-  readonly output?: unknown;
-}
-
-function failureReports(items: Iterable<ReportItem>): ReadonlyArray<FailureReport> {
-  const reports: FailureReport[] = [];
-  for (const item of items) {
-    if (item.type !== "dynamic_tool" || item.status !== "completed") continue;
-    if (item.writeSequence === undefined) continue;
-    const line = statusLineFromToolItem({ toolName: item.toolName, output: item.output });
-    if (line === undefined || (line.kind !== "failed" && line.kind !== "needs_you")) continue;
-    reports.push({ kind: line.kind, jobId: line.job?.id, sequence: item.writeSequence });
-  }
-  return reports;
-}
-
-/** Whether a report written after the failure names one of its jobs (any report when none). */
 function isFailureReported(
   failure: { readonly jobIds: ReadonlyArray<string> | null; readonly sequence: number },
-  reports: ReadonlyArray<FailureReport>,
+  reports: Reports,
 ): boolean {
-  return reports.some(
-    (report) =>
-      report.sequence > failure.sequence &&
-      (failure.jobIds === null ||
-        (report.jobId !== undefined && failure.jobIds.includes(report.jobId))),
-  );
+  if (failure.jobIds === null) return reports.any > failure.sequence;
+  return failure.jobIds.some((job) => (reports.byJob.get(job) ?? -1) > failure.sequence);
 }
 
 interface PullRequestFailureKey {
@@ -112,9 +88,8 @@ export interface FailureSource {
   readonly thread: Pick<OrchestrationV2AppThread, "pullRequests" | "pullRequestFailures">;
   readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
   readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "status">>;
-  readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
-  /** A fork's rows inherited from its sources. */
-  readonly visibleTurnItems?: ReadonlyArray<{ readonly item: OrchestrationV2TurnItem }>;
+  /** The rows the chat shows: a fork's inherited ones too, and no undone or superseded row. */
+  readonly visibleTurnItems: ReadonlyArray<{ readonly item: OrchestrationV2TurnItem }>;
 }
 
 interface Occurrence {
@@ -137,11 +112,10 @@ function cleanTitle(text: string): string {
   return text.replace(/\s+/gu, " ").trim();
 }
 
-/** The thread's own and inherited items once each: a fork shows its source's rows too. */
+/** The rows the chat shows, once each. */
 function shownItems(source: FailureSource): ReadonlyArray<OrchestrationV2TurnItem> {
   const byId = new Map<string, OrchestrationV2TurnItem>();
-  for (const item of source.turnItems) byId.set(String(item.id), item);
-  for (const visible of source.visibleTurnItems ?? []) {
+  for (const visible of source.visibleTurnItems) {
     if (!byId.has(String(visible.item.id))) byId.set(String(visible.item.id), visible.item);
   }
   return [...byId.values()];
@@ -215,18 +189,44 @@ function pullRequestUrl(
 
 const ACTIVE_RUN = new Set(["queued", "preparing", "starting", "running", "waiting"]);
 
-/** Every failure the thread shows or once showed, before any report. */
-function failureOccurrences(source: FailureSource): ReadonlyArray<Occurrence> {
+/**
+ * Every failure the thread shows, and what reported each, in one pass over its rows: a command's
+ * answer is the latest completed reply of its run, a report the latest reporting line per job.
+ */
+function failureOccurrences(source: FailureSource): {
+  readonly occurrences: ReadonlyArray<Occurrence>;
+  readonly reports: Reports;
+} {
   const items = shownItems(source);
+  const rowSequences = new Map<string, number>();
+  const latestReply = new Map<string, number>();
+  const byJob = new Map<string, number>();
+  let any = -1;
+  for (const item of items) {
+    const sequence = item.writeSequence ?? 0;
+    if (item.type === "subagent") rowSequences.set(String(item.subagentId), sequence);
+    // Only a finished reply answers a failure; a cut one never does.
+    if (item.type === "assistant_message" && item.status === "completed" && item.runId !== null) {
+      const run = String(item.runId);
+      latestReply.set(run, Math.max(latestReply.get(run) ?? -1, sequence));
+    }
+    if (
+      item.type === "dynamic_tool" &&
+      item.status === "completed" &&
+      item.writeSequence !== undefined
+    ) {
+      const line = statusLineFromToolItem({ toolName: item.toolName, output: item.output });
+      if (line !== undefined && (line.kind === "failed" || line.kind === "needs_you")) {
+        any = Math.max(any, sequence);
+        const job = line.job?.id;
+        if (job !== undefined) byJob.set(job, Math.max(byJob.get(job) ?? -1, sequence));
+      }
+    }
+  }
   const byId = new Map<string, Occurrence>();
   const add = (occurrence: Occurrence) => {
     if (!byId.has(occurrence.line.id)) byId.set(occurrence.line.id, occurrence);
   };
-  const rowSequences = new Map<string, number>();
-  for (const item of items) {
-    if (item.type === "subagent")
-      rowSequences.set(String(item.subagentId), item.writeSequence ?? 0);
-  }
   // The thread's own records are authoritative; a fork has only the rows it inherited.
   const recordIds = new Set(source.subagents.map((task) => String(task.id)));
   for (const task of source.subagents) {
@@ -249,14 +249,7 @@ function failureOccurrences(source: FailureSource): ReadonlyArray<Occurrence> {
     // A run this thread does not list is a source's, which ended before the fork.
     if (item.type === "command_execution" && item.status === "failed") {
       const sequence = item.writeSequence ?? 0;
-      const answered = items.some(
-        (other) =>
-          other.type === "assistant_message" &&
-          other.runId === item.runId &&
-          // Only a finished reply begun after the failure answers it; a cut one never does.
-          other.status === "completed" &&
-          (other.writeSequence ?? 0) > sequence,
-      );
+      const answered = (latestReply.get(String(item.runId)) ?? -1) > sequence;
       const ended = item.completedAt ?? item.startedAt;
       if (!activeRuns.has(String(item.runId)) && !answered && ended !== null) {
         add({
@@ -288,20 +281,20 @@ function failureOccurrences(source: FailureSource): ReadonlyArray<Occurrence> {
       jobIds: [url],
     });
   }
-  return [...byId.values()];
+  return { occurrences: [...byId.values()], reports: { any, byJob } };
 }
 
 /**
- * Fork (promachos-mode): the red lines, oldest first: every failure no `failed`/`needs_you` status
- * line written after it has reported. Derive them from the whole thread; one page of it misses
- * old failures and old reports alike.
+ * Fork (promachos-mode): the red lines in the order they were written: every failure no
+ * `failed`/`needs_you` status line written after it has reported. Derive them from the whole
+ * thread; one page of it misses old failures and old reports alike.
  */
 export function promachosFailureLines(
   source: FailureSource,
 ): ReadonlyArray<OrchestrationV2PromachosFailureLine> {
-  const reports = failureReports(shownItems(source));
-  return failureOccurrences(source)
+  const { occurrences, reports } = failureOccurrences(source);
+  return occurrences
     .filter((occurrence) => !isFailureReported(occurrence, reports))
-    .map((occurrence) => occurrence.line)
-    .sort((left, right) => Date.parse(left.failedAt) - Date.parse(right.failedAt));
+    .sort((left, right) => left.sequence - right.sequence)
+    .map((occurrence) => occurrence.line);
 }

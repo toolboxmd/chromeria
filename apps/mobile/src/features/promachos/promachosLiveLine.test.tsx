@@ -264,9 +264,10 @@ describe("mobile Promachos live line and failure lines", () => {
       deriveThreadFeedPresentation(feed, null, promachosRunIds(feed), promachosWorkGroupIds(feed)),
       promachosFailureNotices({
         thread: {
-          promachosFailureLines: promachosFailureLines(
-            projection as unknown as Parameters<typeof promachosFailureLines>[0],
-          ),
+          promachosFailureLines: promachosFailureLines({
+            ...projection,
+            visibleTurnItems: turnItems.map((item) => ({ item })),
+          } as unknown as Parameters<typeof promachosFailureLines>[0]),
         },
       }),
     );

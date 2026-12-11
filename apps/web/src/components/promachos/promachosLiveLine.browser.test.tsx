@@ -165,6 +165,7 @@ function syntheticThread() {
   const projection = {
     subagents,
     turnItems,
+    visibleTurnItems: turnItems.map((item) => ({ item })),
     runs: [{ id: runId, ordinal: 1, status: "completed" as const }],
     providerThreads: [],
     // The PR merged, so its watch ended.

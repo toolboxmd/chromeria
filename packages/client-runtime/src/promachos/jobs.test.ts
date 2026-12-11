@@ -789,18 +789,17 @@ describe("red failure lines", () => {
         ...base,
         thread: { ...base.thread, pullRequestFailures: prFailures },
         runs: caseRuns,
-        visibleTurnItems: visible.map((item) => ({ item })),
+        visibleTurnItems: [...turnItems, ...visible].map((item) => ({ item })),
       } as unknown as Parameters<typeof promachosFailureLines>[0]);
       expect(lines.map((line) => line.id).sort()).toEqual([...red].sort());
     },
   );
 
   it("folds a job's oldest red lines past twenty into +N more", () => {
-    const lines = promachosFailureLines(
-      source({
-        subagents: [task("t1", "failed", { completedAt: at(0), failures: many })],
-      }) as unknown as Parameters<typeof promachosFailureLines>[0],
-    );
+    const lines = promachosFailureLines({
+      ...source({ subagents: [task("t1", "failed", { completedAt: at(0), failures: many })] }),
+      visibleTurnItems: [],
+    } as unknown as Parameters<typeof promachosFailureLines>[0]);
     const notices = promachosFailureNotices({ thread: { promachosFailureLines: lines } });
     expect(notices).toHaveLength(20);
     expect(notices[0]?.notice.label).toBe("Task t1 failed, +1 more");

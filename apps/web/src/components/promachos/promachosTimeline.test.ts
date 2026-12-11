@@ -661,7 +661,7 @@ describe("Promachos V2 timeline", () => {
       thread: {},
       subagents: [],
       runs: [],
-      turnItems: [first.item, second.item],
+      visibleTurnItems: [first, second],
     } as unknown as Parameters<typeof promachosFailureLines>[0]);
     const failures = promachosFailureNotices({ thread: { promachosFailureLines: lines } });
     const rows = promachosTimelineRows(

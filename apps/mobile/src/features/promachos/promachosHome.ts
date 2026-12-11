@@ -4,11 +4,8 @@
  * chosen in Settings → Promachos; the home spans every project the thread list merges with one.
  */
 import { useAtomValue } from "@effect/atom-react";
-import {
-  isInPromachosHome,
-  promachosHomeRefs,
-  promachosHomes,
-} from "@t3tools/client-runtime/promachos/conversations";
+import { promachosHomeRefs, promachosHomes } from "@t3tools/client-runtime/promachos/conversations";
+import { isInPromachosHome } from "@t3tools/shared/promachosHome";
 import { DEFAULT_SERVER_SETTINGS, type ScopedProjectRef } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { AsyncResult } from "effect/reactivity";
