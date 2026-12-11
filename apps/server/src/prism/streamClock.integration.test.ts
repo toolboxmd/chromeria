@@ -376,6 +376,6 @@ it.effect.each([
               ],
         );
       }).pipe(Effect.provide(testLayer));
-    });
+    }).pipe(Effect.provide(NodeCrypto.layer));
   },
 );

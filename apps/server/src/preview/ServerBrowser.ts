@@ -1801,6 +1801,9 @@ const make = Effect.gen(function* () {
       if (!desktop) await presentAsChrome(cdp, contexts.identity);
       await authorize();
       if (!desktop) await recordCopies(cdp, authorize);
+      cdp.on("Runtime.bindingCalled", ({ name, executionContextId }) => {
+        if (name === TITLE_BINDING && createdTab) return titleChanged(createdTab, executionContextId);
+      });
       page.setDefaultTimeout(NAVIGATION_TIMEOUT_MS);
       page.setDefaultNavigationTimeout(NAVIGATION_TIMEOUT_MS);
       const control = new SessionControl(snapshot.automationOwner ?? null, () => {
@@ -3792,11 +3795,15 @@ const make = Effect.gen(function* () {
           .catch(constVoid);
       };
       await authorize();
-      show("move");
-      await sleepUntil(Date.now() + AGENT_CURSOR_MOVE_MS);
+      // A recording dispatches only once its cursor glide lands, so the video and the page agree.
+      // The glide starts when the encoder page runs the call, so the wait starts after it has.
+      // A closing or stalled encoder never answers, so that wait is capped at one glide.
+      const glideMs = encoder ? ServerBrowserPage.RECORDING_CURSOR_GLIDE_MS : AGENT_CURSOR_MOVE_MS;
+      await Promise.race([show("move"), sleepUntil(Date.now() + glideMs)]);
+      await sleepUntil(Date.now() + glideMs);
       if (phase !== "click") return;
       await authorize();
-      show("click");
+      void show("click");
       await sleepUntil(Date.now() + AGENT_CURSOR_CLICK_LEAD_MS);
     };
 

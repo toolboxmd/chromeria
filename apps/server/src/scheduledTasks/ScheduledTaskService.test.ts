@@ -1429,6 +1429,7 @@ it.effect("a task paused while the scheduler checks for a queued run does not st
             namedProjectsRoot: "/projects",
             isScratchProject: () => Effect.succeed(false),
           }),
+          Layer.mock(BareLaunch.BareLaunch)({}),
           NodeCrypto.layer,
           Layer.succeed(Scheduler.Scheduler, {
             register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>

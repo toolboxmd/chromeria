@@ -279,5 +279,6 @@ it.live("agents can see and explicitly resume held messages through the mutation
         ),
       ),
     ),
+    Effect.provide(NodeCrypto.layer),
   ),
 );

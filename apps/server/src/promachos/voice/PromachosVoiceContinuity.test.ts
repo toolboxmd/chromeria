@@ -647,7 +647,7 @@ describe("Promachos voice cross-provider appContext continuity (#1224)", () => {
             forkHandoff.history?.messages.some((msg) => msg.text.includes(SPOKEN_FACT)) ?? false,
           );
         }).pipe(Effect.provide(layer));
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect(
@@ -957,7 +957,7 @@ describe("Promachos voice cross-provider appContext continuity (#1224)", () => {
           Layer.mergeAll(
             NodeServices.layer,
             NodeCrypto.layer,
-            IdAllocator.layer,
+            IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
             McpProviderSessions.layer,
             TestProviderHost.layer().pipe(
               Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),

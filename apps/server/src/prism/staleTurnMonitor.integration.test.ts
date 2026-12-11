@@ -591,7 +591,7 @@ it.effect(
         const liveReplay = Harness.layerWithRegistry(
           { name: "silence-delivery" },
           Registry.layerFromAdapters([liveAdapter]),
-          { databaseLayer: database, runContinuationWorker: true },
+          { databaseLayer: database },
         );
         const liveDependencies = Layer.mergeAll(
           liveReplay,

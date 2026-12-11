@@ -1614,7 +1614,7 @@ it.effect.each([false, true])(
           expect((yield* actual.threads.getThreadProjection(childId)).runs).toEqual(after.runs);
         }
       }),
-    ).pipe(Effect.provide(layerLoopbackServerTest)),
+    ).pipe(Effect.provide(Layer.merge(layerLoopbackServerTest, NodeCrypto.layer))),
 );
 
 it.effect.each([
@@ -1719,7 +1719,7 @@ it.effect.each([
         ).toEqual(expectedScope);
         expect((yield* actual.threads.getThreadProjection(childId)).runs).toHaveLength(2);
       }),
-    ).pipe(Effect.provide(layerLoopbackServerTest)),
+    ).pipe(Effect.provide(Layer.merge(layerLoopbackServerTest, NodeCrypto.layer))),
 );
 
 // Fork: a remote follow-up continues the thread there and records no new task here.
@@ -1803,7 +1803,7 @@ it.effect("a follow-up sent there after the parent's own run ended continues tha
       expect(tasksAfter.map((task) => task.id)).toEqual(tasksBefore.map((task) => task.id));
       yield* Deferred.succeed(thread.releaseRead, undefined);
     }),
-  ).pipe(Effect.provide(layerLoopbackServerTest)),
+  ).pipe(Effect.provide(Layer.merge(layerLoopbackServerTest, NodeCrypto.layer))),
 );
 
 /** Waits until the task here has the result its thread there ended with. */
@@ -2624,7 +2624,7 @@ it.effect.each(
         expect(fresh.isError).toBe(true);
         expect(yield* Ref.get(thread.launchIds)).toEqual([acceptedThreadId]);
       }),
-    ).pipe(Effect.provide(layerLoopbackServerTest)),
+    ).pipe(Effect.provide(Layer.merge(layerLoopbackServerTest, NodeCrypto.layer))),
 );
 
 type PeerResponseFault =
@@ -2981,7 +2981,7 @@ it.effect.each(["accepted", "refused"] as const)(
           }
         }).pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())));
       }),
-    ).pipe(Effect.provide(layerLoopbackServerTest)),
+    ).pipe(Effect.provide(Layer.merge(layerLoopbackServerTest, NodeCrypto.layer))),
 );
 
 it.effect.each([
@@ -3096,7 +3096,7 @@ it.effect.each([
         );
         expect(yield* Ref.get(thread.launchIds)).toEqual([acceptedThreadId]);
       }),
-    ).pipe(Effect.provide(layerLoopbackServerTest)),
+    ).pipe(Effect.provide(Layer.merge(layerLoopbackServerTest, NodeCrypto.layer))),
 );
 
 it.effect.each(
@@ -3236,7 +3236,7 @@ it.effect.each(
       expect(yield* after.projections.getOpenRemoteDelegatedTasks).toEqual([]);
       expect(yield* Ref.get(thread.launchIds)).toEqual([]);
     }),
-  ).pipe(Effect.provide(layerLoopbackServerTest)),
+  ).pipe(Effect.provide(Layer.merge(layerLoopbackServerTest, NodeCrypto.layer))),
 );
 
 /** A committed source intent, before any launch marker or network request. */

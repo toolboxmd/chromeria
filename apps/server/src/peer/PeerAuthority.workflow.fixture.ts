@@ -878,6 +878,8 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         Layer.provide(nodeConfig),
         Layer.provide(Layer.merge(SecretResolver.layer.pipe(Layer.provide(settings)), settings)),
         Layer.provide(db),
+        // The server root provides HTTP; the kernel's text generation reaches it.
+        Layer.provide(FetchHttpClient.layer),
       );
       // Both kernels retain their full context; consumers require this shared native surface.
       const runtime: Context.Context<
