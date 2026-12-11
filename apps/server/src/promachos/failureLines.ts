@@ -117,7 +117,12 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(in
   const services = yield* Effect.context<
     ProjectionStore.ProjectionStoreV2 | EventSinkV2 | IdAllocator.IdAllocatorV2 | R
   >();
-  const pending = new Map<ThreadId, { readonly attempt: number; readonly dueAt: number }>();
+  // `viaSource`: queued only because a thread it inherits from changed, so its own forks were
+  // already queued with it.
+  const pending = new Map<
+    ThreadId,
+    { readonly attempt: number; readonly dueAt: number; readonly viaSource: boolean }
+  >();
   // Refreshes made before the follower has a cursor may miss writes before it; redo them then.
   const provisional = new Set<ThreadId>();
   const wake = yield* Queue.unbounded<void>();
@@ -125,12 +130,13 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(in
   let savedCursor: number | null = null;
 
   // A fresh event never brings a thread's retry forward past its backoff.
-  const markDirty = Effect.fnUntraced(function* (threadId: ThreadId) {
+  const markDirty = Effect.fnUntraced(function* (threadId: ThreadId, viaSource = false) {
     const now = yield* Clock.currentTimeMillis;
     const existing = pending.get(threadId);
     pending.set(threadId, {
       attempt: existing?.attempt ?? 0,
       dueAt: Math.max(existing?.dueAt ?? now, now),
+      viaSource: viaSource && (existing?.viaSource ?? true),
     });
     yield* Queue.offer(wake, undefined);
   });
@@ -169,15 +175,16 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(in
       if (entry.dueAt > now) continue;
       pending.delete(threadId);
       const hadCursor = cursor !== null;
-      // The thread and every fork inheriting its rows, which reads them live from it.
+      // The thread, then every fork inheriting its rows, which reads them live from it.
       const exit = yield* Effect.exit(
-        Effect.andThen(refreshPromachosFailureLines(threadId), input.forksOf(threadId)).pipe(
-          Effect.provide(services),
-        ),
+        Effect.andThen(
+          refreshPromachosFailureLines(threadId),
+          entry.viaSource ? Effect.succeed([]) : input.forksOf(threadId),
+        ).pipe(Effect.provide(services)),
       );
       if (Exit.isSuccess(exit)) {
         if (!hadCursor) provisional.add(threadId);
-        for (const fork of exit.value) yield* markDirty(fork);
+        for (const fork of exit.value) yield* markDirty(fork, true);
         if (input.refreshed !== undefined) yield* Queue.offer(input.refreshed, threadId);
         continue;
       }
@@ -187,6 +194,7 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(in
       });
       const again = pending.get(threadId);
       pending.set(threadId, {
+        viaSource: entry.viaSource && (again?.viaSource ?? true),
         attempt: entry.attempt + 1,
         dueAt: Math.max(
           again?.dueAt ?? 0,
@@ -254,25 +262,27 @@ export const storeInputs = Effect.gen(function* () {
       `;
     }),
     latestSequence: eventSink.latestSequence(),
-    // Forks share their source's lineage root, which is indexed; walk the forks from there.
+    // Every fork inheriting the thread's rows, along the indexed fork-source link (see
+    // forkFailureLinesSchema.ts). Deleted forks in between still pass rows on, so the walk goes
+    // through them; only live forks are refreshed.
     forksOf: Effect.fnUntraced(function* (threadId: ThreadId) {
-      const rows = yield* sql<{
-        readonly thread_id: ThreadId;
-        readonly source_thread_id: ThreadId | null;
-      }>`
-        SELECT family.thread_id,
-          CASE
-            WHEN json_extract(family.payload_json, '$.forkedFrom.type') = 'run'
-              AND json_extract(family.payload_json, '$.lineage.sideChat') IS NOT 1
-            THEN json_extract(family.payload_json, '$.forkedFrom.threadId')
-          END AS source_thread_id
-        FROM orchestration_v2_projection_threads AS source
-        JOIN orchestration_v2_projection_threads AS family
-          ON CASE WHEN json_valid(family.payload_json) THEN json_extract(family.payload_json, '$.lineage.rootThreadId') END
-            = CASE WHEN json_valid(source.payload_json) THEN json_extract(source.payload_json, '$.lineage.rootThreadId') END
-        WHERE source.thread_id = ${threadId} AND family.deleted_at IS NULL
+      const rows = yield* sql<{ readonly thread_id: ThreadId }>`
+        WITH RECURSIVE descendants(thread_id, deleted_at) AS (
+          SELECT thread_id, deleted_at FROM orchestration_v2_projection_threads
+          WHERE CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.forkedFrom.threadId') END = ${threadId}
+            AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
+            AND json_extract(payload_json, '$.lineage.sideChat') IS NOT 1
+          UNION
+          SELECT fork.thread_id, fork.deleted_at
+          FROM descendants
+          JOIN orchestration_v2_projection_threads AS fork
+            ON CASE WHEN json_valid(fork.payload_json) THEN json_extract(fork.payload_json, '$.forkedFrom.threadId') END = descendants.thread_id
+          WHERE json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
+            AND json_extract(fork.payload_json, '$.lineage.sideChat') IS NOT 1
+        )
+        SELECT thread_id FROM descendants WHERE deleted_at IS NULL
       `;
-      return rows.flatMap((row) => (row.source_thread_id === threadId ? [row.thread_id] : []));
+      return rows.map((row) => row.thread_id);
     }),
     computed: (threadId: ThreadId) =>
       sql<{ readonly known: number }>`

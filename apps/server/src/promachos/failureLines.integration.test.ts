@@ -372,119 +372,142 @@ const follow = (
   });
 
 it.effect.each([
-  { when: "before the follower starts", duringStartup: false },
-  { when: "while the follower takes its cursor", duringStartup: true },
-])("a fork made $when follows a remote task that fails into its source", ({ duringStartup }) =>
-  Effect.gen(function* () {
-    const { homeThread, write } = yield* history;
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const parent = ThreadId.make("remote-parent");
-    yield* homeThread(parent);
-    const runId = RunId.make("remote-parent-run-1");
-    const run = {
-      id: runId,
-      threadId: parent,
-      ordinal: 1,
-      providerInstanceId: instanceId,
-      modelSelection,
-      providerThreadId: null,
-      userMessageId: MessageId.make("remote-parent-message"),
-      rootNodeId: NodeId.make("remote-parent-node"),
-      activeAttemptId: null,
-      status: "running",
-      requestedAt: at(1),
-      startedAt: at(1),
-      completedAt: null,
-      checkpointId: null,
-      contextHandoffId: null,
-    };
-    yield* write(parent, [
-      {
-        type: "node.updated",
-        runId,
-        nodeId: run.rootNodeId,
-        payload: {
-          id: run.rootNodeId,
-          threadId: parent,
+  { when: "before the follower starts", duringStartup: false, throughDeleted: false },
+  { when: "while the follower takes its cursor", duringStartup: true, throughDeleted: false },
+  { when: "from a fork since deleted", duringStartup: false, throughDeleted: true },
+])(
+  "a fork made $when follows a remote task that fails into its source",
+  ({ duringStartup, throughDeleted }) =>
+    Effect.gen(function* () {
+      const { homeThread, write, turn } = yield* history;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parent = ThreadId.make("remote-parent");
+      yield* homeThread(parent);
+      const runId = RunId.make("remote-parent-run-1");
+      const run = {
+        id: runId,
+        threadId: parent,
+        ordinal: 1,
+        providerInstanceId: instanceId,
+        modelSelection,
+        providerThreadId: null,
+        userMessageId: MessageId.make("remote-parent-message"),
+        rootNodeId: NodeId.make("remote-parent-node"),
+        activeAttemptId: null,
+        status: "running",
+        requestedAt: at(1),
+        startedAt: at(1),
+        completedAt: null,
+        checkpointId: null,
+        contextHandoffId: null,
+      };
+      yield* write(parent, [
+        {
+          type: "node.updated",
           runId,
-          parentNodeId: null,
-          rootNodeId: run.rootNodeId,
-          kind: "root_turn",
-          status: "running",
-          countsForRun: true,
-          providerThreadId: null,
-          providerTurnId: null,
-          nativeItemRef: null,
-          runtimeRequestId: null,
-          checkpointScopeId: null,
-          startedAt: at(1),
-          completedAt: null,
+          nodeId: run.rootNodeId,
+          payload: {
+            id: run.rootNodeId,
+            threadId: parent,
+            runId,
+            parentNodeId: null,
+            rootNodeId: run.rootNodeId,
+            kind: "root_turn",
+            status: "running",
+            countsForRun: true,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: null,
+            checkpointScopeId: null,
+            startedAt: at(1),
+            completedAt: null,
+          },
         },
-      },
-      { type: "run.updated", runId, nodeId: run.rootNodeId, payload: run },
-    ]);
-    yield* orchestrator.dispatch({
-      type: "delegated_task.remote.request",
-      commandId: CommandId.make("remote-request"),
-      parentThreadId: parent,
-      parentRunId: runId,
-      parentNodeId: run.rootNodeId,
-      task: "Run the suite on the box",
-      driver,
-      modelSelection,
-      remoteChild: {
-        environmentId: EnvironmentId.make("environment:box"),
-        threadId: ThreadId.make("thread:on-the-box"),
-        label: "Box",
-      },
-    });
-    yield* write(parent, [
-      {
-        type: "run.updated",
-        runId,
-        nodeId: run.rootNodeId,
-        payload: { ...run, status: "completed", completedAt: at(2) },
-      },
-    ]);
-    const fork = ThreadId.make("remote-parent-fork");
-    const makeFork = orchestrator.dispatch({
-      type: "thread.fork",
-      commandId: CommandId.make("remote-parent-fork"),
-      sourceThreadId: parent,
-      targetThreadId: fork,
-      sourcePoint: { type: "run", runId },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    if (!duringStartup) yield* makeFork;
-    const eventSink = yield* EventSinkV2;
-    const forked = yield* Deferred.make<void>();
-    // During startup the fork lands just before the follower reads its starting sequence.
-    const { current } = yield* follow({
-      latestSequence: duringStartup
-        ? makeFork.pipe(
-            Effect.orDie,
-            Effect.andThen(eventSink.latestSequence()),
-            Effect.tap(() => Deferred.succeed(forked, undefined)),
-          )
-        : eventSink.latestSequence(),
-    });
-    if (duringStartup) yield* Deferred.await(forked);
-    const taskId = (yield* orchestrator.getThreadProjection(parent)).subagents[0]!.id;
-    yield* orchestrator.dispatch({
-      type: "delegated_task.remote.complete",
-      commandId: CommandId.make("remote-complete"),
-      parentThreadId: parent,
-      taskId,
-      status: "failed",
-      result: "The suite failed",
-    });
-    yield* current(parent);
-    yield* current(fork);
-    const failed = [`task:${taskId}:`];
-    assert.isTrue((yield* lines(parent)).some((id) => id.startsWith(failed[0]!)));
-    assert.deepEqual(yield* lines(fork), yield* lines(parent));
-  }).pipe(Effect.scoped, Effect.provide(harness("promachos-remote-fork"))),
+        { type: "run.updated", runId, nodeId: run.rootNodeId, payload: run },
+      ]);
+      yield* orchestrator.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make("remote-request"),
+        parentThreadId: parent,
+        parentRunId: runId,
+        parentNodeId: run.rootNodeId,
+        task: "Run the suite on the box",
+        driver,
+        modelSelection,
+        remoteChild: {
+          environmentId: EnvironmentId.make("environment:box"),
+          threadId: ThreadId.make("thread:on-the-box"),
+          label: "Box",
+        },
+      });
+      yield* write(parent, [
+        {
+          type: "run.updated",
+          runId,
+          nodeId: run.rootNodeId,
+          payload: { ...run, status: "completed", completedAt: at(2) },
+        },
+      ]);
+      const fork = ThreadId.make("remote-parent-fork");
+      const makeFork = orchestrator.dispatch({
+        type: "thread.fork",
+        commandId: CommandId.make("remote-parent-fork"),
+        sourceThreadId: parent,
+        targetThreadId: fork,
+        sourcePoint: { type: "run", runId },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      if (!duringStartup) yield* makeFork;
+      const eventSink = yield* EventSinkV2;
+      const forked = yield* Deferred.make<void>();
+      // During startup the fork lands just before the follower reads its starting sequence.
+      const { current } = yield* follow({
+        latestSequence: duringStartup
+          ? makeFork.pipe(
+              Effect.orDie,
+              Effect.andThen(eventSink.latestSequence()),
+              Effect.tap(() => Deferred.succeed(forked, undefined)),
+            )
+          : eventSink.latestSequence(),
+      });
+      if (duringStartup) yield* Deferred.await(forked);
+      // A → B → C, then B is deleted: C still inherits A's rows through B.
+      let watched = fork;
+      if (throughDeleted) {
+        const forkRun = yield* turn(fork, 1, "fork-message", 3);
+        watched = ThreadId.make("remote-parent-fork-of-fork");
+        yield* orchestrator.dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("remote-parent-fork-of-fork"),
+          sourceThreadId: fork,
+          targetThreadId: watched,
+          sourcePoint: { type: "run", runId: forkRun },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.delete",
+          commandId: CommandId.make("delete-middle-fork"),
+          threadId: fork,
+        });
+      }
+      const taskId = (yield* orchestrator.getThreadProjection(parent)).subagents[0]!.id;
+      yield* orchestrator.dispatch({
+        type: "delegated_task.remote.complete",
+        commandId: CommandId.make("remote-complete"),
+        parentThreadId: parent,
+        taskId,
+        status: "failed",
+        result: "The suite failed",
+      });
+      yield* current(parent);
+      yield* current(watched);
+      const failed = [`task:${taskId}:`];
+      assert.isTrue((yield* lines(parent)).some((id) => id.startsWith(failed[0]!)));
+      assert.deepEqual(yield* lines(watched), yield* lines(parent));
+    }).pipe(Effect.scoped, Effect.provide(harness("promachos-remote-fork"))),
 );
 
 it.effect("a follower whose start or event stream fails restarts and misses nothing", () =>
