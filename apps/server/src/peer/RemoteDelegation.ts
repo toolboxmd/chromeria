@@ -108,7 +108,11 @@ export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
 const encodeSnapshot = Schema.encodeSync(Schema.fromJsonString(PeerTaskSnapshot));
 const snapshotWithoutTime = (snapshot: PeerTaskSnapshot) =>
-  encodeSnapshot({ ...snapshot, observedAt: "1970-01-01T00:00:00.000Z" });
+  encodeSnapshot({
+    ...snapshot,
+    observedAt: "1970-01-01T00:00:00.000Z",
+    requests: snapshot.requests.map(({ firstObservedAt: _firstObservedAt, ...request }) => request),
+  });
 
 /** `orchestrator_capabilities` there. Its toolkit imports this module, so it is described here. */
 const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {

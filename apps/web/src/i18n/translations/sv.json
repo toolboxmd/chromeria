@@ -10765,6 +10765,7 @@
   "2809aeaf6482b9b8": "Ditt svar",
   "6713a9c1ace88f21": "Skickar svar…",
   "e72fde0355deef79": "Skicka svar",
+  "3b9861f981fcb45b": "Fjärrmiljön kan inte nås. Uppdatera när länken återställs för att besvara denna förfrågan.",
   "e620de12fa4bfcba": "Den här begäran har ändrats eller är inte tillgänglig. Uppdatera för att se dess aktuella status.",
   "148143323d397f09": "Avfärda fråga",
   "b9fac056b33f0839": "Uppdatera begäran",
@@ -10804,9 +10805,12 @@
     }
   ],
   "ff735b99247a40ab": "Fjärrmiljö",
+  "efdd188269ad8684": "aktuell",
+  "29d462dd59827c1e": "stöds inte",
+  "d69fcbde8846e8ae": "förlorad",
+  "aa8133601c117462": "onåbar",
   "617f2e0fc1088a60": "Delegerad fjärruppgift",
   "a361a3d135445c5f": ["via ", ["label"]],
-  "1a03a49aaef6fcfd": "inaktuell",
   "915c92ecde05b381": "Väntar",
   "37b2d58bf0d91e49": [
     [
@@ -10959,6 +10963,7 @@
   "ec4a8e73f4673cde": "Stäng meddelandet om grenbyte",
   "c186a804cc67f057": "Öppna godkännande",
   "f7a70ef48552c98f": "Öppna fråga",
+  "02ab797f815d566c": "Fjärruppgift onåbar",
   "e0a7f20a1ff37bea": "Fjärruppgiften behöver inmatning",
   "76dd64150d5cf903": "Delegerad uppgift",
   "160429f89d0ea1e3": "Öppna begäran",

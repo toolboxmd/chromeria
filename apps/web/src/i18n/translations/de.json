@@ -10920,6 +10920,7 @@
   "2809aeaf6482b9b8": "Deine Antwort",
   "6713a9c1ace88f21": "Antwort wird gesendet…",
   "e72fde0355deef79": "Antwort senden",
+  "3b9861f981fcb45b": "Die Remote-Umgebung ist nicht erreichbar. Aktualisiere, sobald die Verbindung wiederhergestellt ist, um diese Anfrage zu beantworten.",
   "e620de12fa4bfcba": "Diese Anfrage hat sich geändert oder ist nicht verfügbar. Aktualisiere, um ihren aktuellen Status zu prüfen.",
   "148143323d397f09": "Frage verwerfen",
   "b9fac056b33f0839": "Anfrage aktualisieren",
@@ -10959,9 +10960,12 @@
     }
   ],
   "ff735b99247a40ab": "Remote-Umgebung",
+  "efdd188269ad8684": "aktuell",
+  "29d462dd59827c1e": "nicht unterstützt",
+  "d69fcbde8846e8ae": "verloren",
+  "aa8133601c117462": "nicht erreichbar",
   "617f2e0fc1088a60": "Delegierte Remote-Aufgabe",
   "a361a3d135445c5f": ["über ", ["label"]],
-  "1a03a49aaef6fcfd": "veraltet",
   "915c92ecde05b381": "Ausstehend",
   "37b2d58bf0d91e49": [
     [
@@ -11114,6 +11118,7 @@
   "ec4a8e73f4673cde": "Hinweis zur Branch-Änderung schließen",
   "c186a804cc67f057": "Genehmigung öffnen",
   "f7a70ef48552c98f": "Frage öffnen",
+  "02ab797f815d566c": "Remote-Aufgabe nicht erreichbar",
   "e0a7f20a1ff37bea": "Remote-Aufgabe braucht Eingabe",
   "76dd64150d5cf903": "Delegierte Aufgabe",
   "160429f89d0ea1e3": "Anfrage öffnen",

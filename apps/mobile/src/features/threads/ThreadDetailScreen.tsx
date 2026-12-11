@@ -23,7 +23,11 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button as RetryStopButton } from "../../components/ui/Button";
 import { resourcesFromToolItem, type ToolResource } from "@t3tools/shared/toolOutput";
 import { ToolResourcesBar } from "./ToolResourcesBar";
-import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
+import {
+  resolveSubagentOpen,
+  selectPrimaryPendingRemoteTask,
+} from "@t3tools/client-runtime/state/remote-tasks";
+import { remoteTasks } from "../../state/remote-tasks";
 import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
@@ -680,7 +684,19 @@ function ThreadDetailBody(
     ? (preferences.value.toolCallVisibility ?? "showAll")
     : "showAll";
   const queuedCount = useThreadQueuedCount(props.selectedThreadDetailRef);
-  const pendingRemoteTask = usePendingRemoteTasks(props.selectedThreadDetailRef)[0];
+  const pendingRemoteTasks = usePendingRemoteTasks(props.selectedThreadDetailRef);
+  const pendingRemoteSelectionAtom = useMemo(
+    () =>
+      Atom.make((get) =>
+        selectPrimaryPendingRemoteTask(props.environmentId, pendingRemoteTasks, (key) =>
+          get(remoteTasks.reachability(key)),
+        ),
+      ),
+    [pendingRemoteTasks, props.environmentId],
+  );
+  const { task: pendingRemoteTask, unreachable: pendingRemoteUnreachable } = useAtomValue(
+    pendingRemoteSelectionAtom,
+  );
   const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
   const [viewingRemoteInput, setViewingRemoteInput] = useState(false);
   const turnSubagents = useThreadTurnSubagents(props.selectedThreadDetailRef);
@@ -1093,11 +1109,14 @@ function ThreadDetailBody(
       return null;
     }
     const remoteInput = pendingRemoteTask;
-    if (remoteInput && contentPresentationKind === "ready")
+    if (remoteInput && contentPresentationKind === "ready") {
+      const unreachable = pendingRemoteUnreachable;
       return {
         kind: "child-input",
-        label: gt`Remote task needs input`,
-        accessibilityLabel: gt`Open request from ${{ title: remoteInput.title ?? gt`remote task` }}`,
+        label: unreachable ? gt`Remote task unreachable` : gt`Remote task needs input`,
+        accessibilityLabel: unreachable
+          ? gt`Remote request from ${{ title: remoteInput.title ?? gt`remote task` }} is unreachable`
+          : gt`Open request from ${{ title: remoteInput.title ?? gt`remote task` }}`,
         onPress: () => {
           Keyboard.dismiss();
           const route = resolveSubagentOpen(
@@ -1118,6 +1137,7 @@ function ThreadDetailBody(
           }
         },
       };
+    }
     const childInput = childThreadInputs[0];
     if (childInput && contentPresentationKind === "ready") {
       return {

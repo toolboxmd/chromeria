@@ -166,6 +166,14 @@ it.live.each(["question", "approval"] as const)(
             snapshot: partial.snapshot,
           },
         });
+        const firstObservedAfterPartial = (yield* a.threads.getThreadRecords(parent, [
+          "subagents",
+        ])).subagents
+          .find((entry) => entry.id === task.id)
+          ?.remoteChild?.snapshot?.requests.find(
+            (request) => request.requestId === requestId,
+          )?.firstObservedAt;
+        expect(firstObservedAfterPartial).toBeDefined();
         yield* a.orchestrator.recoverDelegatedTasks;
         expect(
           (yield* a.threads.getThreadRecords(parent, ["messages"])).messages.filter((message) =>
@@ -254,6 +262,14 @@ it.live.each(["question", "approval"] as const)(
         expect(messages[0]!.text).toContain(detail);
         expect(messages[0]!.text).toContain(option);
         expect(messages[0]!.notification?.source).not.toHaveProperty("childThreadId");
+        const persistedTask = (yield* a.threads.getThreadRecords(parent, [
+          "subagents",
+        ])).subagents.find((entry) => entry.id === task.id);
+        expect(
+          persistedTask?.remoteChild?.snapshot?.requests.find(
+            (request) => request.requestId === requestId,
+          )?.firstObservedAt,
+        ).toBe(firstObservedAfterPartial);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );

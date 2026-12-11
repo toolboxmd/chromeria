@@ -2357,7 +2357,8 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/issues/384",
     "https://github.com/toolboxmd/chromeria/issues/487",
     "https://github.com/toolboxmd/chromeria/issues/773",
-    "https://github.com/toolboxmd/chromeria/issues/1068"
+    "https://github.com/toolboxmd/chromeria/issues/1068",
+    "https://github.com/toolboxmd/chromeria/issues/1260"
   ],
   "prs": [
     "https://github.com/pingdotgg/t3code/pull/16653",
@@ -2461,7 +2462,8 @@ sources and reasons.
     "packages/shared/src/loadBalancing.test.ts",
     "apps/mobile/src/features/devices/threadDevicePreviews.test.ts",
     "packages/contracts/src/preview.test.ts",
-    "apps/web/src/previewMiniPlayerStore.test.ts"
+    "apps/web/src/previewMiniPlayerStore.test.ts",
+    "apps/server/src/relay/agentAwarenessMainOracle.59b2d2480e5.json"
   ],
   "upstreamFiles": [
     "apps/mobile/src/features/keyboard/CommandPalette.tsx",
@@ -2648,7 +2650,10 @@ sources and reasons.
     "apps/web/src/components/settings/LoadBalancingSettings.tsx",
     "apps/web/src/appInit.tsx",
     "docs/internals/05_remote.md",
-    "apps/server/src/assets/AssetAccess.test.ts"
+    "apps/server/src/assets/AssetAccess.test.ts",
+    "apps/server/src/relay/AgentAwarenessRelay.ts",
+    "infra/relay/src/agentActivity/agentActivityPayloads.ts",
+    "packages/client-runtime/src/state/threadDetail.test.ts"
   ],
   "sharedFiles": [
     "vite.config.ts",

@@ -10838,6 +10838,7 @@
   "2809aeaf6482b9b8": "Sua resposta",
   "6713a9c1ace88f21": "Enviando resposta…",
   "e72fde0355deef79": "Enviar resposta",
+  "3b9861f981fcb45b": "O ambiente remoto está inacessível. Atualize quando o link for restabelecido para responder a esta solicitação.",
   "e620de12fa4bfcba": "Esta solicitação mudou ou não está disponível. Atualize para verificar o estado atual.",
   "148143323d397f09": "Dispensar pergunta",
   "b9fac056b33f0839": "Atualizar solicitação",
@@ -10877,9 +10878,12 @@
     }
   ],
   "ff735b99247a40ab": "Ambiente remoto",
+  "efdd188269ad8684": "atual",
+  "29d462dd59827c1e": "não compatível",
+  "d69fcbde8846e8ae": "perdido",
+  "aa8133601c117462": "inacessível",
   "617f2e0fc1088a60": "Tarefa delegada remota",
   "a361a3d135445c5f": ["por meio de ", ["label"]],
-  "1a03a49aaef6fcfd": "desatualizado",
   "915c92ecde05b381": "Pendente",
   "37b2d58bf0d91e49": [
     [
@@ -11032,6 +11036,7 @@
   "ec4a8e73f4673cde": "Dispensar aviso de mudança de branch",
   "c186a804cc67f057": "Abrir aprovação",
   "f7a70ef48552c98f": "Abrir pergunta",
+  "02ab797f815d566c": "Tarefa remota inacessível",
   "e0a7f20a1ff37bea": "A tarefa remota precisa de uma resposta",
   "76dd64150d5cf903": "Tarefa delegada",
   "160429f89d0ea1e3": "Abrir solicitação",

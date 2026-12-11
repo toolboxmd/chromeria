@@ -1299,9 +1299,70 @@ const make = Effect.gen(function* () {
             }),
       ),
     );
-  const decodeLifecycle = Schema.decodeUnknownEffect(
-    Schema.fromJsonString(PeerTaskLifecycleResult),
-  );
+  const stripInboundSnapshotFirstObservedAt = (snapshot: unknown): unknown => {
+    if (typeof snapshot !== "object" || snapshot === null || !("requests" in snapshot)) {
+      return snapshot;
+    }
+    const requests = (snapshot as { readonly requests?: unknown }).requests;
+    if (!Array.isArray(requests)) return snapshot;
+    return {
+      ...snapshot,
+      requests: requests.map((request) => {
+        if (typeof request !== "object" || request === null || !("firstObservedAt" in request)) {
+          return request;
+        }
+        const { firstObservedAt: _ignored, ...rest } = request as Record<string, unknown>;
+        return rest;
+      }),
+    };
+  };
+  const stripInboundLifecycleFirstObservedAt = (raw: unknown): unknown => {
+    if (typeof raw !== "object" || raw === null) return raw;
+    const record = raw as Record<string, unknown>;
+    if (record.type === "snapshot" && "snapshot" in record) {
+      return { ...record, snapshot: stripInboundSnapshotFirstObservedAt(record.snapshot) };
+    }
+    if (
+      record.type === "observation" &&
+      typeof record.observation === "object" &&
+      record.observation !== null &&
+      "snapshot" in record.observation
+    ) {
+      return {
+        ...record,
+        observation: {
+          ...record.observation,
+          snapshot: stripInboundSnapshotFirstObservedAt(
+            (record.observation as { readonly snapshot?: unknown }).snapshot,
+          ),
+        },
+      };
+    }
+    if (
+      record.type === "view" &&
+      typeof record.view === "object" &&
+      record.view !== null &&
+      "snapshot" in record.view
+    ) {
+      return {
+        ...record,
+        view: {
+          ...record.view,
+          snapshot: stripInboundSnapshotFirstObservedAt(
+            (record.view as { readonly snapshot?: unknown }).snapshot,
+          ),
+        },
+      };
+    }
+    return raw;
+  };
+  const decodeLifecycleJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+  const decodeLifecycleResult = Schema.decodeUnknownEffect(PeerTaskLifecycleResult);
+  const decodeLifecycle = (raw: string) =>
+    decodeLifecycleJson(raw).pipe(
+      Effect.map(stripInboundLifecycleFirstObservedAt),
+      Effect.flatMap(decodeLifecycleResult),
+    );
   const taskLifecycle: NonNullable<PeerMcpClient["Service"]["taskLifecycle"]> = (
     environmentId,
     generation,

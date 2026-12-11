@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import {
   CommandId,
   EnvironmentId,
+  ForwardCompatibleOptional,
   ThreadId,
   RunId,
   EventId,
@@ -35,6 +36,62 @@ export const PeerTaskResult = Schema.Struct({
 });
 export type PeerTaskResult = typeof PeerTaskResult.Type;
 const PeerTaskStopExecutionState = Schema.Literals(["pending", "failed", "settled", "unknown"]);
+const STRICT_ISO_DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function daysInGregorianMonth(year: number, month: number): number {
+  if (month === 2) {
+    const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    return isLeap ? 29 : 28;
+  }
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+}
+
+export function isStrictIsoDateTime(value: unknown): value is IsoDateTime {
+  if (typeof value !== "string") return false;
+  const match = STRICT_ISO_DATETIME_RE.exec(value);
+  if (match === null) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (year < 1970 || year > 2100) return false;
+  if (month < 1 || month > 12) return false;
+  if (day < 1 || day > daysInGregorianMonth(year, month)) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  if (match[9] !== undefined) {
+    const offsetHours = Number(match[10]);
+    const offsetMinutes = Number(match[11]);
+    if (offsetHours > 23 || offsetMinutes > 59) return false;
+  }
+  const parsedMs = Date.parse(value);
+  return Number.isFinite(parsedMs) && parsedMs >= 0 && parsedMs <= Date.UTC(2100, 0, 1);
+}
+
+const StrictIsoDateTime = Schema.String.check(
+  Schema.makeFilter(isStrictIsoDateTime, {
+    identifier: "StrictIsoDateTime",
+    title: "StrictIsoDateTime",
+    description: "An ISO-8601 timestamp with explicit timezone between 1970 and 2100",
+  }),
+);
+
+export const PeerTaskSnapshotRequest = Schema.Struct({
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  requestId: RuntimeRequestId,
+  revision: NonNegativeInt,
+  kind: Schema.String,
+  responseType: Schema.String,
+  detail: Schema.optional(Schema.String.check(Schema.isMaxLength(4096))),
+  route: Schema.optional(
+    Schema.Array(Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId })),
+  ),
+  firstObservedAt: ForwardCompatibleOptional(StrictIsoDateTime),
+});
+export type PeerTaskSnapshotRequest = typeof PeerTaskSnapshotRequest.Type;
 export const PeerTaskSnapshot = Schema.Struct({
   sequence: NonNegativeInt,
   observedAt: IsoDateTime,
@@ -53,22 +110,41 @@ export const PeerTaskSnapshot = Schema.Struct({
   ),
   pendingQuestions: NonNegativeInt,
   requestCount: NonNegativeInt,
-  requests: Schema.Array(
-    Schema.Struct({
-      environmentId: EnvironmentId,
-      threadId: ThreadId,
-      requestId: RuntimeRequestId,
-      revision: NonNegativeInt,
-      kind: Schema.String,
-      responseType: Schema.String,
-      detail: Schema.optional(Schema.String.check(Schema.isMaxLength(4096))),
-      route: Schema.optional(
-        Schema.Array(Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId })),
-      ),
-    }),
-  ),
+  requests: Schema.Array(PeerTaskSnapshotRequest),
 });
 export type PeerTaskSnapshot = typeof PeerTaskSnapshot.Type;
+
+export function mergeRemoteSnapshotFirstObservedAt(
+  previous: PeerTaskSnapshot | undefined,
+  next: PeerTaskSnapshot,
+  observedAtByParent: IsoDateTime,
+): PeerTaskSnapshot {
+  if (next.requests.length === 0) return next;
+  const previousByKey = new Map<string, IsoDateTime>();
+  for (const request of previous?.requests ?? []) {
+    const existing = isStrictIsoDateTime(request.firstObservedAt)
+      ? request.firstObservedAt
+      : isStrictIsoDateTime(previous?.observedAt)
+        ? previous.observedAt
+        : undefined;
+    if (existing !== undefined) {
+      previousByKey.set(
+        `${request.environmentId}\u0000${request.threadId}\u0000${request.requestId}`,
+        existing,
+      );
+    }
+  }
+  const parentStamp = isStrictIsoDateTime(observedAtByParent) ? observedAtByParent : undefined;
+  return {
+    ...next,
+    requests: next.requests.map((request) => {
+      const key = `${request.environmentId}\u0000${request.threadId}\u0000${request.requestId}`;
+      const { firstObservedAt: _inboundIgnored, ...rest } = request;
+      const firstObservedAt = previousByKey.get(key) ?? parentStamp;
+      return firstObservedAt === undefined ? rest : { ...rest, firstObservedAt };
+    }),
+  };
+}
 export const PeerTaskObservation = Schema.Struct({
   cursor: NonNegativeInt,
   snapshot: PeerTaskSnapshot,

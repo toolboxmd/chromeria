@@ -14,6 +14,10 @@ import {
   type SideThreadOpenIntent,
 } from "@t3tools/client-runtime/side-thread";
 import {
+  isRemoteTaskUnreachable,
+  selectPendingRemoteTasks,
+} from "@t3tools/client-runtime/state/remote-tasks";
+import {
   compactBackgroundWorkLabels,
   presentPendingBackgroundWork,
   presentProviderGoal,
@@ -127,34 +131,23 @@ export function childInputNowItem(
 export function remoteInputTask(
   subagents: ReadonlyArray<OrchestrationV2Subagent> | undefined,
 ): OrchestrationV2Subagent | null {
-  return (
-    subagents?.find(
-      (task) =>
-        task.remoteChild?.availability === "current" &&
-        task.remoteChild.stop === undefined &&
-        task.completionDelivery?.state !== "disposed" &&
-        task.remoteChild.snapshot?.requests.some(
-          (request) =>
-            request.responseType === "live" &&
-            request.kind !== "auth_refresh" &&
-            request.kind !== "dynamic_tool_call",
-        ),
-    ) ?? null
-  );
+  return selectPendingRemoteTasks(subagents)[0] ?? null;
 }
 
 export function remoteInputBannerItem(input: {
   readonly task: OrchestrationV2Subagent | null;
   readonly parentAwaitingUser: boolean;
+  readonly unreachable?: boolean;
   readonly viewer: ReactNode;
   readonly onOpen: () => void;
 }): ComposerBannerStackItem | null {
   if (input.task === null || input.parentAwaitingUser) return null;
+  const unreachable = input.unreachable ?? isRemoteTaskUnreachable(input.task);
   return {
     id: `remote-input:${input.task.id}`,
-    variant: "info",
-    icon: <MessageCircleIcon />,
-    title: <T>Remote task needs input</T>,
+    variant: unreachable ? "warning" : "info",
+    icon: unreachable ? <TriangleAlertIcon /> : <MessageCircleIcon />,
+    title: unreachable ? <T>Remote task unreachable</T> : <T>Remote task needs input</T>,
     description: (
       <>
         {input.task.title ?? <T>Delegated task</T>}

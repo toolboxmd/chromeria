@@ -11780,6 +11780,7 @@
   "2809aeaf6482b9b8": "Your answer",
   "6713a9c1ace88f21": "Sending answer…",
   "e72fde0355deef79": "Send answer",
+  "3b9861f981fcb45b": "Środowisko zdalne jest nieosiągalne. Odśwież po przywróceniu połączenia, aby odpowiedzieć na to żądanie.",
   "e620de12fa4bfcba": "This request changed or is unavailable. Refresh to check its current state.",
   "148143323d397f09": "Dismiss question",
   "b9fac056b33f0839": "Refresh request",
@@ -11819,9 +11820,12 @@
     }
   ],
   "ff735b99247a40ab": "Remote environment",
+  "efdd188269ad8684": "aktualne",
+  "29d462dd59827c1e": "nieobsługiwane",
+  "d69fcbde8846e8ae": "utracone",
+  "aa8133601c117462": "nieosiągalne",
   "617f2e0fc1088a60": "Remote delegated task",
   "a361a3d135445c5f": ["via ", ["label"]],
-  "1a03a49aaef6fcfd": "stale",
   "915c92ecde05b381": "Oczekujące",
   "37b2d58bf0d91e49": [
     [
@@ -11974,6 +11978,7 @@
   "ec4a8e73f4673cde": "Zamknij powiadomienie o zmianie gałęzi",
   "c186a804cc67f057": "Otwórz zatwierdzenie",
   "f7a70ef48552c98f": "Otwórz pytanie",
+  "02ab797f815d566c": "Zadanie zdalne nieosiągalne",
   "e0a7f20a1ff37bea": "Remote task needs input",
   "76dd64150d5cf903": "Delegated task",
   "160429f89d0ea1e3": "Open request",

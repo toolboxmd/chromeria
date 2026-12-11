@@ -28,8 +28,13 @@ import { AVAILABLE_CONNECTION_STATE } from "../connection/model.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
   createRemoteTaskState,
+  hasPendingRemoteRequest,
   hasSourceRemoteTaskView,
+  isRemoteTaskUnreachable,
+  remoteTaskReachabilityKey,
   resolveSubagentOpen,
+  selectPendingRemoteTasks,
+  selectPrimaryPendingRemoteTask,
 } from "./remoteTasks.ts";
 
 const isPeerTaskSnapshot = Schema.is(PeerTaskSnapshot);
@@ -338,4 +343,118 @@ it("accepts the pre-request-route snapshot but rejects a missing required reques
   };
   expect(isPeerTaskSnapshot(snapshot)).toBe(true);
   expect(isPeerTaskSnapshot({ ...snapshot, requests: undefined })).toBe(false);
+});
+
+unitTest.each([
+  { availability: "current" as const, expectedPending: true, expectedUnreachable: false },
+  { availability: "stale" as const, expectedPending: true, expectedUnreachable: true },
+  { availability: "lost" as const, expectedPending: false, expectedUnreachable: false },
+  { availability: "unsupported" as const, expectedPending: false, expectedUnreachable: false },
+])(
+  "treats $availability remote pending requests consistently for pending and reachability state",
+  ({ availability, expectedPending, expectedUnreachable }) => {
+    const task = {
+      remoteChild: {
+        environmentId: destination,
+        threadId: ThreadId.make("child"),
+        label: "Remote",
+        availability,
+        snapshot: {
+          sequence: 1,
+          observedAt: "2026-10-17T00:00:00Z",
+          title: "Remote job",
+          workState: "working" as const,
+          pendingChildren: 0,
+          queuedRuns: 0,
+          recoveryWaiting: false,
+          incomplete: false,
+          executionSettled: false,
+          pendingQuestions: 0,
+          requestCount: 1,
+          requests: [
+            {
+              environmentId: destination,
+              threadId: ThreadId.make("child"),
+              requestId: RuntimeRequestId.make("req-1"),
+              revision: 1,
+              kind: "command",
+              responseType: "live",
+            },
+          ],
+        },
+      },
+    };
+    expect(hasPendingRemoteRequest(task)).toBe(expectedPending);
+    expect(isRemoteTaskUnreachable(task)).toBe(expectedUnreachable);
+    expect(
+      hasPendingRemoteRequest({
+        ...task,
+        completionDelivery: { state: "disposed", observedByRunId: null },
+      }),
+    ).toBe(false);
+    expect(
+      hasPendingRemoteRequest({
+        remoteChild: {
+          ...task.remoteChild,
+          stop: { requestId: "stop-1", state: "pending" },
+        },
+      }),
+    ).toBe(false);
+  },
+);
+
+unitTest("selectPendingRemoteTasks orders reachable tasks before stale siblings", () => {
+  const makeTask = (id: string, availability: "current" | "stale") =>
+    ({
+      id: NodeId.make(id),
+      remoteChild: {
+        environmentId: destination,
+        threadId: ThreadId.make(`child:${id}`),
+        label: "Remote",
+        availability,
+        snapshot: {
+          sequence: 1,
+          observedAt: "2026-10-17T00:00:00Z",
+          title: id,
+          workState: "working",
+          pendingChildren: 0,
+          queuedRuns: 0,
+          recoveryWaiting: false,
+          incomplete: false,
+          executionSettled: false,
+          pendingQuestions: 0,
+          requestCount: 1,
+          requests: [
+            {
+              environmentId: destination,
+              threadId: ThreadId.make(`child:${id}`),
+              requestId: RuntimeRequestId.make(`req:${id}`),
+              revision: 1,
+              kind: "command",
+              responseType: "live",
+            },
+          ],
+        },
+      },
+    }) as never;
+  const staleFirst = makeTask("stale-first", "stale");
+  const currentSecond = makeTask("current-second", "current");
+  expect(selectPendingRemoteTasks([staleFirst, currentSecond]).map((task) => task.id)).toEqual([
+    "current-second",
+    "stale-first",
+  ]);
+  const liveByKey = new Map([
+    [
+      remoteTaskReachabilityKey(source, currentSecond),
+      { availability: "current", reachable: false },
+    ],
+    [remoteTaskReachabilityKey(source, staleFirst), { availability: "stale", reachable: true }],
+  ]);
+  const selected = selectPrimaryPendingRemoteTask(
+    source,
+    [currentSecond, staleFirst],
+    (key) => liveByKey.get(key) ?? null,
+  );
+  expect(selected.task?.id).toBe("stale-first");
+  expect(selected.unreachable).toBe(false);
 });

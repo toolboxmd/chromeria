@@ -12897,6 +12897,158 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           },
         });
 
+        const remoteApprovalParentId = ThreadId.make(
+          "thread:awareness-catchup:remote-approval-parent",
+        );
+        const remoteStaleInputParentId = ThreadId.make(
+          "thread:awareness-catchup:remote-stale-input-parent",
+        );
+        const remoteSideChatId = ThreadId.make("thread:awareness-catchup:remote-side-chat");
+        const remoteLostParentId = ThreadId.make("thread:awareness-catchup:remote-lost-parent");
+        const addRemotePendingParent = (input: {
+          readonly threadId: ThreadId;
+          readonly taskId: string;
+          readonly availability: "current" | "stale" | "lost";
+          readonly kind: "command" | "user_input";
+          readonly requestId: string;
+          readonly sideChat?: true;
+        }) =>
+          Effect.gen(function* () {
+            yield* store.apply({
+              id: EventId.make(`event:awareness-catchup:thread:${input.threadId}`),
+              type: "thread.created",
+              threadId: input.threadId,
+              occurredAt: beforeCutoff,
+              payload: {
+                createdBy: "user",
+                creationSource: "web",
+                id: input.threadId,
+                projectId,
+                title: input.threadId,
+                providerInstanceId,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                activeProviderThreadId: null,
+                lineage:
+                  input.sideChat === true
+                    ? {
+                        parentThreadId: runningParentId,
+                        relationshipToParent: null,
+                        rootThreadId: runningParentId,
+                        sideChat: true,
+                      }
+                    : {
+                        parentThreadId: null,
+                        relationshipToParent: null,
+                        rootThreadId: input.threadId,
+                      },
+                forkedFrom: null,
+                createdAt: beforeCutoff,
+                updatedAt: beforeCutoff,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+            });
+            yield* createRun(input.threadId, "completed", beforeCutoff);
+            yield* store.apply({
+              id: EventId.make(`event:awareness-catchup:subagent:${input.taskId}`),
+              type: "subagent.updated",
+              threadId: input.threadId,
+              runId: RunId.make(`run:awareness-catchup:${input.threadId}`),
+              nodeId: NodeId.make(input.taskId),
+              driver,
+              providerInstanceId,
+              occurredAt: beforeCutoff,
+              payload: {
+                id: NodeId.make(input.taskId),
+                threadId: input.threadId,
+                runId: RunId.make(`run:awareness-catchup:${input.threadId}`),
+                parentNodeId: NodeId.make(`node:awareness-catchup:${input.taskId}`),
+                origin: "app_owned",
+                createdBy: "agent",
+                driver,
+                providerInstanceId,
+                providerThreadId: null,
+                childThreadId: null,
+                nativeTaskRef: null,
+                prompt: "Remote work",
+                title: "Remote child",
+                model: null,
+                completionWake: "always",
+                completionDelivery: { state: "delivered", observedByRunId: null },
+                status: "completed",
+                result: "Done",
+                startedAt: beforeCutoff,
+                completedAt: beforeCutoff,
+                updatedAt: beforeCutoff,
+                remoteChild: {
+                  environmentId: EnvironmentId.make("env:remote-catchup"),
+                  threadId: ThreadId.make(`remote:${input.taskId}`),
+                  label: "Remote host",
+                  availability: input.availability,
+                  snapshot: {
+                    sequence: 1,
+                    observedAt: DateTime.formatIso(beforeCutoff),
+                    title: "Remote child",
+                    workState: "result_available",
+                    pendingChildren: 0,
+                    queuedRuns: 0,
+                    recoveryWaiting: false,
+                    incomplete: false,
+                    executionSettled: false,
+                    pendingQuestions: input.kind === "user_input" ? 1 : 0,
+                    requestCount: 1,
+                    requests: [
+                      {
+                        environmentId: EnvironmentId.make("env:remote-catchup"),
+                        threadId: ThreadId.make(`remote:${input.taskId}`),
+                        requestId: RuntimeRequestId.make(input.requestId),
+                        revision: 1,
+                        kind: input.kind,
+                        responseType: "live",
+                      },
+                    ],
+                  },
+                },
+              },
+            });
+          });
+        yield* addRemotePendingParent({
+          threadId: remoteApprovalParentId,
+          taskId: "subagent:awareness-catchup:remote-current",
+          availability: "current",
+          kind: "command",
+          requestId: "req-current",
+        });
+        yield* addRemotePendingParent({
+          threadId: remoteStaleInputParentId,
+          taskId: "subagent:awareness-catchup:remote-stale",
+          availability: "stale",
+          kind: "user_input",
+          requestId: "req-stale",
+        });
+        yield* addRemotePendingParent({
+          threadId: remoteSideChatId,
+          taskId: "subagent:awareness-catchup:remote-side-chat",
+          availability: "current",
+          kind: "command",
+          requestId: "req-side-chat",
+          sideChat: true,
+        });
+        yield* addRemotePendingParent({
+          threadId: remoteLostParentId,
+          taskId: "subagent:awareness-catchup:remote-lost",
+          availability: "lost",
+          kind: "command",
+          requestId: "req-lost",
+        });
+
         const awarenessStatements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
         const filtered = yield* store
           .getAgentAwarenessSnapshot(undefined, {
@@ -12910,9 +13062,36 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           );
         const matched = filtered.threads.filter((thread) => thread.projectId === projectId);
         assert.deepEqual(
-          matched.map((thread) => thread.id),
-          [delegatedDeliveryParentId, recentCompletedId, runningParentId, liveChildId],
+          new Set(matched.map((thread) => thread.id)),
+          new Set([
+            delegatedDeliveryParentId,
+            recentCompletedId,
+            runningParentId,
+            liveChildId,
+            remoteApprovalParentId,
+            remoteStaleInputParentId,
+            remoteSideChatId,
+          ]),
         );
+        assert.equal(
+          matched.find((thread) => thread.id === remoteApprovalParentId)?.remotePendingRequest,
+          "approval",
+        );
+        assert.equal(
+          matched.find((thread) => thread.id === remoteApprovalParentId)?.remotePendingRequests?.[0]
+            ?.requestId,
+          "remote:env:remote-catchup:remote:subagent:awareness-catchup:remote-current:req-current",
+        );
+        assert.equal(
+          matched.find((thread) => thread.id === remoteStaleInputParentId)?.remotePendingRequest,
+          "user_input",
+        );
+        assert.equal(
+          matched.find((thread) => thread.id === remoteSideChatId)?.remotePendingRequest,
+          "approval",
+        );
+        const targetedLost = yield* store.getAgentAwarenessSnapshot(remoteLostParentId);
+        assert.equal(targetedLost.threads[0]?.remotePendingRequest, null);
         const delegatedParent = matched.find((thread) => thread.id === delegatedDeliveryParentId);
         assert.isNotEmpty(delegatedParent?.pendingBackgroundTasks ?? []);
 
@@ -12942,6 +13121,93 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             ),
           ),
           `Expected completedAfter seek keys in awareness catch-up query, got: ${plan.join(" | ")}`,
+        );
+        const [remoteCandidateQuery, remoteCandidateParams] = awarenessStatements.find(
+          ([statement]) =>
+            /SELECT\s+t\.thread_id\s+FROM orchestration_v2_projection_threads t\b/.test(
+              statement,
+            ) && statement.includes("orchestration_v2_projection_subagents task"),
+        )!;
+        assert.isFalse(
+          remoteCandidateQuery.includes("json_"),
+          `Expected remote candidate query to touch no JSON, got: ${remoteCandidateQuery}`,
+        );
+        const remotePlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${remoteCandidateQuery}`,
+          remoteCandidateParams,
+        )).map((row) => row.detail);
+        assert.isFalse(
+          remotePlan.some((detail) => detail === "SCAN task"),
+          `Expected correlated subagent index lookup without full SCAN task, got: ${remotePlan.join(" | ")}`,
+        );
+        assert.isTrue(
+          remotePlan.some((detail) =>
+            /^SEARCH task (?:EXISTS )?USING INDEX orchestration_v2_projection_subagents_\w+ \(thread_id=\?\)/.test(
+              detail,
+            ),
+          ),
+          `Expected subagents thread_id index seek in remote awareness catch-up query, got: ${remotePlan.join(" | ")}`,
+        );
+
+        const rootStatements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+        const rootChildren = yield* store
+          .getAgentAwarenessSnapshot(undefined, { rootThreadId: runningParentId })
+          .pipe(
+            Effect.provideService(Statement.CurrentTransformer, (statement) => {
+              rootStatements.push(statement.compile());
+              return Effect.succeed(statement);
+            }),
+          );
+        assert.deepEqual(
+          new Set(rootChildren.threads.map((thread) => thread.id)),
+          new Set([liveChildId, remoteSideChatId]),
+        );
+        const [rootCandidateQuery, rootCandidateParams] = rootStatements.find(
+          ([statement]) =>
+            /SELECT\s+t\.thread_id\s+FROM orchestration_v2_projection_threads t\b/.test(
+              statement,
+            ) && statement.includes("$.lineage.rootThreadId"),
+        )!;
+        assert.isFalse(
+          rootCandidateQuery.includes("json_each") ||
+            rootCandidateQuery.includes("pendingBackgroundTasks") ||
+            rootCandidateQuery.includes("pullRequests") ||
+            rootCandidateQuery.includes("remoteChild"),
+          `Expected per-parent candidate query to touch no row JSON, got: ${rootCandidateQuery}`,
+        );
+        const rootPlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${rootCandidateQuery}`,
+          rootCandidateParams,
+        )).map((row) => row.detail);
+        assert.isTrue(
+          rootPlan.some((detail) =>
+            detail.includes("USING INDEX orchestration_v2_projection_threads_root_thread_idx"),
+          ),
+          `Expected rootThreadId index seek in per-parent discovery query, got: ${rootPlan.join(" | ")}`,
+        );
+        assert.isFalse(
+          rootPlan.some((detail) => detail === "SCAN task"),
+          `Expected correlated subagent index lookup without full SCAN task in per-parent discovery query, got: ${rootPlan.join(" | ")}`,
+        );
+        assert.isTrue(
+          rootPlan.some((detail) =>
+            /^SEARCH task (?:EXISTS )?USING INDEX orchestration_v2_projection_subagents_\w+ \(thread_id=\?\)/.test(
+              detail,
+            ),
+          ),
+          `Expected subagents thread_id index seek in per-parent discovery query, got: ${rootPlan.join(" | ")}`,
+        );
+        assert.isTrue(
+          rootPlan.some((detail) =>
+            detail.includes("orchestration_v2_projection_turn_items_waiting_link_idx"),
+          ),
+          `Expected waiting_link partial index in per-parent discovery query, got: ${rootPlan.join(" | ")}`,
+        );
+        assert.isFalse(
+          rootPlan.some((detail) =>
+            detail.includes("orchestration_v2_projection_turn_items_thread_type_idx"),
+          ),
+          `Expected per-parent discovery query not to scan the full turn_items thread_type index, got: ${rootPlan.join(" | ")}`,
         );
       }),
   );

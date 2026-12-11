@@ -10816,6 +10816,7 @@
   "2809aeaf6482b9b8": "Tu respuesta",
   "6713a9c1ace88f21": "Enviando respuesta…",
   "e72fde0355deef79": "Enviar respuesta",
+  "3b9861f981fcb45b": "El entorno remoto no está disponible. Actualiza cuando se recupere la conexión para responder a esta solicitud.",
   "e620de12fa4bfcba": "Esta solicitud cambió o no está disponible. Actualiza para comprobar su estado actual.",
   "148143323d397f09": "Descartar pregunta",
   "b9fac056b33f0839": "Actualizar solicitud",
@@ -10855,9 +10856,12 @@
     }
   ],
   "ff735b99247a40ab": "Entorno remoto",
+  "efdd188269ad8684": "actual",
+  "29d462dd59827c1e": "no compatible",
+  "d69fcbde8846e8ae": "perdido",
+  "aa8133601c117462": "inaccesible",
   "617f2e0fc1088a60": "Tarea delegada remota",
   "a361a3d135445c5f": ["a través de ", ["label"]],
-  "1a03a49aaef6fcfd": "desactualizado",
   "915c92ecde05b381": "Pendiente",
   "37b2d58bf0d91e49": [
     [
@@ -11010,6 +11014,7 @@
   "ec4a8e73f4673cde": "Descartar el aviso de cambio de rama",
   "c186a804cc67f057": "Abrir aprobación",
   "f7a70ef48552c98f": "Abrir pregunta",
+  "02ab797f815d566c": "Tarea remota inaccesible",
   "e0a7f20a1ff37bea": "La tarea remota necesita una respuesta",
   "76dd64150d5cf903": "Tarea delegada",
   "160429f89d0ea1e3": "Abrir solicitud",

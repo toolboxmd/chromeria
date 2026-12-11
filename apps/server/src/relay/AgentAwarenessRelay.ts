@@ -1,6 +1,12 @@
-import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
+import {
+  rollsUpToParentAwareness,
+  type AgentAwarenessThread,
+  type LocalPendingWaitAwareness,
+} from "../orchestration-v2/ProjectionStore.ts";
 import {
   isListedThreadLineage,
+  isProviderNativeSubagentThread,
+  isStrictIsoDateTime,
   type EnvironmentId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2TurnItem,
@@ -16,6 +22,7 @@ import {
 } from "@t3tools/contracts/relay";
 import {
   type SubagentRequestAwareness,
+  isExpiredAgentActivityState,
   projectThreadAwarenessV2,
   subagentUserWait,
   turnItemCanChangeUserWait,
@@ -30,6 +37,7 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -185,6 +193,20 @@ function agentAwarenessPublishIdentity(
   );
 }
 
+function remoteAwarenessPublishIdentity(
+  state: RelayAgentActivityState,
+  remoteWait: SubagentRequestAwareness,
+): string {
+  const { updatedAt: _updatedAt, ...meaningfulState } = state;
+  // Disjoint from main's local publish identities ("null", "{...}", "[...]") so switching between
+  // remote waits or between an expired remote wait and a local wait always publishes once.
+  return `remote:${JSON.stringify([meaningfulState, remoteWait.requestId])}`;
+}
+
+function isRemotePublishIdentity(identity: string | undefined): boolean {
+  return identity !== undefined && identity.startsWith("remote:");
+}
+
 const CLEARED_PUBLISH_IDENTITY = agentAwarenessPublishIdentity(null);
 
 // A published tombstone stays recorded so repeats are skipped, but it is not live state.
@@ -298,8 +320,9 @@ const makePublishProof = Effect.fn("makePublishProof")(function* (input: {
   readonly threadId: ThreadId;
   readonly state: RelayAgentActivityState | null;
   readonly jti: string;
+  readonly now?: DateTime.Utc;
 }) {
-  const now = yield* DateTime.now;
+  const now = input.now ?? (yield* DateTime.now);
   const expiresAt = DateTime.add(now, { minutes: 5 });
   const payload = {
     iss: `t3-env:${input.environmentId}`,
@@ -330,6 +353,7 @@ function describeThreadShellForAwareness(
     activeRunId: shell.activeRunId ?? null,
     latestRunId: shell.latestRunId ?? null,
     pendingRuntimeRequestKind: shell.pendingRuntimeRequest?.kind ?? null,
+    remotePendingRequest: shell.remotePendingRequest ?? null,
     hasActionableProposedPlan: shell.hasActionableProposedPlan,
   };
 }
@@ -346,6 +370,141 @@ interface SubagentAlert {
 
 const waitingUser = (thread: AgentAwarenessThread | null) =>
   thread !== null && thread.archivedAt === null ? subagentUserWait(thread) : null;
+
+function localRuntimeWaitsOf(
+  thread: AgentAwarenessThread,
+): ReadonlyArray<LocalPendingWaitAwareness> {
+  if (thread.localPendingWaits !== undefined) {
+    return thread.localPendingWaits;
+  }
+  if (thread.pendingRuntimeRequest === null) {
+    return [];
+  }
+  return [
+    {
+      kind: thread.pendingRuntimeRequest.kind,
+      ...(thread.pendingRuntimeRequest.userOnly === true ? { userOnly: true } : {}),
+      durableCreatedAt: DateTime.formatIso(thread.pendingRuntimeRequest.createdAt),
+    },
+  ];
+}
+
+function durableLocalTimeIsLive(
+  rawTimestamp: string | null | undefined,
+  waitsForInput: boolean,
+  nowMs: number,
+): boolean {
+  if (!isStrictIsoDateTime(rawTimestamp)) return true;
+  const parsed = DateTime.make(rawTimestamp);
+  if (Option.isNone(parsed)) return true;
+  return !isExpiredWait({ updatedAt: parsed.value, waitsForInput }, nowMs);
+}
+
+function hasAnyLocalChildWait(thread: AgentAwarenessThread | null): boolean {
+  if (thread === null || thread.archivedAt !== null) return false;
+  if (waitingUser(thread) !== null) return true;
+  const subagent =
+    thread.lineage.relationshipToParent === "subagent" && !isProviderNativeSubagentThread(thread);
+  if (!subagent || thread.activityRunStatus == null) return false;
+  return localRuntimeWaitsOf(thread).some(
+    (wait) =>
+      wait.kind !== "auth_refresh" && (wait.kind !== "user_input" || wait.userOnly === true),
+  );
+}
+
+// Local state is live if ANY local wait on the parent (every pending runtime request, secret/link
+// card, and needsUserAction background task) is live by its own strict ISO durable creation time
+// (or undated / failing strict ISO validation). Never fall back to thread.updatedAt or item.updatedAt.
+function hasLiveParentLocalWait(thread: AgentAwarenessThread, nowMs: number): boolean {
+  for (const wait of localRuntimeWaitsOf(thread)) {
+    if (wait.kind === "auth_refresh") continue;
+    if (durableLocalTimeIsLive(wait.durableCreatedAt, wait.kind === "user_input", nowMs)) {
+      return true;
+    }
+  }
+  for (const task of thread.pendingBackgroundTasks ?? []) {
+    if (task.needsUserAction !== true) continue;
+    if (durableLocalTimeIsLive(task.needsUserActionAt, true, nowMs)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function durableLocalChildWaitIsLive(thread: AgentAwarenessThread, nowMs: number): boolean {
+  const subagent =
+    thread.lineage.relationshipToParent === "subagent" && !isProviderNativeSubagentThread(thread);
+  if (!subagent && thread.lineage.sideChat !== true) return false;
+  if (subagent && thread.activityRunStatus != null) {
+    for (const wait of localRuntimeWaitsOf(thread)) {
+      if (wait.kind === "auth_refresh") continue;
+      if (wait.kind === "user_input" && wait.userOnly !== true) continue;
+      if (durableLocalTimeIsLive(wait.durableCreatedAt, wait.kind === "user_input", nowMs)) {
+        return true;
+      }
+    }
+  }
+  for (const candidate of thread.pendingBackgroundTasks ?? []) {
+    if (candidate.needsUserAction !== true) continue;
+    if (durableLocalTimeIsLive(candidate.needsUserActionAt, true, nowMs)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isExpiredWait(
+  wait: Pick<SubagentRequestAwareness, "updatedAt" | "waitsForInput">,
+  nowMs: number,
+): boolean {
+  return isExpiredAgentActivityState(
+    {
+      phase: wait.waitsForInput === true ? "waiting_for_input" : "waiting_for_approval",
+      updatedAt: DateTime.formatIso(wait.updatedAt),
+    },
+    nowMs,
+  );
+}
+
+function liveRemotePendingRequests(
+  thread: AgentAwarenessThread | null,
+  nowMs: number,
+): ReadonlyArray<SubagentRequestAwareness> {
+  if (thread === null || thread.archivedAt !== null) return [];
+  return (thread.remotePendingRequests ?? []).filter((request) => !isExpiredWait(request, nowMs));
+}
+
+function remoteChildWaits(
+  thread: AgentAwarenessThread | null,
+  nowMs: number,
+): ReadonlyArray<SubagentRequestAwareness> {
+  if (thread === null || thread.archivedAt !== null) return [];
+  const isChild =
+    (thread.lineage.relationshipToParent === "subagent" &&
+      !isProviderNativeSubagentThread(thread)) ||
+    thread.lineage.sideChat === true;
+  if (!isChild) return [];
+  return liveRemotePendingRequests(thread, nowMs);
+}
+
+function selectPrimaryLiveRemoteWait(
+  waits: ReadonlyArray<SubagentRequestAwareness>,
+): SubagentRequestAwareness | null {
+  let primary: SubagentRequestAwareness | null = null;
+  for (const wait of waits) {
+    if (
+      primary === null ||
+      Number(wait.waitsForInput === true) < Number(primary.waitsForInput === true) ||
+      (Number(wait.waitsForInput === true) === Number(primary.waitsForInput === true) &&
+        (DateTime.isLessThan(wait.updatedAt, primary.updatedAt) ||
+          (DateTime.Equivalence(wait.updatedAt, primary.updatedAt) &&
+            wait.requestId.localeCompare(primary.requestId) < 0)))
+    ) {
+      primary = wait;
+    }
+  }
+  return primary;
+}
 
 function resolveAgentAwarenessRelayPublishSnapshot(input: {
   readonly environmentId: EnvironmentId;
@@ -375,10 +534,13 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
       reason: "project-not-found",
     };
   }
+  // Relay alerting layers timestamped remote waits separately on top of main's local projection;
+  // ignore shell-only remotePendingRequest so undated pre-upgrade rows stay in the thread shell
+  // without alerting under thread.updatedAt.
   const awarenessInput = {
     environmentId: input.environmentId,
     project: input.project.value,
-    thread: input.thread.value,
+    thread: { ...input.thread.value, remotePendingRequest: null },
   };
   const state = projectThreadAwarenessV2({
     ...awarenessInput,
@@ -420,22 +582,33 @@ function terminalWorkSinceStart(thread: AgentAwarenessThread, startedAt: number)
 export function resolveAgentAwarenessRelayActiveThreadIds(input: {
   readonly environmentId: EnvironmentId;
   readonly startedAt: number;
+  readonly nowMs?: number;
   readonly projects: ReadonlyArray<Pick<Project, "id" | "title">>;
   readonly threads: ReadonlyArray<AgentAwarenessThread>;
 }): ReadonlyArray<ThreadId> {
+  const nowMs = input.nowMs ?? input.startedAt;
   const projectById = new Map(input.projects.map((project) => [project.id, project]));
   return input.threads
     .filter((thread) => {
       // Publishing a waiting subagent republishes its top-level thread.
       if (subagentUserWait(thread) !== null) return true;
+      if (!isListedThreadLineage(thread.lineage) && remoteChildWaits(thread, nowMs).length > 0) {
+        return true;
+      }
       const project = projectById.get(thread.projectId);
       if (!project) {
         return false;
       }
+      if (
+        isListedThreadLineage(thread.lineage) &&
+        liveRemotePendingRequests(thread, nowMs).length > 0
+      ) {
+        return true;
+      }
       const state = projectThreadAwarenessV2({
         environmentId: input.environmentId,
         project,
-        thread,
+        thread: { ...thread, remotePendingRequest: null },
       });
       return (
         state !== null &&
@@ -472,6 +645,11 @@ export const make = Effect.gen(function* () {
   // its first alert time through parent renames, relinks and the parent's own requests.
   const childAlertByThread = new Map<ThreadId, SubagentAlert>();
   const subagentRequests = new Map<ThreadId, SubagentRequest>();
+  // Separate remote-wait layer discovery caches; never alters main's local shadow maps.
+  const remoteChildParents = new Map<ThreadId, ThreadId>();
+  const durableLocalChildParents = new Map<ThreadId, ThreadId>();
+  let allRemoteChildrenSeeded = false;
+  const seededRemoteRootThreadIds = new Set<ThreadId>();
 
   const readSecretString = (name: string) =>
     secrets
@@ -560,13 +738,19 @@ export const make = Effect.gen(function* () {
       Effect.forkIn(scope),
     );
   });
-  const resetPublishedConnection = Effect.gen(function* () {
+  const resetPublishedConnection = Effect.fnUntraced(function* (options?: {
+    readonly clearSeedCache?: boolean;
+  }) {
     publishedRelayConfig = undefined;
     cachedRelayClient = undefined;
     publishConfirmDeadlines.clear();
     heldCompletions.clear();
     heartbeatDueByWorkingThread.clear();
     publishedWaitByThread.clear();
+    if (options?.clearSeedCache === true) {
+      allRemoteChildrenSeeded = false;
+      seededRemoteRootThreadIds.clear();
+    }
     yield* Ref.set(publishedStateByThreadRef, new Map());
   });
 
@@ -574,7 +758,7 @@ export const make = Effect.gen(function* () {
     const publishAgentActivity = yield* readPublishAgentActivityEnabled;
     if (!publishAgentActivity) {
       yield* cancelPublishRetries;
-      yield* resetPublishedConnection;
+      yield* resetPublishedConnection({ clearSeedCache: true });
       yield* Effect.logDebug("agent activity publish skipped; publication disabled", {
         threadId,
       });
@@ -583,7 +767,7 @@ export const make = Effect.gen(function* () {
     const relayConfig = yield* readRelayConfig;
     if (!relayConfig) {
       yield* cancelPublishRetries;
-      yield* resetPublishedConnection;
+      yield* resetPublishedConnection({ clearSeedCache: true });
       yield* Effect.logDebug("agent activity publish skipped; relay link credentials unavailable", {
         threadId,
       });
@@ -601,7 +785,7 @@ export const make = Effect.gen(function* () {
       publishedRelayConfig.issuer !== relayConfig.issuer ||
       publishedRelayConfig.environmentCredential !== relayConfig.environmentCredential
     ) {
-      yield* resetPublishedConnection;
+      yield* resetPublishedConnection();
       publishedRelayConfig = relayConfig;
     }
     const environmentId = yield* serverEnvironment.getEnvironmentId;
@@ -610,18 +794,23 @@ export const make = Effect.gen(function* () {
       readonly projectId: string | null;
       readonly state: RelayAgentActivityState | null;
       readonly reason: string;
+      readonly now?: DateTime.Utc;
+      readonly proof?: string;
     }) {
       if (cachedRelayClient === undefined) {
         cachedRelayClient = yield* makeRelayClient(relayConfig);
       }
       const relayClient = cachedRelayClient;
-      const proof = yield* makePublishProof({
-        relayIssuer: relayConfig.issuer,
-        environmentId,
-        threadId,
-        state: input.state,
-        jti: yield* random.uuidV4(),
-      }).pipe(Effect.provideService(EnvironmentSigningKey, signingKey));
+      const proof =
+        input.proof ??
+        (yield* makePublishProof({
+          relayIssuer: relayConfig.issuer,
+          environmentId,
+          threadId,
+          state: input.state,
+          jti: yield* random.uuidV4(),
+          ...(input.now !== undefined ? { now: input.now } : {}),
+        }).pipe(Effect.provideService(EnvironmentSigningKey, signingKey)));
 
       yield* Effect.logInfo("publishing agent activity for thread", {
         environmentId,
@@ -653,181 +842,368 @@ export const make = Effect.gen(function* () {
       });
     });
 
-    // Read only this thread; full shell reads would make each activity event scale with all threads.
-    const threadShell = yield* readAwarenessThread(threadId);
-    yield* trackSubagentRequest(threadId, threadShell);
-    if (
-      threadShell !== null &&
-      !isListedThreadLineage(threadShell.lineage) &&
-      !hasLivePublishedState(yield* Ref.get(publishedStateByThreadRef), threadId)
-    ) {
-      // Subagents and side chats have no relay rows to clear; per-event tombstones would needlessly redeliver user aggregates.
-      return;
-    }
-    const thread =
-      threadShell === null || threadShell.archivedAt !== null
-        ? Option.none<AgentAwarenessThread>()
-        : Option.some(threadShell);
-    const project = Option.isSome(thread)
-      ? yield* projects.getById(thread.value.projectId)
-      : Option.none<Project>();
-    const snapshot = resolveAgentAwarenessRelayPublishSnapshot({
-      environmentId,
-      thread,
-      project,
-      pendingSubagentRequest: yield* currentSubagentRequestFor(threadId),
-    });
-    const publishIdentity = agentAwarenessPublishIdentity(snapshot.state, snapshot.subagentWait);
-    const publishedStateByThread = yield* Ref.get(publishedStateByThreadRef);
-    if (
-      (snapshot.state?.phase === "completed" || snapshot.state?.phase === "failed") &&
-      !hasLivePublishedState(publishedStateByThread, threadId)
-    ) {
-      if (Option.isNone(thread) || !terminalWorkSinceStart(thread.value, startedAt)) return;
-    }
-    const heartbeatDue =
-      heartbeatDueByWorkingThread.get(threadId) === true &&
-      isHeartbeatPhase(snapshot.state?.phase) &&
-      publishedStateByThread.get(threadId) === publishIdentity;
-    if (
-      publishedStateByThread.get(threadId) === publishIdentity &&
-      !heartbeatDue &&
-      // A held completion settled after an earlier clear still has to alert.
-      !(snapshot.state === null && heldCompletions.has(threadId))
-    ) {
-      // Clear moot deadlines so later transient nulls cannot skip their deferral window.
-      publishConfirmDeadlines.delete(threadId);
-      heldCompletions.delete(threadId);
-      yield* Effect.logDebug("agent activity publish skipped; projected state unchanged", {
-        environmentId,
-        threadId,
-        reason: snapshot.reason,
-      });
-      return;
+    if (cachedRelayClient === undefined) {
+      cachedRelayClient = yield* makeRelayClient(relayConfig);
     }
 
-    // Confirm tombstones over live state to avoid removing active cards.
-    // Confirm completion: a run can end moments before its continuation starts, and the relay
-    // alerts on every move into completed.
-    const requiresConfirmation = snapshot.state === null || snapshot.state?.phase === "completed";
-    if (requiresConfirmation) {
-      if (snapshot.state?.phase === "completed") heldCompletions.add(threadId);
-      const nowMs = (yield* DateTime.now).epochMilliseconds;
-      const deadline = publishConfirmDeadlines.get(threadId);
-      if (deadline === undefined) {
-        publishConfirmDeadlines.set(threadId, nowMs + 5_000);
-        yield* Effect.logInfo("agent activity publish deferred pending confirmation", {
+    let trackedChildInputs = false;
+    while (true) {
+      // Read only this thread; full shell reads would make each activity event scale with all threads.
+      const trackedRemoteChildParent = remoteChildParents.get(threadId);
+      const threadShell = yield* readAwarenessThread(threadId).pipe(
+        Effect.catchCauseIf(
+          (cause) => trackedRemoteChildParent !== undefined && !Cause.hasInterruptsOnly(cause),
+          (cause) => {
+            durableLocalChildParents.set(threadId, trackedRemoteChildParent!);
+            return Effect.logWarning(
+              "dropping unreadable tracked remote child wait and retaining local veto",
+              {
+                threadId,
+                topLevelThreadId: trackedRemoteChildParent,
+                cause: Cause.pretty(cause),
+              },
+            ).pipe(Effect.as(null));
+          },
+        ),
+      );
+      if (!trackedChildInputs) {
+        trackedChildInputs = true;
+        const ownerMemo = new Map<ThreadId, ThreadId | null>();
+        yield* trackSubagentRequest(threadId, threadShell, ownerMemo);
+        yield* trackRemoteChildWaits(threadId, threadShell, ownerMemo);
+        if (
+          ((trackedRemoteChildParent !== undefined && threadShell === null) ||
+            (threadShell !== null && !isListedThreadLineage(threadShell.lineage))) &&
+          !hasLivePublishedState(yield* Ref.get(publishedStateByThreadRef), threadId)
+        ) {
+          // Subagents and side chats have no relay rows to clear; per-event tombstones would needlessly redeliver user aggregates.
+          return;
+        }
+      }
+      const thread =
+        threadShell === null || threadShell.archivedAt !== null
+          ? Option.none<AgentAwarenessThread>()
+          : Option.some(threadShell);
+      const project = Option.isSome(thread)
+        ? yield* projects.getById(thread.value.projectId)
+        : Option.none<Project>();
+
+      // Layer 1: main's local relay projection, unmodified, computed from main's own shadow state.
+      const mainSnapshot = resolveAgentAwarenessRelayPublishSnapshot({
+        environmentId,
+        thread,
+        project,
+        pendingSubagentRequest: yield* currentSubagentRequestFor(threadId),
+      });
+      const mainPublishIdentity = agentAwarenessPublishIdentity(
+        mainSnapshot.state,
+        mainSnapshot.subagentWait,
+      );
+      const mainChildRequestId = mainSnapshot.subagentWait?.requestId;
+      const childAlert = childAlertByThread.get(threadId);
+      const publishedWait = publishedWaitByThread.get(threadId);
+      const mainProjectedState =
+        mainSnapshot.state !== null &&
+        mainChildRequestId !== undefined &&
+        childAlert?.requestId === mainChildRequestId
+          ? { ...mainSnapshot.state, updatedAt: childAlert.updatedAt }
+          : mainSnapshot.state !== null &&
+              publishedWait !== undefined &&
+              publishedWait.identity === waitIdentity(mainSnapshot.state, mainSnapshot.subagentWait)
+            ? { ...mainSnapshot.state, updatedAt: publishedWait.updatedAt }
+            : mainSnapshot.state;
+
+      const updateMainShadow = () => {
+        if (mainProjectedState !== null && mainChildRequestId !== undefined) {
+          childAlertByThread.set(threadId, {
+            requestId: mainChildRequestId,
+            updatedAt: mainProjectedState.updatedAt,
+          });
+        }
+        if (mainProjectedState !== null && isWaitingPhase(mainProjectedState.phase)) {
+          publishedWaitByThread.set(threadId, {
+            identity: waitIdentity(mainProjectedState, mainSnapshot.subagentWait),
+            updatedAt: mainProjectedState.updatedAt,
+          });
+        } else {
+          publishedWaitByThread.delete(threadId);
+        }
+      };
+
+      // Layer 2: read all inputs (family discovery, tracked local children, tracked remote
+      // children) unconditionally before sampling a single post-read "now", so an earlier clock
+      // sample can never skip child reads across a TTL boundary. Any unreadable local child row
+      // (in discovery or a targeted read) is a veto, never an absence.
+      let discoveryCause: Cause.Cause<
+        Effect.Error<ReturnType<typeof seedRemoteWaitingChildrenForRoot>>
+      > | null = null;
+      let discoveryUnreadable = false;
+      let trackedLocalChildren: ReadonlyArray<AgentAwarenessThread> = [];
+      let trackedRemoteChildren: ReadonlyArray<AgentAwarenessThread> = [];
+      let trackedLocalUnreadable = false;
+      let trackedRemoteUnreadable = false;
+      if (Option.isSome(thread) && Option.isSome(project)) {
+        const hasRemoteWaitCandidate =
+          (thread.value.remotePendingRequests?.length ?? 0) > 0 ||
+          hasTrackedRemoteChildFor(threadId);
+        if (
+          isListedThreadLineage(thread.value.lineage) &&
+          ((!allRemoteChildrenSeeded &&
+            !seededRemoteRootThreadIds.has(thread.value.lineage.rootThreadId)) ||
+            hasRemoteWaitCandidate)
+        ) {
+          const seedExit = yield* Effect.exit(
+            seedRemoteWaitingChildrenForRoot(thread.value, { force: hasRemoteWaitCandidate }),
+          );
+          if (Exit.isFailure(seedExit)) {
+            if (Cause.hasInterruptsOnly(seedExit.cause)) {
+              return yield* Effect.failCause(seedExit.cause);
+            }
+            discoveryCause = seedExit.cause;
+          } else {
+            discoveryUnreadable = seedExit.value;
+          }
+        }
+        const localRead = yield* readTrackedLocalChildrenFor(threadId);
+        trackedLocalChildren = localRead.children;
+        trackedLocalUnreadable = localRead.hasUnreadable;
+        const remoteRead = yield* readTrackedRemoteChildrenFor(threadId);
+        trackedRemoteChildren = remoteRead.children;
+        trackedRemoteUnreadable = remoteRead.hasUnreadable;
+      }
+
+      const publishedStateByThread = yield* Ref.get(publishedStateByThreadRef);
+      const evalNow = yield* DateTime.now;
+      const nowMs = evalNow.epochMilliseconds;
+
+      let remoteLayer: {
+        readonly state: RelayAgentActivityState;
+        readonly publishIdentity: string;
+      } | null = null;
+      if (Option.isSome(thread) && Option.isSome(project)) {
+        const parentLocalWaitIsLive = hasLiveParentLocalWait(thread.value, nowMs);
+        const hasUnreadableLocalChild =
+          discoveryUnreadable || trackedLocalUnreadable || trackedRemoteUnreadable;
+        if (!parentLocalWaitIsLive && !hasUnreadableLocalChild && discoveryCause !== null) {
+          return yield* Effect.failCause(discoveryCause);
+        }
+        const mainLocalStateIsLive =
+          parentLocalWaitIsLive ||
+          hasUnreadableLocalChild ||
+          trackedLocalChildren.some((child) => durableLocalChildWaitIsLive(child, nowMs));
+        if (!mainLocalStateIsLive) {
+          const primaryLiveRemote = selectPrimaryLiveRemoteFromThreads(
+            thread.value,
+            trackedRemoteChildren,
+            nowMs,
+          );
+          if (primaryLiveRemote !== null) {
+            const projected = projectThreadAwarenessV2({
+              environmentId,
+              project: project.value,
+              thread: {
+                ...thread.value,
+                remotePendingRequest: null,
+                pendingRuntimeRequest: null,
+                pendingBackgroundTasks: (thread.value.pendingBackgroundTasks ?? []).filter(
+                  (task) => task.needsUserAction !== true,
+                ),
+              },
+              pendingSubagentRequest: primaryLiveRemote,
+            });
+            const remoteState =
+              projected === null
+                ? null
+                : sanitizeRelayAgentActivityState({
+                    ...projected,
+                    updatedAt: DateTime.formatIso(primaryLiveRemote.updatedAt),
+                  });
+            if (remoteState !== null && !isExpiredAgentActivityState(remoteState, nowMs)) {
+              remoteLayer = {
+                state: remoteState,
+                publishIdentity: remoteAwarenessPublishIdentity(remoteState, primaryLiveRemote),
+              };
+            }
+          }
+        }
+      }
+
+      const remoteLayerActive = remoteLayer !== null;
+      const effectiveReason = mainSnapshot.reason;
+      const effectiveProjectId = mainSnapshot.projectId;
+      const effectiveProjectedState = remoteLayer !== null ? remoteLayer.state : mainProjectedState;
+      const effectivePublishIdentity =
+        remoteLayer !== null ? remoteLayer.publishIdentity : mainPublishIdentity;
+
+      if (
+        (effectiveProjectedState?.phase === "completed" ||
+          effectiveProjectedState?.phase === "failed") &&
+        !hasLivePublishedState(publishedStateByThread, threadId)
+      ) {
+        if (Option.isNone(thread) || !terminalWorkSinceStart(thread.value, startedAt)) return;
+      }
+      const heartbeatDue =
+        !remoteLayerActive &&
+        heartbeatDueByWorkingThread.get(threadId) === true &&
+        isHeartbeatPhase(effectiveProjectedState?.phase) &&
+        publishedStateByThread.get(threadId) === effectivePublishIdentity;
+      if (
+        publishedStateByThread.get(threadId) === effectivePublishIdentity &&
+        !heartbeatDue &&
+        // A held completion settled after an earlier clear still has to alert.
+        !(effectiveProjectedState === null && heldCompletions.has(threadId))
+      ) {
+        // Keep main's shadow state updated on every event even while the remote layer publishes.
+        if (remoteLayerActive) {
+          updateMainShadow();
+        }
+        // Clear moot deadlines so later transient nulls cannot skip their deferral window.
+        publishConfirmDeadlines.delete(threadId);
+        heldCompletions.delete(threadId);
+        yield* Effect.logDebug("agent activity publish skipped; projected state unchanged", {
           environmentId,
           threadId,
-          reason: snapshot.reason,
-          statePhase: snapshot.state?.phase ?? null,
+          reason: effectiveReason,
+        });
+        return;
+      }
+
+      // Confirm tombstones over live state to avoid removing active cards.
+      // Confirm completion: a run can end moments before its continuation starts, and the relay
+      // alerts on every move into completed.
+      const requiresConfirmation =
+        effectiveProjectedState === null || effectiveProjectedState.phase === "completed";
+      if (requiresConfirmation) {
+        if (effectiveProjectedState?.phase === "completed") heldCompletions.add(threadId);
+        const deadline = publishConfirmDeadlines.get(threadId);
+        if (deadline === undefined) {
+          publishConfirmDeadlines.set(threadId, nowMs + 5_000);
+          yield* Effect.logInfo("agent activity publish deferred pending confirmation", {
+            environmentId,
+            threadId,
+            reason: effectiveReason,
+            statePhase: effectiveProjectedState?.phase ?? null,
+            shell: describeThreadShellForAwareness(thread),
+          });
+          yield* schedulePublishConfirm(threadId);
+          return;
+        }
+        if (nowMs < deadline) {
+          return;
+        }
+        yield* Effect.logInfo("agent activity deferred publish confirmed", {
+          environmentId,
+          threadId,
+          reason: effectiveReason,
+          statePhase: effectiveProjectedState?.phase ?? null,
           shell: describeThreadShellForAwareness(thread),
         });
-        yield* schedulePublishConfirm(threadId);
-        return;
+        // Settled during the hold, not resumed: alert the current completion, then clear the card
+        // on a new window. Only settlement may hide it; queued or silent runs also project to null.
+        const unsettled =
+          effectiveProjectedState === null &&
+          heldCompletions.has(threadId) &&
+          Option.isSome(thread) &&
+          thread.value.settledOverride === "settled"
+            ? resolveAgentAwarenessRelayPublishSnapshot({
+                environmentId,
+                thread: Option.some({ ...thread.value, settledOverride: null }),
+                project,
+                pendingSubagentRequest: null,
+              })
+            : null;
+        if (unsettled?.state?.phase === "completed") {
+          const completion = unsettled.state;
+          yield* publishState({
+            projectId: unsettled.projectId,
+            state: completion,
+            reason: unsettled.reason,
+          }).pipe(withRelayClientTracing);
+          heldCompletions.delete(threadId);
+          publishedWaitByThread.delete(threadId);
+          publishConfirmDeadlines.set(threadId, nowMs + 5_000);
+          yield* Ref.update(publishedStateByThreadRef, (publishedStates) =>
+            new Map(publishedStates).set(threadId, agentAwarenessPublishIdentity(completion)),
+          );
+          yield* schedulePublishConfirm(threadId);
+          return;
+        }
+      } else {
+        publishConfirmDeadlines.delete(threadId);
+        heldCompletions.delete(threadId);
       }
-      if (nowMs < deadline) {
-        return;
+
+      if (effectiveReason === "thread-not-found") {
+        yield* Effect.logDebug("publishing agent activity tombstone; thread not found", {
+          environmentId,
+          threadId,
+        });
+      } else if (effectiveReason === "project-not-found") {
+        yield* Effect.logDebug("publishing agent activity tombstone; project not found", {
+          environmentId,
+          threadId,
+          projectId: effectiveProjectId,
+        });
       }
-      yield* Effect.logInfo("agent activity deferred publish confirmed", {
+
+      // A fresh time makes the relay push again, which renews the activity's stale date.
+      const state =
+        heartbeatDue && effectiveProjectedState !== null
+          ? { ...effectiveProjectedState, updatedAt: DateTime.formatIso(evalNow) }
+          : effectiveProjectedState;
+      const proof = yield* makePublishProof({
+        relayIssuer: relayConfig.issuer,
         environmentId,
         threadId,
-        reason: snapshot.reason,
-        statePhase: snapshot.state?.phase ?? null,
-        shell: describeThreadShellForAwareness(thread),
-      });
-      // Settled during the hold, not resumed: alert the current completion, then clear the card
-      // on a new window. Only settlement may hide it; queued or silent runs also project to null.
-      const unsettled =
-        snapshot.state === null &&
-        heldCompletions.has(threadId) &&
-        Option.isSome(thread) &&
-        thread.value.settledOverride === "settled"
-          ? resolveAgentAwarenessRelayPublishSnapshot({
-              environmentId,
-              thread: Option.some({ ...thread.value, settledOverride: null }),
-              project,
-              pendingSubagentRequest: null,
-            })
-          : null;
-      if (unsettled?.state?.phase === "completed") {
-        const completion = unsettled.state;
-        yield* publishState({
-          projectId: unsettled.projectId,
-          state: completion,
-          reason: unsettled.reason,
-        }).pipe(withRelayClientTracing);
-        heldCompletions.delete(threadId);
-        publishedWaitByThread.delete(threadId);
-        publishConfirmDeadlines.set(threadId, nowMs + 5_000);
-        yield* Ref.update(publishedStateByThreadRef, (publishedStates) =>
-          new Map(publishedStates).set(threadId, agentAwarenessPublishIdentity(completion)),
-        );
-        yield* schedulePublishConfirm(threadId);
-        return;
+        state,
+        jti: yield* random.uuidV4(),
+        now: evalNow,
+      }).pipe(Effect.provideService(EnvironmentSigningKey, signingKey));
+      if (remoteLayerActive && state !== null) {
+        // Recheck remote expiry after async signing, immediately before transport; if expired,
+        // re-evaluate from scratch with fresh reads and a new single "now" sample.
+        const postSignNow = yield* DateTime.now;
+        if (isExpiredAgentActivityState(state, postSignNow.epochMilliseconds)) {
+          continue;
+        }
       }
-    } else {
+      yield* publishState({
+        projectId: effectiveProjectId,
+        state,
+        reason: effectiveReason,
+        proof,
+      }).pipe(withRelayClientTracing);
       publishConfirmDeadlines.delete(threadId);
       heldCompletions.delete(threadId);
+      if (remoteLayerActive) {
+        heartbeatDueByWorkingThread.delete(threadId);
+        updateMainShadow();
+      } else {
+        if (state !== null && mainChildRequestId !== undefined) {
+          childAlertByThread.set(threadId, {
+            requestId: mainChildRequestId,
+            updatedAt: state.updatedAt,
+          });
+        }
+        if (isHeartbeatPhase(state?.phase)) {
+          heartbeatDueByWorkingThread.set(threadId, false);
+        } else {
+          heartbeatDueByWorkingThread.delete(threadId);
+        }
+        if (state !== null && isWaitingPhase(state.phase)) {
+          publishedWaitByThread.set(threadId, {
+            identity: waitIdentity(state, mainSnapshot.subagentWait),
+            updatedAt: state.updatedAt,
+          });
+        } else {
+          publishedWaitByThread.delete(threadId);
+        }
+      }
+      yield* Ref.update(publishedStateByThreadRef, (publishedStates) =>
+        new Map(publishedStates).set(threadId, effectivePublishIdentity),
+      );
+      return;
     }
-
-    if (snapshot.reason === "thread-not-found") {
-      yield* Effect.logDebug("publishing agent activity tombstone; thread not found", {
-        environmentId,
-        threadId,
-      });
-    } else if (snapshot.reason === "project-not-found") {
-      yield* Effect.logDebug("publishing agent activity tombstone; project not found", {
-        environmentId,
-        threadId,
-        projectId: snapshot.projectId,
-      });
-    }
-
-    const childRequestId = snapshot.subagentWait?.requestId;
-    const childAlert = childAlertByThread.get(threadId);
-    const publishedWait = publishedWaitByThread.get(threadId);
-    const projectedState =
-      snapshot.state !== null &&
-      childRequestId !== undefined &&
-      childAlert?.requestId === childRequestId
-        ? { ...snapshot.state, updatedAt: childAlert.updatedAt }
-        : snapshot.state !== null &&
-            publishedWait !== undefined &&
-            publishedWait.identity === waitIdentity(snapshot.state, snapshot.subagentWait)
-          ? { ...snapshot.state, updatedAt: publishedWait.updatedAt }
-          : snapshot.state;
-    // A fresh time makes the relay push again, which renews the activity's stale date.
-    const state =
-      heartbeatDue && projectedState !== null
-        ? { ...projectedState, updatedAt: DateTime.formatIso(yield* DateTime.now) }
-        : projectedState;
-    yield* publishState({
-      projectId: snapshot.projectId,
-      state,
-      reason: snapshot.reason,
-    }).pipe(withRelayClientTracing);
-    if (state !== null && childRequestId !== undefined) {
-      childAlertByThread.set(threadId, { requestId: childRequestId, updatedAt: state.updatedAt });
-    }
-    publishConfirmDeadlines.delete(threadId);
-    heldCompletions.delete(threadId);
-    if (isHeartbeatPhase(state?.phase)) {
-      heartbeatDueByWorkingThread.set(threadId, false);
-    } else {
-      heartbeatDueByWorkingThread.delete(threadId);
-    }
-    if (state !== null && isWaitingPhase(state.phase)) {
-      publishedWaitByThread.set(threadId, {
-        identity: waitIdentity(state, snapshot.subagentWait),
-        updatedAt: state.updatedAt,
-      });
-    } else {
-      publishedWaitByThread.delete(threadId);
-    }
-    yield* Ref.update(publishedStateByThreadRef, (publishedStates) =>
-      new Map(publishedStates).set(threadId, publishIdentity),
-    );
   });
 
   const readAwarenessThread = (threadId: ThreadId) =>
@@ -837,38 +1213,126 @@ export const make = Effect.gen(function* () {
 
   // The subagent helpers below are untraced: they run per event inside
   // publishThreadUnsafe, whose span already covers them.
-  const findTopLevelThreadId = Effect.fnUntraced(function* (child: AgentAwarenessThread) {
+  const findTopLevelThreadId = Effect.fnUntraced(function* (
+    child: AgentAwarenessThread,
+    knownById?: ReadonlyMap<ThreadId, AgentAwarenessThread>,
+  ) {
     const seen = new Set<ThreadId>([child.id]);
     let current: AgentAwarenessThread | null = child;
-    while (
-      current?.lineage.relationshipToParent === "subagent" ||
-      current?.lineage.sideChat === true
-    ) {
+    while (current !== null && rollsUpToParentAwareness(current.lineage)) {
       const parentId: ThreadId | null = current.lineage.parentThreadId;
       if (parentId === null || seen.has(parentId)) return null;
       seen.add(parentId);
-      current = yield* readAwarenessThread(parentId);
+      current = knownById?.get(parentId) ?? (yield* readAwarenessThread(parentId));
     }
     return current?.id ?? null;
+  });
+
+  const resolveChildOwnerThreadId = Effect.fnUntraced(function* (
+    child: AgentAwarenessThread,
+    knownById?: ReadonlyMap<ThreadId, AgentAwarenessThread>,
+    ownerMemo?: Map<ThreadId, ThreadId | null>,
+  ) {
+    if (ownerMemo?.has(child.id)) {
+      return ownerMemo.get(child.id) ?? null;
+    }
+    if (child.ownerThreadId !== undefined) {
+      const owner =
+        child.ownerThreadId !== null && child.ownerThreadId !== child.id
+          ? child.ownerThreadId
+          : null;
+      ownerMemo?.set(child.id, owner);
+      return owner;
+    }
+    const withOwner = yield* threads
+      .getAgentAwarenessSnapshot(child.id, { includeOwner: true })
+      .pipe(
+        Effect.map((snapshot) => snapshot.threads[0]?.ownerThreadId),
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          () => Effect.undefined,
+        ),
+      );
+    if (withOwner !== undefined) {
+      const owner = withOwner !== null && withOwner !== child.id ? withOwner : null;
+      ownerMemo?.set(child.id, owner);
+      return owner;
+    }
+    const owner = yield* findTopLevelThreadId(child, knownById).pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterruptsOnly(cause),
+        (cause) =>
+          Effect.logWarning("skipping waiting child whose parent chain could not be read", {
+            threadId: child.id,
+            parentThreadId: child.lineage.parentThreadId,
+            cause: Cause.pretty(cause),
+          }).pipe(Effect.as(null)),
+      ),
+    );
+    ownerMemo?.set(child.id, owner);
+    return owner;
   });
 
   const trackSubagentRequest = Effect.fnUntraced(function* (
     threadId: ThreadId,
     threadShell: AgentAwarenessThread | null,
+    ownerMemo?: Map<ThreadId, ThreadId | null>,
   ) {
     const requestId = waitingUser(threadShell)?.id;
     const previous = subagentRequests.get(threadId);
+    const hasDurableLocalWait = hasAnyLocalChildWait(threadShell);
+    const previousDurableParent = durableLocalChildParents.get(threadId);
     // An unchanged wait still republishes its parent: a relink catch-up reaches it only here.
     if (threadShell === null || requestId === undefined) {
-      if (previous === undefined) return;
-      subagentRequests.delete(threadId);
-      yield* enqueueTopLevelPublish(previous.topLevelThreadId);
+      if (hasDurableLocalWait && threadShell !== null) {
+        const topLevelThreadId = yield* resolveChildOwnerThreadId(
+          threadShell,
+          undefined,
+          ownerMemo,
+        );
+        if (topLevelThreadId !== null) {
+          durableLocalChildParents.set(threadId, topLevelThreadId);
+          if (previous !== undefined) {
+            subagentRequests.delete(threadId);
+          }
+          if (previousDurableParent !== undefined && previousDurableParent !== topLevelThreadId) {
+            yield* enqueueTopLevelPublish(previousDurableParent);
+          }
+          yield* enqueueTopLevelPublish(topLevelThreadId);
+          return;
+        }
+      }
+      durableLocalChildParents.delete(threadId);
+      if (previous !== undefined) {
+        subagentRequests.delete(threadId);
+        yield* enqueueTopLevelPublish(previous.topLevelThreadId);
+        return;
+      }
+      if (previousDurableParent !== undefined) {
+        yield* enqueueTopLevelPublish(previousDurableParent);
+      }
       return;
     }
     const topLevelThreadId =
-      previous?.topLevelThreadId ?? (yield* findTopLevelThreadId(threadShell));
+      previous?.topLevelThreadId ??
+      (yield* findTopLevelThreadId(threadShell).pipe(
+        Effect.tapCause((cause) => {
+          if (Cause.hasInterruptsOnly(cause) || !hasDurableLocalWait) {
+            return Effect.void;
+          }
+          return resolveChildOwnerThreadId(threadShell, undefined, ownerMemo).pipe(
+            Effect.flatMap((fallbackOwner) => {
+              if (fallbackOwner === null) return Effect.void;
+              durableLocalChildParents.set(threadId, fallbackOwner);
+              return enqueueTopLevelPublish(fallbackOwner);
+            }),
+          );
+        }),
+      ));
+    ownerMemo?.set(threadId, topLevelThreadId);
     if (topLevelThreadId === null) return;
     subagentRequests.set(threadId, { topLevelThreadId, requestId });
+    durableLocalChildParents.set(threadId, topLevelThreadId);
     yield* enqueueTopLevelPublish(topLevelThreadId);
   });
 
@@ -896,6 +1360,200 @@ export const make = Effect.gen(function* () {
       }
     }
     return pending;
+  });
+
+  const hasTrackedRemoteChildFor = (topLevelThreadId: ThreadId): boolean => {
+    for (const trackedTopLevelThreadId of remoteChildParents.values()) {
+      if (trackedTopLevelThreadId === topLevelThreadId) return true;
+    }
+    return false;
+  };
+
+  const recordRemoteWaitingChildren = Effect.fnUntraced(function* (
+    candidates: ReadonlyArray<AgentAwarenessThread>,
+    knownThreads: ReadonlyArray<AgentAwarenessThread> = candidates,
+  ) {
+    const knownById = new Map<ThreadId, AgentAwarenessThread>();
+    for (const thread of knownThreads) knownById.set(thread.id, thread);
+    for (const thread of candidates) knownById.set(thread.id, thread);
+    for (const candidate of candidates) {
+      if (!rollsUpToParentAwareness(candidate.lineage)) continue;
+      const hasRemoteWait =
+        candidate.archivedAt === null && (candidate.remotePendingRequests?.length ?? 0) > 0;
+      const hasLocalWait = hasAnyLocalChildWait(candidate);
+      if (!hasRemoteWait) {
+        remoteChildParents.delete(candidate.id);
+      }
+      if (!hasLocalWait) {
+        durableLocalChildParents.delete(candidate.id);
+      }
+      if (!hasRemoteWait && !hasLocalWait) continue;
+      const topLevelThreadId = yield* resolveChildOwnerThreadId(candidate, knownById);
+      if (topLevelThreadId === null) {
+        remoteChildParents.delete(candidate.id);
+        durableLocalChildParents.delete(candidate.id);
+        continue;
+      }
+      if (hasRemoteWait) {
+        remoteChildParents.set(candidate.id, topLevelThreadId);
+      }
+      if (hasLocalWait) {
+        durableLocalChildParents.set(candidate.id, topLevelThreadId);
+      }
+    }
+  });
+
+  // Layer 2 reads store-backed local child waits before deciding whether a remote wait may
+  // publish, without pre-seeding Layer 1's subagentRequests (so local-only catch-up matches main).
+  // Any failure to read or decode a local child is a veto, never an absence.
+  const readTrackedLocalChildrenFor = Effect.fnUntraced(function* (topLevelThreadId: ThreadId) {
+    const children: Array<AgentAwarenessThread> = [];
+    let hasUnreadable = false;
+    for (const [childId, trackedTopLevelThreadId] of durableLocalChildParents) {
+      if (trackedTopLevelThreadId !== topLevelThreadId) continue;
+      const childExit = yield* Effect.exit(readAwarenessThread(childId));
+      if (Exit.isFailure(childExit)) {
+        if (Cause.hasInterruptsOnly(childExit.cause)) {
+          return yield* Effect.failCause(childExit.cause);
+        }
+        hasUnreadable = true;
+        yield* Effect.logWarning("treating unreadable tracked local child as live local veto", {
+          topLevelThreadId,
+          childId,
+          cause: Cause.pretty(childExit.cause),
+        });
+        continue;
+      }
+      const child = childExit.value;
+      if (child === null || !hasAnyLocalChildWait(child)) {
+        durableLocalChildParents.delete(childId);
+        continue;
+      }
+      children.push(child);
+    }
+    return { children, hasUnreadable };
+  });
+
+  const readTrackedRemoteChildrenFor = Effect.fnUntraced(function* (topLevelThreadId: ThreadId) {
+    const children: Array<AgentAwarenessThread> = [];
+    let hasUnreadable = false;
+    for (const [childId, trackedTopLevelThreadId] of remoteChildParents) {
+      if (trackedTopLevelThreadId !== topLevelThreadId) continue;
+      const childExit = yield* Effect.exit(readAwarenessThread(childId));
+      if (Exit.isFailure(childExit)) {
+        if (Cause.hasInterruptsOnly(childExit.cause)) {
+          return yield* Effect.failCause(childExit.cause);
+        }
+        hasUnreadable = true;
+        remoteChildParents.delete(childId);
+        durableLocalChildParents.set(childId, topLevelThreadId);
+        yield* Effect.logWarning(
+          "dropping unreadable tracked remote child wait and retaining local veto",
+          {
+            topLevelThreadId,
+            childId,
+            cause: Cause.pretty(childExit.cause),
+          },
+        );
+        continue;
+      }
+      const child = childExit.value;
+      if (
+        child === null ||
+        child.archivedAt !== null ||
+        (child.remotePendingRequests?.length ?? 0) === 0
+      ) {
+        remoteChildParents.delete(childId);
+        continue;
+      }
+      children.push(child);
+    }
+    return { children, hasUnreadable };
+  });
+
+  const selectPrimaryLiveRemoteFromThreads = (
+    parentThread: AgentAwarenessThread,
+    remoteChildren: ReadonlyArray<AgentAwarenessThread>,
+    nowMs: number,
+  ): SubagentRequestAwareness | null => {
+    const byRequestId = new Map<string, SubagentRequestAwareness>();
+    const consider = (wait: SubagentRequestAwareness) => {
+      if (isExpiredWait(wait, nowMs)) return;
+      const existing = byRequestId.get(wait.requestId);
+      if (existing === undefined || DateTime.isGreaterThan(wait.updatedAt, existing.updatedAt)) {
+        byRequestId.set(wait.requestId, wait);
+      }
+    };
+    for (const request of liveRemotePendingRequests(parentThread, nowMs)) {
+      consider(request);
+    }
+    for (const child of remoteChildren) {
+      for (const wait of remoteChildWaits(child, nowMs)) {
+        consider(wait);
+      }
+    }
+    return selectPrimaryLiveRemoteWait([...byRequestId.values()]);
+  };
+
+  const seedRemoteWaitingChildrenForRoot = Effect.fnUntraced(function* (
+    parentThread: AgentAwarenessThread,
+    options?: { readonly force?: boolean },
+  ) {
+    const rootThreadId = parentThread.lineage.rootThreadId;
+    if (
+      options?.force !== true &&
+      (allRemoteChildrenSeeded || seededRemoteRootThreadIds.has(rootThreadId))
+    ) {
+      return false;
+    }
+    const activitySnapshot = yield* threads.getAgentAwarenessSnapshot(undefined, { rootThreadId });
+    yield* recordRemoteWaitingChildren(activitySnapshot.threads, [parentThread]);
+    const unreadableThreads = activitySnapshot.unreadableThreads ?? [];
+    let hasUnreadableForThisParent = false;
+    for (const unreadable of unreadableThreads) {
+      if (unreadable.ownerThreadId === null || unreadable.ownerThreadId === unreadable.threadId) {
+        durableLocalChildParents.delete(unreadable.threadId);
+        remoteChildParents.delete(unreadable.threadId);
+        continue;
+      }
+      if (unreadable.ownerThreadId === parentThread.id) {
+        hasUnreadableForThisParent = true;
+      }
+      durableLocalChildParents.set(unreadable.threadId, unreadable.ownerThreadId);
+      remoteChildParents.delete(unreadable.threadId);
+    }
+    seededRemoteRootThreadIds.add(rootThreadId);
+    return hasUnreadableForThisParent;
+  });
+
+  const trackRemoteChildWaits = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    threadShell: AgentAwarenessThread | null,
+    ownerMemo?: Map<ThreadId, ThreadId | null>,
+  ) {
+    const nowMs = (yield* DateTime.now).epochMilliseconds;
+    const waits = remoteChildWaits(threadShell, nowMs);
+    const previousTopLevelThreadId = remoteChildParents.get(threadId);
+    // An unchanged wait still republishes its parent: a relink catch-up reaches it only here.
+    if (threadShell === null || waits.length === 0) {
+      if (previousTopLevelThreadId === undefined) return;
+      remoteChildParents.delete(threadId);
+      yield* enqueueTopLevelPublish(previousTopLevelThreadId);
+      return;
+    }
+    const topLevelThreadId = yield* resolveChildOwnerThreadId(threadShell, undefined, ownerMemo);
+    if (topLevelThreadId === null) {
+      if (previousTopLevelThreadId !== undefined) {
+        remoteChildParents.delete(threadId);
+        yield* enqueueTopLevelPublish(previousTopLevelThreadId);
+      }
+      return;
+    }
+    remoteChildParents.set(threadId, topLevelThreadId);
+    if (previousTopLevelThreadId !== undefined && previousTopLevelThreadId !== topLevelThreadId) {
+      yield* enqueueTopLevelPublish(previousTopLevelThreadId);
+    }
+    yield* enqueueTopLevelPublish(topLevelThreadId);
   });
 
   const processThreadPublish = Effect.fnUntraced(function* (threadId: ThreadId) {
@@ -1004,9 +1662,12 @@ export const make = Effect.gen(function* () {
     const activitySnapshot = yield* threads.getAgentAwarenessSnapshot(undefined, {
       completedAfter: DateTime.formatIso(DateTime.makeUnsafe(startedAt)),
     });
+    yield* recordRemoteWaitingChildren(activitySnapshot.threads);
+    allRemoteChildrenSeeded = true;
     const activeThreadIds = resolveAgentAwarenessRelayActiveThreadIds({
       environmentId,
       startedAt,
+      nowMs: (yield* DateTime.now).epochMilliseconds,
       projects: projectSnapshot.projects,
       threads: activitySnapshot.threads,
     });
@@ -1102,12 +1763,19 @@ export const make = Effect.gen(function* () {
         Effect.forever(
           Effect.sleep(RELAY_AGENT_ACTIVITY_HEARTBEAT_INTERVAL_MS).pipe(
             Effect.andThen(
-              Effect.suspend(() => {
+              Effect.gen(function* () {
                 // Marked before any enqueue yields, so a thread that finishes meanwhile stays gone.
                 const threadIds = [...heartbeatDueByWorkingThread.keys()];
                 for (const threadId of threadIds) heartbeatDueByWorkingThread.set(threadId, true);
-                return Effect.forEach(
-                  [...threadIds, ...publishedWaitByThread.keys()],
+                const publishedStates = yield* Ref.get(publishedStateByThreadRef);
+                const activeRemoteThreads: Array<ThreadId> = [];
+                for (const [threadId, identity] of publishedStates) {
+                  if (isRemotePublishIdentity(identity)) {
+                    activeRemoteThreads.push(threadId);
+                  }
+                }
+                yield* Effect.forEach(
+                  new Set([...threadIds, ...publishedWaitByThread.keys(), ...activeRemoteThreads]),
                   enqueueThreadPublish,
                   {
                     discard: true,
