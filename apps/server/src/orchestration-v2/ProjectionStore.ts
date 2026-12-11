@@ -789,7 +789,11 @@ export interface ProjectionStoreV2Shape {
       readonly rootThreadId?: ThreadId;
     },
   ) => Effect.Effect<
-    { readonly threads: ReadonlyArray<AgentAwarenessThread> },
+    {
+      readonly threads: ReadonlyArray<AgentAwarenessThread>;
+      /** Present candidate child ids whose local rows failed to read or decode (veto, never absence). */
+      readonly unreadableThreadIds?: ReadonlyArray<ThreadId>;
+    },
     ProjectionStoreV2Error
   >;
   readonly getShellSnapshot: (
@@ -12568,13 +12572,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
         .pipe(
           Effect.flatMap(decodeAwarenessRowBundle),
+          Effect.map(
+            (threads) =>
+              ({ _tag: "ok" as const, threads }) as
+                | { readonly _tag: "ok"; readonly threads: ReadonlyArray<AgentAwarenessThread> }
+                | { readonly _tag: "unreadable"; readonly threadId: ThreadId },
+          ),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>
-              Effect.logWarning("skipping unreadable awareness thread", {
+              Effect.logWarning("reporting unreadable awareness thread", {
                 threadId: id,
                 cause: Cause.pretty(cause),
-              }).pipe(Effect.as([] as ReadonlyArray<AgentAwarenessThread>)),
+              }).pipe(
+                Effect.as({
+                  _tag: "unreadable" as const,
+                  threadId: id,
+                }),
+              ),
           ),
         );
 
@@ -12616,7 +12631,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 )
                 OR t.thread_id IN (
                   SELECT link_request.thread_id FROM orchestration_v2_projection_turn_items link_request
-                  WHERE link_request.type = 'link_request' AND link_request.status = 'waiting'
+                  WHERE link_request.type IN ('link_request', 'secret_request')
+                    AND link_request.status = 'waiting'
                 )
                 OR EXISTS (
                   SELECT 1
@@ -12626,12 +12642,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 OR ${hasOpenRemoteSubagentSql}
               )
           `;
-          const threads = (yield* Effect.forEach(candidates, (row) =>
+          const results = yield* Effect.forEach(candidates, (row) =>
             readSingleAwarenessThreadIsolated(ThreadId.make(row.thread_id)),
-          ))
-            .flat()
-            .filter(isRelevantRootChildAwareness);
-          return { threads };
+          );
+          const threads: Array<AgentAwarenessThread> = [];
+          const unreadableThreadIds: Array<ThreadId> = [];
+          for (const result of results) {
+            if (result._tag === "unreadable") {
+              unreadableThreadIds.push(result.threadId);
+            } else {
+              for (const thread of result.threads) {
+                if (isRelevantRootChildAwareness(thread)) {
+                  threads.push(thread);
+                }
+              }
+            }
+          }
+          return unreadableThreadIds.length > 0 ? { threads, unreadableThreadIds } : { threads };
         }
 
         if (threadId === undefined && options?.completedAfter !== undefined) {
@@ -12756,7 +12783,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             const decoded = yield* readSingleAwarenessThreadIsolated(
               ThreadId.make(candidate.thread_id),
             );
-            for (const thread of decoded) {
+            if (decoded._tag === "unreadable") continue;
+            for (const thread of decoded.threads) {
               if ((thread.remotePendingRequests?.length ?? 0) === 0) continue;
               if (
                 thread.lineage.relationshipToParent === "subagent" ||

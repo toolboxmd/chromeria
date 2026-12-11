@@ -2032,7 +2032,7 @@ it.effect(
 );
 
 it.effect(
-  "isolates a corrupt sibling subagent without double transitions and never publishes running when family discovery fails",
+  "treats a corrupt sibling subagent as a local veto matching main and never publishes running when family discovery fails",
   () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -2243,8 +2243,17 @@ it.effect(
       `;
 
       // 1. Restart with an early parent rename, then a side-chat title change: the corrupt
-      // sibling row is skipped, the side chat is discovered, and the parent publishes waiting
-      // once (never running -> waiting).
+      // sibling subagent is reported as present-and-unreadable by discovery (never dropped),
+      // which vetoes the remote layer so the parent publishes main's output (running@t2) once
+      // without double transitions or remote takeover.
+      const discovery = yield* store.getAgentAwarenessSnapshot(undefined, {
+        rootThreadId: THREAD_ID,
+      });
+      assert.deepEqual(
+        discovery.threads.map((thread) => thread.id),
+        [sideChatId],
+      );
+      assert.deepEqual(discovery.unreadableThreadIds, [corruptSubagentId]);
       const events1 = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
       const restarted = yield* makeTestRelay({
         getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
@@ -2334,9 +2343,9 @@ it.effect(
       );
       assert.deepEqual(
         parentPublications.map((publication) => publication.state?.phase),
-        ["waiting_for_approval"],
+        ["running"],
       );
-      assert.equal(parentPublications[0]?.state?.updatedAt, DateTime.formatIso(t1));
+      assert.equal(parentPublications[0]?.state?.updatedAt, DateTime.formatIso(t2));
 
       // 2. When family discovery itself cannot complete, leave the relay's state untouched
       // (never publish running as a fallback), while a parent with its own local wait still
@@ -12166,6 +12175,399 @@ describe("filters expired remote waits before selection so they never hide a liv
         } else {
           assert.deepEqual(phases, [remotePhase]);
         }
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each(
+    (["command", "secret_request", "link_request"] as const).flatMap((waitKind) =>
+      (
+        [
+          { label: "leap-second", rawTimestamp: "2026-09-02T23:59:60Z" },
+          { label: "padded-whitespace", rawTimestamp: " 2026-09-02T12:00:00Z " },
+          { label: "trailing-newline", rawTimestamp: "2026-09-02T12:00:00Z\n" },
+        ] as const
+      ).map(({ label, rawTimestamp }) => ({
+        caseLabel: `${waitKind} (${label})`,
+        waitKind,
+        rawTimestamp,
+      })),
+    ),
+  )(
+    "treats an unreadable local child row as a veto so real catch-up and parent rename match main ($caseLabel)",
+    ({ waitKind, rawTimestamp }) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const remoteLiveTime = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+        const catchUpTime = DateTime.makeUnsafe("2026-09-04T11:59:00.000Z");
+        const renameTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        yield* TestClock.setTime(DateTime.toEpochMillis(catchUpTime));
+
+        const parentRunId = RunId.make("run:r25:parent");
+        const childThreadId = ThreadId.make("thread:r25:child");
+        const childRunId = RunId.make("run:r25:child");
+        const remoteTaskId = NodeId.make("subagent:r25:remote");
+        const remoteEnvId = EnvironmentId.make("env:r25-remote");
+        const remoteThreadId = ThreadId.make("thread:r25-remote");
+
+        const parentPayload = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: THREAD_ID,
+          projectId: PROJECT_ID,
+          title: "Parent thread",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            rootThreadId: THREAD_ID,
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+          forkedFrom: null,
+          createdAt: sept2Time,
+          updatedAt: sept2Time,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        yield* store.apply({
+          id: EventId.make("event:r25:parent-created"),
+          type: "thread.created",
+          threadId: THREAD_ID,
+          occurredAt: sept2Time,
+          payload: parentPayload,
+        });
+        yield* store.apply({
+          id: EventId.make("event:r25:parent-run"),
+          type: "run.created",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: parentRunId,
+            threadId: THREAD_ID,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:r25:parent"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        // Valid live remote wait on the parent at 11:55Z.
+        yield* store.apply({
+          id: EventId.make("event:r25:remote-open"),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: remoteTaskId,
+          driver,
+          providerInstanceId,
+          occurredAt: remoteLiveTime,
+          payload: {
+            id: remoteTaskId,
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            parentNodeId: NodeId.make("node:r25:remote"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Direct live remote wait",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "running",
+            result: null,
+            startedAt: remoteLiveTime,
+            completedAt: null,
+            updatedAt: remoteLiveTime,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(remoteLiveTime),
+                title: "Remote worker",
+                workState: "working",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: 1,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: remoteEnvId,
+                    threadId: remoteThreadId,
+                    requestId: RuntimeRequestId.make("req:r25-remote"),
+                    revision: 1,
+                    kind: "user_input",
+                    responseType: "live",
+                    firstObservedAt: DateTime.formatIso(remoteLiveTime),
+                  },
+                ],
+              },
+            },
+          },
+        });
+
+        // Local subagent child with a selected pending wait whose raw timestamp main's decoder rejects.
+        yield* store.apply({
+          id: EventId.make("event:r25:child-created"),
+          type: "thread.created",
+          threadId: childThreadId,
+          occurredAt: sept2Time,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: childThreadId,
+            projectId: PROJECT_ID,
+            title: "Local child",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: THREAD_ID,
+              parentThreadId: THREAD_ID,
+              relationshipToParent: "subagent",
+            },
+            forkedFrom: null,
+            createdAt: sept2Time,
+            updatedAt: sept2Time,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:r25:child-run"),
+          type: "run.created",
+          threadId: childThreadId,
+          runId: childRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: childRunId,
+            threadId: childThreadId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:r25:child"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        if (waitKind === "command") {
+          const reqId = RuntimeRequestId.make("req:r25:child-cmd");
+          const reqNodeId = NodeId.make("node:r25:child-cmd");
+          yield* store.apply({
+            id: EventId.make("event:r25:child-cmd"),
+            type: "runtime-request.updated",
+            threadId: childThreadId,
+            runId: childRunId,
+            nodeId: reqNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: reqId,
+              nodeId: reqNodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "command",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: sept2Time,
+              resolvedAt: null,
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_runtime_requests
+            SET payload_json = json_set(payload_json, '$.createdAt', ${rawTimestamp})
+            WHERE runtime_request_id = ${reqId}
+          `;
+        } else if (waitKind === "secret_request") {
+          const itemId = TurnItemId.make("item:r25:child-secret");
+          const itemNodeId = NodeId.make("node:r25:child-secret");
+          yield* store.apply({
+            id: EventId.make("event:r25:child-secret"),
+            type: "turn-item.updated",
+            threadId: childThreadId,
+            runId: childRunId,
+            nodeId: itemNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: itemId,
+              threadId: childThreadId,
+              runId: childRunId,
+              nodeId: itemNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "waiting",
+              title: "API key",
+              startedAt: sept2Time,
+              completedAt: null,
+              updatedAt: sept2Time,
+              type: "secret_request",
+              label: "API key",
+              reason: "Need token",
+              secretStatus: "pending",
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_set(payload_json, '$.startedAt', ${rawTimestamp})
+            WHERE turn_item_id = ${itemId}
+          `;
+        } else {
+          const itemId = TurnItemId.make("item:r25:child-link");
+          const itemNodeId = NodeId.make("node:r25:child-link");
+          yield* store.apply({
+            id: EventId.make("event:r25:child-link"),
+            type: "turn-item.updated",
+            threadId: childThreadId,
+            runId: childRunId,
+            nodeId: itemNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: itemId,
+              threadId: childThreadId,
+              runId: childRunId,
+              nodeId: itemNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "waiting",
+              title: "Connect account",
+              startedAt: sept2Time,
+              completedAt: null,
+              updatedAt: sept2Time,
+              type: "link_request",
+              url: "https://example.com/auth",
+              label: "Connect account",
+              reason: "Sign in",
+              linkStatus: "pending",
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_set(payload_json, '$.startedAt', ${rawTimestamp})
+            WHERE turn_item_id = ${itemId}
+          `;
+        }
+
+        // Real catch-up + parent rename at 12:00Z must match main: [] on catch-up, then
+        // running@12:00Z on parent rename (never the remote wait at 11:55Z).
+        const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const pulls = yield* Queue.unbounded<void>();
+        const run = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromEffectRepeat(
+            Queue.offer(pulls, undefined).pipe(Effect.andThen(Queue.take(events))),
+          ),
+        });
+        yield* run.relay.start();
+        yield* Queue.take(pulls);
+        yield* TestClock.adjust("1 second");
+        yield* run.relay.drain;
+        assert.deepEqual(run.publications, []);
+
+        yield* TestClock.setTime(DateTime.toEpochMillis(renameTime));
+        const renameEvent: OrchestrationV2DomainEvent = {
+          id: EventId.make("event:r25:parent-rename"),
+          type: "thread.metadata-updated",
+          threadId: THREAD_ID,
+          occurredAt: renameTime,
+          payload: {
+            ...parentPayload,
+            title: "Renamed parent",
+            updatedAt: renameTime,
+          },
+        };
+        yield* store.apply(renameEvent);
+        yield* Queue.offer(events, renameEvent);
+        yield* Queue.take(pulls);
+        yield* run.relay.drain;
+
+        assert.deepEqual(
+          run.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+            threadTitle: p.state?.threadTitle,
+          })),
+          [
+            {
+              phase: "running",
+              updatedAt: DateTime.formatIso(renameTime),
+              threadTitle: "Renamed parent",
+            },
+          ],
+        );
+
+        // Discovery must report the child as present and unreadable, never drop it.
+        const discovery = yield* store.getAgentAwarenessSnapshot(undefined, {
+          rootThreadId: THREAD_ID,
+        });
+        assert.deepEqual(discovery.unreadableThreadIds, [childThreadId]);
       }).pipe(
         Effect.provide(
           ProjectionStore.layer.pipe(
