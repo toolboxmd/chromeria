@@ -24,6 +24,10 @@
       "types": "./src/pullRequestAnchor.ts",
       "import": "./src/pullRequestAnchor.ts"
     },
+    "./sessionRenewal": {
+      "types": "./src/sessionRenewal.ts",
+      "import": "./src/sessionRenewal.ts"
+    },
     "./changedFileKind": {
       "types": "./src/changedFileKind.ts",
       "import": "./src/changedFileKind.ts"
@@ -83,6 +87,10 @@
     "./mobileSourceMaps": {
       "types": "./src/mobileSourceMaps.ts",
       "import": "./src/mobileSourceMaps.ts"
+    },
+    "./loadBalancing": {
+      "types": "./src/loadBalancing.ts",
+      "import": "./src/loadBalancing.ts"
     },
     "./model": {
       "types": "./src/model.ts",
@@ -747,6 +755,26 @@
     "./turnFoldReplies": {
       "types": "./src/turnFoldReplies.ts",
       "import": "./src/turnFoldReplies.ts"
+    },
+    "./restartCut": {
+      "types": "./src/restartCut.ts",
+      "import": "./src/restartCut.ts"
+    },
+    "./forkToolInstructions": {
+      "types": "./src/forkToolInstructions.ts",
+      "import": "./src/forkToolInstructions.ts"
+    },
+    "./browserCookieMirror": {
+      "types": "./src/browserCookieMirror.ts",
+      "import": "./src/browserCookieMirror.ts"
+    },
+    "./browserLoginImport": {
+      "types": "./src/browserLoginImport.ts",
+      "import": "./src/browserLoginImport.ts"
+    },
+    "./noReply": {
+      "types": "./src/noReply.ts",
+      "import": "./src/noReply.ts"
     }
   },
   "scripts": {
