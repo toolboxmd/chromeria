@@ -6638,12 +6638,13 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* TestClock.adjust("1 second");
         yield* liveRun.relay.drain;
         const countAfterStartup = liveRun.publications.length;
+        // Before any remote wait exists, local-only startup matches main exactly (even if expired).
         assert.deepEqual(
-          liveRun.publications.map((p) => ({
-            phase: p.state?.phase,
-            updatedAt: p.state?.updatedAt,
-          })),
-          [{ phase: "running", updatedAt: DateTime.formatIso(sept2Time) }],
+          liveRun.publications.at(-1)?.state && {
+            phase: liveRun.publications.at(-1)!.state!.phase,
+            updatedAt: liveRun.publications.at(-1)!.state!.updatedAt,
+          },
+          { phase: "waiting_for_approval", updatedAt: DateTime.formatIso(sept2Time) },
         );
 
         // 1. Remote wait goes live on Sept 4 12:00Z (subagent.updated bumps parent.updatedAt).
@@ -7005,12 +7006,13 @@ describe("filters expired remote waits before selection so they never hide a liv
         yield* liveRun.relay.start();
         yield* TestClock.adjust("1 second");
         yield* liveRun.relay.drain;
+        // Before any remote wait exists, local-only startup matches main exactly (even if expired).
         assert.deepEqual(
-          liveRun.publications.map((p) => ({
-            phase: p.state?.phase,
-            updatedAt: p.state?.updatedAt,
-          })),
-          [{ phase: "running", updatedAt: DateTime.formatIso(sept2Time) }],
+          liveRun.publications.at(-1)?.state && {
+            phase: liveRun.publications.at(-1)!.state!.phase,
+            updatedAt: liveRun.publications.at(-1)!.state!.updatedAt,
+          },
+          { phase: "waiting_for_approval", updatedAt: DateTime.formatIso(sept2Time) },
         );
 
         // 1. Remote wait goes live on Sept 4 12:00Z (subagent.updated bumps parent.updatedAt).
@@ -7986,6 +7988,1765 @@ describe("filters expired remote waits before selection so they never hide a liv
               updatedAt: DateTime.formatIso(remoteLiveTime),
             },
           ],
+        );
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each([false, true] as const)(
+    "publishes main's waiting output for an expired parent user_input with a live local child approval across catch-up, rename, restart, and remote answer/expiry (withRemote=%s)",
+    (withRemote) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const remoteLiveTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const catchUpTime = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+        const renameTime = DateTime.makeUnsafe("2026-09-04T12:02:00.000Z");
+        const answerTime = DateTime.makeUnsafe("2026-09-04T12:03:00.000Z");
+        const localChildTime = DateTime.makeUnsafe("2026-09-04T12:15:00.000Z");
+        const remoteSecondTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const afterRemoteTtlTime = DateTime.makeUnsafe("2026-09-05T12:04:00.000Z");
+        const tag = withRemote ? "with-remote" : "no-remote";
+        const parentRunId = RunId.make(`run:expired-parent-live-child:${tag}:parent`);
+        const childThreadId = ThreadId.make(`thread:expired-parent-live-child:${tag}:child`);
+        const childRunId = RunId.make(`run:expired-parent-live-child:${tag}:child`);
+        const parentReqNodeId = NodeId.make(`node:expired-parent-live-child:${tag}:parent-req`);
+        const parentReqId = RuntimeRequestId.make(`req:expired-parent-live-child:${tag}:parent`);
+        const childReqNodeId = NodeId.make(`node:expired-parent-live-child:${tag}:child-req`);
+        const childReqId = RuntimeRequestId.make(`req:expired-parent-live-child:${tag}:child`);
+        const remoteTaskId = NodeId.make(`subagent:expired-parent-live-child:${tag}:remote`);
+        const remoteEnvId = EnvironmentId.make(`env:expired-parent-live-child:${tag}`);
+        const remoteThreadId = ThreadId.make(`thread:remote-expired-parent-live-child:${tag}`);
+        const initialChildTime = DateTime.makeUnsafe("2026-09-04T11:50:00.000Z");
+        yield* TestClock.setTime(DateTime.toEpochMillis(catchUpTime));
+
+        const parentThreadPayload = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: THREAD_ID,
+          projectId: PROJECT_ID,
+          title: "Parent thread",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+          forkedFrom: null,
+          createdAt: sept2Time,
+          updatedAt: sept2Time,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        yield* store.apply({
+          id: EventId.make(`event:expired-parent-live-child:${tag}:parent-create`),
+          type: "thread.created",
+          threadId: THREAD_ID,
+          occurredAt: sept2Time,
+          payload: parentThreadPayload,
+        });
+        yield* store.apply({
+          id: EventId.make(`event:expired-parent-live-child:${tag}:parent-run`),
+          type: "run.created",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: parentRunId,
+            threadId: THREAD_ID,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:expired-parent-live-child:${tag}:parent`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "waiting",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:expired-parent-live-child:${tag}:parent-req`),
+          type: "runtime-request.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: parentReqNodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: parentReqId,
+            nodeId: parentReqNodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "user_input",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: sept2Time,
+            resolvedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:expired-parent-live-child:${tag}:child-create`),
+          type: "thread.created",
+          threadId: childThreadId,
+          occurredAt: initialChildTime,
+          payload: {
+            createdBy: "agent",
+            creationSource: "web",
+            id: childThreadId,
+            projectId: PROJECT_ID,
+            title: "Live local child",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: THREAD_ID,
+              parentThreadId: THREAD_ID,
+              relationshipToParent: "subagent",
+            },
+            forkedFrom: null,
+            createdAt: initialChildTime,
+            updatedAt: initialChildTime,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:expired-parent-live-child:${tag}:child-run`),
+          type: "run.created",
+          threadId: childThreadId,
+          runId: childRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: initialChildTime,
+          payload: {
+            id: childRunId,
+            threadId: childThreadId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:expired-parent-live-child:${tag}:child`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "waiting",
+            requestedAt: initialChildTime,
+            startedAt: initialChildTime,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:expired-parent-live-child:${tag}:child-req`),
+          type: "runtime-request.updated",
+          threadId: childThreadId,
+          runId: childRunId,
+          nodeId: childReqNodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: initialChildTime,
+          payload: {
+            id: childReqId,
+            nodeId: childReqNodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: initialChildTime,
+            resolvedAt: null,
+          },
+        });
+
+        const baseRemoteOpenPayload = {
+          id: remoteTaskId,
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          parentNodeId: NodeId.make(`node:expired-parent-live-child:${tag}:remote`),
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Remote question",
+          title: "Remote worker",
+          model: null,
+          completionWake: "always" as const,
+          completionDelivery: { state: "delivered" as const, observedByRunId: null },
+          status: "running" as const,
+          result: null,
+          startedAt: remoteLiveTime,
+          completedAt: null,
+          updatedAt: remoteLiveTime,
+          remoteChild: {
+            environmentId: remoteEnvId,
+            threadId: remoteThreadId,
+            label: "Remote peer",
+            availability: "current" as const,
+            snapshot: {
+              sequence: 1,
+              observedAt: DateTime.formatIso(remoteLiveTime),
+              title: "Remote worker",
+              workState: "working" as const,
+              pendingChildren: 0,
+              queuedRuns: 0,
+              recoveryWaiting: false,
+              incomplete: false,
+              executionSettled: false,
+              pendingQuestions: 1,
+              requestCount: 1,
+              requests: [
+                {
+                  environmentId: remoteEnvId,
+                  threadId: remoteThreadId,
+                  requestId: RuntimeRequestId.make(`req:expired-parent-live-child:${tag}:remote`),
+                  revision: 1,
+                  kind: "user_input" as const,
+                  responseType: "live" as const,
+                  firstObservedAt: DateTime.formatIso(remoteLiveTime),
+                },
+              ],
+            },
+          },
+        };
+        if (withRemote) {
+          yield* store.apply({
+            id: EventId.make(`event:expired-parent-live-child:${tag}:remote-open`),
+            type: "subagent.updated",
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            nodeId: remoteTaskId,
+            driver,
+            providerInstanceId,
+            occurredAt: remoteLiveTime,
+            payload: baseRemoteOpenPayload,
+          });
+        }
+
+        // 1. Real 12:01Z catch-up publishes main's waiting_for_input (never running).
+        const expectedInitialTime = withRemote ? remoteLiveTime : sept2Time;
+        const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const liveRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromQueue(domainEvents),
+        });
+        yield* liveRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* liveRun.relay.drain;
+        assert.deepEqual(
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            threadTitle: p.state?.threadTitle,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [
+            {
+              phase: "waiting_for_input",
+              threadTitle: "Parent thread",
+              updatedAt: DateTime.formatIso(expectedInitialTime),
+            },
+          ],
+        );
+
+        // 2. 12:02Z parent rename publishes main's waiting_for_input with the rename time.
+        yield* TestClock.setTime(DateTime.toEpochMillis(renameTime));
+        yield* liveRun.relay.drain;
+        const renameEvent: OrchestrationV2DomainEvent = {
+          id: EventId.make(`event:expired-parent-live-child:${tag}:parent-rename`),
+          type: "thread.metadata-updated",
+          threadId: THREAD_ID,
+          occurredAt: renameTime,
+          payload: {
+            ...parentThreadPayload,
+            title: "Renamed parent",
+            updatedAt: renameTime,
+          },
+        };
+        yield* store.apply(renameEvent);
+        yield* Queue.offer(domainEvents, renameEvent);
+        yield* Effect.yieldNow;
+        yield* liveRun.relay.drain;
+        assert.deepEqual(
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            threadTitle: p.state?.threadTitle,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [
+            {
+              phase: "waiting_for_input",
+              threadTitle: "Parent thread",
+              updatedAt: DateTime.formatIso(expectedInitialTime),
+            },
+            {
+              phase: "waiting_for_input",
+              threadTitle: "Renamed parent",
+              updatedAt: DateTime.formatIso(renameTime),
+            },
+          ],
+        );
+
+        // 3. Restart matches main's waiting_for_input (never running).
+        const restartAfterRename = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartAfterRename.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartAfterRename.relay.drain;
+        assert.deepEqual(
+          restartAfterRename.publications.map((p) => ({
+            phase: p.state?.phase,
+            threadTitle: p.state?.threadTitle,
+            updatedAt: p.state?.updatedAt,
+          })),
+          [
+            {
+              phase: "waiting_for_input",
+              threadTitle: "Renamed parent",
+              updatedAt: DateTime.formatIso(renameTime),
+            },
+          ],
+        );
+
+        if (withRemote) {
+          // 4. Remote question is answered at 12:03Z while the local child approval is still live:
+          // main's local state stays live, so no fallback to running happens (live or after restart).
+          yield* TestClock.setTime(DateTime.toEpochMillis(answerTime));
+          yield* liveRun.relay.drain;
+          const answerEvent: OrchestrationV2DomainEvent = {
+            id: EventId.make(`event:expired-parent-live-child:${tag}:remote-answer`),
+            type: "subagent.updated",
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            nodeId: remoteTaskId,
+            driver,
+            providerInstanceId,
+            occurredAt: answerTime,
+            payload: {
+              ...baseRemoteOpenPayload,
+              updatedAt: answerTime,
+              remoteChild: {
+                ...baseRemoteOpenPayload.remoteChild,
+                snapshot: {
+                  ...baseRemoteOpenPayload.remoteChild.snapshot,
+                  sequence: 2,
+                  observedAt: DateTime.formatIso(answerTime),
+                  pendingQuestions: 0,
+                  requestCount: 0,
+                  requests: [],
+                },
+              },
+            },
+          };
+          yield* store.apply(answerEvent);
+          yield* Queue.offer(domainEvents, answerEvent);
+          yield* Effect.yieldNow;
+          yield* liveRun.relay.drain;
+          assert.isTrue(liveRun.publications.every((p) => p.state?.phase === "waiting_for_input"));
+
+          const restartAfterAnswer = yield* makeTestRelay({
+            getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          });
+          yield* restartAfterAnswer.relay.start();
+          yield* TestClock.adjust("1 second");
+          yield* restartAfterAnswer.relay.drain;
+          assert.deepEqual(
+            restartAfterAnswer.publications.map((p) => p.state?.phase),
+            ["waiting_for_input"],
+          );
+
+          // 5. A second remote question observed at 12:00Z later expires past 24h while a newer
+          // local child approval (12:15Z) is still live at Sept 5 12:04Z: main's local state stays
+          // live across heartbeat expiry and restart.
+          const childReq2Event: OrchestrationV2DomainEvent = {
+            id: EventId.make(`event:expired-parent-live-child:${tag}:child-req-2`),
+            type: "runtime-request.updated",
+            threadId: childThreadId,
+            runId: childRunId,
+            nodeId: childReqNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: localChildTime,
+            payload: {
+              id: RuntimeRequestId.make(`req:expired-parent-live-child:${tag}:child-2`),
+              nodeId: childReqNodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "command",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: localChildTime,
+              resolvedAt: null,
+            },
+          };
+          yield* store.apply(childReq2Event);
+          yield* Queue.offer(domainEvents, childReq2Event);
+          yield* Effect.yieldNow;
+          yield* liveRun.relay.drain;
+
+          const remoteReopenEvent: OrchestrationV2DomainEvent = {
+            id: EventId.make(`event:expired-parent-live-child:${tag}:remote-reopen`),
+            type: "subagent.updated",
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            nodeId: remoteTaskId,
+            driver,
+            providerInstanceId,
+            occurredAt: localChildTime,
+            payload: {
+              ...baseRemoteOpenPayload,
+              updatedAt: localChildTime,
+              remoteChild: {
+                ...baseRemoteOpenPayload.remoteChild,
+                snapshot: {
+                  ...baseRemoteOpenPayload.remoteChild.snapshot,
+                  sequence: 3,
+                  observedAt: DateTime.formatIso(remoteSecondTime),
+                  pendingQuestions: 1,
+                  requestCount: 1,
+                  requests: [
+                    {
+                      environmentId: remoteEnvId,
+                      threadId: remoteThreadId,
+                      requestId: RuntimeRequestId.make(
+                        `req:expired-parent-live-child:${tag}:remote-2`,
+                      ),
+                      revision: 1,
+                      kind: "user_input",
+                      responseType: "live",
+                      firstObservedAt: DateTime.formatIso(remoteSecondTime),
+                    },
+                  ],
+                },
+              },
+            },
+          };
+          yield* store.apply(remoteReopenEvent);
+          yield* Queue.offer(domainEvents, remoteReopenEvent);
+          yield* Effect.yieldNow;
+          yield* liveRun.relay.drain;
+
+          yield* TestClock.setTime(DateTime.toEpochMillis(afterRemoteTtlTime));
+          yield* liveRun.relay.drain;
+          assert.isTrue(liveRun.publications.every((p) => p.state?.phase === "waiting_for_input"));
+
+          const restartAfterRemoteExpiry = yield* makeTestRelay({
+            getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          });
+          yield* restartAfterRemoteExpiry.relay.start();
+          yield* TestClock.adjust("1 second");
+          yield* restartAfterRemoteExpiry.relay.drain;
+          assert.deepEqual(
+            restartAfterRemoteExpiry.publications.map((p) => p.state?.phase),
+            ["waiting_for_input"],
+          );
+        }
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "matches main across a 24-trace local-only differential matrix (live, expired, and undated parent/child waits) through catch-up, rename, and restart",
+    () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const liveTime = DateTime.makeUnsafe("2026-09-04T11:50:00.000Z");
+        const catchUpTime = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+        const renameTime = DateTime.makeUnsafe("2026-09-04T12:02:00.000Z");
+        const parentModes = [
+          "none",
+          "live-approval",
+          "expired-approval",
+          "expired-input",
+          "undated-background",
+          "undated-secret",
+        ] as const;
+        const childModes = [
+          "none",
+          "live-approval",
+          "expired-approval",
+          "undated-background",
+        ] as const;
+
+        let traceIndex = 0;
+        for (const parentMode of parentModes) {
+          for (const childMode of childModes) {
+            traceIndex += 1;
+            const traceId = `t${traceIndex}`;
+            yield* Effect.gen(function* () {
+              const store = yield* ProjectionStore.ProjectionStoreV2;
+              const sql = yield* SqlClient.SqlClient;
+              const parentRunId = RunId.make(`run:diff:${traceId}:parent`);
+              const childThreadId = ThreadId.make(`thread:diff:${traceId}:child`);
+              const childRunId = RunId.make(`run:diff:${traceId}:child`);
+              const parentTime = parentMode === "live-approval" ? liveTime : sept2Time;
+              const childTime = childMode === "live-approval" ? liveTime : sept2Time;
+              yield* TestClock.setTime(DateTime.toEpochMillis(catchUpTime));
+
+              const parentPtId =
+                parentMode === "undated-background"
+                  ? ProviderThreadId.make(`pt:diff:${traceId}:parent`)
+                  : null;
+              const parentPayload = {
+                createdBy: "user" as const,
+                creationSource: "web" as const,
+                id: THREAD_ID,
+                projectId: PROJECT_ID,
+                title: "Parent thread",
+                providerInstanceId,
+                modelSelection,
+                runtimeMode: "full-access" as const,
+                interactionMode: "default" as const,
+                branch: null,
+                worktreePath: null,
+                activeProviderThreadId: parentPtId,
+                lineage: {
+                  rootThreadId: THREAD_ID,
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                },
+                forkedFrom: null,
+                createdAt: parentTime,
+                updatedAt: parentTime,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              };
+              yield* store.apply({
+                id: EventId.make(`event:diff:${traceId}:parent-create`),
+                type: "thread.created",
+                threadId: THREAD_ID,
+                occurredAt: parentTime,
+                payload: parentPayload,
+              });
+              yield* store.apply({
+                id: EventId.make(`event:diff:${traceId}:parent-run`),
+                type: "run.created",
+                threadId: THREAD_ID,
+                runId: parentRunId,
+                driver,
+                providerInstanceId,
+                occurredAt: parentTime,
+                payload: {
+                  id: parentRunId,
+                  threadId: THREAD_ID,
+                  ordinal: 1,
+                  providerInstanceId,
+                  modelSelection,
+                  providerThreadId: null,
+                  userMessageId: MessageId.make(`msg:diff:${traceId}:parent`),
+                  rootNodeId: null,
+                  activeAttemptId: null,
+                  status: parentMode === "none" ? "running" : "waiting",
+                  requestedAt: parentTime,
+                  startedAt: parentTime,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              });
+              if (
+                parentMode === "live-approval" ||
+                parentMode === "expired-approval" ||
+                parentMode === "expired-input"
+              ) {
+                const reqNodeId = NodeId.make(`node:diff:${traceId}:parent-req`);
+                yield* store.apply({
+                  id: EventId.make(`event:diff:${traceId}:parent-req`),
+                  type: "runtime-request.updated",
+                  threadId: THREAD_ID,
+                  runId: parentRunId,
+                  nodeId: reqNodeId,
+                  driver,
+                  providerInstanceId,
+                  occurredAt: parentTime,
+                  payload: {
+                    id: RuntimeRequestId.make(`req:diff:${traceId}:parent`),
+                    nodeId: reqNodeId,
+                    providerTurnId: null,
+                    nativeRequestRef: null,
+                    kind: parentMode === "expired-input" ? "user_input" : "command",
+                    status: "pending",
+                    responseCapability: { type: "message" },
+                    createdAt: parentTime,
+                    resolvedAt: null,
+                  },
+                });
+              } else if (parentMode === "undated-background" && parentPtId !== null) {
+                yield* store.apply({
+                  id: EventId.make(`event:diff:${traceId}:parent-pt`),
+                  type: "provider-thread.updated",
+                  threadId: THREAD_ID,
+                  occurredAt: sept2Time,
+                  payload: {
+                    id: parentPtId,
+                    appThreadId: THREAD_ID,
+                    driver,
+                    providerInstanceId,
+                    providerSessionId: null,
+                    ownerNodeId: null,
+                    nativeThreadRef: null,
+                    nativeConversationHeadRef: null,
+                    lastRunOrdinal: 1,
+                    handoffIds: [],
+                    forkedFrom: null,
+                    status: "active",
+                    firstRunOrdinal: 1,
+                    createdAt: sept2Time,
+                    updatedAt: sept2Time,
+                  },
+                });
+                yield* sql`
+                  UPDATE orchestration_v2_projection_provider_threads
+                  SET payload_json = json_set(
+                    payload_json,
+                    '$.pendingBackgroundTasks',
+                    json('[{"taskId":"bg-parent","kind":"command","summary":"Legacy wait","needsUserAction":true}]')
+                  )
+                  WHERE provider_thread_id = ${parentPtId}
+                `;
+              } else if (parentMode === "undated-secret") {
+                const itemId = TurnItemId.make(`item:diff:${traceId}:secret`);
+                const secretNodeId = NodeId.make(`node:diff:${traceId}:secret`);
+                yield* store.apply({
+                  id: EventId.make(`event:diff:${traceId}:parent-secret`),
+                  type: "turn-item.updated",
+                  threadId: THREAD_ID,
+                  runId: parentRunId,
+                  nodeId: secretNodeId,
+                  driver,
+                  providerInstanceId,
+                  occurredAt: sept2Time,
+                  payload: {
+                    id: itemId,
+                    threadId: THREAD_ID,
+                    runId: parentRunId,
+                    nodeId: secretNodeId,
+                    providerThreadId: null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 1,
+                    status: "waiting",
+                    title: "API key",
+                    startedAt: null,
+                    completedAt: null,
+                    updatedAt: sept2Time,
+                    type: "secret_request",
+                    label: "API key",
+                    reason: "Need token",
+                    secretStatus: "pending",
+                  },
+                });
+              }
+
+              if (childMode !== "none") {
+                const childPtId =
+                  childMode === "undated-background"
+                    ? ProviderThreadId.make(`pt:diff:${traceId}:child`)
+                    : null;
+                yield* store.apply({
+                  id: EventId.make(`event:diff:${traceId}:child-create`),
+                  type: "thread.created",
+                  threadId: childThreadId,
+                  occurredAt: childTime,
+                  payload: {
+                    createdBy: "agent",
+                    creationSource: "web",
+                    id: childThreadId,
+                    projectId: PROJECT_ID,
+                    title: "Child thread",
+                    providerInstanceId,
+                    modelSelection,
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    branch: null,
+                    worktreePath: null,
+                    activeProviderThreadId: childPtId,
+                    lineage: {
+                      rootThreadId: THREAD_ID,
+                      parentThreadId: THREAD_ID,
+                      relationshipToParent: "subagent",
+                    },
+                    forkedFrom: null,
+                    createdAt: childTime,
+                    updatedAt: childTime,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    lastVisitedAt: null,
+                    deletedAt: null,
+                  },
+                });
+                yield* store.apply({
+                  id: EventId.make(`event:diff:${traceId}:child-run`),
+                  type: "run.created",
+                  threadId: childThreadId,
+                  runId: childRunId,
+                  driver,
+                  providerInstanceId,
+                  occurredAt: childTime,
+                  payload: {
+                    id: childRunId,
+                    threadId: childThreadId,
+                    ordinal: 1,
+                    providerInstanceId,
+                    modelSelection,
+                    providerThreadId: null,
+                    userMessageId: MessageId.make(`msg:diff:${traceId}:child`),
+                    rootNodeId: null,
+                    activeAttemptId: null,
+                    status: "waiting",
+                    requestedAt: childTime,
+                    startedAt: childTime,
+                    completedAt: null,
+                    checkpointId: null,
+                    contextHandoffId: null,
+                  },
+                });
+                if (childMode === "live-approval" || childMode === "expired-approval") {
+                  const childReqNodeId = NodeId.make(`node:diff:${traceId}:child-req`);
+                  yield* store.apply({
+                    id: EventId.make(`event:diff:${traceId}:child-req`),
+                    type: "runtime-request.updated",
+                    threadId: childThreadId,
+                    runId: childRunId,
+                    nodeId: childReqNodeId,
+                    driver,
+                    providerInstanceId,
+                    occurredAt: childTime,
+                    payload: {
+                      id: RuntimeRequestId.make(`req:diff:${traceId}:child`),
+                      nodeId: childReqNodeId,
+                      providerTurnId: null,
+                      nativeRequestRef: null,
+                      kind: "command",
+                      status: "pending",
+                      responseCapability: { type: "message" },
+                      createdAt: childTime,
+                      resolvedAt: null,
+                    },
+                  });
+                } else if (childPtId !== null) {
+                  yield* store.apply({
+                    id: EventId.make(`event:diff:${traceId}:child-pt`),
+                    type: "provider-thread.updated",
+                    threadId: childThreadId,
+                    occurredAt: sept2Time,
+                    payload: {
+                      id: childPtId,
+                      appThreadId: childThreadId,
+                      driver,
+                      providerInstanceId,
+                      providerSessionId: null,
+                      ownerNodeId: null,
+                      nativeThreadRef: null,
+                      nativeConversationHeadRef: null,
+                      lastRunOrdinal: 1,
+                      handoffIds: [],
+                      forkedFrom: null,
+                      status: "active",
+                      firstRunOrdinal: 1,
+                      createdAt: sept2Time,
+                      updatedAt: sept2Time,
+                    },
+                  });
+                  yield* sql`
+                    UPDATE orchestration_v2_projection_provider_threads
+                    SET payload_json = json_set(
+                      payload_json,
+                      '$.pendingBackgroundTasks',
+                      json('[{"taskId":"bg-child","kind":"command","summary":"Legacy child wait","needsUserAction":true}]')
+                    )
+                    WHERE provider_thread_id = ${childPtId}
+                  `;
+                }
+              }
+
+              const expectedPhase =
+                parentMode === "expired-input" ||
+                parentMode === "undated-background" ||
+                parentMode === "undated-secret"
+                  ? "waiting_for_input"
+                  : parentMode === "live-approval" || parentMode === "expired-approval"
+                    ? "waiting_for_approval"
+                    : childMode === "undated-background"
+                      ? "waiting_for_input"
+                      : childMode === "live-approval" || childMode === "expired-approval"
+                        ? "waiting_for_approval"
+                        : "running";
+              const expectedCatchUpPhases: Array<RelayAgentActivityState["phase"]> =
+                parentMode === "none" && childMode !== "none"
+                  ? ["running", expectedPhase]
+                  : [expectedPhase];
+              const expectedCatchUpTime =
+                parentMode === "none" && childMode !== "none"
+                  ? DateTime.formatIso(DateTime.max(parentTime, childTime))
+                  : DateTime.formatIso(parentTime);
+
+              const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+              const liveRun = yield* makeTestRelay({
+                getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+                domainEvents: Stream.fromQueue(domainEvents),
+              });
+              yield* liveRun.relay.start();
+              yield* TestClock.adjust("1 second");
+              yield* liveRun.relay.drain;
+              assert.deepEqual(
+                liveRun.publications.map((p) => p.state?.phase),
+                expectedCatchUpPhases,
+                `catch-up phases for ${parentMode}/${childMode}`,
+              );
+              assert.equal(
+                liveRun.publications.at(-1)?.state?.updatedAt,
+                expectedCatchUpTime,
+                `catch-up time for ${parentMode}/${childMode}`,
+              );
+
+              // Parent rename at 12:02Z matches main (including main's childAlertByThread time
+              // preservation when child drives the wait vs fresh rename time when parent drives it).
+              yield* TestClock.setTime(DateTime.toEpochMillis(renameTime));
+              yield* liveRun.relay.drain;
+              const countBeforeRename = liveRun.publications.length;
+              const renameEvent: OrchestrationV2DomainEvent = {
+                id: EventId.make(`event:diff:${traceId}:parent-rename`),
+                type: "thread.metadata-updated",
+                threadId: THREAD_ID,
+                occurredAt: renameTime,
+                payload: {
+                  ...parentPayload,
+                  title: "Renamed parent",
+                  updatedAt: renameTime,
+                },
+              };
+              yield* store.apply(renameEvent);
+              yield* Queue.offer(domainEvents, renameEvent);
+              yield* Effect.yieldNow;
+              yield* liveRun.relay.drain;
+              const expectedRenameTime =
+                parentMode === "none" && childMode !== "none"
+                  ? expectedCatchUpTime
+                  : DateTime.formatIso(renameTime);
+              assert.deepEqual(
+                liveRun.publications.slice(countBeforeRename).map((p) => ({
+                  phase: p.state?.phase,
+                  threadTitle: p.state?.threadTitle,
+                  updatedAt: p.state?.updatedAt,
+                })),
+                [
+                  {
+                    phase: expectedPhase,
+                    threadTitle: "Renamed parent",
+                    updatedAt: expectedRenameTime,
+                  },
+                ],
+                `rename output for ${parentMode}/${childMode}`,
+              );
+
+              // Restart matches main's fresh catch-up after the rename.
+              const restartedRun = yield* makeTestRelay({
+                getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+              });
+              yield* restartedRun.relay.start();
+              yield* TestClock.adjust("1 second");
+              yield* restartedRun.relay.drain;
+              assert.deepEqual(
+                restartedRun.publications.map((p) => p.state?.phase),
+                expectedCatchUpPhases,
+                `restart phases for ${parentMode}/${childMode}`,
+              );
+              assert.equal(
+                restartedRun.publications.at(-1)?.state?.threadTitle,
+                "Renamed parent",
+                `restart title for ${parentMode}/${childMode}`,
+              );
+              assert.equal(
+                restartedRun.publications.at(-1)?.state?.updatedAt,
+                DateTime.formatIso(renameTime),
+                `restart time for ${parentMode}/${childMode}`,
+              );
+            }).pipe(
+              Effect.provide(
+                ProjectionStore.layer.pipe(
+                  Layer.provide(NodeCrypto.layerDigest),
+                  Layer.provideMerge(SqlitePersistence.layerMemory),
+                ),
+              ),
+            );
+          }
+        }
+        assert.equal(traceIndex, 24);
+      }),
+  );
+
+  it.effect.each([
+    "parent-legacy-task",
+    "child-legacy-task-renamed",
+    "parent-undated-secret",
+  ] as const)(
+    "treats undated local waits (%s) as live so a live remote approval does not take over before or after restart",
+    (mode) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const remoteLiveTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const renameTime = DateTime.makeUnsafe("2026-09-04T12:02:00.000Z");
+        const parentRunId = RunId.make(`run:undated-local:${mode}:parent`);
+        const childThreadId = ThreadId.make(`thread:undated-local:${mode}:child`);
+        const childRunId = RunId.make(`run:undated-local:${mode}:child`);
+        const remoteTaskId = NodeId.make(`subagent:undated-local:${mode}:remote`);
+        const remoteEnvId = EnvironmentId.make(`env:undated-local:${mode}`);
+        const remoteThreadId = ThreadId.make(`thread:remote-undated-local:${mode}`);
+        yield* TestClock.setTime(DateTime.toEpochMillis(remoteLiveTime));
+
+        const parentPtId =
+          mode === "parent-legacy-task" ? ProviderThreadId.make(`pt:undated-local:${mode}`) : null;
+        const childPtId =
+          mode === "child-legacy-task-renamed"
+            ? ProviderThreadId.make(`pt:undated-local:${mode}`)
+            : null;
+        yield* store.apply({
+          id: EventId.make(`event:undated-local:${mode}:parent-create`),
+          type: "thread.created",
+          threadId: THREAD_ID,
+          occurredAt: sept2Time,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: THREAD_ID,
+            projectId: PROJECT_ID,
+            title: "Parent thread",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: parentPtId,
+            lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+            forkedFrom: null,
+            createdAt: sept2Time,
+            updatedAt: sept2Time,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:undated-local:${mode}:parent-run`),
+          type: "run.created",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: parentRunId,
+            threadId: THREAD_ID,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:undated-local:${mode}:parent`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: mode === "child-legacy-task-renamed" ? "running" : "waiting",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        const childPayload = {
+          createdBy: "agent" as const,
+          creationSource: "web" as const,
+          id: childThreadId,
+          projectId: PROJECT_ID,
+          title: "Child thread",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: childPtId,
+          lineage: {
+            rootThreadId: THREAD_ID,
+            parentThreadId: THREAD_ID,
+            relationshipToParent: "subagent" as const,
+          },
+          forkedFrom: null,
+          createdAt: sept2Time,
+          updatedAt: sept2Time,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        if (mode === "parent-legacy-task" && parentPtId !== null) {
+          yield* store.apply({
+            id: EventId.make(`event:undated-local:${mode}:pt`),
+            type: "provider-thread.updated",
+            threadId: THREAD_ID,
+            occurredAt: sept2Time,
+            payload: {
+              id: parentPtId,
+              appThreadId: THREAD_ID,
+              driver,
+              providerInstanceId,
+              providerSessionId: null,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              status: "active",
+              firstRunOrdinal: 1,
+              createdAt: sept2Time,
+              updatedAt: sept2Time,
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_provider_threads
+            SET payload_json = json_set(
+              payload_json,
+              '$.pendingBackgroundTasks',
+              json('[{"taskId":"bg-legacy-parent","kind":"command","summary":"Legacy wait","needsUserAction":true}]')
+            )
+            WHERE provider_thread_id = ${parentPtId}
+          `;
+        } else if (mode === "child-legacy-task-renamed" && childPtId !== null) {
+          yield* store.apply({
+            id: EventId.make(`event:undated-local:${mode}:child-create`),
+            type: "thread.created",
+            threadId: childThreadId,
+            occurredAt: sept2Time,
+            payload: childPayload,
+          });
+          yield* store.apply({
+            id: EventId.make(`event:undated-local:${mode}:child-run`),
+            type: "run.created",
+            threadId: childThreadId,
+            runId: childRunId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: childRunId,
+              threadId: childThreadId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:undated-local:${mode}:child`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "waiting",
+              requestedAt: sept2Time,
+              startedAt: sept2Time,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:undated-local:${mode}:pt`),
+            type: "provider-thread.updated",
+            threadId: childThreadId,
+            occurredAt: sept2Time,
+            payload: {
+              id: childPtId,
+              appThreadId: childThreadId,
+              driver,
+              providerInstanceId,
+              providerSessionId: null,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              status: "active",
+              firstRunOrdinal: 1,
+              createdAt: sept2Time,
+              updatedAt: sept2Time,
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_provider_threads
+            SET payload_json = json_set(
+              payload_json,
+              '$.pendingBackgroundTasks',
+              json('[{"taskId":"bg-legacy-child","kind":"command","summary":"Legacy child wait","needsUserAction":true}]')
+            )
+            WHERE provider_thread_id = ${childPtId}
+          `;
+        } else {
+          const itemId = TurnItemId.make(`item:undated-local:${mode}:secret`);
+          const secretNodeId = NodeId.make(`node:undated-local:${mode}:secret`);
+          yield* store.apply({
+            id: EventId.make(`event:undated-local:${mode}:secret`),
+            type: "turn-item.updated",
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            nodeId: secretNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: itemId,
+              threadId: THREAD_ID,
+              runId: parentRunId,
+              nodeId: secretNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "waiting",
+              title: "API key",
+              startedAt: null,
+              completedAt: null,
+              updatedAt: sept2Time,
+              type: "secret_request",
+              label: "API key",
+              reason: "Need token",
+              secretStatus: "pending",
+            },
+          });
+        }
+
+        // Attach a live remote approval on the parent: because the local wait is undated (and thus
+        // live), main's waiting_for_input must win and the remote approval must never take over.
+        yield* store.apply({
+          id: EventId.make(`event:undated-local:${mode}:remote-approval`),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: remoteTaskId,
+          driver,
+          providerInstanceId,
+          occurredAt: remoteLiveTime,
+          payload: {
+            id: remoteTaskId,
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            parentNodeId: NodeId.make(`node:undated-local:${mode}:remote`),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Live remote approval",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "running",
+            result: null,
+            startedAt: remoteLiveTime,
+            completedAt: null,
+            updatedAt: remoteLiveTime,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteThreadId,
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(remoteLiveTime),
+                title: "Remote worker",
+                workState: "working",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: 0,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: remoteEnvId,
+                    threadId: remoteThreadId,
+                    requestId: RuntimeRequestId.make(`req:undated-local:${mode}:remote`),
+                    revision: 1,
+                    kind: "command",
+                    responseType: "live",
+                    firstObservedAt: DateTime.formatIso(remoteLiveTime),
+                  },
+                ],
+              },
+            },
+          },
+        });
+
+        // Reset parent updatedAt back to Sept 2 so even if thread.updatedAt looks expired, the
+        // undated local wait is still treated as live rather than falling back to thread.updatedAt.
+        yield* sql`
+          UPDATE orchestration_v2_projection_threads
+          SET updated_at = ${DateTime.formatIso(sept2Time)},
+              payload_json = json_set(payload_json, '$.updatedAt', ${DateTime.formatIso(sept2Time)})
+          WHERE thread_id = ${THREAD_ID}
+        `;
+
+        const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const liveRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromQueue(domainEvents),
+        });
+        yield* liveRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* liveRun.relay.drain;
+        assert.isFalse(liveRun.publications.some((p) => p.state?.phase === "waiting_for_approval"));
+        assert.equal(liveRun.publications.at(-1)?.state?.phase, "waiting_for_input");
+
+        if (mode === "child-legacy-task-renamed") {
+          yield* TestClock.setTime(DateTime.toEpochMillis(renameTime));
+          yield* liveRun.relay.drain;
+          const childRenameEvent: OrchestrationV2DomainEvent = {
+            id: EventId.make(`event:undated-local:${mode}:child-rename`),
+            type: "thread.metadata-updated",
+            threadId: childThreadId,
+            occurredAt: renameTime,
+            payload: {
+              ...childPayload,
+              title: "Renamed child",
+              updatedAt: renameTime,
+            },
+          };
+          yield* store.apply(childRenameEvent);
+          yield* Queue.offer(domainEvents, childRenameEvent);
+          yield* Effect.yieldNow;
+          yield* liveRun.relay.drain;
+          assert.isFalse(
+            liveRun.publications.some((p) => p.state?.phase === "waiting_for_approval"),
+          );
+          assert.equal(liveRun.publications.at(-1)?.state?.phase, "waiting_for_input");
+        }
+
+        const restartedRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartedRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartedRun.relay.drain;
+        assert.isFalse(
+          restartedRun.publications.some((p) => p.state?.phase === "waiting_for_approval"),
+        );
+        assert.equal(restartedRun.publications.at(-1)?.state?.phase, "waiting_for_input");
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each([
+    "expired-parent-link-plus-live-child",
+    "two-local-children-renamed-expired-plus-live",
+    "expired-parent-link-plus-live-parent-bg-task",
+  ] as const)(
+    "matches main when any local wait is live alongside an expired local wait (%s), before and after restart",
+    (scenario) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const liveTime = DateTime.makeUnsafe("2026-09-04T11:50:00.000Z");
+        const renameTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const nowTime = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+        const parentRunId = RunId.make(`run:any-live-local:${scenario}:parent`);
+        yield* TestClock.setTime(DateTime.toEpochMillis(nowTime));
+
+        const parentPtId =
+          scenario === "expired-parent-link-plus-live-parent-bg-task"
+            ? ProviderThreadId.make(`pt:any-live-local:${scenario}`)
+            : null;
+        yield* store.apply({
+          id: EventId.make(`event:any-live-local:${scenario}:parent-create`),
+          type: "thread.created",
+          threadId: THREAD_ID,
+          occurredAt: sept2Time,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: THREAD_ID,
+            projectId: PROJECT_ID,
+            title: "Parent thread",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: parentPtId,
+            lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+            forkedFrom: null,
+            createdAt: sept2Time,
+            updatedAt: sept2Time,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:any-live-local:${scenario}:parent-run`),
+          type: "run.created",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: parentRunId,
+            threadId: THREAD_ID,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:any-live-local:${scenario}:parent`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status:
+              scenario === "two-local-children-renamed-expired-plus-live" ? "running" : "completed",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt:
+              scenario === "two-local-children-renamed-expired-plus-live" ? null : sept2Time,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        if (
+          scenario === "expired-parent-link-plus-live-child" ||
+          scenario === "expired-parent-link-plus-live-parent-bg-task"
+        ) {
+          const linkNodeId = NodeId.make(`node:any-live-local:${scenario}:link`);
+          yield* store.apply({
+            id: EventId.make(`event:any-live-local:${scenario}:link`),
+            type: "turn-item.updated",
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            nodeId: linkNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: TurnItemId.make(`item:any-live-local:${scenario}:link`),
+              threadId: THREAD_ID,
+              runId: parentRunId,
+              nodeId: linkNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "waiting",
+              title: "Connect account",
+              startedAt: sept2Time,
+              completedAt: null,
+              updatedAt: sept2Time,
+              type: "link_request",
+              url: "https://example.com/auth",
+              label: "Connect account",
+              reason: "Sign in",
+              linkStatus: "pending",
+            },
+          });
+        }
+
+        if (scenario === "expired-parent-link-plus-live-child") {
+          const childId = ThreadId.make(`thread:any-live-local:${scenario}:child`);
+          const childRunId = RunId.make(`run:any-live-local:${scenario}:child`);
+          const childReqNodeId = NodeId.make(`node:any-live-local:${scenario}:child-req`);
+          yield* store.apply({
+            id: EventId.make(`event:any-live-local:${scenario}:child-create`),
+            type: "thread.created",
+            threadId: childId,
+            occurredAt: liveTime,
+            payload: {
+              createdBy: "agent",
+              creationSource: "web",
+              id: childId,
+              projectId: PROJECT_ID,
+              title: "Live subagent",
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: {
+                rootThreadId: THREAD_ID,
+                parentThreadId: THREAD_ID,
+                relationshipToParent: "subagent",
+              },
+              forkedFrom: null,
+              createdAt: liveTime,
+              updatedAt: liveTime,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:any-live-local:${scenario}:child-run`),
+            type: "run.created",
+            threadId: childId,
+            runId: childRunId,
+            driver,
+            providerInstanceId,
+            occurredAt: liveTime,
+            payload: {
+              id: childRunId,
+              threadId: childId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:any-live-local:${scenario}:child`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "waiting",
+              requestedAt: liveTime,
+              startedAt: liveTime,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:any-live-local:${scenario}:child-req`),
+            type: "runtime-request.updated",
+            threadId: childId,
+            runId: childRunId,
+            nodeId: childReqNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: liveTime,
+            payload: {
+              id: RuntimeRequestId.make(`req:any-live-local:${scenario}:child`),
+              nodeId: childReqNodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "command",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: liveTime,
+              resolvedAt: null,
+            },
+          });
+        } else if (scenario === "two-local-children-renamed-expired-plus-live") {
+          const childAId = ThreadId.make(`thread:any-live-local:${scenario}:child-a`);
+          const childARunId = RunId.make(`run:any-live-local:${scenario}:child-a`);
+          const childAReqNodeId = NodeId.make(`node:any-live-local:${scenario}:child-a-req`);
+          const childAPayload = {
+            createdBy: "agent" as const,
+            creationSource: "web" as const,
+            id: childAId,
+            projectId: PROJECT_ID,
+            title: "Expired child A",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: THREAD_ID,
+              parentThreadId: THREAD_ID,
+              relationshipToParent: "subagent" as const,
+            },
+            forkedFrom: null,
+            createdAt: sept2Time,
+            updatedAt: sept2Time,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          };
+          yield* store.apply({
+            id: EventId.make(`event:any-live-local:${scenario}:child-a-create`),
+            type: "thread.created",
+            threadId: childAId,
+            occurredAt: sept2Time,
+            payload: childAPayload,
+          });
+          yield* store.apply({
+            id: EventId.make(`event:any-live-local:${scenario}:child-a-run`),
+            type: "run.created",
+            threadId: childAId,
+            runId: childARunId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: childARunId,
+              threadId: childAId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:any-live-local:${scenario}:child-a`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "waiting",
+              requestedAt: sept2Time,
+              startedAt: sept2Time,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:any-live-local:${scenario}:child-a-req`),
+            type: "runtime-request.updated",
+            threadId: childAId,
+            runId: childARunId,
+            nodeId: childAReqNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: sept2Time,
+            payload: {
+              id: RuntimeRequestId.make(`req:any-live-local:${scenario}:child-a`),
+              nodeId: childAReqNodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "command",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: sept2Time,
+              resolvedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:any-live-local:${scenario}:child-a-rename`),
+            type: "thread.metadata-updated",
+            threadId: childAId,
+            occurredAt: renameTime,
+            payload: {
+              ...childAPayload,
+              title: "Renamed expired child A",
+              updatedAt: renameTime,
+            },
+          });
+
+          const childBId = ThreadId.make(`thread:any-live-local:${scenario}:child-b`);
+          const childBRunId = RunId.make(`run:any-live-local:${scenario}:child-b`);
+          const childBReqNodeId = NodeId.make(`node:any-live-local:${scenario}:child-b-req`);
+          yield* store.apply({
+            id: EventId.make(`event:any-live-local:${scenario}:child-b-create`),
+            type: "thread.created",
+            threadId: childBId,
+            occurredAt: liveTime,
+            payload: {
+              createdBy: "agent",
+              creationSource: "web",
+              id: childBId,
+              projectId: PROJECT_ID,
+              title: "Live child B",
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: {
+                rootThreadId: THREAD_ID,
+                parentThreadId: THREAD_ID,
+                relationshipToParent: "subagent",
+              },
+              forkedFrom: null,
+              createdAt: liveTime,
+              updatedAt: liveTime,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:any-live-local:${scenario}:child-b-run`),
+            type: "run.created",
+            threadId: childBId,
+            runId: childBRunId,
+            driver,
+            providerInstanceId,
+            occurredAt: liveTime,
+            payload: {
+              id: childBRunId,
+              threadId: childBId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:any-live-local:${scenario}:child-b`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "waiting",
+              requestedAt: liveTime,
+              startedAt: liveTime,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`event:any-live-local:${scenario}:child-b-req`),
+            type: "runtime-request.updated",
+            threadId: childBId,
+            runId: childBRunId,
+            nodeId: childBReqNodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: liveTime,
+            payload: {
+              id: RuntimeRequestId.make(`req:any-live-local:${scenario}:child-b`),
+              nodeId: childBReqNodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "command",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: liveTime,
+              resolvedAt: null,
+            },
+          });
+        } else if (parentPtId !== null) {
+          yield* store.apply({
+            id: EventId.make(`event:any-live-local:${scenario}:pt`),
+            type: "provider-thread.updated",
+            threadId: THREAD_ID,
+            occurredAt: liveTime,
+            payload: {
+              id: parentPtId,
+              appThreadId: THREAD_ID,
+              driver,
+              providerInstanceId,
+              providerSessionId: null,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              status: "active",
+              firstRunOrdinal: 1,
+              createdAt: sept2Time,
+              updatedAt: liveTime,
+            },
+          });
+          const liveBgJson = JSON.stringify([
+            {
+              taskId: "bg-live",
+              kind: "command",
+              summary: "Live background wait",
+              needsUserAction: true,
+              needsUserActionAt: DateTime.formatIso(liveTime),
+            },
+          ]);
+          yield* sql`
+            UPDATE orchestration_v2_projection_provider_threads
+            SET payload_json = json_set(payload_json, '$.pendingBackgroundTasks', json(${liveBgJson}))
+            WHERE provider_thread_id = ${parentPtId}
+          `;
+        }
+
+        const expectedPhases: Array<RelayAgentActivityState["phase"]> =
+          scenario === "two-local-children-renamed-expired-plus-live"
+            ? ["running", "waiting_for_approval"]
+            : ["waiting_for_input"];
+
+        const firstRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* firstRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* firstRun.relay.drain;
+        assert.deepEqual(
+          firstRun.publications.map((p) => p.state?.phase),
+          expectedPhases,
+        );
+
+        const restartRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* restartRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartRun.relay.drain;
+        assert.deepEqual(
+          restartRun.publications.map((p) => p.state?.phase),
+          expectedPhases,
         );
       }).pipe(
         Effect.provide(

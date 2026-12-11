@@ -1591,6 +1591,8 @@ export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
     | "hasActionableProposedPlan"
   > & {
     readonly remotePendingRequests?: ReadonlyArray<SubagentRequestAwareness>;
+    readonly hasRemoteChild?: boolean;
+    readonly pendingRuntimeRequestDurableCreatedAt?: DateTime.Utc | null;
   };
 
 type ShellThreadRow = {
@@ -1621,6 +1623,7 @@ type ShellThreadRow = {
   readonly blocking_failure_payload_json: string | null;
   readonly pending_request_payload_json: string | null;
   readonly remote_pending_requests_json: string | null;
+  readonly has_remote_child: number;
   readonly pending_secret_request_payload_json: string | null;
   readonly pending_link_request_payload_json: string | null;
   readonly latest_user_message_at: string | null;
@@ -2675,8 +2678,10 @@ type ShellThreadState = {
   readonly lastErrorCode: OrchestrationV2ThreadShell["lastErrorCode"];
   readonly usageLimitResetAt: OrchestrationV2ThreadShell["usageLimitResetAt"];
   readonly pendingRuntimeRequest: OrchestrationV2PendingRuntimeRequestSummary | null;
+  readonly pendingRuntimeRequestDurableCreatedAt?: DateTime.Utc | null;
   readonly remotePendingRequest?: "approval" | "user_input" | null;
   readonly remotePendingRequests?: ReadonlyArray<SubagentRequestAwareness>;
+  readonly hasRemoteChild?: boolean;
   readonly latestUserMessageAt: DateTime.Utc | null;
   readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
   readonly latestVisibleMessage: OrchestrationV2ThreadShell["latestVisibleMessage"];
@@ -11001,6 +11006,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     THEN json_extract(request.value,'$.kind')
                     END IN ('command','file-read','file-change','mcp-elicitation','permission','user_input')
               ) AS remote_pending_requests_json,
+              EXISTS (
+                SELECT 1
+                FROM orchestration_v2_projection_subagents task
+                WHERE task.thread_id = t.thread_id
+                  AND CASE WHEN json_valid(task.payload_json)
+                    THEN json_type(task.payload_json, '$.remoteChild')
+                  END = 'object'
+              ) AS has_remote_child,
               (
                 SELECT secret.payload_json
                 -- Keep runs outermost and read only live items, so a running run's settled
@@ -11764,16 +11777,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 yield* decodeRuntimeRequestPayload(row.pending_request_payload_json),
               )
             : null;
+        let pendingRuntimeRequestDurableCreatedAt: DateTime.Utc | null =
+          pendingRuntimeRequest?.createdAt ?? null;
         if (
           (pendingRuntimeRequest === null || pendingRuntimeRequest.kind === "user_input") &&
           waitingCards.length > 0
         ) {
-          const waitingCard = secretRequestAsPendingInput(
+          const waitingCardItem =
             waitingCards.toSorted(
               (left, right) =>
                 DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
-            )[0] ?? null,
-          );
+            )[0] ?? null;
+          const waitingCard = secretRequestAsPendingInput(waitingCardItem);
           if (
             waitingCard !== null &&
             (pendingRuntimeRequest === null ||
@@ -11781,6 +11796,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 DateTime.toEpochMillis(pendingRuntimeRequest.createdAt))
           ) {
             pendingRuntimeRequest = waitingCard;
+            pendingRuntimeRequestDurableCreatedAt = waitingCardItem?.startedAt ?? null;
           }
         }
         let terminalFailureItem =
@@ -11895,8 +11911,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             row.last_error,
           ),
           pendingRuntimeRequest,
+          pendingRuntimeRequestDurableCreatedAt,
           remotePendingRequest: remotePending.kind,
           remotePendingRequests: remotePending.requests,
+          hasRemoteChild: row.has_remote_child === 1,
           latestUserMessageAt:
             row.latest_user_message_at === null
               ? null
@@ -12295,9 +12313,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               latestRunStopRequested: state.latestRunStopRequested,
               latestRunBackgroundWake: state.latestRunBackgroundWake,
               pendingRuntimeRequest: state.pendingRuntimeRequest,
+              ...(state.pendingRuntimeRequestDurableCreatedAt !== undefined
+                ? {
+                    pendingRuntimeRequestDurableCreatedAt:
+                      state.pendingRuntimeRequestDurableCreatedAt,
+                  }
+                : {}),
               pendingBackgroundTasks: state.pendingBackgroundTasks,
               remotePendingRequest: state.remotePendingRequest ?? null,
               remotePendingRequests: state.remotePendingRequests ?? [],
+              ...(state.hasRemoteChild === true ? { hasRemoteChild: true } : {}),
             })),
           ),
         );
@@ -13500,9 +13525,21 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
                 return true;
               })
               .map((t) => {
-                const remotePending = remotePendingRequestsSummary(
-                  state.projections.get(t.id)?.subagents ?? [],
-                );
+                const projection = state.projections.get(t.id);
+                const subagents = projection?.subagents ?? [];
+                const remotePending = remotePendingRequestsSummary(subagents);
+                let pendingRuntimeRequestDurableCreatedAt: DateTime.Utc | null =
+                  t.pendingRuntimeRequest?.createdAt ?? null;
+                if (t.pendingRuntimeRequest !== null && projection !== undefined) {
+                  const matchingCard = projection.turnItems.find(
+                    (item) =>
+                      (item.type === "secret_request" || item.type === "link_request") &&
+                      RuntimeRequestId.make(item.id) === t.pendingRuntimeRequest?.id,
+                  );
+                  if (matchingCard !== undefined) {
+                    pendingRuntimeRequestDurableCreatedAt = matchingCard.startedAt;
+                  }
+                }
                 return {
                   id: t.id,
                   projectId: t.projectId,
@@ -13521,11 +13558,15 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
                   latestRunCompletedAt: t.latestRunCompletedAt,
                   latestRunStopRequested: t.latestRunStopRequested,
                   pendingRuntimeRequest: t.pendingRuntimeRequest,
+                  pendingRuntimeRequestDurableCreatedAt,
                   pendingBackgroundTasks: t.pendingBackgroundTasks,
                   ...(t.remotePendingRequest === undefined
                     ? {}
                     : { remotePendingRequest: t.remotePendingRequest }),
                   remotePendingRequests: remotePending.requests,
+                  ...(subagents.some((task) => task.remoteChild != null)
+                    ? { hasRemoteChild: true }
+                    : {}),
                 };
               }),
           })),
