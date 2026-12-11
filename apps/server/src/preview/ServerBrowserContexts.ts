@@ -604,17 +604,18 @@ export class ServerBrowserContexts {
     await NodeFSP.mkdir(directory, { recursive: true });
     const { executable, ...options } = await this.launchOptions();
     const { chromium } = loadPlaywright();
-    const context = await this.launch(executable, (executablePath) =>
-      chromium.launchPersistentContext(directory, {
+    // release() runs after this callback returns, so a Chrome exit during it is visible here.
+    let closed = false;
+    const context = await this.launch(executable, async (executablePath) => {
+      const launched = await chromium.launchPersistentContext(directory, {
         ...options,
         ...contextOptions,
         executablePath,
-      }),
-    );
-    // The caller listens for close only once this returns, so a close meanwhile fails the start.
-    let closed = false;
-    context.once("close", () => {
-      closed = true;
+      });
+      launched.once("close", () => {
+        closed = true;
+      });
+      return launched;
     });
     try {
       const [first, ...rest] = context.pages();
@@ -631,7 +632,12 @@ export class ServerBrowserContexts {
       return context;
     } catch (error) {
       this.endingContexts.add(context);
-      await context.close().catch(constVoid);
+      try {
+        await context.close();
+      } catch (closeError) {
+        if (closeError instanceof Error) closeError.cause ??= error;
+        throw closeError;
+      }
       throw error;
     }
   }
@@ -701,8 +707,18 @@ export class ServerBrowserContexts {
       if (pending) {
         this.contexts.delete(key);
         const context = await pending.catch(() => undefined);
-        if (context) this.endingContexts.add(context);
-        await context?.close();
+        if (context) {
+          this.endingContexts.add(context);
+          try {
+            await context.close();
+          } catch (cause) {
+            // Chrome is still alive. Keep the context so a retry closes it
+            // instead of deleting the profile directory underneath it.
+            this.endingContexts.delete(context);
+            if (!this.contexts.has(key)) this.contexts.set(key, pending);
+            throw cause;
+          }
+        }
       }
       await NodeFSP.rm(this.profileDirectory(profileId), { recursive: true, force: true });
     })();

@@ -239,6 +239,24 @@ describe("ServerBrowserContexts", () => {
     await pool.close();
   });
 
+  it("leaves the profile directory in place when close fails, and a retry does not delete a live profile", async () => {
+    const human = makeContext();
+    human.close.mockRejectedValueOnce(new Error("close failed"));
+    human.close.mockRejectedValueOnce(new Error("close failed"));
+    launches.persistent.mockResolvedValue(human as unknown as BrowserContext);
+    const pool = new ServerBrowserContexts(options());
+    await pool.contextFor("work-team");
+    await expect(pool.clearProfile("work-team")).rejects.toThrow("close failed");
+    expect(launches.rm).not.toHaveBeenCalled();
+    await expect(pool.clearProfile("work-team")).rejects.toThrow("close failed");
+    expect(human.close).toHaveBeenCalledTimes(2);
+    expect(launches.rm).not.toHaveBeenCalled();
+    await pool.clearProfile("work-team");
+    expect(human.close).toHaveBeenCalledTimes(3);
+    expect(launches.rm).toHaveBeenCalledOnce();
+    await pool.close();
+  });
+
   it("close waits for an in-flight profile clear to finish", async () => {
     vi.useFakeTimers();
     try {
@@ -445,6 +463,37 @@ describe("ServerBrowserContexts", () => {
       actual: "153.0.1.1",
     });
     expect(browser.close).toHaveBeenCalled();
+    await pool.close();
+  });
+
+  it("reports the close error when a failed start cannot close the context", async () => {
+    const locked = makeContext("HeadlessChrome/155.0.1.2");
+    locked.close.mockRejectedValueOnce(new Error("profile lock held"));
+    launches.persistent.mockResolvedValue(locked as unknown as BrowserContext);
+    const pool = new ServerBrowserContexts(options());
+    const closeFailure = await pool.contextFor("locked").then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(closeFailure).toMatchObject({ message: "profile lock held" });
+    expect(closeFailure).toMatchObject({ cause: { actual: "155.0.1.2" } });
+    await pool.close();
+  });
+
+  it("observes a Chrome exit while the launcher releases and does not cache that context", async () => {
+    const human = makeContext();
+    const { configuration, release } = withLauncher();
+    release.mockImplementationOnce(async () => {
+      await human.close();
+    });
+    launches.persistent
+      .mockResolvedValueOnce(human as unknown as BrowserContext)
+      .mockResolvedValue(makeContext() as unknown as BrowserContext);
+    const pool = new ServerBrowserContexts(configuration);
+    await expect(pool.contextFor("default")).rejects.toThrow("closed while it started");
+    const reopened = await pool.contextFor("default");
+    expect(reopened).not.toBe(human);
+    expect(launches.persistent).toHaveBeenCalledTimes(2);
     await pool.close();
   });
 
