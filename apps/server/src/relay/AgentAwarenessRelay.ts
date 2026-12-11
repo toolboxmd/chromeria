@@ -343,7 +343,7 @@ interface ChildWaitEntry extends SubagentRequestAwareness {
   readonly source: "local" | "remote";
 }
 
-function isExpiredRemoteWait(
+function isExpiredWait(
   wait: Pick<SubagentRequestAwareness, "updatedAt" | "waitsForInput">,
   nowMs: number,
 ): boolean {
@@ -377,7 +377,7 @@ function childUserWaits(
     });
   }
   for (const remote of thread.remotePendingRequests ?? []) {
-    if (isExpiredRemoteWait(remote, nowMs)) continue;
+    if (isExpiredWait(remote, nowMs)) continue;
     waits.push({
       source: "remote",
       requestId: remote.requestId,
@@ -388,42 +388,78 @@ function childUserWaits(
   return waits;
 }
 
-function hasParentLocalWait(thread: AgentAwarenessThread): boolean {
+function parentLocalWaitExpiryTarget(thread: AgentAwarenessThread): {
+  readonly phase: "waiting_for_approval" | "waiting_for_input";
+  readonly updatedAt: string;
+} | null {
   if (
     thread.pendingRuntimeRequest !== null &&
     thread.pendingRuntimeRequest.kind !== "auth_refresh"
   ) {
-    return true;
+    return {
+      phase:
+        thread.pendingRuntimeRequest.kind === "user_input"
+          ? "waiting_for_input"
+          : "waiting_for_approval",
+      updatedAt: DateTime.formatIso(thread.pendingRuntimeRequest.createdAt),
+    };
   }
-  return (thread.pendingBackgroundTasks ?? []).some((task) => task.needsUserAction === true);
+  const actionTasks = (thread.pendingBackgroundTasks ?? []).filter(
+    (task) => task.needsUserAction === true,
+  );
+  if (actionTasks.length === 0) return null;
+  let newestMs = Number.NEGATIVE_INFINITY;
+  let newestIso: string | null = null;
+  for (const task of actionTasks) {
+    const parsed =
+      task.needsUserActionAt !== undefined ? DateTime.make(task.needsUserActionAt) : Option.none();
+    const dt = Option.isSome(parsed) ? parsed.value : thread.updatedAt;
+    if (dt.epochMilliseconds > newestMs) {
+      newestMs = dt.epochMilliseconds;
+      newestIso = DateTime.formatIso(dt);
+    }
+  }
+  return newestIso === null ? null : { phase: "waiting_for_input", updatedAt: newestIso };
 }
 
-function selectPendingChildWait(
+function selectPendingChildWaits(
   waits: ReadonlyArray<ChildWaitEntry>,
   nowMs: number,
-): ChildWaitEntry | null {
+): {
+  readonly newestLocal: ChildWaitEntry | null;
+  readonly newestLiveLocal: ChildWaitEntry | null;
+  readonly primaryLiveRemote: ChildWaitEntry | null;
+} {
   let newestLocal: ChildWaitEntry | null = null;
-  let primaryRemote: ChildWaitEntry | null = null;
+  let newestLiveLocal: ChildWaitEntry | null = null;
+  let primaryLiveRemote: ChildWaitEntry | null = null;
   for (const wait of waits) {
     if (wait.source === "local") {
       if (newestLocal === null || DateTime.isGreaterThan(wait.updatedAt, newestLocal.updatedAt)) {
         newestLocal = wait;
       }
+      if (
+        !isExpiredWait(wait, nowMs) &&
+        (newestLiveLocal === null ||
+          DateTime.isGreaterThan(wait.updatedAt, newestLiveLocal.updatedAt))
+      ) {
+        newestLiveLocal = wait;
+      }
       continue;
     }
-    if (isExpiredRemoteWait(wait, nowMs)) continue;
+    if (isExpiredWait(wait, nowMs)) continue;
     if (
-      primaryRemote === null ||
-      Number(wait.waitsForInput === true) < Number(primaryRemote.waitsForInput === true) ||
-      (Number(wait.waitsForInput === true) === Number(primaryRemote.waitsForInput === true) &&
-        (DateTime.isLessThan(wait.updatedAt, primaryRemote.updatedAt) ||
-          (DateTime.Equivalence(wait.updatedAt, primaryRemote.updatedAt) &&
-            wait.requestId.localeCompare(primaryRemote.requestId) < 0)))
+      primaryLiveRemote === null ||
+      Number(wait.waitsForInput === true) < Number(primaryLiveRemote.waitsForInput === true) ||
+      (Number(wait.waitsForInput === true) === Number(primaryLiveRemote.waitsForInput === true) &&
+        (DateTime.isLessThan(wait.updatedAt, primaryLiveRemote.updatedAt) ||
+          (DateTime.Equivalence(wait.updatedAt, primaryLiveRemote.updatedAt) &&
+            wait.requestId.localeCompare(primaryLiveRemote.requestId) < 0)))
     ) {
-      primaryRemote = wait;
+      primaryLiveRemote = wait;
     }
   }
-  return newestLocal ?? primaryRemote;
+  return { newestLocal, newestLiveLocal, primaryLiveRemote };
 }
 
 function resolveAgentAwarenessRelayPublishSnapshot(input: {
@@ -454,33 +490,63 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
       reason: "project-not-found",
     };
   }
-  const parentLocalWait = hasParentLocalWait(input.thread.value);
-  const selectedChildWait = parentLocalWait
-    ? null
-    : selectPendingChildWait(input.activeChildWaits, input.nowMs);
+  const { newestLocal, newestLiveLocal, primaryLiveRemote } = selectPendingChildWaits(
+    input.activeChildWaits,
+    input.nowMs,
+  );
+  const parentWaitTarget = parentLocalWaitExpiryTarget(input.thread.value);
+  const hasLiveParentWait =
+    parentWaitTarget !== null && !isExpiredAgentActivityState(parentWaitTarget, input.nowMs);
+  const hasLiveLocalWait = hasLiveParentWait || newestLiveLocal !== null;
+
   // Relay alerting uses only timestamped remote waits (already fed into activeChildWaits from
   // remotePendingRequests); ignore shell-only remotePendingRequest so undated pre-upgrade rows
   // stay visible in the thread shell without alerting under thread.updatedAt.
-  const projected = projectThreadAwarenessV2({
+  const awarenessInput = {
     environmentId: input.environmentId,
     project: input.project.value,
     thread: { ...input.thread.value, remotePendingRequest: null },
-    pendingSubagentRequest: selectedChildWait,
-  });
-  // Anchor a remote wait's timestamp to its own observation time rather than thread.updatedAt,
-  // which advances on stale-link updates, sibling task updates, and renames, so restart catch-up
-  // reproduces the exact same updatedAt and never re-alerts.
-  const state =
-    projected !== null && selectedChildWait?.source === "remote"
-      ? { ...projected, updatedAt: DateTime.formatIso(selectedChildWait.updatedAt) }
-      : projected;
-  const childAlertKey =
-    state === null ||
-    (state.phase !== "waiting_for_approval" && state.phase !== "waiting_for_input")
-      ? null
-      : selectedChildWait !== null
-        ? `${selectedChildWait.source}:${selectedChildWait.requestId}`
+  };
+  let state: RelayAgentActivityState | null;
+  let childAlertKey: string | null;
+  if (!hasLiveLocalWait && primaryLiveRemote !== null) {
+    // A live remote wait always beats an expired local wait (or no local wait).
+    // Clear any expired parent-local wait markers so projectThreadAwarenessV2 projects the
+    // winning live remote wait's phase, anchored to its own observation timestamp.
+    const projected = projectThreadAwarenessV2({
+      ...awarenessInput,
+      thread: {
+        ...awarenessInput.thread,
+        pendingRuntimeRequest: null,
+        pendingBackgroundTasks: (awarenessInput.thread.pendingBackgroundTasks ?? []).filter(
+          (task) => task.needsUserAction !== true,
+        ),
+      },
+      pendingSubagentRequest: primaryLiveRemote,
+    });
+    state =
+      projected !== null
+        ? { ...projected, updatedAt: DateTime.formatIso(primaryLiveRemote.updatedAt) }
         : null;
+    childAlertKey =
+      state !== null && isWaitingPhase(state.phase)
+        ? `remote:${primaryLiveRemote.requestId}`
+        : null;
+  } else {
+    // Pure local path (or live local wait winning over remote): match main's exact projection,
+    // including passing the local child wait so updatedAt is max(parent, child).
+    const localChild = newestLiveLocal ?? newestLocal;
+    state = projectThreadAwarenessV2({
+      ...awarenessInput,
+      pendingSubagentRequest: localChild,
+    });
+    const childDrivesWait =
+      localChild !== null && state?.phase !== projectThreadAwarenessV2(awarenessInput)?.phase;
+    childAlertKey =
+      childDrivesWait && state !== null && isWaitingPhase(state.phase)
+        ? `local:${localChild.requestId}`
+        : null;
+  }
   return {
     projectId: input.thread.value.projectId,
     state: snoozedCompletion(input.thread.value, state)
@@ -534,7 +600,7 @@ export function resolveAgentAwarenessRelayActiveThreadIds(input: {
       continue;
     }
     const remotePendingRequests = (thread.remotePendingRequests ?? []).filter(
-      (request) => !isExpiredRemoteWait(request, nowMs),
+      (request) => !isExpiredWait(request, nowMs),
     );
     const remotePendingKind =
       remotePendingRequests.length === 0
@@ -799,33 +865,40 @@ export const make = Effect.gen(function* () {
     const project = Option.isSome(thread)
       ? yield* projects.getById(thread.value.projectId)
       : Option.none<Project>();
+    const nowMs = (yield* DateTime.now).epochMilliseconds;
     const activeChildWaitsByKey = new Map<string, ChildWaitEntry>();
-    if (Option.isNone(thread) || !hasParentLocalWait(thread.value)) {
-      let trackedChildWaits = yield* currentSubagentRequestsFor(threadId);
-      // Only discover untracked siblings before catch-up when neither the parent nor any already
-      // tracked local child carries a live wait, so discovery never delays or blocks local waits.
-      if (
-        Option.isSome(thread) &&
-        isListedThreadLineage(thread.value.lineage) &&
-        !trackedChildWaits.some((wait) => wait.source === "local") &&
-        !allChildWaitsSeeded &&
-        !seededRootThreadIds.has(thread.value.lineage.rootThreadId)
-      ) {
-        yield* seedWaitingChildrenForRoot(thread.value);
-        trackedChildWaits = yield* currentSubagentRequestsFor(threadId);
-      }
-      for (const wait of trackedChildWaits) {
-        const key = `${wait.source}:${wait.requestId}`;
-        const existing = activeChildWaitsByKey.get(key);
-        if (existing === undefined || DateTime.isGreaterThan(wait.updatedAt, existing.updatedAt)) {
-          activeChildWaitsByKey.set(key, wait);
-        }
+    let trackedChildWaits = yield* currentSubagentRequestsFor(threadId);
+    const parentWaitTarget = Option.isSome(thread)
+      ? parentLocalWaitExpiryTarget(thread.value)
+      : null;
+    const hasLiveParentWait =
+      parentWaitTarget !== null && !isExpiredAgentActivityState(parentWaitTarget, nowMs);
+    const hasLiveTrackedLocalChild = trackedChildWaits.some(
+      (wait) => wait.source === "local" && !isExpiredWait(wait, nowMs),
+    );
+    // Only discover untracked siblings before catch-up when neither the parent nor any already
+    // tracked local child carries a live wait, so discovery never delays or blocks local waits.
+    if (
+      Option.isSome(thread) &&
+      isListedThreadLineage(thread.value.lineage) &&
+      !hasLiveParentWait &&
+      !hasLiveTrackedLocalChild &&
+      !allChildWaitsSeeded &&
+      !seededRootThreadIds.has(thread.value.lineage.rootThreadId)
+    ) {
+      yield* seedWaitingChildrenForRoot(thread.value);
+      trackedChildWaits = yield* currentSubagentRequestsFor(threadId);
+    }
+    for (const wait of trackedChildWaits) {
+      const key = `${wait.source}:${wait.requestId}`;
+      const existing = activeChildWaitsByKey.get(key);
+      if (existing === undefined || DateTime.isGreaterThan(wait.updatedAt, existing.updatedAt)) {
+        activeChildWaitsByKey.set(key, wait);
       }
     }
-    const nowMs = (yield* DateTime.now).epochMilliseconds;
     if (Option.isSome(thread)) {
       for (const request of thread.value.remotePendingRequests ?? []) {
-        if (isExpiredRemoteWait(request, nowMs)) continue;
+        if (isExpiredWait(request, nowMs)) continue;
         const key = `remote:${request.requestId}`;
         const existing = activeChildWaitsByKey.get(key);
         if (
