@@ -12416,14 +12416,54 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             });
             const localPendingWaits: Array<LocalPendingWaitAwareness> = [];
             for (const reqRow of pendingRuntimeRequestRowsByThreadId.get(row.thread_id) ?? []) {
-              const req = yield* decodeRuntimeRequestPayload(reqRow.payload_json);
+              const req = yield* decodeRuntimeRequestPayload(reqRow.payload_json).pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "treating malformed pending runtime request as live for awareness liveness",
+                      {
+                        threadId: row.thread_id,
+                        cause: Cause.pretty(cause),
+                      },
+                    ).pipe(Effect.as(null)),
+                ),
+              );
+              if (req === null) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: null,
+                });
+                continue;
+              }
               localPendingWaits.push({
                 kind: req.kind,
                 durableCreatedAt: req.createdAt,
               });
             }
             for (const cardRow of pendingSecretCardRowsByThreadId.get(row.thread_id) ?? []) {
-              const item = yield* decodeTurnItemPayload(cardRow.payload_json);
+              const item = yield* decodeTurnItemPayload(cardRow.payload_json).pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "treating malformed waiting secret_request card as live for awareness liveness",
+                      {
+                        threadId: row.thread_id,
+                        cause: Cause.pretty(cause),
+                      },
+                    ).pipe(Effect.as(null)),
+                ),
+              );
+              if (item === null) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: null,
+                });
+                continue;
+              }
               if (secretRequestAsPendingInput(item) !== null) {
                 localPendingWaits.push({
                   kind: "user_input",
@@ -12433,7 +12473,27 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               }
             }
             for (const cardRow of pendingLinkCardRowsByThreadId.get(row.thread_id) ?? []) {
-              const item = yield* decodeTurnItemPayload(cardRow.payload_json);
+              const item = yield* decodeTurnItemPayload(cardRow.payload_json).pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "treating malformed waiting link_request card as live for awareness liveness",
+                      {
+                        threadId: row.thread_id,
+                        cause: Cause.pretty(cause),
+                      },
+                    ).pipe(Effect.as(null)),
+                ),
+              );
+              if (item === null) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: null,
+                });
+                continue;
+              }
               if (
                 item.type === "link_request" &&
                 linkCardStillAsks(item, state.latestUserAuthoredMessageAt) &&
