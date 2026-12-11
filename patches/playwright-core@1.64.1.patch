@@ -1,5 +1,5 @@
 diff --git a/lib/coreBundle.js b/lib/coreBundle.js
-index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b629955ba1 100644
+index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..b3d8e140095e2429c1e56ea4fab1d8707a118841 100644
 --- a/lib/coreBundle.js
 +++ b/lib/coreBundle.js
 @@ -17300,6 +17300,7 @@ var init_validator = __esm({
@@ -115,7 +115,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
        }
        page() {
          return this._page;
-@@ -23407,6 +23447,27 @@ var init_screencast = __esm({
+@@ -23407,6 +23447,29 @@ var init_screencast = __esm({
  });
  
  // packages/playwright-core/src/server/page.ts
@@ -123,6 +123,8 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
 +// Adapted from rebrowser-patches v1.1.3 (MIT).
 +function chromeriaBindingsControllerSource() {
 +  const source14 = source6;
++  if (!chromeriaSkipRuntime())
++    return source14;
 +  const call = "    this._global[this._globalBindingName](JSON.stringify(payload));\n";
 +  const retry2 = [
 +    "    const json = JSON.stringify(payload);",
@@ -143,7 +145,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
  async function ariaSnapshotJSONForFrame(progress2, frame, selector, options = {}) {
    const snapshot3 = await frame.retryWithProgressAndTimeouts(progress2, [1e3, 2e3, 4e3, 8e3], async (progress3, continuePolling) => {
      try {
-@@ -23700,8 +23761,8 @@ var init_page = __esm({
+@@ -23700,8 +23763,8 @@ var init_page = __esm({
            return;
          await PageBinding.dispatch(this, payload, context);
        }
@@ -154,7 +156,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
          const intercepted = this.frameManager.interceptConsoleMessage(message);
          if (intercepted) {
            args.forEach((arg2) => arg2.dispose());
-@@ -24213,11 +24274,25 @@ var init_page = __esm({
+@@ -24213,11 +24276,25 @@ var init_page = __esm({
          this.emit(_Worker.Events.Close, this);
          this.openScope.close(new Error("Worker closed"));
        }
@@ -182,7 +184,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
        }
        async disconnect(progress2, options = {}) {
          if (!this._onDisconnect)
-@@ -24234,7 +24309,7 @@ var init_page = __esm({
+@@ -24234,7 +24311,7 @@ var init_page = __esm({
          return new InitScript(browserContext, `
        (() => {
          const module = {};
@@ -191,7 +193,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
          const property = '${kBindingsControllerProperty}';
          if (!globalThis[property])
            globalThis[property] = new (module.exports.BindingsController())(globalThis, '${_PageBinding.kBindingName}');
-@@ -24538,6 +24613,12 @@ var init_frames = __esm({
+@@ -24538,6 +24615,12 @@ var init_frames = __esm({
          } else {
            frame._currentDocument = { documentId, request: void 0 };
          }
@@ -204,7 +206,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
          frame._onClearLifecycle();
          const navigationEvent = { url: url3, name, newDocument: frame._currentDocument, isPublic: true };
          this._fireInternalFrameNavigation(frame, navigationEvent);
-@@ -24751,6 +24832,8 @@ var init_frames = __esm({
+@@ -24751,6 +24834,8 @@ var init_frames = __esm({
          this._firedNetworkIdleSelf = false;
          this._url = "";
          this._contextData = /* @__PURE__ */ new Map();
@@ -213,7 +215,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
          this._childFrames = /* @__PURE__ */ new Set();
          this._name = "";
          this._inflightRequests = /* @__PURE__ */ new Set();
-@@ -24832,16 +24915,16 @@ var init_frames = __esm({
+@@ -24832,16 +24917,16 @@ var init_frames = __esm({
          }
        }
        nonStallingRawEvaluateInExistingMainContext(expression2) {
@@ -234,7 +236,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
            if (!context)
              throw new Error("Frame does not yet have the execution context");
            return context.evaluateExpression(expression2, { isFunction: false });
-@@ -24972,13 +25055,59 @@ var init_frames = __esm({
+@@ -24972,13 +25057,59 @@ var init_frames = __esm({
        async frameElement(progress2) {
          return await progress2.race(this._page.delegate.getFrameElement(this));
        }
@@ -299,11 +301,11 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
          });
        }
        mainContext() {
-@@ -25795,9 +25924,12 @@ var init_frames = __esm({
+@@ -25795,9 +25926,12 @@ var init_frames = __esm({
        _onDetached() {
          this._stopNetworkIdleTimer();
          this._detachedScope.close(new Error("Frame was detached"));
-+        const frameSession = this._chromeriaFrameSession();
++        const frameSession = chromeriaSkipRuntime() ? this._chromeriaFrameSession() : void 0;
          for (const data of this._contextData.values()) {
 -          if (data.context)
 +          if (data.context) {
@@ -313,7 +315,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
            data.contextPromise.resolve({ destroyedReason: "Frame was detached" });
          }
          if (this._parentFrame)
-@@ -36406,6 +36538,62 @@ var init_crConnection = __esm({
+@@ -36406,6 +36540,62 @@ var init_crConnection = __esm({
          }
          this._callbacks.clear();
        }
@@ -376,7 +378,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
      };
      CDPSession = class _CDPSession extends SdkObject {
        constructor(parentSession, sessionId) {
-@@ -38661,7 +38849,7 @@ var init_crPage = __esm({
+@@ -38661,7 +38851,7 @@ var init_crPage = __esm({
          this._coverage = new CRCoverage(client);
          this._browserContext = browserContext;
          this._page = new Page(this, browserContext);
@@ -385,7 +387,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
          this._networkManager = new CRNetworkManager(this._page, null);
          this.updateOffline();
          this.updateExtraHTTPHeaders();
-@@ -38936,6 +39124,9 @@ var init_crPage = __esm({
+@@ -38936,6 +39126,9 @@ var init_crPage = __esm({
        }
        _addRendererListeners() {
          this._eventListeners.push(...[
@@ -395,7 +397,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
            eventsHelper.addEventListener(this._client, "Log.entryAdded", (event) => this._onLogEntryAdded(event)),
            eventsHelper.addEventListener(this._client, "Page.fileChooserOpened", (event) => this._onFileChooserOpened(event)),
            eventsHelper.addEventListener(this._client, "Page.frameAttached", (event) => this._onFrameAttached(event.frameId, event.parentFrameId)),
-@@ -38946,7 +39137,6 @@ var init_crPage = __esm({
+@@ -38946,7 +39139,6 @@ var init_crPage = __esm({
            eventsHelper.addEventListener(this._client, "Page.javascriptDialogClosed", () => this._onDialogClosed()),
            eventsHelper.addEventListener(this._client, "Page.navigatedWithinDocument", (event) => this._onFrameNavigatedWithinDocument(event.frameId, event.url)),
            eventsHelper.addEventListener(this._client, "Runtime.bindingCalled", (event) => this._onBindingCalled(event)),
@@ -403,7 +405,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
            eventsHelper.addEventListener(this._client, "Runtime.exceptionThrown", (exception) => this._handleException(exception.exceptionDetails)),
            eventsHelper.addEventListener(this._client, "Runtime.executionContextCreated", (event) => this._onExecutionContextCreated(event.context)),
            eventsHelper.addEventListener(this._client, "Runtime.executionContextDestroyed", (event) => this._onExecutionContextDestroyed(event.executionContextId)),
-@@ -39006,7 +39196,8 @@ var init_crPage = __esm({
+@@ -39006,7 +39198,8 @@ var init_crPage = __esm({
            }),
            this._client.send("Log.enable", {}),
            lifecycleEventsEnabled = this._client.send("Page.setLifecycleEventsEnabled", { enabled: true }),
@@ -413,7 +415,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
            this._client.send("Page.addScriptToEvaluateOnNewDocument", {
              source: "",
              worldName: this._crPage.utilityWorldName
-@@ -39221,6 +39412,8 @@ var init_crPage = __esm({
+@@ -39221,6 +39414,8 @@ var init_crPage = __esm({
          }
          const url3 = event.targetInfo.url;
          const worker = new Worker(this._page, url3);
@@ -422,7 +424,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
          this._page.addWorker(event.sessionId, worker);
          this._workerSessions.set(event.sessionId, session);
          session.once("Runtime.executionContextCreated", async (event2) => {
-@@ -39230,17 +39423,31 @@ var init_crPage = __esm({
+@@ -39230,17 +39425,31 @@ var init_crPage = __esm({
            session.on("Inspector.workerScriptLoaded", () => worker.workerScriptLoaded());
          else
            worker.workerScriptLoaded();
@@ -459,7 +461,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
          session.on("Runtime.exceptionThrown", (exception) => this._page.addPageError(exceptionToError(exception.exceptionDetails), stackTraceToLocation(exception.exceptionDetails.stackTrace)));
        }
        _removeWorkerSession(sessionId) {
-@@ -39287,7 +39494,18 @@ var init_crPage = __esm({
+@@ -39287,7 +39496,18 @@ var init_crPage = __esm({
        async _onBindingCalled(event) {
          const pageOrError = await this._crPage._page.waitForInitializedOrError();
          if (!(pageOrError instanceof Error)) {
@@ -479,7 +481,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
            if (context)
              await this._page.onBindingCalled(event.payload, context);
          }
-@@ -39321,6 +39539,17 @@ var init_crPage = __esm({
+@@ -39321,6 +39541,17 @@ var init_crPage = __esm({
            this._crPage.didClose();
          }
        }
@@ -497,7 +499,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
        _onLogEntryAdded(event) {
          const { level, text: text2, args, source: source14, url: url3, lineNumber } = event.entry;
          if (args)
-@@ -39605,6 +39834,8 @@ var init_crServiceWorker = __esm({
+@@ -39605,6 +39836,8 @@ var init_crServiceWorker = __esm({
        constructor(browserContext, session, url3) {
          super(browserContext, url3);
          this._session = session;
@@ -506,7 +508,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
          this.browserContext = browserContext;
          if (!process.env.PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK)
            this._networkManager = new CRNetworkManager(null, this);
-@@ -39630,15 +39861,32 @@ var init_crServiceWorker = __esm({
+@@ -39630,15 +39863,32 @@ var init_crServiceWorker = __esm({
            ).catch(() => {
            });
          }
@@ -548,7 +550,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
          session.send("Runtime.runIfWaitingForDebugger").catch((e) => {
          });
          session.on("Inspector.targetReloadedAfterCrash", () => {
-@@ -44297,7 +44545,7 @@ var init_crDevTools = __esm({
+@@ -44297,7 +44547,7 @@ var init_crDevTools = __esm({
            }).catch((e) => null);
          });
          Promise.all([
@@ -557,7 +559,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
            session.send("Runtime.addBinding", { name: kBindingName2 }),
            session.send("Page.enable"),
            session.send("Page.addScriptToEvaluateOnNewDocument", { source: `
-@@ -55375,7 +55623,8 @@ var init_pageDispatcher = __esm({
+@@ -55375,7 +55625,8 @@ var init_pageDispatcher = __esm({
              text: message.text(),
              args: message.args().map((a) => JSHandleDispatcher.fromJSHandle(this, a)),
              location: message.location(),
@@ -567,7 +569,7 @@ index 6893f1cf133efec2c5dccc35c77cc7a53870ccbc..eeaf686204d638504c9a5e724231e3b6
            });
          });
          this.addObjectListener(Worker.Events.Close, () => {
-@@ -55753,7 +56002,8 @@ var init_browserContextDispatcher = __esm({
+@@ -55753,7 +56004,8 @@ var init_browserContextDispatcher = __esm({
              return JSHandleDispatcher.fromJSHandle(jsScope, a);
            }),
            location: message.location(),
