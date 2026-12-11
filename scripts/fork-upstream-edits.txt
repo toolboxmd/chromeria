@@ -1099,4 +1099,5 @@ packages/client-runtime/src/state/threadDetail.test.ts
 # Playwright Runtime.enable patch (#993, #998, #1278)
 apps/desktop/src/preview/CdpRelay.test.ts
 apps/desktop/src/preview/CdpRelay.ts
+apps/web/scripts/verify-built-boot.ts
 third-party-licenses.config.json

@@ -20,7 +20,13 @@ const browser = await chromium.launch();
 try {
   const page = await browser.newPage();
   const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.stack ?? error.message));
+  // Chromeria's playwright-core patch omits Runtime.enable by default; enable it on a dedicated
+  // CDP session here so boot-check failures still print full uncaught exception stacks.
+  const cdp = await page.context().newCDPSession(page);
+  cdp.on("Runtime.exceptionThrown", ({ exceptionDetails }) => {
+    errors.push(exceptionDetails.exception?.description ?? exceptionDetails.text);
+  });
+  await cdp.send("Runtime.enable");
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
   });

@@ -4913,6 +4913,7 @@ sources and reasons.
   "upstreamFiles": [
     "apps/desktop/src/preview/CdpRelay.test.ts",
     "apps/desktop/src/preview/CdpRelay.ts",
+    "apps/web/scripts/verify-built-boot.ts",
     "third-party-licenses.config.json"
   ],
   "sharedFiles": [
