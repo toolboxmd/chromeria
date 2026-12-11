@@ -4006,6 +4006,96 @@ describe("unsaved ignored files and owning-thread wake (#1246)", () => {
         }),
       ),
   );
+
+  it.live(
+    "keeps anchored project regenerable patterns root-relative for populated submodules",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, worktree, submodule, command } = yield* submoduleCleanupFixture({
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: 8,
+            worktreeOnDelete: true,
+            regenerableIgnoredPaths: ["/generated/"],
+          });
+          const subExclude = (yield* command(submodule, [
+            "rev-parse",
+            "--git-path",
+            "info/exclude",
+          ])).stdout.trim();
+          yield* fs.writeFileString(subExclude, "generated/\n");
+          yield* fs.makeDirectory(`${submodule}/generated`, { recursive: true });
+          yield* fs.writeFileString(`${submodule}/generated/result.txt`, "keep me\n");
+
+          const report = yield* service.runNow;
+          expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+            outcome: "kept",
+          });
+          expect(yield* fs.readFileString(`${submodule}/generated/result.txt`)).toBe("keep me\n");
+        }),
+      ),
+  );
+
+  it.live(
+    "keeps an ordinary worktree when a non-regenerable ignored file is written right before deletion",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          let targetWorktree: string | undefined;
+          let targetAdminModules: string | undefined;
+          let modulesChecks = 0;
+          let injected = false;
+          const hookedFs: FileSystem.FileSystem = {
+            ...baseFs,
+            exists: (filePath) =>
+              Effect.gen(function* () {
+                if (
+                  targetAdminModules !== undefined &&
+                  targetWorktree !== undefined &&
+                  filePath === targetAdminModules
+                ) {
+                  modulesChecks += 1;
+                  // 1st check is submoduleRemoval; 2nd is inside removeLinkedWorktree.
+                  if (!injected && modulesChecks === 2) {
+                    injected = true;
+                    yield* baseFs.makeDirectory(`${targetWorktree}/_work`, { recursive: true });
+                    yield* baseFs.writeFileString(
+                      `${targetWorktree}/_work/late.jsonl`,
+                      '{"late":true}\n',
+                    );
+                  }
+                }
+                return yield* baseFs.exists(filePath);
+              }),
+          };
+          const { service, fs, repo, worktree, command, dispatchedCommands } =
+            yield* mergedWorktreeFixture.pipe(
+              Effect.provideService(FileSystem.FileSystem, hookedFs),
+            );
+          yield* fs.writeFileString(`${repo}/.git/info/exclude`, "_work/\n");
+          targetWorktree = worktree;
+          const adminDir = (yield* command(worktree, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
+          targetAdminModules = `${adminDir}/modules`;
+
+          const report = yield* service.runNow;
+          expect(injected).toBe(true);
+          expect(report.entries[0]).toMatchObject({
+            outcome: "kept",
+            reason: "Has ignored files (_work/)",
+          });
+          expect(yield* fs.readFileString(`${worktree}/_work/late.jsonl`)).toBe('{"late":true}\n');
+          expect(
+            dispatchedCommands.some(
+              (cmd) => cmd.type === "message.dispatch" && cmd.text.includes("_work/"),
+            ),
+          ).toBe(true);
+        }),
+      ),
+  );
 });
 
 describe("closed-unmerged pull request cleanup (#197)", () => {

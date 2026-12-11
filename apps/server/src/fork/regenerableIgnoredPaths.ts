@@ -150,8 +150,16 @@ const MAX_PRUNED_WALK_DEPTH = 16;
  */
 export const inspectIgnoredDirectoryPruned = Effect.fn(
   "RegenerableIgnoredPaths.inspectIgnoredDirectoryPruned",
-)(function* (worktreePath: string, dirEntry: string, patterns: ReadonlyArray<CompiledPattern>) {
+)(function* (
+  worktreePath: string,
+  dirEntry: string,
+  patterns: ReadonlyArray<CompiledPattern>,
+  matchPrefix = "",
+) {
   const normalizedDir = normalizeEntry(dirEntry);
+  const normalizedPrefix = matchPrefix.replace(/^\/+|\/+$/g, "");
+  const matchTarget = (rel: string) =>
+    normalizedPrefix !== "" ? `${normalizedPrefix}/${rel}` : rel;
   const nonRegenerable: string[] = [];
   let sawRegenerable = false;
   let visited = 0;
@@ -182,7 +190,7 @@ export const inspectIgnoredDirectoryPruned = Effect.fn(
       const childRel = dirent.isDirectory()
         ? `${relDir}${dirent.name}/`
         : `${relDir}${dirent.name}`;
-      if (matchesCompiledRegenerablePath(childRel, patterns)) {
+      if (matchesCompiledRegenerablePath(matchTarget(childRel), patterns)) {
         sawRegenerable = true;
         continue;
       }
