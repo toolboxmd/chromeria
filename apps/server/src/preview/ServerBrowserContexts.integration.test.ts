@@ -176,62 +176,120 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
     async ({ name, profile, isolation }) => {
       await withPool(`webauthn-${name}`, async (pool) => {
         const context = await pool.contextFor(profile, isolation);
-        const document = `<!doctype html><script>
-        window.results = (async () => {
-          const start = performance.now();
-          const result = (promise) => Promise.race([
-            promise.then(() => "resolved", (error) => error instanceof DOMException ? error.name : "not a DOMException"),
-            new Promise((resolve) => setTimeout(() => resolve("pending"), 2000)),
-          ]);
-          const get = await result(navigator.credentials.get({publicKey: {challenge: new Uint8Array(32)}}));
-          const conditional = await result(navigator.credentials.get({mediation: "conditional", publicKey: {challenge: new Uint8Array(32)}}));
-          const create = await result(navigator.credentials.create({publicKey: {
+        const document = `<!doctype html>
+        <button id="create">create</button>
+        <button id="create-platform">create-platform</button>
+        <script>
+        const result = (promise) => Promise.race([
+          promise.then(() => "resolved", (error) => error instanceof DOMException ? error.name : "not a DOMException"),
+          new Promise((resolve) => setTimeout(() => resolve("pending"), 2000)),
+        ]);
+        const makeCreateOptions = (authenticatorSelection) => ({
+          publicKey: {
             challenge: new Uint8Array(32), rp: {name: "Test"},
             user: {id: new Uint8Array([1]), name: "test", displayName: "Test"},
             pubKeyCredParams: [{type: "public-key", alg: -7}],
+            ...(authenticatorSelection ? {authenticatorSelection} : {}),
+          },
+        });
+        window.createResult = (promise) => Promise.race([
+          promise.then(
+            () => ({name: "resolved", message: ""}),
+            (error) => error instanceof DOMException
+              ? {name: error.name, message: error.message}
+              : {name: "not a DOMException", message: String(error)},
+          ),
+          new Promise((resolve) => setTimeout(() => resolve({name: "pending", message: ""}), 2000)),
+        ]);
+        window.document.getElementById("create").addEventListener("click", () => {
+          window.created = window.createResult(navigator.credentials.create(makeCreateOptions()));
+        });
+        window.document.getElementById("create-platform").addEventListener("click", () => {
+          window.createdPlatform = window.createResult(
+            navigator.credentials.create(makeCreateOptions({authenticatorAttachment: "platform"})),
+          );
+        });
+        window.results = (async () => {
+          const get = await result(navigator.credentials.get({publicKey: {challenge: new Uint8Array(32)}}));
+          const getInternal = await result(navigator.credentials.get({publicKey: {
+            challenge: new Uint8Array(32),
+            allowCredentials: [{type: "public-key", id: new Uint8Array([1, 2, 3, 4]), transports: ["internal"]}],
           }}));
+          const getHybrid = await result(navigator.credentials.get({publicKey: {
+            challenge: new Uint8Array(32),
+            allowCredentials: [{type: "public-key", id: new Uint8Array([1, 2, 3, 4]), transports: ["hybrid"]}],
+          }}));
+          const conditional = await result(navigator.credentials.get({mediation: "conditional", publicKey: {challenge: new Uint8Array(32)}}));
           return {
-            get, conditional, create, elapsed: performance.now() - start,
+            get, getInternal, getHybrid, conditional,
             uvpaa: await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(),
             unsupported: await result(navigator.credentials.create({})),
+            getToString: navigator.credentials.get.toString(),
+            createToString: navigator.credentials.create.toString(),
+            uvpaaToString: PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable.toString(),
+            fnToString: Function.prototype.toString.toString(),
           };
         })();
       </script>`;
-        await context.route("https://**.test/**", (route) =>
-          route.fulfill({
-            contentType: "text/html",
-            body: document,
-          }),
+        const { port } = new URL(origin);
+        // *.localhost origins are trustworthy loopback contexts with no TLS errors,
+        // so removing the WebAuthenticationFilter flag makes these checks hang instead of passing.
+        await context.route(`http://*.localhost:${port}/webauthn*`, (route) =>
+          route.fulfill({ contentType: "text/html", body: document }),
         );
         const page = await context.newPage();
-        // An empty virtual environment reproduces an authenticator that never answers.
-        await (await context.newCDPSession(page)).send("WebAuthn.enable", { enableUI: false });
-        for (const path of ["first", "second"]) {
-          await page.goto(`https://main.example.test/${path}`);
-          await page.evaluate(`(() => {
-          for (const host of ["main.example", "child.other"]) {
-            const frame = document.createElement("iframe");
-            frame.allow = "publickey-credentials-get *; publickey-credentials-create *";
-            frame.src = "https://" + host + ".test/frame";
-            document.documentElement.append(frame);
-          }
-        })()`);
-          await page.waitForLoadState("load");
-          // Frame results are published by their first page script, before any interaction.
-          await Promise.all(
-            page.frames().map(async (frame) => {
-              await frame.waitForFunction("window.results !== undefined");
-              const seen = await frame.evaluate<{ elapsed: number }>("window.results");
-              expect(seen).toMatchObject({
-                get: "NotAllowedError",
-                conditional: "NotAllowedError",
-                create: "NotAllowedError",
-                uvpaa: false,
-                unsupported: "NotSupportedError",
-              });
-              expect(seen.elapsed).toBeLessThan(2000);
-            }),
+        const expectFrameResults = async (
+          frame: (typeof page)["mainFrame"] extends () => infer F ? F : never,
+        ) => {
+          await frame.waitForFunction("window.results !== undefined");
+          const seen = await frame.evaluate("window.results");
+          expect(seen).toEqual({
+            get: "NotAllowedError",
+            getInternal: "NotAllowedError",
+            getHybrid: "NotAllowedError",
+            conditional: "NotAllowedError",
+            uvpaa: false,
+            unsupported: "NotSupportedError",
+            getToString: "function get() { [native code] }",
+            createToString: "function create() { [native code] }",
+            uvpaaToString:
+              "function isUserVerifyingPlatformAuthenticatorAvailable() { [native code] }",
+            fnToString: "function toString() { [native code] }",
+          });
+          // Cross-origin create() requires transient user activation; click separately for each
+          // call so both hit the FIDO filter rather than failing early on missing activation.
+          await frame.click("#create");
+          const created = await frame.evaluate<{ name: string; message: string }>("window.created");
+          expect(created.name).toBe("NotAllowedError");
+          expect(created.message).not.toContain("user activation");
+          await frame.click("#create-platform");
+          const createdPlatform = await frame.evaluate<{ name: string; message: string }>(
+            "window.createdPlatform",
           );
+          expect(createdPlatform.name).toBe("NotAllowedError");
+          expect(createdPlatform.message).not.toContain("user activation");
+        };
+        for (const host of ["main", "second"]) {
+          await page.goto(`http://${host}.localhost:${port}/webauthn`);
+          await expectFrameResults(page.mainFrame());
+          // Attaching and detaching a viewer CDP session must not weaken WebAuthn rejection.
+          const viewer = await context.newCDPSession(page);
+          await viewer.send("Page.enable");
+          await viewer.detach();
+          for (const frameHost of [host, "child"]) {
+            const frameUrl = `http://${frameHost}.localhost:${port}/webauthn-frame`;
+            await page.evaluate(`new Promise((resolve, reject) => {
+              const frame = document.createElement("iframe");
+              frame.allow = "publickey-credentials-get *; publickey-credentials-create *";
+              frame.onload = () => resolve();
+              frame.onerror = () => reject(new Error("iframe failed to load: " + ${JSON.stringify(frameUrl)}));
+              frame.src = ${JSON.stringify(frameUrl)};
+              document.documentElement.append(frame);
+            })`);
+            const child = page.frames().find((frame) => frame.url() === frameUrl);
+            expect(child).toBeDefined();
+            await expectFrameResults(child!);
+          }
           expect(page.frames()).toHaveLength(3);
           expect(
             await page.evaluate('navigator.credentials.get({password: true, mediation: "silent"})'),
