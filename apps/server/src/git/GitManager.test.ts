@@ -1910,6 +1910,24 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       yield* runGit(repoDir, ["branch", "--track", "feature/fork-closed", "origin/main"]);
       yield* runGit(repoDir, ["branch", "--track", "feature/fork-reopened", "origin/main"]);
       yield* runGit(repoDir, [
+        "branch",
+        "--track",
+        "feature/upstream-closed-fork-open",
+        "origin/main",
+      ]);
+      yield* runGit(repoDir, [
+        "branch",
+        "--track",
+        "feature/fork-many-closed-one-open",
+        "origin/main",
+      ]);
+      yield* runGit(repoDir, [
+        "branch",
+        "--track",
+        "feature/fork-merged-and-closed",
+        "origin/main",
+      ]);
+      yield* runGit(repoDir, [
         "push",
         "origin",
         "feature/published",
@@ -1917,6 +1935,9 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         "feature/fork-open",
         "feature/fork-closed",
         "feature/fork-reopened",
+        "feature/upstream-closed-fork-open",
+        "feature/fork-many-closed-one-open",
+        "feature/fork-merged-and-closed",
       ]);
       yield* configureVisibleRemoteUrlWithLocalRewrite(
         repoDir,
@@ -1989,9 +2010,78 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
               headRepositoryNameWithOwner: "contributor/codething-mvp",
               headRepositoryOwnerLogin: "contributor",
             },
+            {
+              number: 17,
+              title: "Open fork PR alongside closed upstream PR",
+              url: "https://github.com/contributor/codething-mvp/pull/17",
+              baseRefName: "main",
+              headRefName: "feature/upstream-closed-fork-open",
+              state: "open",
+              isCrossRepository: false,
+              headRepositoryNameWithOwner: "contributor/codething-mvp",
+              headRepositoryOwnerLogin: "contributor",
+            },
+            ...Array.from({ length: 25 }, (_, index) => ({
+              number: 100 + index,
+              title: `Closed fork PR ${index}`,
+              url: `https://github.com/contributor/codething-mvp/pull/${100 + index}`,
+              baseRefName: "main",
+              headRefName: "feature/fork-many-closed-one-open",
+              state: "closed" as const,
+              updatedAt: `2026-12-${String(2 + (index % 20)).padStart(2, "0")}T12:00:00Z`,
+              isCrossRepository: false,
+              headRepositoryNameWithOwner: "contributor/codething-mvp",
+              headRepositoryOwnerLogin: "contributor",
+            })),
+            {
+              number: 199,
+              title: "Open fork PR behind 25 closed PRs",
+              url: "https://github.com/contributor/codething-mvp/pull/199",
+              baseRefName: "main",
+              headRefName: "feature/fork-many-closed-one-open",
+              state: "open",
+              updatedAt: "2026-01-01T00:00:00Z",
+              isCrossRepository: false,
+              headRepositoryNameWithOwner: "contributor/codething-mvp",
+              headRepositoryOwnerLogin: "contributor",
+            },
+            {
+              number: 18,
+              title: "Older merged PR inside the fork",
+              url: "https://github.com/contributor/codething-mvp/pull/18",
+              baseRefName: "main",
+              headRefName: "feature/fork-merged-and-closed",
+              state: "merged",
+              updatedAt: "2026-11-01T00:00:00Z",
+              isCrossRepository: false,
+              headRepositoryNameWithOwner: "contributor/codething-mvp",
+              headRepositoryOwnerLogin: "contributor",
+            },
+            {
+              number: 19,
+              title: "Newer closed PR inside the fork",
+              url: "https://github.com/contributor/codething-mvp/pull/19",
+              baseRefName: "main",
+              headRefName: "feature/fork-merged-and-closed",
+              state: "closed",
+              updatedAt: "2026-12-01T00:00:00Z",
+              isCrossRepository: false,
+              headRepositoryNameWithOwner: "contributor/codething-mvp",
+              headRepositoryOwnerLogin: "contributor",
+            },
           ],
         },
         prListByHeadSelector: {
+          "feature/upstream-closed-fork-open": [
+            {
+              ...forkPullRequest,
+              number: 401,
+              title: "Closed upstream PR",
+              url: "https://github.com/pingdotgg/codething-mvp/pull/401",
+              headRefName: "feature/upstream-closed-fork-open",
+              state: "closed",
+            },
+          ],
           "contributor:main": [
             {
               ...forkPullRequest,
@@ -2061,25 +2151,74 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           { refresh: true, includeHeadRepository: true },
         ),
       ).toBeNull();
-      // Cleanup also accepts a closed-unmerged pull request inside the fork, unless an open PR exists.
+      // Cleanup also accepts a closed-unmerged pull request inside the fork when requested,
+      // while preserving merged-only semantics for existing callers and never hiding open fork PRs.
       expect(
         yield* manager.branchPullRequest({ cwd: repoDir, branch: "feature/fork-closed" }),
       ).toBeNull();
+      expect(
+        yield* manager.branchPullRequest(
+          { cwd: repoDir, branch: "feature/fork-closed" },
+          { refresh: true, includeHeadRepository: true },
+        ),
+      ).toBeNull();
       const closedInFork = yield* manager.branchPullRequest(
         { cwd: repoDir, branch: "feature/fork-closed" },
-        { refresh: true, includeHeadRepository: true },
+        { refresh: true, includeHeadRepository: true, includeAllHeadRepositoryStates: true },
       );
       expect(closedInFork).toMatchObject({
         number: 14,
         state: "closed",
         repositoryKey: "github.com/contributor/codething-mvp",
       });
-      expect(
-        yield* manager.branchPullRequest(
-          { cwd: repoDir, branch: "feature/fork-reopened" },
-          { refresh: true, includeHeadRepository: true },
-        ),
-      ).toBeNull();
+      const reopenedInFork = yield* manager.branchPullRequest(
+        { cwd: repoDir, branch: "feature/fork-reopened" },
+        { refresh: true, includeHeadRepository: true, includeAllHeadRepositoryStates: true },
+      );
+      expect(reopenedInFork).toMatchObject({
+        number: 16,
+        state: "open",
+        repositoryKey: "github.com/contributor/codething-mvp",
+      });
+      // An upstream closed PR must not hide an open fork PR on the same branch.
+      const openForkOverClosedUpstream = yield* manager.branchPullRequest(
+        { cwd: repoDir, branch: "feature/upstream-closed-fork-open" },
+        { refresh: true, includeHeadRepository: true, includeAllHeadRepositoryStates: true },
+      );
+      expect(openForkOverClosedUpstream).toMatchObject({
+        number: 17,
+        state: "open",
+        repositoryKey: "github.com/contributor/codething-mvp",
+      });
+      // Querying state="open" finds an open fork PR even behind >20 closed PRs.
+      const openBehindManyClosed = yield* manager.branchPullRequest(
+        { cwd: repoDir, branch: "feature/fork-many-closed-one-open" },
+        { refresh: true, includeHeadRepository: true, includeAllHeadRepositoryStates: true },
+      );
+      expect(openBehindManyClosed).toMatchObject({
+        number: 199,
+        state: "open",
+        repositoryKey: "github.com/contributor/codething-mvp",
+      });
+      // Merged-only callers keep getting the older merged PR even when a newer closed PR exists.
+      const mergedOverNewerClosed = yield* manager.branchPullRequest(
+        { cwd: repoDir, branch: "feature/fork-merged-and-closed" },
+        { refresh: true, includeHeadRepository: true },
+      );
+      expect(mergedOverNewerClosed).toMatchObject({
+        number: 18,
+        state: "merged",
+        repositoryKey: "github.com/contributor/codething-mvp",
+      });
+      const mergedOverNewerClosedAll = yield* manager.branchPullRequest(
+        { cwd: repoDir, branch: "feature/fork-merged-and-closed" },
+        { refresh: true, includeHeadRepository: true, includeAllHeadRepositoryStates: true },
+      );
+      expect(mergedOverNewerClosedAll).toMatchObject({
+        number: 18,
+        state: "merged",
+        repositoryKey: "github.com/contributor/codething-mvp",
+      });
     }),
   );
 

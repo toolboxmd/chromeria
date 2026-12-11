@@ -14,7 +14,6 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type {
-  GitManagerServiceError,
   OrchestrationV2ThreadShell,
   ProjectId,
   ServerSettings,
@@ -791,6 +790,20 @@ const make = Effect.gen(function* () {
   // Task-folder checkouts pass undefined to accept any branch: no thread branch follows them,
   // and removal keeps branches. "detached" is a detached HEAD on no branch, which only a merged
   // pull request can hold: `mergedHead` is the commit one was found to hold.
+  const isCheckedOutOnBranch = Effect.fn("StorageCleanup.isCheckedOutOnBranch")(function* (
+    cwd: string,
+    branch: string,
+  ) {
+    const symref = yield* git.execute({
+      operation: "StorageCleanup.headBranch",
+      cwd,
+      args: ["symbolic-ref", "--quiet", "HEAD"],
+      env: { GIT_DIR: path.join(cwd, ".git"), GIT_WORK_TREE: cwd },
+      allowNonZeroExit: true,
+    });
+    return symref.exitCode === 0 && trimAsciiWhitespace(symref.stdout) === `refs/heads/${branch}`;
+  });
+
   const branchChanged = Effect.fn("StorageCleanup.branchChanged")(function* (
     cwd: string,
     branch: string | null | undefined,
@@ -2514,10 +2527,7 @@ const make = Effect.gen(function* () {
           projectHead: string | null,
           mergedHead?: string,
           effectiveRules: WorktreeCleanupRules = settings,
-          reverifyBeforeRemove?: Effect.Effect<
-            string | null,
-            GitCommandError | GitManagerServiceError
-          >,
+          reverifyBeforeRemove?: Effect.Effect<string | null, GitCommandError>,
         ) {
           const blockedTaskFolder = yield* blockedSinceCheck();
           if (blockedTaskFolder !== null) return keep(blockedTaskFolder);
@@ -2527,10 +2537,6 @@ const make = Effect.gen(function* () {
               const blockedSinceLease = yield* blockedSinceCheck();
               if (blockedSinceLease !== null) return keep(blockedSinceLease);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
-              if (reverifyBeforeRemove !== undefined) {
-                const reverifiedReason = yield* reverifyBeforeRemove;
-                if (reverifiedReason !== null) return keep(reverifiedReason);
-              }
               const checkoutBytes = new Map<string, number | null>();
               const adminDirs = new Map<string, string>();
               const unsavedByCheckout = new Map<
@@ -2575,68 +2581,95 @@ const make = Effect.gen(function* () {
                         checkout.worktreePath === taskFolder.projectPath ? mergedHead : undefined,
                       ),
                     ),
-                    Effect.map((inspected) => ({
-                      ...inspected,
-                      ...(phase === "remove" &&
-                      effectiveRules.worktreeKeepWhen === "any-local-files"
-                        ? {
-                            beforeDelete: Effect.gen(function* () {
-                              const lateChanges = yield* inspectLocalChanges(
-                                checkout.worktreePath,
-                                effectiveRules,
-                                nestedCheckouts,
-                              );
-                              if (lateChanges !== null) {
-                                const merged = yield* mergeWithSubmoduleUnsaved(
-                                  checkout.worktreePath,
-                                  effectiveRules,
-                                  lateChanges,
-                                  nestedCheckouts,
-                                );
-                                unsavedByCheckout.set(checkout.worktreePath, merged);
-                                return yield* new GitCommandError({
-                                  operation: "StorageCleanup.beforeDelete",
-                                  command: "git status",
-                                  cwd: checkout.worktreePath,
-                                  detail: merged.reason,
-                                });
-                              }
-                              const lateSubmodules = yield* submoduleRemoval(
-                                checkout.worktreePath,
-                                effectiveRules,
-                                nestedCheckouts,
-                              );
-                              if (lateSubmodules.reason !== null) {
-                                if (lateSubmodules.unsaved !== undefined) {
-                                  unsavedByCheckout.set(
+                    Effect.flatMap((inspected) =>
+                      Effect.gen(function* () {
+                        if (
+                          phase === "remove" &&
+                          inspected.keep === null &&
+                          reverifyBeforeRemove !== undefined
+                        ) {
+                          const reverifiedReason = yield* reverifyBeforeRemove.pipe(
+                            Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
+                          );
+                          if (reverifiedReason !== null) {
+                            return { ...inspected, keep: reverifiedReason };
+                          }
+                        }
+                        return {
+                          ...inspected,
+                          ...(phase === "remove" &&
+                          effectiveRules.worktreeKeepWhen === "any-local-files"
+                            ? {
+                                beforeDelete: Effect.gen(function* () {
+                                  if (reverifyBeforeRemove !== undefined) {
+                                    const reverifiedReason = yield* reverifyBeforeRemove;
+                                    if (reverifiedReason !== null) {
+                                      return yield* new GitCommandError({
+                                        operation: "StorageCleanup.beforeDelete",
+                                        command: "git status",
+                                        cwd: checkout.worktreePath,
+                                        detail: reverifiedReason,
+                                      });
+                                    }
+                                  }
+                                  const lateChanges = yield* inspectLocalChanges(
                                     checkout.worktreePath,
-                                    lateSubmodules.unsaved,
+                                    effectiveRules,
+                                    nestedCheckouts,
                                   );
-                                }
-                                return yield* new GitCommandError({
-                                  operation: "StorageCleanup.beforeDelete",
-                                  command: "git status",
-                                  cwd: checkout.worktreePath,
-                                  detail: lateSubmodules.reason,
-                                });
-                              }
-                            }).pipe(
-                              Effect.mapError((error) =>
-                                isGitCommandError(error)
-                                  ? error
-                                  : new GitCommandError({
+                                  if (lateChanges !== null) {
+                                    const merged = yield* mergeWithSubmoduleUnsaved(
+                                      checkout.worktreePath,
+                                      effectiveRules,
+                                      lateChanges,
+                                      nestedCheckouts,
+                                    );
+                                    unsavedByCheckout.set(checkout.worktreePath, merged);
+                                    return yield* new GitCommandError({
                                       operation: "StorageCleanup.beforeDelete",
                                       command: "git status",
                                       cwd: checkout.worktreePath,
-                                      detail: cleanupFailureReason(error),
-                                    }),
-                              ),
-                              Effect.provideService(FileSystem.FileSystem, fs),
-                              Effect.provideService(Path.Path, path),
-                            ),
-                          }
-                        : {}),
-                    })),
+                                      detail: merged.reason,
+                                    });
+                                  }
+                                  const lateSubmodules = yield* submoduleRemoval(
+                                    checkout.worktreePath,
+                                    effectiveRules,
+                                    nestedCheckouts,
+                                  );
+                                  if (lateSubmodules.reason !== null) {
+                                    if (lateSubmodules.unsaved !== undefined) {
+                                      unsavedByCheckout.set(
+                                        checkout.worktreePath,
+                                        lateSubmodules.unsaved,
+                                      );
+                                    }
+                                    return yield* new GitCommandError({
+                                      operation: "StorageCleanup.beforeDelete",
+                                      command: "git status",
+                                      cwd: checkout.worktreePath,
+                                      detail: lateSubmodules.reason,
+                                    });
+                                  }
+                                }).pipe(
+                                  Effect.mapError((error) =>
+                                    isGitCommandError(error)
+                                      ? error
+                                      : new GitCommandError({
+                                          operation: "StorageCleanup.beforeDelete",
+                                          command: "git status",
+                                          cwd: checkout.worktreePath,
+                                          detail: cleanupFailureReason(error),
+                                        }),
+                                  ),
+                                  Effect.provideService(FileSystem.FileSystem, fs),
+                                  Effect.provideService(Path.Path, path),
+                                ),
+                              }
+                            : {}),
+                        };
+                      }),
+                    ),
                     Effect.tap(({ bytes, unsaved }) =>
                       Effect.sync(() => {
                         checkoutBytes.set(checkout.worktreePath, bytes);
@@ -2839,6 +2872,7 @@ const make = Effect.gen(function* () {
             : continueUnsavedWakeIfActive.pipe(Effect.andThen(Effect.sync(() => keep(reason))));
         const head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
         let closedPr = false;
+        let ownBranchPullRequest: GitManager.GitBranchPullRequest | null | undefined;
         if (!eligible && (unchangedApplies || settings.worktreeOnMerge)) {
           const repositoryCwd = path.resolve(project.workspaceRoot);
           const remotes = yield* git.execute({
@@ -2983,8 +3017,14 @@ const make = Effect.gen(function* () {
           ) {
             const pullRequest = yield* gitManager.branchPullRequest(
               { cwd: worktreePath, branch: thread.branch },
-              { refresh: true, retryFailure: trigger === "manual", includeHeadRepository: true },
+              {
+                refresh: true,
+                retryFailure: trigger === "manual",
+                includeHeadRepository: true,
+                includeAllHeadRepositoryStates: true,
+              },
             );
+            ownBranchPullRequest = pullRequest;
             const checkedOut =
               (pullRequest?.state === "merged" || pullRequest?.state === "closed") &&
               pullRequest.headRef !== thread.branch &&
@@ -3011,7 +3051,8 @@ const make = Effect.gen(function* () {
                 branch: thread.branch,
                 headSha: head.commitSha,
                 checkedOut,
-              });
+              }) &&
+              (yield* isCheckedOutOnBranch(worktreePath, thread.branch));
             eligible = mergedPr || closedPr;
             if (mergedPr) removalReason = "pull request was merged";
             else if (closedPr) removalReason = "pull request was closed";
@@ -3057,21 +3098,42 @@ const make = Effect.gen(function* () {
         if (!eligible) {
           return yield* keepNotDue(notDueReason);
         }
-        // Closed-unmerged PR cleanup never deletes untracked or non-regenerable local files,
-        // even when worktreeKeepWhen is configured as "tracked-changes".
+        // Overarching guard: never remove a worktree while its own branch has an open PR (upstream or fork).
+        if (!detached && thread.branch !== null) {
+          const ownPr =
+            ownBranchPullRequest !== undefined
+              ? ownBranchPullRequest
+              : yield* gitManager.branchPullRequest(
+                  { cwd: worktreePath, branch: thread.branch },
+                  {
+                    refresh: true,
+                    retryFailure: trigger === "manual",
+                    includeHeadRepository: true,
+                    includeAllHeadRepositoryStates: true,
+                  },
+                );
+          if (ownPr?.state === "open") {
+            return keep("pull request is still open");
+          }
+        }
+        // Closed-unmerged PR cleanup always uses any-local-files protection under every keepWhen.
         const removalSettings: WorktreeCleanupRules =
-          closedPr && settings.worktreeKeepWhen === "tracked-changes"
+          closedPr && settings.worktreeKeepWhen !== "any-local-files"
             ? { ...settings, worktreeKeepWhen: "any-local-files" }
             : settings;
         const reverifyClosedPullRequest =
           closedPr && thread.branch !== null
             ? Effect.gen(function* () {
+                if (!(yield* isCheckedOutOnBranch(worktreePath, thread.branch!))) {
+                  return "repository or branch changed since check";
+                }
                 const latestPr = yield* gitManager.branchPullRequest(
                   { cwd: worktreePath, branch: thread.branch! },
                   {
                     refresh: true,
                     retryFailure: trigger === "manual",
                     includeHeadRepository: true,
+                    includeAllHeadRepositoryStates: true,
                   },
                 );
                 const latestCheckedOut =
@@ -3089,7 +3151,18 @@ const make = Effect.gen(function* () {
                 })
                   ? null
                   : "pull request state changed since check";
-              })
+              }).pipe(
+                Effect.mapError((error) =>
+                  isGitCommandError(error)
+                    ? error
+                    : new GitCommandError({
+                        operation: "StorageCleanup.reverifyClosedPullRequest",
+                        command: "git",
+                        cwd: worktreePath,
+                        detail: cleanupFailureReason(error),
+                      }),
+                ),
+              )
             : undefined;
         const mergedHead = detached ? head.commitSha : undefined;
         if (taskFolder !== null)

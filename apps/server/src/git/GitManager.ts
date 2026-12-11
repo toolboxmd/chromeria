@@ -231,6 +231,8 @@ export class GitManager extends Context.Service<
         readonly confirmTerminal?: boolean;
         /** Also accept a pull request merged inside a fork when the host searched upstream. */
         readonly includeHeadRepository?: boolean;
+        /** Also check open and closed PRs in a fork so open fork PRs are never hidden and closed fork PRs qualify. */
+        readonly includeAllHeadRepositoryStates?: boolean;
       },
     ) => Effect.Effect<GitBranchPullRequest | null, GitManagerServiceError>;
     /**
@@ -2576,12 +2578,56 @@ export const make = Effect.gen(function* () {
       limit: 20,
       repository: headContext.headRepositoryNameWithOwner,
     });
-    const matching = pullRequests
+    const merged = pullRequests
       .map(toPullRequestInfo)
-      .filter((pr) => matchesBranchHeadContext(pr, sameRepository));
-    if (matching.some((pr) => pr.state === "open")) return null;
-    const terminal = matching.filter((pr) => pr.state === "merged" || pr.state === "closed");
-    return Arr.sort(terminal, pullRequestUpdatedAtDescOrder)[0] ?? null;
+      .filter((pr) => pr.state === "merged" && matchesBranchHeadContext(pr, sameRepository));
+    return Arr.sort(merged, pullRequestUpdatedAtDescOrder)[0] ?? null;
+  });
+
+  const findOpenPrInHeadRepository = Effect.fn("findOpenPrInHeadRepository")(function* (
+    cwd: string,
+    headContext: BranchHeadContext,
+  ) {
+    if (!headContext.isCrossRepository || headContext.headRepositoryNameWithOwner === null) {
+      return null;
+    }
+    const provider = yield* sourceControlProvider(cwd);
+    if (provider.createsChangeRequestsIn === undefined) return null;
+    const sameRepository = { ...headContext, isCrossRepository: false };
+    const pullRequests = yield* provider.listChangeRequests({
+      cwd,
+      headSelector: headContext.headBranch,
+      state: "open",
+      limit: 100,
+      repository: headContext.headRepositoryNameWithOwner,
+    });
+    const open = pullRequests
+      .map(toPullRequestInfo)
+      .filter((pr) => pr.state === "open" && matchesBranchHeadContext(pr, sameRepository));
+    return Arr.sort(open, pullRequestUpdatedAtDescOrder)[0] ?? null;
+  });
+
+  const findClosedPrInHeadRepository = Effect.fn("findClosedPrInHeadRepository")(function* (
+    cwd: string,
+    headContext: BranchHeadContext,
+  ) {
+    if (!headContext.isCrossRepository || headContext.headRepositoryNameWithOwner === null) {
+      return null;
+    }
+    const provider = yield* sourceControlProvider(cwd);
+    if (provider.createsChangeRequestsIn === undefined) return null;
+    const sameRepository = { ...headContext, isCrossRepository: false };
+    const pullRequests = yield* provider.listChangeRequests({
+      cwd,
+      headSelector: headContext.headBranch,
+      state: "closed",
+      limit: 20,
+      repository: headContext.headRepositoryNameWithOwner,
+    });
+    const closed = pullRequests
+      .map(toPullRequestInfo)
+      .filter((pr) => pr.state === "closed" && matchesBranchHeadContext(pr, sameRepository));
+    return Arr.sort(closed, pullRequestUpdatedAtDescOrder)[0] ?? null;
   });
 
   const findLatestPrForHeadContext = Effect.fn("findLatestPrForHeadContext")(function* (
@@ -3772,6 +3818,7 @@ export const make = Effect.gen(function* () {
       readonly retryFailure?: boolean | undefined;
       readonly freshGitState: boolean;
       readonly includeHeadRepository?: boolean | undefined;
+      readonly includeAllHeadRepositoryStates?: boolean | undefined;
     },
   ) {
     const remember = <E>(key: string, read: Effect.Effect<string | null, E>) =>
@@ -3913,11 +3960,21 @@ export const make = Effect.gen(function* () {
         });
       }
     }
-    const latest =
-      cached.latest ??
-      (options.includeHeadRepository === true
-        ? yield* findMergedPrInHeadRepository(cacheCwd, cached.headContext)
-        : null);
+    let latest = cached.latest;
+    if (options.includeAllHeadRepositoryStates === true) {
+      if (latest?.state !== "open") {
+        const openInFork = yield* findOpenPrInHeadRepository(cacheCwd, cached.headContext);
+        if (openInFork !== null) {
+          latest = openInFork;
+        } else if (latest === null) {
+          latest =
+            (yield* findMergedPrInHeadRepository(cacheCwd, cached.headContext)) ??
+            (yield* findClosedPrInHeadRepository(cacheCwd, cached.headContext));
+        }
+      }
+    } else if (latest === null && options.includeHeadRepository === true) {
+      latest = yield* findMergedPrInHeadRepository(cacheCwd, cached.headContext);
+    }
     if (latest === null) return null;
     if (
       (branch === defaultBranch ||
@@ -3988,6 +4045,7 @@ export const make = Effect.gen(function* () {
       retryFailure: options?.retryFailure,
       freshGitState,
       includeHeadRepository: options?.includeHeadRepository,
+      includeAllHeadRepositoryStates: options?.includeAllHeadRepositoryStates,
     });
     if (
       pullRequest === null ||
@@ -4016,6 +4074,7 @@ export const make = Effect.gen(function* () {
       refresh: false,
       freshGitState: true,
       includeHeadRepository: options?.includeHeadRepository,
+      includeAllHeadRepositoryStates: options?.includeAllHeadRepositoryStates,
     });
     settledPrLookupByBranchKey.delete(settledKey);
     if (confirmed !== null && confirmed.state !== "open") {
