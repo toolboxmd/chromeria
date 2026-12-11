@@ -1,7 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import {
+  type ScopedThreadRef,
+  type DeviceViewerResource,
+  type PreviewViewerResource,
+} from "@t3tools/contracts";
+import type { DeviceScreenSize } from "@t3tools/client-runtime/device/stream";
+import type { PreviewStreamViewport } from "@t3tools/client-runtime/preview/server-browser-stream";
 import { previewPdfAssetUrl } from "@t3tools/shared/preview";
 import { useEnvironmentHttpBaseUrl } from "~/state/environments";
 import { PanelRightIcon, PictureInPicture2, XIcon } from "lucide-react";
@@ -94,6 +100,24 @@ const RESIZE_HANDLES: ReadonlyArray<{
 
 export function ThreadPreviewMiniPlayer({ threadRef, miniPlayer }: Props) {
   const { source } = miniPlayer;
+  if (source.kind === "device" && source.resource !== undefined)
+    return (
+      <QualifiedDeviceMiniPlayer
+        key={previewMiniPlayerSourceKey(source)}
+        threadRef={threadRef}
+        miniPlayer={miniPlayer}
+        resource={source.resource}
+      />
+    );
+  if (source.kind === "browser" && source.resource !== undefined)
+    return (
+      <QualifiedBrowserMiniPlayer
+        key={previewMiniPlayerSourceKey(source)}
+        threadRef={threadRef}
+        miniPlayer={miniPlayer}
+        resource={source.resource}
+      />
+    );
   return source.kind === "browser" ? (
     <BrowserMiniPlayer
       key={source.tabId}
@@ -111,6 +135,91 @@ export function ThreadPreviewMiniPlayer({ threadRef, miniPlayer }: Props) {
   );
 }
 
+function QualifiedDeviceMiniPlayer({
+  threadRef,
+  miniPlayer,
+  resource,
+}: Props & { readonly resource: DeviceViewerResource }) {
+  const gt = useGT();
+  const [screen, setScreen] = useState<DeviceScreenSize | null>(null);
+  const openInPanel = () => {
+    usePreviewMiniPlayerStore.getState().close(threadRef);
+    useRightPanelStore.getState().openDevice(threadRef, {
+      hostId: resource.hostId,
+      deviceId: resource.deviceId,
+      platform: resource.platform,
+      name: "Device",
+      resource,
+    });
+  };
+  return (
+    <MiniPlayerShell
+      threadRef={threadRef}
+      miniPlayer={miniPlayer}
+      label={gt({ context: "floating preview label" })`Device`}
+      sourceSize={resolveDeviceMiniPlayerSourceSize(resource.platform, screen)}
+      onOpenInPanel={openInPanel}
+    >
+      {() => (
+        <div className="pointer-events-auto absolute inset-0 overflow-hidden rounded-[inherit]">
+          <DeviceStreamView
+            environmentId={threadRef.environmentId}
+            resource={resource}
+            platform={resource.platform}
+            deviceId={resource.deviceId}
+            hostId={resource.hostId}
+            visible
+            onScreen={setScreen}
+          />
+        </div>
+      )}
+    </MiniPlayerShell>
+  );
+}
+
+function QualifiedBrowserMiniPlayer({
+  threadRef,
+  miniPlayer,
+  resource,
+}: Props & { readonly resource: PreviewViewerResource }) {
+  const gt = useGT();
+  const [viewport, setViewport] = useState<PreviewStreamViewport | null>(null);
+  const openInPanel = () => {
+    usePreviewMiniPlayerStore.getState().close(threadRef);
+    useRightPanelStore.getState().openBrowser(threadRef, resource.tabId, resource);
+  };
+  return (
+    <MiniPlayerShell
+      threadRef={threadRef}
+      miniPlayer={miniPlayer}
+      label={gt({ context: "floating preview label" })`Browser`}
+      sourceSize={viewport ?? { width: 640, height: 400 }}
+      onOpenInPanel={openInPanel}
+    >
+      {() => (
+        <div className="pointer-events-auto absolute inset-0 overflow-hidden rounded-[inherit]">
+          <ServerBrowserSurface
+            environmentId={threadRef.environmentId}
+            resource={resource}
+            threadId={resource.threadId}
+            tabId={resource.tabId}
+            visible
+            followSize={false}
+            controlPosition="bottom"
+            onViewport={setViewport}
+            onPopup={(tabId, popup) => {
+              if (popup !== undefined)
+                usePreviewMiniPlayerStore
+                  .getState()
+                  .open(threadRef, { kind: "browser", tabId, resource: popup });
+            }}
+          />
+        </div>
+      )}
+    </MiniPlayerShell>
+  );
+}
+
 function BrowserMiniPlayer({ threadRef, tabId, miniPlayer }: Props & { readonly tabId: string }) {
   const gt = useGT();
   const httpBaseUrl = useEnvironmentHttpBaseUrl(threadRef.environmentId);
@@ -123,7 +232,8 @@ function BrowserMiniPlayer({ threadRef, tabId, miniPlayer }: Props & { readonly 
     findActiveBrowserRecordingRuntimeTabId(threadRef, tabId) !== null;
   const serverSurfaceRef = useRef<ServerBrowserHandle | null>(null);
   const serverPictureInPicture =
-    useServerPictureInPictureKey() === serverPictureInPictureKey(threadRef.threadId, tabId);
+    useServerPictureInPictureKey() ===
+    serverPictureInPictureKey(threadRef.threadId, tabId, threadRef.environmentId);
   const viewportKey = streamedSourceKey(
     threadRef,
     previewMiniPlayerSourceKey(browserMiniPlayerSource(tabId)),

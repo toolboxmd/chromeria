@@ -1,4 +1,5 @@
 import {
+  EnvironmentId,
   TurnItemId,
   NodeId,
   MessageId,
@@ -9,6 +10,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  ThreadId,
   type OrchestrationV2RunStatus,
   type OrchestrationV2RuntimeRequest,
 } from "@t3tools/contracts";
@@ -19,11 +21,13 @@ import { describe, expect, it } from "vite-plus/test";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 import {
   canResumeThread,
+  notificationSubagentId,
   deriveLatestThreadRun,
   deriveResumableRunId,
   deriveThreadActivityRun,
   deriveThreadRuntime,
   isBackgroundWorkStopPending,
+  presentPendingBackgroundWork,
   presentRunStop,
   threadRuntimeHasInterruptibleRun,
 } from "./threadExecution.ts";
@@ -447,6 +451,28 @@ describe("presentRunStop", () => {
   });
 });
 
+it("carries a remote subagent's environment through to its item", () => {
+  const childThreadId = ThreadId.make("thread:remote");
+  const childEnvironmentId = EnvironmentId.make("environment:cavallo");
+  const presentation = presentPendingBackgroundWork([
+    {
+      taskId: "remote",
+      kind: "subagent",
+      description: "Remote roast",
+      childThreadId,
+      childEnvironmentId,
+    },
+  ]);
+
+  expect(presentation?.items[0]).toEqual({
+    taskId: "remote",
+    kind: "subagent",
+    label: "Remote roast",
+    childThreadId,
+    childEnvironmentId,
+  });
+});
+
 describe("isBackgroundWorkStopPending", () => {
   const sent = { threadKey: "env:thread", taskIds: ["dev-server"], retryAt: null };
   const accepted = { ...sent, retryAt: 10_000 };
@@ -456,5 +482,19 @@ describe("isBackgroundWorkStopPending", () => {
     expect(isBackgroundWorkStopPending(accepted, "env:thread", [{ taskId: "next" }], false)).toBe(
       false,
     );
+  });
+});
+
+describe("notificationSubagentId", () => {
+  it("names the one delegated task a notification reports", () => {
+    const taskId = NodeId.make("task-remote");
+    expect(notificationSubagentId({ kind: "delegated_task", taskIds: [taskId] })).toBe(taskId);
+    expect(
+      notificationSubagentId({
+        kind: "delegated_task",
+        taskIds: [taskId, NodeId.make("task-other")],
+      }),
+    ).toBeUndefined();
+    expect(notificationSubagentId({ kind: "command" })).toBeUndefined();
   });
 });

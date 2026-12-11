@@ -1,4 +1,10 @@
-import { HtmlPreviewColor, WS_METHODS, type ScopedThreadRef } from "@t3tools/contracts";
+import { createResourceViewerAccessAtomFamily } from "./deviceHubAccess.ts";
+import {
+  HtmlPreviewColor,
+  PreviewViewerOpenInput,
+  WS_METHODS,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import type { HtmlRenderTheme } from "@t3tools/shared/htmlRender";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -30,6 +36,14 @@ export function createPreviewEnvironmentAtoms<R, E>(
     key: ({ environmentId, input }: { environmentId: string; input: { threadId: string } }) =>
       JSON.stringify([environmentId, input.threadId]),
   };
+  const viewerOpen = createEnvironmentRpcCommand(runtime, {
+    label: "environment-data:preview:viewer-open",
+    tag: WS_METHODS.previewViewerOpen,
+  });
+  const viewerClose = createEnvironmentRpcCommand(runtime, {
+    label: "environment-data:preview:viewer-close",
+    tag: WS_METHODS.previewViewerClose,
+  });
   return {
     htmlPreviewTheme: (ref: ScopedThreadRef | null, theme: HtmlRenderTheme) =>
       ref === null
@@ -46,6 +60,14 @@ export function createPreviewEnvironmentAtoms<R, E>(
               },
             },
           }),
+    viewerOpen,
+    viewerClose,
+    viewerAccess: createResourceViewerAccessAtomFamily(runtime, {
+      input: PreviewViewerOpenInput,
+      open: viewerOpen,
+      renew: viewerOpen,
+      close: viewerClose,
+    }),
     list: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:preview:list",
       tag: WS_METHODS.previewList,

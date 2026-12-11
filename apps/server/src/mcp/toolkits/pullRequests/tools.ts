@@ -1,6 +1,14 @@
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import {
+  ExecutionPurposeDelivery,
+  PurposeDeliveryIntent,
+  SavedPurposeIntent,
+} from "@t3tools/contracts";
+import * as McpRouting from "../../McpRouting.ts";
 import {
   McpCapabilityUnavailableError,
   OrchestratorMcpEnvironmentTarget,
+  McpConfirmedOperation,
   OrchestratorMcpFailure,
   PositiveInt,
   PullRequestCheck,
@@ -46,6 +54,7 @@ import * as PullRequestService from "../../../pullRequest/PullRequestService.ts"
 import * as PullRequestReviewGuideService from "../../../pullRequest/PullRequestReviewGuideService.ts";
 
 const dependencies = [
+  SecureRandom.SecureRandom,
   McpInvocationContext.McpInvocationContext,
   ThreadManagementService.ThreadManagementService,
   Orchestrator.OrchestratorV2,
@@ -195,6 +204,7 @@ export class PullRequestNothingToDoError extends Schema.TaggedError<PullRequestN
 export const PullRequestToolError = Schema.Union([
   OrchestratorMcpFailure,
   McpCapabilityUnavailableError,
+  McpConfirmedOperation,
   PullRequestUrlInvalidError,
   PullRequestTargetIncompleteError,
   PullRequestHostRequiredError,
@@ -229,6 +239,7 @@ export const CHILD_PULL_REQUEST_REPORT_NEXT =
 
 export const LinkPullRequestResult = Schema.Struct({
   ...PullRequestIdentity,
+  purposeDelivery: Schema.optional(PurposeDeliveryIntent),
   alreadyLinked: Schema.Boolean,
   next: Schema.optional(Schema.String),
 });
@@ -322,6 +333,7 @@ export const ThreadPullRequestEntry = Schema.Struct({
 export type ThreadPullRequestEntry = typeof ThreadPullRequestEntry.Type;
 
 export const ListThreadPullRequestsResult = Schema.Struct({
+  purposeDeliveries: Schema.optional(Schema.Array(ExecutionPurposeDelivery)),
   pullRequests: Schema.Array(ThreadPullRequestEntry),
   chains: Schema.Array(
     Schema.Struct({
@@ -337,9 +349,14 @@ export type ListThreadPullRequestsResult = typeof ListThreadPullRequestsResult.T
 
 const LinkPullRequestTool = Tool.make("link_pull_request", {
   description:
-    "Link a PR to this thread. T3 shows its status. For several PRs, use `link_pull_requests`.",
-  parameters: PullRequestTargetInput,
-  success: LinkPullRequestResult,
+    "Attach a PR to this thread. T3 shows its status. If you only looked up the PR, a request to 'link the PR' means reply with its URL. For that PR, use this tool only when the user asks to link it here or track it in T3. Optional `purposeDelivery` records the exact Issue or PR outcome this PR delivers, including work before the PR existed; a link on your own unscoped thread can select this PR for future runs. Negotiated keyed calls return a historical confirmed-operation receipt; `list_thread_pull_requests` reads current links. Unkeyed relinking succeeds and can add a delivery declaration.",
+  parameters: McpRouting.parameters(
+    Schema.Struct({
+      ...PullRequestTargetInput.fields,
+      purposeDelivery: Schema.optional(PurposeDeliveryIntent),
+    }),
+  ),
+  success: Schema.Union([LinkPullRequestResult, McpConfirmedOperation]),
   failure: PullRequestToolError,
   dependencies,
 })
@@ -369,9 +386,9 @@ const LinkPullRequestsTool = Tool.make("link_pull_requests", {
 
 const UnlinkPullRequestTool = Tool.make("unlink_pull_request", {
   description:
-    "Remove a PR link from this thread. Succeeds with `wasLinked=false` when it was not linked.",
-  parameters: PullRequestTargetInput,
-  success: UnlinkPullRequestResult,
+    "Remove a PR link from this thread. Unkeyed calls succeed with `wasLinked=false` when it was not linked. Negotiated keyed calls return a historical confirmed-operation receipt; `list_thread_pull_requests` reads current links.",
+  parameters: McpRouting.parameters(PullRequestTargetInput),
+  success: Schema.Union([UnlinkPullRequestResult, McpConfirmedOperation]),
   failure: PullRequestToolError,
   dependencies,
 })
@@ -431,7 +448,12 @@ const WatchPullRequestInput = Schema.Struct({
 const WatchPullRequestTool = Tool.make("watch_pull_request", {
   description:
     "Watch an open PR for this thread, linking it if needed. T3 wakes you on failed checks, passed required checks, new comments or reviews, conflicts, and once on merge or close unless you did it via CLI. Handle old comments first; only new ones wake you. After this call, end your turn. The watch stays on: do not call this again on a wake. A wake is not a merge decision. Check readiness yourself.",
-  parameters: WatchPullRequestInput,
+  parameters: McpRouting.parameters(
+    WatchPullRequestInput.mapFields((fields) => ({
+      ...fields,
+      purposeIntent: Schema.optional(SavedPurposeIntent),
+    })),
+  ),
   success: WatchPullRequestResult,
   failure: PullRequestToolError,
   dependencies: watchDependencies,
@@ -491,10 +513,11 @@ export type ReadPullRequestGuideResult = typeof ReadPullRequestGuideResult.Type;
 const WritePullRequestGuidesTool = Tool.make("write_pull_request_guides", {
   description:
     "Write review guides for up to 20 PRs (the tour in the PR Guide tab). Returns once runs start. Each run takes minutes in a temporary checkout. A run for the same head is joined. Read with `read_pull_request_guide`. Fails while guides are off.",
-  parameters: Schema.Struct({
-    environmentId: OrchestratorMcpEnvironmentTarget,
-    pullRequests: Schema.Array(GuideTarget).check(Schema.isMinLength(1), Schema.isMaxLength(20)),
-  }),
+  parameters: McpRouting.parameters(
+    Schema.Struct({
+      pullRequests: Schema.Array(GuideTarget).check(Schema.isMinLength(1), Schema.isMaxLength(20)),
+    }),
+  ),
   success: WritePullRequestGuidesResult,
   failure: PullRequestToolError,
   dependencies: guideDependencies,
@@ -508,10 +531,7 @@ const WritePullRequestGuidesTool = Tool.make("write_pull_request_guides", {
 const ReadPullRequestGuideTool = Tool.make("read_pull_request_guide", {
   description:
     "Read a PR's stored review guide and run state. `guide` is null when none exists. Never starts a run.",
-  parameters: Schema.Struct({
-    environmentId: OrchestratorMcpEnvironmentTarget,
-    ...GuideTarget.fields,
-  }),
+  parameters: McpRouting.parameters(GuideTarget),
   success: ReadPullRequestGuideResult,
   failure: PullRequestToolError,
   dependencies: guideDependencies,
@@ -659,6 +679,9 @@ export const MergePullRequestResult = Schema.Struct({
       "open while auto-merge or a merge queue waits for checks. null: done, but not read back.",
   }),
   note: Schema.optional(Schema.String),
+  waiting: Schema.optional(Schema.String).annotate({
+    description: "Set when the PR stayed open because required CI has not finished.",
+  }),
 });
 export type MergePullRequestResult = typeof MergePullRequestResult.Type;
 
@@ -820,7 +843,7 @@ const ReviewPullRequestTool = Tool.make("pull_request_review", {
 
 const MergePullRequestTool = Tool.make("pull_request_merge", {
   description:
-    "Merge a PR. Refuses if the head moved from expectedHeadSha (headSha in pull_request_read).",
+    "Merge a PR after required checks. Names a failure. Refuses a moved head (expectedHeadSha).",
   parameters: Schema.Struct({
     ...ThreadPullRequestInput.fields,
     expectedHeadSha: TrimmedNonEmptyString,

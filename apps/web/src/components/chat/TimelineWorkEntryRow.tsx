@@ -1,4 +1,6 @@
 import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
+import { resourcesFromToolItem } from "@t3tools/shared/toolOutput";
+import { ToolResourceLinks } from "./ToolResourceLinks";
 import { WorkLogDetails, WorkLogRow } from "./WorkLog";
 import {
   getQuestionAnswerPreview,
@@ -15,7 +17,10 @@ import {
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useSyncLayout } from "@legendapp/list/react";
 import { Link } from "@tanstack/react-router";
-import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
+import {
+  notificationChildThreadId,
+  notificationSubagentId,
+} from "@t3tools/client-runtime/state/thread-execution";
 import {
   resolveViewedImageAsset,
   resolveWorkEntryToolPresentation,
@@ -31,6 +36,7 @@ import {
 import { claudeSkillInvocation } from "@t3tools/shared/toolActivity";
 import { msg, T, useGT, useMessages, Var, select, part } from "gt-react";
 import { memo, use, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { SideThreadsOpenContext } from "~/hooks/useSideThreadTrigger";
 import {
   workEntryDisplayIndicatesToolFailure,
   workEntrySignalsSevereFailure,
@@ -69,7 +75,7 @@ import { cn } from "~/lib/utils";
 import type { MessageResolver } from "~/i18n/messages";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { FetchedToolOutput, TurnItemDetailStatus, V2ItemInspector } from "./V2ItemInspector";
-import { SubagentNotificationLink } from "./V2LifecycleRow";
+import { NotificationSubagentOpenButton, SubagentNotificationLink } from "./V2LifecycleRow";
 import {
   TimelineRowCtx,
   TimelineRowActivityCtx,
@@ -346,18 +352,38 @@ type WorkEntryRowProps = {
 };
 
 export const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEntryRowProps) {
+  const ctx = use(TimelineRowCtx);
   const item = props.workEntry.projectedItem?.item;
   const childThreadId =
     item?.type === "notification" ? notificationChildThreadId(item.source) : undefined;
-  if (item?.type !== "notification" || childThreadId === undefined) {
-    return <WorkEntryLogRow {...props} />;
+  const subagentId =
+    item?.type === "notification" ? notificationSubagentId(item.source) : undefined;
+  // Fork: a child notice with text renders its text, not just the link (toolboxmd/chromeria#304).
+  if (
+    item?.type !== "notification" ||
+    (childThreadId === undefined && subagentId === undefined) ||
+    (item.outcome === "updated" && Boolean(item.detail?.trim()))
+  ) {
+    const tool = item ?? props.workEntry.structuredPayload;
+    const resources =
+      tool?.type === "dynamic_tool" && tool.status === "completed"
+        ? resourcesFromToolItem(tool)
+        : [];
+    return (
+      <>
+        <WorkEntryLogRow {...props} />
+        {ctx.threadRef && resources.length > 0 ? (
+          <ToolResourceLinks resources={resources} threadRef={ctx.threadRef} />
+        ) : null}
+      </>
+    );
   }
-  const ctx = use(TimelineRowCtx);
   return (
     <SubagentNotificationLink
       parentRef={scopeThreadRef(ctx.activeThreadEnvironmentId, item.threadId)}
       childThreadId={childThreadId}
       taskIds={item.source.kind === "delegated_task" ? item.source.taskIds : undefined}
+      subagentId={subagentId}
       outcome={item.outcome}
       createdAt={props.workEntry.createdAt}
       timestampFormat={ctx.timestampFormat}
@@ -412,13 +438,19 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     ctx.activeThreadEnvironmentId,
     ctx.threadRef !== null,
   );
+  // Read-only timelines (guest page, linked pane) cannot open another thread.
+  const canOpenThreads = use(SideThreadsOpenContext);
   const createdThread =
-    workEntry.projectedItem?.item.type === "thread_created"
+    canOpenThreads && workEntry.projectedItem?.item.type === "thread_created"
       ? workEntry.projectedItem.item
       : undefined;
   const notifiedSubagentThreadId =
-    workEntry.projectedItem?.item.type === "notification"
+    canOpenThreads && workEntry.projectedItem?.item.type === "notification"
       ? notificationChildThreadId(workEntry.projectedItem.item.source)
+      : undefined;
+  const notifiedSubagentId =
+    workEntry.projectedItem?.item.type === "notification"
+      ? notificationSubagentId(workEntry.projectedItem.item.source)
       : undefined;
   const groupView = use(WorkGroupViewCtx);
   const expandedEntries =
@@ -813,6 +845,16 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               onOpenThread={ctx.onOpenThread}
               onKeyDown={stopRowToggle}
             />
+          ) : notifiedSubagentId && workEntry.projectedItem?.item.type === "notification" ? (
+            <NotificationSubagentOpenButton
+              parentRef={scopeThreadRef(
+                ctx.activeThreadEnvironmentId,
+                workEntry.projectedItem.item.threadId,
+              )}
+              subagentId={notifiedSubagentId}
+              onOpenThread={ctx.onOpenThread}
+              onKeyDown={stopRowToggle}
+            />
           ) : null}
           {showFailedIndicator &&
           !showDestructiveRowStyle &&
@@ -875,6 +917,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               environmentId={ctx.activeThreadEnvironmentId}
               cwd={ctx.markdownCwd}
               workspaceRoot={workspaceRoot}
+              onOpenThread={ctx.onOpenThread}
               onOpenToolDiff={ctx.onOpenToolDiff}
               onImageExpand={expandImage}
               source={ctx.turnItemSource}

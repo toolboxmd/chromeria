@@ -1,8 +1,14 @@
 import {
+  DeviceViewerResource,
+  PreviewViewerResource,
+  PeerAttachmentAssetResource,
+  NativeBrowserDownloadAssetResource,
   isProviderSendTurnSupportedImageMimeType,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
 } from "@t3tools/contracts";
 import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
+import * as Option from "effect/Option";
 
 import {
   HTML_RENDER_TOOL_NAME,
@@ -23,12 +29,23 @@ export const SEND_TO_USER_MAX_LENGTH = 4_000;
 
 const MAX_PARSED_BYTES = 16_384;
 const MAX_METADATA_BYTES = 8_192;
+const MAX_RESOURCE_METADATA_BYTES = 16_384;
 const MAX_ID_LENGTH = 256;
 const MAX_THREADS = 100;
 const MAX_PULL_REQUEST_ITEMS = 100;
+const MAX_RESOURCES = 32;
+const ToolResource = Schema.Union([
+  DeviceViewerResource,
+  PreviewViewerResource,
+  PeerAttachmentAssetResource,
+  NativeBrowserDownloadAssetResource,
+]);
+export type ToolResource = typeof ToolResource.Type;
+const decodeToolResource = Schema.decodeUnknownOption(ToolResource);
 const MAX_CONTENT_BLOCKS = 32;
 const MAX_ENVELOPE_DEPTH = 4;
 const MAX_ENVELOPE_NODES = 128;
+const MAX_RESOURCE_NODES = 128;
 const encoder = new TextEncoder();
 // Antigravity's terminal tool prefixes an `acp-mcp-call` result's stdout with timestamps and exit status.
 const TERMINAL_OUTPUT_MARKER = "\nCommand output:\n";
@@ -46,6 +63,7 @@ interface ResultEnvelope {
 
 interface CompactToolOutput {
   isError?: true;
+  resources?: ToolResource[];
   threadId?: string;
   messageId?: string;
   taskId?: string;
@@ -147,6 +165,76 @@ function readEntries<T>(
   return entries;
 }
 
+// Bound only the candidate metadata, never walk arbitrary response bodies. This
+// also bounds structured objects before a schema decoder sees their contents.
+function boundedResourceValue(
+  value: unknown,
+  budget: Pick<ResultReadBudget, "remainingBytes" | "remainingNodes">,
+  depth = 0,
+): boolean {
+  if (depth > MAX_ENVELOPE_DEPTH || --budget.remainingNodes < 0) return false;
+  if (typeof value === "string") {
+    if (value.length > budget.remainingBytes) return false;
+    budget.remainingBytes -= encoder.encode(value).byteLength;
+    return budget.remainingBytes >= 0;
+  }
+  if (typeof value === "number") return Number.isFinite(value);
+  if (value === null || typeof value === "boolean") return true;
+  if (!Predicate.isObject(value)) return false;
+  let count = 0;
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    if (
+      ++count > MAX_RESOURCES ||
+      !boundedResourceValue(key, budget, depth + 1) ||
+      !boundedResourceValue(value[key], budget, depth + 1)
+    )
+      return false;
+  }
+  return true;
+}
+
+function readResources(data: Record<PropertyKey, unknown>) {
+  const candidates: unknown[] = [];
+  if (data.resource !== undefined) candidates.push(data.resource);
+  if (data.resources !== undefined) {
+    if (!Array.isArray(data.resources) || data.resources.length > MAX_RESOURCES) return undefined;
+    candidates.push(...data.resources);
+  }
+  for (const key of ["tabs", "results", "downloads"] as const) {
+    const entries = data[key];
+    if (entries === undefined) continue;
+    if (!Array.isArray(entries) || entries.length > MAX_RESOURCES) return undefined;
+    for (const entry of entries) {
+      if (!Predicate.isObject(entry)) continue;
+      if (entry.resource !== undefined) candidates.push(entry.resource);
+      if (key === "results" && entry.resources !== undefined) {
+        if (!Array.isArray(entry.resources) || entry.resources.length > MAX_RESOURCES)
+          return undefined;
+        candidates.push(...entry.resources);
+      }
+    }
+  }
+  if (candidates.length === 0 || candidates.length > MAX_RESOURCES) return undefined;
+  const resources: ToolResource[] = [];
+  const seen = new Set<string>();
+  // Envelope parsing and candidate validation bound different work. Give each
+  // candidate its own node allowance, while sharing a byte ceiling across the
+  // at most MAX_RESOURCES candidates, including duplicates.
+  const budget = { remainingBytes: MAX_PARSED_BYTES, remainingNodes: MAX_RESOURCE_NODES };
+  for (const candidate of candidates) {
+    budget.remainingNodes = MAX_RESOURCE_NODES;
+    if (!boundedResourceValue(candidate, budget)) return undefined;
+    const decoded = decodeToolResource(candidate);
+    if (Option.isNone(decoded)) return undefined;
+    const identity = JSON.stringify(decoded.value);
+    if (!seen.has(identity)) resources.push(decoded.value);
+    seen.add(identity);
+  }
+  return resources;
+}
+
+/** Keeps bounded public identities and failure metadata, never private result bodies. */
 export function compactDynamicToolOutput(
   value: unknown,
   toolName?: string | null,
@@ -162,6 +250,10 @@ export function compactDynamicToolOutput(
   const output: CompactToolOutput = result.failed ? { isError: true } : {};
   const data = budget.exceeded ? undefined : result.data;
   if (data !== undefined) {
+    if (!result.failed) {
+      const resources = readResources(data);
+      if (resources !== undefined) output.resources = resources;
+    }
     for (const key of ["threadId", "messageId", "taskId", "scheduledTaskId"] as const) {
       const id = boundedId(data[key]);
       if (id !== undefined) output[key] = id;
@@ -238,7 +330,10 @@ export function compactDynamicToolOutput(
       }
     }
   }
-  const oversized = () => encoder.encode(JSON.stringify(output)).byteLength > MAX_METADATA_BYTES;
+  // `sentMessage` has its own SEND_TO_USER_MAX_LENGTH bound; the rest is metadata.
+  const oversized = () =>
+    encoder.encode(JSON.stringify({ ...output, sentMessage: undefined })).byteLength >
+    (output.resources === undefined ? MAX_METADATA_BYTES : MAX_RESOURCE_METADATA_BYTES);
   if (oversized()) {
     delete output.threads;
     delete output.threadId;
@@ -255,12 +350,144 @@ export function compactDynamicToolOutput(
   if (readsThread && output.thread && oversized()) {
     output.thread = { threadId: output.thread.threadId };
   }
+  if (oversized()) delete output.resources;
+  // Retained metadata is bounded even when a structured object bypassed JSON parsing.
+  if (oversized()) return result.failed ? { isError: true } : undefined;
   return Object.keys(output).length === 0 ? undefined : output;
 }
 
 // OpenCode 2 Code Mode reports a script's nested T3 tool calls as one item with the script's result.
 const OPENCODE_CODE_MODE_TOOL_NAME = "execute";
 
+/**
+ * Whether a saved browser tab can still open, judged in its owning thread by local receive order.
+ * A list received after the tab, from another epoch, means its run ended. A list from before it
+ * cannot tell: ask for a newer list and keep showing. Elsewhere, or without a list, show.
+ */
+export function savedBrowserTabState(
+  resource: ToolResource,
+  /** The owning thread's list sequence when this client first saw the tab there. */
+  seenAtListSeq: number,
+  owner: {
+    readonly environmentId: string;
+    readonly threadId: string;
+    readonly serverEpoch: string | null;
+    /** Increases with every list this client receives; 0 before the first. */
+    readonly listSeq: number;
+  },
+): "shown" | "hidden" | "unconfirmed" {
+  if (!isSavedBrowserTabOf(resource, owner) || owner.serverEpoch === null) return "shown";
+  if (resource.serverEpoch === owner.serverEpoch) return "shown";
+  return owner.listSeq > seenAtListSeq ? "hidden" : "unconfirmed";
+}
+
+type SavedBrowserTabOwner = Parameters<typeof savedBrowserTabState>[2];
+
+/**
+ * Judges a client's saved browser tabs across renders. First sight is recorded only in the tab's
+ * owning thread, against that thread's list; a tab shown anywhere else is never hidden.
+ */
+type SavedBrowserThread = { readonly environmentId: string; readonly threadId: string };
+
+interface SavedBrowserThreadMemory {
+  /** Committed components rendering this thread's tabs; at zero the memory is released. */
+  retainers: number;
+  readonly seenAtListSeq: Map<string, number>;
+  refreshedAtListSeq: number | null;
+}
+
+const savedBrowserThreadKey = (thread: SavedBrowserThread) =>
+  JSON.stringify([thread.environmentId, thread.threadId]);
+
+/** Only a settled list of the owning thread orders anything; sequence 0 means none, or disabled. */
+const isOrderedBy = (resource: ToolResource, owner: SavedBrowserTabOwner) =>
+  isSavedBrowserTabOf(resource, owner) && owner.listSeq !== 0;
+
+/**
+ * Judges a client's saved browser tabs per owning thread. Rendering only reads (`judge`); the
+ * commit writes (`retain`, then `record`), so a render React abandons leaves nothing behind. A tab
+ * shown outside its owning thread, or before a settled list, is never hidden.
+ */
+export function createSavedBrowserTabJudge() {
+  const threads = new Map<string, SavedBrowserThreadMemory>();
+  return {
+    /** Safe in render. A tab not recorded yet counts as first read at this list. */
+    judge(resources: ReadonlyArray<ToolResource>, owner: SavedBrowserTabOwner) {
+      const seen = threads.get(savedBrowserThreadKey(owner))?.seenAtListSeq;
+      const judged = resources.map((resource) => {
+        if (!isOrderedBy(resource, owner)) return { resource, state: "shown" as const };
+        const at = seen?.get(JSON.stringify(resource)) ?? owner.listSeq;
+        return { resource, state: savedBrowserTabState(resource, at, owner) };
+      });
+      return {
+        shown: judged.filter((entry) => entry.state !== "hidden").map((entry) => entry.resource),
+        /** The owner's list sequence while a tab waits for a newer list, otherwise null. */
+        unconfirmedAtListSeq: judged.some((entry) => entry.state === "unconfirmed")
+          ? owner.listSeq
+          : null,
+      };
+    },
+    /** Commit phase: keeps a thread's memory while a component renders it; returns its release. */
+    retain(thread: SavedBrowserThread): () => void {
+      const key = savedBrowserThreadKey(thread);
+      let entry = threads.get(key);
+      if (entry === undefined) {
+        entry = { retainers: 0, seenAtListSeq: new Map(), refreshedAtListSeq: null };
+        threads.set(key, entry);
+      }
+      const retained = entry;
+      retained.retainers += 1;
+      return () => {
+        retained.retainers -= 1;
+        // After the commit: an effect replay or a row replacing this one retains it again first.
+        queueMicrotask(() => {
+          if (retained.retainers === 0 && threads.get(key) === retained) threads.delete(key);
+        });
+      };
+    },
+    /** Commit phase, after `retain`: records the first read of each tab at the owner's list. */
+    record(resources: ReadonlyArray<ToolResource>, owner: SavedBrowserTabOwner): void {
+      const entry = threads.get(savedBrowserThreadKey(owner));
+      if (entry === undefined) return;
+      for (const resource of resources) {
+        if (!isOrderedBy(resource, owner)) continue;
+        const key = JSON.stringify(resource);
+        if (!entry.seenAtListSeq.has(key)) entry.seenAtListSeq.set(key, owner.listSeq);
+      }
+    },
+    /** True once per retained thread and list, so every row waiting on it shares one refresh. */
+    claimRefresh(thread: SavedBrowserThread, listSeq: number): boolean {
+      const entry = threads.get(savedBrowserThreadKey(thread));
+      if (entry === undefined || entry.refreshedAtListSeq === listSeq) return false;
+      entry.refreshedAtListSeq = listSeq;
+      return true;
+    },
+  };
+}
+
+/** A preview resource for a tab of exactly this environment and thread. */
+function isSavedBrowserTabOf(
+  resource: ToolResource,
+  thread: { readonly environmentId: string; readonly threadId: string },
+): resource is PreviewViewerResource {
+  return (
+    !("_tag" in resource) &&
+    resource.type === "preview" &&
+    resource.environmentId === thread.environmentId &&
+    resource.threadId === thread.threadId
+  );
+}
+
+/** Navigation metadata only; opening any resource still requires server admission. */
+export function resourcesFromToolItem(item: {
+  readonly output?: unknown;
+  readonly status?: string;
+}): ReadonlyArray<ToolResource> {
+  if (item.status === "failed" || item.status === "cancelled") return [];
+  return compactDynamicToolOutput(item.output)?.resources ?? [];
+}
+
+/** The page a completed `html_render` tool call published, if this item is one. */
 export function htmlRenderFromToolItem(item: {
   readonly toolName: string | null | undefined;
   readonly output?: unknown;

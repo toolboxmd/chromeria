@@ -1,9 +1,14 @@
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { useThreadShell } from "../../state/entities";
+import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   deriveThreadSubagentsOverview,
   hasAnyThreadSubagents,
-  subagentThreadTarget,
   type SubagentThreadTarget,
   type ThreadSubagentOverviewRow,
   type ThreadTurnSubagents,
@@ -24,7 +29,7 @@ import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react-native";
-import { use } from "react";
+import { use, useState } from "react";
 import { ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -49,7 +54,6 @@ import { useVisibleSecondClock } from "./use-visible-second-clock";
 import { useSubagentStop } from "./useSubagentStop";
 import { MetaSeparator, ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
 import { ScreenContent } from "../../components/ui/ScreenContent";
-import { useLinkedThreadReach } from "../../state/linkedThread";
 
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
 import { useOpenLinkedThreadRead } from "./useOpenLinkedThread";
@@ -120,6 +124,15 @@ export function useThreadTurnSubagents(target: AgentsTarget | null): ThreadTurnS
   );
 }
 
+const EMPTY_PENDING_REMOTE_TASKS = Atom.make<ReadonlyArray<OrchestrationV2Subagent>>([]);
+export function usePendingRemoteTasks(target: AgentsTarget | null) {
+  return useAtomValue(
+    target === null
+      ? EMPTY_PENDING_REMOTE_TASKS
+      : environmentThreadDetails.pendingRemoteTasksAtom(target),
+  );
+}
+
 export function useThreadHasSubagents(target: AgentsTarget | null): boolean {
   useMountThreadFamily(target, "badge");
   const subagentsSource = useAtomValue(
@@ -168,13 +181,6 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
     shells: descendantShells,
     resolve: messages,
   });
-  const reachSubagents = [
-    ...overview.rows.flatMap((row) => (row.subagent === null ? [] : [row.subagent])),
-    ...[...overview.workflowMemberDescendants.values()].flatMap((descendants) =>
-      descendants.flatMap((row) => (row.subagent === null ? [] : [row.subagent])),
-    ),
-  ];
-  const reach = useLinkedThreadReach(target.environmentId, reachSubagents);
   const hasLiveAgent = overview.liveCount > 0;
 
   const openChildThread = (child: SubagentThreadTarget, title: string | null = null) => {
@@ -230,7 +236,6 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
 
   const tree: AgentTreeContext = {
     environmentId: target.environmentId,
-    reach,
     tickSeconds: hasLiveAgent,
     onOpen: openChildThread,
   };
@@ -331,7 +336,6 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
 
 type AgentTreeContext = {
   readonly environmentId: EnvironmentId;
-  readonly reach: ReturnType<typeof useLinkedThreadReach>;
   readonly tickSeconds: boolean;
   readonly onOpen: (child: SubagentThreadTarget, title: string | null) => void;
 };
@@ -355,7 +359,6 @@ function AgentSubtree(props: {
             : { active: node.children.some((child) => child.row.subtreeActive) }
         }
         environmentId={tree.environmentId}
-        reach={tree.reach}
         tickSeconds={tree.tickSeconds}
         onOpen={tree.onOpen}
       />
@@ -395,13 +398,31 @@ function AgentRow(props: {
   readonly level: number;
   readonly branch: TreeRowProps["branch"];
   readonly stem: TreeRowProps["stem"];
-  readonly reach: ReturnType<typeof useLinkedThreadReach>;
   readonly tickSeconds: boolean;
   readonly onOpen: (child: SubagentThreadTarget, title: string | null) => void;
 }) {
-  const { row, reach } = props;
+  const { row } = props;
   const gt = useGT();
   const messages = useMessages();
+  const [viewRemote, setViewRemote] = useState(false);
+  const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
+  // Fork: a task opens directly, through a linked read, or through its source conversation.
+  const route =
+    row.subagent === null
+      ? null
+      : resolveSubagentOpen(
+          subagentChildTarget(row.subagent),
+          row.subagent.remoteChild,
+          props.environmentId,
+          (id) => connectedEnvironmentIds.includes(id),
+        );
+  // A remote child has no local childThreadId, so its live shell comes from its own environment.
+  const childTarget = row.subagent === null ? null : subagentChildTarget(row.subagent);
+  const remoteChild = useThreadShell(
+    childTarget === null
+      ? null
+      : scopeThreadRef(childTarget.environmentId ?? props.environmentId, childTarget.threadId),
+  )?.source;
   const stop = useSubagentStop({
     environmentId: props.environmentId,
     subagent: row.rawSubagent ?? row.subagent,
@@ -428,70 +449,101 @@ function AgentRow(props: {
   if (displaySubagent === null) return null;
 
   const target: SubagentThreadTarget | null =
-    row.subagent !== null
-      ? subagentThreadTarget(row.subagent, props.environmentId, reach.ownConnection, reach.isLinked)
-      : row.childThreadId !== null
-        ? { environmentId: props.environmentId, threadId: row.childThreadId }
-        : null;
-  const presentation = resolveSubagentRowPresentation(displaySubagent, target !== null, messages);
+    route?.kind === "direct"
+      ? {
+          threadId: route.target.threadId,
+          environmentId: route.target.environmentId ?? props.environmentId,
+        }
+      : route?.kind === "linked"
+        ? { ...route.target, linked: route.target }
+        : row.subagent !== null
+          ? null
+          : row.childThreadId !== null
+            ? { environmentId: props.environmentId, threadId: row.childThreadId }
+            : null;
+  const sourceRoute = route?.kind === "source" && row.subagent !== null ? row.subagent : null;
+  const presentation = resolveSubagentRowPresentation(
+    displaySubagent,
+    target !== null || route !== null,
+    row.childShell ?? remoteChild,
+    messages,
+  );
 
   return (
-    <TreeRow
-      level={props.level}
-      branch={props.branch}
-      stem={props.stem}
-      leading={<SubagentStatusDot tone={presentation.tone} placement="sheet" halo />}
-      title={presentation.title}
-      meta={
-        <>
-          <Text
-            textRole="label"
-            className={cn("shrink-0 font-t3-medium", SUBAGENT_TONE_TEXT_CLASS[presentation.tone])}
-          >
-            {presentation.statusLabel}
-          </Text>
-          <AgentElapsed row={row} tickSeconds={props.tickSeconds} />
-          {presentation.runsOn !== null ? (
-            <>
-              <MetaSeparator />
-              <Text textRole="label" numberOfLines={1} className="shrink text-foreground-muted">
-                <T>
-                  on <Var>{presentation.runsOn}</Var>
-                </T>
-              </Text>
-            </>
-          ) : null}
-          <MetaSeparator />
-          <SubagentMetadataSegments
-            environmentId={props.environmentId}
-            subagent={displaySubagent}
-          />
-        </>
-      }
-      footer={
-        presentation.detail ? (
-          <Text
-            textRole="label"
-            numberOfLines={3}
-            className={cn(
-              "text-foreground-muted",
-              presentation.tone === "failed" && SUBAGENT_TONE_TEXT_CLASS.failed,
-            )}
-          >
-            {presentation.detail}
-          </Text>
-        ) : null
-      }
-      onPress={target === null ? undefined : () => props.onOpen(target, displaySubagent.title)}
-      accessibilityHint={
-        target === null
-          ? gt`Provider-managed agent. Its work appears in the transcript.`
-          : target.linked === undefined
-            ? gt`Opens this agent's thread`
-            : gt`Opens a read-only view of this agent's thread on ${{ label: target.linked.label }}`
-      }
-      stop={stop}
-    />
+    <>
+      <TreeRow
+        level={props.level}
+        branch={props.branch}
+        stem={props.stem}
+        leading={<SubagentStatusDot tone={presentation.tone} placement="sheet" halo />}
+        title={presentation.title}
+        meta={
+          <>
+            <Text
+              textRole="label"
+              className={cn("shrink-0 font-t3-medium", SUBAGENT_TONE_TEXT_CLASS[presentation.tone])}
+            >
+              {presentation.statusLabel}
+            </Text>
+            <AgentElapsed row={row} tickSeconds={props.tickSeconds} />
+            {presentation.runsOn !== null ? (
+              <>
+                <MetaSeparator />
+                <Text textRole="label" numberOfLines={1} className="shrink text-foreground-muted">
+                  <T>
+                    on <Var>{presentation.runsOn}</Var>
+                  </T>
+                </Text>
+              </>
+            ) : null}
+            <MetaSeparator />
+            <SubagentMetadataSegments
+              environmentId={props.environmentId}
+              subagent={displaySubagent}
+            />
+          </>
+        }
+        footer={
+          presentation.detail ? (
+            <Text
+              textRole="label"
+              numberOfLines={3}
+              className={cn(
+                "text-foreground-muted",
+                presentation.tone === "failed" && SUBAGENT_TONE_TEXT_CLASS.failed,
+              )}
+            >
+              {presentation.detail}
+            </Text>
+          ) : null
+        }
+        onPress={
+          sourceRoute !== null
+            ? () => setViewRemote(true)
+            : target === null
+              ? undefined
+              : () => props.onOpen(target, displaySubagent.title)
+        }
+        accessibilityHint={
+          sourceRoute !== null
+            ? gt`Opens remote work through this conversation`
+            : target === null
+              ? gt`Provider-managed agent. Its work appears in the transcript.`
+              : target.linked === undefined
+                ? gt`Opens this agent's thread`
+                : gt`Opens a read-only view of this agent's thread on ${{ label: target.linked.label }}`
+        }
+        // Fork: source-routed remote work is stopped through its conversation, as before.
+        stop={sourceRoute === null ? stop : null}
+      />
+      {sourceRoute !== null && viewRemote ? (
+        <RemoteTaskViewer
+          environmentId={props.environmentId}
+          task={sourceRoute}
+          onClose={() => setViewRemote(false)}
+        />
+      ) : null}
+    </>
   );
 }
 

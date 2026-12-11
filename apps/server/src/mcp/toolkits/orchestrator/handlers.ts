@@ -1,11 +1,11 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { type EnvironmentId, OrchestratorMcpFailure } from "@t3tools/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
+import type * as Tool from "effect/ai/Tool";
 
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
-import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
 import { readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -14,7 +14,28 @@ import * as ToolFailures from "../../ToolFailures.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
 
-// A linked machine with Thread groups on answers with groups; this machine's setting still decides.
+const { tools } = OrchestratorToolkit;
+
+/**
+ * Runs `here` in this environment, or the same tool in the linked
+ * environment `input.environmentId` names. The tool's declaration has already
+ * checked the caller here either way.
+ */
+const routed = Effect.fn("OrchestratorToolHandlers.routed")(function* <
+  T extends (typeof tools)[keyof typeof tools],
+  A,
+  E,
+  R,
+>(
+  tool: T,
+  input: Tool.Parameters<T> & { readonly environmentId?: EnvironmentId | undefined },
+  here: Effect.Effect<A, E, R>,
+) {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  if (PeerForwarding.remoteTarget(scope, input.environmentId) === undefined) return yield* here;
+  const forwarding = yield* PeerForwarding.PeerForwarding;
+  return yield* forwarding.route(scope, tool, input, here);
+});
 const groupsHidden = Effect.map(
   McpInvocationContext.McpInvocationContext,
   (scope) => scope.threadGroups !== true,
@@ -28,31 +49,37 @@ const UNMATCHED_WAIT_CODES = {
 
 const handlers = {
   orchestrator_capabilities: McpToolAccess.reads((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.capabilities(scope, input);
-    }),
+    routed(
+      tools.orchestrator_capabilities,
+      input,
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.capabilities(scope, input);
+      }),
+    ),
   ),
   delegate_task: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.delegateTask(scope, input);
+      return yield* service.delegateTaskOrRunGroup(scope, input);
     }),
   ),
-  task_status: McpToolAccess.actsAsCaller(({ taskId }) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.taskStatus(scope, taskId);
-    }),
+  task_status: McpToolAccess.actsAsCaller(
+    ({ taskId }) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.taskOrRunGroupStatus(scope, taskId);
+      }),
+    "read",
   ),
   task_cancel: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.cancelTask(scope, input);
+      return yield* service.cancelTaskOrRunGroup(scope, input);
     }),
   ),
   t3_workflow_stop: McpToolAccess.writesThreads(
@@ -127,22 +154,13 @@ const handlers = {
       // A scheduled run starts long after its caller, with nothing to carry the link.
       { refused: "schedule tasks in this environment" },
     ),
-    McpToolAccess.writes(
-      ({ scheduledTaskId, prompt, title, schedule, enabled, freshSession, bindToCurrentThread }) =>
-        Effect.gen(function* () {
-          if (scheduledTaskId === undefined) return yield* Effect.die("unreachable");
-          const scope = yield* McpInvocationContext.McpInvocationContext;
-          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          return yield* service.updateScheduledTask(scope, {
-            scheduledTaskId,
-            prompt,
-            title,
-            schedule,
-            enabled,
-            freshSession,
-            bindToCurrentThread,
-          });
-        }),
+    McpToolAccess.writes(({ scheduledTaskId, ...input }) =>
+      Effect.gen(function* () {
+        if (scheduledTaskId === undefined) return yield* Effect.die("unreachable");
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.updateScheduledTask(scope, { ...input, scheduledTaskId });
+      }),
     ),
   ),
   list_scheduled_tasks: McpToolAccess.reads((input) =>
@@ -150,6 +168,13 @@ const handlers = {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       return yield* service.listScheduledTasks(scope, input);
+    }),
+  ),
+  update_scheduled_task: McpToolAccess.writes((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      return yield* service.updateScheduledTask(scope, input);
     }),
   ),
   delete_scheduled_task: McpToolAccess.writes((input) =>
@@ -173,31 +198,41 @@ const handlers = {
       return yield* service.createThreads(scope, input);
     }),
   ),
-  t3_thread_list: McpToolAccess.afterForwarding(
-    McpToolAccess.readsHistory((input) =>
+  t3_thread_list: McpToolAccess.readsHistory((input) =>
+    routed(
+      tools.t3_thread_list,
+      input,
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         return yield* service.listThreads(scope, input);
       }),
-    ),
-    (_input, _environmentId, listed) =>
-      Effect.map(groupsHidden, (hidden) =>
-        hidden ? { ...listed, threads: listed.threads.map(withoutGroup) } : listed,
+    ).pipe(
+      // A linked machine with Thread groups on answers with groups; this machine's setting still decides.
+      Effect.flatMap((listed) =>
+        Effect.map(groupsHidden, (hidden) =>
+          hidden ? { ...listed, threads: listed.threads.map(withoutGroup) } : listed,
+        ),
       ),
+    ),
   ),
-  t3_thread_read: McpToolAccess.afterForwarding(
-    McpToolAccess.readsHistory((input) =>
+  t3_thread_read: McpToolAccess.readsHistory((input) =>
+    routed(
+      tools.t3_thread_read,
+      input,
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         return yield* service.readThread(scope, input);
       }),
-    ),
-    (_input, _environmentId, read) =>
-      Effect.map(groupsHidden, (hidden) =>
-        hidden ? { ...read, thread: withoutGroup(read.thread) } : read,
+    ).pipe(
+      // A linked machine with Thread groups on answers with groups; this machine's setting still decides.
+      Effect.flatMap((read) =>
+        Effect.map(groupsHidden, (hidden) =>
+          hidden ? { ...read, thread: withoutGroup(read.thread) } : read,
+        ),
       ),
+    ),
   ),
   t3_thread_update: McpToolAccess.writesThreads(
     (input) => [input.threadId],
@@ -208,27 +243,30 @@ const handlers = {
         return yield* service.update(scope, input);
       }),
   ),
-  t3_thread_send: McpToolAccess.afterForwarding(
-    McpToolAccess.writesThreads(
-      (input) => [input.threadId],
-      (input) =>
+  t3_thread_send: McpToolAccess.writesThreads(
+    // A thread in a linked environment is checked there, where it lives.
+    // This environment's own id names a thread here, which is checked here.
+    (input, scope) =>
+      PeerForwarding.remoteTarget(scope, input.environmentId) === undefined ? [input.threadId] : [],
+    (input) =>
+      routed(
+        tools.t3_thread_send,
+        input,
         Effect.gen(function* () {
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           return yield* service.sendToThread(scope, input);
         }),
-    ),
-    // There the thread's parent is here, so only this side can make a follow-up a task.
-    (input, environmentId, sent) =>
-      Effect.gen(function* () {
-        const scope = yield* McpInvocationContext.McpInvocationContext;
-        const remote = yield* RemoteDelegation.RemoteDelegation;
-        return yield* remote.followUp(scope, environmentId, input, sent);
-      }),
+      ),
   ),
   t3_thread_wait: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
+      const target = PeerForwarding.remoteTarget(scope, input.environmentId);
+      if (target !== undefined) {
+        const forwarding = yield* PeerForwarding.PeerForwarding;
+        return yield* forwarding.waitForThread(scope, target, input);
+      }
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       return yield* service.waitForThread(scope, input);
     }),
@@ -272,7 +310,12 @@ const handlers = {
   ),
   t3_environment_links: McpToolAccess.reads(() =>
     Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const scope = yield* McpInvocationContext.requireMcpCapability("orchestration").pipe(
+        Effect.mapError(
+          (error) =>
+            new OrchestratorMcpFailure({ code: "capability_denied", message: error.message }),
+        ),
+      );
       const forwarding = yield* PeerForwarding.PeerForwarding;
       return yield* forwarding.links(scope);
     }),
@@ -301,13 +344,20 @@ const handlers = {
     }),
   ),
   t3_thread_interrupt: McpToolAccess.writesThreads(
-    (input) => [input.threadId],
+    // A thread in a linked environment is checked there, where it lives.
+    // This environment's own id names a thread here, which is checked here.
+    (input, scope) =>
+      PeerForwarding.remoteTarget(scope, input.environmentId) === undefined ? [input.threadId] : [],
     (input) =>
-      Effect.gen(function* () {
-        const scope = yield* McpInvocationContext.McpInvocationContext;
-        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-        return yield* service.interruptThread(scope, input);
-      }),
+      routed(
+        tools.t3_thread_interrupt,
+        input,
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* service.interruptThread(scope, input);
+        }),
+      ),
   ),
   t3_thread_force_stop: McpToolAccess.writesThreads(
     (input) => [input.threadId],

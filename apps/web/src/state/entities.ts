@@ -1,7 +1,12 @@
+import { delegatedChildIsWorking } from "@t3tools/client-runtime/state/models";
 import type * as DateTime from "effect/DateTime";
 import { msg } from "gt-react";
-import { delegatedChildIsWorking } from "@t3tools/client-runtime/state/models";
 import { useAtomValue } from "@effect/atom-react";
+import { presentAssistantReply } from "@t3tools/shared/noReply";
+import {
+  subagentChildTarget,
+  type ThreadRelationshipShellInput,
+} from "@t3tools/client-runtime/state/thread-relationships";
 import type {
   EnvironmentProject,
   EnvironmentThread,
@@ -277,6 +282,27 @@ export function useAssistantMessageText(
   );
 }
 
+const isStreamingNoReplyPrefix = (text: string | null): boolean | null =>
+  text === null
+    ? null
+    : presentAssistantReply(text, { streaming: true, runHasUser: false }).kind === "hidden";
+
+/**
+ * True while a hideable streaming assistant message is still a prefix of the no-reply marker.
+ * Uses a boolean selector so the timeline re-renders at most once if the stream diverges.
+ */
+export function useStreamingAssistantReplyHidden(
+  ref: ScopedThreadRef | null,
+  itemId: string | undefined,
+): boolean | null {
+  return useAtomValue(
+    ref === null || itemId === undefined
+      ? EMPTY_ASSISTANT_MESSAGE_TEXT_ATOM
+      : environmentThreadDetails.assistantMessageTextAtom(ref, itemId),
+    isStreamingNoReplyPrefix,
+  );
+}
+
 /** Visible turn items without their streamed text; see ThreadStructure. */
 export function useQuietThreadVisibleTurnItems(
   ref: ScopedThreadRef | null,
@@ -474,11 +500,16 @@ export function selectThreadRelationshipShells(
 
 const relationshipShellsAtomFamily = Atom.family((key: string) => {
   const ref = parseThreadKey(key);
-  let previous: ReadonlyArray<OrchestrationV2ThreadShell> = [];
+  let previous: ReadonlyArray<ThreadRelationshipShellInput> = [];
+  let previousRemote = new Map<
+    string,
+    { readonly shell: OrchestrationV2ThreadShell; readonly environmentId: EnvironmentId }
+  >();
   return Atom.make((get) => {
-    const next = selectThreadRelationshipShells(
+    const projection = get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null;
+    const next: Array<ThreadRelationshipShellInput> = selectThreadRelationshipShells(
       ref.threadId,
-      get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null,
+      projection,
       get(environmentThreadShells.environmentThreadsAtom(ref.environmentId)),
     ).map(
       (thread) =>
@@ -489,6 +520,29 @@ const relationshipShellsAtomFamily = Atom.family((key: string) => {
           }),
         )?.source ?? thread,
     );
+    const remote = new Map<
+      string,
+      { readonly shell: OrchestrationV2ThreadShell; readonly environmentId: EnvironmentId }
+    >();
+    for (const subagent of projection?.subagents ?? []) {
+      const target = subagentChildTarget(subagent);
+      if (target?.environmentId == null) continue;
+      const targetKey = threadKey({
+        environmentId: target.environmentId,
+        threadId: target.threadId,
+      });
+      if (remote.has(targetKey)) continue;
+      const shell = get(environmentThreadShells.environmentThreadsAtom(target.environmentId)).find(
+        (candidate) => candidate.id === target.threadId,
+      );
+      if (shell === undefined) continue;
+      const cached = previousRemote.get(targetKey);
+      const entry =
+        cached?.shell === shell ? cached : { shell, environmentId: target.environmentId };
+      remote.set(targetKey, entry);
+      next.push(entry);
+    }
+    previousRemote = remote;
     if (arrayElementsEqual(previous, next)) return previous;
     previous = next;
     return next;
@@ -497,7 +551,7 @@ const relationshipShellsAtomFamily = Atom.family((key: string) => {
 
 export function useThreadRelationshipShells(
   ref: ScopedThreadRef,
-): ReadonlyArray<OrchestrationV2ThreadShell> {
+): ReadonlyArray<ThreadRelationshipShellInput> {
   return useAtomValue(relationshipShellsAtomFamily(threadKey(ref)));
 }
 
@@ -525,8 +579,11 @@ const reopenedRemoteTasksAtomFamily = Atom.family((key: string) => {
     const tasks = get(environmentThreadDetails.quietThreadAtom(ref))?.projection.subagents ?? [];
     // Follow-ups share a child thread, so only its newest task shows the live work.
     for (const task of tasks.toReversed()) {
-      const child = task.remoteChild;
-      if (child === undefined || seen.has(threadKey(child))) continue;
+      const remote = task.remoteChild;
+      // Fork: a remote task has no thread there until its launch is attached.
+      if (remote?.threadId === undefined) continue;
+      const child = { environmentId: remote.environmentId, threadId: remote.threadId };
+      if (seen.has(threadKey(child))) continue;
       seen.add(threadKey(child));
       const shell = get(environmentThreadShells.quietThreadShellAtom(child));
       if (
@@ -587,7 +644,7 @@ export function readResponseSubagents(
       const child = { threadId: childThreadId, title };
       byTask.set(taskId, child);
       local.set(childThreadId, child);
-    } else if (remote) {
+    } else if (remote?.threadId !== undefined) {
       // A task sent to a linked environment has no thread here; its thread lives there.
       const { threadId, environmentId } = remote;
       byTask.set(taskId, { threadId, environmentId, title: title ?? remote.title });
