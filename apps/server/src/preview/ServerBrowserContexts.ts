@@ -56,24 +56,12 @@ export const agentColorScheme = (localHour: number) =>
 
 const BADGE_STUB = `if (typeof WorkerNavigator === "function") for (const name of ["setAppBadge", "clearAppBadge"]) WorkerNavigator.prototype[name] = () => Promise.resolve();`;
 
-// Reject WebAuthn via CDP so page-visible JS APIs stay native. The CTAP2 USB authenticator
-// rejects default/cross-platform get and create; the U2F internal one rejects internal-transport
-// get assertions without flipping UVPAA to true (a CTAP2 internal authenticator cannot do both).
-const REJECTING_VIRTUAL_AUTHENTICATORS = [
-  {
-    protocol: "ctap2",
-    transport: "usb",
-    hasResidentKey: false,
-    hasUserVerification: true,
-    isUserVerified: false,
-    automaticPresenceSimulation: true,
-  },
-  {
-    protocol: "u2f",
-    transport: "internal",
-    automaticPresenceSimulation: true,
-  },
-] as const;
+// No viewing client can answer a server tab's native authenticator prompt. Blocking all
+// RP IDs via Chromium's FIDO filter rejects WebAuthn with NotAllowedError before
+// authenticator selection, keeping UVPAA false and all page-visible JS APIs native.
+const WEBAUTHN_BLOCK_FLAG = `--enable-features=WebAuthenticationFilter:json/${encodeURIComponent(
+  JSON.stringify({ filters: [{ rp_id: "*", action: "block" }] }),
+)}`;
 
 interface CdpSession {
   send(method: string, params?: object): Promise<unknown>;
@@ -103,7 +91,6 @@ const prepareChildTargets = (client: Browser | BrowserContext, identity: ChromeI
       const session = createChildSession(...args);
       const send = session.send.bind(session);
       let identified = false;
-      let webauthnConfigured = false;
       const identify = () => void send("Network.setUserAgentOverride", identity).catch(constVoid);
       session.send = (method, params) => {
         // The launch flag gives these targets the user agent but clears its client hints.
@@ -112,13 +99,6 @@ const prepareChildTargets = (client: Browser | BrowserContext, identity: ChromeI
         if (!identified) {
           identified = true;
           identify();
-        }
-        if (!webauthnConfigured && method === "Page.enable") {
-          webauthnConfigured = true;
-          void send("WebAuthn.enable", { enableUI: false }).catch(constVoid);
-          for (const options of REJECTING_VIRTUAL_AUTHENTICATORS) {
-            void send("WebAuthn.addVirtualAuthenticator", { options }).catch(constVoid);
-          }
         }
         if (method === "Runtime.runIfWaitingForDebugger") {
           void send("Runtime.evaluate", { expression: BADGE_STUB }).catch(constVoid);
@@ -319,6 +299,7 @@ export class ServerBrowserContexts {
         // Chrome divides screen geometry by the device scale, so use physical pixels.
         `--screen-info={${1920 * RENDER_SCALE}x${1080 * RENDER_SCALE} workAreaBottom=${48 * RENDER_SCALE}}`,
         "--disable-blink-features=AutomationControlled",
+        WEBAUTHN_BLOCK_FLAG,
         // New headless picks a hardware GL backend on its own on macOS; Linux needs Vulkan named.
         ...(this.options.host.platform === "linux" ? ["--use-angle=vulkan"] : []),
       ],
