@@ -905,6 +905,11 @@ it.effect.each([
           const { sequence: wakeSequence, ...stored } = message?.notification ?? {};
           assert.deepEqual(stored, notification);
           assert.equal(typeof wakeSequence === "number", notice === "pull request watch");
+          // A wake queued behind the busy run is durable as its message before it has a row: red
+          // failure lines read it from the message, keyed by this sequence.
+          if (notice === "pull request watch" && !steers) {
+            assert.isFalse(after.turnItems.some((item) => item.type === "notification"));
+          }
           if (steers) assert.equal(message?.runId, started[0]?.runId);
           assert.deepEqual(after.thread.modelSelection, composerSelection);
         }).pipe(Effect.provide(layer));

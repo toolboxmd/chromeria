@@ -24,15 +24,35 @@ function ordersFailures(item: OrchestrationV2TurnItem): boolean {
 }
 
 /**
+ * Replies and status lines keep the sequence of their first write: one the agent began before a
+ * failure never answers it, however it later grows, completes or is cut. A failed command or task
+ * row moves only when it becomes failed.
+ */
+function keepsStoredSequence(
+  stored: OrchestrationV2TurnItem,
+  next: OrchestrationV2TurnItem,
+): boolean {
+  switch (next.type) {
+    case "assistant_message":
+    case "dynamic_tool":
+      return true;
+    default:
+      return stored.status === next.status;
+  }
+}
+
+/**
  * Fork (promachos-mode): stamps an event with the store-wide sequence it is written at, for red
- * failure lines to order failures and reports without wall clocks. A turn item records its latest
- * write; a task's failure and a pull request wake keep the batch they were first written in, so a
+ * failure lines to order failures and reports without wall clocks. A reply or status line keeps
+ * its first write, a failed command or task row the write that failed it; a task's failure and a pull request wake keep the batch they were first written in, so a
  * record and its row agree. A fork keeps its source's values.
  */
 export function withWriteSequence(
   event: OrchestrationV2DomainEvent,
   sequence: number,
   batchSequence: number,
+  /** The item's stored row, for a turn-item write. */
+  stored?: OrchestrationV2TurnItem,
 ): OrchestrationV2DomainEvent {
   switch (event.type) {
     case "turn-item.updated": {
@@ -48,7 +68,13 @@ export function withWriteSequence(
       ) {
         payload = { ...payload, sequence: batchSequence };
       }
-      if (ordersFailures(payload)) payload = { ...payload, writeSequence: sequence };
+      if (ordersFailures(payload)) {
+        const kept =
+          stored?.writeSequence !== undefined && keepsStoredSequence(stored, payload)
+            ? stored.writeSequence
+            : sequence;
+        payload = { ...payload, writeSequence: kept };
+      }
       return payload === event.payload ? event : { ...event, payload };
     }
     case "subagent.updated":

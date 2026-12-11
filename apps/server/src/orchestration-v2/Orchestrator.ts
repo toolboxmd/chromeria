@@ -4550,8 +4550,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? {
               notification: {
                 source: item.source,
-                // Fork (promachos-mode): a requeued question wake still carries its question.
+                // Fork (promachos-mode): a requeued wake keeps its question and the sequence it
+                // was first written at.
                 ...(item.request === undefined ? {} : { request: item.request }),
+                ...(item.sequence === undefined ? {} : { sequence: item.sequence }),
                 outcome: item.outcome,
                 summary: item.summary,
                 ...(item.detail === undefined ? {} : { detail: item.detail }),

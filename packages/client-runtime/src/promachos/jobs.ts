@@ -1,6 +1,7 @@
 import {
   isOrchestrationV2WorkActive,
   NodeId,
+  type OrchestrationV2Notification,
   type OrchestrationV2RemoteTaskChild,
   type OrchestrationV2Subagent,
 } from "@t3tools/contracts";
@@ -341,6 +342,7 @@ export interface PromachosFailureOccurrence {
 }
 
 type FailureSource = Pick<ThreadStructure, "turnItems" | "subagents" | "runs"> &
+  Partial<Pick<ThreadStructure, "messages">> &
   Partial<Pick<ThreadStructure, "visibleTurnItems">> & {
     readonly thread?: Pick<ThreadStructure["thread"], "pullRequests">;
   };
@@ -453,6 +455,32 @@ function promachosFailureOccurrences(
       add(occurrence);
     }
   }
+  // Each failed watch wake is its own failure of each pull request it failed for, keyed by the
+  // sequence it was written at, so its queued message and its row are one failure.
+  const addPullRequestFailures = (
+    wake: Pick<OrchestrationV2Notification, "source" | "outcome" | "summary" | "sequence">,
+    wakeId: string,
+    failedAt: string,
+    rowSequence: number | undefined,
+  ) => {
+    if (wake.source.kind !== "monitor" || wake.source.pullRequest === undefined) return;
+    const stamps = [wake.source.pullRequest, ...(wake.source.otherPullRequests ?? [])];
+    for (const stamp of stamps) {
+      const outcome = stamp.section?.outcome ?? (stamps.length === 1 ? wake.outcome : undefined);
+      if (outcome !== "failed") continue;
+      add({
+        id: `pull_request:${wake.sequence ?? wakeId}:${stamp.host}/${stamp.repository}#${stamp.number}`,
+        kind: "pull_request",
+        failedAt,
+        sequence: wake.sequence ?? rowSequence ?? 0,
+        jobIds: [pullRequestUrl(source, stamp)],
+        title: cleanTitle(stamp.section?.summary ?? wake.summary),
+        taskId: null,
+        open: null,
+        remoteChild: undefined,
+      });
+    }
+  };
   const activeRuns = new Set(
     source.runs.filter((run) => ACTIVE_RUN.has(run.status)).map((run) => String(run.id)),
   );
@@ -471,6 +499,8 @@ function promachosFailureOccurrences(
         (other) =>
           other.type === "assistant_message" &&
           other.runId === item.runId &&
+          // Only a finished reply begun after the failure answers it; a cut one never does.
+          other.status === "completed" &&
           (other.writeSequence ?? 0) > sequence,
       );
       const ended = item.completedAt ?? item.startedAt;
@@ -488,30 +518,22 @@ function promachosFailureOccurrences(
         });
       }
     }
-    // Each failed watch wake is its own failure of each pull request it failed for.
-    if (
-      item.type === "notification" &&
-      item.source.kind === "monitor" &&
-      item.source.pullRequest !== undefined
-    ) {
+    if (item.type === "notification") {
       const sent = item.completedAt ?? item.startedAt;
-      const stamps = [item.source.pullRequest, ...(item.source.otherPullRequests ?? [])];
-      for (const stamp of stamps) {
-        const outcome = stamp.section?.outcome ?? (stamps.length === 1 ? item.outcome : undefined);
-        if (outcome !== "failed" || sent === null) continue;
-        add({
-          id: `pull_request:${item.id}:${stamp.host}/${stamp.repository}#${stamp.number}`,
-          kind: "pull_request",
-          failedAt: DateTime.formatIso(sent),
-          sequence: item.sequence ?? item.writeSequence ?? 0,
-          jobIds: [pullRequestUrl(source, stamp)],
-          title: cleanTitle(stamp.section?.summary ?? item.summary),
-          taskId: null,
-          open: null,
-          remoteChild: undefined,
-        });
+      if (sent !== null) {
+        addPullRequestFailures(item, String(item.id), DateTime.formatIso(sent), item.writeSequence);
       }
     }
+  }
+  // A wake is durable from when it is written; one still queued behind a busy run has no row yet.
+  for (const message of source.messages ?? []) {
+    if (message.notification?.sequence === undefined) continue;
+    addPullRequestFailures(
+      message.notification,
+      String(message.id),
+      DateTime.formatIso(message.createdAt),
+      undefined,
+    );
   }
   return [...byId.values()].sort(
     (left, right) => Date.parse(left.failedAt) - Date.parse(right.failedAt),

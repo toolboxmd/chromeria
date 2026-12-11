@@ -464,6 +464,8 @@ const layerBase: Layer.Layer<
       return Effect.gen(function* () {
         const normalized: Array<OrchestrationV2DomainEvent> = [];
         const pendingItems = new Map<TurnItemId, OrchestrationV2TurnItem>();
+        // Fork (promachos-mode): each kept item's stored row, so a rewrite keeps its sequence.
+        const storedRows = new Map<number, OrchestrationV2TurnItem>();
         for (const event of events) {
           if (event.type !== "turn-item.updated") {
             normalized.push(event);
@@ -492,6 +494,8 @@ const layerBase: Layer.Layer<
               (yield* ProjectionStore.encodeTurnItemPayload(payload));
             if (unchanged) continue;
           }
+          if (previous !== null && previous !== undefined)
+            storedRows.set(normalized.length, previous);
           pendingItems.set(payload.id, payload);
           normalized.push({ ...event, payload });
         }
@@ -502,7 +506,7 @@ const layerBase: Layer.Layer<
         `;
         const base = last?.seq ?? 0;
         return normalized.map((event, index) =>
-          withWriteSequence(event, base + 1 + index, base + 1),
+          withWriteSequence(event, base + 1 + index, base + 1, storedRows.get(index)),
         );
       });
     };

@@ -562,7 +562,7 @@ describe("red failure lines", () => {
         ),
         report("rep", 6, "pull_request", prUrl(1)),
       ],
-      red: ["pull_request:w1:github.com/example/app#2"],
+      red: ["pull_request:5:github.com/example/app#2"],
     },
     {
       name: "Lint fails and is reported, passes, then fails again on the same head",
@@ -572,7 +572,7 @@ describe("red failure lines", () => {
         prWake("w2", 7, [stamp(1, "sha1")], "completed"),
         prWake("w3", 8, [stamp(1, "sha1")], "failed"),
       ],
-      red: ["pull_request:w3:github.com/example/app#1"],
+      red: ["pull_request:8:github.com/example/app#1"],
     },
     {
       name: "a new head waiting for approval keeps the older head's unreported failure",
@@ -580,7 +580,73 @@ describe("red failure lines", () => {
         prWake("w1", 5, [stamp(1, "sha1")], "failed"),
         prWake("w2", 7, [stamp(1, "sha2")], "updated"),
       ],
-      red: ["pull_request:w1:github.com/example/app#1"],
+      red: ["pull_request:5:github.com/example/app#1"],
+    },
+    {
+      name: "a second failure whose wake is still queued behind a busy run",
+      // The second wake is durable as a message before it has a row.
+      turnItems: [
+        prWake("w1", 5, [stamp(1, "sha1")], "failed"),
+        report("rep", 6, "pull_request", prUrl(1)),
+        prWake("w2", 7, [stamp(1, "sha1")], "completed"),
+      ],
+      messages: [
+        {
+          id: "message:w3",
+          createdAt: at(21),
+          notification: {
+            source: { kind: "monitor", pullRequest: stamp(1, "sha1") },
+            outcome: "failed",
+            summary: "#1: checks failed",
+            sequence: 21,
+          },
+        },
+        // The first wake's message and its row are one failure.
+        {
+          id: "message:w1",
+          createdAt: at(5),
+          notification: {
+            source: { kind: "monitor", pullRequest: stamp(1, "sha1") },
+            outcome: "failed",
+            summary: "#1: checks failed",
+            sequence: 5,
+          },
+        },
+      ],
+      red: ["pull_request:21:github.com/example/app#1"],
+    },
+    {
+      name: "a reply that crash recovery cancelled without new text does not answer a failure",
+      runs: [run("run-1", "cancelled")],
+      turnItems: [
+        // Partial text written at 3; recovery's cancel left its content, so its sequence stays 3.
+        written(
+          {
+            ...reply("partial", 3),
+            runId: RunId.make("run-1"),
+            status: "cancelled",
+          } as OrchestrationV2TurnItem,
+          3,
+        ),
+        command("bg", 20, "run-1", undefined, 2),
+      ],
+      red: ["command:bg"],
+    },
+    {
+      name: "an interrupted reply begun after a failure does not answer it",
+      runs: [run("run-1", "interrupted")],
+      turnItems: [
+        command("bg", 20, "run-1", undefined, 2),
+        written(
+          {
+            ...reply("cut", 22),
+            runId: RunId.make("run-1"),
+            status: "interrupted",
+          } as OrchestrationV2TurnItem,
+          22,
+        ),
+      ],
+      red: ["command:bg"],
     },
     {
       name: "a grandchild fork inherits its grandparent's PR failure and its parent's report",
@@ -707,14 +773,18 @@ describe("red failure lines", () => {
       ],
       red: ["task:t1:r1"],
     },
-  ])("$name", ({ subagents = [], turnItems = [], visible = [], runs: caseRuns = [], red }) => {
-    const unreported = promachosUnreportedFailures({
-      ...source({ subagents: subagents as ReadonlyArray<OrchestrationV2Subagent>, turnItems }),
-      runs: caseRuns,
-      visibleTurnItems: visible.map((item) => ({ item })),
-    } as unknown as Parameters<typeof promachosUnreportedFailures>[0]);
-    expect(unreported.map((occurrence) => occurrence.id).sort()).toEqual([...red].sort());
-  });
+  ])(
+    "$name",
+    ({ subagents = [], turnItems = [], visible = [], runs: caseRuns = [], messages = [], red }) => {
+      const unreported = promachosUnreportedFailures({
+        ...source({ subagents: subagents as ReadonlyArray<OrchestrationV2Subagent>, turnItems }),
+        runs: caseRuns,
+        messages,
+        visibleTurnItems: visible.map((item) => ({ item })),
+      } as unknown as Parameters<typeof promachosUnreportedFailures>[0]);
+      expect(unreported.map((occurrence) => occurrence.id).sort()).toEqual([...red].sort());
+    },
+  );
 
   it("folds a job's oldest red lines past twenty into +N more", () => {
     const notices = promachosFailureNotices(
