@@ -38,8 +38,17 @@ const PAGE = `<!doctype html><script src="/app.js"></script><script>
     await navigator.serviceWorker.register("/service.js");
     (await navigator.serviceWorker.ready).active.postMessage("ua");
     const high = await navigator.userAgentData.getHighEntropyValues(["fullVersionList", "uaFullVersion", "formFactors", "platformVersion"]);
+    let widevine = false;
+    try {
+      await navigator.requestMediaKeySystemAccess("com.widevine.alpha", [{
+        initDataTypes: ["cenc"],
+        videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }],
+      }]);
+      widevine = true;
+    } catch {}
     return {
       webdriver: navigator.webdriver,
+      widevine,
       page: navigator.userAgent,
       brands: navigator.userAgentData.brands.map((brand) => brand.brand),
       fullVersionList: high.fullVersionList,
@@ -55,7 +64,8 @@ const PAGE = `<!doctype html><script src="/app.js"></script><script>
 </script>`;
 const SCRIPTS: Record<string, string> = {
   "/app.js": "window.appLoaded = true;",
-  "/dedicated.js": "postMessage([navigator.userAgent, navigator.userAgentData.brands]);",
+  "/dedicated.js":
+    "(async () => { const high = await navigator.userAgentData.getHighEntropyValues(['platformVersion']); postMessage([navigator.userAgent, navigator.userAgentData.brands, high.platformVersion]); })();",
   "/shared.js":
     "onconnect = (event) => event.ports[0].postMessage([navigator.userAgent, navigator.userAgentData.brands]);",
   "/service.js":
@@ -126,11 +136,15 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
         const metrics = () =>
           page.evaluate(`({
             screen: [screen.width, screen.height],
+            availTop: screen.availTop,
             workArea: [screen.availWidth, screen.availHeight],
             viewport: [innerWidth, innerHeight],
             dpr: devicePixelRatio
           })`);
-        const monitor = { screen: [1920, 1080], workArea: [1920, 1032] };
+        const monitor =
+          testHost.platform === "darwin"
+            ? { screen: [1920, 1080], availTop: 30, workArea: [1920, 1050] }
+            : { screen: [1920, 1080], availTop: 0, workArea: [1920, 1032] };
         await resizeAgentViewport(page, cdp, { width: 1280, height: 800 }, 1);
         expect(await metrics()).toEqual({ ...monitor, viewport: [1280, 800], dpr: 2 });
         await resizeAgentViewport(page, cdp, { width: 1400, height: 900 }, 1);
@@ -159,6 +173,7 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
         expect(pngDimensions(await captureViewport(cdp, { format: "png" }))).toEqual([2400, 1800]);
         expect(await metrics()).toEqual({
           screen: monitor.screen,
+          availTop: 0,
           workArea: monitor.screen,
           viewport: [1200, 900],
           dpr: 2,
@@ -300,6 +315,21 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
   );
 
   it("presents one Chrome identity, without the webdriver flag, to the page, its workers and every request", async () => {
+    const nativeBrowser = await chromium.launch({ executablePath: testChromium!, headless: true });
+    let nativePlatformVersion: string;
+    try {
+      const nativePage = await nativeBrowser.newPage();
+      await nativePage.goto(origin);
+      nativePlatformVersion = await nativePage.evaluate<string>(
+        "(async () => (await navigator.userAgentData.getHighEntropyValues(['platformVersion'])).platformVersion)()",
+      );
+    } finally {
+      await nativeBrowser.close();
+    }
+    if (testHost.platform !== "linux") {
+      expect(nativePlatformVersion).not.toBe("");
+    }
+
     await withPool("identity", async (pool) => {
       const context = await pool.contextFor("default");
       const page = await context.newPage();
@@ -310,6 +340,7 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
       type Brands = Array<{ brand: string; version: string }>;
       const seen = await page.evaluate<{
         webdriver: boolean;
+        widevine: boolean;
         page: string;
         brands: string[];
         fullVersionList: Brands;
@@ -317,13 +348,14 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
         formFactors: string[];
         platformVersion: string;
         frameBrands: Brands;
-        dedicated: [string, Brands];
+        dedicated: [string, Brands, string];
         shared: [string, Brands];
         service: [string, Brands];
       }>("window.results");
       const userAgent = pool.identity.userAgent;
       expect(userAgent).toMatch(/ Chrome\/\d+\.0\.0\.0 Safari\/537\.36$/);
       expect(seen.webdriver).toBe(false);
+      expect(seen.widevine).toBe(true);
       expect(seen.page).toBe(userAgent);
       for (const [name, [workerAgent]] of Object.entries({
         dedicated: seen.dedicated,
@@ -340,6 +372,7 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
           workerBrands.map((each) => each.brand),
           name,
         ).toEqual(seen.brands);
+      expect(seen.dedicated[2]).toBe(nativePlatformVersion);
       expect(
         seen.frameBrands.map((each) => each.brand),
         "a cross-origin frame shows the page's brands",
@@ -349,7 +382,7 @@ describe.skipIf(!testChromium)("ServerBrowserContexts on Chrome for Testing", ()
       expect(seen).toMatchObject({
         uaFullVersion: testChromiumVersion,
         formFactors: ["Desktop"],
-        platformVersion: "",
+        platformVersion: nativePlatformVersion,
       });
       expect(seen.fullVersionList).toContainEqual({
         brand: "Google Chrome",

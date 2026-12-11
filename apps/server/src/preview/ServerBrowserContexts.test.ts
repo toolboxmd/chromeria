@@ -5,7 +5,7 @@ import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts";
 import { chromium, type Browser, type BrowserContext, type BrowserType } from "playwright-core";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { ServerBrowserContexts } from "./ServerBrowserContexts.ts";
+import { hostPlatformVersion, ServerBrowserContexts } from "./ServerBrowserContexts.ts";
 
 const launches = vi.hoisted(() => ({
   launch: vi.fn<BrowserType["launch"]>(),
@@ -310,15 +310,26 @@ describe("ServerBrowserContexts", () => {
 
   it("launches with the reduced Chrome user agent its pages present, and the GPU on", async () => {
     launches.persistent.mockResolvedValue(makeContext() as unknown as BrowserContext);
-    const pool = new ServerBrowserContexts(options());
+    const pool = new ServerBrowserContexts({
+      ...options(),
+      host: { platform: "linux", arch: "x64", platformVersion: "6.8.0" },
+    });
     await pool.contextFor("default");
-    const args = launches.persistent.mock.calls[0]?.[1]?.args ?? [];
+    const linuxLaunch = launches.persistent.mock.calls[0]?.[1];
+    const args = linuxLaunch?.args ?? [];
     expect(pool.identity.userAgent).toBe(
       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36",
     );
+    expect(pool.identity.userAgentMetadata.platformVersion).toBe("6.8.0");
     expect(args).toContain(`--user-agent=${pool.identity.userAgent}`);
     expect(args).toContain("--use-angle=vulkan");
+    expect(args).toContain("--screen-info={3840x2160 workAreaBottom=96}");
     expect(args).not.toContain("--disable-gpu");
+    expect(linuxLaunch?.ignoreDefaultArgs).toEqual([
+      "--enable-automation",
+      "--disable-component-update",
+      "--hide-scrollbars",
+    ]);
     expect(pool.identity.userAgentMetadata.fullVersionList).toContainEqual({
       brand: "Google Chrome",
       version: "154.0.8037.92",
@@ -326,13 +337,54 @@ describe("ServerBrowserContexts", () => {
     await pool.close();
     const mac = new ServerBrowserContexts({
       ...options(),
-      host: { platform: "darwin", arch: "arm64" },
+      host: { platform: "darwin", arch: "arm64", platformVersion: "26.7.1" },
     });
     launches.persistent.mockResolvedValue(makeContext() as unknown as BrowserContext);
     await mac.contextFor("default");
-    expect(launches.persistent.mock.calls[1]?.[1]?.args).not.toContain("--use-angle=vulkan");
+    const macLaunch = launches.persistent.mock.calls[1]?.[1];
+    expect(macLaunch?.args).not.toContain("--use-angle=vulkan");
+    expect(macLaunch?.args).toContain("--screen-info={3840x2160 workAreaTop=60}");
+    expect(macLaunch?.ignoreDefaultArgs).toEqual([
+      "--enable-automation",
+      "--disable-component-update",
+    ]);
     expect(mac.identity.userAgent).toContain("(Macintosh; Intel Mac OS X 10_15_7)");
+    expect(mac.identity.userAgentMetadata.platformVersion).toBe("26.7.1");
     await mac.close();
+  });
+
+  it("formats host platformVersion to match Chrome on macOS, Linux, and Windows", () => {
+    expect(
+      hostPlatformVersion("darwin", {
+        darwinPlist: "<dict><key>ProductVersion</key><string>26.7.1</string></dict>",
+      }),
+    ).toBe("26.7.1");
+    expect(
+      hostPlatformVersion("darwin", {
+        darwinPlist: "<dict><key>ProductVersion</key><string>15.4</string></dict>",
+      }),
+    ).toBe("15.4.0");
+    expect(hostPlatformVersion("linux", { kernelRelease: "6.8.0-45-generic" })).toBe("");
+    expect(hostPlatformVersion("win32", { kernelRelease: "10.0.26100" })).toBe("19.0.0");
+    expect(hostPlatformVersion("win32", { kernelRelease: "10.0.22631" })).toBe("15.0.0");
+    expect(hostPlatformVersion("win32", { kernelRelease: "10.0.19045" })).toBe("10.0.0");
+    expect(hostPlatformVersion("win32", { kernelRelease: "10.0.17134" })).toBe("6.0.0");
+    expect(hostPlatformVersion("win32", { kernelRelease: "6.3.9600" })).toBe("0.3.0");
+  });
+
+  it("drops --disable-component-update in publicContext while keeping --disable-gpu", async () => {
+    const browser = makeBrowser();
+    launches.launch.mockResolvedValueOnce(browser as unknown as Browser);
+    const rendered = await ServerBrowserContexts.publicContext({
+      executable: "/test/chromium",
+      proxyPort: 9999,
+      env: {},
+    });
+    const launchOptions = launches.launch.mock.calls[0]?.[0];
+    expect(launchOptions?.ignoreDefaultArgs).toContain("--enable-automation");
+    expect(launchOptions?.ignoreDefaultArgs).toContain("--disable-component-update");
+    expect(launchOptions?.args).toContain("--disable-gpu");
+    await rendered.close();
   });
 
   it("refuses a browser that is not the pinned version", async () => {

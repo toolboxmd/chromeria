@@ -1,6 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Owns Playwright resources and their idle timer outside the Effect runtime.
 import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { constVoid } from "effect/Function";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
@@ -158,7 +160,11 @@ interface Options {
   ) => Promise<{ readonly path: string; readonly release: () => Promise<void> } | undefined>;
   /** The pinned full version the executable must report, such as `154.0.8037.92`. */
   readonly version: string;
-  readonly host: { readonly platform: NodeJS.Platform; readonly arch: string };
+  readonly host: {
+    readonly platform: NodeJS.Platform;
+    readonly arch: string;
+    readonly platformVersion?: string;
+  };
   readonly diagnose?: (executable: string, cause: unknown) => Promise<unknown>;
   readonly env?: NodeJS.ProcessEnv;
   /** Closes the shared browser once it has held no context for this long. */
@@ -211,6 +217,70 @@ export const greaseBrand = (major: number) => ({
   version: GREASE_VERSIONS[major % 3]!,
 });
 
+const MACOS_SYSTEM_VERSION_PLIST = "/System/Library/CoreServices/SystemVersion.plist";
+
+/**
+ * Formats a host OS version to match Chrome's `Sec-CH-UA-Platform-Version`
+ * (`content/common/user_agent.cc` `GetPlatformVersion`).
+ */
+export const hostPlatformVersion = (
+  platform: NodeJS.Platform,
+  source?: { readonly darwinPlist?: string; readonly kernelRelease?: string },
+): string => {
+  const localPlatform = HostProcess.Platform.defaultValue();
+  if (platform === "darwin") {
+    let plist = source?.darwinPlist;
+    if (plist === undefined && localPlatform === "darwin") {
+      try {
+        plist = NodeFS.readFileSync(MACOS_SYSTEM_VERSION_PLIST, "utf8");
+      } catch {
+        return "";
+      }
+    }
+    const match = plist?.match(/<key>ProductVersion<\/key>\s*<string>([^<]+)<\/string>/);
+    const raw = match?.[1]?.trim();
+    if (!raw) return "";
+    const parts = raw.split(".");
+    if (parts.length === 2 && parts.every((part) => /^\d+$/.test(part))) return `${raw}.0`;
+    return /^\d+\.\d+\.\d+$/.test(raw) ? raw : "";
+  }
+  // Chromium 158 returns an empty platformVersion on Linux (user_agent_utils.cc).
+  if (platform === "linux") return "";
+  const release =
+    source?.kernelRelease ??
+    (platform === localPlatform ? HostProcess.KernelRelease.defaultValue() : undefined);
+  if (!release) return "";
+  if (platform === "win32") {
+    const match = /^(\d+)\.(\d+)\.(\d+)/.exec(release);
+    if (!match) return "";
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    const build = Number(match[3]);
+    // Matches Chromium's Windows Universal API Contract mapping (user_agent_utils.cc).
+    if (major >= 10) {
+      if (build >= 26100) return "19.0.0";
+      if (build >= 22621) return "15.0.0";
+      if (build >= 22000) return "14.0.0";
+      if (build >= 20348) return "13.0.0";
+      if (build >= 19041) return "10.0.0";
+      if (build >= 18362) return "8.0.0";
+      if (build >= 17763) return "7.0.0";
+      if (build >= 17134) return "6.0.0";
+      if (build >= 16299) return "5.0.0";
+      if (build >= 15063) return "4.0.0";
+      if (build >= 14393) return "3.0.0";
+      if (build >= 10586) return "2.0.0";
+      if (build >= 10240) return "1.0.0";
+      return "0.0.0";
+    }
+    if (major === 6 && minor === 3) return "0.3.0";
+    if (major === 6 && minor === 2) return "0.2.0";
+    if (major === 6 && minor === 1) return "0.1.0";
+    return "0.0.0";
+  }
+  return "";
+};
+
 /**
  * One identity for the `--user-agent` launch flag, which also reaches workers,
  * and the per-page override that adds matching `Sec-CH-UA`: sites block a user
@@ -218,7 +288,11 @@ export const greaseBrand = (major: number) => ({
  */
 const chromeIdentity = (
   fullVersion: string,
-  host: { readonly platform: NodeJS.Platform; readonly arch: string },
+  host: {
+    readonly platform: NodeJS.Platform;
+    readonly arch: string;
+    readonly platformVersion?: string;
+  },
 ) => {
   const major = fullVersion.split(".", 1)[0]!;
   const grease = greaseBrand(Number(major));
@@ -239,8 +313,7 @@ const chromeIdentity = (
       fullVersionList: brands((value) => (value === major ? fullVersion : `${value}.0.0.0`)),
       fullVersion,
       platform: UA_PLATFORMS[host.platform] ?? "Unknown",
-      // A kernel release is not Chrome's platform version and would name the distribution.
-      platformVersion: "",
+      platformVersion: host.platformVersion ?? hostPlatformVersion(host.platform),
       formFactors: ["Desktop"],
       architecture: host.arch.startsWith("arm") ? "arm" : "x86",
       bitness: host.arch.endsWith("64") ? "64" : "32",
@@ -273,7 +346,11 @@ export class ServerBrowserContexts {
       timeout: 10_000,
       proxy: { server: `socks5://127.0.0.1:${input.proxyPort}`, bypass: "<-loopback>" },
       // Challenge pages refuse a browser that announces automation; the preview browser drops it too.
-      ignoreDefaultArgs: ["--enable-automation"],
+      ignoreDefaultArgs: [
+        "--enable-automation",
+        "--disable-component-update",
+        ...(HostProcess.Platform.defaultValue() === "linux" ? ["--hide-scrollbars"] : []),
+      ],
       args: [
         "--disable-blink-features=AutomationControlled",
         "--disable-gpu",
@@ -331,7 +408,12 @@ export class ServerBrowserContexts {
         `--force-device-scale-factor=${RENDER_SCALE}`,
         "--window-size=1280,900",
         // Chrome divides screen geometry by the device scale, so use physical pixels.
-        `--screen-info={${1920 * RENDER_SCALE}x${1080 * RENDER_SCALE} workAreaBottom=${48 * RENDER_SCALE}}`,
+        // macOS reserves the menu bar at the top; Linux and Windows reserve a taskbar at the bottom.
+        `--screen-info={${1920 * RENDER_SCALE}x${1080 * RENDER_SCALE} ${
+          this.options.host.platform === "darwin"
+            ? `workAreaTop=${30 * RENDER_SCALE}`
+            : `workAreaBottom=${48 * RENDER_SCALE}`
+        }}`,
         "--disable-blink-features=AutomationControlled",
         ...mergePlaywrightFeatureFlags(chromium, {
           enable: [WEBAUTHN_BLOCK_FEATURE],
@@ -340,7 +422,11 @@ export class ServerBrowserContexts {
         // New headless picks a hardware GL backend on its own on macOS; Linux needs Vulkan named.
         ...(this.options.host.platform === "linux" ? ["--use-angle=vulkan"] : []),
       ],
-      ignoreDefaultArgs: ["--enable-automation"],
+      ignoreDefaultArgs: [
+        "--enable-automation",
+        "--disable-component-update",
+        ...(this.options.host.platform === "linux" ? ["--hide-scrollbars"] : []),
+      ],
       headless: true,
       // Only an explicit operator opt-out disables sandboxing. Launch errors never do.
       chromiumSandbox: !sandboxDisabled(env),
