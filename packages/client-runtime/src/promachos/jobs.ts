@@ -342,9 +342,8 @@ export interface PromachosFailureOccurrence {
 }
 
 type FailureSource = Pick<ThreadStructure, "turnItems" | "subagents" | "runs"> &
-  Partial<Pick<ThreadStructure, "messages">> &
   Partial<Pick<ThreadStructure, "visibleTurnItems">> & {
-    readonly thread?: Pick<ThreadStructure["thread"], "pullRequests">;
+    readonly thread?: Pick<ThreadStructure["thread"], "pullRequests" | "pullRequestFailures">;
   };
 
 type FailureTask = Pick<
@@ -438,6 +437,7 @@ function promachosFailureOccurrences(
   source: FailureSource,
 ): ReadonlyArray<PromachosFailureOccurrence> {
   const items = shownItems(source);
+  const ownItemIds = new Set(source.turnItems.map((item) => String(item.id)));
   const byId = new Map<string, PromachosFailureOccurrence>();
   const add = (occurrence: PromachosFailureOccurrence) => {
     if (!byId.has(occurrence.id)) byId.set(occurrence.id, occurrence);
@@ -455,8 +455,8 @@ function promachosFailureOccurrences(
       add(occurrence);
     }
   }
-  // Each failed watch wake is its own failure of each pull request it failed for, keyed by the
-  // sequence it was written at, so its queued message and its row are one failure.
+  // An inherited watch wake is its own failure of each pull request it failed for, keyed by the
+  // sequence it was written at, so it and the source's record entry are one failure.
   const addPullRequestFailures = (
     wake: Pick<OrchestrationV2Notification, "source" | "outcome" | "summary" | "sequence">,
     wakeId: string,
@@ -518,22 +518,28 @@ function promachosFailureOccurrences(
         });
       }
     }
-    if (item.type === "notification") {
+    // A fork has no failure record of its own; it shows the watch wakes it inherited.
+    if (item.type === "notification" && !ownItemIds.has(String(item.id))) {
       const sent = item.completedAt ?? item.startedAt;
       if (sent !== null) {
         addPullRequestFailures(item, String(item.id), DateTime.formatIso(sent), item.writeSequence);
       }
     }
   }
-  // A wake is durable from when it is written; one still queued behind a busy run has no row yet.
-  for (const message of source.messages ?? []) {
-    if (message.notification?.sequence === undefined) continue;
-    addPullRequestFailures(
-      message.notification,
-      String(message.id),
-      DateTime.formatIso(message.createdAt),
-      undefined,
-    );
+  // The thread's append-only record: every pull request a watch wake reported failing, kept
+  // however the wake is later pruned, restamped, promoted or cancelled.
+  for (const failure of source.thread?.pullRequestFailures ?? []) {
+    add({
+      id: `pull_request:${failure.sequence ?? failure.wakeId}:${failure.host}/${failure.repository}#${failure.number}`,
+      kind: "pull_request",
+      failedAt: failure.failedAt,
+      sequence: failure.sequence ?? 0,
+      jobIds: [pullRequestUrl(source, failure)],
+      title: cleanTitle(failure.summary),
+      taskId: null,
+      open: null,
+      remoteChild: undefined,
+    });
   }
   return [...byId.values()].sort(
     (left, right) => Date.parse(left.failedAt) - Date.parse(right.failedAt),

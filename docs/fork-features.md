@@ -1813,6 +1813,9 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/promachos/PromachosLaunch.tests.ts",
     "apps/server/src/promachos/PromachosRpc.ts",
     "apps/server/src/promachos/statusLines.test.ts",
+    "apps/server/src/promachos/pullRequestFailureBackfill.test.ts",
+    "apps/server/src/promachos/pullRequestFailureBackfill.ts",
+    "apps/server/src/promachos/pullRequestFailures.ts",
     "apps/server/src/promachos/taskFailures.test.ts",
     "apps/server/src/promachos/taskFailures.ts",
     "apps/server/src/promachos/writeSequence.integration.test.ts",
@@ -1933,7 +1936,9 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/native/voiceTranscription.android.ts",
     "apps/mobile/src/native/voiceTranscription.android.test.ts",
     "apps/server/src/mcp/toolkits/message/handlers.ts",
-    "apps/server/src/mcp/toolkits/message/tools.ts"
+    "apps/server/src/mcp/toolkits/message/tools.ts",
+    "apps/server/src/relay/AgentAwarenessRelay.ts",
+    "packages/client-runtime/src/state/orchestrationV2Projection.ts"
   ],
   "sharedFiles": [
     "apps/mobile/src/features/threads/ThreadFeed.tsx",

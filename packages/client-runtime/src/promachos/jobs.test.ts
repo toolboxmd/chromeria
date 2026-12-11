@@ -440,6 +440,16 @@ describe("red failure lines", () => {
       : { section: { text: `PR ${number}`, outcome, summary: `#${number}: checks failed` } }),
   });
   const prUrl = (number: number) => `https://github.com/example/app/pull/${number}`;
+  /** A pull request failure the server recorded on the thread, at store sequence `sequence`. */
+  const prFailure = (wakeId: string, sequence: number, number: number) => ({
+    wakeId,
+    host: "github.com",
+    repository: "example/app",
+    number,
+    summary: `#${number}: checks failed`,
+    failedAt: iso(sequence % 60),
+    sequence,
+  });
   const delegatedWake = (id: string, sequence: number, taskIds: ReadonlyArray<string>) =>
     written(
       {
@@ -553,67 +563,38 @@ describe("red failure lines", () => {
     },
     {
       name: "two pull requests failing in one wake, with only the first reported",
-      turnItems: [
-        prWake(
-          "w1",
-          5,
-          [stamp(1, "sha1", "failed"), stamp(2, "sha2", "failed"), stamp(3, "sha3", "completed")],
-          "failed",
-        ),
-        report("rep", 6, "pull_request", prUrl(1)),
-      ],
+      prFailures: [prFailure("w1", 5, 1), prFailure("w1", 5, 2)],
+      turnItems: [report("rep", 6, "pull_request", prUrl(1))],
       red: ["pull_request:5:github.com/example/app#2"],
     },
     {
       name: "Lint fails and is reported, passes, then fails again on the same head",
-      turnItems: [
-        prWake("w1", 5, [stamp(1, "sha1")], "failed"),
-        report("rep", 6, "pull_request", prUrl(1)),
-        prWake("w2", 7, [stamp(1, "sha1")], "completed"),
-        prWake("w3", 8, [stamp(1, "sha1")], "failed"),
-      ],
+      // A passing wake adds nothing to the record.
+      prFailures: [prFailure("w1", 5, 1), prFailure("w3", 8, 1)],
+      turnItems: [report("rep", 6, "pull_request", prUrl(1))],
       red: ["pull_request:8:github.com/example/app#1"],
     },
     {
       name: "a new head waiting for approval keeps the older head's unreported failure",
-      turnItems: [
-        prWake("w1", 5, [stamp(1, "sha1")], "failed"),
-        prWake("w2", 7, [stamp(1, "sha2")], "updated"),
-      ],
+      prFailures: [prFailure("w1", 5, 1)],
+      turnItems: [prWake("w2", 7, [stamp(1, "sha2")], "updated")],
       red: ["pull_request:5:github.com/example/app#1"],
     },
     {
-      name: "a second failure whose wake is still queued behind a busy run",
-      // The second wake is durable as a message before it has a row.
+      name: "a combined wake pruned and restamped after one of its pull requests was reported",
+      // The record kept both failures at the sequence the wake was first written at; the wake
+      // itself now names only PR 8, at a new sequence.
+      prFailures: [prFailure("w1", 13, 7), prFailure("w1", 13, 8)],
       turnItems: [
-        prWake("w1", 5, [stamp(1, "sha1")], "failed"),
-        report("rep", 6, "pull_request", prUrl(1)),
-        prWake("w2", 7, [stamp(1, "sha1")], "completed"),
+        report("rep", 20, "pull_request", prUrl(8)),
+        prWake("w1", 29, [stamp(8, "sha8")], "failed"),
       ],
-      messages: [
-        {
-          id: "message:w3",
-          createdAt: at(21),
-          notification: {
-            source: { kind: "monitor", pullRequest: stamp(1, "sha1") },
-            outcome: "failed",
-            summary: "#1: checks failed",
-            sequence: 21,
-          },
-        },
-        // The first wake's message and its row are one failure.
-        {
-          id: "message:w1",
-          createdAt: at(5),
-          notification: {
-            source: { kind: "monitor", pullRequest: stamp(1, "sha1") },
-            outcome: "failed",
-            summary: "#1: checks failed",
-            sequence: 5,
-          },
-        },
-      ],
-      red: ["pull_request:21:github.com/example/app#1"],
+      red: ["pull_request:13:github.com/example/app#7"],
+    },
+    {
+      name: "a pre-upgrade queued failed wake the server backfilled",
+      prFailures: [prFailure("message:old-wake", 4, 1)],
+      red: ["pull_request:4:github.com/example/app#1"],
     },
     {
       name: "a reply that crash recovery cancelled without new text does not answer a failure",
@@ -775,11 +756,22 @@ describe("red failure lines", () => {
     },
   ])(
     "$name",
-    ({ subagents = [], turnItems = [], visible = [], runs: caseRuns = [], messages = [], red }) => {
+    ({
+      subagents = [],
+      turnItems = [],
+      visible = [],
+      runs: caseRuns = [],
+      prFailures = [],
+      red,
+    }) => {
+      const base = source({
+        subagents: subagents as ReadonlyArray<OrchestrationV2Subagent>,
+        turnItems,
+      });
       const unreported = promachosUnreportedFailures({
-        ...source({ subagents: subagents as ReadonlyArray<OrchestrationV2Subagent>, turnItems }),
+        ...base,
+        thread: { ...base.thread, pullRequestFailures: prFailures },
         runs: caseRuns,
-        messages,
         visibleTurnItems: visible.map((item) => ({ item })),
       } as unknown as Parameters<typeof promachosUnreportedFailures>[0]);
       expect(unreported.map((occurrence) => occurrence.id).sort()).toEqual([...red].sort());

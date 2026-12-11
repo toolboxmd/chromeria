@@ -6,6 +6,7 @@ import * as BareLaunch from "./BareLaunch.ts";
 import * as RecoveryWaitSignals from "../peer/recoveryWaitSignals.ts";
 import * as RecoveryWait from "../peer/recoveryWait.ts";
 import * as Spectrum from "../spectrum/runtimeLayer.ts";
+import * as PullRequestFailureBackfill from "../promachos/pullRequestFailureBackfill.ts";
 import * as ContextmdServing from "../contextmd/ContextmdServing.ts";
 import * as PrismRecovery from "../prism/RecoveryCoordinator.ts";
 import * as PrismStreamClock from "../prism/streamClock.ts";
@@ -546,6 +547,10 @@ const layerSpectrumProvided = Spectrum.layer.pipe(
 );
 
 export const layerProduction = Layer.mergeAll(
+  // Fork (promachos-mode): one-time record of pre-upgrade pull request watch failures.
+  PullRequestFailureBackfill.layer.pipe(
+    Layer.provide(Layer.mergeAll(ProjectionStore.layer, layerEventSink)),
+  ),
   WorktreeBranchSync.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, ProjectionStore.layer)),
   ),

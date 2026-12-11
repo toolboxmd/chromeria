@@ -87,6 +87,16 @@ export function withWriteSequence(
               failures: stampFailures(event.payload.failures, batchSequence),
             },
           };
+    case "thread.pull-request-failures-recorded":
+      return {
+        ...event,
+        payload: {
+          ...event.payload,
+          added: event.payload.added.map((failure) =>
+            failure.sequence === undefined ? { ...failure, sequence: batchSequence } : failure,
+          ),
+        },
+      };
     case "message.updated": {
       const notification = event.payload.notification;
       return notification === undefined ||

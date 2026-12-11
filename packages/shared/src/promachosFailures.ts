@@ -43,3 +43,39 @@ export function isFailureReported(
         (report.jobId !== undefined && failure.jobIds.includes(report.jobId))),
   );
 }
+
+interface PullRequestFailureKey {
+  readonly wakeId: string;
+  readonly host: string;
+  readonly repository: string;
+  readonly number: number;
+}
+
+const pullRequestFailureKey = (failure: PullRequestFailureKey) =>
+  `${failure.wakeId}\u0000${failure.host}/${failure.repository}#${failure.number}`;
+
+/** A thread's pull request failure record after a `thread.pull-request-failures-recorded`. */
+export function applyPullRequestFailuresRecorded<Failure extends PullRequestFailureKey>(
+  existing: ReadonlyArray<Failure> | undefined,
+  recorded: {
+    readonly added: ReadonlyArray<Failure>;
+    readonly evicted: ReadonlyArray<PullRequestFailureKey>;
+  },
+): ReadonlyArray<Failure> {
+  const evicted = new Set(recorded.evicted.map(pullRequestFailureKey));
+  const kept = (existing ?? []).filter((failure) => !evicted.has(pullRequestFailureKey(failure)));
+  const known = new Set(kept.map(pullRequestFailureKey));
+  return [
+    ...kept,
+    ...recorded.added.filter((failure) => !known.has(pullRequestFailureKey(failure))),
+  ];
+}
+
+/** Any other thread write keeps the failure record: only its own event changes it. */
+export function keepPullRequestFailures<Thread extends { readonly pullRequestFailures?: unknown }>(
+  previous: Thread | null | undefined,
+  next: Thread,
+): Thread {
+  if (previous?.pullRequestFailures === undefined) return next;
+  return { ...next, pullRequestFailures: previous.pullRequestFailures };
+}

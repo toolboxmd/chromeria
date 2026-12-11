@@ -655,6 +655,42 @@ export const ThreadGroup = Schema.Struct({
 });
 export type ThreadGroup = typeof ThreadGroup.Type;
 
+/**
+ * Fork (promachos-mode): one pull request a watch wake reported failing, recorded append-only on
+ * the thread when the wake is first written. Later pruning, restamping, promotion or cancelling of
+ * the wake never touches it.
+ */
+export const OrchestrationV2PullRequestFailure = Schema.Struct({
+  /** The wake message that reported it. */
+  wakeId: TrimmedNonEmptyString,
+  host: TrimmedNonEmptyString,
+  repository: TrimmedNonEmptyString,
+  number: PositiveInt,
+  summary: Schema.String,
+  failedAt: IsoDateTime,
+  /** The store-wide sequence of the event that recorded it. */
+  sequence: Schema.optional(NonNegativeInt),
+});
+export type OrchestrationV2PullRequestFailure = typeof OrchestrationV2PullRequestFailure.Type;
+
+/**
+ * Fork (promachos-mode): failures a pull request watch recorded, and reported ones the bound
+ * dropped. The only write to a thread's `pullRequestFailures`; other thread events keep it.
+ */
+export const OrchestrationV2PullRequestFailuresRecorded = Schema.Struct({
+  added: Schema.Array(OrchestrationV2PullRequestFailure),
+  evicted: Schema.Array(
+    Schema.Struct({
+      wakeId: TrimmedNonEmptyString,
+      host: TrimmedNonEmptyString,
+      repository: TrimmedNonEmptyString,
+      number: PositiveInt,
+    }),
+  ),
+});
+export type OrchestrationV2PullRequestFailuresRecorded =
+  typeof OrchestrationV2PullRequestFailuresRecorded.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
   purposeSelection: Schema.optional(PurposeSelection),
   purposeDeliveries: Schema.optional(Schema.Array(ExecutionPurposeDelivery)),
@@ -676,6 +712,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
+  /** Fork (promachos-mode): pull request failures, for red failure lines. */
+  pullRequestFailures: Schema.optional(Schema.Array(OrchestrationV2PullRequestFailure)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   /** Issues linked to this thread; optional so pre-linking servers still decode. */
   issues: Schema.optional(Schema.Array(ThreadIssueLink)),
@@ -2741,6 +2779,11 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("thread.pull-request-failures-recorded"),
+    payload: OrchestrationV2PullRequestFailuresRecorded,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
     type: Schema.Literal("run.created"),
     payload: OrchestrationV2Run,
   }),
@@ -3890,6 +3933,11 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
     ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("thread.visit-recorded"),
     payload: OrchestrationV2ThreadVisitJson,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("thread.pull-request-failures-recorded"),
+    payload: OrchestrationV2PullRequestFailuresRecorded,
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
