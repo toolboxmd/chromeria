@@ -1076,6 +1076,7 @@ const make = Effect.gen(function* () {
       });
     }
 
+    // oxlint-disable-next-line effecttsgo/nested-effect-gen-yield -- scopes the early returns
     const ancestorSender = yield* Effect.gen(function* () {
       const senderThreadId = input.senderThreadId;
       if (

@@ -10599,6 +10599,7 @@ describe("AcpAdapterV2", () => {
       }
       yield* Deferred.await(secondPromptCalled);
       if (scenario === "runtime replacement") {
+        // oxlint-disable-next-line effecttsgo/nested-effect-gen-yield -- scopes the loop's early return
         const secondTurn = yield* Effect.gen(function* () {
           while (true) {
             const event = yield* Queue.take(events);
@@ -10716,6 +10717,7 @@ describe("AcpAdapterV2", () => {
             },
           },
         });
+        // oxlint-disable-next-line effecttsgo/nested-effect-gen-yield -- scopes the loop's early return
         const secondTurn = yield* Effect.gen(function* () {
           while (true) {
             const event = yield* Queue.take(events);
@@ -11024,6 +11026,7 @@ describe("AcpAdapterV2", () => {
             },
           },
         });
+        // oxlint-disable-next-line effecttsgo/nested-effect-gen-yield -- scopes the loop's early return
         const endedCommand = yield* Effect.gen(function* () {
           while (true) {
             const event = yield* Queue.take(events);

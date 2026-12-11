@@ -62,6 +62,7 @@ export function selectedPrRemovalPlan(
           batch_state=excluded.batch_state`;
       }).pipe(
         Effect.mapError(
+          // oxlint-disable-next-line t3code/require-error-cause -- ForkCommitGuardRejected carries only a reason code the fork commit plan matches on
           () => new ForkCommitGuardRejected({ threadId: before.id, kind: "storage_failure" }),
         ),
       ),

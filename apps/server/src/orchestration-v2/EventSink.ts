@@ -1051,6 +1051,7 @@ const layerBase: Layer.Layer<
           ? yield* nativeAuthority.value.preflight(capturedOwners, threadIds).pipe(
               Effect.mapError(
                 () =>
+                  // oxlint-disable-next-line t3code/require-error-cause -- ForkCommitGuardRejected carries only a reason code the fork commit plan matches on
                   new ForkCommitGuardRejected({
                     threadId: input.threadId,
                     kind: "invalid_transition",
@@ -1170,6 +1171,7 @@ const layerBase: Layer.Layer<
               yield* admission.check.pipe(
                 Effect.mapError(
                   () =>
+                    // oxlint-disable-next-line t3code/require-error-cause -- ForkCommitGuardRejected carries only a reason code the fork commit plan matches on
                     new ForkCommitGuardRejected({
                       threadId: input.threadId,
                       kind: "invalid_transition",
@@ -1192,6 +1194,7 @@ const layerBase: Layer.Layer<
               Effect.provideService(SqlClient.SqlClient, sql),
               Effect.mapError(
                 () =>
+                  // oxlint-disable-next-line t3code/require-error-cause -- ForkCommitGuardRejected carries only a reason code the fork commit plan matches on
                   new ForkCommitGuardRejected({
                     threadId: input.threadId,
                     kind: "invalid_transition",

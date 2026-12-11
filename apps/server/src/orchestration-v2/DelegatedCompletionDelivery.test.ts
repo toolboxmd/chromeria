@@ -6467,7 +6467,8 @@ it.layer(layerTest)("delegated task follow-up turns after the delegating turn", 
       }
 
       const requested = input.requestedFollowUp
-        ? yield* Effect.gen(function* () {
+        ? // oxlint-disable-next-line effecttsgo/nested-effect-gen-yield -- runs only on the requested-follow-up branch
+          yield* Effect.gen(function* () {
             const messageId = MessageId.make(`message:${input.name}:requested-follow-up`);
             yield* orchestrator.dispatch({
               type: "message.dispatch",

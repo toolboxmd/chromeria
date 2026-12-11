@@ -1156,10 +1156,7 @@ describe("CodexAdapterV2 process exit", () => {
           isProviderAdapterEventStreamError(Cause.squash(readerExit.cause)),
         "the session manager must receive process death so it can retire the shared process",
       );
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(layerAdapterTest),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 });
 
@@ -1288,10 +1285,7 @@ describe("CodexAdapterV2 session initialize", () => {
         providerThreads.map((providerThread) => providerThread.nativeThreadRef?.nativeId),
         ["concurrent-first", "concurrent-second"],
       );
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(layerAdapterTest),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("refuses to open a session on a Codex version marked broken", () =>
@@ -1334,10 +1328,7 @@ describe("CodexAdapterV2 session initialize", () => {
         failure.cause.message,
         "Codex 0.144.3 does not work with this T3 Code release. Update Codex to >=0.159.0, then retry.",
       );
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(layerAdapterTest),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("fails the open when initialize never answers during open", () =>
@@ -2656,10 +2647,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             [3, "completed"],
           ],
         );
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each(["supported", "unsupported", "invalid"] as const)(
@@ -2764,10 +2752,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         assert.equal(requests.filter((method) => method === "turn/start").length, 1);
         assert.isBelow(requests.indexOf("thread/inject_items"), requests.indexOf("turn/start"));
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("adds the session MCP server and gives stdio servers the thread id", () =>
@@ -2896,10 +2881,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           },
         },
       ]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(layerAdapterTest),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("adds the user's MCP servers and skill switches as their own config keys", () =>
@@ -3085,10 +3067,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.equal(harness.terminalEvents()[0]?.status, "interrupted");
       assert.lengthOf(harness.terminalEvents(), 1);
       assert.isFalse(yield* harness.hasPendingBackgroundWork);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(layerAdapterTest),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("keeps an accepted turn stoppable when Stop interrupts its start", () =>
@@ -3582,10 +3561,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         terminal?.type === "provider_turn.updated" ? terminal.providerTurn.usageClosure : null,
         scenario.closure,
       );
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(layerAdapterTest),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("keeps an asynchronous Codex question actionable after the turn completes", () =>
@@ -3727,9 +3703,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           });
         }
         assert.isEmpty(assistantMessages(harness.events));
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -3809,11 +3783,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           answers: { [publishedId]: ["A"] },
         });
         yield* harness.firstTerminal;
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -4006,11 +3976,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ["MCP server example_mcp failed to start", null],
             ["MCP server login_mcp failed to start", "login_mcp"],
           ]);
-        }).pipe(
-          Effect.provide(
-            layerAdapterTest,
-          ),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -4213,9 +4179,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         yield* answer(4, "file-change", "accept");
         yield* harness.awaitTerminal(3);
         assert.lengthOf(requests(), 4);
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -4367,9 +4331,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ["item/completed", "turn/completed", "thread/inject_items"],
           "restored T3 context while the compacting native turn was still running",
         );
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -4541,9 +4503,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         assert.equal(items[0]?.id, items[1]?.id);
         assert.equal(harness.terminalEvents()[0]?.status, "completed");
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -4705,9 +4665,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           if (outcome === "failed") {
             assert.equal(harness.terminalEvents()[0]?.failure?.message, error.message);
           }
-        }).pipe(
-          Effect.provide(layerAdapterTest),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -4813,10 +4771,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             { status: "interrupted", reason: undefined },
           ],
         );
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   // regression: #51192 a UserPromptSubmit hook's systemMessage warning never reached the chat
@@ -5098,9 +5053,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           `resume for ${explicitThreadId}`,
           null,
         ]);
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -5296,9 +5249,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         assert.equal(resumed.status, "idle");
         assert.equal(DateTime.toEpochMillis(resumed.updatedAt), 1782622450000);
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -5391,11 +5342,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           });
           assert.equal(resumed.nativeThreadRef?.nativeId, nativeThreadId);
           assert.equal(resumed.status, "idle");
-        }).pipe(
-          Effect.provide(
-            layerAdapterTest,
-          ),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -5934,9 +5881,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ),
           );
         }
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -5999,9 +5944,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           "cause.errorMessage",
           `thread ${nativeThreadId} already has an active writer`,
         );
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -6175,9 +6118,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.isAtLeast(recoveredIndex, 0);
         assert.isAbove(resumedCommandIndex, recoveredIndex);
         assert.isAbove(terminalIndex, resumedCommandIndex);
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -6518,9 +6459,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             );
           }
           assert.deepEqual(assistantMessages(harness.events), []);
-        }).pipe(
-          Effect.provide(layerAdapterTest),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -7071,10 +7010,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.strictEqual(new Set(messages.map(({ message }) => message.id)).size, 1);
       // Image bytes stay with Codex; clients load the saved file.
       assert.notInclude(encodeUnknownJson(harness.events), result);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(layerAdapterTest),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each(["complete"] as const)(
@@ -7219,10 +7155,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           assert.strictEqual(messages.at(-1)?.message.id, messages[0]?.message.id);
           assert.strictEqual(messages.at(-1)?.message.streaming, false);
         }
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   const BG_SCENARIO = "codex-bg-exec-wake";
@@ -7868,9 +7801,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           assert.lengthOf(harness.terminalEvents(), 1);
           assert.equal(harness.terminalEvents()[0]?.status, "completed");
           assert.lengthOf(harness.continuationRequests, 0);
-        }).pipe(
-          Effect.provide(layerAdapterTest),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       );
     },
   );
@@ -8000,11 +7931,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ),
           ),
         );
-      }).pipe(
-        Effect.provide(
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
-        ),
-      ),
+      }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
     );
   });
 
@@ -8106,11 +8033,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ),
           ),
         );
-      }).pipe(
-        Effect.provide(
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
-        ),
-      ),
+      }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
     ),
   );
 
@@ -8391,9 +8314,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         assert.isAtLeast(commandUpdates.length, 2, "start + interrupt terminalization");
         assert.equal(commandUpdates[commandUpdates.length - 1]?.turnItem.status, "interrupted");
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -8625,9 +8546,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         assertChildProviderTerminalBeforeRoot(harness.events, harness.threadId);
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -8924,9 +8843,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 event.providerTurn.nativeTurnRef?.nativeId === INTERRUPT_LATE_CHILD_NATIVE_TURN,
             ),
           );
-        }).pipe(
-          Effect.provide(layerAdapterTest),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -9084,11 +9001,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ).length,
           1,
         );
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -9267,11 +9180,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           "running",
           "a retry and Stop must still find the old root while its child cancellation is unconfirmed",
         );
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -9328,11 +9237,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         assert.lengthOf(harness.terminalEvents(), 0);
         assert.isTrue(yield* harness.hasPendingBackgroundWork);
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -9917,9 +9822,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           assert.include(terminal.failure.message, scenario.expectedMessage);
           assert.equal(terminal.failure.resetAt, null);
         }
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -10045,9 +9948,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             adapterClass === notificationClass ? additionalDetails : message,
           );
           if (willRetry) assert.equal(terminal.retry?.attempt, 1);
-        }).pipe(
-          Effect.provide(layerAdapterTest),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -10127,9 +10028,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(terminal?.status, "failed");
         if (terminal?.status !== "failed") return;
         assert.equal(terminal.failure.message, message);
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -10227,9 +10126,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
         assert.lengthOf(harness.continuationRequests, 0);
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -10543,9 +10440,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.include(stored, "connect-src https://api.weather.test");
         assert.isBelow(stored.indexOf("Content-Security-Policy"), stored.indexOf("<script>"));
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -10787,9 +10682,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           );
           assert.lengthOf(harness.terminalEvents(), 1);
           assert.isFalse(yield* harness.hasPendingBackgroundWork);
-        }).pipe(
-          Effect.provide(layerAdapterTest),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -11000,9 +10893,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.lengthOf(harness.continuationRequests, 1);
         assert.include(harness.continuationRequests[0]?.detail, "NATIVE_CHILD_16900_DONE");
         assert.equal(harness.continuationRequests[0]?.delivery, "message_text");
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -11151,9 +11042,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           );
           if (parentStatus === "completed" || parentStatus === "replied-last")
             assert.include(harness.continuationRequests[0]?.detail, "CAPACITY_CHILD_DONE");
-        }).pipe(
-          Effect.provide(layerAdapterTest),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -11227,9 +11116,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         yield* harness.awaitTerminal(2);
         assert.equal(harness.subagentUpdates().at(-1)?.subagent.result, "CHILD_DURING_SECOND_TURN");
         assert.lengthOf(harness.continuationRequests, 0);
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -11320,9 +11207,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               1,
             );
           }
-        }).pipe(
-          Effect.provide(layerAdapterTest),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -11381,9 +11266,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         // The first child turn finished inside the root turn; only the resume wakes it.
         assert.lengthOf(harness.continuationRequests, 1);
         assert.include(harness.continuationRequests[0]?.detail, "CODEX_RESUME_DONE");
-      }).pipe(
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -11735,9 +11618,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               DateTime.toEpochMillis(first.subagent.completedAt!),
             );
           }
-        }).pipe(
-          Effect.provide(layerAdapterTest),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -12015,11 +11896,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.deepEqual(yield* fs.readDirectory(`${serverConfig.stateDir}/bare/codex/codex`), [
           "thread-9727934f3f9d2c89a76c8041c6b7e4b410f8345c0129f2185936004ea4316c9f-removed",
         ]);
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   const codexReplaySourceTurn = (input: {
@@ -12158,10 +12035,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
       assert.equal(snapshot.providerThread.nativeThreadRef?.nativeId, nativeThreadId);
       assert.deepEqual(snapshot.providerThread.nativeConversationHeadRef, firstTurn.nativeTurnRef);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(layerAdapterTest),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([
@@ -12374,10 +12248,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
       assert.equal(forkedProviderThread.nativeThreadRef?.nativeId, forkThreadId);
       assert.equal(forkedProviderThread.forkedFrom?.providerTurnId, firstTurn.id);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(layerAdapterTest),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([
@@ -12548,12 +12419,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         harness.terminalEvents().map((event) => event.status),
         ["interrupted"],
       );
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerAdapterTest,
-      ),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([
@@ -12877,10 +12743,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         // The goal is set paused until its first turn starts; only the result shows.
         assert.notInclude(providerGoals(harness.events), "paused");
         assert.equal(providerGoals(harness.events).at(-1), "complete");
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
     );
 
     it.effect("reactivates a blocked goal on /goal resume", () =>
@@ -13054,10 +12917,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           harness.terminalEvents().map((event) => event.status),
           ["interrupted"],
         );
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
     );
 
     it.effect("pauses a goal Codex does not continue before its run settles", () =>
@@ -13115,10 +12975,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           harness.terminalEvents().map((event) => event.status),
           ["completed"],
         );
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
     );
 
     it.effect("pauses a goal at once while a delegated task will wake the thread", () =>
@@ -13392,10 +13249,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           harness.terminalEvents().map((event) => event.status),
           ["interrupted"],
         );
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
     );
 
     // regression: #21865 goal turns Codex continues after a server restart ran with no UI
@@ -14165,10 +14019,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           harness.terminalEvents().map((event) => event.status),
           ["completed"],
         );
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
     );
 
     it.effect("matches file paths to items approved out of order", () =>
@@ -14200,10 +14051,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           harness.terminalEvents().map((event) => event.status),
           ["completed"],
         );
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
     );
 
     it.effect("keeps every path of a completed multi-file patch", () =>
@@ -14249,10 +14097,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             "",
           ].join("\n"),
         );
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
     );
 
     it.effect("records a lone added file's patch-like contents as added lines", () =>
@@ -14446,10 +14291,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ["file-read", "file-read"],
           ],
         );
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(layerAdapterTest),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
     );
   });
 
@@ -14588,11 +14430,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             assert.equal(row?.nativeSegments?.[1]?.boundary.state, "unresolved");
             assert.equal(row?.nativeSegments?.[1]?.usageFinality, "unreconciled");
           }
-        }).pipe(
-          Effect.provide(
-            layerAdapterTest,
-          ),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -14734,11 +14572,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           yield* harness.until(() => lateCommandUpdateIndex() > terminalIndex);
           assert.lengthOf(harness.terminalEvents(), 1);
           assert.isFalse(yield* harness.hasPendingBackgroundWork);
-        }).pipe(
-          Effect.provide(
-            layerAdapterTest,
-          ),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 });

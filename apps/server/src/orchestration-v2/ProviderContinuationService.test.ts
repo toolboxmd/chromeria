@@ -355,7 +355,6 @@ describe("ProviderContinuationService", () => {
     },
   );
 
-
   it.effect("delivers a message_text wake as a real prompt, not a buffered wake", () =>
     Effect.gen(function* () {
       yield* createThread(threadId);

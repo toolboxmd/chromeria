@@ -1472,11 +1472,7 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
           ),
           ["launch", "mcp", "launch", "running"],
         );
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 });
@@ -2917,11 +2913,7 @@ describe("ClaudeAdapterV2 native fork", () => {
       assert.equal(openedQueries[0]?.options.resume, forkedSessionId);
       assert.equal(openedQueries[0]?.options.sessionId, undefined);
       assert.equal(openedQueries[0]?.options.cwd, NodePath.resolve("/workspace"));
-    }).pipe(
-      Effect.provide(
-        layerAdapterTest,
-      ),
-    ),
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([false, true])(
@@ -3115,11 +3107,7 @@ describe("ClaudeAdapterV2 native fork", () => {
 
           assert.equal(openedQueries[0]?.options.resume, "forked-native-session");
           assert.equal(openedQueries[0]?.options.sessionId, undefined);
-        }).pipe(
-          Effect.provide(
-            layerAdapterTest,
-          ),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 });
@@ -3207,9 +3195,7 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
         ...ProviderEventLoggers.NoOpProviderEventLoggers,
         native,
       }),
-      Effect.provide(
-        Layer.merge(NodeServices.layer, NodeCrypto.layer),
-      ),
+      Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
     );
 
   it.effect("sends MCP servers over stdin, not argv or the environment", () =>
@@ -3366,11 +3352,7 @@ describe("ClaudeAdapterV2 native session identity", () => {
           }),
         );
         return openedQueries;
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     );
 
   it.effect(
@@ -5775,11 +5757,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 ),
             ),
           );
-        }).pipe(
-          Effect.provide(
-            layerAdapterTest,
-          ),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -5937,11 +5915,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               turnB.providerTurn.nativeInputs?.map((input) => input.nativeId),
               [harness.promptUuid(1)],
             );
-        }).pipe(
-          Effect.provide(
-            layerAdapterTest,
-          ),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -5997,11 +5971,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.include(inventory?.source, "observed after prompt offered");
         assert.include(inventory?.source, "pre-inference timing not certified");
         assert.include(receipt.knownRetained, `builtin plugins: ${builtinPlugins.join(", ")}`);
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([
@@ -6043,11 +6013,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           makeResultFrame({ uuid: "recording-result", result: "done" }),
         );
         yield* Queue.take(harness.terminalReceipts);
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([
@@ -6116,11 +6082,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }
         assert.equal(interrupts, 1);
         assert.equal(closes, 1);
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -7044,16 +7006,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* Queue.take(harness.terminalReceipts);
         yield* harness.runtime.startTurn(turn(5, "claude-haiku-6"));
         assert.deepEqual(openedPins(), [undefined, undefined]);
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
   describe("MCP elicitations", () => {
-    const testLayer = layerAdapterTest;
     const approvalOnly: ElicitationRequest = {
       serverName: "deploys",
       message: "Deploy web to production?",
@@ -8485,11 +8442,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       assert.notInclude(terminal.failure.message, "repeated API errors");
       assert.equal(terminal.failure.class, "provider_error");
       assert.equal(terminal.failure.retryable, null);
-    }).pipe(
-      Effect.provide(
-        layerAdapterTest,
-      ),
-    ),
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   const lastProviderTurn = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) => {
@@ -8651,11 +8604,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ],
         });
         assert.equal(rolledBack.providerThread.nativeConversationHeadRef?.nativeId, mainUuid);
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect("rollback undoes auto-memory notes the removed turns wrote", () =>
@@ -9036,11 +8985,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const next = yield* Queue.take(harness.terminalReceipts);
       assert.equal(next.status, "completed");
       assert.isUndefined(harness.getOpenedOptions()?.resumeSessionAt);
-    }).pipe(
-      Effect.provide(
-        layerAdapterTest,
-      ),
-    ),
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([
@@ -9267,11 +9212,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ? "Claude usage limit reached. Send the message again once the limit resets."
           : "Claude gave up after repeated API errors.",
       );
-    }).pipe(
-      Effect.provide(
-        layerAdapterTest,
-      ),
-    ),
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([
@@ -9593,11 +9534,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             "per-process": undefined,
           }[scenario],
         );
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   const reportedContextTokens = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) =>
@@ -10077,11 +10014,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
           [threshold, threshold, threshold],
         );
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   describe("warm process after the session changed outside T3", () => {
@@ -10412,12 +10345,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             otherUsage: { inputTokens: 0, outputTokens: 0 },
           });
         }
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   describe("usage closure", () => {
@@ -12067,11 +11995,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             terminal.failure.code,
             terminalReason === "overloaded_status" ? "api_error_529" : terminalReason,
           );
-        }).pipe(
-          Effect.provide(
-            layerAdapterTest,
-          ),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -13337,11 +13261,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       assert.equal(harness.terminalEvents()[1]?.status, "completed");
       assert.isTrue(backgroundWorkHoldsCompletion(publishedRoster(harness)));
       assert.isTrue(yield* harness.hasPendingBackgroundWork);
-    }).pipe(
-      Effect.provide(
-        layerAdapterTest,
-      ),
-    ),
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each([
@@ -13490,11 +13410,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* harness.awaitTerminal(2);
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
         assert.deepStrictEqual(publishedRoster(harness), []);
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   // regression: #1105 a command that outran its timeout woke a run without its task's purpose.
@@ -13548,11 +13464,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ...(callObserved ? { purpose: wakePurpose } : {}),
           },
         ]);
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect("a task that finishes before the turn's next tool round owes no wake turn", () =>
@@ -13774,11 +13686,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.equal(harness.terminalEvents()[1]?.status, "completed");
         assert.isFalse(backgroundWorkHoldsCompletion(publishedRoster(harness)));
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect("ScheduleWakeup stop:true releases the pending wakeup's hold", () =>
@@ -13814,11 +13722,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       yield* harness.awaitTerminal(1);
       assert.isFalse(backgroundWorkHoldsCompletion(publishedRoster(harness)));
       assert.isFalse(yield* harness.hasPendingBackgroundWork);
-    }).pipe(
-      Effect.provide(
-        layerAdapterTest,
-      ),
-    ),
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   // An API error fails the turn, but the CLI process and its background tasks keep running.
@@ -13880,11 +13784,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         harness.continuationRequests.map((request) => request.detail),
         [WAKE_SUMMARY],
       );
-    }).pipe(
-      Effect.provide(
-        layerAdapterTest,
-      ),
-    ),
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect("Stop on a thread waiting for a ScheduleWakeup closes Claude and drops the hold", () =>
@@ -15324,11 +15224,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             : undefined,
           [`msg_${wakeAssistant.uuid}`],
         );
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -15958,11 +15854,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         idleUserFrame("00000000-0000-4000-8000-000000000b02", "A background task finished.", false),
       );
       assert.isTrue(yield* harness.hasPendingBackgroundWork);
-    }).pipe(
-      Effect.provide(
-        layerAdapterTest,
-      ),
-    ),
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect(
@@ -16017,11 +15909,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.equal(terminal.backgroundWork, "ended");
           assert.equal(harness.terminalEvents()[0]?.status, "interrupted");
           assert.lengthOf(harness.terminalEvents(), 1);
-        }).pipe(
-          Effect.provide(
-            layerAdapterTest,
-          ),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -17314,11 +17202,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         subagentRouting(harness.events, []).assistantTexts(outer?.childThreadId ?? undefined),
         ["OUTER_WORKING", "OUTER_DONE"],
       );
-    }).pipe(
-      Effect.provide(
-        layerAdapterTest,
-      ),
-    ),
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect(
@@ -17498,11 +17382,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           );
           expect.soft(closes).toBe(2);
           expect.soft(interrupts).toBe(1);
-        }).pipe(
-          Effect.provide(
-            layerAdapterTest,
-          ),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -17694,11 +17574,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.equal(completed.providerTurnId, nextTurnId);
         assert.equal(completed.status, "completed");
         assert.lengthOf(harness.terminalEvents(), 3);
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 
@@ -17768,11 +17644,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               interruptedTurn.providerTurn.turnTokenUsage?.usageStatus,
             "partial",
           );
-        }).pipe(
-          Effect.provide(
-            layerAdapterTest,
-          ),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -17952,11 +17824,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             firstTurn?.type === "provider_turn.updated" && firstTurn.providerTurn.status,
             "completed",
           );
-        }).pipe(
-          Effect.provide(
-            layerAdapterTest,
-          ),
-        ),
+        }).pipe(Effect.provide(layerAdapterTest)),
       ),
   );
 
@@ -18972,11 +18840,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
 
       assert.equal(subagentEvents().at(-1)?.subagent.status, "cancelled");
       assert.isFalse(yield* harness.hasPendingBackgroundWork);
-    }).pipe(
-      Effect.provide(
-        layerAdapterTest,
-      ),
-    ),
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect("re-opens a resumed subagent whose task_started races past settle", () =>
@@ -19239,11 +19103,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.lengthOf(resumedWorkIndexes, 1);
         assert.isAbove(resumedWorkIndexes[0] ?? -1, reopenIndex);
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
-      }).pipe(
-        Effect.provide(
-          layerAdapterTest,
-        ),
-      ),
+      }).pipe(Effect.provide(layerAdapterTest)),
     ),
   );
 

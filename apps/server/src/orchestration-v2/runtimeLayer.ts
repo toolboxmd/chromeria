@@ -389,11 +389,11 @@ const layerScheduledTaskProvided = ScheduledTaskChecks.withOutcomeChecks(
       layerManagedProjectFoldersProvided,
       layerSecretRequestsProvided,
       layerCommandReceiptStoreProvided,
-      ProjectionStore.layer,
       ProjectStore.layer,
       ProcessRunner.layer,
       Prism.layer,
-      layerProviderAdapterRegistryProvided,
+    ).pipe(
+      Layer.provideMerge(Layer.merge(ProjectionStore.layer, layerProviderAdapterRegistryProvided)),
     ),
   ),
 );
@@ -490,10 +490,9 @@ const layerSpectrumProvided = Spectrum.layer.pipe(
       layerOrchestratorProvided,
       layerThreadManagementProvided,
       Prism.layer,
-      layerProviderAdapterRegistryProvided,
       ThreadCommandExecutor.layer,
       RecoveryWaitSignals.layerSignals,
-    ),
+    ).pipe(Layer.provideMerge(layerProviderAdapterRegistryProvided)),
   ),
 );
 
@@ -526,14 +525,12 @@ export const layerProduction = Layer.mergeAll(
   layerThreadMcpConfig,
   layerSpectrumProvided,
   WightMode.layer.pipe(
-    Layer.provide(Layer.mergeAll(ProjectionStore.layer, layerThreadManagementProvided)),
+    Layer.provide(layerThreadManagementProvided.pipe(Layer.provideMerge(ProjectionStore.layer))),
   ),
   KeepWarm.layer.pipe(
     Layer.provide(
-      Layer.mergeAll(
-        ProjectionStore.layer,
-        layerThreadManagementProvided,
-        layerScheduledTaskProvided,
+      Layer.merge(layerThreadManagementProvided, layerScheduledTaskProvided).pipe(
+        Layer.provideMerge(ProjectionStore.layer),
       ),
     ),
   ),
@@ -551,10 +548,8 @@ export const layerProduction = Layer.mergeAll(
   GuestShareService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
   PrismStaleTurnMonitor.layer.pipe(
     Layer.provide(
-      Layer.mergeAll(
-        layerPrismStreamClockProvided,
-        ProjectionStore.layer,
-        layerThreadManagementProvided,
+      layerThreadManagementProvided.pipe(
+        Layer.provideMerge(Layer.merge(layerPrismStreamClockProvided, ProjectionStore.layer)),
       ),
     ),
   ),
@@ -562,11 +557,10 @@ export const layerProduction = Layer.mergeAll(
     Layer.provide(
       Layer.mergeAll(
         layerPrismRecoveryProvided,
-        ProjectionStore.layer,
         layerThreadManagementProvided,
         layerOrchestratorProvided,
         layerEventSink,
-      ),
+      ).pipe(Layer.provideMerge(ProjectionStore.layer)),
     ),
   ),
   UsageLimitRecoveryWorker.layer.pipe(

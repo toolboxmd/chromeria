@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import
+// oxlint-disable effecttsgo/node-builtin-import -- the mock ACP agent appends synchronously from a plain stdin handler
 import * as NodeFS from "node:fs";
 
 // A stdin chunk can end mid-message, so the request log gets only complete lines.

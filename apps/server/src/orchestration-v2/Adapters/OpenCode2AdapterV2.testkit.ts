@@ -314,7 +314,9 @@ export const openCode2AdapterOn = (server: OpenCode2Server.OpenCode2Server["Serv
   OpenCode2Adapter.make(ProviderInstanceId.make("opencode")).pipe(
     Effect.provideService(OpenCode2Server.OpenCode2Server, server),
     Effect.provide(
-      Layer.mergeAll(layerReplayHost, IdAllocator.layer, NodeServices.layer, NodeCrypto.layer),
+      Layer.merge(layerReplayHost, IdAllocator.layer).pipe(
+        Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+      ),
     ),
   );
 

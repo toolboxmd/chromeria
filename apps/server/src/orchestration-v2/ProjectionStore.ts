@@ -14082,13 +14082,16 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
         Ref.get(replayState).pipe(
           Effect.map((state) => {
             const wakes = [...state.projections.values()]
-              .filter(
-                (p) => p.thread.deletedAt === null && p.thread.limitRecovery?.autoResume === true,
+              .flatMap((p) =>
+                p.thread.deletedAt === null && p.thread.limitRecovery?.autoResume === true
+                  ? [
+                      Date.parse(p.thread.limitRecovery.resetAt),
+                      p.thread.snoozedUntil == null
+                        ? NaN
+                        : DateTime.toEpochMillis(p.thread.snoozedUntil),
+                    ]
+                  : [],
               )
-              .flatMap((p) => [
-                Date.parse(p.thread.limitRecovery!.resetAt),
-                p.thread.snoozedUntil == null ? NaN : DateTime.toEpochMillis(p.thread.snoozedUntil),
-              ])
               .filter((ms) => Number.isFinite(ms) && ms > DateTime.toEpochMillis(now));
             return wakes.length === 0 ? null : Math.min(...wakes);
           }),
@@ -15175,16 +15178,14 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
           }),
         ),
       getThreadSnapshot: (threadId) =>
-        service.getThreadProjection(threadId).pipe(
-          Effect.flatMap((projection) =>
-            Ref.get(sequence).pipe(
-              Effect.map((snapshotSequence) => ({
-                schemaVersion: ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION,
-                snapshotSequence,
-                projection,
-              })),
-            ),
-          ),
+        Effect.zipWith(
+          service.getThreadProjection(threadId),
+          Ref.get(sequence),
+          (projection, snapshotSequence) => ({
+            schemaVersion: ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION,
+            snapshotSequence,
+            projection,
+          }),
         ),
       searchThreadStream: (input) => Stream.fromEffect(service.searchThread(input)),
       searchThread: (input) =>

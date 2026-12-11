@@ -1326,7 +1326,8 @@ it.effect.each([
       const kind = bare ? delivery.slice("bare ".length) : delivery;
       const cwd = yield* checkpointWorkspace("claude-automatic-delivery");
       const bareConfig = bare
-        ? yield* Effect.gen(function* () {
+        ? // oxlint-disable-next-line effecttsgo/nested-effect-gen-yield -- runs only on the bare branch
+          yield* Effect.gen(function* () {
             const fs = yield* FileSystem.FileSystem;
             const path = yield* Path.Path;
             const directory = yield* fs.makeTempDirectoryScoped({
@@ -2259,8 +2260,8 @@ it.effect("offers a continuation for a later wake after a queued continuation is
     );
   }).pipe(
     Effect.provide(
-        Layer.mergeAll(layerIdAllocator, McpProviderSessions.layer).pipe(
-          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Layer.mergeAll(layerIdAllocator, McpProviderSessions.layer).pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       ),
     ),
   ),

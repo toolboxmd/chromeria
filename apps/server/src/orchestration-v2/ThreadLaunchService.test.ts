@@ -1453,9 +1453,7 @@ it.effect.each(["stable", "upstream/release"])(
             Layer.merge(
               Layer.merge(NodeServices.layer, NodeCrypto.layer),
               DocumentText.layer.pipe(
-                Layer.provide(
-                  Layer.merge(NodeServices.layer, NodeCrypto.layer),
-                ),
+                Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
               ),
             ),
           ),

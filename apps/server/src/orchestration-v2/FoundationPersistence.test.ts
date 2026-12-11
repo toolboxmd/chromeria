@@ -2390,6 +2390,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           const transactionSql = yield* SqlClient.SqlClient;
           yield* transactionSql`INSERT INTO fork_commit_proof (id) VALUES (${commandId})`.pipe(
             Effect.mapError(
+              // oxlint-disable-next-line t3code/require-error-cause -- ForkCommitGuardRejected carries only a reason code the fork commit plan matches on
               () => new ForkCommitGuardRejected({ threadId, kind: "storage_failure" }),
             ),
           );
@@ -2474,6 +2475,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           const transactionSql = yield* SqlClient.SqlClient;
           yield* transactionSql`INSERT INTO fork_noop_proof (id) VALUES ('unexpected')`.pipe(
             Effect.mapError(
+              // oxlint-disable-next-line t3code/require-error-cause -- ForkCommitGuardRejected carries only a reason code the fork commit plan matches on
               () => new ForkCommitGuardRejected({ threadId, kind: "storage_failure" }),
             ),
           );

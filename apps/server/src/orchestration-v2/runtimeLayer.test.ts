@@ -168,7 +168,6 @@ const layerProjectEnrichmentNoop = Layer.succeed(
   },
 );
 
-
 const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-orchestration-v2-runtime-layer-",
 }).pipe(Layer.provide(NodeServices.layer));
@@ -11703,4 +11702,3 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
     );
   },
 );
-

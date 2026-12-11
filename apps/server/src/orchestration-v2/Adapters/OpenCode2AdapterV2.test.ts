@@ -1687,8 +1687,7 @@ it.layer(Layer.merge(McpProviderSessions.layer, NodeCrypto.layer))("OpenCode2 ad
             Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
           ),
           IdAllocator.layer,
-          Layer.merge(NodeServices.layer, NodeCrypto.layer),
-        ),
+        ).pipe(Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
       ),
     );
 
@@ -5247,7 +5246,9 @@ it.layer(Layer.merge(McpProviderSessions.layer, NodeCrypto.layer))("OpenCode2 ad
     }).pipe(
       Effect.scoped,
       Effect.provide(
-        Layer.mergeAll(IdAllocator.layer, Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+        IdAllocator.layer.pipe(
+          Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+        ),
       ),
     ),
   );

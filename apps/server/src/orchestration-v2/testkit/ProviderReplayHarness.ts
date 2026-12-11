@@ -43,23 +43,16 @@ import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import { ThreadWorktreeRestore } from "../../workspace/restoreMissingWorktree.ts";
 import * as EffectOutbox from "../EffectOutbox.ts";
 import * as EffectWorker from "../EffectWorker.ts";
-import type * as EventSink from "../EventSink.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
 import type * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "../ProviderRuntimeRecoveryService.ts";
-import type * as ProviderSessionManager from "../ProviderSessionManager.ts";
 import * as ProviderTurnStartServiceTestkit from "../ProviderTurnStartService.testkit.ts";
 import * as RuntimeLayer from "../runtimeLayer.ts";
 import * as RuntimePolicy from "../RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import * as CommandOutputRecorder from "./CommandOutputRecorder.ts";
-import {
-  runOrchestratorV2Scenario,
-  type OrchestratorV2ScenarioStepError,
-  type OrchestratorV2Scenario,
-  type OrchestratorV2ScenarioResult,
-} from "./OrchestratorScenario.ts";
+import { runOrchestratorV2Scenario, type OrchestratorV2Scenario } from "./OrchestratorScenario.ts";
 import {
   makeProviderReplayGate,
   type ProviderReplayGate,
@@ -429,7 +422,10 @@ export function layerWithRegistry<Error>(
     Layer.provide(
       options.effectWorkerOptions?.maxAttempts === undefined
         ? Layer.empty
-        : Layer.succeed(EffectWorker.EffectWorkerMaxAttempts, options.effectWorkerOptions.maxAttempts),
+        : Layer.succeed(
+            EffectWorker.EffectWorkerMaxAttempts,
+            options.effectWorkerOptions.maxAttempts,
+          ),
     ),
   );
 
