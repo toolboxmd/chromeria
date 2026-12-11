@@ -869,8 +869,9 @@ export const make = Effect.gen(function* () {
       );
       if (!trackedChildInputs) {
         trackedChildInputs = true;
-        yield* trackSubagentRequest(threadId, threadShell);
-        yield* trackRemoteChildWaits(threadId, threadShell);
+        const ownerMemo = new Map<ThreadId, ThreadId | null>();
+        yield* trackSubagentRequest(threadId, threadShell, ownerMemo);
+        yield* trackRemoteChildWaits(threadId, threadShell, ownerMemo);
         if (
           ((trackedRemoteChildParent !== undefined && threadShell === null) ||
             (threadShell !== null && !isListedThreadLineage(threadShell.lineage))) &&
@@ -1231,13 +1232,34 @@ export const make = Effect.gen(function* () {
   const resolveChildOwnerThreadId = Effect.fnUntraced(function* (
     child: AgentAwarenessThread,
     knownById?: ReadonlyMap<ThreadId, AgentAwarenessThread>,
+    ownerMemo?: Map<ThreadId, ThreadId | null>,
   ) {
-    if (child.ownerThreadId !== undefined) {
-      return child.ownerThreadId !== null && child.ownerThreadId !== child.id
-        ? child.ownerThreadId
-        : null;
+    if (ownerMemo?.has(child.id)) {
+      return ownerMemo.get(child.id) ?? null;
     }
-    return yield* findTopLevelThreadId(child, knownById).pipe(
+    if (child.ownerThreadId !== undefined) {
+      const owner =
+        child.ownerThreadId !== null && child.ownerThreadId !== child.id
+          ? child.ownerThreadId
+          : null;
+      ownerMemo?.set(child.id, owner);
+      return owner;
+    }
+    const withOwner = yield* threads
+      .getAgentAwarenessSnapshot(child.id, { includeOwner: true })
+      .pipe(
+        Effect.map((snapshot) => snapshot.threads[0]?.ownerThreadId),
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          () => Effect.undefined,
+        ),
+      );
+    if (withOwner !== undefined) {
+      const owner = withOwner !== null && withOwner !== child.id ? withOwner : null;
+      ownerMemo?.set(child.id, owner);
+      return owner;
+    }
+    const owner = yield* findTopLevelThreadId(child, knownById).pipe(
       Effect.catchCauseIf(
         (cause) => !Cause.hasInterruptsOnly(cause),
         (cause) =>
@@ -1248,30 +1270,26 @@ export const make = Effect.gen(function* () {
           }).pipe(Effect.as(null)),
       ),
     );
+    ownerMemo?.set(child.id, owner);
+    return owner;
   });
 
   const trackSubagentRequest = Effect.fnUntraced(function* (
     threadId: ThreadId,
     threadShell: AgentAwarenessThread | null,
+    ownerMemo?: Map<ThreadId, ThreadId | null>,
   ) {
     const requestId = waitingUser(threadShell)?.id;
     const previous = subagentRequests.get(threadId);
     const hasDurableLocalWait = hasAnyLocalChildWait(threadShell);
     const previousDurableParent = durableLocalChildParents.get(threadId);
-    const shellOwnerThreadId =
-      threadShell !== null &&
-      threadShell.ownerThreadId !== undefined &&
-      threadShell.ownerThreadId !== null &&
-      threadShell.ownerThreadId !== threadId
-        ? threadShell.ownerThreadId
-        : null;
     // An unchanged wait still republishes its parent: a relink catch-up reaches it only here.
     if (threadShell === null || requestId === undefined) {
       if (hasDurableLocalWait && threadShell !== null) {
         const topLevelThreadId =
           previousDurableParent ??
           previous?.topLevelThreadId ??
-          (yield* resolveChildOwnerThreadId(threadShell));
+          (yield* resolveChildOwnerThreadId(threadShell, undefined, ownerMemo));
         if (topLevelThreadId !== null) {
           durableLocalChildParents.set(threadId, topLevelThreadId);
           if (previous !== undefined) {
@@ -1292,19 +1310,23 @@ export const make = Effect.gen(function* () {
       }
       return;
     }
-    if (hasDurableLocalWait && shellOwnerThreadId !== null) {
-      durableLocalChildParents.set(threadId, shellOwnerThreadId);
-    }
     const topLevelThreadId =
       previous?.topLevelThreadId ??
       (yield* findTopLevelThreadId(threadShell).pipe(
         Effect.tapCause((cause) => {
-          if (Cause.hasInterruptsOnly(cause) || shellOwnerThreadId === null) {
+          if (Cause.hasInterruptsOnly(cause) || !hasDurableLocalWait) {
             return Effect.void;
           }
-          return enqueueTopLevelPublish(shellOwnerThreadId);
+          return resolveChildOwnerThreadId(threadShell, undefined, ownerMemo).pipe(
+            Effect.flatMap((fallbackOwner) => {
+              if (fallbackOwner === null) return Effect.void;
+              durableLocalChildParents.set(threadId, fallbackOwner);
+              return enqueueTopLevelPublish(fallbackOwner);
+            }),
+          );
         }),
       ));
+    ownerMemo?.set(threadId, topLevelThreadId);
     if (topLevelThreadId === null) return;
     subagentRequests.set(threadId, { topLevelThreadId, requestId });
     durableLocalChildParents.set(threadId, topLevelThreadId);
@@ -1495,6 +1517,7 @@ export const make = Effect.gen(function* () {
   const trackRemoteChildWaits = Effect.fnUntraced(function* (
     threadId: ThreadId,
     threadShell: AgentAwarenessThread | null,
+    ownerMemo?: Map<ThreadId, ThreadId | null>,
   ) {
     const nowMs = (yield* DateTime.now).epochMilliseconds;
     const waits = remoteChildWaits(threadShell, nowMs);
@@ -1507,7 +1530,8 @@ export const make = Effect.gen(function* () {
       return;
     }
     const topLevelThreadId =
-      previousTopLevelThreadId ?? (yield* resolveChildOwnerThreadId(threadShell));
+      previousTopLevelThreadId ??
+      (yield* resolveChildOwnerThreadId(threadShell, undefined, ownerMemo));
     if (topLevelThreadId === null) return;
     remoteChildParents.set(threadId, topLevelThreadId);
     yield* enqueueTopLevelPublish(topLevelThreadId);

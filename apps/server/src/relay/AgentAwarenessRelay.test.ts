@@ -35,6 +35,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
@@ -13573,6 +13574,746 @@ describe("filters expired remote waits before selection so they never hide a liv
           `repaired ${scenario} leaked remote ${remotePhase}: ${JSON.stringify(repairedPhases)}`,
         );
         assert.strictEqual(repairedPhases.at(-1), expectedLocalPhase);
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each([
+    "archived-unreadable-padded",
+    "archived-readable-padded",
+    "corrupt-intermediary-padded",
+  ] as const)(
+    "decodes lineage link fields with ThreadId schema trimming and stops on invalid link fields (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const remoteLiveTime = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+        const localLiveTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const renameTime = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+        yield* TestClock.setTime(DateTime.toEpochMillis(localLiveTime));
+
+        const threadAId = THREAD_ID;
+        const sideChatPId = ThreadId.make(`thread-r29-${scenario}-p`);
+        const subagentCId = ThreadId.make(`thread-r29-${scenario}-c`);
+        const runAId = RunId.make(`run:r29:${scenario}:a`);
+        const runPId = RunId.make(`run:r29:${scenario}:p`);
+        const runCId = RunId.make(`run:r29:${scenario}:c`);
+        const nodeAId = NodeId.make(`node:r29:${scenario}:a`);
+        const nodeCId = NodeId.make(`node:r29:${scenario}:c`);
+        const secretItemCId = TurnItemId.make(`item:r29:${scenario}:c-secret`);
+        const cmdReqCId = RuntimeRequestId.make(`req:r29:${scenario}:c-cmd`);
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
+
+        const threadAPayload = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: threadAId,
+          projectId: PROJECT_ID,
+          title: "Thread A",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            rootThreadId: threadAId,
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+          forkedFrom: null,
+          createdAt: sept2Time,
+          updatedAt: sept2Time,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        const sideChatPPayload = {
+          ...threadAPayload,
+          id: sideChatPId,
+          title: "Side chat P",
+          lineage: {
+            parentThreadId: threadAId,
+            relationshipToParent: null,
+            rootThreadId: threadAId,
+            sideChat: true,
+          },
+        };
+        const subagentCPayload = {
+          ...threadAPayload,
+          id: subagentCId,
+          title: "Subagent C",
+          lineage: {
+            parentThreadId: sideChatPId,
+            relationshipToParent: "subagent" as const,
+            rootThreadId: threadAId,
+          },
+        };
+
+        yield* store.apply({
+          id: EventId.make(`event:r29:${scenario}:a-created`),
+          type: "thread.created",
+          threadId: threadAId,
+          occurredAt: sept2Time,
+          payload: threadAPayload,
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r29:${scenario}:a-run`),
+          type: "run.created",
+          threadId: threadAId,
+          runId: runAId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: runAId,
+            threadId: threadAId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:r29:${scenario}:a`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        const remoteKind =
+          scenario === "corrupt-intermediary-padded"
+            ? ("user_input" as const)
+            : ("command" as const);
+        yield* store.apply({
+          id: EventId.make(`event:r29:${scenario}:a-remote`),
+          type: "subagent.updated",
+          threadId: threadAId,
+          runId: runAId,
+          nodeId: NodeId.make(`subagent:r29:${scenario}:a-remote`),
+          driver,
+          providerInstanceId,
+          occurredAt: remoteLiveTime,
+          payload: {
+            id: NodeId.make(`subagent:r29:${scenario}:a-remote`),
+            threadId: threadAId,
+            runId: runAId,
+            parentNodeId: NodeId.make(`node:r29:${scenario}:a-remote`),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Thread A remote wait",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "running",
+            result: null,
+            startedAt: remoteLiveTime,
+            completedAt: null,
+            updatedAt: remoteLiveTime,
+            remoteChild: {
+              environmentId: EnvironmentId.make(`env:r29:${scenario}`),
+              threadId: ThreadId.make(`thread:r29:${scenario}:remote`),
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(remoteLiveTime),
+                title: "Remote worker",
+                workState: "working",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: remoteKind === "user_input" ? 1 : 0,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: EnvironmentId.make(`env:r29:${scenario}`),
+                    threadId: ThreadId.make(`thread:r29:${scenario}:remote`),
+                    requestId: RuntimeRequestId.make(`req:r29:${scenario}:remote`),
+                    revision: 1,
+                    kind: remoteKind,
+                    responseType: "live",
+                    firstObservedAt: DateTime.formatIso(remoteLiveTime),
+                  },
+                ],
+              },
+            },
+          },
+        });
+
+        yield* store.apply({
+          id: EventId.make(`event:r29:${scenario}:p-created`),
+          type: "thread.created",
+          threadId: sideChatPId,
+          occurredAt: sept2Time,
+          payload: sideChatPPayload,
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r29:${scenario}:p-run`),
+          type: "run.created",
+          threadId: sideChatPId,
+          runId: runPId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: runPId,
+            threadId: sideChatPId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:r29:${scenario}:p`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: sept2Time,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        if (scenario !== "corrupt-intermediary-padded") {
+          yield* store.apply({
+            id: EventId.make(`event:r29:${scenario}:p-archived`),
+            type: "thread.metadata-updated",
+            threadId: sideChatPId,
+            occurredAt: sept2Time,
+            payload: { ...sideChatPPayload, archivedAt: sept2Time, updatedAt: sept2Time },
+          });
+        }
+
+        yield* store.apply({
+          id: EventId.make(`event:r29:${scenario}:c-created`),
+          type: "thread.created",
+          threadId: subagentCId,
+          occurredAt: sept2Time,
+          payload: subagentCPayload,
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r29:${scenario}:c-run`),
+          type: "run.created",
+          threadId: subagentCId,
+          runId: runCId,
+          driver,
+          providerInstanceId,
+          occurredAt: localLiveTime,
+          payload: {
+            id: runCId,
+            threadId: subagentCId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:r29:${scenario}:c`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: localLiveTime,
+            startedAt: localLiveTime,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        if (scenario === "corrupt-intermediary-padded") {
+          yield* store.apply({
+            id: EventId.make(`event:r29:${scenario}:c-cmd`),
+            type: "runtime-request.updated",
+            threadId: subagentCId,
+            runId: runCId,
+            nodeId: nodeCId,
+            driver,
+            providerInstanceId,
+            occurredAt: localLiveTime,
+            payload: {
+              id: cmdReqCId,
+              nodeId: nodeCId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "command",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: localLiveTime,
+              resolvedAt: null,
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_set(
+              payload_json,
+              '$.lineage.parentThreadId',
+              ${` ${threadAId} `},
+              '$.createdAt',
+              '2026-09-02T23:59:60Z'
+            )
+            WHERE thread_id = ${sideChatPId}
+          `;
+        } else {
+          yield* store.apply({
+            id: EventId.make(`event:r29:${scenario}:c-secret`),
+            type: "turn-item.updated",
+            threadId: subagentCId,
+            runId: runCId,
+            nodeId: nodeAId,
+            driver,
+            providerInstanceId,
+            occurredAt: localLiveTime,
+            payload: {
+              id: secretItemCId,
+              threadId: subagentCId,
+              runId: runCId,
+              nodeId: nodeAId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "waiting",
+              title: "Subagent secret",
+              startedAt: localLiveTime,
+              completedAt: null,
+              updatedAt: localLiveTime,
+              type: "secret_request",
+              label: "Subagent secret",
+              reason: "Need token",
+              secretStatus: "pending",
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_set(
+              payload_json,
+              '$.lineage.parentThreadId',
+              ${` ${threadAId} `}
+            )
+            WHERE thread_id = ${sideChatPId}
+          `;
+          if (scenario === "archived-unreadable-padded") {
+            yield* sql`
+              UPDATE orchestration_v2_projection_turn_items
+              SET payload_json = json_set(payload_json, '$.startedAt', '2026-09-02T23:59:60Z')
+              WHERE turn_item_id = ${secretItemCId}
+            `;
+          }
+        }
+
+        // 1. Running relay: cold start + rename A at 12:01Z must match main (never publish A's
+        // remote wait).
+        const runningEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const runningPulls = yield* Queue.unbounded<void>();
+        const runningRelay = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromEffectRepeat(
+            Queue.offer(runningPulls, undefined).pipe(Effect.andThen(Queue.take(runningEvents))),
+          ),
+        });
+        yield* runningRelay.relay.start();
+        yield* Queue.take(runningPulls);
+        yield* TestClock.adjust("1 second");
+        yield* runningRelay.relay.drain;
+
+        const remotePhase =
+          scenario === "corrupt-intermediary-padded" ? "waiting_for_input" : "waiting_for_approval";
+        const initialPhases = runningRelay.publications
+          .filter((p) => p.state?.threadId === threadAId)
+          .map((p) => p.state?.phase);
+        assert.isFalse(
+          initialPhases.includes(remotePhase),
+          `initial running relay on ${scenario} leaked remote ${remotePhase}: ${JSON.stringify(initialPhases)}`,
+        );
+        if (scenario === "archived-readable-padded") {
+          assert.deepEqual(initialPhases, ["running", "waiting_for_input"]);
+        }
+
+        yield* TestClock.setTime(DateTime.toEpochMillis(renameTime));
+        const renameA: OrchestrationV2DomainEvent = {
+          id: EventId.make(`event:r29:${scenario}:a-rename`),
+          type: "thread.metadata-updated",
+          threadId: threadAId,
+          occurredAt: renameTime,
+          payload: { ...threadAPayload, title: "Thread A renamed", updatedAt: renameTime },
+        };
+        yield* store.apply(renameA);
+        yield* Queue.offer(runningEvents, renameA);
+        yield* Queue.take(runningPulls);
+        yield* runningRelay.relay.drain;
+
+        const runningPhases = runningRelay.publications
+          .filter((p) => p.state?.threadId === threadAId)
+          .map((p) => p.state?.phase);
+        assert.isFalse(
+          runningPhases.includes(remotePhase),
+          `running relay after rename on ${scenario} leaked remote ${remotePhase}: ${JSON.stringify(runningPhases)}`,
+        );
+        const runningFinal = runningRelay.publications
+          .filter((p) => p.state?.threadId === threadAId)
+          .at(-1);
+        if (scenario === "archived-readable-padded") {
+          assert.strictEqual(runningFinal?.state?.phase, "waiting_for_input");
+          assert.strictEqual(runningFinal?.state?.threadTitle, "Thread A renamed");
+        } else {
+          assert.deepEqual(
+            {
+              phase: runningFinal?.state?.phase,
+              updatedAt: runningFinal?.state?.updatedAt,
+              threadTitle: runningFinal?.state?.threadTitle,
+            },
+            {
+              phase: "running",
+              updatedAt: DateTime.formatIso(renameTime),
+              threadTitle: "Thread A renamed",
+            },
+          );
+        }
+
+        // 2. Fresh relay (restart): must emit the exact same main sequence without leaking the
+        // remote wait.
+        const freshRelay = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* freshRelay.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* freshRelay.relay.drain;
+
+        const freshPhases = freshRelay.publications
+          .filter((p) => p.state?.threadId === threadAId)
+          .map((p) => p.state?.phase);
+        assert.isFalse(
+          freshPhases.includes(remotePhase),
+          `fresh relay on ${scenario} leaked remote ${remotePhase}: ${JSON.stringify(freshPhases)}`,
+        );
+        if (scenario === "archived-readable-padded") {
+          assert.deepEqual(freshPhases, ["running", "waiting_for_input"]);
+        } else if (scenario === "archived-unreadable-padded") {
+          // On main, C's corrupt secret card aborts the catch-up batch so startup publishes nothing;
+          // a subsequent thread publish on A still resolves C through archived padded P and emits
+          // main's running@12:01Z without leaking A's remote wait.
+          assert.deepEqual(freshPhases, []);
+          yield* freshRelay.relay.publishThread(threadAId);
+          const freshFinal = freshRelay.publications
+            .filter((p) => p.state?.threadId === threadAId)
+            .at(-1);
+          assert.deepEqual(
+            {
+              phase: freshFinal?.state?.phase,
+              updatedAt: freshFinal?.state?.updatedAt,
+              threadTitle: freshFinal?.state?.threadTitle,
+            },
+            {
+              phase: "running",
+              updatedAt: DateTime.formatIso(renameTime),
+              threadTitle: "Thread A renamed",
+            },
+          );
+        } else {
+          const freshFinal = freshRelay.publications
+            .filter((p) => p.state?.threadId === threadAId)
+            .at(-1);
+          assert.deepEqual(
+            {
+              phase: freshFinal?.state?.phase,
+              updatedAt: freshFinal?.state?.updatedAt,
+              threadTitle: freshFinal?.state?.threadTitle,
+            },
+            {
+              phase: "running",
+              updatedAt: DateTime.formatIso(renameTime),
+              threadTitle: "Thread A renamed",
+            },
+          );
+        }
+
+        // 3. Invalid blank link field stops at the last thread reached (P), never walks to A.
+        yield* sql`
+          UPDATE orchestration_v2_projection_threads
+          SET payload_json = json_set(payload_json, '$.lineage.parentThreadId', '   ')
+          WHERE thread_id = ${sideChatPId}
+        `;
+        const invalidLinkDiscovery = yield* store.getAgentAwarenessSnapshot(undefined, {
+          rootThreadId: threadAId,
+        });
+        if (scenario === "archived-unreadable-padded") {
+          const unreadableC = invalidLinkDiscovery.unreadableThreads?.find(
+            (entry) => entry.threadId === subagentCId,
+          );
+          assert.strictEqual(unreadableC?.ownerThreadId, sideChatPId);
+        } else {
+          const readableC = invalidLinkDiscovery.threads.find((entry) => entry.id === subagentCId);
+          assert.strictEqual(readableC?.ownerThreadId, sideChatPId);
+        }
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "resolves awareness owners linearly on a 400-hop direct child publication and root discovery",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const t0 = DateTime.makeUnsafe("2026-09-04T11:00:00.000Z");
+        const now = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        yield* TestClock.setTime(DateTime.toEpochMillis(now));
+
+        const depth = 400;
+        const rootId = THREAD_ID;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
+
+        const baseThread = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          projectId: PROJECT_ID,
+          providerInstanceId,
+          modelSelection,
+          interactionMode: "default" as const,
+          runtimeMode: "full-access" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          forkedFrom: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          archivedAt: null,
+          deletedAt: null,
+          createdAt: t0,
+          updatedAt: t0,
+        };
+
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* store.apply({
+              id: EventId.make("event:r29-400:root-created"),
+              type: "thread.created",
+              threadId: rootId,
+              occurredAt: t0,
+              payload: {
+                ...baseThread,
+                id: rootId,
+                title: "Deep Root",
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: rootId,
+                },
+              },
+            });
+            yield* store.apply({
+              id: EventId.make("event:r29-400:root-run"),
+              type: "run.created",
+              threadId: rootId,
+              runId: RunId.make("run:r29-400:root"),
+              driver,
+              providerInstanceId,
+              occurredAt: t0,
+              payload: {
+                id: RunId.make("run:r29-400:root"),
+                threadId: rootId,
+                ordinal: 1,
+                providerInstanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: MessageId.make("msg:r29-400:root"),
+                rootNodeId: null,
+                activeAttemptId: null,
+                status: "running",
+                requestedAt: t0,
+                startedAt: t0,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            });
+
+            let parentId = rootId;
+            for (let hop = 1; hop <= depth; hop += 1) {
+              const hopId = ThreadId.make(`thread-r29-400-hop-${hop}`);
+              const hopRunId = RunId.make(`run:r29-400:hop-${hop}`);
+              const isLeaf = hop === depth;
+              yield* store.apply({
+                id: EventId.make(`event:r29-400:hop-${hop}-created`),
+                type: "thread.created",
+                threadId: hopId,
+                occurredAt: t0,
+                payload: {
+                  ...baseThread,
+                  id: hopId,
+                  title: `Hop ${hop}`,
+                  lineage: {
+                    parentThreadId: parentId,
+                    relationshipToParent: "subagent" as const,
+                    rootThreadId: rootId,
+                  },
+                },
+              });
+              yield* store.apply({
+                id: EventId.make(`event:r29-400:hop-${hop}-run`),
+                type: "run.created",
+                threadId: hopId,
+                runId: hopRunId,
+                driver,
+                providerInstanceId,
+                occurredAt: isLeaf ? now : t0,
+                payload: {
+                  id: hopRunId,
+                  threadId: hopId,
+                  ordinal: 1,
+                  providerInstanceId,
+                  modelSelection,
+                  providerThreadId: null,
+                  userMessageId: MessageId.make(`msg:r29-400:hop-${hop}`),
+                  rootNodeId: null,
+                  activeAttemptId: null,
+                  status: isLeaf ? "running" : "completed",
+                  requestedAt: isLeaf ? now : t0,
+                  startedAt: isLeaf ? now : t0,
+                  completedAt: isLeaf ? null : t0,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              });
+              parentId = hopId;
+            }
+
+            const leafId = ThreadId.make(`thread-r29-400-hop-${depth}`);
+            const leafRunId = RunId.make(`run:r29-400:hop-${depth}`);
+            const leafNodeId = NodeId.make("node:r29-400:leaf");
+            yield* store.apply({
+              id: EventId.make("event:r29-400:leaf-cmd"),
+              type: "runtime-request.updated",
+              threadId: leafId,
+              runId: leafRunId,
+              nodeId: leafNodeId,
+              driver,
+              providerInstanceId,
+              occurredAt: now,
+              payload: {
+                id: RuntimeRequestId.make("req:r29-400:leaf-cmd"),
+                nodeId: leafNodeId,
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "command",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            });
+          }),
+        );
+
+        const statements: Array<string> = [];
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (endTime, exit) => {
+              end(endTime, exit);
+              const query = span.attributes.get("db.query.text");
+              if (typeof query === "string") {
+                statements.push(query);
+              }
+            };
+            return span;
+          },
+        });
+
+        const leafId = ThreadId.make(`thread-r29-400-hop-${depth}`);
+        const harness = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: (id, snapshotOptions) =>
+            store.getAgentAwarenessSnapshot(id, snapshotOptions).pipe(Effect.withTracer(tracer)),
+        });
+        yield* harness.relay.publishThread(leafId);
+
+        assert.strictEqual(harness.publications.at(-1)?.state?.threadId, rootId);
+        assert.strictEqual(harness.publications.at(-1)?.state?.phase, "waiting_for_approval");
+        const ownerSelects = statements.filter((query) => query.includes("lineage_json")).length;
+        // Main runs ~1,612 statements for a 400-hop direct child publication; head must stay
+        // linear (within a small factor of main, never ~84k quadratic owner SELECTs).
+        assert.isAtMost(
+          ownerSelects,
+          depth,
+          `expected at most ${depth} owner SELECTs for 400-hop publishThread, got ${ownerSelects}`,
+        );
+        assert.isBelow(
+          statements.length,
+          4_000,
+          `expected linear SQL count for 400-hop publishThread, got ${statements.length}`,
+        );
+
+        // Also verify batch discovery memoizes owners across many active hops in one snapshot.
+        yield* sql`
+          UPDATE orchestration_v2_projection_runs
+          SET status = 'running', completed_at = NULL
+          WHERE thread_id LIKE 'thread-r29-400-hop-%'
+        `;
+        const discoveryStatements: Array<string> = [];
+        const discoveryTracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (endTime, exit) => {
+              end(endTime, exit);
+              const query = span.attributes.get("db.query.text");
+              if (typeof query === "string") {
+                discoveryStatements.push(query);
+              }
+            };
+            return span;
+          },
+        });
+        const discovery = yield* store
+          .getAgentAwarenessSnapshot(undefined, { rootThreadId: rootId })
+          .pipe(Effect.withTracer(discoveryTracer));
+        assert.strictEqual(discovery.threads.length, depth);
+        assert.isTrue(discovery.threads.every((thread) => thread.ownerThreadId === rootId));
+        const discoveryOwnerSelects = discoveryStatements.filter((query) =>
+          query.includes("lineage_json"),
+        ).length;
+        assert.isAtMost(
+          discoveryOwnerSelects,
+          1,
+          `expected at most 1 owner SELECT when all 400 hops are already loaded, got ${discoveryOwnerSelects}`,
+        );
+        assert.isBelow(
+          discoveryStatements.length,
+          3_000,
+          `expected linear SQL count for 400-hop root discovery, got ${discoveryStatements.length}`,
+        );
       }).pipe(
         Effect.provide(
           ProjectionStore.layer.pipe(
