@@ -459,9 +459,21 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           scope.client?.linked === true ? input.delegatedFrom : undefined;
         let effectivePurposeIntent = input.purposeIntent;
         if (input.prismRole === "worker" && startsRun) {
+          const isAdmittedRetry = () =>
+            !launchedBefore
+              ? Effect.succeed(false)
+              : Effect.gen(function* () {
+                  const { runs } = yield* context.threads
+                    .getThreadRecords(threadId, ["runs"])
+                    .pipe(Effect.mapError(unavailable));
+                  if (runs.some((run) => run.userMessageId === messageId)) return true;
+                  return yield* context.threads.hasReceipt(
+                    CommandId.make(`${commandId}:initial-message`),
+                  );
+                });
           const linkedRemotePurpose = effectiveDelegatedFrom?.purposeLaunch?.purpose;
           if (linkedRemotePurpose !== undefined) {
-            if (!launchedBefore && linkedRemotePurpose.scope.type !== "single") {
+            if (linkedRemotePurpose.scope.type !== "single" && !(yield* isAdmittedRetry())) {
               return yield* new OrchestratorMcpFailure({
                 code: "invalid_request",
                 message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,
@@ -483,7 +495,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             }
             if (callerSingle) {
               effectivePurposeIntent = { version: 1, intent: { type: "inherit" } };
-            } else if (!launchedBefore) {
+            } else if (!(yield* isAdmittedRetry())) {
               return yield* new OrchestratorMcpFailure({
                 code: "invalid_request",
                 message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,

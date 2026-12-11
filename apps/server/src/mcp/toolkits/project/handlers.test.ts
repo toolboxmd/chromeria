@@ -2063,7 +2063,7 @@ it.effect("t3_thread_launch refuses a worker run without an Issue or PR referenc
 );
 
 it.effect(
-  "t3_thread_launch auto-inherits a scoped caller run for worker and rejects spoofed delegatedFrom",
+  "t3_thread_launch auto-inherits a scoped caller run for worker, refuses unadmitted partial retries when unscoped, and rejects spoofed delegatedFrom",
   () =>
     Effect.gen(function* () {
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
@@ -2124,21 +2124,31 @@ it.effect(
                     archivedAt: null,
                     deletedAt: null,
                   } as unknown as OrchestrationV2ThreadShell)
-                : null,
+                : ({
+                    id: threadId,
+                    projectId,
+                    modelSelection,
+                    archivedAt: null,
+                    deletedAt: null,
+                  } as unknown as OrchestrationV2ThreadShell),
             ),
-          getThreadRecords: () =>
+          getThreadRecords: (threadId) =>
             Effect.succeed({
-              runs: [
-                {
-                  id: callerRunId,
-                  purpose: {
-                    version: 1,
-                    scope: callerScope,
-                    provenance: { type: "declared" },
-                  },
-                },
-              ],
+              runs:
+                threadId === callerId
+                  ? [
+                      {
+                        id: callerRunId,
+                        purpose: {
+                          version: 1,
+                          scope: callerScope,
+                          provenance: { type: "declared" },
+                        },
+                      },
+                    ]
+                  : [],
             } as never),
+          hasReceipt: () => Effect.succeed(false),
         }),
       );
       const toolkit = yield* ProjectToolkit.pipe(
@@ -2161,8 +2171,25 @@ it.effect(
       expect(launched).toHaveLength(1);
       expect(launched[0]?.purposeIntent).toEqual({ version: 1, intent: { type: "inherit" } });
 
-      // A local thread caller (not an authenticated linked peer) cannot spoof delegatedFrom.purposeLaunch.
+      // Partial launch retry (existing shell without an admitted initial run) from an unscoped run is refused.
       callerScope = { type: "unscoped", reason: "deliberate" };
+      const refusedPartialRetry = yield* toolkit
+        .handle("t3_thread_launch", {
+          title: "Partial retry from unscoped run",
+          projectId,
+          prismRole: "worker",
+          message: "Implement the fix.",
+          purposeIntent: { version: 1, intent: { type: "inherit" } },
+          clientRequestId: "partial-launch-retry",
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(overridden));
+      expect(refusedPartialRetry[0]?.encodedResult).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("purposeIntent"),
+      });
+      expect(launched).toHaveLength(1);
+
+      // A local thread caller (not an authenticated linked peer) cannot spoof delegatedFrom.purposeLaunch.
       const refusedSpoofedLaunch = yield* toolkit
         .handle("t3_thread_launch", {
           title: "Spoofed delegatedFrom from local thread",

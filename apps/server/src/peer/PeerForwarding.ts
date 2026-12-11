@@ -57,6 +57,7 @@ import { assertNotLinked, callerLinkOrigin } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { loadCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { PurposeAdmissionError } from "../orchestration-v2/ExecutionPurpose.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as PeerAuthority from "./PeerAuthority.ts";
@@ -522,6 +523,19 @@ const make = Effect.gen(function* () {
             code: "invalid_request",
             message: "The destination does not advertise bare launch; nothing was forwarded.",
           });
+      }
+      if (
+        toolName === "t3_thread_launch" &&
+        args.prismRole === "worker" &&
+        args.delegatedFrom === undefined &&
+        ((typeof args.message === "string" && args.message.trim().length > 0) ||
+          (Array.isArray(args.attachments) && args.attachments.length > 0)) &&
+        (!isPurposeIntent(args.purposeIntent) || args.purposeIntent.intent.type !== "reference")
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: new PurposeAdmissionError({ reason: "worker_reference_required" }).message,
+        });
       }
       const carriesPurpose =
         args.purposeIntent !== undefined ||
