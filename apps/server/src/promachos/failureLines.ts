@@ -7,6 +7,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { promachosFailureLines } from "@t3tools/shared/promachosFailures";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -68,7 +69,9 @@ export const refreshPromachosFailureLines = Effect.fn("PromachosFailureLines.ref
   if (thread.deletedAt !== null) return;
   const projection = yield* projections.getThreadProjection(threadId);
   const lines = promachosFailureLines(projection);
-  if (sameLines(lines, projection.thread.promachosFailureLines ?? [])) return;
+  const known = projection.thread.promachosFailureLines;
+  // Write even an empty list the first time, so the thread counts as computed.
+  if (known !== undefined && sameLines(lines, known)) return;
   const ids = yield* IdAllocator.IdAllocatorV2;
   yield* (yield* EventSinkV2).write({
     events: [
@@ -86,14 +89,13 @@ export const refreshPromachosFailureLines = Effect.fn("PromachosFailureLines.ref
 const backoffMillis = (attempt: number) => Math.min(60_000, 1_000 * 2 ** attempt);
 
 /**
- * Fork (promachos-mode): keeps every thread's red lines, and its forks', current. Refreshes and
- * the follower retry with backoff; the follower resumes from its saved cursor, never skipping.
+ * Fork (promachos-mode): keeps every thread's red lines, and its forks', current as events touch
+ * them. Refreshes and the follower retry with backoff; the follower resumes from its cursor.
  */
 export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(input: {
   readonly loadCursor: Effect.Effect<number | null, E, R>;
   readonly saveCursor: (sequence: number) => Effect.Effect<void, E, R>;
   readonly latestSequence: Effect.Effect<number, E, R>;
-  readonly allThreads: Effect.Effect<ReadonlyArray<ThreadId>, E, R>;
   /** Every fork that inherits rows, with the thread it inherits them from. */
   readonly forks: Effect.Effect<
     ReadonlyArray<{ readonly threadId: ThreadId; readonly sourceThreadId: ThreadId }>,
@@ -147,12 +149,8 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(in
     forksOf.clear();
     for (const fork of yield* input.forks) addFork(fork.threadId, fork.sourceThreadId);
     if (cursor === null) cursor = yield* input.loadCursor;
-    if (cursor === null) {
-      // Read the sequence before the scan: a write between them is scanned or replayed.
-      const sequence = yield* input.latestSequence;
-      for (const threadId of yield* input.allThreads) yield* markDirty(threadId);
-      cursor = sequence;
-    }
+    // With no cursor yet, start from now: older threads get their lines when first opened.
+    if (cursor === null) cursor = yield* input.latestSequence;
     yield* Stream.runForEach(input.events(cursor), (stored) =>
       Effect.gen(function* () {
         const source = inheritedSource(stored.event);
@@ -211,17 +209,25 @@ export const followPromachosFailureLines = Effect.fnUntraced(function* <E, R>(in
     }
   });
   const waitForWork = Effect.gen(function* () {
+    // Take every wake token at once, so a burst of events wakes the loop once.
     const dueAts = [...pending.values()].map((entry) => entry.dueAt);
-    if (dueAts.length === 0) return yield* Queue.take(wake);
+    if (dueAts.length === 0) return yield* Queue.takeAll(wake);
     const delay = Math.max(0, Math.min(...dueAts) - (yield* Clock.currentTimeMillis));
-    yield* Queue.take(wake).pipe(
+    yield* Queue.takeAll(wake).pipe(
       Effect.timeoutOrElse({ duration: delay, orElse: () => Effect.void }),
     );
   });
 
   yield* supervise.pipe(Effect.provide(services), Effect.forkScoped);
   yield* Effect.andThen(refreshDue, waitForWork).pipe(Effect.forever, Effect.forkScoped);
+  return { ensure: markWithForks };
 });
+
+/** Fork (promachos-mode): asks for a thread's red lines when none were ever computed for it. */
+export class PromachosFailureLines extends Context.Service<
+  PromachosFailureLines,
+  { readonly ensure: (threadId: ThreadId) => Effect.Effect<void> }
+>()("t3/promachos/failureLines/PromachosFailureLines") {}
 
 const CURSOR = "promachos-failure-lines";
 
@@ -245,9 +251,6 @@ export const storeInputs = Effect.gen(function* () {
       `;
     }),
     latestSequence: eventSink.latestSequence(),
-    allThreads: sql<{ readonly thread_id: ThreadId }>`
-      SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
-    `.pipe(Effect.map((rows) => rows.map((row) => row.thread_id))),
     forks: sql<{ readonly thread_id: ThreadId; readonly source_thread_id: ThreadId }>`
       SELECT thread_id, json_extract(payload_json, '$.forkedFrom.threadId') AS source_thread_id
       FROM orchestration_v2_projection_threads
@@ -263,10 +266,13 @@ export const storeInputs = Effect.gen(function* () {
   };
 });
 
-export const layer = Layer.effectDiscard(
+export const layer = Layer.effect(
+  PromachosFailureLines,
   Effect.gen(function* () {
-    yield* followPromachosFailureLines<SqlError.SqlError | EventSinkV2Error, never>(
-      yield* storeInputs,
-    );
+    const follower = yield* followPromachosFailureLines<
+      SqlError.SqlError | EventSinkV2Error,
+      never
+    >(yield* storeInputs);
+    return PromachosFailureLines.of({ ensure: follower.ensure });
   }),
 );

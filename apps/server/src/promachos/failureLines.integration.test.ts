@@ -352,11 +352,10 @@ const follow = (
     const refreshed = yield* Queue.unbounded<ThreadId>();
     const retrying = yield* Queue.unbounded<ThreadId>();
     const restarted = yield* Queue.unbounded<void>();
-    yield* followPromachosFailureLines<FollowError, never>({
+    const { ensure } = yield* followPromachosFailureLines<FollowError, never>({
       ...inputs,
       // Start from now, as a server that saved its cursor before these tests would.
       loadCursor: Effect.succeed(null),
-      allThreads: Effect.succeed([]),
       latestSequence: options.latestSequence ?? inputs.latestSequence,
       events: options.events ?? inputs.events,
       refreshed,
@@ -368,7 +367,7 @@ const follow = (
       Queue.take(refreshed).pipe(
         Effect.flatMap((seen) => (seen === threadId ? Effect.void : current(threadId))),
       );
-    return { current, retrying, restarted };
+    return { current, retrying, restarted, ensure };
   });
 
 it.effect("an existing fork's lines follow a remote task that fails into its source", () =>
@@ -539,4 +538,21 @@ it.effect("fresh events do not bring a failing refresh forward past its backoff"
     yield* current(healthy);
     assert.equal(attempts, 1);
   }).pipe(Effect.scoped, Effect.provide(harness("promachos-backoff"))),
+);
+
+it.effect("a thread whose lines were never computed gets them when a client opens it", () =>
+  Effect.gen(function* () {
+    const { turn, failedCommand, homeThread } = yield* history;
+    const threadId = ThreadId.make("promachos-never-computed");
+    yield* homeThread(threadId);
+    const first = yield* turn(threadId, 1, "message-1", 1);
+    yield* failedCommand(threadId, first, "shell", 2);
+    // The follower starts after this history, so no event of it reaches the follower.
+    const { current, ensure } = yield* follow();
+    const before = yield* (yield* ProjectionStore.ProjectionStoreV2).getThreadProjection(threadId);
+    assert.isUndefined(before.thread.promachosFailureLines);
+    yield* ensure(threadId);
+    yield* current(threadId);
+    assert.deepEqual(yield* lines(threadId), ["command:shell"]);
+  }).pipe(Effect.scoped, Effect.provide(harness("promachos-lazy"))),
 );

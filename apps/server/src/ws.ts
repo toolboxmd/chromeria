@@ -51,6 +51,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PromachosFailureLines from "./promachos/failureLines.ts";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -1570,6 +1571,14 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         ),
       );
       const { snapshotSequence } = snapshot;
+      // Fork (promachos-mode): a thread never refreshed since red lines existed gets them now,
+      // as a live update right after this snapshot.
+      if (snapshot.projection.thread.promachosFailureLines === undefined) {
+        const failureLines = yield* Effect.serviceOption(
+          PromachosFailureLines.PromachosFailureLines,
+        );
+        if (Option.isSome(failureLines)) yield* failureLines.value.ensure(input.threadId);
+      }
       const snapshotItem = useBoundedSnapshot
         ? buildBoundedThreadStreamSnapshot({
             ...snapshot,
