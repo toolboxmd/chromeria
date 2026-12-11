@@ -5155,4 +5155,573 @@ describe("filters expired remote waits before selection so they never hide a liv
         ),
       ),
   );
+
+  it.effect.each(["parent-stamped", "legacy-snapshot-observedAt"] as const)(
+    "publishes a same-phase replacement remote wait on heartbeat when the published wait expires, keeps the replacement time on rename and restart, and clears when none remain (%s)",
+    (stampSource) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const aTime = DateTime.makeUnsafe("2026-09-03T12:10:00.000Z");
+        const bTime = DateTime.makeUnsafe("2026-09-04T12:04:00.000Z");
+        const startClock = DateTime.makeUnsafe("2026-09-04T12:09:00.000Z");
+        const parentRunId = RunId.make(`run:same-phase-expiry:${stampSource}:parent`);
+        const taskAId = NodeId.make(`subagent:same-phase-expiry:${stampSource}:a`);
+        const taskBId = NodeId.make(`subagent:same-phase-expiry:${stampSource}:b`);
+        const remoteEnvId = EnvironmentId.make(`env:same-phase-expiry:${stampSource}`);
+        yield* TestClock.setTime(DateTime.toEpochMillis(startClock));
+
+        yield* store.apply({
+          id: EventId.make(`event:same-phase-expiry:${stampSource}:create`),
+          type: "thread.created",
+          threadId: THREAD_ID,
+          occurredAt: aTime,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: THREAD_ID,
+            projectId: PROJECT_ID,
+            title: "Parent thread",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+            forkedFrom: null,
+            createdAt: aTime,
+            updatedAt: bTime,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:same-phase-expiry:${stampSource}:run`),
+          type: "run.created",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: aTime,
+          payload: {
+            id: parentRunId,
+            threadId: THREAD_ID,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:same-phase-expiry:${stampSource}`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: aTime,
+            startedAt: aTime,
+            completedAt: aTime,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        const applyRemoteQuestionTask = (input: {
+          readonly taskId: NodeId;
+          readonly suffix: string;
+          readonly stamp: DateTime.Utc;
+        }) =>
+          store.apply({
+            id: EventId.make(`event:same-phase-expiry:${stampSource}:${input.suffix}`),
+            type: "subagent.updated",
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            nodeId: input.taskId,
+            driver,
+            providerInstanceId,
+            occurredAt: input.stamp,
+            payload: {
+              id: input.taskId,
+              threadId: THREAD_ID,
+              runId: parentRunId,
+              parentNodeId: NodeId.make(`node:same-phase-expiry:${stampSource}:${input.suffix}`),
+              origin: "app_owned",
+              createdBy: "agent",
+              driver,
+              providerInstanceId,
+              providerThreadId: null,
+              childThreadId: null,
+              nativeTaskRef: null,
+              prompt: `Remote question ${input.suffix}`,
+              title: `Remote worker ${input.suffix}`,
+              model: null,
+              completionWake: "always",
+              completionDelivery: { state: "delivered", observedByRunId: null },
+              status: "completed",
+              result: "Done",
+              startedAt: input.stamp,
+              completedAt: input.stamp,
+              updatedAt: input.stamp,
+              remoteChild: {
+                environmentId: remoteEnvId,
+                threadId: ThreadId.make(`thread:remote-${input.suffix}:${stampSource}`),
+                label: "Remote peer",
+                availability: "current",
+                snapshot: {
+                  sequence: 1,
+                  observedAt: DateTime.formatIso(
+                    stampSource === "legacy-snapshot-observedAt" ? input.stamp : bTime,
+                  ),
+                  title: `Remote worker ${input.suffix}`,
+                  workState: "result_available",
+                  pendingChildren: 0,
+                  queuedRuns: 0,
+                  recoveryWaiting: false,
+                  incomplete: false,
+                  executionSettled: false,
+                  pendingQuestions: 1,
+                  requestCount: 1,
+                  requests: [
+                    {
+                      environmentId: remoteEnvId,
+                      threadId: ThreadId.make(`thread:remote-${input.suffix}:${stampSource}`),
+                      requestId: RuntimeRequestId.make(`req:${input.suffix}:${stampSource}`),
+                      revision: 1,
+                      kind: "user_input",
+                      responseType: "live",
+                      ...(stampSource === "parent-stamped"
+                        ? { firstObservedAt: DateTime.formatIso(input.stamp) }
+                        : {}),
+                    },
+                  ],
+                },
+              },
+            },
+          });
+
+        // Two remote user_input requests: A at Sept 3 12:10Z and B at Sept 4 12:04Z.
+        yield* applyRemoteQuestionTask({ taskId: taskAId, suffix: "a", stamp: aTime });
+        yield* applyRemoteQuestionTask({ taskId: taskBId, suffix: "b", stamp: bTime });
+
+        // 1. At Sept 4 12:09Z, both A and B are live; oldest (A) is published.
+        const liveRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* liveRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* liveRun.relay.drain;
+        assert.deepEqual(
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+            projectTitle: p.state?.projectTitle,
+          })),
+          [
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(aTime),
+              projectTitle: "Project",
+            },
+          ],
+        );
+
+        // 2. At Sept 4 12:13Z (4-minute heartbeat sweep), A has expired (>24h old);
+        // B must be published once with B's time even though it is in the same phase.
+        yield* TestClock.adjust("4 minutes");
+        yield* liveRun.relay.drain;
+        assert.deepEqual(
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+            projectTitle: p.state?.projectTitle,
+          })),
+          [
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(aTime),
+              projectTitle: "Project",
+            },
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(bTime),
+              projectTitle: "Project",
+            },
+          ],
+        );
+
+        // 3. Another heartbeat while B is unchanged must not repeat.
+        yield* TestClock.adjust("4 minutes");
+        yield* liveRun.relay.drain;
+        assert.equal(liveRun.publications.length, 2);
+
+        // 4. Project rename republishes with B's live time, never A's expired time.
+        yield* Ref.update(liveRun.currentProject, (project) => ({
+          ...project,
+          title: "Renamed project",
+        }));
+        yield* TestClock.adjust("4 minutes");
+        yield* liveRun.relay.drain;
+        assert.deepEqual(
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+            projectTitle: p.state?.projectTitle,
+          })),
+          [
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(aTime),
+              projectTitle: "Project",
+            },
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(bTime),
+              projectTitle: "Project",
+            },
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(bTime),
+              projectTitle: "Renamed project",
+            },
+          ],
+        );
+
+        // 5. Restart at the same clock emits B's time (matching the live renamed state).
+        const restartedRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* Ref.update(restartedRun.currentProject, (project) => ({
+          ...project,
+          title: "Renamed project",
+        }));
+        yield* restartedRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartedRun.relay.drain;
+        assert.deepEqual(
+          restartedRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+            projectTitle: p.state?.projectTitle,
+          })),
+          [
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(bTime),
+              projectTitle: "Renamed project",
+            },
+          ],
+        );
+
+        // 6. Once B also expires past 24h TTL and nothing live remains, heartbeat publishes the transition out of waiting.
+        yield* TestClock.setTime(DateTime.toEpochMillis(bTime) + 24 * 60 * 60 * 1_000 + 60_000);
+        yield* TestClock.adjust("4 minutes");
+        yield* liveRun.relay.drain;
+        // Confirmation hold (5s) for completed/tombstone transition out of waiting.
+        yield* TestClock.adjust("5 seconds");
+        yield* liveRun.relay.drain;
+        const finalPublication = liveRun.publications[liveRun.publications.length - 1];
+        assert.equal(liveRun.publications.length, 4);
+        assert.notEqual(finalPublication?.state?.phase, "waiting_for_input");
+        assert.notEqual(finalPublication?.state?.phase, "waiting_for_approval");
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each(["parent-stamped", "legacy-snapshot-observedAt"] as const)(
+    "publishes a parent-local user_input immediately after an expired remote user_input without swallowing it on local event, sweep, rename, or restart (%s)",
+    (stampSource) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "test-model" };
+        const remoteTime = DateTime.makeUnsafe("2026-09-03T12:10:00.000Z");
+        const startClock = DateTime.makeUnsafe("2026-09-04T12:09:00.000Z");
+        const localInputTime = DateTime.makeUnsafe("2026-09-04T12:11:01.000Z");
+        const parentRunId = RunId.make(`run:local-after-expired-remote:${stampSource}:parent`);
+        const taskId = NodeId.make(`subagent:local-after-expired-remote:${stampSource}:task`);
+        const localRequestNodeId = NodeId.make(
+          `node:local-after-expired-remote:${stampSource}:local-req`,
+        );
+        const localRequestId = RuntimeRequestId.make(
+          `req:local-after-expired-remote:${stampSource}:local`,
+        );
+        const remoteEnvId = EnvironmentId.make(`env:local-after-expired-remote:${stampSource}`);
+        yield* TestClock.setTime(DateTime.toEpochMillis(startClock));
+
+        yield* store.apply({
+          id: EventId.make(`event:local-after-expired-remote:${stampSource}:create`),
+          type: "thread.created",
+          threadId: THREAD_ID,
+          occurredAt: remoteTime,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: THREAD_ID,
+            projectId: PROJECT_ID,
+            title: "Parent thread",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+            forkedFrom: null,
+            createdAt: remoteTime,
+            updatedAt: remoteTime,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:local-after-expired-remote:${stampSource}:run`),
+          type: "run.created",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: remoteTime,
+          payload: {
+            id: parentRunId,
+            threadId: THREAD_ID,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:local-after-expired-remote:${stampSource}`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: remoteTime,
+            startedAt: remoteTime,
+            completedAt: remoteTime,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:local-after-expired-remote:${stampSource}:remote-task`),
+          type: "subagent.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: taskId,
+          driver,
+          providerInstanceId,
+          occurredAt: remoteTime,
+          payload: {
+            id: taskId,
+            threadId: THREAD_ID,
+            runId: parentRunId,
+            parentNodeId: NodeId.make(`node:local-after-expired-remote:${stampSource}:task`),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Remote question",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "completed",
+            result: "Done",
+            startedAt: remoteTime,
+            completedAt: remoteTime,
+            updatedAt: remoteTime,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: ThreadId.make(`thread:remote-local-after-expired:${stampSource}`),
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(
+                  stampSource === "legacy-snapshot-observedAt" ? remoteTime : startClock,
+                ),
+                title: "Remote worker",
+                workState: "result_available",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: 1,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: remoteEnvId,
+                    threadId: ThreadId.make(`thread:remote-local-after-expired:${stampSource}`),
+                    requestId: RuntimeRequestId.make(`req:remote-expiring:${stampSource}`),
+                    revision: 1,
+                    kind: "user_input",
+                    responseType: "live",
+                    ...(stampSource === "parent-stamped"
+                      ? { firstObservedAt: DateTime.formatIso(remoteTime) }
+                      : {}),
+                  },
+                ],
+              },
+            },
+          },
+        });
+
+        // 1. At Sept 4 12:09Z, the remote input dated Sept 3 12:10Z is still live and published.
+        const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const liveRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+          domainEvents: Stream.fromQueue(domainEvents),
+        });
+        yield* liveRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* liveRun.relay.drain;
+        assert.deepEqual(
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+            projectTitle: p.state?.projectTitle,
+          })),
+          [
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(remoteTime),
+              projectTitle: "Project",
+            },
+          ],
+        );
+
+        // 2. Advance to Sept 4 12:11:01Z (remote wait expired at 12:10Z, before the 4-minute sweep at 12:13:01Z).
+        // Parent opens its own local user_input via a persisted runtime-request.updated event.
+        yield* TestClock.adjust("2 minutes");
+        const localInputEvent: OrchestrationV2DomainEvent = {
+          id: EventId.make(`event:local-after-expired-remote:${stampSource}:local-req`),
+          type: "runtime-request.updated",
+          threadId: THREAD_ID,
+          runId: parentRunId,
+          nodeId: localRequestNodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: localInputTime,
+          payload: {
+            id: localRequestId,
+            nodeId: localRequestNodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "user_input",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: localInputTime,
+            resolvedAt: null,
+          },
+        };
+        yield* store.apply(localInputEvent);
+        yield* Queue.offer(domainEvents, localInputEvent);
+        yield* Effect.yieldNow;
+        yield* liveRun.relay.drain;
+        assert.deepEqual(
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+            projectTitle: p.state?.projectTitle,
+          })),
+          [
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(remoteTime),
+              projectTitle: "Project",
+            },
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(localInputTime),
+              projectTitle: "Project",
+            },
+          ],
+        );
+
+        // 3. The following heartbeat sweep at 12:13:01Z does not repeat the already-published local wait.
+        yield* TestClock.adjust("2 minutes");
+        yield* liveRun.relay.drain;
+        assert.equal(liveRun.publications.length, 2);
+
+        // 4. A project rename republishes with the local wait's 12:11:01Z time, never the expired Sept 3 time.
+        yield* Ref.update(liveRun.currentProject, (project) => ({
+          ...project,
+          title: "Renamed project",
+        }));
+        yield* TestClock.adjust("4 minutes");
+        yield* liveRun.relay.drain;
+        assert.deepEqual(
+          liveRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+            projectTitle: p.state?.projectTitle,
+          })),
+          [
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(remoteTime),
+              projectTitle: "Project",
+            },
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(localInputTime),
+              projectTitle: "Project",
+            },
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(localInputTime),
+              projectTitle: "Renamed project",
+            },
+          ],
+        );
+
+        // 5. Restart produces the exact same local waiting_for_input at 12:11:01Z.
+        const restartedRun = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* Ref.update(restartedRun.currentProject, (project) => ({
+          ...project,
+          title: "Renamed project",
+        }));
+        yield* restartedRun.relay.start();
+        yield* TestClock.adjust("1 second");
+        yield* restartedRun.relay.drain;
+        assert.deepEqual(
+          restartedRun.publications.map((p) => ({
+            phase: p.state?.phase,
+            updatedAt: p.state?.updatedAt,
+            projectTitle: p.state?.projectTitle,
+          })),
+          [
+            {
+              phase: "waiting_for_input",
+              updatedAt: DateTime.formatIso(localInputTime),
+              projectTitle: "Renamed project",
+            },
+          ],
+        );
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
 });

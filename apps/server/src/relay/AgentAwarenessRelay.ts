@@ -175,18 +175,16 @@ export const makeAgentAwarenessPublishWorker = Effect.fnUntraced(function* <R>(
 
 function agentAwarenessPublishIdentity(
   state: RelayAgentActivityState | null,
-  localSubagentRequest: SubagentRequestAwareness | null = null,
+  selectedWaitKey: string | null = null,
 ): string {
   if (state === null) {
     return "null";
   }
   const { updatedAt: _updatedAt, ...meaningfulState } = state;
-  // A local subagent's next request reads the same as its last one, but it is a new
-  // wait and must reach the phone.
+  // A child or remote wait's next request can share the previous phase, so key publication
+  // by the specific selected wait rather than phase alone.
   return JSON.stringify(
-    localSubagentRequest === null
-      ? meaningfulState
-      : [meaningfulState, localSubagentRequest.requestId],
+    selectedWaitKey === null ? meaningfulState : [meaningfulState, selectedWaitKey],
   );
 }
 
@@ -225,11 +223,8 @@ function isWaitingPhase(phase: RelayAgentActivityState["phase"] | undefined): bo
 }
 
 // The same wait reads the same apart from the project title, which a rename changes.
-function waitIdentity(
-  state: RelayAgentActivityState,
-  subagentRequest: SubagentRequestAwareness | null,
-): string {
-  return agentAwarenessPublishIdentity({ ...state, projectTitle: "" }, subagentRequest);
+function waitIdentity(state: RelayAgentActivityState, selectedWaitKey: string | null): string {
+  return agentAwarenessPublishIdentity({ ...state, projectTitle: "" }, selectedWaitKey);
 }
 
 const RELAY_AGENT_ACTIVITY_DETAIL_MAX_LENGTH = 160;
@@ -440,7 +435,6 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
 }): {
   readonly projectId: string | null;
   readonly state: RelayAgentActivityState | null;
-  readonly localSubagentWait: SubagentRequestAwareness | null;
   readonly childAlertKey: string | null;
   readonly reason: "snapshot" | "thread-not-found" | "project-not-found";
 } {
@@ -448,7 +442,6 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
     return {
       projectId: null,
       state: null,
-      localSubagentWait: null,
       childAlertKey: null,
       reason: "thread-not-found",
     };
@@ -457,7 +450,6 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
     return {
       projectId: input.thread.value.projectId,
       state: null,
-      localSubagentWait: null,
       childAlertKey: null,
       reason: "project-not-found",
     };
@@ -482,7 +474,6 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
     projected !== null && selectedChildWait?.source === "remote"
       ? { ...projected, updatedAt: DateTime.formatIso(selectedChildWait.updatedAt) }
       : projected;
-  const localSubagentWait = selectedChildWait?.source === "local" ? selectedChildWait : null;
   const childAlertKey =
     state === null ||
     (state.phase !== "waiting_for_approval" && state.phase !== "waiting_for_input")
@@ -495,7 +486,6 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
     state: snoozedCompletion(input.thread.value, state)
       ? null
       : sanitizeRelayAgentActivityState(state),
-    localSubagentWait,
     childAlertKey,
     reason: "snapshot",
   };
@@ -859,10 +849,7 @@ export const make = Effect.gen(function* () {
       activeChildWaits,
       nowMs,
     });
-    const publishIdentity = agentAwarenessPublishIdentity(
-      snapshot.state,
-      snapshot.localSubagentWait,
-    );
+    const publishIdentity = agentAwarenessPublishIdentity(snapshot.state, snapshot.childAlertKey);
     const publishedStateByThread = yield* Ref.get(publishedStateByThreadRef);
     if (
       (snapshot.state?.phase === "completed" || snapshot.state?.phase === "failed") &&
@@ -972,12 +959,23 @@ export const make = Effect.gen(function* () {
     const childAlertKey = snapshot.childAlertKey;
     const childAlert = childAlertKey !== null ? childAlertByThread.get(threadId) : undefined;
     const publishedWait = publishedWaitByThread.get(threadId);
+    const currentWaitIdentity =
+      snapshot.state !== null ? waitIdentity(snapshot.state, childAlertKey) : null;
+    const isRemoteSelectedWait = childAlertKey?.startsWith("remote:") === true;
+    const canReuseStoredUpdatedAt = (updatedAt: string) =>
+      !isRemoteSelectedWait ||
+      (snapshot.state !== null &&
+        !isExpiredAgentActivityState({ phase: snapshot.state.phase, updatedAt }, nowMs));
     const projectedState =
-      snapshot.state !== null && childAlert !== undefined && childAlert.key === childAlertKey
+      snapshot.state !== null &&
+      childAlert !== undefined &&
+      childAlert.key === childAlertKey &&
+      canReuseStoredUpdatedAt(childAlert.updatedAt)
         ? { ...snapshot.state, updatedAt: childAlert.updatedAt }
         : snapshot.state !== null &&
             publishedWait !== undefined &&
-            publishedWait.identity === waitIdentity(snapshot.state, snapshot.localSubagentWait)
+            publishedWait.identity === currentWaitIdentity &&
+            canReuseStoredUpdatedAt(publishedWait.updatedAt)
           ? { ...snapshot.state, updatedAt: publishedWait.updatedAt }
           : snapshot.state;
     // A fresh time makes the relay push again, which renews the activity's stale date.
@@ -1005,7 +1003,7 @@ export const make = Effect.gen(function* () {
     }
     if (state !== null && isWaitingPhase(state.phase)) {
       publishedWaitByThread.set(threadId, {
-        identity: waitIdentity(state, snapshot.localSubagentWait),
+        identity: waitIdentity(state, childAlertKey),
         updatedAt: state.updatedAt,
       });
     } else {
