@@ -14323,4 +14323,443 @@ describe("filters expired remote waits before selection so they never hide a liv
         ),
       ),
   );
+
+  it.effect.each(["readable-child-repaired-link", "unreadable-child-repaired-link"] as const)(
+    "overwrites stale child owners when a broken intermediate link is repaired so running and fresh relays agree (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const sept2Time = DateTime.makeUnsafe("2026-09-02T12:00:00.000Z");
+        const remoteLiveTime = DateTime.makeUnsafe("2026-09-04T11:55:00.000Z");
+        const localLiveTime = DateTime.makeUnsafe("2026-09-04T12:00:00.000Z");
+        const renameTime = DateTime.makeUnsafe("2026-09-04T12:01:00.000Z");
+        const secondRenameTime = DateTime.makeUnsafe("2026-09-04T12:02:00.000Z");
+        yield* TestClock.setTime(DateTime.toEpochMillis(localLiveTime));
+
+        const threadAId = THREAD_ID;
+        const sideChatPId = ThreadId.make(`thread-r30-${scenario}-p`);
+        const subagentCId = ThreadId.make(`thread-r30-${scenario}-c`);
+        const runAId = RunId.make(`run:r30:${scenario}:a`);
+        const runPId = RunId.make(`run:r30:${scenario}:p`);
+        const runCId = RunId.make(`run:r30:${scenario}:c`);
+        const nodeCId = NodeId.make(`node:r30:${scenario}:c`);
+        const secretItemCId = TurnItemId.make(`item:r30:${scenario}:c-secret`);
+        const cmdReqCId = RuntimeRequestId.make(`req:r30:${scenario}:c-cmd`);
+        const driver = ProviderDriverKind.make("codex");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
+
+        const threadAPayload = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: threadAId,
+          projectId: PROJECT_ID,
+          title: "Thread A",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            rootThreadId: threadAId,
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+          forkedFrom: null,
+          createdAt: sept2Time,
+          updatedAt: sept2Time,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        const sideChatPPayload = {
+          ...threadAPayload,
+          id: sideChatPId,
+          title: "Side chat P",
+          lineage: {
+            parentThreadId: threadAId,
+            relationshipToParent: null,
+            rootThreadId: threadAId,
+            sideChat: true,
+          },
+        };
+        const subagentCPayload = {
+          ...threadAPayload,
+          id: subagentCId,
+          title: "Subagent C",
+          lineage: {
+            parentThreadId: sideChatPId,
+            relationshipToParent: "subagent" as const,
+            rootThreadId: threadAId,
+          },
+        };
+
+        yield* store.apply({
+          id: EventId.make(`event:r30:${scenario}:a-created`),
+          type: "thread.created",
+          threadId: threadAId,
+          occurredAt: sept2Time,
+          payload: threadAPayload,
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r30:${scenario}:a-run`),
+          type: "run.created",
+          threadId: threadAId,
+          runId: runAId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: runAId,
+            threadId: threadAId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:r30:${scenario}:a`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r30:${scenario}:a-remote`),
+          type: "subagent.updated",
+          threadId: threadAId,
+          runId: runAId,
+          nodeId: NodeId.make(`subagent:r30:${scenario}:a-remote`),
+          driver,
+          providerInstanceId,
+          occurredAt: remoteLiveTime,
+          payload: {
+            id: NodeId.make(`subagent:r30:${scenario}:a-remote`),
+            threadId: threadAId,
+            runId: runAId,
+            parentNodeId: NodeId.make(`node:r30:${scenario}:a-remote`),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Thread A remote wait",
+            title: "Remote worker",
+            model: null,
+            completionWake: "always",
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            status: "running",
+            result: null,
+            startedAt: remoteLiveTime,
+            completedAt: null,
+            updatedAt: remoteLiveTime,
+            remoteChild: {
+              environmentId: EnvironmentId.make(`env:r30:${scenario}`),
+              threadId: ThreadId.make(`thread:r30:${scenario}:remote`),
+              label: "Remote peer",
+              availability: "current",
+              snapshot: {
+                sequence: 1,
+                observedAt: DateTime.formatIso(remoteLiveTime),
+                title: "Remote worker",
+                workState: "working",
+                pendingChildren: 0,
+                queuedRuns: 0,
+                recoveryWaiting: false,
+                incomplete: false,
+                executionSettled: false,
+                pendingQuestions: 0,
+                requestCount: 1,
+                requests: [
+                  {
+                    environmentId: EnvironmentId.make(`env:r30:${scenario}`),
+                    threadId: ThreadId.make(`thread:r30:${scenario}:remote`),
+                    requestId: RuntimeRequestId.make(`req:r30:${scenario}:remote`),
+                    revision: 1,
+                    kind: "command",
+                    responseType: "live",
+                    firstObservedAt: DateTime.formatIso(remoteLiveTime),
+                  },
+                ],
+              },
+            },
+          },
+        });
+
+        yield* store.apply({
+          id: EventId.make(`event:r30:${scenario}:p-created`),
+          type: "thread.created",
+          threadId: sideChatPId,
+          occurredAt: sept2Time,
+          payload: sideChatPPayload,
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r30:${scenario}:p-run`),
+          type: "run.created",
+          threadId: sideChatPId,
+          runId: runPId,
+          driver,
+          providerInstanceId,
+          occurredAt: sept2Time,
+          payload: {
+            id: runPId,
+            threadId: sideChatPId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:r30:${scenario}:p`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: sept2Time,
+            startedAt: sept2Time,
+            completedAt: sept2Time,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        if (scenario === "unreadable-child-repaired-link") {
+          yield* store.apply({
+            id: EventId.make(`event:r30:${scenario}:p-archived`),
+            type: "thread.metadata-updated",
+            threadId: sideChatPId,
+            occurredAt: sept2Time,
+            payload: { ...sideChatPPayload, archivedAt: sept2Time, updatedAt: sept2Time },
+          });
+        }
+
+        yield* store.apply({
+          id: EventId.make(`event:r30:${scenario}:c-created`),
+          type: "thread.created",
+          threadId: subagentCId,
+          occurredAt: sept2Time,
+          payload: subagentCPayload,
+        });
+        yield* store.apply({
+          id: EventId.make(`event:r30:${scenario}:c-run`),
+          type: "run.created",
+          threadId: subagentCId,
+          runId: runCId,
+          driver,
+          providerInstanceId,
+          occurredAt: localLiveTime,
+          payload: {
+            id: runCId,
+            threadId: subagentCId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:r30:${scenario}:c`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: localLiveTime,
+            startedAt: localLiveTime,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        if (scenario === "readable-child-repaired-link") {
+          yield* store.apply({
+            id: EventId.make(`event:r30:${scenario}:c-cmd`),
+            type: "runtime-request.updated",
+            threadId: subagentCId,
+            runId: runCId,
+            nodeId: nodeCId,
+            driver,
+            providerInstanceId,
+            occurredAt: localLiveTime,
+            payload: {
+              id: cmdReqCId,
+              nodeId: nodeCId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "command",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: localLiveTime,
+              resolvedAt: null,
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_set(
+              payload_json,
+              '$.lineage.parentThreadId',
+              '   ',
+              '$.createdAt',
+              '2026-09-02T23:59:60Z'
+            )
+            WHERE thread_id = ${sideChatPId}
+          `;
+        } else {
+          yield* store.apply({
+            id: EventId.make(`event:r30:${scenario}:c-secret`),
+            type: "turn-item.updated",
+            threadId: subagentCId,
+            runId: runCId,
+            nodeId: nodeCId,
+            driver,
+            providerInstanceId,
+            occurredAt: localLiveTime,
+            payload: {
+              id: secretItemCId,
+              threadId: subagentCId,
+              runId: runCId,
+              nodeId: nodeCId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "waiting",
+              title: "Subagent secret",
+              startedAt: localLiveTime,
+              completedAt: null,
+              updatedAt: localLiveTime,
+              type: "secret_request",
+              label: "Subagent secret",
+              reason: "Need token",
+              secretStatus: "pending",
+            },
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_set(payload_json, '$.startedAt', '2026-09-02T23:59:60Z')
+            WHERE turn_item_id = ${secretItemCId}
+          `;
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_set(payload_json, '$.lineage.parentThreadId', '   ')
+            WHERE thread_id = ${sideChatPId}
+          `;
+        }
+
+        // 1. Publish A while P's link is blank: owner walk stops at P, so A publishes its remote
+        // waiting_for_approval@11:55Z (without firing any background C retry timer).
+        const runningRelay = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* runningRelay.relay.publishThread(threadAId);
+
+        assert.strictEqual(
+          runningRelay.publications.filter((p) => p.state?.threadId === threadAId).at(-1)?.state
+            ?.phase,
+          "waiting_for_approval",
+        );
+
+        // 2. Repair P's parentThreadId to A and rename A at 12:01Z: running relay must overwrite
+        // stale owner P with A and match a fresh relay (running@12:01Z).
+        yield* sql`
+          UPDATE orchestration_v2_projection_threads
+          SET payload_json = json_set(payload_json, '$.lineage.parentThreadId', ${threadAId})
+          WHERE thread_id = ${sideChatPId}
+        `;
+        yield* TestClock.setTime(DateTime.toEpochMillis(renameTime));
+        const renameA: OrchestrationV2DomainEvent = {
+          id: EventId.make(`event:r30:${scenario}:a-rename`),
+          type: "thread.metadata-updated",
+          threadId: threadAId,
+          occurredAt: renameTime,
+          payload: { ...threadAPayload, title: "Thread A renamed", updatedAt: renameTime },
+        };
+        yield* store.apply(renameA);
+        yield* runningRelay.relay.publishThread(threadAId);
+
+        const runningAfterRepair = runningRelay.publications
+          .filter((p) => p.state?.threadId === threadAId)
+          .at(-1);
+        const freshAfterRepair = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* freshAfterRepair.relay.publishThread(threadAId);
+        const freshAfterRepairState = freshAfterRepair.publications
+          .filter((p) => p.state?.threadId === threadAId)
+          .at(-1);
+
+        const pickSummary = (state: RelayAgentActivityState | null | undefined) => ({
+          phase: state?.phase,
+          updatedAt: state?.updatedAt,
+          threadTitle: state?.threadTitle,
+        });
+        assert.deepEqual(pickSummary(freshAfterRepairState?.state), {
+          phase: "running",
+          updatedAt: DateTime.formatIso(renameTime),
+          threadTitle: "Thread A renamed",
+        });
+        assert.deepEqual(
+          pickSummary(runningAfterRepair?.state),
+          pickSummary(freshAfterRepairState?.state),
+        );
+
+        // 3. Reverse direction: break the link (P's parentThreadId for readable child; C's own
+        // parentThreadId so ownerThreadId === C for unreadable child) and rename A at 12:02Z.
+        // Running relay must overwrite/evict stale owner A and agree with a fresh relay.
+        if (scenario === "readable-child-repaired-link") {
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_set(payload_json, '$.lineage.parentThreadId', '   ')
+            WHERE thread_id = ${sideChatPId}
+          `;
+        } else {
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_set(payload_json, '$.lineage.parentThreadId', '   ')
+            WHERE thread_id = ${subagentCId}
+          `;
+        }
+        yield* TestClock.setTime(DateTime.toEpochMillis(secondRenameTime));
+        const secondRenameA: OrchestrationV2DomainEvent = {
+          id: EventId.make(`event:r30:${scenario}:a-rename-2`),
+          type: "thread.metadata-updated",
+          threadId: threadAId,
+          occurredAt: secondRenameTime,
+          payload: { ...threadAPayload, title: "Thread A renamed 2", updatedAt: secondRenameTime },
+        };
+        yield* store.apply(secondRenameA);
+        yield* runningRelay.relay.publishThread(threadAId);
+
+        const runningAfterBreak = runningRelay.publications
+          .filter((p) => p.state?.threadId === threadAId)
+          .at(-1);
+        const freshAfterBreak = yield* makeTestRelay({
+          getAgentAwarenessSnapshot: store.getAgentAwarenessSnapshot,
+        });
+        yield* freshAfterBreak.relay.publishThread(threadAId);
+        const freshAfterBreakState = freshAfterBreak.publications
+          .filter((p) => p.state?.threadId === threadAId)
+          .at(-1);
+
+        assert.deepEqual(pickSummary(freshAfterBreakState?.state), {
+          phase: "waiting_for_approval",
+          updatedAt: DateTime.formatIso(remoteLiveTime),
+          threadTitle: "Thread A renamed 2",
+        });
+        assert.deepEqual(
+          pickSummary(runningAfterBreak?.state),
+          pickSummary(freshAfterBreakState?.state),
+        );
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
+        ),
+      ),
+  );
 });

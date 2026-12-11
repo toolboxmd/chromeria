@@ -1286,14 +1286,18 @@ export const make = Effect.gen(function* () {
     // An unchanged wait still republishes its parent: a relink catch-up reaches it only here.
     if (threadShell === null || requestId === undefined) {
       if (hasDurableLocalWait && threadShell !== null) {
-        const topLevelThreadId =
-          previousDurableParent ??
-          previous?.topLevelThreadId ??
-          (yield* resolveChildOwnerThreadId(threadShell, undefined, ownerMemo));
+        const topLevelThreadId = yield* resolveChildOwnerThreadId(
+          threadShell,
+          undefined,
+          ownerMemo,
+        );
         if (topLevelThreadId !== null) {
           durableLocalChildParents.set(threadId, topLevelThreadId);
           if (previous !== undefined) {
             subagentRequests.delete(threadId);
+          }
+          if (previousDurableParent !== undefined && previousDurableParent !== topLevelThreadId) {
+            yield* enqueueTopLevelPublish(previousDurableParent);
           }
           yield* enqueueTopLevelPublish(topLevelThreadId);
           return;
@@ -1378,18 +1382,24 @@ export const make = Effect.gen(function* () {
       const hasRemoteWait =
         candidate.archivedAt === null && (candidate.remotePendingRequests?.length ?? 0) > 0;
       const hasLocalWait = hasAnyLocalChildWait(candidate);
+      if (!hasRemoteWait) {
+        remoteChildParents.delete(candidate.id);
+      }
+      if (!hasLocalWait) {
+        durableLocalChildParents.delete(candidate.id);
+      }
       if (!hasRemoteWait && !hasLocalWait) continue;
-      const needsRemoteRecord = hasRemoteWait && !remoteChildParents.has(candidate.id);
-      const needsLocalRecord = hasLocalWait && !durableLocalChildParents.has(candidate.id);
-      if (!needsRemoteRecord && !needsLocalRecord) continue;
       const topLevelThreadId = yield* resolveChildOwnerThreadId(candidate, knownById);
-      if (topLevelThreadId !== null) {
-        if (needsRemoteRecord) {
-          remoteChildParents.set(candidate.id, topLevelThreadId);
-        }
-        if (needsLocalRecord) {
-          durableLocalChildParents.set(candidate.id, topLevelThreadId);
-        }
+      if (topLevelThreadId === null) {
+        remoteChildParents.delete(candidate.id);
+        durableLocalChildParents.delete(candidate.id);
+        continue;
+      }
+      if (hasRemoteWait) {
+        remoteChildParents.set(candidate.id, topLevelThreadId);
+      }
+      if (hasLocalWait) {
+        durableLocalChildParents.set(candidate.id, topLevelThreadId);
       }
     }
   });
@@ -1502,13 +1512,16 @@ export const make = Effect.gen(function* () {
     const unreadableThreads = activitySnapshot.unreadableThreads ?? [];
     let hasUnreadableForThisParent = false;
     for (const unreadable of unreadableThreads) {
-      if (unreadable.ownerThreadId === null) continue;
+      if (unreadable.ownerThreadId === null || unreadable.ownerThreadId === unreadable.threadId) {
+        durableLocalChildParents.delete(unreadable.threadId);
+        remoteChildParents.delete(unreadable.threadId);
+        continue;
+      }
       if (unreadable.ownerThreadId === parentThread.id) {
         hasUnreadableForThisParent = true;
       }
-      if (unreadable.ownerThreadId !== unreadable.threadId) {
-        durableLocalChildParents.set(unreadable.threadId, unreadable.ownerThreadId);
-      }
+      durableLocalChildParents.set(unreadable.threadId, unreadable.ownerThreadId);
+      remoteChildParents.delete(unreadable.threadId);
     }
     seededRemoteRootThreadIds.add(rootThreadId);
     return hasUnreadableForThisParent;
@@ -1529,11 +1542,18 @@ export const make = Effect.gen(function* () {
       yield* enqueueTopLevelPublish(previousTopLevelThreadId);
       return;
     }
-    const topLevelThreadId =
-      previousTopLevelThreadId ??
-      (yield* resolveChildOwnerThreadId(threadShell, undefined, ownerMemo));
-    if (topLevelThreadId === null) return;
+    const topLevelThreadId = yield* resolveChildOwnerThreadId(threadShell, undefined, ownerMemo);
+    if (topLevelThreadId === null) {
+      if (previousTopLevelThreadId !== undefined) {
+        remoteChildParents.delete(threadId);
+        yield* enqueueTopLevelPublish(previousTopLevelThreadId);
+      }
+      return;
+    }
     remoteChildParents.set(threadId, topLevelThreadId);
+    if (previousTopLevelThreadId !== undefined && previousTopLevelThreadId !== topLevelThreadId) {
+      yield* enqueueTopLevelPublish(previousTopLevelThreadId);
+    }
     yield* enqueueTopLevelPublish(topLevelThreadId);
   });
 
