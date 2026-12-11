@@ -4905,13 +4905,20 @@ sources and reasons.
     "https://github.com/toolboxmd/chromeria/issues/993",
     "https://github.com/toolboxmd/chromeria/issues/998"
   ],
-  "prs": ["https://github.com/toolboxmd/chromeria/compare/main...playwright-cdp-runtime-patch"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1278"],
   "newFiles": [
     "apps/server/src/preview/PlaywrightRuntimePatch.integration.test.ts",
     "patches/playwright-core@1.64.1.patch"
   ],
-  "upstreamFiles": [],
-  "sharedFiles": ["pnpm-lock.yaml", "pnpm-workspace.yaml"],
+  "upstreamFiles": [
+    "apps/desktop/src/preview/CdpRelay.test.ts",
+    "apps/desktop/src/preview/CdpRelay.ts"
+  ],
+  "sharedFiles": [
+    "apps/server/src/preview/ServerBrowserPage.ts",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml"
+  ],
   "keywords": ["playwright-core", "Runtime.enable", "Console.enable", "rebrowser-patches"]
 }
 ```

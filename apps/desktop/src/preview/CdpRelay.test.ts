@@ -417,16 +417,24 @@ describe("CDP relay reconnects", () => {
 
     relay.event("Network.requestWillBeSent", { requestId: "r1" }, "");
     relay.event("Runtime.consoleAPICalled", { args: [] }, "");
+    relay.event("Console.messageAdded", { message: { source: "console-api", text: "hi" } }, "");
     relay.event("Page.loadEventFired", { timestamp: 1 }, "");
 
     const bySession = (method: string) =>
       written.filter((m) => m["method"] === method).map((m) => m["sessionId"]);
     expect(bySession("Network.requestWillBeSent")).toEqual(["t3-preview-page", extraA.sessionId]);
     expect(bySession("Runtime.consoleAPICalled")).toEqual(["t3-preview-page"]);
+    expect(bySession("Console.messageAdded")).toEqual(["t3-preview-page"]);
     expect(bySession("Page.loadEventFired")).toEqual([
       "t3-preview-page",
       extraA.sessionId,
       extraB.sessionId,
     ]);
+
+    written.length = 0;
+    relay.receive(JSON.stringify({ id: 5, method: "Console.enable", sessionId: extraB.sessionId }));
+    await settle();
+    relay.event("Console.messageAdded", { message: { source: "console-api", text: "hi2" } }, "");
+    expect(bySession("Console.messageAdded")).toEqual(["t3-preview-page", extraB.sessionId]);
   });
 });

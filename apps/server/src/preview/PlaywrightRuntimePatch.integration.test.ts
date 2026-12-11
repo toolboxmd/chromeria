@@ -56,26 +56,65 @@ beforeAll(async () => {
     }
     if (path === "/worker.js") {
       response.setHeader("Content-Type", "text/javascript");
-      response.end("self.workerTag = 'worker-ok'; postMessage(navigator.userAgent);");
+      response.end(`
+        let reads = 0;
+        const err = new Error("worker-probe");
+        Object.defineProperty(err, "name", { get() { reads += 1; return "Error"; } });
+        console.debug(err);
+        console.log("worker-console-line");
+        self.workerTag = "worker-ok";
+        postMessage({ ua: navigator.userAgent, reads });
+      `);
+      return;
+    }
+    if (path === "/sw.js") {
+      response.setHeader("Content-Type", "text/javascript");
+      response.end(`
+        self.addEventListener("message", (event) => {
+          let reads = 0;
+          const err = new Error("sw-probe");
+          Object.defineProperty(err, "name", { get() { reads += 1; return "Error"; } });
+          console.debug(err);
+          console.log("sw-console-line");
+          event.source.postMessage({ reads });
+        });
+      `);
+      return;
+    }
+    if (path === "/nested") {
+      response.setHeader("Content-Type", "text/html");
+      response.end(
+        `<!doctype html><title>Nested child</title><script>${PROBE_SCRIPT}window.top.postMessage({ nestedProbe: window.__probeAtLoad }, "*");</script>`,
+      );
       return;
     }
     if (path === "/frame") {
       response.setHeader("Content-Type", "text/html");
       response.end(
-        `<!doctype html><title>Child frame</title><script>${PROBE_SCRIPT}parent.postMessage({ childProbe: window.__probeAtLoad }, "*");</script>`,
+        `<!doctype html><title>Child frame</title><script>${PROBE_SCRIPT}parent.postMessage({ childProbe: window.__probeAtLoad }, "*");</script><iframe src="${loopbackOrigin}/nested"></iframe>`,
       );
+      return;
+    }
+    if (path === "/same-origin-frame") {
+      response.setHeader("Content-Type", "text/html");
+      response.end("<!doctype html><title>Transient frame</title>");
       return;
     }
     if (path === "/console") {
       response.setHeader("Content-Type", "text/html");
-      response.end(`<!doctype html><title>Console page</title><script>
-        console.log("alpha", "beta");
-        console.warn("warn-text");
-        console.error("err-text");
-        console.info("info-text");
-        console.debug("debug-text");
-        fetch("/missing").finally(() => console.log("console-done"));
-      </script>`);
+      response.end(`<!doctype html>
+        <meta http-equiv="Content-Security-Policy" content="img-src 'self'">
+        <title>Console page</title>
+        <script>
+          console.log("alpha", "beta");
+          console.log("Downloaded data:text/plain,example");
+          console.warn("warn-text");
+          console.error("err-text");
+          console.info("info-text");
+          console.debug("debug-text");
+          fetch("/missing").finally(() => console.log("console-done"));
+        </script>
+        <img src="data:image/png;base64,S0VZ">`);
       return;
     }
     if (path === "/binding-1" || path === "/binding-2") {
@@ -85,13 +124,26 @@ beforeAll(async () => {
       );
       return;
     }
+    if (path === "/plain") {
+      response.setHeader("Content-Type", "text/html");
+      response.end("<!doctype html><title>Plain loaded page</title><p>ready</p>");
+      return;
+    }
     if (path === "/worker-page") {
       response.setHeader("Content-Type", "text/html");
       response.end(`<!doctype html><title>Worker page</title><script>
-        window.__workerUa = new Promise((resolve) => {
+        window.__workerResult = new Promise((resolve) => {
           const worker = new Worker("/worker.js");
           worker.onmessage = (event) => resolve(event.data);
         });
+        window.__swResult = (async () => {
+          const reply = new Promise((resolve) => {
+            navigator.serviceWorker.onmessage = (event) => resolve(event.data);
+          });
+          await navigator.serviceWorker.register("/sw.js");
+          (await navigator.serviceWorker.ready).active.postMessage("go");
+          return await reply;
+        })();
       </script>`);
       return;
     }
@@ -101,6 +153,11 @@ beforeAll(async () => {
       window.__childProbe = new Promise((resolve) => {
         window.addEventListener("message", (event) => {
           if (event.data && event.data.childProbe) resolve(event.data.childProbe);
+        });
+      });
+      window.__nestedProbe = new Promise((resolve) => {
+        window.addEventListener("message", (event) => {
+          if (event.data && event.data.nestedProbe) resolve(event.data.nestedProbe);
         });
       });
     </script><iframe src="${loopbackOrigin}/frame"></iframe>`);
@@ -133,7 +190,7 @@ const withPool = async (name: string, run: (pool: ServerBrowserContexts) => Prom
 };
 
 describe.skipIf(!testChromium)("Playwright Runtime.enable patch on Chrome for Testing", () => {
-  it("reads the Error name getter once in main and cross-origin frames without adding main-world globals", async () => {
+  it("reads the Error name getter once across main, OOPIF, and nested OOPIF frames without adding globals or retaining detached contexts", async () => {
     await withPool("probe", async (pool) => {
       const context = await pool.contextFor("default");
       const page = await context.newPage();
@@ -150,6 +207,11 @@ describe.skipIf(!testChromium)("Playwright Runtime.enable patch on Chrome for Te
         "window.__childProbe",
       );
       expect(childProbe).toEqual({ debugNameReads: 1, logNameReads: 1 });
+
+      const nestedProbe = await page.evaluate<{ debugNameReads: number; logNameReads: number }>(
+        "window.__nestedProbe",
+      );
+      expect(nestedProbe).toEqual({ debugNameReads: 1, logNameReads: 1 });
 
       // Evaluating in the main world must not leave bindings, Playwright globals, or UtilityScript in stacks.
       const afterEval = await page.evaluate<{
@@ -172,6 +234,7 @@ describe.skipIf(!testChromium)("Playwright Runtime.enable patch on Chrome for Te
               "runRuntimeProbe",
               "__probeAtLoad",
               "__childProbe",
+              "__nestedProbe",
             ].includes(key),
         );
         return {
@@ -186,22 +249,62 @@ describe.skipIf(!testChromium)("Playwright Runtime.enable patch on Chrome for Te
       expect(afterEval.stack).not.toContain("UtilityScript");
       expect(afterEval.afterProbe).toEqual({ debugNameReads: 1, logNameReads: 1 });
 
-      // Cross-origin frame evaluation works on demand and leaves no extra globals.
+      // Both the OOPIF and its same-process nested descendant evaluate against the OOPIF renderer.
       const childFrame = page.frames().find((frame) => frame.url() === `${loopbackOrigin}/frame`);
+      const nestedFrame = page.frames().find((frame) => frame.url() === `${loopbackOrigin}/nested`);
       expect(childFrame).toBeDefined();
-      const childTitle = await childFrame!.evaluate<string>("document.title");
-      expect(childTitle).toBe("Child frame");
+      expect(nestedFrame).toBeDefined();
+      expect(await childFrame!.evaluate<string>("document.title")).toBe("Child frame");
+      expect(await nestedFrame!.evaluate<string>("document.title")).toBe("Nested child");
+
+      // Removing an evaluated same-process iframe cleans its execution context from the session map.
+      const mainSessionContexts = (
+        page as unknown as {
+          _connection: {
+            toImpl: (value: unknown) => {
+              delegate: { _mainFrameSession: { _contextIdToContext: Map<number, unknown> } };
+            };
+          };
+        }
+      )._connection.toImpl(page).delegate._mainFrameSession._contextIdToContext;
+      const beforeDetachCount = mainSessionContexts.size;
+      const detached = Promise.withResolvers<void>();
+      page.once("framedetached", () => detached.resolve());
+      await page.evaluate(`new Promise((resolve) => {
+        const frame = document.createElement("iframe");
+        frame.id = "transient";
+        frame.onload = () => resolve();
+        frame.src = ${JSON.stringify(`${localhostOrigin}/same-origin-frame`)};
+        document.body.append(frame);
+      })`);
+      const transient = page
+        .frames()
+        .find((frame) => frame.url() === `${localhostOrigin}/same-origin-frame`);
+      expect(transient).toBeDefined();
+      expect(await transient!.evaluate<string>("document.title")).toBe("Transient frame");
+      expect(mainSessionContexts.size).toBeGreaterThan(beforeDetachCount);
+      await page.evaluate(`document.getElementById("transient").remove()`);
+      await detached.promise;
+      expect(mainSessionContexts.size).toBe(beforeDetachCount);
     });
   });
 
-  it("preserves page console capture without duplicating network log entries", async () => {
+  it("preserves page console capture and consoleText data: handling without duplicating network logs", async () => {
     await withPool("console", async (pool) => {
       const context = await pool.contextFor("default");
       const page = await context.newPage();
-      const entries: Array<{ readonly type: string; readonly text: string }> = [];
+      const entries: Array<{
+        readonly type: string;
+        readonly text: string;
+        readonly formatted: string;
+      }> = [];
       const done = Promise.withResolvers<void>();
       page.on("console", (message) => {
-        const entry = { type: message.type(), text: message.text() };
+        const entry = {
+          type: message.type(),
+          text: message.text(),
+          formatted: ServerBrowserPage.consoleText(message),
+        };
         entries.push(entry);
         if (entry.text === "console-done") done.resolve();
       });
@@ -209,23 +312,60 @@ describe.skipIf(!testChromium)("Playwright Runtime.enable patch on Chrome for Te
       await page.goto(`${localhostOrigin}/console`);
       await done.promise;
 
-      expect(entries).toContainEqual({ type: "log", text: "alpha beta" });
-      expect(entries).toContainEqual({ type: "warning", text: "warn-text" });
-      expect(entries).toContainEqual({ type: "error", text: "err-text" });
-      expect(entries).toContainEqual({ type: "info", text: "info-text" });
-      expect(entries).toContainEqual({ type: "debug", text: "debug-text" });
+      expect(entries).toContainEqual({
+        type: "log",
+        text: "alpha beta",
+        formatted: "alpha beta",
+      });
+      expect(entries).toContainEqual({
+        type: "log",
+        text: "Downloaded data:text/plain,example",
+        formatted: "Downloaded data:text/plain,example",
+      });
+      expect(entries).toContainEqual({
+        type: "warning",
+        text: "warn-text",
+        formatted: "warn-text",
+      });
+      expect(entries).toContainEqual({
+        type: "error",
+        text: "err-text",
+        formatted: "err-text",
+      });
+      expect(entries).toContainEqual({
+        type: "info",
+        text: "info-text",
+        formatted: "info-text",
+      });
+      expect(entries).toContainEqual({
+        type: "debug",
+        text: "debug-text",
+        formatted: "debug-text",
+      });
+      // Chromium's own CSP Log.entryAdded diagnostic still strips the data: payload.
+      expect(
+        entries.some(
+          (entry) =>
+            entry.formatted.includes("data:image/png,…") && !entry.formatted.includes("S0VZ"),
+        ),
+      ).toBe(true);
       const missingErrors = entries.filter((entry) => entry.text.includes("404"));
       expect(missingErrors).toHaveLength(1);
     });
   });
 
-  it("keeps preview_evaluate worlds, setContent, exposeFunction across navigation, and workers working", async () => {
+  it("keeps preview_evaluate worlds, setContent, late page.exposeFunction, context.exposeFunction across navigation, and worker/SW console working", async () => {
     await withPool("features", async (pool) => {
       const context = await pool.contextFor("default");
       await context.exposeFunction("chromeriaEcho", (value: string) => `echo:${value}`);
       const page = await context.newPage();
       const cdp = await context.newCDPSession(page);
       await presentAsChrome(cdp, pool.identity);
+
+      // Expose a page binding on an already-loaded page BEFORE any page.evaluate (like unloadDesktopPage).
+      await page.goto(`${localhostOrigin}/plain`);
+      await page.exposeFunction("chromeriaLateEcho", (value: string) => `late:${value}`);
+      expect(await page.evaluate<string>(`window.chromeriaLateEcho("live")`)).toBe("late:live");
 
       await page.goto(localhostOrigin);
       expect(
@@ -253,12 +393,29 @@ describe.skipIf(!testChromium)("Playwright Runtime.enable patch on Chrome for Te
       await page.goto(`${localhostOrigin}/binding-2`);
       expect(await page.evaluate("window.__bindingPromise")).toBe("echo:/binding-2");
 
-      // Dedicated worker evaluation and presentAsChrome UA both work without Runtime.enable.
+      // Dedicated worker and service worker console logs and Error.name probes both work without Runtime.enable.
+      const workerConsole = Promise.withResolvers<string>();
+      const swConsole = Promise.withResolvers<string>();
+      page.on("console", (message) => {
+        if (message.text() === "worker-console-line") workerConsole.resolve(message.text());
+      });
+      context.on("console", (message) => {
+        if (message.text() === "sw-console-line") swConsole.resolve(message.text());
+      });
       const workerReady = page.waitForEvent("worker");
       await page.goto(`${localhostOrigin}/worker-page`);
       const worker = await workerReady;
       expect(await worker.evaluate("self.workerTag")).toBe("worker-ok");
-      expect(await page.evaluate("window.__workerUa")).toBe(pool.identity.userAgent);
+      expect(
+        await page.evaluate<{ readonly ua: string; readonly reads: number }>(
+          "window.__workerResult",
+        ),
+      ).toEqual({ ua: pool.identity.userAgent, reads: 1 });
+      expect(await page.evaluate<{ readonly reads: number }>("window.__swResult")).toEqual({
+        reads: 1,
+      });
+      expect(await workerConsole.promise).toBe("worker-console-line");
+      expect(await swConsole.promise).toBe("sw-console-line");
 
       // setContent works without Runtime.enable.
       await page.setContent("<!doctype html><title>Inline HTML</title><p>hello</p>");

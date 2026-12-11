@@ -39,6 +39,7 @@ const EXTRA_PAGE_NETWORK_EVENTS: ReadonlySet<string> = new Set([
   "Network.loadingFailed",
 ]);
 const EXTRA_PAGE_RUNTIME_EVENTS: ReadonlySet<string> = new Set(["Runtime.consoleAPICalled"]);
+const EXTRA_PAGE_CONSOLE_EVENTS: ReadonlySet<string> = new Set(["Console.messageAdded"]);
 
 interface CdpCommand {
   readonly id: number;
@@ -157,6 +158,7 @@ export function createCdpRelayConnection(
   const sessions = new Map<string, "browser" | "page">([[PAGE_SESSION_ID, "page"]]);
   const extraNetworkEnabled = new Set<string>();
   const extraRuntimeEnabled = new Set<string>();
+  const extraConsoleEnabled = new Set<string>();
   // Each page session holds one unacknowledged frame and keeps the newest one skipped meanwhile.
   const unackedFrames = new Map<string, number>();
   const skippedFrames = new Map<string, Record<string, unknown>>();
@@ -240,6 +242,7 @@ export function createCdpRelayConnection(
           sessions.delete(sessionId);
           extraNetworkEnabled.delete(sessionId);
           extraRuntimeEnabled.delete(sessionId);
+          extraConsoleEnabled.delete(sessionId);
           unackedFrames.delete(sessionId);
           skippedFrames.delete(sessionId);
           releaseHeldFramesWithoutHolders();
@@ -272,6 +275,7 @@ export function createCdpRelayConnection(
     if (owner !== undefined) {
       if (command.method === "Network.enable") extraNetworkEnabled.add(owner);
       else if (command.method === "Runtime.enable") extraRuntimeEnabled.add(owner);
+      else if (command.method === "Console.enable") extraConsoleEnabled.add(owner);
     }
     // Child frames/workers pause on auto-attach until resumed; only the main page can skip this command.
     if (command.method === "Runtime.runIfWaitingForDebugger" && child === undefined) {
@@ -440,6 +444,7 @@ export function createCdpRelayConnection(
         if (id !== PAGE_SESSION_ID) {
           if (EXTRA_PAGE_NETWORK_EVENTS.has(method) && !extraNetworkEnabled.has(id)) continue;
           if (EXTRA_PAGE_RUNTIME_EVENTS.has(method) && !extraRuntimeEnabled.has(id)) continue;
+          if (EXTRA_PAGE_CONSOLE_EVENTS.has(method) && !extraConsoleEnabled.has(id)) continue;
         }
         send({ method, params, sessionId: id });
       }

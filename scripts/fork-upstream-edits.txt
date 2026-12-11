@@ -1095,3 +1095,7 @@ packages/shared/src/threadFindText.ts
 # Remote pending request awareness and reachability (#1260, peer-links)
 infra/relay/src/agentActivity/agentActivityPayloads.ts
 packages/client-runtime/src/state/threadDetail.test.ts
+
+# Playwright Runtime.enable patch (#993, #998, #1278)
+apps/desktop/src/preview/CdpRelay.test.ts
+apps/desktop/src/preview/CdpRelay.ts
