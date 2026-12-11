@@ -24,7 +24,7 @@ export const classifyAntiBotPage = (page: MainDocument): AntiBotVerdict | undefi
   if (headers["cf-mitigated"] === "challenge") return { vendor: "cloudflare", kind: "challenge" };
   if (status < 400) return undefined;
   if (/captcha-delivery\.com/.test(html))
-    // DataDome's page config marks a ban as `'t':'bv'`; anything else can be passed.
+    // `'t':'bv'` is a ban. The device-check interstitial is the page that loads `i.js`.
     return {
       vendor: "datadome",
       kind: /['"]t['"]\s*:\s*['"]bv['"]/.test(html) ? "blocked" : "challenge",
@@ -75,8 +75,15 @@ export interface HeldSite extends PreviewSiteHold {
   metAt: number;
 }
 
-export const maySelfResolveChallenge = (verdict: AntiBotVerdict): boolean =>
-  verdict.vendor === "cloudflare" && verdict.kind === "challenge";
+/**
+ * A challenge the browser can finish without a person. DataDome's device check is the
+ * interstitial whose first document loads `i.js` (`ct.captcha-delivery.com/i.js` requests
+ * `/interstitial/`). Its slider (`c.js`) and its ban do not.
+ */
+export const maySelfResolveChallenge = (verdict: AntiBotVerdict, html = ""): boolean =>
+  verdict.kind === "challenge" &&
+  (verdict.vendor === "cloudflare" ||
+    (verdict.vendor === "datadome" && /captcha-delivery\.com\/i\.js\b/.test(html)));
 
 const API_RESOURCE_TYPES = new Set(["fetch", "xhr"]);
 

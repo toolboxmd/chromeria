@@ -14,6 +14,15 @@ const page = (status: number, html: string, headers: Record<string, string> = {}
 describe("classifyAntiBotPage", () => {
   it.each([
     [
+      "DataDome interstitial",
+      page(
+        403,
+        `<p id="cmsg">Please enable JS and disable any ad blocker</p>
+        <script data-cfasync="false" src="https://ct.captcha-delivery.com/i.js"></script>`,
+      ),
+      { vendor: "datadome", kind: "challenge" },
+    ],
+    [
       "DataDome captcha",
       page(
         403,
@@ -256,12 +265,31 @@ describe("SiteHolds fence", () => {
   });
 });
 
+const dataDomeInterstitial = `<p id="cmsg">Please enable JS and disable any ad blocker</p>
+  <script data-cfasync="false" src="https://ct.captcha-delivery.com/i.js"></script>`;
+const dataDomeCaptcha = `<script>var dd={'rt':'c','cid':'x','t':'fe'}</script>
+  <iframe src="https://geo.captcha-delivery.com/captcha/?initialCid=x"></iframe>`;
+const dataDomeBan = `<script>var dd={'rt':'c','cid':'x','t':'bv'}</script>
+  <script src="https://ct.captcha-delivery.com/c.js"></script>`;
+
 describe("maySelfResolveChallenge", () => {
-  it("waits only for Cloudflare challenges, never blocks or other vendors", () => {
+  it("waits for a Cloudflare challenge and a DataDome interstitial, and holds a captcha or a ban", () => {
     expect(maySelfResolveChallenge({ vendor: "cloudflare", kind: "challenge" })).toBe(true);
     expect(maySelfResolveChallenge({ vendor: "cloudflare", kind: "blocked" })).toBe(false);
+    const interstitial = classifyAntiBotPage({
+      status: 403,
+      headers: {},
+      html: dataDomeInterstitial,
+    });
+    expect(interstitial).toEqual({ vendor: "datadome", kind: "challenge" });
+    expect(maySelfResolveChallenge(interstitial!, dataDomeInterstitial)).toBe(true);
+    const captcha = classifyAntiBotPage({ status: 403, headers: {}, html: dataDomeCaptcha });
+    expect(captcha).toEqual({ vendor: "datadome", kind: "challenge" });
+    expect(maySelfResolveChallenge(captcha!, dataDomeCaptcha)).toBe(false);
+    const ban = classifyAntiBotPage({ status: 403, headers: {}, html: dataDomeBan });
+    expect(ban).toEqual({ vendor: "datadome", kind: "blocked" });
+    expect(maySelfResolveChallenge(ban!, dataDomeBan)).toBe(false);
     expect(maySelfResolveChallenge({ vendor: "datadome", kind: "challenge" })).toBe(false);
-    expect(maySelfResolveChallenge({ vendor: "datadome", kind: "blocked" })).toBe(false);
     expect(maySelfResolveChallenge({ vendor: "human", kind: "challenge" })).toBe(false);
     expect(maySelfResolveChallenge({ vendor: "akamai", kind: "challenge" })).toBe(false);
     expect(maySelfResolveChallenge({ vendor: "imperva", kind: "challenge" })).toBe(false);
