@@ -1,5 +1,5 @@
 // Fork maintenance routine: drives the real scripts against tiny git fixtures.
-// @effect-diagnostics nodeBuiltinImport:off - Drives the real bash/sh routines against throwaway git fixtures.
+// oxlint-disable effecttsgo/node-builtin-import -- Drives the real bash/sh routines against throwaway git fixtures.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";

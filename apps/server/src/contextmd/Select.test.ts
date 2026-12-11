@@ -1,6 +1,6 @@
 import * as Layer from "effect/Layer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-// @effect-diagnostics nodeBuiltinImport:off - the tests write ContextMD stores and workspaces on disk.
+// oxlint-disable effecttsgo/node-builtin-import -- the tests write ContextMD stores and workspaces on disk.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

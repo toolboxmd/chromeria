@@ -196,7 +196,7 @@ import * as Git from "../vcs/GitVcsDriver.ts";
 import * as Repositories from "../sourceControl/SourceControlRepositoryService.ts";
 import * as Cause from "effect/Cause";
 
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import
 // The external WebSocket fixture requires an actual Node HTTP server.
 import * as NodeHttp from "node:http";
 

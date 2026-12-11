@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Builds Git fixtures with plain synchronous git calls.
+// oxlint-disable effecttsgo/node-builtin-import -- Builds Git fixtures with plain synchronous git calls.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";

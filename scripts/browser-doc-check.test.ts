@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Exercises the dependency-free CI check in disposable Git repositories.
+// oxlint-disable effecttsgo/node-builtin-import -- Exercises the dependency-free CI check in disposable Git repositories.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";

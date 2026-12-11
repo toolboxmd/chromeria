@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- File-backed runtimes model process loss without a server.
+// oxlint-disable effecttsgo/node-builtin-import -- File-backed runtimes model process loss without a server.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

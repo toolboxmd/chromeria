@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Verifies synthetic key derivation with Node's reference primitive.
+// oxlint-disable effecttsgo/node-builtin-import -- Verifies synthetic key derivation with Node's reference primitive.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

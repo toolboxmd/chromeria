@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - fixture for the copied Chromium SQLite index.
+// oxlint-disable effecttsgo/node-builtin-import -- fixture for the copied Chromium SQLite index.
 import * as NodeSqlite from "node:sqlite";
 import * as NodeVM from "node:vm";
 import * as NodeChildProcess from "node:child_process";

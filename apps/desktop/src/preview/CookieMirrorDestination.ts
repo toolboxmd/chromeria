@@ -1,5 +1,5 @@
 import * as Mac from "effect/crypto/Mac";
-// @effect-diagnostics globalFetch:off - Authenticates only destinations from desktop-main state.
+// oxlint-disable effecttsgo/global-fetch -- Authenticates only destinations from desktop-main state.
 import {
   AuthCookieMirrorWriteScope,
   AuthSessionState,

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Promise adapter for the mirror's atomic, value-free metadata file.
+// oxlint-disable effecttsgo/node-builtin-import -- Promise adapter for the mirror's atomic, value-free metadata file.
 import { CookieMirrorKey, CookieMirrorProfile } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as NodeFSP from "node:fs/promises";

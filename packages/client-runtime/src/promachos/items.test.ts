@@ -468,7 +468,7 @@ describe("promachosNoticeForTurnItem", () => {
 describe("promachosStartsTimeGroup", () => {
   // Local wall-clock times, so the day boundary holds in any timezone.
   const local = (day: number, hour: number, minute: number) =>
-    // @effect-diagnostics-next-line globalDate:off -- a local wall-clock fixture.
+    // oxlint-disable-next-line effecttsgo/global-date -- a local wall-clock fixture.
     new Date(2026, 0, day, hour, minute).getTime();
 
   it("starts a group on the first row, after an hour's pause, and across local midnight", () => {

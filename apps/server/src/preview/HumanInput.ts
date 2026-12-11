@@ -1,4 +1,4 @@
-// @effect-diagnostics globalTimers:off - Promise-based page input owns its pacing waits.
+// oxlint-disable effecttsgo/global-timers -- Promise-based page input owns its pacing waits.
 import * as NodeNet from "node:net";
 
 import { isLocalAddress } from "../htmlRender/publicProxy.ts";

@@ -1802,6 +1802,8 @@ it.effect("a project read reports the automatic pull that Settings applies", () 
 
     expect(result.at(-1)?.result).toMatchObject({ id: harness.projectId, autoPull: true });
   }),
+);
+
 it.effect(
   "launch falls through an advertised provider without an adapter, but explicit selection refuses",
   () =>

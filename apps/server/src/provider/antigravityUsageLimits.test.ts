@@ -271,6 +271,8 @@ describe("Antigravity usage limits", () => {
         });
         expect(yield* usage.accountEmail).toBe(expected);
       }).pipe(Effect.scoped),
+    );
+
     it.effect(
       "reads macOS keychain sign-in without private HOME or forced file storage when no token file exists",
       () =>

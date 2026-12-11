@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Resolved once at test import, outside any Effect.
+// oxlint-disable effecttsgo/node-builtin-import -- Resolved once at test import, outside any Effect.
 import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { Page } from "playwright-core";

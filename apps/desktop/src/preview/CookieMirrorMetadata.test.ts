@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Exercises the real metadata file in a disposable directory.
+// oxlint-disable effecttsgo/node-builtin-import -- Exercises the real metadata file in a disposable directory.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

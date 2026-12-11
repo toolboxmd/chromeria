@@ -98,7 +98,7 @@ const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
   const receipts = yield* Effect.serviceOption(McpRequestReceipts);
   if (Option.isSome(receipts)) return yield* receipts.value.launchCommandId(namespace, key);
   const crypto = yield* Digest.Digest;
-  // @effect-diagnostics-next-line globalJsonInEffect:off - a JSON pair keeps the caller apart from the key.
+  // oxlint-disable-next-line effecttsgo/global-json-in-effect -- a JSON pair keeps the caller apart from the key.
   const bytes = new TextEncoder().encode(JSON.stringify([namespace, key]));
   const digest = yield* crypto.digest(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
   return CommandId.make(`mcp:launch:${Hex.encode(digest)}`);
@@ -418,7 +418,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             target,
             input,
           );
-          if (input.notifyOnCompletion === true && launched.runId !== null)
+          const launchedRunId = launched.runId;
+          if (input.notifyOnCompletion === true && launchedRunId !== null)
             yield* Effect.gen(function* () {
               const { caller } = yield* loadCaller();
               if (caller === undefined) return;
@@ -427,7 +428,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   callerId: caller.id,
                   threadId: launched.threadId,
                   projectId: launched.projectId,
-                  runId: launched.runId,
+                  runId: launchedRunId,
                   link: launched.link,
                 },
                 target,

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - DNS pinning and bounded HTTP decompression use Node networking APIs.
+// oxlint-disable effecttsgo/node-builtin-import -- DNS pinning and bounded HTTP decompression use Node networking APIs.
 import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeNet from "node:net";
 import * as NodeZlib from "node:zlib";

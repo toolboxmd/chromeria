@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import {

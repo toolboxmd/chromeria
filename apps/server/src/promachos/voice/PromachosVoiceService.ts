@@ -53,7 +53,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as Socket from "effect/socket/Socket";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous SHA-256 and timingSafeEqual for token binding.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Synchronous SHA-256 and timingSafeEqual for token binding.
 import * as NodeCrypto from "node:crypto";
 
 import type * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";

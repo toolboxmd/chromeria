@@ -52,7 +52,7 @@ test(
       // A minute on, the counts are stale enough that mounting their read again would repeat it.
       await browser.evaluate(() => {
         const now = Date.now;
-        // @effect-diagnostics-next-line globalDate:off - This callback moves the browser's own clock.
+        // oxlint-disable-next-line effecttsgo/global-date -- This callback moves the browser's own clock.
         Date.now = () => now() + 60_000;
         return null;
       });

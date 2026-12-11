@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the state core runs on node:sqlite; one test holds a write lock from another process.
+// oxlint-disable effecttsgo/node-builtin-import -- the state core runs on node:sqlite; one test holds a write lock from another process.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";

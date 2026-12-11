@@ -1,5 +1,5 @@
 import * as NodeCryptoServices from "@effect/platform-node/NodeCrypto";
-// @effect-diagnostics nodeBuiltinImport:off - Effect has no lstat to compare unpacked trees.
+// oxlint-disable effecttsgo/node-builtin-import -- Effect has no lstat to compare unpacked trees.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import { expect, it } from "@effect/vitest";

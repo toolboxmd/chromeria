@@ -1,5 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-// @effect-diagnostics nodeBuiltinImport:off - the test writes a ContextMD store on disk, reads the serving log and runs a fake Cue service.
+// oxlint-disable effecttsgo/node-builtin-import -- the test writes a ContextMD store on disk, reads the serving log and runs a fake Cue service.
 import { layerLoopbackServerTest } from "../testUtils/loopbackHttpServer.ts";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
@@ -250,7 +250,7 @@ const fakeCue = (
                     JSON.stringify({ adapter: "fake-adapter", threshold: 0.5, scores, ms: 5 }),
                   );
                 };
-                // @effect-diagnostics-next-line globalTimers:off - a plain Node test server answering late.
+                // oxlint-disable-next-line effecttsgo/global-timers -- a plain Node test server answering late.
                 if (req.url === "/score" && delayMs > 0) setTimeout(answer, delayMs);
                 else answer();
               });

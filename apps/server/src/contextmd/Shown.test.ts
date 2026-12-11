@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the pure path validator takes the same path operations the service provides.
+// oxlint-disable effecttsgo/node-builtin-import -- the pure path validator takes the same path operations the service provides.
 import * as NodePath from "node:path";
 
 import { assert, describe, it } from "@effect/vitest";

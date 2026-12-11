@@ -87,7 +87,6 @@ import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ScheduledTaskChecks from "../scheduledTaskChecks/ScheduledTaskChecks.ts";
 import * as Prism from "../prism/PrismService.ts";
-import * as ProcessRunner from "../processRunner.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as FeedbackStore from "../feedback/FeedbackStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
@@ -177,9 +176,8 @@ const layerProviderAdapterRegistryProvided =
 export const layerThreadMcpConfig = ThreadMcpConfig.layer.pipe(
   Layer.provide(ServerSecretStore.layer),
 );
-export const layerBareLaunchProvided = BareLaunch.layer.pipe(
-  Layer.provide(layerProviderAdapterRegistryProvided),
-);
+// The adapter registry comes from the leaves, so tests that replace it see one registry.
+export const layerBareLaunchProvided = BareLaunch.layer;
 
 const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
   Layer.provide(
@@ -481,7 +479,7 @@ export const layerCore = Layer.mergeAll(
   layerLegacyV1ThreadImporterProvided,
   layerProviderContinuationWorkerProvided,
   layerThreadTitleRegenerationProvided,
-).pipe(Layer.provideMerge(ContextmdServing.layer));
+);
 
 const layerSpectrumProvided = Spectrum.layer.pipe(
   Layer.provide(
@@ -510,6 +508,8 @@ const layerLeaves = Layer.mergeAll(
   TextGeneration.layer.pipe(Layer.provide(ProviderInstallationGate.layer)),
   // Terminal launch restores through it, so turn start still runs setup.
   layerThreadWorktreeRestore,
+  // Fork: reads the user's ContextMD serving config, so tests provide their own.
+  ContextmdServing.layer,
 );
 
 export const layer = Layer.mergeAll(layerCore, layerEventSink, EffectOutbox.layer).pipe(

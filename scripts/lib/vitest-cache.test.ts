@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Exercises the installed runner lifecycle in an isolated subprocess.
+// oxlint-disable effecttsgo/node-builtin-import -- Exercises the installed runner lifecycle in an isolated subprocess.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";

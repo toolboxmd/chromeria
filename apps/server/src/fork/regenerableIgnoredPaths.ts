@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import
 import * as NodeFSP from "node:fs/promises";
 import * as Effect from "effect/Effect";
 

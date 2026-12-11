@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - content-addressed research provenance uses Node's SHA-256 implementation.
+// oxlint-disable effecttsgo/node-builtin-import -- content-addressed research provenance uses Node's SHA-256 implementation.
 import * as NodeCrypto from "node:crypto";
 import robotsParser from "robots-parser";
 import * as Cache from "effect/Cache";

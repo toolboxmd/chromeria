@@ -6,7 +6,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
-// @effect-diagnostics nodeBuiltinImport:off - Finds Playwright's installed headless shell for a real Chromium run.
+// oxlint-disable effecttsgo/node-builtin-import -- Finds Playwright's installed headless shell for a real Chromium run.
 import * as NodeEvents from "node:events";
 import * as NodePath from "node:path";
 

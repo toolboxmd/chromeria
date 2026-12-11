@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Checks bare's real-path containment under node:path's win32 rules.
+// oxlint-disable effecttsgo/node-builtin-import -- Checks bare's real-path containment under node:path's win32 rules.
 import * as Digest from "effect/crypto/Digest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";

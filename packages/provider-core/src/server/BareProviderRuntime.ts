@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Effect's Path layer is POSIX-only; real-path containment needs the platform's native path rules.
+// oxlint-disable effecttsgo/node-builtin-import -- Effect's Path layer is POSIX-only; real-path containment needs the platform's native path rules.
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as NodeOS from "node:os";

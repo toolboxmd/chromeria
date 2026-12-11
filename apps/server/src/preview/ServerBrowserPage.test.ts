@@ -960,6 +960,9 @@ describe("recording encoder cursor", () => {
     recorder.cursor(80, 0, false);
     expect(at(now, "cursor")).toBe(80);
     expect(at(now, "ring")).toBe(80);
+  });
+});
+
 // These cases exercise deterministic driver leaves only. Their selection does not
 // run the Chromium suite above; installed-runtime/browser proof belongs to the parent.
 describe("page dispatch authorization", () => {

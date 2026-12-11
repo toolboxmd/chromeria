@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off - This desktop-main adapter keeps the mirror grant out of the renderer.
+// oxlint-disable effecttsgo/global-fetch -- This desktop-main adapter keeps the mirror grant out of the renderer.
 import {
   COOKIE_MIRROR_GRANT_PATH,
   COOKIE_MIRROR_PATH,

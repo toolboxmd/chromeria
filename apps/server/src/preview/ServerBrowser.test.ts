@@ -1,5 +1,5 @@
 import * as NodeEvents from "node:events";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- A raw socket stalls a response body mid-read, which routed fixtures cannot.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- A raw socket stalls a response body mid-read, which routed fixtures cannot.
 import * as NodeHttp from "node:http";
 import * as NodeVM from "node:vm";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Playwright download mocks perform real file operations outside the Effect runtime.
@@ -4551,7 +4551,7 @@ it.live("a challenge whose body arrives late still holds the site", () =>
       const server = NodeHttp.createServer((_, response) => {
         response.writeHead(403, { "content-type": "text/html" });
         response.write("<html>");
-        // @effect-diagnostics-next-line globalTimers:off -- The fixture server sends its body late.
+        // oxlint-disable-next-line effecttsgo/global-timers -- The fixture server sends its body late.
         const late = setTimeout(
           () =>
             response.end(

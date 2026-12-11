@@ -1,6 +1,6 @@
 import * as NodeCryptoServices from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
-// @effect-diagnostics nodeBuiltinImport:off - isolated fixture files exercise the real Library loader.
+// oxlint-disable effecttsgo/node-builtin-import -- isolated fixture files exercise the real Library loader.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";

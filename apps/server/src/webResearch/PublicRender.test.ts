@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - an isolated local HTTP listener detects proxy escapes.
+// oxlint-disable effecttsgo/node-builtin-import -- an isolated local HTTP listener detects proxy escapes.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

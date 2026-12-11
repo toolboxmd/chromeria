@@ -1,4 +1,4 @@
-// @effect-diagnostics globalTimers:off - This main-process WebSocket owns its timeout and event lifecycle.
+// oxlint-disable effecttsgo/global-timers -- This main-process WebSocket owns its timeout and event lifecycle.
 import {
   COOKIE_MIRROR_MAX_MUTATIONS,
   CookieMirrorReply,

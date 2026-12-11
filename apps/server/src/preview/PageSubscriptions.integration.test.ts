@@ -1,7 +1,7 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
-// @effect-diagnostics nodeBuiltinImport:off - Synthetic Chromium integration owns its private browser resources.
+// oxlint-disable effecttsgo/node-builtin-import -- Synthetic Chromium integration owns its private browser resources.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";

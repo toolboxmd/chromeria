@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Reads the real map as a parser fixture.
+// oxlint-disable effecttsgo/node-builtin-import -- Reads the real map as a parser fixture.
 import * as NodeFS from "node:fs";
 import { describe, expect, it } from "@effect/vitest";
 

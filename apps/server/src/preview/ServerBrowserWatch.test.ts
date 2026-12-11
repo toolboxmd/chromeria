@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Emulates the CDP transport and executes the real page bootstrap in a separate JS realm.
+// oxlint-disable effecttsgo/node-builtin-import -- Emulates the CDP transport and executes the real page bootstrap in a separate JS realm.
 import * as NodeEvents from "node:events";
 import * as NodeVM from "node:vm";
 import { expect, it } from "vite-plus/test";

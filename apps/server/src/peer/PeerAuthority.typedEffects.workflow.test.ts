@@ -109,7 +109,7 @@ import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import * as Settings from "../serverSettings.ts";
 
 import * as TestClock from "effect/testing/TestClock";
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import
 // Retain the original native fixture directive while moving its socket controls.
 
 import * as NodeModule from "node:module";

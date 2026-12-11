@@ -11,7 +11,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as RemoteSecretRequests from "../secrets/RemoteSecretRequests.ts";
 import * as DateTime from "effect/DateTime";
 import { EventId } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Independent HMAC oracle for isolated webhook bytes.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Independent HMAC oracle for isolated webhook bytes.
 import * as NodeCrypto from "node:crypto";
 import * as Ref from "effect/Ref";
 import {

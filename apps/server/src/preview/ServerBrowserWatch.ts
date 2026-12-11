@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - CDP is the native callback boundary.
+// oxlint-disable effecttsgo/node-builtin-import -- CDP is the native callback boundary.
 import {
   PREVIEW_WATCH_MAX_PAYLOAD_BYTES,
   PREVIEW_WATCH_MAX_EVENTS,

@@ -1,5 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-// @effect-diagnostics nodeBuiltinImport:off - tests use isolated databases, public files and a loopback Cue fixture.
+// oxlint-disable effecttsgo/node-builtin-import -- tests use isolated databases, public files and a loopback Cue fixture.
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";

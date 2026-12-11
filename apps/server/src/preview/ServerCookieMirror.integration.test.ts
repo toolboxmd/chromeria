@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Runs an isolated real Chromium profile against synthetic cookies.
+// oxlint-disable effecttsgo/node-builtin-import -- Runs an isolated real Chromium profile against synthetic cookies.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

@@ -1476,6 +1476,8 @@ it.effect("a task paused while the scheduler checks for a queued run does not st
       assert.equal(after?.lastRunStatus, "never");
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect(
   "a task stored before incarnations existed can be deleted with and without a receipt",
   () =>

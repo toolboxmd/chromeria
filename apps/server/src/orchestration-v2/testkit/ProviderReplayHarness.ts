@@ -10,6 +10,7 @@ import type {
   ResponseStreamingMode,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -32,6 +33,8 @@ import * as ProjectSetupScriptRunner from "../../project/ProjectSetupScriptRunne
 import * as WorktreeSetupTracker from "../../project/WorktreeSetupTracker.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as ContextmdServing from "../../contextmd/ContextmdServing.ts";
 import * as TextGeneration from "../../textGeneration/TextGeneration.ts";
 import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
@@ -227,16 +230,7 @@ export function runOrchestratorV2ProviderReplayScenario<
   scenario: OrchestratorV2ProviderReplayScenario<Transcript>,
   harness: OrchestratorV2ProviderReplayHarness<Transcript, Error>,
   options: ProviderReplayLayerOptions = {},
-): Effect.Effect<
-  OrchestratorV2ScenarioResult,
-  | Orchestrator.OrchestratorV2Error
-  | OrchestratorV2ScenarioStepError
-  | Error
-  | MigrationError
-  | PlatformError.PlatformError
-  | SqlError,
-  never
-> {
+) {
   const replayGate = makeProviderReplayGate(
     scenario.steps?.flatMap((step) =>
       step.type === "release_replay_gate" || step.type === "release_replay_gate_after_waiting"
@@ -260,14 +254,7 @@ export function layerProviderReplay<Transcript extends ProviderReplayTranscript,
   scenario: OrchestratorV2ProviderReplayScenario<Transcript>,
   harness: OrchestratorV2ProviderReplayHarness<Transcript, Error>,
   options: ProviderReplayLayerOptions & { readonly replayGate?: ProviderReplayGate } = {},
-): Layer.Layer<
-  | Orchestrator.OrchestratorV2
-  | EffectWorker.OrchestrationEffectWorkerV2
-  | EventSink.EventSinkV2
-  | CommandOutputRecorder.CommandOutputRecorder
-  | ProviderSessionManager.ProviderSessionManagerV2,
-  Error | MigrationError | PlatformError.PlatformError | SqlError
-> {
+) {
   const layerRegistry = harness.makeProviderAdapterRegistryLayer(
     scenario.transcript,
     options.replayGate === undefined ? {} : { replayGate: options.replayGate },
@@ -363,6 +350,16 @@ export function layerWithRegistry<Error>(
       Layer.provide(Layer.merge(RuntimeLayer.layerEventSink, ProjectionStore.layer)),
     ),
     Layer.mock(TextGeneration.TextGeneration)(options.textGeneration ?? {}),
+    // Fork: never the user's ContextMD serving config.
+    ContextmdServing.layer.pipe(
+      Layer.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            CONTEXTMD_SERVING_CONFIG: "/nonexistent/t3-contextmd-replay/serving.json",
+          }),
+        ),
+      ),
+    ),
     Layer.mock(ThreadWorktreeRestore)({
       restore: () => Effect.void,
       restoreLeased: () => Effect.void,
@@ -403,6 +400,11 @@ export function layerWithRegistry<Error>(
         McpSessionRegistryTestkit.layer,
         layerServerSettings,
         layerServerConfig,
+        // Fork: bare launches read the provider list; replays advertise none.
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+          refreshWorkspaceSnapshot: () => Effect.succeed([]),
+        }),
       ),
     ),
     Layer.provide(options.databaseLayer ?? SqlitePersistence.layerMemory),

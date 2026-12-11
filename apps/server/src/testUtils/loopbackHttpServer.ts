@@ -1,5 +1,5 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- NodeHttpServer.layer takes the node:http factory.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- NodeHttpServer.layer takes the node:http factory.
 import * as NodeHttp from "node:http";
 import * as Layer from "effect/Layer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";

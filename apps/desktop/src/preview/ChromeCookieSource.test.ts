@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Encrypts synthetic Chrome database fixtures.
+// oxlint-disable effecttsgo/node-builtin-import -- Encrypts synthetic Chrome database fixtures.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";

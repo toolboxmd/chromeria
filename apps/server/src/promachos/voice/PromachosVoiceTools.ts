@@ -23,9 +23,9 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Detached process-group spawn and tree kill for run_command.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Detached process-group spawn and tree kill for run_command.
 import * as NodeChildProcess from "node:child_process";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Bounded chunked FileHandle reads for read_file and synchronous shell probe.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Bounded chunked FileHandle reads for read_file and synchronous shell probe.
 import * as NodeFS from "node:fs";
 
 import { requiredScopesForRpcCall } from "../../auth/RpcAuthorization.ts";
@@ -750,7 +750,7 @@ function killProcessTree(child: NodeChildProcess.ChildProcess, platform: NodeJS.
       return;
     }
   }
-  // @effect-diagnostics-next-line globalTimers:off -- Unref'd OS grace escalation after process-group SIGTERM.
+  // oxlint-disable-next-line effecttsgo/global-timers -- Unref'd OS grace escalation after process-group SIGTERM.
   const timer = setTimeout(() => {
     try {
       process.kill(-pid, "SIGKILL");

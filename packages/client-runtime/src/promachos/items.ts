@@ -287,6 +287,6 @@ const TIME_GAP_MS = 60 * 60 * 1000;
 export function promachosStartsTimeGroup(lastAtMs: number, atMs: number): boolean {
   if (atMs - lastAtMs >= TIME_GAP_MS) return true;
   if (!Number.isFinite(lastAtMs)) return false;
-  // @effect-diagnostics-next-line globalDate:off -- the device's local calendar, outside any Effect.
+  // oxlint-disable-next-line effecttsgo/global-date -- the device's local calendar, outside any Effect.
   return new Date(lastAtMs).toDateString() !== new Date(atMs).toDateString();
 }

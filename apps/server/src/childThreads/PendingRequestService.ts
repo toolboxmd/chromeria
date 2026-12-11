@@ -334,20 +334,22 @@ const make = Effect.gen(function* () {
         code: "invalid_request",
         message: "Pass only answers for a question or decision for an approval.",
       });
+    const common = {
+      threadId: target,
+      commandId: yield* newCommandId(),
+      requestId: input.requestId,
+      ...(input.expectedRevision === undefined ? {} : { expectedRevision: input.expectedRevision }),
+    };
     const result = yield* threads
-      .dispatch({
-        type: action.type === "dismiss" ? "thread.user-input.dismiss" : "runtime-request.respond",
-        threadId: target,
-        commandId: yield* newCommandId(),
-        requestId: input.requestId,
-        ...(action.type === "respond" && context.answerer.kind === "promachos"
-          ? { answeredBy: context.answerer.answeredBy }
-          : {}),
-        ...(input.expectedRevision === undefined
-          ? {}
-          : { expectedRevision: input.expectedRevision }),
-        ...(action.type === "respond"
-          ? {
+      .dispatch(
+        action.type === "dismiss"
+          ? { type: "thread.user-input.dismiss", ...common }
+          : {
+              type: "runtime-request.respond",
+              ...common,
+              ...(context.answerer.kind === "promachos"
+                ? { answeredBy: context.answerer.answeredBy }
+                : {}),
               answers:
                 action.answers === undefined || context.item.type !== "user_input_request"
                   ? action.answers
@@ -356,11 +358,10 @@ const make = Effect.gen(function* () {
                       new Set(context.item.questions.map((question) => question.id)),
                     ),
               decision: action.decision,
-              createdBy: "agent" as const,
-              creationSource: "mcp" as const,
-            }
-          : {}),
-      })
+              createdBy: "agent",
+              creationSource: "mcp",
+            },
+      )
       .pipe(
         Effect.mapError((error) =>
           context.request.status === "pending"

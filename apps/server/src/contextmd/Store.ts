@@ -23,7 +23,7 @@ const NUMBER =
   /^(?:0o[0-7]+|[-+]?[0-9]+|0x[0-9a-fA-F]+|[-+]?\.(?:inf|Inf|INF)|\.nan|\.NaN|\.NAN|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)[eE][-+]?[0-9]+|[-+]?(?:\.[0-9]+|[0-9]+\.[0-9]*))$/u;
 type Value = string | boolean | number | null | ReadonlyArray<Value>;
 
-// @effect-diagnostics-next-line extendsNativeError:off -- Synchronous parser errors retain their positional constructor and instanceof contract.
+// oxlint-disable-next-line effecttsgo/extends-native-error -- Synchronous parser errors retain their positional constructor and instanceof contract.
 export class EntryError extends Error {
   readonly code: string;
   readonly reason: string;

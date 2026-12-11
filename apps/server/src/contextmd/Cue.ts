@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off - the Cue client times the TCP connect apart from the reply, which fetch cannot, and runs outside Effect beside the synchronous serving state.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers -- the Cue client times the TCP connect apart from the reply, which fetch cannot, and runs outside Effect beside the synchronous serving state.
 /**
  * Asks the Cue service to score a moment's window without holding a local lane: `pre_tool` starts a
  * request its `tool_result` collects; others score at once. A connect failure skips Cue machine-wide

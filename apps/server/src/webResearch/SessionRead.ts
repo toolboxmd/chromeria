@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - opaque continuation IDs and page provenance use Node crypto.
+// oxlint-disable effecttsgo/node-builtin-import -- opaque continuation IDs and page provenance use Node crypto.
 import { interactiveAuthority } from "../peer/PeerAuthorityRecord.ts";
 import { requestNamespace, requestGeneration } from "../mcp/requestIdentity.ts";
 import * as NodeCrypto from "node:crypto";

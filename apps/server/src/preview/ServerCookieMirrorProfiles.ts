@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Promise adapter for the value-free server profile catalog.
+// oxlint-disable effecttsgo/node-builtin-import -- Promise adapter for the value-free server profile catalog.
 import { CookieMirrorProfile } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as NodeFSP from "node:fs/promises";

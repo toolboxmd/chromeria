@@ -15,7 +15,7 @@ import * as Handlers from "./toolkits/orchestrator/handlers.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { OrchestratorMcpThreadReadResult } from "@t3tools/contracts";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

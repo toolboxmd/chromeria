@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Drives real Chrome for Testing against a local fixture server.
+// oxlint-disable effecttsgo/node-builtin-import -- Drives real Chrome for Testing against a local fixture server.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";

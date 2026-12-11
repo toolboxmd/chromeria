@@ -166,7 +166,7 @@ export class SiteHolds {
       };
       const entry = { tabId, site, finish };
       this.settling.add(entry);
-      // @effect-diagnostics-next-line globalTimers:off -- Browser callbacks run outside the Effect runtime.
+      // oxlint-disable-next-line effecttsgo/global-timers -- Browser callbacks run outside the Effect runtime.
       const timer = setTimeout(() => finish("hold"), this.challengeSettleMs);
       timer.unref?.();
     });
@@ -215,7 +215,7 @@ export class SiteHolds {
     const entry = { scope, threadId, site, tabId, at: ++this.sequence, since: this.now() };
     this.classifying.add(entry);
     // Waiters learn when this response stops holding them back.
-    // @effect-diagnostics-next-line globalTimers:off -- Browser callbacks run outside the Effect runtime.
+    // oxlint-disable-next-line effecttsgo/global-timers -- Browser callbacks run outside the Effect runtime.
     const lapse = setTimeout(() => this.notify(), this.fenceMs);
     lapse.unref?.();
     return {

@@ -2,7 +2,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import { readScheduledBare } from "../scheduledTasks/bareState.ts";
 import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

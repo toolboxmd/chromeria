@@ -1,6 +1,6 @@
 import * as NodeCryptoServices from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
-// @effect-diagnostics nodeBuiltinImport:off - isolated filesystem and SQLite owner tests.
+// oxlint-disable effecttsgo/node-builtin-import -- isolated filesystem and SQLite owner tests.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

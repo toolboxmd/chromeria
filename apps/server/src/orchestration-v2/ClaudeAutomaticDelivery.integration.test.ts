@@ -145,7 +145,7 @@ it.effect.each(["active", "completed-before-effect", "completed-before-effect-se
         const sdkMessages = yield* Queue.unbounded<SDKMessage>();
         const _offers = [];
         const _nativeQueue = [];
-        // @effect-diagnostics-next-line abortControllerInEffect:off - The fake SDK interrupts its batch independently of the test fiber.
+        // oxlint-disable-next-line effecttsgo/abort-controller-in-effect -- The fake SDK interrupts its batch independently of the test fiber.
         const _batchAbort = new AbortController();
         const processedMessages = new WeakMap<SDKMessage, Deferred.Deferred<void>>();
         const offerAndWait = Effect.fnUntraced(function* (message: SDKMessage) {
@@ -1353,7 +1353,7 @@ it.effect.each([
       const sdkMessages = yield* Queue.unbounded<SDKMessage>();
       const offers: SDKUserMessage[] = [];
       const nativeQueue: SDKUserMessage[] = [];
-      // @effect-diagnostics-next-line abortControllerInEffect:off - The fake SDK interrupts its batch independently of the test fiber.
+      // oxlint-disable-next-line effecttsgo/abort-controller-in-effect -- The fake SDK interrupts its batch independently of the test fiber.
       const batchAbort = new AbortController();
       const urgent =
         kind === "agent restart" ||

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Models the native worker transport without touching Keychain.
+// oxlint-disable effecttsgo/node-builtin-import -- Models the native worker transport without touching Keychain.
 import * as NodeEvents from "node:events";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
