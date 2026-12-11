@@ -2046,17 +2046,6 @@ const make = Effect.gen(function* () {
           };
         const force =
           submodules.force || (yield* nestedGitlinksOnly(checkoutPath, nestedCheckouts));
-        if (phase === "remove" && rules.worktreeKeepWhen === "tracked-changes" && !force)
-          yield* cleanupGit(
-            checkoutPath,
-            [
-              `--git-dir=${path.join(checkoutPath, ".git")}`,
-              `--work-tree=${checkoutPath}`,
-              "clean",
-              "-ffdx",
-            ],
-            "git clean",
-          );
         const finalLocalChanges =
           force || rules.worktreeKeepWhen === "any-local-files"
             ? yield* inspectLocalChanges(checkoutPath, rules, nestedCheckouts)
@@ -2532,15 +2521,108 @@ const make = Effect.gen(function* () {
           reasonKind === "merged-pr" || settings.worktreeKeepWhen === "any-local-files"
             ? settings
             : { ...settings, worktreeKeepWhen: "any-local-files" };
-        // Single fail-closed final gate executed inside withWorkspaceLease immediately before deletion
-        // for every removal (single worktree and task folder, every eligibility reason).
+        const listPopulatedSubmodules = Effect.fnUntraced(function* (cwd: string) {
+          const admin = yield* git.execute({
+            operation: "StorageCleanup.gateSubmodules.gitDir",
+            cwd,
+            args: ["rev-parse", "--absolute-git-dir"],
+            maxOutputBytes: 64 * 1024,
+          });
+          if (admin.stdoutTruncated || admin.stderrTruncated) {
+            return yield* new GitCommandError({
+              operation: "StorageCleanup.gateSubmodules.gitDir",
+              command: "git rev-parse --absolute-git-dir",
+              cwd,
+              detail: "submodule inspection exceeded the limit",
+            });
+          }
+          const adminDir = admin.stdout.replace(/\n$/, "");
+          const stored = yield* fs.exists(path.join(adminDir, "modules"));
+          const hasGitmodules = yield* fs.exists(path.join(cwd, ".gitmodules"));
+          if (!stored && !hasGitmodules) return [] as ReadonlyArray<string>;
+          const populated = yield* git.execute({
+            operation: "StorageCleanup.gateSubmodules.foreach",
+            cwd,
+            args: [
+              "submodule",
+              "foreach",
+              "--recursive",
+              "--quiet",
+              'printf "%s\\0" "$toplevel/$sm_path"',
+            ],
+            maxOutputBytes: 64 * 1024,
+          });
+          if (populated.stdoutTruncated || populated.stderrTruncated) {
+            return yield* new GitCommandError({
+              operation: "StorageCleanup.gateSubmodules.foreach",
+              command: "git submodule foreach --recursive",
+              cwd,
+              detail: "submodule inspection exceeded the limit",
+            });
+          }
+          return populated.stdout.split("\0").filter(Boolean);
+        });
+        const pushedHeadReason = Effect.fnUntraced(function* (input: {
+          readonly cwd: string;
+          readonly repositoryPath?: string | undefined;
+          readonly currentHeadSha: string;
+          readonly pr: GitManager.GitBranchPullRequest | null;
+          readonly provenShippedHeadSha?: string | null | undefined;
+        }) {
+          if (
+            input.provenShippedHeadSha !== null &&
+            input.provenShippedHeadSha !== undefined &&
+            input.currentHeadSha === input.provenShippedHeadSha
+          ) {
+            return null;
+          }
+          const remotes = yield* git.execute({
+            operation: "StorageCleanup.gateRemotes",
+            cwd: input.cwd,
+            args: ["remote"],
+          });
+          if (remotes.stdout.trim() !== "") {
+            if (
+              (input.pr?.state === "merged" || input.pr?.state === "closed") &&
+              input.pr.headSha === input.currentHeadSha
+            ) {
+              return null;
+            }
+            const pushed = yield* git.execute({
+              operation: "StorageCleanup.gateHeadPushed",
+              cwd: input.cwd,
+              args: [
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                "--contains",
+                input.currentHeadSha,
+                "refs/remotes",
+              ],
+            });
+            return pushed.stdout.trim() !== "" ? null : "has commits that are not merged or pushed";
+          }
+          const repoCwd = input.repositoryPath ?? (yield* worktreeRepository(input.cwd));
+          const merged = yield* git.execute({
+            operation: "StorageCleanup.gateHeadMergedLocal",
+            cwd: repoCwd,
+            args: ["merge-base", "--is-ancestor", input.currentHeadSha, "HEAD"],
+            allowNonZeroExit: true,
+          });
+          return merged.exitCode === 0 ? null : "has commits that are not merged or pushed";
+        });
+        // Single fail-closed final gate executed inside withWorkspaceLease immediately before
+        // every destructive operation (git clean, layout teardown, git worktree remove).
         const finalRemovalGate = Effect.fnUntraced(function* (input: {
           readonly targets: ReadonlyArray<{
             readonly worktreePath: string;
+            readonly repositoryPath?: string | undefined;
             readonly expectedBranch: string | null;
             readonly expectedHeadSha: string | null;
+            readonly provenShippedHeadSha?: string | null | undefined;
             readonly isPrimary: boolean;
-            readonly nestedCheckouts?: ReadonlySet<string>;
+            readonly checkLocalFiles?: boolean | undefined;
+            readonly nestedCheckouts?: ReadonlySet<string> | undefined;
           }>;
           readonly reasonKind: RemovalReasonKind;
           readonly effectiveRules: WorktreeCleanupRules;
@@ -2553,9 +2635,18 @@ const make = Effect.gen(function* () {
               readonly currentBranch: string | null;
               readonly currentHeadSha: string;
             }> = [];
-            // (a) Re-read local state now: symbolic HEAD and HEAD SHA for worktree and nested checkouts.
+            const inspectedSubmodules: Array<{
+              readonly submodulePath: string;
+              readonly currentBranch: string | null;
+              readonly currentHeadSha: string;
+            }> = [];
+            const seenCheckoutKeys = new Set<string>();
+            // (a) Re-read local state now: symbolic HEAD and HEAD SHA for checkouts and initialized submodules.
             for (const target of input.targets) {
               if (!(yield* fs.exists(target.worktreePath))) continue;
+              const targetKey = yield* canonical(target.worktreePath);
+              if (seenCheckoutKeys.has(targetKey)) continue;
+              seenCheckoutKeys.add(targetKey);
               const currentBranch = yield* readSymbolicBranch(target.worktreePath);
               const currentHeadSha = (yield* git.resolveCommit({
                 cwd: target.worktreePath,
@@ -2582,10 +2673,28 @@ const make = Effect.gen(function* () {
                 };
               }
               inspectedTargets.push({ target, currentBranch, currentHeadSha });
+              const populatedSubmodules = yield* listPopulatedSubmodules(target.worktreePath);
+              for (const submodulePath of populatedSubmodules) {
+                if (!(yield* fs.exists(submodulePath))) continue;
+                const subKey = yield* canonical(submodulePath);
+                if (seenCheckoutKeys.has(subKey)) continue;
+                seenCheckoutKeys.add(subKey);
+                const subBranch = yield* readSymbolicBranch(submodulePath);
+                const subHeadSha = (yield* git.resolveCommit({
+                  cwd: submodulePath,
+                  revision: "HEAD",
+                })).commitSha;
+                inspectedSubmodules.push({
+                  submodulePath,
+                  currentBranch: subBranch,
+                  currentHeadSha: subHeadSha,
+                });
+              }
             }
             // (b) Local files scan with any-local-files for closed-PR and age/settled/deleted rules.
             if (input.skipLocalFilesScan !== true) {
               for (const { target } of inspectedTargets) {
+                if (target.checkLocalFiles === false) continue;
                 const localChanges = yield* inspectLocalChanges(
                   target.worktreePath,
                   input.effectiveRules,
@@ -2618,7 +2727,7 @@ const make = Effect.gen(function* () {
                 }
               }
             }
-            // (c) Open-PR check for the worktree's branch and each nested checkout's branch across upstream and fork.
+            // (c) Multi-remote open-PR check + pushed-HEAD proof for every checkout and initialized submodule.
             let primaryPr: GitManager.GitBranchPullRequest | null = null;
             let primaryEntry: (typeof inspectedTargets)[number] | undefined;
             for (const item of inspectedTargets) {
@@ -2628,25 +2737,61 @@ const make = Effect.gen(function* () {
                 (item.target.isPrimary && input.detachedPrimary
                   ? null
                   : item.target.expectedBranch);
-              if (branchToCheck === null) continue;
-              const pr = yield* gitManager.branchPullRequest(
-                { cwd: item.target.worktreePath, branch: branchToCheck },
+              let pr: GitManager.GitBranchPullRequest | null = null;
+              if (branchToCheck !== null) {
+                pr = yield* gitManager.branchPullRequest(
+                  { cwd: item.target.worktreePath, branch: branchToCheck },
+                  {
+                    refresh: true,
+                    retryFailure: trigger === "manual",
+                    includeHeadRepository: true,
+                    includeAllHeadRepositoryStates: true,
+                    headSha: item.currentHeadSha,
+                  },
+                );
+                if (pr?.state === "open") {
+                  return {
+                    keep: "pull request is still open",
+                    unsaved: null,
+                    targetPath: item.target.worktreePath,
+                  };
+                }
+              }
+              if (item.target.isPrimary) primaryPr = pr;
+              const unpushed = yield* pushedHeadReason({
+                cwd: item.target.worktreePath,
+                repositoryPath: item.target.repositoryPath,
+                currentHeadSha: item.currentHeadSha,
+                pr,
+                provenShippedHeadSha: item.target.provenShippedHeadSha,
+              });
+              if (unpushed !== null) {
+                return {
+                  keep: unpushed,
+                  unsaved: null,
+                  targetPath: item.target.worktreePath,
+                };
+              }
+            }
+            for (const sub of inspectedSubmodules) {
+              if (sub.currentBranch === null) continue;
+              const subPr = yield* gitManager.branchPullRequest(
+                { cwd: sub.submodulePath, branch: sub.currentBranch },
                 {
                   refresh: true,
                   retryFailure: trigger === "manual",
                   includeHeadRepository: true,
                   includeAllHeadRepositoryStates: true,
-                  headSha: item.currentHeadSha,
+                  headSha: sub.currentHeadSha,
                 },
               );
-              if (pr?.state === "open") {
+              if (subPr?.state === "open") {
                 return {
                   keep: "pull request is still open",
                   unsaved: null,
-                  targetPath: item.target.worktreePath,
+                  targetPath: sub.submodulePath,
                 };
               }
-              if (item.target.isPrimary) primaryPr = pr;
             }
             // (d) For closed-PR reason: PR still closed with headSha matching current HEAD from (a).
             if (input.reasonKind === "closed-pr") {
@@ -2695,6 +2840,20 @@ const make = Effect.gen(function* () {
                 };
               }
             }
+            for (const sub of inspectedSubmodules) {
+              const postBranch = yield* readSymbolicBranch(sub.submodulePath);
+              const postHeadSha = (yield* git.resolveCommit({
+                cwd: sub.submodulePath,
+                revision: "HEAD",
+              })).commitSha;
+              if (postHeadSha !== sub.currentHeadSha || postBranch !== sub.currentBranch) {
+                return {
+                  keep: "commit changed since check",
+                  unsaved: null,
+                  targetPath: sub.submodulePath,
+                };
+              }
+            }
             return { keep: null as string | null, unsaved: null, targetPath: worktreePath };
           }).pipe(
             Effect.catch((error) =>
@@ -2714,6 +2873,7 @@ const make = Effect.gen(function* () {
           projectHead: string | null,
           mergedHead?: string,
           reasonKind: RemovalReasonKind = "other",
+          provenShippedHeadSha: string | null = null,
         ) {
           const effectiveRules = effectiveRulesFor(reasonKind);
           const blockedTaskFolder = yield* blockedSinceCheck();
@@ -2734,24 +2894,53 @@ const make = Effect.gen(function* () {
                   readonly statusDigest: string;
                 }
               >();
-              let taskFolderGateChecked = false;
-              let taskFolderGateKeep: string | null = null;
-              const taskFolderTargets = taskFolder.repositories.map((repo) => ({
-                worktreePath: repo.worktreePath,
-                expectedBranch: repo.worktreePath === taskFolder.projectPath ? thread.branch : null,
-                expectedHeadSha: repo.worktreePath === taskFolder.projectPath ? projectHead : null,
-                isPrimary: repo.worktreePath === taskFolder.projectPath,
-                nestedCheckouts: new Set(
-                  taskFolder.repositories
-                    .filter((nested) => inside(repo.worktreePath, nested.worktreePath))
+              const projectCheckoutEntry =
+                taskFolder.projectIsWorktree &&
+                !taskFolder.repositories.some(
+                  (repo) => repo.worktreePath === taskFolder.projectPath,
+                )
+                  ? {
+                      worktreePath: taskFolder.projectPath,
+                      repositoryPath: taskFolder.projectRoot,
+                    }
+                  : null;
+              const taskFolderCheckouts: ReadonlyArray<{
+                readonly worktreePath: string;
+                readonly repositoryPath: string;
+              }> = [
+                ...taskFolder.repositories,
+                ...(projectCheckoutEntry !== null ? [projectCheckoutEntry] : []),
+              ];
+              const primaryCheckoutEntry = taskFolder.projectIsWorktree
+                ? (taskFolderCheckouts.find(
+                    (checkout) => checkout.worktreePath === taskFolder.projectPath,
+                  ) ?? null)
+                : null;
+              const nestedCheckoutsFor = (checkoutPath: string) =>
+                new Set(
+                  taskFolderCheckouts
+                    .filter((nested) => inside(checkoutPath, nested.worktreePath))
                     .map((nested) =>
-                      path
-                        .relative(repo.worktreePath, nested.worktreePath)
-                        .split(path.sep)
-                        .join("/"),
+                      path.relative(checkoutPath, nested.worktreePath).split(path.sep).join("/"),
                     ),
-                ),
-              }));
+                );
+              const targetForCheckout = (
+                checkout: { readonly worktreePath: string; readonly repositoryPath: string },
+                checkLocalFiles: boolean,
+              ) => {
+                const isPrimary =
+                  taskFolder.projectIsWorktree && checkout.worktreePath === taskFolder.projectPath;
+                return {
+                  worktreePath: checkout.worktreePath,
+                  repositoryPath: checkout.repositoryPath,
+                  expectedBranch: isPrimary ? thread.branch : null,
+                  expectedHeadSha: isPrimary ? projectHead : null,
+                  provenShippedHeadSha: isPrimary ? provenShippedHeadSha : null,
+                  isPrimary,
+                  checkLocalFiles,
+                  nestedCheckouts: nestedCheckoutsFor(checkout.worktreePath),
+                };
+              };
               // Each checkout passes the checks a single worktree does, or it stays.
               const result = yield* taskFolders.remove({
                 root: taskFolder.root,
@@ -2759,16 +2948,7 @@ const make = Effect.gen(function* () {
                 forget: deleted,
                 projectCommands: TaskFolders.projectCommandsForLink(thread.linkOrigin),
                 inspect: (checkout, phase) => {
-                  const nestedCheckouts = new Set(
-                    taskFolder.repositories
-                      .filter((nested) => inside(checkout.worktreePath, nested.worktreePath))
-                      .map((nested) =>
-                        path
-                          .relative(checkout.worktreePath, nested.worktreePath)
-                          .split(path.sep)
-                          .join("/"),
-                      ),
-                  );
+                  const nestedCheckouts = nestedCheckoutsFor(checkout.worktreePath);
                   return worktreeAdminDir(checkout.worktreePath).pipe(
                     Effect.map((adminDir) => adminDirs.set(checkout.worktreePath, adminDir)),
                     Effect.ignore,
@@ -2788,23 +2968,57 @@ const make = Effect.gen(function* () {
                     ),
                     Effect.flatMap((inspected) =>
                       Effect.gen(function* () {
-                        if (phase === "remove" && inspected.keep === null) {
-                          if (!taskFolderGateChecked) {
-                            taskFolderGateChecked = true;
-                            const gate = yield* finalRemovalGate({
-                              targets: taskFolderTargets,
-                              reasonKind,
-                              effectiveRules,
-                              detachedPrimary: mergedHead !== undefined,
-                              skipLocalFilesScan: true,
-                            });
-                            taskFolderGateKeep = gate.keep;
+                        if (inspected.keep === null) {
+                          // Never cache across checkouts or phases: evaluate immediately before
+                          // teardown (all checkouts) or before this checkout's git clean/remove.
+                          const gateTargets =
+                            phase === "teardown"
+                              ? taskFolderCheckouts.map((entry) =>
+                                  targetForCheckout(
+                                    entry,
+                                    entry.worktreePath !== checkout.worktreePath,
+                                  ),
+                                )
+                              : [
+                                  targetForCheckout(checkout, false),
+                                  ...(primaryCheckoutEntry !== null &&
+                                  primaryCheckoutEntry.worktreePath !== checkout.worktreePath
+                                    ? [targetForCheckout(primaryCheckoutEntry, false)]
+                                    : []),
+                                ];
+                          const gate = yield* finalRemovalGate({
+                            targets: gateTargets,
+                            reasonKind,
+                            effectiveRules,
+                            detachedPrimary: mergedHead !== undefined,
+                          });
+                          if (gate.keep !== null) {
                             if (gate.unsaved !== null) {
                               unsavedByCheckout.set(gate.targetPath, gate.unsaved);
                             }
+                            return { ...inspected, keep: gate.keep };
                           }
-                          if (taskFolderGateKeep !== null) {
-                            return { ...inspected, keep: taskFolderGateKeep };
+                          if (
+                            phase === "remove" &&
+                            effectiveRules.worktreeKeepWhen === "tracked-changes" &&
+                            !inspected.force
+                          ) {
+                            const cleanResult = yield* cleanupGit(
+                              checkout.worktreePath,
+                              [
+                                `--git-dir=${path.join(checkout.worktreePath, ".git")}`,
+                                `--work-tree=${checkout.worktreePath}`,
+                                "clean",
+                                "-ffdx",
+                              ],
+                              "git clean",
+                            ).pipe(
+                              Effect.as(null as string | null),
+                              Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
+                            );
+                            if (cleanResult !== null) {
+                              return { ...inspected, keep: cleanResult };
+                            }
                           }
                         }
                         return {
@@ -3074,6 +3288,7 @@ const make = Effect.gen(function* () {
             : continueUnsavedWakeIfActive.pipe(Effect.andThen(Effect.sync(() => keep(reason))));
         const head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
         let reasonKind: RemovalReasonKind = "other";
+        let provenShippedHeadSha: string | null = null;
         if (!eligible && (unchangedApplies || settings.worktreeOnMerge)) {
           const repositoryCwd = path.resolve(project.workspaceRoot);
           const remotes = yield* git.execute({
@@ -3180,11 +3395,13 @@ const make = Effect.gen(function* () {
                 ),
               ));
           eligible = !detached && integrated && unchangedApplies;
-          if (eligible)
+          if (eligible) {
+            provenShippedHeadSha = head.commitSha;
             removalReason =
               remote === null
                 ? "no commits beyond the project branch"
                 : "no commits beyond the default branch";
+          }
           // A subagent's isolated branch ships through its parent's pull request or a direct
           // merge, never a pull request of its own, so a finished one counts once on the default.
           const subagentFinished =
@@ -3193,6 +3410,7 @@ const make = Effect.gen(function* () {
             settledThread !== undefined;
           if (!eligible && !detached && integrated && remote !== null && subagentFinished) {
             eligible = true;
+            provenShippedHeadSha = head.commitSha;
             removalReason = "work is on the default branch";
           }
           if (detached && remote !== null) {
@@ -3211,6 +3429,7 @@ const make = Effect.gen(function* () {
             });
             if (eligible) {
               reasonKind = "merged-pr";
+              provenShippedHeadSha = head.commitSha;
               removalReason = "pull request was merged";
             }
           } else if (
@@ -3260,6 +3479,7 @@ const make = Effect.gen(function* () {
             eligible = mergedPr || closedPr;
             if (mergedPr) {
               reasonKind = "merged-pr";
+              provenShippedHeadSha = head.commitSha;
               removalReason = "pull request was merged";
             } else if (closedPr) {
               reasonKind = "closed-pr";
@@ -3296,7 +3516,10 @@ const make = Effect.gen(function* () {
                 allowNonZeroExit: true,
               });
               eligible = shipped.exitCode === 0;
-              if (eligible) removalReason = "parent's pull request was merged";
+              if (eligible) {
+                provenShippedHeadSha = head.commitSha;
+                removalReason = "parent's pull request was merged";
+              }
             }
           }
           if (!eligible && remote === null)
@@ -3310,7 +3533,13 @@ const make = Effect.gen(function* () {
         const removalSettings = effectiveRulesFor(reasonKind);
         const mergedHead = detached ? head.commitSha : undefined;
         if (taskFolder !== null)
-          return yield* removeTaskFolder(taskFolder, head.commitSha, mergedHead, reasonKind);
+          return yield* removeTaskFolder(
+            taskFolder,
+            head.commitSha,
+            mergedHead,
+            reasonKind,
+            provenShippedHeadSha,
+          );
         // A full status walks the whole checkout, so only a removable worktree pays for it.
         const changes = yield* inspectLocalChanges(worktreePath, removalSettings);
         if (changes !== null) {
@@ -3347,8 +3576,10 @@ const make = Effect.gen(function* () {
               targets: [
                 {
                   worktreePath,
+                  repositoryPath: path.resolve(project.workspaceRoot),
                   expectedBranch: thread.branch,
                   expectedHeadSha: head.commitSha,
+                  provenShippedHeadSha,
                   isPrimary: true,
                 },
               ],

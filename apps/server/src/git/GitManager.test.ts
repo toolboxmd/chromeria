@@ -2395,6 +2395,370 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
   );
 
   it.effect(
+    "includeAllHeadRepositoryStates fails closed on unresolvable remotes, queries every remote owner:branch, selects by headSha across all candidates, and probes fork remote without upstream even when latest is non-null",
+    () =>
+      Effect.gen(function* () {
+        // 7a. Unresolvable remote must fail closed rather than silently skip.
+        const brokenRepoDir = yield* makeTempDir("t3code-git-manager-r4-broken-");
+        yield* initRepo(brokenRepoDir);
+        const brokenOriginDir = yield* createBareRemote();
+        yield* runGit(brokenRepoDir, ["remote", "add", "origin", brokenOriginDir]);
+        yield* runGit(brokenRepoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(brokenRepoDir, ["checkout", "-b", "feature/broken-remote"]);
+        yield* runGit(brokenRepoDir, ["push", "-u", "origin", "feature/broken-remote"]);
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          brokenRepoDir,
+          "origin",
+          "git@github.com:alice/repo.git",
+          brokenOriginDir,
+        );
+        yield* runGit(brokenRepoDir, ["remote", "add", "broken", "not-a-valid-remote-url"]);
+        const brokenProvider = createFakeSourceControlProvider({
+          prListByRepository: { "alice/repo": [] },
+        });
+        const { manager: brokenManager } = yield* makeManager({
+          sourceControlProvider: {
+            ...brokenProvider.service,
+            createsChangeRequestsIn: ({ repository }) =>
+              Effect.succeed(repository === "alice/repo"),
+          },
+        });
+        const brokenResult = yield* Effect.exit(
+          brokenManager.branchPullRequest(
+            { cwd: brokenRepoDir, branch: "feature/broken-remote" },
+            { refresh: true, includeHeadRepository: true, includeAllHeadRepositoryStates: true },
+          ),
+        );
+        expect(brokenResult._tag).toBe("Failure");
+
+        // 7b. Same branch/SHA published to two owners (alice & bob): must query BOTH owners with owner:branch.
+        const twoOwnersDir = yield* makeTempDir("t3code-git-manager-r4-two-owners-");
+        yield* initRepo(twoOwnersDir);
+        const aliceDir = yield* createBareRemote();
+        const bobDir = yield* createBareRemote();
+        const orgDir = yield* createBareRemote();
+        yield* runGit(twoOwnersDir, ["remote", "add", "origin", aliceDir]);
+        yield* runGit(twoOwnersDir, ["remote", "add", "bob", bobDir]);
+        yield* runGit(twoOwnersDir, ["remote", "add", "upstream", orgDir]);
+        yield* runGit(twoOwnersDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(twoOwnersDir, ["push", "upstream", "main"]);
+        yield* runGit(twoOwnersDir, ["checkout", "-b", "feature/two-owners"]);
+        NodeFS.writeFileSync(NodePath.join(twoOwnersDir, "shared.txt"), "shared commit\n");
+        yield* runGit(twoOwnersDir, ["add", "shared.txt"]);
+        yield* runGit(twoOwnersDir, ["commit", "-m", "shared commit"]);
+        const sharedSha = (yield* runGit(twoOwnersDir, ["rev-parse", "HEAD"])).stdout.trim();
+        yield* runGit(twoOwnersDir, ["push", "-u", "origin", "feature/two-owners"]);
+        yield* runGit(twoOwnersDir, ["push", "bob", "feature/two-owners"]);
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          twoOwnersDir,
+          "origin",
+          "git@github.com:alice/repo.git",
+          aliceDir,
+        );
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          twoOwnersDir,
+          "bob",
+          "git@github.com:bob/repo.git",
+          bobDir,
+        );
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          twoOwnersDir,
+          "upstream",
+          "git@github.com:org/repo.git",
+          orgDir,
+        );
+
+        const twoOwnersCalls: Array<{
+          repository: string | undefined;
+          headSelector: string;
+          state: string;
+        }> = [];
+        const twoOwnersPrsByRepoAndSelector: Record<
+          string,
+          Array<{
+            number: number;
+            title: string;
+            url: string;
+            baseRefName: string;
+            headRefName: string;
+            headSha: string;
+            state: "open" | "closed" | "merged";
+            isCrossRepository: boolean;
+            headRepositoryNameWithOwner: string;
+            headRepositoryOwnerLogin: string;
+            updatedAt: string;
+          }>
+        > = {
+          "org/repo|alice:feature/two-owners": [
+            {
+              number: 10,
+              title: "Alice closed PR",
+              url: "https://github.com/org/repo/pull/10",
+              baseRefName: "main",
+              headRefName: "feature/two-owners",
+              headSha: sharedSha,
+              state: "closed",
+              isCrossRepository: true,
+              headRepositoryNameWithOwner: "alice/repo",
+              headRepositoryOwnerLogin: "alice",
+              updatedAt: "2026-12-01T00:00:00Z",
+            },
+          ],
+          "org/repo|bob:feature/two-owners": [
+            {
+              number: 20,
+              title: "Bob open PR",
+              url: "https://github.com/org/repo/pull/20",
+              baseRefName: "main",
+              headRefName: "feature/two-owners",
+              headSha: sharedSha,
+              state: "open",
+              isCrossRepository: true,
+              headRepositoryNameWithOwner: "bob/repo",
+              headRepositoryOwnerLogin: "bob",
+              updatedAt: "2026-12-02T00:00:00Z",
+            },
+          ],
+        };
+        const twoOwnersBase = createFakeSourceControlProvider();
+        const { manager: twoOwnersManager } = yield* makeManager({
+          sourceControlProvider: {
+            ...twoOwnersBase.service,
+            createsChangeRequestsIn: ({ repository }) => Effect.succeed(repository === "org/repo"),
+            listChangeRequests: (input) =>
+              Effect.sync(() => {
+                twoOwnersCalls.push({
+                  repository: input.repository,
+                  headSelector: input.headSelector,
+                  state: input.state,
+                });
+                const repoKey = input.repository ?? "org/repo";
+                const matching =
+                  twoOwnersPrsByRepoAndSelector[`${repoKey}|${input.headSelector}`] ?? [];
+                return matching
+                  .filter((pr) => input.state === "all" || pr.state === input.state)
+                  .map((pr) => ({
+                    ...pr,
+                    provider: twoOwnersBase.service.kind,
+                    closedAt: pr.state === "closed" ? pr.updatedAt : null,
+                    mergedAt: pr.state === "merged" ? pr.updatedAt : null,
+                    updatedAt: Option.some(DateTime.makeUnsafe(pr.updatedAt)),
+                  }));
+              }),
+          },
+        });
+        const bobOpenPr = yield* twoOwnersManager.branchPullRequest(
+          { cwd: twoOwnersDir, branch: "feature/two-owners" },
+          {
+            refresh: true,
+            includeHeadRepository: true,
+            includeAllHeadRepositoryStates: true,
+            headSha: sharedSha,
+          },
+        );
+        expect(bobOpenPr).toMatchObject({ number: 20, state: "open" });
+        expect(
+          twoOwnersCalls.some(
+            (call) =>
+              call.repository === "org/repo" &&
+              call.headSelector === "bob:feature/two-owners" &&
+              call.state === "open",
+          ),
+        ).toBe(true);
+
+        // 8. Older merged PR with a LATER updatedAt must NOT hide a closed PR whose headSha === HEAD.
+        const updatedOrderDir = yield* makeTempDir("t3code-git-manager-r4-updated-order-");
+        yield* initRepo(updatedOrderDir);
+        const updatedOrderRemote = yield* createBareRemote();
+        yield* runGit(updatedOrderDir, ["remote", "add", "origin", updatedOrderRemote]);
+        yield* runGit(updatedOrderDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(updatedOrderDir, ["checkout", "-b", "feature/reused-updated"]);
+        NodeFS.writeFileSync(NodePath.join(updatedOrderDir, "work.txt"), "second try\n");
+        yield* runGit(updatedOrderDir, ["add", "work.txt"]);
+        yield* runGit(updatedOrderDir, ["commit", "-m", "second try"]);
+        const currentSha = (yield* runGit(updatedOrderDir, ["rev-parse", "HEAD"])).stdout.trim();
+        yield* runGit(updatedOrderDir, ["push", "-u", "origin", "feature/reused-updated"]);
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          updatedOrderDir,
+          "origin",
+          "git@github.com:org/repo.git",
+          updatedOrderRemote,
+        );
+        const updatedOrderPrs = [
+          {
+            number: 10,
+            title: "Older merged PR commented on later",
+            url: "https://github.com/org/repo/pull/10",
+            baseRefName: "main",
+            headRefName: "feature/reused-updated",
+            headSha: "1".repeat(40),
+            state: "merged" as const,
+            updatedAt: "2026-12-10T12:00:00Z",
+            isCrossRepository: false,
+            headRepositoryNameWithOwner: "org/repo",
+            headRepositoryOwnerLogin: "org",
+          },
+          {
+            number: 11,
+            title: "Closed PR matching current HEAD with earlier updatedAt",
+            url: "https://github.com/org/repo/pull/11",
+            baseRefName: "main",
+            headRefName: "feature/reused-updated",
+            headSha: currentSha,
+            state: "closed" as const,
+            updatedAt: "2026-12-05T12:00:00Z",
+            isCrossRepository: false,
+            headRepositoryNameWithOwner: "org/repo",
+            headRepositoryOwnerLogin: "org",
+          },
+        ];
+        const updatedOrderProvider = createFakeSourceControlProvider({
+          prListByHeadSelector: {
+            "feature/reused-updated": updatedOrderPrs,
+          },
+          prListByRepository: {
+            "org/repo": [],
+          },
+        });
+        const { manager: updatedOrderManager } = yield* makeManager({
+          sourceControlProvider: {
+            ...updatedOrderProvider.service,
+            createsChangeRequestsIn: ({ repository }) => Effect.succeed(repository === "org/repo"),
+          },
+        });
+        // Non-cleanup caller keeps latest-by-updatedAt merged semantics.
+        const nonCleanupPr = yield* updatedOrderManager.branchPullRequest(
+          { cwd: updatedOrderDir, branch: "feature/reused-updated" },
+          { refresh: true, includeHeadRepository: true },
+        );
+        expect(nonCleanupPr).toMatchObject({ number: 10, state: "merged" });
+        // Cleanup caller selects PR #11 matching current HEAD SHA.
+        const cleanupMatchedPr = yield* updatedOrderManager.branchPullRequest(
+          { cwd: updatedOrderDir, branch: "feature/reused-updated" },
+          {
+            refresh: true,
+            includeHeadRepository: true,
+            includeAllHeadRepositoryStates: true,
+            headSha: currentSha,
+          },
+        );
+        expect(cleanupMatchedPr).toMatchObject({
+          number: 11,
+          state: "closed",
+          headSha: currentSha,
+        });
+
+        // 9. No upstream configured + non-null closed latest on origin must still detect fork remote open PR.
+        const noUpDir = yield* makeTempDir("t3code-git-manager-r4-no-upstream-");
+        yield* initRepo(noUpDir);
+        const noUpOrigin = yield* createBareRemote();
+        const noUpFork = yield* createBareRemote();
+        yield* runGit(noUpDir, ["remote", "add", "origin", noUpOrigin]);
+        yield* runGit(noUpDir, ["remote", "add", "fork", noUpFork]);
+        yield* runGit(noUpDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(noUpDir, ["checkout", "--no-track", "-b", "feature/no-up-fork", "main"]);
+        NodeFS.writeFileSync(NodePath.join(noUpDir, "fork.txt"), "fork commit\n");
+        yield* runGit(noUpDir, ["add", "fork.txt"]);
+        yield* runGit(noUpDir, ["commit", "-m", "fork commit"]);
+        const noUpSha = (yield* runGit(noUpDir, ["rev-parse", "HEAD"])).stdout.trim();
+        yield* runGit(noUpDir, ["push", "fork", "HEAD:refs/heads/feature/no-up-fork"]);
+        yield* runGit(noUpDir, ["update-ref", "-d", "refs/remotes/fork/feature/no-up-fork"]).pipe(
+          Effect.ignore,
+        );
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          noUpDir,
+          "origin",
+          "git@github.com:org/repo.git",
+          noUpOrigin,
+        );
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          noUpDir,
+          "fork",
+          "git@github.com:alice/repo.git",
+          noUpFork,
+        );
+        const noUpBase = createFakeSourceControlProvider();
+        const { manager: noUpManager } = yield* makeManager({
+          sourceControlProvider: {
+            ...noUpBase.service,
+            createsChangeRequestsIn: ({ repository }) => Effect.succeed(repository === "org/repo"),
+            listChangeRequests: (input) =>
+              Effect.sync(() => {
+                const repoKey = input.repository ?? "org/repo";
+                // Default query (origin) returns old closed PR #30 so cached.latest !== null.
+                if (
+                  input.repository === undefined &&
+                  input.headSelector === "feature/no-up-fork" &&
+                  input.state === "all"
+                ) {
+                  return [
+                    {
+                      number: 30,
+                      title: "Old closed origin PR",
+                      url: "https://github.com/org/repo/pull/30",
+                      baseRefName: "main",
+                      headRefName: "feature/no-up-fork",
+                      headSha: "2".repeat(40),
+                      state: "closed" as const,
+                      provider: noUpBase.service.kind,
+                      isCrossRepository: false,
+                      headRepositoryNameWithOwner: "org/repo",
+                      headRepositoryOwnerLogin: "org",
+                      closedAt: "2026-11-01T00:00:00Z",
+                      mergedAt: null,
+                      updatedAt: Option.some(DateTime.makeUnsafe("2026-11-01T00:00:00Z")),
+                    },
+                  ];
+                }
+                // Fork has open PR #31 under alice:feature/no-up-fork.
+                if (
+                  repoKey === "alice/repo" &&
+                  input.headSelector === "alice:feature/no-up-fork" &&
+                  input.state === "open"
+                ) {
+                  return [
+                    {
+                      number: 31,
+                      title: "Open fork PR without upstream",
+                      url: "https://github.com/alice/repo/pull/31",
+                      baseRefName: "main",
+                      headRefName: "feature/no-up-fork",
+                      headSha: noUpSha,
+                      state: "open" as const,
+                      provider: noUpBase.service.kind,
+                      isCrossRepository: false,
+                      headRepositoryNameWithOwner: "alice/repo",
+                      headRepositoryOwnerLogin: "alice",
+                      closedAt: null,
+                      mergedAt: null,
+                      updatedAt: Option.some(DateTime.makeUnsafe("2026-12-10T00:00:00Z")),
+                    },
+                  ];
+                }
+                return [];
+              }),
+          },
+        });
+        // Add an origin tracking ref for another commit so isUnpublishedBranch is false and cached.latest returns #30.
+        yield* runGit(noUpDir, ["update-ref", "refs/remotes/origin/feature/no-up-fork", "main"]);
+        const foundForkOpen = yield* noUpManager.branchPullRequest(
+          { cwd: noUpDir, branch: "feature/no-up-fork" },
+          {
+            refresh: true,
+            includeHeadRepository: true,
+            includeAllHeadRepositoryStates: true,
+            headSha: noUpSha,
+          },
+        );
+        expect(foundForkOpen).toMatchObject({
+          number: 31,
+          state: "open",
+          repositoryKey: "github.com/alice/repo",
+        });
+      }),
+  );
+
+  it.effect(
     "status does not inherit a release PR from a worktree's non-default base upstream",
     () =>
       Effect.gen(function* () {
