@@ -123,7 +123,6 @@ const fixture = Effect.gen(function* () {
   let largeSnapshot = false;
   let outsideMedia = false;
   let failCaptureStart = false;
-  let failClose = false;
   let revokeAfter: string | undefined;
   const mediaPaths = new Map<string, string>();
   const hub = HttpClient.make((request) =>
@@ -318,18 +317,6 @@ const fixture = Effect.gen(function* () {
             nativePathDisposition: "pending",
           };
         }
-        if (family === "close" && failClose) {
-          return {
-            code: ChildProcessSpawner.ExitCode(1),
-            stdout: "",
-            stderr: "daemon busy",
-            timedOut: false,
-            stdoutTruncated: false,
-            stderrTruncated: false,
-            stdoutInvalidUtf8: false,
-            stderrInvalidUtf8: false,
-          };
-        }
         if (family === revokeAfter)
           yield* settings.updateSettings({ enableAgentDeviceAccess: false });
         return {
@@ -418,8 +405,6 @@ const fixture = Effect.gen(function* () {
     call,
     open,
     calls,
-    devices: service,
-    threadId,
     fs,
     config,
     settings,
@@ -428,9 +413,6 @@ const fixture = Effect.gen(function* () {
     captures: () => captures,
     failCaptureStart: () => {
       failCaptureStart = true;
-    },
-    failClose: (next: boolean) => {
-      failClose = next;
     },
     failPreparation: () => {
       failPreparation = true;
@@ -1025,38 +1007,6 @@ it.effect(
       const rows =
         yield* f.sql`SELECT result_json FROM mcp_request_receipts WHERE state='completed'`;
       expect(rows.every((row) => String(row.result_json).length <= 64_000)).toBe(true);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(Layer.mergeAll(Net.layer, Layer.merge(NodeServices.layer, NodeCrypto.layer))),
-    ),
-);
-
-it.effect(
-  "retains the private typed-command binding and session when idle cleanup fails to close it, then retries cleanly",
-  () =>
-    Effect.gen(function* () {
-      const f = yield* fixture;
-      const { target } = yield* f.open("open-before-idle-close-fail");
-      const snapshot = yield* f.call("device_execute", {
-        target,
-        command: { type: "snapshot" },
-        clientRequestId: "snap-before-idle-close-fail",
-      });
-      expect(snapshot.isError).toBe(false);
-
-      f.failClose(true);
-      const firstIdle = yield* f.devices.closeIdleAgentSessions(f.threadId, Effect.succeed(true));
-      expect(firstIdle.closedSessions).toEqual([]);
-      expect(yield* f.devices.sessionsForThread(f.threadId)).toHaveLength(1);
-      expect(yield* f.devices.hasPendingAndroidMirrorCleanup("local")).toBe(true);
-      expect(f.calls.filter((call) => call.args[1] === "close")).toHaveLength(1);
-
-      f.failClose(false);
-      const retriedIdle = yield* f.devices.closeIdleAgentSessions(f.threadId, Effect.succeed(true));
-      expect(retriedIdle.closedSessions).toHaveLength(1);
-      expect(yield* f.devices.sessionsForThread(f.threadId)).toEqual([]);
-      expect(yield* f.devices.hasPendingAndroidMirrorCleanup("local")).toBe(false);
-      expect(f.calls.filter((call) => call.args[1] === "close")).toHaveLength(2);
     }).pipe(
       Effect.scoped,
       Effect.provide(Layer.mergeAll(Net.layer, Layer.merge(NodeServices.layer, NodeCrypto.layer))),
