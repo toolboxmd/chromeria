@@ -3,63 +3,89 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
-const EXCLUSIVE = Number.MAX_SAFE_INTEGER;
+const ALL_PERMITS = Number.MAX_SAFE_INTEGER;
+const makeLease = () => ({
+  turnstile: Semaphore.makeUnsafe(1),
+  room: Semaphore.makeUnsafe(ALL_PERMITS),
+  prepare: Semaphore.makeUnsafe(1),
+  users: 0,
+});
+const leases = new Map<string, ReturnType<typeof makeLease>>();
 
-const makeKeyedLease = () => {
-  const leases = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>();
-  return <A, E, R>(
-    cwd: string,
-    permits: number,
-    effect: Effect.Effect<A, E, R>,
-  ): Effect.Effect<A, E, R> =>
+const withWorkspacePermits = <A, E, R>(
+  cwd: string,
+  permits: number,
+  use: (prepare: Semaphore.Semaphore) => Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.suspend(() => {
+    const lease = leases.get(cwd) ?? makeLease();
+    leases.set(cwd, lease);
+    lease.users++;
+    return Effect.scopedWith((scope) =>
+      lease.turnstile
+        .withPermit(Scope.provide(scope)(lease.room.takeScoped(permits)))
+        .pipe(Effect.andThen(() => use(lease.prepare))),
+    ).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          lease.users--;
+          if (lease.users === 0) leases.delete(cwd);
+        }),
+      ),
+    );
+  });
+
+/** Exclusive over the folder: for work that removes, recreates or rewrites it. */
+export const withWorkspaceLease = <A, E, R>(cwd: string, effect: Effect.Effect<A, E, R>) =>
+  withWorkspacePermits(cwd, ALL_PERMITS, () => effect);
+
+/** Waits out exclusive holders of the folder; shared holders never wait on each other. */
+const withSharedWorkspaceLease = <A, E, R>(cwd: string, effect: Effect.Effect<A, E, R>) =>
+  withWorkspacePermits(cwd, 1, () => effect);
+
+const makeKeyedMutex = () => {
+  const mutexes = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>();
+  return <A, E, R>(cwd: string, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
     Effect.suspend(() => {
-      const lease = leases.get(cwd) ?? { semaphore: Semaphore.makeUnsafe(EXCLUSIVE), users: 0 };
-      leases.set(cwd, lease);
-      lease.users++;
-      return lease.semaphore
-        .withPermits(permits)(effect)
-        .pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              lease.users--;
-              if (lease.users === 0) leases.delete(cwd);
-            }),
-          ),
-        );
+      const mutex = mutexes.get(cwd) ?? { semaphore: Semaphore.makeUnsafe(1), users: 0 };
+      mutexes.set(cwd, mutex);
+      mutex.users++;
+      return mutex.semaphore.withPermit(effect).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            mutex.users--;
+            if (mutex.users === 0) mutexes.delete(cwd);
+          }),
+        ),
+      );
     });
 };
 
-const workspaceLease = makeKeyedLease();
-const checkoutLease = makeKeyedLease();
-const terminalLease = makeKeyedLease();
-
-/** Exclusive over the folder: for work that removes, recreates or rewrites it. */
-export const withWorkspaceLease = <A, E, R>(
-  cwd: string,
-  effect: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> => workspaceLease(cwd, EXCLUSIVE, effect);
-
-/** Waits out exclusive holders of the folder; shared holders never wait on each other. */
-const withSharedWorkspaceLease = <A, E, R>(
-  cwd: string,
-  effect: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> => workspaceLease(cwd, 1, effect);
+const checkoutMutex = makeKeyedMutex();
+const terminalMutex = makeKeyedMutex();
 
 // Git mutations exclude each other, but hold the folder shared so a long commit
 // or push does not keep terminals from opening there.
 export const withGitCheckoutLease = <A, E, R>(
   cwd: string,
   effect: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> => checkoutLease(cwd, EXCLUSIVE, withSharedWorkspaceLease(cwd, effect));
+): Effect.Effect<A, E, R> => checkoutMutex(cwd, withSharedWorkspaceLease(cwd, effect));
 
 // Terminal startup can recreate a removed worktree, so opens on one path exclude
 // each other; they hold the folder shared so they do not wait for Git work.
 export const withTerminalLease = <A, E, R>(
   cwd: string,
   effect: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> => terminalLease(cwd, EXCLUSIVE, withSharedWorkspaceLease(cwd, effect));
+): Effect.Effect<A, E, R> => terminalMutex(cwd, withSharedWorkspaceLease(cwd, effect));
+
+// Starts can share a checkout, but only one may recreate it. Cleanup excludes both stages.
+export const withWorkspaceStartLease = <A, E, R>(
+  cwd: string,
+  use: (prepare: Semaphore.Semaphore) => Effect.Effect<A, E, R>,
+) => withWorkspacePermits(cwd, 1, use);
 
 // A restore rewrites files under its directory, so it must exclude provider
 // startup in any overlapping workspace: symlink aliases, parents, and children.
