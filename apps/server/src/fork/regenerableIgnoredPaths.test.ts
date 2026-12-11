@@ -36,6 +36,12 @@ describe("regenerableIgnoredPaths", () => {
     // Directory-only built-in pattern must not exempt a regular file with the same name.
     expect(isRegenerableIgnoredPath("build")).toBe(false);
     expect(isRegenerableIgnoredPath("dist")).toBe(false);
+    // File-only built-in pattern must not exempt directories or files nested under them.
+    expect(isRegenerableIgnoredPath("notes.tsbuildinfo/")).toBe(false);
+    expect(isRegenerableIgnoredPath("notes.tsbuildinfo/secret.txt")).toBe(false);
+    expect(isRegenerableIgnoredPath("apps/web/notes.tsbuildinfo/")).toBe(false);
+    expect(isRegenerableIgnoredPath("apps/web/notes.tsbuildinfo/secret.txt")).toBe(false);
+    expect(isRegenerableIgnoredPath("notes.tsbuildinfo/secret.txt", ["*.tsbuildinfo"])).toBe(false);
     // Literal backslash in a POSIX filename is not a directory separator.
     expect(isRegenerableIgnoredPath("build\\notes.txt")).toBe(false);
     expect(isRegenerableIgnoredPath("node_modules\\keep.txt")).toBe(false);

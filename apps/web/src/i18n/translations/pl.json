@@ -1,6 +1,5 @@
 {
   "58340a699c9ec941": "Czat boczny",
-  "80b5e637e4e2b99b": "Komentarze muszą być przypisane do wiersza w diffie.",
   "ee478f4526b4ca8f": "Wątek",
   "e059497cb4d3306a": ["Wątek na ", ["machine"]],
   "921d084f1108785b": "Komputer",
@@ -7433,9 +7432,6 @@
   "7d4bb884e519b298": "Pliki są kopiowane po zakończeniu klonowania. Foldery ignorowane w całości przez gita, jak node_modules, są pomijane.",
   "10da7d087cc8511f": "Zamknij",
   "68c3fc91482c027e": "Zamknij (Esc)",
-  "cfbdf75fdb0c8102": "Własny frontend",
-  "3fe91fa543770231": "Konfiguruj…",
-  "a348c948219c6dbf": "Przywróć wbudowany frontend",
   "9cf217639b7829ef": "Przełącz główny pasek boczny",
   "5a5871ff4f304d82": ["Przełącz główny pasek boczny (", ["shortcut"], ")"],
   "3d57efc5e941cd4b": "Wątki",
@@ -7706,6 +7702,9 @@
   "571ffaa4bc0b1432": "Nowy wątek bez projektu",
   "9a9813c9ac981d18": "Klasyfikuj zgłoszenie",
   "e11e974339bb75ad": "Agent bada problem z T3 Code i pomaga utworzyć zgłoszenie",
+  "cfbdf75fdb0c8102": "Własny frontend",
+  "3fe91fa543770231": "Konfiguruj…",
+  "a348c948219c6dbf": "Przywróć wbudowany frontend",
   "f6386ab1adfc0f0a": "Znajdź w bieżącym wątku",
   "0a11016604287688": "Znajdź na stronie w przeglądarce",
   "1e4799a24780496c": "Skopiuj link do promptu",
@@ -8940,7 +8939,6 @@
   "feb74aaaa671c005": "Ten czas uśpienia już minął. Wybierz inny czas.",
   "9fc9c45ad6a9bd17": "Działanie na wątku niedostępne",
   "c09ae2eda0c0bdb5": "To połączenie nie może zmieniać jednego lub więcej wybranych wątków.",
-  "b80b9f86f2172c46": "Wszystkie projekty",
   "7f1ecb85ce32596b": "Nie udało się skopiować gałęzi",
   "373e4ba119612e4e": "Nie udało się skopiować identyfikatora wątku",
   "98fc8937fe327596": "Tytuł wątku nie może być pusty",
@@ -8998,10 +8996,6 @@
   "5e26a7ec14a66804": ["Usunąć wątek \\\"", ["title"], "\\\"?"],
   "58be89b53188dea6": "To trwale czyści historię konwersacji tego wątku.",
   "2713f967f437f01d": "Nie udało się usunąć wątku",
-  "2a75a0477e58f02c": ["Projekty: ", ["projects"]],
-  "985e9f1dac7c604e": "Szukaj projektów",
-  "c5411f9b4e5753a8": "Szukaj projektów...",
-  "a39800db88f2d5c6": ["Ustawienia projektu dla ", ["project"]],
   "67869bdb794465ef": "Wyniki wyszukiwania wątków",
   "234faf7d865dd9e7": "Nie udało się przeszukać wiadomości wątków",
   "783b07af89f80cc1": "Nie znaleziono wątków",
@@ -9030,7 +9024,6 @@
   "663f4b255cfd45d7": "Dokończone",
   "3fa8f2db539948b2": "Wczytywanie",
   "b655b62eded46c1a": "Nie udało się wczytać starszych wątków. Ponów",
-  "08ff4b5e32bc46b8": "Brak pasujących projektów.",
   "6392f9e0f61ae70c": "Nie ma jeszcze projektów",
   "19df05d390e2c3ae": "Pokaż wszystkie projekty",
   "84fa7d3765db7e84": "Nie ma jeszcze wątków",
@@ -9562,6 +9555,20 @@
   ],
   "07c842b71b071d03": [["tooltipLead"], ": ", ["title"]],
   "81a0a9e28d128393": "Proces terminala uruchomiony",
+  "231c9f85d96ddef0": ["Zgłoszenie ", ["key"], ": ", ["title"], ", ", ["state"]],
+  "35e3215e8ad8e268": ["Zgłoszenie ", ["key"], ": ", ["title"]],
+  "aa39617918698ec0": [
+    [
+      "count",
+      "plural",
+      {
+        "few": [["count"], " powiązane zgłoszenia"],
+        "many": [["count"], " powiązanych zgłoszeń"],
+        "one": [["count"], " powiązane zgłoszenie"],
+        "other": [["count"], " powiązanych zgłoszeń"]
+      }
+    ]
+  ],
   "156e2b42b0b5133e": [
     [
       "count",
@@ -9779,6 +9786,7 @@
   "6fe02f72ebeedc56": "Konfiguruj",
   "1a1f6c37865a03ce": "Buduj",
   "b4126ac8b7bff51c": "Debuguj",
+  "a58c31c2faf929f3": "Nie znaleziono skryptu.",
   "d24bd290598ff8dc": "To połączenie nie może zmieniać działań projektu.",
   "63e94a56d1d6fda2": "To połączenie nie może zmieniać skrótów klawiszowych.",
   "23aec268bfdb8bfa": "Nazwa jest wymagana.",
@@ -11095,9 +11103,11 @@
   "5c40f1cc9782862d": "Kliknij, aby pokazać konto",
   "e8077c880effb48e": "Kliknij, aby ukryć konto",
   "6df4c22a9ae17336": "Zarządzaj użyciem",
-  "4c363d865e9f082e": "Wybierz projekt",
   "348af08b0abfeedd": "Dodaj projekt",
+  "4c363d865e9f082e": "Wybierz projekt",
   "3054a3b9fe618eeb": ["W grupie ", ["name"]],
+  "985e9f1dac7c604e": "Szukaj projektów",
+  "c5411f9b4e5753a8": "Szukaj projektów...",
   "1bbfd30a652f7e0f": "albo zacznij bez projektu",
   "f003a9f95602d5f5": [
     {
@@ -11107,6 +11117,7 @@
     " aby rozpocząć"
   ],
   "99c183d2407cd36d": "Dodaj projekt, aby rozpocząć",
+  "08ff4b5e32bc46b8": "Brak pasujących projektów.",
   "90f531e74be9f1ea": ["Co mamy zbudować w ", ["project"], "?"],
   "e89f7d6b263386e0": "Co mamy zbudować?",
   "928136663867c316": "The purpose could not be saved. Refresh the selection and try again.",
@@ -11382,7 +11393,6 @@
   "1b701d046029f013": "Nie można otworzyć pliku w przeglądarce",
   "e302f2ff8b95e12b": "Nie udało się skopiować ścieżki względnej",
   "62464c2e857ca14f": "Nie udało się skopiować pełnej ścieżki",
-  "b0f0eb1ac68d5dc8": "Clipboard API jest niedostępne.",
   "c0da2587fc795ced": "Podejrzyj multimedia",
   "ca22903258f8a238": "Otwórz w zintegrowanej przeglądarce",
   "46377bad527326ed": "Pobierz",
@@ -11811,9 +11821,9 @@
     }
   ],
   "ff735b99247a40ab": "Remote environment",
-  "efdd188269ad8684": "aktualne",
   "29d462dd59827c1e": "nieobsługiwane",
   "d69fcbde8846e8ae": "utracone",
+  "efdd188269ad8684": "aktualne",
   "aa8133601c117462": "nieosiągalne",
   "617f2e0fc1088a60": "Remote delegated task",
   "a361a3d135445c5f": ["via ", ["label"]],
@@ -12068,7 +12078,6 @@
     },
     " więcej"
   ],
-  "35e3215e8ad8e268": ["Zgłoszenie ", ["key"], ": ", ["title"]],
   "0d98ad687ea383e8": [
     [
       "count",
@@ -12490,6 +12499,7 @@
   "92347683e33e9f02": "Przekieruj na ten komputer, dla dowolnej aplikacji tutaj",
   "3c7763243445b28d": "Zatrzymaj serwer",
   "ab3eb29c2afd79f9": "Wymaga odpowiedzi",
+  "5602d61816870977": "Brak odpowiedzi",
   "bb587c71ad619254": "Nie udało się załadować subagentów",
   "56a3cb02e961194c": "Brak subagentów",
   "98221e86b713e652": "Sprawdzanie…",
@@ -12507,7 +12517,6 @@
   "7ac4455553fe632a": "Kontynuuj",
   "dbdefddd97dbdbac": "Przenieś wątek",
   "2eb5dc55455e0d27": "(pusta odpowiedź)",
-  "5602d61816870977": "Brak odpowiedzi",
   "afe99176d9110617": "Forkuj z tej odpowiedzi",
   "11fc20f20336b19a": "Odpowiedz na tę odpowiedź",
   "f6958f38dc87c712": "Forkuj z tej odpowiedzi",
@@ -13050,6 +13059,7 @@
   "0a58171324dc365f": "Nie udało się otworzyć podglądu",
   "d20f79d41609a48e": "Blok kodu w czacie",
   "31b60d3150b19482": "To pytanie nie może przyjmować załączników.",
+  "422734bb99eac85f": ["Możesz załączyć do ", ["max"], " plików na wiadomość."],
   "ae7c801438d57a3c": ["Nie udało się odczytać '", ["name"], "' jako obrazu."],
   "e6fe89c225496515": [
     "'",
@@ -13057,7 +13067,6 @@
     "' nie jest obsługiwanym typem obrazu. Załącz obrazy GIF, HEIC, HEIF, JPEG, PNG lub WebP."
   ],
   "019717b4c58809c6": ["'", ["name"], "' jest za duży do załączenia, nawet po kompresji."],
-  "422734bb99eac85f": ["Możesz załączyć do ", ["max"], " plików na wiadomość."],
   "d4e09351930b6f94": ["'", ["name"], "' jest pusty albo nie udało się go odczytać."],
   "c6ccb0295c76cfbb": ["Duże wklejenie załączono jako ", ["name"]],
   "e21de5544877528d": [
@@ -13288,7 +13297,6 @@
   "403ea72058c9e917": "Ponów",
   "0b4734029bbd1829": "Skrypt został usunięty, ale nie udało się usunąć jego skrótu klawiszowego, bo zmieniły się uprawnienia.",
   "547d15c444d601ac": "Skrypt został zapisany, ale to połączenie nie może już zmieniać skrótów klawiszowych.",
-  "a58c31c2faf929f3": "Nie znaleziono skryptu.",
   "ba23dd67ab86b83e": ["Usunięta akcja \\\"", ["name"], "\\\""],
   "a2a2f8a1295648e2": "Nieznane",
   "5fb57d41f6b19fc6": "Nie udało się usunąć akcji",
@@ -14596,6 +14604,7 @@
   "9d82ebf35bfb4043": "Nic się tutaj jeszcze nie stało.",
   "72676bb6ee0259c2": "Stan",
   "b41dac24853bef0c": "Udział",
+  "b80b9f86f2172c46": "Wszystkie projekty",
   "5bcb1854d06fdb27": [["hidden"], " ukrytych"],
   "e339f34bb2e4ad66": "Dowolny",
   "2b234896c0ffea22": [
@@ -15534,6 +15543,7 @@
   "fd70fd2901ce4695": "Załącz do czatu",
   "f5c8b08a9b00899b": "Nie udało się skopiować ścieżki zrzutu ekranu",
   "a46a40ee11ab130e": "Nie udało się skopiować ścieżki nagrania",
+  "b0f0eb1ac68d5dc8": "Clipboard API jest niedostępne.",
   "409b7b3fddc75973": "Nie udało się zatrzymać nagrywania",
   "cb25da6e6a0ee47f": "Nie udało się rozpocząć nagrywania",
   "51c6114e19228270": "Nie udało się przechwycić zrzutu ekranu",
@@ -16775,6 +16785,7 @@
   "4a0fe16bbac8d9cf": "Dodaj reakcję",
   "0a1e46afca4b6be6": "Cofnij rozwiązanie",
   "fa70d2a49fb3a393": "Rozwiąż",
+  "80b5e637e4e2b99b": "Komentarze muszą być przypisane do wiersza w diffie.",
   "704006c1c712ddb9": "Odrzuć ten komentarz",
   "7df673527a70fc21": [
     [
@@ -19131,7 +19142,6 @@
   "6f07262f55e55748": "Połączono",
   "d0ff3301635f91ab": "Pokaż błąd",
   "2a2a42b92a143046": "Ten host urządzenia już nie istnieje.",
-  "ab997b43212e2afa": "Ten host urządzenia już nie istnieje.",
   "22ae7f418a124cfb": "Zapisz host",
   "95ba87d3f22e9cdd": "Lista urządzeń może być niekompletna",
   "265a9156386708bf": "Lista iOS może być niekompletna",
@@ -19980,7 +19990,6 @@
   "d5955ff43dc976f4": "Osobne okna wątków",
   "53d1365efb943e75": "Udostępnij wątek gościowi, który ogląda go na żywo w przeglądarce i wysyła wiadomości przez Ciebie zatwierdzane. Zaloguj się do T3 Connect, aby korzystać z linków gości.",
   "8d64869059ad6f90": "Linki dla gości",
-  "1c1929d5704758d3": "Powiązane środowiska",
   "612cd1682e2c6ea7": "Uruchamiaj wieloetapowe przepływy pracy z plików w folderze workflows w katalogu domowym T3 tego serwera. Otwieraj je z palety poleceń. Gdy wyłączone, nic w tym folderze się nie uruchamia; uruchomienia czekają, aż zostanie włączone ponownie.",
   "b43641ed4dc3539a": "Przepływy pracy",
   "1740c3938dd7faa9": "Ile pominiętych uruchomień każdy workflow przechowuje w swojej historii. Starsze pominięte uruchomienia są usuwane, a uruchomienia, które coś zrobiły, są zawsze przechowywane.",
@@ -20344,6 +20353,7 @@
   "e8360a9baa9776af": "Could not save link permissions",
   "67e3ad2261610b8a": "Full access lets this machine's agents use every permission below. Removing permission also limits existing work.",
   "b3f6a358ee6a0860": ["Full access for ", ["label"]],
+  "1c1929d5704758d3": "Powiązane środowiska",
   "b8ecb2cb20ab8cdb": "Advanced",
   "58ffcfea4554cae0": "New work uses these permissions. Existing delegated work keeps its original ceiling.",
   "ab4edfcbe8583e10": "Wybierz konkretne środowisko, aby edytować zapasowe instancje.",
@@ -22460,18 +22470,6 @@
       }
     ]
   ],
-  "10a85bb6ce4c7947": [
-    [
-      "count",
-      "plural",
-      {
-        "few": "dni",
-        "many": "dni",
-        "one": "dzień",
-        "other": "dni"
-      }
-    ]
-  ],
   "4982cc81f15d2b83": [
     [
       "count",
@@ -22906,6 +22904,18 @@
   "06488e13efb35ebc": "Lokalizacja worktree",
   "95e2dbc011342486": ["Zmniejsz ", ["label"]],
   "d3f2820b22c3cd5c": [["label"], " w dniach"],
+  "10a85bb6ce4c7947": [
+    [
+      "count",
+      "plural",
+      {
+        "few": "dni",
+        "many": "dni",
+        "one": "dzień",
+        "other": "dni"
+      }
+    ]
+  ],
   "878dfa56ffa95ed2": ["Zwiększ ", ["label"]],
   "643ce90b70e3e880": "Worktree",
   "6b24800eb19dce6d": "Rotowane logi",
@@ -22996,8 +23006,8 @@
   "7d8ffe2859155d11": "Niestandardowe",
   "152b32038c047f5d": "Usuwaj worktree z usuniętymi wątkami",
   "b56e53355a6f79d5": "Usuwaj nieużywane worktree po usunięciu aktywnych lub zarchiwizowanych wątków. Worktree z lokalnymi zmianami są zachowywane.",
-  "cc60f718e80871cf": "Usuwaj scalone worktree",
-  "a13c935d29f2427f": "Usuwaj worktree, których pull request został scalony, a commity weszły do domyślnej gałęzi.",
+  "671564105b591f16": "Delete merged or closed PR worktrees",
+  "7044be157e29fe42": "Remove clean, pushed worktrees whose pull request was merged or closed without merge. Branches are kept.",
   "bea353d916b41c16": "Usuwaj nieaktywne worktree",
   "637c45d691822ab4": "Usuwaj worktree po tylu dniach bezczynności ich wątków. Gałęzie i historia wątków są zachowywane.",
   "7050cd507ede0fab": "Usuwaj dokończone worktree",
@@ -23766,6 +23776,7 @@
     "\" jest używany dwukrotnie."
   ],
   "5f56e603cfa1d39e": "Wiele hostów pasuje do tego celu SSH. Wybierz środowisko, aby edytować jego hosty.",
+  "ab997b43212e2afa": "Ten host urządzenia już nie istnieje.",
   "95718a00df63ac3d": "Symulatory Expo",
   "7d2a93d7aab29b08": [
     "Do ",
@@ -24366,6 +24377,8 @@
   "47b0ec14afc8d78e": ", niepowodzenie",
   "d65c42826207b5ea": ", gotowe",
   "ed6d7d499e49f776": ", pracuje",
+  "2a75a0477e58f02c": ["Projekty: ", ["projects"]],
+  "a39800db88f2d5c6": ["Ustawienia projektu dla ", ["project"]],
   "e2d530b6975f1016": "Ukryj powiadomienie o aktualizacji dostawcy",
   "3cef7762c22f5fb1": "Ukryj do zmiany stanu dostawcy",
   "0d3c18666db35887": ["Działania dla grupy ", ["name"]],
@@ -24419,19 +24432,6 @@
   "f2c2d92538d121a6": "Niepowodzenie",
   "615d2fdc0a93bb24": "Obudzony",
   "3289313a9cc92802": "Gotowe",
-  "231c9f85d96ddef0": ["Zgłoszenie ", ["key"], ": ", ["title"], ", ", ["state"]],
-  "aa39617918698ec0": [
-    [
-      "count",
-      "plural",
-      {
-        "few": [["count"], " powiązane zgłoszenia"],
-        "many": [["count"], " powiązanych zgłoszeń"],
-        "one": [["count"], " powiązane zgłoszenie"],
-        "other": [["count"], " powiązanych zgłoszeń"]
-      }
-    ]
-  ],
   "5d951bbad16901a1": "Przypięty",
   "c44f94c59e5d5430": [
     [
@@ -25107,8 +25107,8 @@
       "v": "v"
     }
   ],
-  "8bd6f07136317c8f": "Żaden dostawca w wybranych środowiskach nie raportuje limitów subskrypcji.",
   "2bebb2c9c65ced7b": "T3 Code nie może pokazać limitów dla połączeń ChatGPT. Sprawdź użycie w ChatGPT albo użyj logowania subskrypcją Codex CLI, aby zobaczyć limity tutaj.",
+  "8bd6f07136317c8f": "Żaden dostawca w wybranych środowiskach nie raportuje limitów subskrypcji.",
   "d57eef71f53204b9": "Koszt",
   "794c799ae95f95cd": "Bez ceny",
   "f22f04439026c7a9": "Tokeny",

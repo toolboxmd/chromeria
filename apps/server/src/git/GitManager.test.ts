@@ -1907,12 +1907,16 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       yield* runGit(repoDir, ["branch", "--track", "t3code/pr-300/main", "origin/main"]);
       yield* runGit(repoDir, ["branch", "--track", "feature/fork-merged", "origin/main"]);
       yield* runGit(repoDir, ["branch", "--track", "feature/fork-open", "origin/main"]);
+      yield* runGit(repoDir, ["branch", "--track", "feature/fork-closed", "origin/main"]);
+      yield* runGit(repoDir, ["branch", "--track", "feature/fork-reopened", "origin/main"]);
       yield* runGit(repoDir, [
         "push",
         "origin",
         "feature/published",
         "feature/fork-merged",
         "feature/fork-open",
+        "feature/fork-closed",
+        "feature/fork-reopened",
       ]);
       yield* configureVisibleRemoteUrlWithLocalRewrite(
         repoDir,
@@ -1947,6 +1951,39 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
               url: "https://github.com/contributor/codething-mvp/pull/13",
               baseRefName: "main",
               headRefName: "feature/fork-open",
+              state: "open",
+              isCrossRepository: false,
+              headRepositoryNameWithOwner: "contributor/codething-mvp",
+              headRepositoryOwnerLogin: "contributor",
+            },
+            {
+              number: 14,
+              title: "Closed inside the fork",
+              url: "https://github.com/contributor/codething-mvp/pull/14",
+              baseRefName: "main",
+              headRefName: "feature/fork-closed",
+              state: "closed",
+              isCrossRepository: false,
+              headRepositoryNameWithOwner: "contributor/codething-mvp",
+              headRepositoryOwnerLogin: "contributor",
+            },
+            {
+              number: 15,
+              title: "Older closed PR inside the fork",
+              url: "https://github.com/contributor/codething-mvp/pull/15",
+              baseRefName: "main",
+              headRefName: "feature/fork-reopened",
+              state: "closed",
+              isCrossRepository: false,
+              headRepositoryNameWithOwner: "contributor/codething-mvp",
+              headRepositoryOwnerLogin: "contributor",
+            },
+            {
+              number: 16,
+              title: "Active open PR inside the fork",
+              url: "https://github.com/contributor/codething-mvp/pull/16",
+              baseRefName: "main",
+              headRefName: "feature/fork-reopened",
               state: "open",
               isCrossRepository: false,
               headRepositoryNameWithOwner: "contributor/codething-mvp",
@@ -2021,6 +2058,25 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       expect(
         yield* manager.branchPullRequest(
           { cwd: repoDir, branch: "feature/fork-open" },
+          { refresh: true, includeHeadRepository: true },
+        ),
+      ).toBeNull();
+      // Cleanup also accepts a closed-unmerged pull request inside the fork, unless an open PR exists.
+      expect(
+        yield* manager.branchPullRequest({ cwd: repoDir, branch: "feature/fork-closed" }),
+      ).toBeNull();
+      const closedInFork = yield* manager.branchPullRequest(
+        { cwd: repoDir, branch: "feature/fork-closed" },
+        { refresh: true, includeHeadRepository: true },
+      );
+      expect(closedInFork).toMatchObject({
+        number: 14,
+        state: "closed",
+        repositoryKey: "github.com/contributor/codething-mvp",
+      });
+      expect(
+        yield* manager.branchPullRequest(
+          { cwd: repoDir, branch: "feature/fork-reopened" },
           { refresh: true, includeHeadRepository: true },
         ),
       ).toBeNull();

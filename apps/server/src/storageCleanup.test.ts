@@ -5173,4 +5173,116 @@ describe("closed-unmerged pull request cleanup (#197)", () => {
       }),
     ),
   );
+
+  it.live(
+    "keeps a closed-unmerged PR worktree with an untracked file even when worktreeKeepWhen is tracked-changes",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, worktree, setSettings } = yield* pullRequestFixture("closed");
+          setSettings({
+            storageCleanup: {
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeKeepWhen: "tracked-changes",
+            },
+          });
+          yield* fs.writeFileString(`${worktree}/notes.txt`, "untracked local notes\n");
+
+          const report = yield* service.runNow;
+          expect(report.entries[0]).toMatchObject({
+            outcome: "kept",
+            reason: "Has uncommitted changes (1 file)",
+          });
+          expect(yield* fs.readFileString(`${worktree}/notes.txt`)).toBe("untracked local notes\n");
+        }),
+      ),
+  );
+
+  it.live("keeps a detached HEAD worktree even when commitPullRequest returns a closed PR", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree, command, setBranchPullRequests } =
+          yield* pullRequestFixture("closed");
+        const headSha = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+        yield* command(worktree, ["checkout", "--detach", headSha]);
+        yield* command(worktree, ["commit", "--allow-empty", "-m", "detached review head"]);
+        const detachedSha = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+        setBranchPullRequests({
+          feature: {
+            number: 1201,
+            title: "Closed PR",
+            url: "https://github.com/acme/repo/pull/1201",
+            baseRef: "main",
+            headRef: "feature",
+            headSha: detachedSha,
+            state: "closed",
+            repositoryKey: null,
+            closedAt: "2026-12-10T12:00:00.000Z",
+            mergedAt: null,
+            updatedAt: "2026-12-10T12:00:00.000Z",
+          },
+        });
+
+        const report = yield* service.runNow;
+        expect(report.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Repository or branch changed",
+        });
+        expect(yield* fs.exists(worktree)).toBe(true);
+      }),
+    ),
+  );
+
+  it.live.each(["reopened", "force-pushed"] as const)(
+    "keeps a closed-unmerged PR worktree when the PR is %s during measurement",
+    (change) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* pausedMeasurementFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+          const { fs, repo, worktree, command, setBranchPullRequests } = fixture;
+          const remote = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-closed-race-rem-" }),
+          );
+          yield* command(remote, ["init", "--bare", "-b", "main"]);
+          yield* command(repo, ["remote", "add", "origin", remote]);
+          yield* command(repo, ["push", "-u", "origin", "main"]);
+          yield* command(repo, ["remote", "set-head", "origin", "main"]);
+          yield* fs.writeFileString(`${worktree}/tracked.txt`, "pr commit\n");
+          yield* command(worktree, ["commit", "-am", "pr commit"]);
+          yield* command(worktree, ["push", "-u", "origin", "feature"]);
+          const headSha = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+          const closedPr = {
+            number: 1201,
+            title: "Closed PR",
+            url: "https://github.com/acme/repo/pull/1201",
+            baseRef: "main",
+            headRef: "feature",
+            headSha,
+            state: "closed" as const,
+            repositoryKey: null,
+            closedAt: "2026-12-10T12:00:00.000Z",
+            mergedAt: null,
+            updatedAt: "2026-12-10T12:00:00.000Z",
+          };
+          setBranchPullRequests({ feature: closedPr });
+
+          const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
+          yield* Deferred.await(fixture.measuring);
+          setBranchPullRequests({
+            feature:
+              change === "reopened"
+                ? { ...closedPr, state: "open", closedAt: null }
+                : { ...closedPr, headSha: "0".repeat(40) },
+          });
+          yield* Deferred.succeed(fixture.resume, undefined);
+
+          const report = yield* Fiber.join(run);
+          expect(report.entries[0]).toMatchObject({
+            outcome: "kept",
+            reason: "Pull request state changed since check",
+          });
+          expect(yield* fs.exists(worktree)).toBe(true);
+        }),
+      ),
+  );
 });

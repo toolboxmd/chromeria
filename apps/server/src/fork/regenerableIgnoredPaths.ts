@@ -28,10 +28,11 @@ export const BUILTIN_REGENERABLE_IGNORED_PATHS: ReadonlyArray<string> = [
 
 interface CompiledPattern {
   readonly dirOnly: boolean;
+  readonly fileOnly: boolean;
   readonly anchored: boolean;
   readonly body: string;
   readonly exactRegex: RegExp;
-  readonly descendantRegex: RegExp;
+  readonly descendantRegex: RegExp | null;
 }
 
 function escapeRegexChar(char: string): string {
@@ -70,7 +71,7 @@ function normalizeEntry(entry: string): string {
   return entry.replace(/^(?:\.\/)+/, "");
 }
 
-function compileOne(rawPattern: string): CompiledPattern | null {
+function compileOne(rawPattern: string, fileOnly = false): CompiledPattern | null {
   let normalized = rawPattern
     .trim()
     .replaceAll("\\", "/")
@@ -86,17 +87,25 @@ function compileOne(rawPattern: string): CompiledPattern | null {
   const prefix = anchored ? "^" : "(?:^|/)";
   const exactRegex = dirOnly
     ? new RegExp(`${prefix}${source}/$`)
-    : new RegExp(`${prefix}${source}/?$`);
-  const descendantRegex = new RegExp(`${prefix}${source}/`);
-  return { dirOnly, anchored, body, exactRegex, descendantRegex };
+    : fileOnly
+      ? new RegExp(`${prefix}${source}$`)
+      : new RegExp(`${prefix}${source}/?$`);
+  const descendantRegex = fileOnly ? null : new RegExp(`${prefix}${source}/`);
+  return { dirOnly, fileOnly, anchored, body, exactRegex, descendantRegex };
 }
 
 export function compileRegenerablePatterns(
   extraPatterns: ReadonlyArray<string> = [],
 ): ReadonlyArray<CompiledPattern> {
   const compiled: CompiledPattern[] = [];
-  for (const pattern of [...BUILTIN_REGENERABLE_IGNORED_PATHS, ...extraPatterns]) {
-    const item = compileOne(pattern);
+  const builtinSet = new Set(BUILTIN_REGENERABLE_IGNORED_PATHS);
+  for (const pattern of BUILTIN_REGENERABLE_IGNORED_PATHS) {
+    const item = compileOne(pattern, !pattern.endsWith("/"));
+    if (item !== null) compiled.push(item);
+  }
+  for (const pattern of extraPatterns) {
+    if (builtinSet.has(pattern.trim())) continue;
+    const item = compileOne(pattern, false);
     if (item !== null) compiled.push(item);
   }
   return compiled;
@@ -109,7 +118,10 @@ export function matchesCompiledRegenerablePath(
   const normalized = normalizeEntry(entry);
   if (normalized === "") return false;
   for (const pattern of patterns) {
-    if (pattern.exactRegex.test(normalized) || pattern.descendantRegex.test(normalized)) {
+    if (
+      pattern.exactRegex.test(normalized) ||
+      (pattern.descendantRegex !== null && pattern.descendantRegex.test(normalized))
+    ) {
       return true;
     }
   }

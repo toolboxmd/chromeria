@@ -4116,10 +4116,11 @@ sources and reasons.
   "issues": ["https://github.com/toolboxmd/chromeria/issues/197"],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/688"],
   "newFiles": ["apps/server/src/fork/stackedMergeCleanup.ts"],
-  "upstreamFiles": [],
+  "upstreamFiles": ["apps/server/src/git/GitManager.test.ts", "apps/server/src/git/GitManager.ts"],
   "sharedFiles": [
     "apps/server/src/storageCleanup.ts",
     "apps/server/src/storageCleanup.test.ts",
+    "apps/web/src/components/settings/StorageSettings.tsx",
     "docs/user/project-settings.md",
     "packages/contracts/src/settings.ts",
     "packages/contracts/src/settings.test.ts"

@@ -14,6 +14,7 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type {
+  GitManagerServiceError,
   OrchestrationV2ThreadShell,
   ProjectId,
   ServerSettings,
@@ -2512,6 +2513,11 @@ const make = Effect.gen(function* () {
           taskFolder: TaskFolder,
           projectHead: string | null,
           mergedHead?: string,
+          effectiveRules: WorktreeCleanupRules = settings,
+          reverifyBeforeRemove?: Effect.Effect<
+            string | null,
+            GitCommandError | GitManagerServiceError
+          >,
         ) {
           const blockedTaskFolder = yield* blockedSinceCheck();
           if (blockedTaskFolder !== null) return keep(blockedTaskFolder);
@@ -2521,6 +2527,10 @@ const make = Effect.gen(function* () {
               const blockedSinceLease = yield* blockedSinceCheck();
               if (blockedSinceLease !== null) return keep(blockedSinceLease);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
+              if (reverifyBeforeRemove !== undefined) {
+                const reverifiedReason = yield* reverifyBeforeRemove;
+                if (reverifiedReason !== null) return keep(reverifiedReason);
+              }
               const checkoutBytes = new Map<string, number | null>();
               const adminDirs = new Map<string, string>();
               const unsavedByCheckout = new Map<
@@ -2555,7 +2565,7 @@ const make = Effect.gen(function* () {
                       inspectCheckout(
                         checkout.worktreePath,
                         phase,
-                        settings,
+                        effectiveRules,
                         settingsChangedSinceCheck,
                         projectHead === null
                           ? Effect.succeed(null)
@@ -2567,18 +2577,19 @@ const make = Effect.gen(function* () {
                     ),
                     Effect.map((inspected) => ({
                       ...inspected,
-                      ...(phase === "remove" && settings.worktreeKeepWhen === "any-local-files"
+                      ...(phase === "remove" &&
+                      effectiveRules.worktreeKeepWhen === "any-local-files"
                         ? {
                             beforeDelete: Effect.gen(function* () {
                               const lateChanges = yield* inspectLocalChanges(
                                 checkout.worktreePath,
-                                settings,
+                                effectiveRules,
                                 nestedCheckouts,
                               );
                               if (lateChanges !== null) {
                                 const merged = yield* mergeWithSubmoduleUnsaved(
                                   checkout.worktreePath,
-                                  settings,
+                                  effectiveRules,
                                   lateChanges,
                                   nestedCheckouts,
                                 );
@@ -2592,7 +2603,7 @@ const make = Effect.gen(function* () {
                               }
                               const lateSubmodules = yield* submoduleRemoval(
                                 checkout.worktreePath,
-                                settings,
+                                effectiveRules,
                                 nestedCheckouts,
                               );
                               if (lateSubmodules.reason !== null) {
@@ -2827,6 +2838,7 @@ const make = Effect.gen(function* () {
             ? keepChanged
             : continueUnsavedWakeIfActive.pipe(Effect.andThen(Effect.sync(() => keep(reason))));
         const head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
+        let closedPr = false;
         if (!eligible && (unchangedApplies || settings.worktreeOnMerge)) {
           const repositoryCwd = path.resolve(project.workspaceRoot);
           const remotes = yield* git.execute({
@@ -2950,25 +2962,19 @@ const make = Effect.gen(function* () {
           }
           if (detached && remote !== null) {
             // A review checkout sits on the pull request's head, under a branch name of its own.
+            // Closed-unmerged eligibility does not apply to detached checkouts because
+            // commitPullRequest matches by SHA without branch ownership.
             const pullRequest = yield* gitManager.commitPullRequest({
               cwd: worktreePath,
               commit: head.commitSha,
             });
-            const mergedPr = storageCleanupPullRequestMerged(pullRequest, {
+            eligible = storageCleanupPullRequestMerged(pullRequest, {
               branch: pullRequest?.headRef ?? "",
               defaultBranch: branch,
               headSha: head.commitSha,
               integrated: false,
             });
-            const closedPr =
-              !mergedPr &&
-              closedPullRequestEligible(pullRequest, {
-                branch: pullRequest?.headRef ?? "",
-                headSha: head.commitSha,
-              });
-            eligible = mergedPr || closedPr;
-            if (mergedPr) removalReason = "pull request was merged";
-            else if (closedPr) removalReason = "pull request was closed";
+            if (eligible) removalReason = "pull request was merged";
           } else if (
             !eligible &&
             remote !== null &&
@@ -2999,7 +3005,7 @@ const make = Effect.gen(function* () {
                 branch: thread.branch,
                 headSha: head.commitSha,
               });
-            const closedPr =
+            closedPr =
               !mergedPr &&
               closedPullRequestEligible(pullRequest, {
                 branch: thread.branch,
@@ -3051,13 +3057,53 @@ const make = Effect.gen(function* () {
         if (!eligible) {
           return yield* keepNotDue(notDueReason);
         }
+        // Closed-unmerged PR cleanup never deletes untracked or non-regenerable local files,
+        // even when worktreeKeepWhen is configured as "tracked-changes".
+        const removalSettings: WorktreeCleanupRules =
+          closedPr && settings.worktreeKeepWhen === "tracked-changes"
+            ? { ...settings, worktreeKeepWhen: "any-local-files" }
+            : settings;
+        const reverifyClosedPullRequest =
+          closedPr && thread.branch !== null
+            ? Effect.gen(function* () {
+                const latestPr = yield* gitManager.branchPullRequest(
+                  { cwd: worktreePath, branch: thread.branch! },
+                  {
+                    refresh: true,
+                    retryFailure: trigger === "manual",
+                    includeHeadRepository: true,
+                  },
+                );
+                const latestCheckedOut =
+                  latestPr?.state === "closed" &&
+                  latestPr.headRef !== thread.branch &&
+                  (yield* gitManager.checkedOutPullRequest({
+                    cwd: worktreePath,
+                    branch: thread.branch!,
+                    url: latestPr.url,
+                  }));
+                return closedPullRequestEligible(latestPr, {
+                  branch: thread.branch!,
+                  headSha: head.commitSha,
+                  checkedOut: latestCheckedOut,
+                })
+                  ? null
+                  : "pull request state changed since check";
+              })
+            : undefined;
         const mergedHead = detached ? head.commitSha : undefined;
         if (taskFolder !== null)
-          return yield* removeTaskFolder(taskFolder, head.commitSha, mergedHead);
+          return yield* removeTaskFolder(
+            taskFolder,
+            head.commitSha,
+            mergedHead,
+            removalSettings,
+            reverifyClosedPullRequest,
+          );
         // A full status walks the whole checkout, so only a removable worktree pays for it.
-        const changes = yield* inspectLocalChanges(worktreePath, settings);
+        const changes = yield* inspectLocalChanges(worktreePath, removalSettings);
         if (changes !== null) {
-          const merged = yield* mergeWithSubmoduleUnsaved(worktreePath, settings, changes);
+          const merged = yield* mergeWithSubmoduleUnsaved(worktreePath, removalSettings, changes);
           yield* maybeWakeForUnsaved({
             worktreeKey,
             worktreePath,
@@ -3090,9 +3136,17 @@ const make = Effect.gen(function* () {
               head.commitSha
             )
               return keep("commit changed since check");
-            const finalChanges = yield* inspectLocalChanges(worktreePath, settings);
+            if (reverifyClosedPullRequest !== undefined) {
+              const reverifiedReason = yield* reverifyClosedPullRequest;
+              if (reverifiedReason !== null) return keep(reverifiedReason);
+            }
+            const finalChanges = yield* inspectLocalChanges(worktreePath, removalSettings);
             if (finalChanges !== null) {
-              const merged = yield* mergeWithSubmoduleUnsaved(worktreePath, settings, finalChanges);
+              const merged = yield* mergeWithSubmoduleUnsaved(
+                worktreePath,
+                removalSettings,
+                finalChanges,
+              );
               yield* maybeWakeForUnsaved({
                 worktreeKey,
                 worktreePath,
@@ -3112,7 +3166,7 @@ const make = Effect.gen(function* () {
               return keep(merged.reason);
             }
             if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
-            const submodules = yield* submoduleRemoval(worktreePath, settings);
+            const submodules = yield* submoduleRemoval(worktreePath, removalSettings);
             if (submodules.reason !== null) {
               if (submodules.unsaved !== undefined) {
                 yield* maybeWakeForUnsaved({
@@ -3134,8 +3188,8 @@ const make = Effect.gen(function* () {
               }
               return keep(submodules.reason);
             }
-            if (submodules.force || settings.worktreeKeepWhen === "any-local-files") {
-              const forcedChanges = yield* inspectLocalChanges(worktreePath, settings);
+            if (submodules.force || removalSettings.worktreeKeepWhen === "any-local-files") {
+              const forcedChanges = yield* inspectLocalChanges(worktreePath, removalSettings);
               if (forcedChanges !== null) {
                 yield* maybeWakeForUnsaved({
                   worktreeKey,
@@ -3158,7 +3212,7 @@ const make = Effect.gen(function* () {
             }
             const repository = yield* worktreeRepository(worktreePath);
             // Forced removal already discards local files; do not widen its final-check window.
-            if (settings.worktreeKeepWhen === "tracked-changes" && !submodules.force)
+            if (removalSettings.worktreeKeepWhen === "tracked-changes" && !submodules.force)
               yield* cleanupGit(
                 worktreePath,
                 [
@@ -3185,14 +3239,14 @@ const make = Effect.gen(function* () {
               worktreePath,
               // Git requires force for submodules; recursive checks above cannot make removal atomic.
               force: submodules.force,
-              ...(settings.worktreeKeepWhen === "any-local-files"
+              ...(removalSettings.worktreeKeepWhen === "any-local-files"
                 ? {
                     beforeDelete: Effect.gen(function* () {
-                      const lateChanges = yield* inspectLocalChanges(worktreePath, settings);
+                      const lateChanges = yield* inspectLocalChanges(worktreePath, removalSettings);
                       if (lateChanges !== null) {
                         const merged = yield* mergeWithSubmoduleUnsaved(
                           worktreePath,
-                          settings,
+                          removalSettings,
                           lateChanges,
                         );
                         beforeDeleteResult.reason = merged.reason;
@@ -3204,7 +3258,7 @@ const make = Effect.gen(function* () {
                           detail: merged.reason,
                         });
                       }
-                      const lateSubmodules = yield* submoduleRemoval(worktreePath, settings);
+                      const lateSubmodules = yield* submoduleRemoval(worktreePath, removalSettings);
                       if (lateSubmodules.reason !== null) {
                         beforeDeleteResult.reason = lateSubmodules.reason;
                         if (lateSubmodules.unsaved !== undefined) {

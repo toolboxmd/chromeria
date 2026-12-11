@@ -2576,10 +2576,12 @@ export const make = Effect.gen(function* () {
       limit: 20,
       repository: headContext.headRepositoryNameWithOwner,
     });
-    const merged = pullRequests
+    const matching = pullRequests
       .map(toPullRequestInfo)
-      .filter((pr) => pr.state === "merged" && matchesBranchHeadContext(pr, sameRepository));
-    return Arr.sort(merged, pullRequestUpdatedAtDescOrder)[0] ?? null;
+      .filter((pr) => matchesBranchHeadContext(pr, sameRepository));
+    if (matching.some((pr) => pr.state === "open")) return null;
+    const terminal = matching.filter((pr) => pr.state === "merged" || pr.state === "closed");
+    return Arr.sort(terminal, pullRequestUpdatedAtDescOrder)[0] ?? null;
   });
 
   const findLatestPrForHeadContext = Effect.fn("findLatestPrForHeadContext")(function* (
