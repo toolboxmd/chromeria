@@ -1802,7 +1802,8 @@ const make = Effect.gen(function* () {
       await authorize();
       if (!desktop) await recordCopies(cdp, authorize);
       cdp.on("Runtime.bindingCalled", ({ name, executionContextId }) => {
-        if (name === TITLE_BINDING && createdTab) return titleChanged(createdTab, executionContextId);
+        if (name === TITLE_BINDING && createdTab)
+          return titleChanged(createdTab, executionContextId);
       });
       page.setDefaultTimeout(NAVIGATION_TIMEOUT_MS);
       page.setDefaultNavigationTimeout(NAVIGATION_TIMEOUT_MS);

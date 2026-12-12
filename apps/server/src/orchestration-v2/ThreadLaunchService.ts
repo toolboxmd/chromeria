@@ -723,17 +723,17 @@ const make = Effect.gen(function* () {
         : new ThreadLaunchNotRepositoryError(attributes);
     }
     const resolvesIn = Effect.fnUntraced(function* (repository: string) {
-        if (strategy.startFromOrigin === true) {
+      if (strategy.startFromOrigin === true) {
         const remote = yield* git.resolveWorktreeBaseRemote({ cwd: repository, refName: baseRef });
-          // The remote may have deleted the branch; ask it rather than trusting the name.
-          if (
-            remote !== null &&
+        // The remote may have deleted the branch; ask it rather than trusting the name.
+        if (
+          remote !== null &&
           (yield* git.fetchWorktreeBaseCommit({ cwd: repository, refName: baseRef, remote })) !==
             null
-          )
-            return true;
-        }
-        // git worktree add accepts remote-tracking branches; let Git decide when any matching ref exists.
+        )
+          return true;
+      }
+      // git worktree add accepts remote-tracking branches; let Git decide when any matching ref exists.
       if (yield* git.hasRefNamed({ cwd: repository, refName: baseRef })) return true;
       return !(yield* git.hasCommit({ cwd: repository, refName: "HEAD" }));
     });
@@ -1675,8 +1675,8 @@ const make = Effect.gen(function* () {
     const holdsWorkspace =
       input.workspaceStrategy.type === "worktree" || input.reusedWorktree !== undefined;
     const releaseWorkspace = holdsWorkspace
-        ? yield* setupTracker.holdWorkspace(threadId)
-        : Effect.void;
+      ? yield* setupTracker.holdWorkspace(threadId)
+      : Effect.void;
     const preparation = Effect.gen(function* () {
       const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace);
       if (
@@ -1710,13 +1710,13 @@ const make = Effect.gen(function* () {
           runId === null && holdsWorkspace && !Cause.hasInterruptsOnly(cause)
             ? setupTracker.failWorkspace(threadId, failureDetail(Cause.squash(cause)))
             : Effect.void,
-        failPreparedRun(
-          input,
-          threadId,
-          runId,
-          Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
+          failPreparedRun(
+            input,
+            threadId,
+            runId,
+            Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
+          ),
         ),
-      ),
       ),
       Effect.ignoreCause,
       Effect.ensuring(Effect.andThen(releaseWorkspace, releasePreparation(reservation))),
@@ -1825,461 +1825,453 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         instanceId: input.modelSelection.instanceId,
       });
-        // Recover ids from accepted launch receipts before allocating; retries have no client id and new ids collide with receipts.
-        const reusableLaunchReceipt =
-          input.threadId === undefined &&
-          Option.isSome(launchReceipt) &&
-          launchReceipt.value.status === "accepted" &&
-          launchReceipt.value.commandType === "thread.create"
-            ? launchReceipt.value
-            : undefined;
-        const candidateThreadId =
-          input.threadId ??
-          reusableLaunchReceipt?.threadId ??
-          (yield* ids.allocate
-            .thread({ projectId: input.projectId })
-            .pipe(Effect.mapError(mapError(input, "create-thread"))));
+      // Recover ids from accepted launch receipts before allocating; retries have no client id and new ids collide with receipts.
+      const reusableLaunchReceipt =
+        input.threadId === undefined &&
+        Option.isSome(launchReceipt) &&
+        launchReceipt.value.status === "accepted" &&
+        launchReceipt.value.commandType === "thread.create"
+          ? launchReceipt.value
+          : undefined;
+      const candidateThreadId =
+        input.threadId ??
+        reusableLaunchReceipt?.threadId ??
+        (yield* ids.allocate
+          .thread({ projectId: input.projectId })
+          .pipe(Effect.mapError(mapError(input, "create-thread"))));
 
-        if (reusableLaunchReceipt !== undefined) {
-          const shell = yield* threads
-            .getThreadShell(candidateThreadId)
-            .pipe(Effect.mapError(mapError(input, "create-thread", candidateThreadId)));
-          if (shell === null) {
-            return yield* mapError(input, "create-thread", candidateThreadId)("Thread not found.");
-          }
-          if (shell.projectId !== input.projectId) {
-            return yield* mapError(
-              input,
-              "resolve-project",
-              candidateThreadId,
-            )("Project identity changed.");
-          }
+      if (reusableLaunchReceipt !== undefined) {
+        const shell = yield* threads
+          .getThreadShell(candidateThreadId)
+          .pipe(Effect.mapError(mapError(input, "create-thread", candidateThreadId)));
+        if (shell === null) {
+          return yield* mapError(input, "create-thread", candidateThreadId)("Thread not found.");
         }
-
-        if (input.reuseExistingThread === true && Option.isNone(launchReceipt)) {
-          yield* validateReusableThread(input, candidateThreadId);
+        if (shell.projectId !== input.projectId) {
+          return yield* mapError(
+            input,
+            "resolve-project",
+            candidateThreadId,
+          )("Project identity changed.");
         }
+      }
 
-        let workspaceStrategy: ThreadLaunchWorkspaceStrategy =
-          input.workspaceStrategy.type === "root" && Option.isNone(launchReceipt)
-            ? Option.match(
-                yield* managedFolders
-                  .folderForThread({
-                    projectId: input.projectId,
-                    threadId: candidateThreadId,
-                    text: input.initialMessage?.text ?? input.title,
-                  })
-                  .pipe(Effect.mapError(mapError(input, "provision-worktree", candidateThreadId))),
-                {
-                  onNone: () => input.workspaceStrategy,
-                  onSome: (worktreePath) => ({ type: "existing_worktree", worktreePath }),
-                },
-              )
-            : input.workspaceStrategy;
-        let resolvedTools: import("@t3tools/contracts").ThreadTools | undefined;
-        if (input.tools !== undefined) {
-          if (Option.isNone(toolAdapters))
+      if (input.reuseExistingThread === true && Option.isNone(launchReceipt)) {
+        yield* validateReusableThread(input, candidateThreadId);
+      }
+
+      let workspaceStrategy: ThreadLaunchWorkspaceStrategy =
+        input.workspaceStrategy.type === "root" && Option.isNone(launchReceipt)
+          ? Option.match(
+              yield* managedFolders
+                .folderForThread({
+                  projectId: input.projectId,
+                  threadId: candidateThreadId,
+                  text: input.initialMessage?.text ?? input.title,
+                })
+                .pipe(Effect.mapError(mapError(input, "provision-worktree", candidateThreadId))),
+              {
+                onNone: () => input.workspaceStrategy,
+                onSome: (worktreePath) => ({ type: "existing_worktree", worktreePath }),
+              },
+            )
+          : input.workspaceStrategy;
+      let resolvedTools: import("@t3tools/contracts").ThreadTools | undefined;
+      if (input.tools !== undefined) {
+        if (Option.isNone(toolAdapters))
+          return yield* mapError(
+            input,
+            "create-thread",
+          )(new ToolPolicyError({ reason: "Tool policy provider registry is unavailable." }));
+        const adapter = yield* toolAdapters.value
+          .get(input.modelSelection.instanceId)
+          .pipe(Effect.mapError(mapError(input, "create-thread")));
+        const rejection = toolPolicyRejection(adapter.driver, input.tools, input);
+        if (rejection !== undefined)
+          return yield* mapError(
+            input,
+            "create-thread",
+          )(new ToolPolicyError({ reason: rejection }));
+        if (input.reuseExistingThread || input.importedNativeThread !== undefined)
+          return yield* mapError(
+            input,
+            "create-thread",
+          )(new ToolPolicyError({ reason: "Tool allowlists require a new thread." }));
+        if (Option.isNone(launchReceipt)) {
+          if (Option.isNone(threadMcpConfig))
             return yield* mapError(
               input,
               "create-thread",
-            )(new ToolPolicyError({ reason: "Tool policy provider registry is unavailable." }));
-          const adapter = yield* toolAdapters.value
-            .get(input.modelSelection.instanceId)
+            )(new ToolPolicyError({ reason: "Thread MCP configuration service is unavailable." }));
+          const configs = threadMcpConfig.value;
+          resolvedTools = yield* configs
+            .prepare(input.tools)
             .pipe(Effect.mapError(mapError(input, "create-thread")));
-          const rejection = toolPolicyRejection(adapter.driver, input.tools, input);
-          if (rejection !== undefined)
-            return yield* mapError(
-              input,
-              "create-thread",
-            )(new ToolPolicyError({ reason: rejection }));
-          if (input.reuseExistingThread || input.importedNativeThread !== undefined)
-            return yield* mapError(
-              input,
-              "create-thread",
-            )(new ToolPolicyError({ reason: "Tool allowlists require a new thread." }));
-          if (Option.isNone(launchReceipt)) {
-            if (Option.isNone(threadMcpConfig))
-              return yield* mapError(
-                input,
-                "create-thread",
-              )(
-                new ToolPolicyError({ reason: "Thread MCP configuration service is unavailable." }),
-              );
-            const configs = threadMcpConfig.value;
-            resolvedTools = yield* configs
-              .prepare(input.tools)
-              .pipe(Effect.mapError(mapError(input, "create-thread")));
-          }
         }
-        let resolvedBare: import("@t3tools/contracts").ThreadBare | undefined;
-        if (
-          Option.isSome(launchReceipt) &&
-          launchReceipt.value.status === "accepted" &&
-          launchReceipt.value.threadId === candidateThreadId &&
-          launchReceipt.value.commandType ===
-            (input.reuseExistingThread ? "thread.metadata.update" : "thread.create")
-        ) {
-          const stored = yield* threads
-            .getThreadRecords(candidateThreadId, [])
-            .pipe(Effect.mapError(mapError(input, "read-receipt", candidateThreadId)));
-          if ((input.bare !== undefined) !== (stored.thread.bare !== undefined))
-            return yield* mapError(
-              input,
-              "read-receipt",
-              candidateThreadId,
-            )(new BareLaunchError({ reason: "Launch bare intent changed." }));
-          if (!toolAllowlistsEqual(input.tools, stored.thread.tools))
-            return yield* mapError(
-              input,
-              "read-receipt",
-              candidateThreadId,
-            )(new ToolPolicyError({ reason: "Launch tool allowlist changed." }));
-          resolvedBare = stored.thread.bare;
-          resolvedTools = stored.thread.tools;
-          if (resolvedBare !== undefined) {
-            workspaceStrategy =
-              stored.thread.worktreePath === null
-                ? { type: "root", branch: stored.thread.branch ?? undefined }
-                : {
-                    type: "existing_worktree",
-                    worktreePath: stored.thread.worktreePath,
-                    branch: stored.thread.branch ?? undefined,
-                  };
-          }
+      }
+      let resolvedBare: import("@t3tools/contracts").ThreadBare | undefined;
+      if (
+        Option.isSome(launchReceipt) &&
+        launchReceipt.value.status === "accepted" &&
+        launchReceipt.value.threadId === candidateThreadId &&
+        launchReceipt.value.commandType ===
+          (input.reuseExistingThread ? "thread.metadata.update" : "thread.create")
+      ) {
+        const stored = yield* threads
+          .getThreadRecords(candidateThreadId, [])
+          .pipe(Effect.mapError(mapError(input, "read-receipt", candidateThreadId)));
+        if ((input.bare !== undefined) !== (stored.thread.bare !== undefined))
+          return yield* mapError(
+            input,
+            "read-receipt",
+            candidateThreadId,
+          )(new BareLaunchError({ reason: "Launch bare intent changed." }));
+        if (!toolAllowlistsEqual(input.tools, stored.thread.tools))
+          return yield* mapError(
+            input,
+            "read-receipt",
+            candidateThreadId,
+          )(new ToolPolicyError({ reason: "Launch tool allowlist changed." }));
+        resolvedBare = stored.thread.bare;
+        resolvedTools = stored.thread.tools;
+        if (resolvedBare !== undefined) {
+          workspaceStrategy =
+            stored.thread.worktreePath === null
+              ? { type: "root", branch: stored.thread.branch ?? undefined }
+              : {
+                  type: "existing_worktree",
+                  worktreePath: stored.thread.worktreePath,
+                  branch: stored.thread.branch ?? undefined,
+                };
         }
-        if (input.bare !== undefined && Option.isNone(launchReceipt)) {
-          if (input.importedNativeThread !== undefined)
-            return yield* mapError(
-              input,
-              "create-thread",
-            )(new BareLaunchError({ reason: "Bare native import is unsupported." }));
-          if (input.reuseExistingThread) {
-            const existing = yield* threads
-              .getThreadRecords(candidateThreadId, [])
-              .pipe(Effect.mapError(mapError(input, "read-receipt")));
-            if (existing.thread.bare === undefined)
-              return yield* mapError(
-                input,
-                "create-thread",
-              )(new BareLaunchError({ reason: "Cannot reuse a normal thread for bare launch." }));
-            resolvedBare = existing.thread.bare;
-            if ((input.bare.additions?.length ?? 0) > 0)
-              return yield* mapError(
-                input,
-                "create-thread",
-              )(
-                new BareLaunchError({
-                  reason: "A reused bare thread keeps its original additions.",
-                }),
-              );
-          } else {
-            const prepared = yield* bareLaunch
-              .prepare({
-                request: input.bare,
-                instanceId: input.modelSelection.instanceId,
-                projectRoot: project.workspaceRoot,
-                workspaceStrategy,
-                readGrant:
-                  input.bareReadGrant ??
-                  (input.runtimeMode === "full-access"
-                    ? { type: "all" }
-                    : { type: "roots", roots: [project.workspaceRoot] }),
-              })
-              .pipe(Effect.mapError(mapError(input, "create-thread")));
-            workspaceStrategy = prepared.workspaceStrategy;
-            resolvedBare = prepared.bare;
-          }
-        } else if (input.reuseExistingThread && Option.isNone(launchReceipt)) {
+      }
+      if (input.bare !== undefined && Option.isNone(launchReceipt)) {
+        if (input.importedNativeThread !== undefined)
+          return yield* mapError(
+            input,
+            "create-thread",
+          )(new BareLaunchError({ reason: "Bare native import is unsupported." }));
+        if (input.reuseExistingThread) {
           const existing = yield* threads
             .getThreadRecords(candidateThreadId, [])
             .pipe(Effect.mapError(mapError(input, "read-receipt")));
-          if (existing.thread.bare !== undefined)
+          if (existing.thread.bare === undefined)
             return yield* mapError(
               input,
               "create-thread",
-            )(new BareLaunchError({ reason: "Cannot reuse a bare thread for a normal launch." }));
-        }
-        const initialBranch = yield* Effect.interruptible(
-          launchBranch(workspaceStrategy, project.workspaceRoot),
-        );
-        const initialWorktreePath =
-          workspaceStrategy.type === "existing_worktree" ? workspaceStrategy.worktreePath : null;
-        const initialMessage =
-          input.initialMessage === undefined
-            ? undefined
-            : {
-                messageId:
-                  input.initialMessage.messageId ??
-                  (yield* ids.allocate
-                    .message({ threadId: candidateThreadId, ordinal: 1 })
-                    .pipe(Effect.mapError(mapError(input, "dispatch-message", candidateThreadId)))),
-                text: input.initialMessage.text,
-                ...(input.initialMessage.scheduledTaskId === undefined
-                  ? {}
-                  : { scheduledTaskId: input.initialMessage.scheduledTaskId }),
-                ...(input.initialMessage.senderThreadId === undefined
-                  ? {}
-                  : { senderThreadId: input.initialMessage.senderThreadId }),
-                attachments: input.initialMessage.attachments,
-                ...(input.initialMessage.context ? { context: input.initialMessage.context } : {}),
-                ...(input.initialMessage.outputSchema === undefined
-                  ? {}
-                  : { outputSchema: input.initialMessage.outputSchema }),
-                ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
-              };
-        const claimDispatch =
-          input.reuseExistingThread === true
-            ? threads.dispatch({
-                type: "thread.metadata.update",
-                commandId: input.commandId,
-                threadId: candidateThreadId,
-                expectedEmpty: true,
-              })
-            : threads.dispatch({
-                type: "thread.create",
-                ...(resolvedBare === undefined ? {} : { bare: resolvedBare }),
-                ...(resolvedTools === undefined ? {} : { tools: resolvedTools }),
-                commandId: input.commandId,
-                threadId: candidateThreadId,
-                projectId: input.projectId,
-                title: input.title,
-                ...(input.titleRenamed === true ? { titleRenamed: true } : {}),
-                modelSelection: input.modelSelection,
-                runtimeMode: input.runtimeMode,
-                interactionMode: input.interactionMode,
-                branch: initialBranch,
-                worktreePath: initialWorktreePath,
-                ...(input.toolOverrides === undefined
-                  ? {}
-                  : { toolOverrides: input.toolOverrides }),
-                ...(input.group === undefined ? {} : { group: input.group }),
-                ...(input.importedNativeThread === undefined
-                  ? {}
-                  : { importedNativeThread: input.importedNativeThread }),
-                ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
-                ...(input.delegatedFrom === undefined
-                  ? {}
-                  : { delegatedFrom: input.delegatedFrom }),
-                ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
-                ...(input.owner === undefined ? {} : { owner: input.owner }),
-                ...(input.prismRole === undefined ? {} : { prismRole: input.prismRole }),
-                createdBy: input.createdBy,
-                creationSource: input.creationSource,
-                // The fork's purpose rides on message.dispatch, so a purposeful first message follows the claim.
-                ...(initialMessage === undefined ||
-                input.purposeIntent !== undefined ||
-                purposeSource !== undefined
-                  ? {}
-                  : { initialMessage: { ...initialMessage, workspaceStrategy } }),
-              });
-        const claimed = yield* claimDispatch.pipe(
-          Effect.mapError(
-            mapError(
-              input,
-              input.reuseExistingThread === true ? "update-thread" : "create-thread",
-              candidateThreadId,
-            ),
-          ),
-        );
-        const threadId =
-          claimed.storedEvents.find((stored) => stored.event.type.startsWith("thread."))?.event
-            .threadId ?? candidateThreadId;
-        const committedThread = yield* threads
-          .getThreadShell(threadId)
-          .pipe(Effect.mapError(mapError(input, "resolve-project", threadId)));
-        if (committedThread?.projectId !== input.projectId) {
-          return yield* mapError(input, "resolve-project", threadId)("Project identity changed.");
-        }
-        // Fork: fresh top-level Promachos threads on Claude warm for 9 h by default.
-        const defaultKeepWarmMaxAwayMs =
-          input.defaultKeepWarmMaxAwayMs ??
-          (input.prismRole === "promachos" ? PROMACHOS_KEEP_WARM_MAX_AWAY_MS : undefined);
-        if (
-          defaultKeepWarmMaxAwayMs !== undefined &&
-          input.reuseExistingThread !== true &&
-          Option.isNone(launchReceipt) &&
-          claimed.replayed !== true
-        ) {
-          yield* KeepWarm.enableDefaultKeepWarm(committedThread, defaultKeepWarmMaxAwayMs).pipe(
-            Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
-            Effect.provideService(ProviderRegistry.ProviderRegistry, providerRegistry),
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Could not enable default keep-warm for Promachos thread", {
-                threadId,
-                cause,
-              }),
-            ),
-          );
-        }
-        let runId: RunId | null = null;
-        let messageSequence: number | undefined;
-        let messageWasAlreadyAccepted = false;
-        if (initialMessage !== undefined) {
-          // A new thread's claim carries its first message. A reused thread, or a replayed
-          // claim that carried none, takes it in a command of its own.
-          let accepted = claimed;
-          if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
-            const messageCommandId = CommandId.make(`${input.commandId}:initial-message`);
-            const messageReceipt = yield* readReceipt(input, messageCommandId);
-            messageWasAlreadyAccepted = Option.isSome(messageReceipt);
-            accepted = yield* threads
-              .dispatch({
-                ...initialMessage,
-                type: "message.dispatch",
-                ...(input.purposeIntent === undefined
-                  ? {}
-                  : { purposeIntent: input.purposeIntent }),
-                ...(purposeSource === undefined ? {} : { purposeSource }),
-                commandId: messageCommandId,
-                threadId,
-                modelSelection: input.modelSelection,
-                dispatchMode: { type: "defer_start", workspaceStrategy },
-                createdBy: input.createdBy,
-                creationSource: input.creationSource,
-              })
-              .pipe(
-                // An agent's launch can land on a thread that a replay, or a concurrent
-                // launch with the same key, created with broader modes. The orchestrator
-                // refuses the message under the thread's lock; the user's own clients
-                // launch into their own drafts, whatever modes those hold.
-                input.createdBy === "agent"
-                  ? Effect.provideService(DispatchModeLimit, {
-                      runtimeMode: input.runtimeMode,
-                      interactionMode: input.interactionMode,
-                    })
-                  : (effect) => effect,
-                Effect.mapError(mapError(input, "dispatch-message", threadId)),
-              );
-          }
-          // A concurrent retry can read no receipt and still replay the dispatch.
-          messageWasAlreadyAccepted ||= accepted.replayed === true;
-          messageSequence = accepted.sequence;
-          const runCreated = accepted.storedEvents.find(
-            (stored) => stored.event.type === "run.created",
-          );
-          runId = runCreated?.event.type === "run.created" ? runCreated.event.payload.id : null;
-          if (runId === null) {
+            )(new BareLaunchError({ reason: "Cannot reuse a normal thread for bare launch." }));
+          resolvedBare = existing.thread.bare;
+          if ((input.bare.additions?.length ?? 0) > 0)
             return yield* mapError(
               input,
-              "dispatch-message",
-              threadId,
-            )("Initial message was accepted without a durable run.");
-          }
+              "create-thread",
+            )(
+              new BareLaunchError({
+                reason: "A reused bare thread keeps its original additions.",
+              }),
+            );
+        } else {
+          const prepared = yield* bareLaunch
+            .prepare({
+              request: input.bare,
+              instanceId: input.modelSelection.instanceId,
+              projectRoot: project.workspaceRoot,
+              workspaceStrategy,
+              readGrant:
+                input.bareReadGrant ??
+                (input.runtimeMode === "full-access"
+                  ? { type: "all" }
+                  : { type: "roots", roots: [project.workspaceRoot] }),
+            })
+            .pipe(Effect.mapError(mapError(input, "create-thread")));
+          workspaceStrategy = prepared.workspaceStrategy;
+          resolvedBare = prepared.bare;
         }
+      } else if (input.reuseExistingThread && Option.isNone(launchReceipt)) {
+        const existing = yield* threads
+          .getThreadRecords(candidateThreadId, [])
+          .pipe(Effect.mapError(mapError(input, "read-receipt")));
+        if (existing.thread.bare !== undefined)
+          return yield* mapError(
+            input,
+            "create-thread",
+          )(new BareLaunchError({ reason: "Cannot reuse a bare thread for a normal launch." }));
+      }
+      const initialBranch = yield* Effect.interruptible(
+        launchBranch(workspaceStrategy, project.workspaceRoot),
+      );
+      const initialWorktreePath =
+        workspaceStrategy.type === "existing_worktree" ? workspaceStrategy.worktreePath : null;
+      const initialMessage =
+        input.initialMessage === undefined
+          ? undefined
+          : {
+              messageId:
+                input.initialMessage.messageId ??
+                (yield* ids.allocate
+                  .message({ threadId: candidateThreadId, ordinal: 1 })
+                  .pipe(Effect.mapError(mapError(input, "dispatch-message", candidateThreadId)))),
+              text: input.initialMessage.text,
+              ...(input.initialMessage.scheduledTaskId === undefined
+                ? {}
+                : { scheduledTaskId: input.initialMessage.scheduledTaskId }),
+              ...(input.initialMessage.senderThreadId === undefined
+                ? {}
+                : { senderThreadId: input.initialMessage.senderThreadId }),
+              attachments: input.initialMessage.attachments,
+              ...(input.initialMessage.context ? { context: input.initialMessage.context } : {}),
+              ...(input.initialMessage.outputSchema === undefined
+                ? {}
+                : { outputSchema: input.initialMessage.outputSchema }),
+              ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
+            };
+      const claimDispatch =
+        input.reuseExistingThread === true
+          ? threads.dispatch({
+              type: "thread.metadata.update",
+              commandId: input.commandId,
+              threadId: candidateThreadId,
+              expectedEmpty: true,
+            })
+          : threads.dispatch({
+              type: "thread.create",
+              ...(resolvedBare === undefined ? {} : { bare: resolvedBare }),
+              ...(resolvedTools === undefined ? {} : { tools: resolvedTools }),
+              commandId: input.commandId,
+              threadId: candidateThreadId,
+              projectId: input.projectId,
+              title: input.title,
+              ...(input.titleRenamed === true ? { titleRenamed: true } : {}),
+              modelSelection: input.modelSelection,
+              runtimeMode: input.runtimeMode,
+              interactionMode: input.interactionMode,
+              branch: initialBranch,
+              worktreePath: initialWorktreePath,
+              ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
+              ...(input.group === undefined ? {} : { group: input.group }),
+              ...(input.importedNativeThread === undefined
+                ? {}
+                : { importedNativeThread: input.importedNativeThread }),
+              ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
+              ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
+              ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
+              ...(input.owner === undefined ? {} : { owner: input.owner }),
+              ...(input.prismRole === undefined ? {} : { prismRole: input.prismRole }),
+              createdBy: input.createdBy,
+              creationSource: input.creationSource,
+              // The fork's purpose rides on message.dispatch, so a purposeful first message follows the claim.
+              ...(initialMessage === undefined ||
+              input.purposeIntent !== undefined ||
+              purposeSource !== undefined
+                ? {}
+                : { initialMessage: { ...initialMessage, workspaceStrategy } }),
+            });
+      const claimed = yield* claimDispatch.pipe(
+        Effect.mapError(
+          mapError(
+            input,
+            input.reuseExistingThread === true ? "update-thread" : "create-thread",
+            candidateThreadId,
+          ),
+        ),
+      );
+      const threadId =
+        claimed.storedEvents.find((stored) => stored.event.type.startsWith("thread."))?.event
+          .threadId ?? candidateThreadId;
+      const committedThread = yield* threads
+        .getThreadShell(threadId)
+        .pipe(Effect.mapError(mapError(input, "resolve-project", threadId)));
+      if (committedThread?.projectId !== input.projectId) {
+        return yield* mapError(input, "resolve-project", threadId)("Project identity changed.");
+      }
+      // Fork: fresh top-level Promachos threads on Claude warm for 9 h by default.
+      const defaultKeepWarmMaxAwayMs =
+        input.defaultKeepWarmMaxAwayMs ??
+        (input.prismRole === "promachos" ? PROMACHOS_KEEP_WARM_MAX_AWAY_MS : undefined);
+      if (
+        defaultKeepWarmMaxAwayMs !== undefined &&
+        input.reuseExistingThread !== true &&
+        Option.isNone(launchReceipt) &&
+        claimed.replayed !== true
+      ) {
+        yield* KeepWarm.enableDefaultKeepWarm(committedThread, defaultKeepWarmMaxAwayMs).pipe(
+          Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
+          Effect.provideService(ProviderRegistry.ProviderRegistry, providerRegistry),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not enable default keep-warm for Promachos thread", {
+              threadId,
+              cause,
+            }),
+          ),
+        );
+      }
+      let runId: RunId | null = null;
+      let messageSequence: number | undefined;
+      let messageWasAlreadyAccepted = false;
+      if (initialMessage !== undefined) {
+        // A new thread's claim carries its first message. A reused thread, or a replayed
+        // claim that carried none, takes it in a command of its own.
+        let accepted = claimed;
+        if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
+          const messageCommandId = CommandId.make(`${input.commandId}:initial-message`);
+          const messageReceipt = yield* readReceipt(input, messageCommandId);
+          messageWasAlreadyAccepted = Option.isSome(messageReceipt);
+          accepted = yield* threads
+            .dispatch({
+              ...initialMessage,
+              type: "message.dispatch",
+              ...(input.purposeIntent === undefined ? {} : { purposeIntent: input.purposeIntent }),
+              ...(purposeSource === undefined ? {} : { purposeSource }),
+              commandId: messageCommandId,
+              threadId,
+              modelSelection: input.modelSelection,
+              dispatchMode: { type: "defer_start", workspaceStrategy },
+              createdBy: input.createdBy,
+              creationSource: input.creationSource,
+            })
+            .pipe(
+              // An agent's launch can land on a thread that a replay, or a concurrent
+              // launch with the same key, created with broader modes. The orchestrator
+              // refuses the message under the thread's lock; the user's own clients
+              // launch into their own drafts, whatever modes those hold.
+              input.createdBy === "agent"
+                ? Effect.provideService(DispatchModeLimit, {
+                    runtimeMode: input.runtimeMode,
+                    interactionMode: input.interactionMode,
+                  })
+                : (effect) => effect,
+              Effect.mapError(mapError(input, "dispatch-message", threadId)),
+            );
+        }
+        // A concurrent retry can read no receipt and still replay the dispatch.
+        messageWasAlreadyAccepted ||= accepted.replayed === true;
+        messageSequence = accepted.sequence;
+        const runCreated = accepted.storedEvents.find(
+          (stored) => stored.event.type === "run.created",
+        );
+        runId = runCreated?.event.type === "run.created" ? runCreated.event.payload.id : null;
+        if (runId === null) {
+          return yield* mapError(
+            input,
+            "dispatch-message",
+            threadId,
+          )("Initial message was accepted without a durable run.");
+        }
+      }
 
-        // Fork preparation before the full projection read; it is only part of the reply.
-        // An empty launch has no run to resume: its retry prepares the worktree again
-        // while the thread has none, as an interrupted or cancelled setup leaves it.
-        const resumesEmptyWorktree =
-          runId === null &&
-          Option.isSome(launchReceipt) &&
-          workspaceStrategy.type === "worktree" &&
-          committedThread.worktreePath === null;
+      // Fork preparation before the full projection read; it is only part of the reply.
+      // An empty launch has no run to resume: its retry prepares the worktree again
+      // while the thread has none, as an interrupted or cancelled setup leaves it.
+      const resumesEmptyWorktree =
+        runId === null &&
+        Option.isSome(launchReceipt) &&
+        workspaceStrategy.type === "worktree" &&
+        committedThread.worktreePath === null;
       const shouldSchedule = runId !== null || Option.isNone(launchReceipt) || resumesEmptyWorktree;
-        if (shouldSchedule && (yield* reservePreparation(input.commandId))) {
-          yield* Effect.gen(function* () {
-            // An overlapping retry may have bound a worktree and released the reservation
-            // since `committedThread` was read; only a read under the reservation is current.
-            if (resumesEmptyWorktree) {
-              const latest = yield* threads
-                .getThreadShell(threadId)
-                .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
-              if (latest?.worktreePath !== null) {
-                return yield* releasePreparation(input.commandId);
-              }
-            }
-            const current =
-              runId === null
-                ? null
-                : yield* threads
-                    .getThreadRecords(threadId, ["runs"], { runIds: [runId] })
-                    .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
-            if (
-              current !== null &&
-              !current.runs.some((run) => run.id === runId && run.status === "preparing")
-            ) {
+      if (shouldSchedule && (yield* reservePreparation(input.commandId))) {
+        yield* Effect.gen(function* () {
+          // An overlapping retry may have bound a worktree and released the reservation
+          // since `committedThread` was read; only a read under the reservation is current.
+          if (resumesEmptyWorktree) {
+            const latest = yield* threads
+              .getThreadShell(threadId)
+              .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+            if (latest?.worktreePath !== null) {
               return yield* releasePreparation(input.commandId);
             }
-            const boundWorktreePath = current?.thread.worktreePath ?? null;
-            // A retry prepares the workspace the accepted launch asked for, not the
-            // retry's own strategy, whose defaults may resolve differently.
-            const accepted = current?.runs.find((run) => run.id === runId)?.workspacePreparation;
-            const retryStrategy =
-              Option.isSome(launchReceipt) && accepted?.type === "root"
-                ? accepted
-                : workspaceStrategy;
-            const preparationStrategy: ThreadLaunchWorkspaceStrategy =
-              Option.isSome(launchReceipt) &&
-              (accepted?.type === "worktree" || accepted?.type === "existing_worktree")
-                ? accepted
-                : Option.isSome(launchReceipt) &&
-                    retryStrategy.type === "root" &&
-                    boundWorktreePath !== null
-                  ? {
-                      type: "existing_worktree",
-                      worktreePath: boundWorktreePath,
-                      branch: retryStrategy.branch,
-                    }
-                  : retryStrategy;
-            // The thread's link decides, as it does when preparation is retried: a request
-            // that reuses a thread names none.
-            const { linkOrigin: _requestLinkOrigin, ...preparation } = input;
-            // The accepted run's message says who asked, as it does when preparation is
-            // retried: a request that repeats the launch may name someone else.
-            const acceptedRun = current?.runs.find((run) => run.id === runId);
-            const acceptedMessages =
-              acceptedRun === undefined
-                ? null
-                : (yield* threads
-                    .getThreadRecords(threadId, ["messages"], {
-                      messageIds: [acceptedRun.userMessageId],
-                    })
-                    .pipe(Effect.mapError(mapError(input, "update-thread", threadId)))).messages;
-            const askedBy =
-              current === null || acceptedRun === undefined || acceptedMessages === null
-                ? input.createdBy === "agent"
-                  ? { askedByAgent: { threadId: input.initialMessage?.senderThreadId } }
-                  : {}
-                : askedByAgent(
-                    current.thread,
-                    acceptedMessages.find((message) => message.id === acceptedRun.userMessageId),
-                  );
-            // The earlier attempt's workspace commands are already recorded, so a resumed
-            // setup needs its own ids to bind the new worktree.
-            const commandId = resumesEmptyWorktree
-              ? CommandId.make(`${input.commandId}:resume:${yield* randomUuidV4}`)
-              : input.commandId;
-            yield* schedulePreparation(
-              {
-                ...preparation,
-                commandId,
-                ...askedBy,
-                workspaceStrategy: preparationStrategy,
-                ...(committedThread.linkOrigin === undefined
-                  ? {}
-                  : { linkOrigin: committedThread.linkOrigin }),
-              },
-              threadId,
-              runId,
-              input.commandId,
-            );
-          }).pipe(Effect.onError(() => releasePreparation(input.commandId)));
-        }
-        const projection = yield* threads
-          .getThreadProjection(threadId)
-          .pipe(Effect.mapError(mapError(input, "create-thread", threadId)));
+          }
+          const current =
+            runId === null
+              ? null
+              : yield* threads
+                  .getThreadRecords(threadId, ["runs"], { runIds: [runId] })
+                  .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+          if (
+            current !== null &&
+            !current.runs.some((run) => run.id === runId && run.status === "preparing")
+          ) {
+            return yield* releasePreparation(input.commandId);
+          }
+          const boundWorktreePath = current?.thread.worktreePath ?? null;
+          // A retry prepares the workspace the accepted launch asked for, not the
+          // retry's own strategy, whose defaults may resolve differently.
+          const accepted = current?.runs.find((run) => run.id === runId)?.workspacePreparation;
+          const retryStrategy =
+            Option.isSome(launchReceipt) && accepted?.type === "root"
+              ? accepted
+              : workspaceStrategy;
+          const preparationStrategy: ThreadLaunchWorkspaceStrategy =
+            Option.isSome(launchReceipt) &&
+            (accepted?.type === "worktree" || accepted?.type === "existing_worktree")
+              ? accepted
+              : Option.isSome(launchReceipt) &&
+                  retryStrategy.type === "root" &&
+                  boundWorktreePath !== null
+                ? {
+                    type: "existing_worktree",
+                    worktreePath: boundWorktreePath,
+                    branch: retryStrategy.branch,
+                  }
+                : retryStrategy;
+          // The thread's link decides, as it does when preparation is retried: a request
+          // that reuses a thread names none.
+          const { linkOrigin: _requestLinkOrigin, ...preparation } = input;
+          // The accepted run's message says who asked, as it does when preparation is
+          // retried: a request that repeats the launch may name someone else.
+          const acceptedRun = current?.runs.find((run) => run.id === runId);
+          const acceptedMessages =
+            acceptedRun === undefined
+              ? null
+              : (yield* threads
+                  .getThreadRecords(threadId, ["messages"], {
+                    messageIds: [acceptedRun.userMessageId],
+                  })
+                  .pipe(Effect.mapError(mapError(input, "update-thread", threadId)))).messages;
+          const askedBy =
+            current === null || acceptedRun === undefined || acceptedMessages === null
+              ? input.createdBy === "agent"
+                ? { askedByAgent: { threadId: input.initialMessage?.senderThreadId } }
+                : {}
+              : askedByAgent(
+                  current.thread,
+                  acceptedMessages.find((message) => message.id === acceptedRun.userMessageId),
+                );
+          // The earlier attempt's workspace commands are already recorded, so a resumed
+          // setup needs its own ids to bind the new worktree.
+          const commandId = resumesEmptyWorktree
+            ? CommandId.make(`${input.commandId}:resume:${yield* randomUuidV4}`)
+            : input.commandId;
+          yield* schedulePreparation(
+            {
+              ...preparation,
+              commandId,
+              ...askedBy,
+              workspaceStrategy: preparationStrategy,
+              ...(committedThread.linkOrigin === undefined
+                ? {}
+                : { linkOrigin: committedThread.linkOrigin }),
+            },
+            threadId,
+            runId,
+            input.commandId,
+          );
+        }).pipe(Effect.onError(() => releasePreparation(input.commandId)));
+      }
+      const projection = yield* threads
+        .getThreadProjection(threadId)
+        .pipe(Effect.mapError(mapError(input, "create-thread", threadId)));
 
-        return {
-          threadId,
-          projection,
-          // An attempt that failed after claiming the thread recorded nothing, so
-          // only a repeat of the final write counts as resumed.
-          resumed:
-            input.initialMessage === undefined
-              ? Option.isSome(launchReceipt) || claimed.replayed === true
-              : messageWasAlreadyAccepted,
-          ...(messageSequence === undefined ? {} : { sequence: messageSequence }),
-        };
+      return {
+        threadId,
+        projection,
+        // An attempt that failed after claiming the thread recorded nothing, so
+        // only a repeat of the final write counts as resumed.
+        resumed:
+          input.initialMessage === undefined
+            ? Option.isSome(launchReceipt) || claimed.replayed === true
+            : messageWasAlreadyAccepted,
+        ...(messageSequence === undefined ? {} : { sequence: messageSequence }),
+      };
     },
     // The message commits a preparing run that only this call schedules, so a
     // caller that goes away must not stop the launch between the two.

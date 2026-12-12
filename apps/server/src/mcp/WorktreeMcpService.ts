@@ -287,10 +287,10 @@ const make = Effect.gen(function* () {
       if (startFromOrigin && projectIsRepository) {
         const resolvedRemoteBase = yield* gitWorkflow
           .fetchWorktreeBaseCommit({ cwd: projectCwd, refName: baseRef })
-        .pipe(
-          withRepositoryHooksNow,
-          asOperationFailed(`Unable to fetch the remote base of '${baseRef}'`),
-        );
+          .pipe(
+            withRepositoryHooksNow,
+            asOperationFailed(`Unable to fetch the remote base of '${baseRef}'`),
+          );
         if (resolvedRemoteBase !== null) {
           worktreeBaseRef = resolvedRemoteBase.commitSha;
           baseRefName = `refs/remotes/${resolvedRemoteBase.remoteRefName}`;
@@ -348,7 +348,7 @@ const make = Effect.gen(function* () {
                           };
                         }),
                       ),
-          ).pipe(withRepositoryHooksNow, asOperationFailed("Unable to create the worktree")),
+            ).pipe(withRepositoryHooksNow, asOperationFailed("Unable to create the worktree")),
           );
           const worktreePath = worktree.path;
 

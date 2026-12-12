@@ -368,7 +368,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     : (options.usageAccess ?? Effect.undefined);
   const readAccountEmail = usageAccess.pipe(
     Effect.flatMap((access) =>
-      access === "allowed" && options.readAccountEmail ? options.readAccountEmail : Effect.undefined,
+      access === "allowed" && options.readAccountEmail
+        ? options.readAccountEmail
+        : Effect.undefined,
     ),
   );
   let lastUsageReadAt: number | undefined;
