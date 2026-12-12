@@ -317,7 +317,7 @@ const run = Effect.fn("Story.run")(function* (
         const threadId = resolve(step.threadId);
         touched.add(threadId);
         const stored = yield* eventSink
-          .stream({ threadId, throughSequence: Number.MAX_SAFE_INTEGER })
+          .stream({ threadId, afterSequence: 0, throughSequence: Number.MAX_SAFE_INTEGER })
           .pipe(Stream.runCollect, Effect.orDie);
         const events = stored.map(({ event }) => event);
         return yield* Effect.try({
