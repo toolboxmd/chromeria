@@ -95,6 +95,7 @@ const order = [
   "device-mirror-lifecycle",
   "worktree-unsaved-cleanup",
   "playwright-runtime-patch",
+  "bridge-linked-thread",
   "fork-maintenance",
 ];
 
