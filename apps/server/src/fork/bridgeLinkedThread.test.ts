@@ -21,6 +21,7 @@ it.effect("an environment session reads and messages only a stored link", () =>
     Effect.gen(function* () {
       const calls: Array<{ readonly tool: string; readonly arguments: Record<string, unknown> }> =
         [];
+      const bound = new Map<string, string>();
       const state: { disabled?: string } = {};
       const services = yield* Layer.build(
         HttpRouter.serve(BridgeLinkedThread.layer, { disableListenLog: true }).pipe(
@@ -28,15 +29,23 @@ it.effect("an environment session reads and messages only a stored link", () =>
             Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
               authenticateHttpRequest: (request: HttpServerRequest.HttpServerRequest) => {
                 const token = request.headers.authorization;
-                const scopes =
+                const session =
                   token === "Bearer read"
-                    ? ["orchestration:read"]
+                    ? { scopes: ["orchestration:read"], sessionId: "session-read" }
                     : token === "Bearer both"
-                      ? ["orchestration:read", "orchestration:operate"]
-                      : undefined;
-                return scopes === undefined
+                      ? {
+                          scopes: ["orchestration:read", "orchestration:operate"],
+                          sessionId: "session-bridge",
+                        }
+                      : token === "Bearer other"
+                        ? {
+                            scopes: ["orchestration:read", "orchestration:operate"],
+                            sessionId: "session-other",
+                          }
+                        : undefined;
+                return session === undefined
                   ? Effect.fail(new EnvironmentAuth.ServerAuthMissingCredentialError())
-                  : Effect.succeed({ scopes } as unknown as EnvironmentAuth.AuthenticatedSession);
+                  : Effect.succeed(session as unknown as EnvironmentAuth.AuthenticatedSession);
               },
             } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]),
           ),
@@ -57,6 +66,20 @@ it.effect("an environment session reads and messages only a stored link", () =>
               }) => {
                 calls.push({ tool: input.tool, arguments: input.arguments });
                 const threadId = input.arguments.threadId as ThreadId;
+                if (input.tool === "t3_thread_send") {
+                  const key = String(input.arguments.clientRequestId);
+                  const message = String(input.arguments.message);
+                  const prior = bound.get(key);
+                  if (prior !== undefined && prior !== message) {
+                    return Effect.fail(
+                      new OrchestratorMcpFailure({
+                        code: "invalid_request",
+                        message: "The request key was already bound to different input.",
+                      }),
+                    );
+                  }
+                  bound.set(key, message);
+                }
                 if (input.tool === "t3_thread_read") {
                   if (threadId === "missing") {
                     return Effect.fail(
@@ -180,12 +203,62 @@ it.effect("an environment session reads and messages only a stored link", () =>
         payload: { threadId: "thread-a", messageId: "message-1", delivery: "started" },
       });
       const send = calls.find((call) => call.tool === "t3_thread_send");
-      assert.deepEqual(send?.arguments, {
-        threadId: "thread-a",
-        message: "hello",
-        mode: "auto",
-        clientRequestId: "req-1",
+      const firstId = send?.arguments.clientRequestId;
+      assert.equal(send?.arguments.threadId, "thread-a");
+      assert.equal(send?.arguments.message, "hello");
+      assert.equal(send?.arguments.mode, "auto");
+      assert.equal(send?.arguments.environmentId, undefined);
+      assert.notEqual(firstId, "req-1");
+      assert.match(String(firstId), /^[0-9a-f]{64}$/);
+
+      const other = yield* request(
+        "POST",
+        `/api/orchestration/linked-threads/${linked}/thread-a`,
+        "Bearer other",
+        { text: "from the other session", clientRequestId: "req-1" },
+      );
+      assert.deepEqual(other, {
+        status: 200,
+        payload: { threadId: "thread-a", messageId: "message-1", delivery: "started" },
       });
+      const sentIds = calls
+        .filter((call) => call.tool === "t3_thread_send")
+        .map((call) => call.arguments.clientRequestId);
+      assert.equal(sentIds.length, 2);
+      assert.notEqual(sentIds[1], firstId);
+
+      const retry = yield* request(
+        "POST",
+        `/api/orchestration/linked-threads/${linked}/thread-a`,
+        "Bearer both",
+        { text: "hello", clientRequestId: "req-1" },
+      );
+      assert.equal(retry.status, 200);
+      assert.equal(
+        calls.filter((call) => call.tool === "t3_thread_send").at(-1)?.arguments.clientRequestId,
+        firstId,
+      );
+
+      const clash = yield* request(
+        "POST",
+        `/api/orchestration/linked-threads/${linked}/thread-a`,
+        "Bearer both",
+        { text: "changed", clientRequestId: "req-1" },
+      );
+      assert.deepEqual(clash, { status: 502, payload: { reason: "peer_failed" } });
+      assert.equal(
+        calls.filter((call) => call.tool === "t3_thread_send").at(-1)?.arguments.clientRequestId,
+        firstId,
+      );
+
+      const tooLong = yield* request(
+        "POST",
+        `/api/orchestration/linked-threads/${linked}/thread-a`,
+        "Bearer both",
+        { text: "hello", clientRequestId: "x".repeat(257) },
+      );
+      assert.deepEqual(tooLong, { status: 400, payload: { reason: "invalid_body" } });
+      assert.equal(calls.filter((call) => call.tool === "t3_thread_send").length, 4);
 
       state.disabled = "off";
       calls.length = 0;

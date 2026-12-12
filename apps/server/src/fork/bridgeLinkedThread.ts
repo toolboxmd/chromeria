@@ -7,11 +7,14 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentId,
+  OrchestratorMcpClientRequestId,
   OrchestratorMcpFailure,
   ThreadId,
 } from "@t3tools/contracts";
+import { sha256 } from "@noble/hashes/sha2";
 import * as ByteSize from "effect/ByteSize";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
@@ -26,7 +29,6 @@ const PREFIX = "/api/orchestration/linked-threads";
 const PATH = new RegExp(`^${PREFIX}/([^/]+)/([^/]+)$`);
 const MAX_BODY = 200_000;
 const MAX_TEXT = 120_000;
-const MAX_REQUEST_ID = 512;
 
 const limits = {
   runtimeMode: "full-access",
@@ -47,10 +49,15 @@ const SendResult = Schema.Struct({
 });
 const SendBody = Schema.Struct({
   text: Schema.String,
-  clientRequestId: Schema.String,
+  clientRequestId: OrchestratorMcpClientRequestId,
 });
 const isPeerFailure = Schema.is(OrchestratorMcpFailure);
-const decodeSendBody = Schema.decodeUnknownOption(SendBody);
+const decodeSendBody = Schema.decodeUnknownEffect(SendBody);
+
+// Receipts on the destination are one namespace for the shared peer session.
+// Binding the id to the calling session keeps another session's retry from replaying or rejecting this send.
+const peerRequestId = (sessionId: string, clientRequestId: string) =>
+  Hex.encode(sha256(new TextEncoder().encode(`${sessionId}\0${clientRequestId}`)));
 
 const json = (status: number, body: unknown) =>
   HttpServerResponse.jsonUnsafe(body, { status, headers: { "cache-control": "no-store" } });
@@ -162,16 +169,15 @@ export const layer = HttpRouter.use((router) =>
         Effect.option,
       );
       if (Option.isNone(raw)) return reason(400, "invalid_body");
-      const body = decodeSendBody(raw.value);
+      const body = yield* decodeSendBody(raw.value).pipe(Effect.option);
       if (
         Option.isNone(body) ||
         body.value.text.trim().length === 0 ||
-        body.value.text.length > MAX_TEXT ||
-        body.value.clientRequestId.trim().length === 0 ||
-        body.value.clientRequestId.length > MAX_REQUEST_ID
+        body.value.text.length > MAX_TEXT
       ) {
         return reason(400, "invalid_body");
       }
+      if (admitted.sessionId.length === 0) return reason(401, "unauthorized");
       const sent = yield* peers
         .call({
           environmentId: target.environmentId,
@@ -180,7 +186,7 @@ export const layer = HttpRouter.use((router) =>
             threadId: target.threadId,
             message: body.value.text,
             mode: "auto",
-            clientRequestId: body.value.clientRequestId,
+            clientRequestId: peerRequestId(admitted.sessionId, body.value.clientRequestId),
           },
           limits,
           success: SendResult,
