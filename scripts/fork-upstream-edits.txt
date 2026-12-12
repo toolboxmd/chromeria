@@ -1107,3 +1107,7 @@ oxlint-plugin-t3code/legacy-mock-soup-allowlist.json
 apps/web/src/components/settings/AuthorizedClientsSettings.browser.test.tsx
 apps/server/src/orchestration-v2/runExecutionRouting.test.ts
 apps/server/src/orchestration-v2/story/specs/queue-and-holds.story.ts
+
+# Code place waits until git identity has settled (#1307)
+packages/client-runtime/src/state/projectGrouping.ts
+packages/client-runtime/src/state/shell.ts

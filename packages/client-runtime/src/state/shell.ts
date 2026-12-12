@@ -47,10 +47,10 @@ import {
   applyShellStreamEventsWithStatus,
   type ShellStreamEvent,
   mergeShellSnapshotProjects,
-  nextConfirmedRepositoryIdentityRoots,
   reuseUnchangedThreadShells,
   sameThreadPullRequests,
 } from "./shellReducer.ts";
+import { nextConfirmedRepositoryIdentityRoots } from "../promachos/repositoryIdentity.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
 

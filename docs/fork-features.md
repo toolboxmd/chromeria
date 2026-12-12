@@ -1798,9 +1798,13 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "https://github.com/toolboxmd/chromeria/issues/898",
     "https://github.com/toolboxmd/chromeria/issues/902",
     "https://github.com/toolboxmd/chromeria/issues/911",
-    "https://github.com/toolboxmd/chromeria/issues/1259"
+    "https://github.com/toolboxmd/chromeria/issues/1259",
+    "https://github.com/toolboxmd/chromeria/issues/1307"
   ],
-  "prs": ["https://github.com/toolboxmd/chromeria/compare/fork/v2...feat/175-promachos-v2"],
+  "prs": [
+    "https://github.com/toolboxmd/chromeria/compare/fork/v2...feat/175-promachos-v2",
+    "https://github.com/toolboxmd/chromeria/pull/1310"
+  ],
   "newFiles": [
     "apps/mobile/modules/t3-native-controls/android/src/main/res/drawable/t3_promachos.xml",
     "apps/mobile/src/features/layout/workspace/workspace-launch.test.ts",
@@ -1932,7 +1936,9 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/server/src/orchestration-v2/ThreadSearch.test.ts",
     "apps/server/src/orchestration-v2/ThreadSearch.ts",
     "packages/shared/src/threadFindText.test.ts",
-    "packages/shared/src/threadFindText.ts"
+    "packages/shared/src/threadFindText.ts",
+    "packages/client-runtime/src/state/projectGrouping.ts",
+    "packages/client-runtime/src/state/shell.ts"
   ],
   "sharedFiles": [
     "apps/mobile/src/features/threads/ThreadFeed.tsx",
