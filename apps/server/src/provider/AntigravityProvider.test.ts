@@ -7,6 +7,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSetupError,
+  type ProviderUsageAccess,
   type RuntimeMode,
   type ServerProviderUsageLimits,
 } from "@t3tools/contracts";
@@ -140,7 +141,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly enabled?: boolean;
     readonly safe?: boolean;
     readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
-    readonly usageAccess?: Effect.Effect<boolean>;
+    readonly usageAccess?: Effect.Effect<ProviderUsageAccess | undefined>;
     readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
   } = {},
 ) {
@@ -158,7 +159,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
       stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
       ...(options.auth ? { auth: options.auth } : {}),
       ...(options.probeUsage ? { probeUsage: options.probeUsage } : {}),
-      usageAccess: options.usageAccess ?? Effect.succeed(true),
+      usageAccess: options.usageAccess ?? Effect.succeed("allowed"),
       ...(options.rememberedRuntimeModes
         ? { rememberedRuntimeModes: options.rememberedRuntimeModes }
         : {}),
@@ -927,7 +928,7 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
   );
 
   it.effect(
-    "revoked usage access blocks user refreshes and clears limits while a check hangs; a grant reads",
+    "revoked usage access blocks user refreshes and clears limits while a check hangs; a denial is unsupported; a grant reads",
     () =>
       Effect.gen(function* () {
         const limits = (usedPercent: number) =>
@@ -937,13 +938,13 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
               { id: "gemini-weekly", kind: "weekly", label: "Gemini · Weekly", usedPercent },
             ],
           }) satisfies ServerProviderUsageLimits;
-        let allowed = true;
+        let access: ProviderUsageAccess | undefined = "allowed";
         const reads = yield* Ref.make(0);
         const usage = yield* Ref.make<Effect.Effect<ServerProviderUsageLimits>>(
           Effect.succeed(limits(10)),
         );
         const harness = yield* makeHarness({
-          usageAccess: Effect.sync(() => allowed),
+          usageAccess: Effect.sync(() => access),
           probeUsage: Ref.update(reads, (count) => count + 1).pipe(
             Effect.andThen(Ref.get(usage)),
             Effect.flatten,
@@ -970,7 +971,7 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         const hungRefresh = yield* harness.provider.snapshot.refresh.pipe(Effect.forkChild);
         yield* Effect.yieldNow;
 
-        allowed = false;
+        access = undefined;
         const denied = yield* harness.nextPublish(
           (snapshot) => snapshot.usageLimits?.needsUsageAccess === true,
         );
@@ -991,19 +992,40 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         yield* Effect.yieldNow;
         expect(yield* Ref.get(reads)).toBe(2);
 
+        // A grant after the unset state reads through the managed refresh.
+        access = "allowed";
+        yield* Ref.set(usage, Effect.succeed(limits(25)));
+        const granted = yield* harness.nextPublish(
+          (snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === 25,
+        );
+        yield* refreshUsage({ fresh: true });
+        expect((yield* granted)?.usageLimits).toEqual(limits(25));
+        expect(yield* Ref.get(reads)).toBe(3);
+
+        // An explicit denial reports limits as unsupported instead of asking again.
+        access = "denied";
+        const unsupported = yield* harness.nextPublish(
+          (snapshot) => snapshot.usageLimits?.unavailable?.reason === "unsupported",
+        );
+        yield* refreshUsage({ fresh: true }).pipe(Effect.forkChild);
+        const deniedLimits = (yield* unsupported)?.usageLimits;
+        expect(deniedLimits?.windows).toEqual([]);
+        expect(deniedLimits?.needsUsageAccess).toBeUndefined();
+        expect(yield* Ref.get(reads)).toBe(3);
+
         // Still inside the throttle of the last read, a new grant reads again.
-        allowed = true;
+        access = "allowed";
         yield* Ref.set(usage, Effect.succeed(limits(30)));
         const fresh = yield* harness.nextPublish(
           (snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === 30,
         );
         yield* refreshUsage({ fresh: true });
         expect((yield* fresh)?.usageLimits).toEqual(limits(30));
-        expect(yield* Ref.get(reads)).toBe(3);
+        expect(yield* Ref.get(reads)).toBe(4);
         // Automatic refreshes keep the interval again.
         yield* refreshUsage();
         yield* Effect.yieldNow;
-        expect(yield* Ref.get(reads)).toBe(3);
+        expect(yield* Ref.get(reads)).toBe(4);
       }),
   );
 });

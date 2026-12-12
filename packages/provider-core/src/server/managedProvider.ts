@@ -23,6 +23,7 @@ import * as Tracer from "effect/Tracer";
 import * as ProviderHost from "./ProviderHost.ts";
 import {
   applyUsageLimitsUpdate,
+  makeUnavailableUsageLimits,
   makeUsageLimits,
   resolveUsageLimitsAfterProbe,
 } from "./usageLimits.ts";
@@ -427,13 +428,17 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       const snapshotToPublish = yield* Ref.modify(snapshotStateRef, (state) => {
         const complete = update.complete && update.windows.length > 0;
         const previous = state.snapshot.usageLimits;
-        const usageLimits = update.needsUsageAccess
-          ? previous?.needsUsageAccess
+        const usageLimits = update.usageAccessDenied
+          ? previous?.unavailable?.reason === "unsupported"
             ? previous
-            : { checkedAt: update.checkedAt, windows: [], needsUsageAccess: true as const }
-          : complete
-            ? makeUsageLimits(update)
-            : applyUsageLimitsUpdate({ previous, update, checkedAt: update.checkedAt });
+            : makeUnavailableUsageLimits({ checkedAt: update.checkedAt, reason: "unsupported" })
+          : update.needsUsageAccess
+            ? previous?.needsUsageAccess
+              ? previous
+              : { checkedAt: update.checkedAt, windows: [], needsUsageAccess: true as const }
+            : complete
+              ? makeUsageLimits(update)
+              : applyUsageLimitsUpdate({ previous, update, checkedAt: update.checkedAt });
         const { auth } = state.snapshot;
         const label = update.windows.length > 0 ? update.authLabel : undefined;
         const relabel =
