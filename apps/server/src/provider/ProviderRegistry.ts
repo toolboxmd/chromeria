@@ -34,6 +34,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ModelManifest from "./ModelManifest.ts";
 import { applyProviderCompatibility } from "./providerCompatibility.ts";
+import { withBareSupport } from "./providerBareSupport.ts";
 import * as ServerConfig from "../config.ts";
 import { refreshPathFromLoginShell, refreshWindowsPath } from "../os-jank.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
@@ -503,13 +504,14 @@ const snapshotInstanceKey = (provider: ServerProvider): ProviderInstanceId => {
 };
 
 // Rebuilt instances have new PubSubs; capture their fresh closures instead of a closed source.
-const buildSnapshotSource = (instance: ProviderInstance): ProviderSnapshotSource => ({
-  instanceId: instance.instanceId,
-  driverKind: instance.driverKind,
-  getSnapshot: instance.snapshot.getSnapshot,
-  refresh: instance.snapshot.refresh,
-  streamChanges: instance.snapshot.streamChanges,
-});
+const buildSnapshotSource = (instance: ProviderInstance): ProviderSnapshotSource =>
+  withBareSupport(instance, {
+    instanceId: instance.instanceId,
+    driverKind: instance.driverKind,
+    getSnapshot: instance.snapshot.getSnapshot,
+    refresh: instance.snapshot.refresh,
+    streamChanges: instance.snapshot.streamChanges,
+  });
 
 export const layer = Layer.effect(
   ProviderRegistry,
@@ -1654,37 +1656,5 @@ export const layer = Layer.effect(
         return Stream.fromPubSub(changesPubSub);
       },
     } satisfies ProviderRegistry["Service"];
-  }),
-);
-
-export const layerEmpty: Layer.Layer<ProviderRegistry> = Layer.succeed(
-  ProviderRegistry,
-  ProviderRegistry.of({
-    getProviders: Effect.succeed([]),
-    refresh: Effect.fn("ProviderRegistry.refresh")(() => Effect.succeed([])),
-    refreshInstance: Effect.fn("ProviderRegistry.refreshInstance")(() => Effect.succeed([])),
-    reloadSecretsAndRefresh: Effect.fn("ProviderRegistry.reloadSecretsAndRefresh")(() =>
-      Effect.succeed([]),
-    ),
-    rebuildMissingAndRefresh: Effect.succeed([]),
-    applySecretAndRefresh: Effect.fn("ProviderRegistry.applySecretAndRefresh")(() =>
-      Effect.succeed([]),
-    ),
-    prepareUpdate: Effect.fn("ProviderRegistry.prepareUpdate")(() => Effect.void),
-    refreshAfterUpdate: Effect.fn("ProviderRegistry.refreshAfterUpdate")(() => Effect.succeed([])),
-    refreshWorkspaceSnapshot: Effect.fn("ProviderRegistry.refreshWorkspaceSnapshot")(() =>
-      Effect.succeed([]),
-    ),
-    runtimeModeLimits: Effect.fn("ProviderRegistry.runtimeModeLimits")(() => Effect.succeed([])),
-    invalidateModelCaches: Effect.fn("ProviderRegistry.invalidateModelCaches")(() => Effect.void),
-    refreshModelCatalog: Effect.void,
-    refreshUsageLimits: Effect.fn("ProviderRegistry.refreshUsageLimits")(() => Effect.void),
-    getProviderMaintenanceCapabilitiesForInstance: Effect.fn(
-      "ProviderRegistry.getProviderMaintenanceCapabilitiesForInstance",
-    )(() => Effect.die("ProviderRegistry.layerEmpty: maintenance capabilities unavailable")),
-    setProviderMaintenanceActionState: Effect.fn(
-      "ProviderRegistry.setProviderMaintenanceActionState",
-    )(() => Effect.succeed([])),
-    streamChanges: Stream.empty,
   }),
 );

@@ -892,6 +892,24 @@ describe("mobile composer drafts", () => {
     expect(cutComposerDraftImageIds(getComposerDraftSnapshot(key), environmentId).size).toBe(0);
   });
 
+  it("keeps a new task's Bare and Promachos marks through persistence and drops them once sent", () => {
+    const draftKey = "new-task:bare-project";
+    updateComposerDraftSettings(draftKey, { bare: true, promachos: true });
+    const draft = getComposerDraftSnapshot(draftKey);
+    expect(draft.bare).toBe(true);
+    const decoded = decodePersistedComposerState(
+      JSON.parse(JSON.stringify({ schemaVersion: 1, drafts: { [draftKey]: draft } })),
+    ).drafts[draftKey];
+    expect(decoded?.bare).toBe(true);
+    expect(decoded?.promachos).toBe(true);
+    const sent = clearComposerDraftContentState(
+      { [draftKey]: { ...decoded!, text: "Task", runtimeMode: "full-access" } },
+      draftKey,
+    );
+    expect(sent[draftKey]?.bare).toBeUndefined();
+    expect(sent[draftKey]?.promachos).toBeUndefined();
+  });
+
   it("drops duplicate attachments, releases their files, and keeps them on restore", async () => {
     const outboxLoad = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);
     onTestFinished(() => outboxLoad.mockRestore());
@@ -1770,6 +1788,52 @@ describe("mobile composer drafts", () => {
         merged,
       ),
     ).toEqual({});
+  });
+
+  it("returns merge-written settings to the snapshot but keeps user-edited ones", () => {
+    const draftKey = "environment-1:thread-1";
+    const snapshot: ComposerDraft = {
+      text: "typed before",
+      attachments: [],
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+    };
+    const merged: ComposerDraft = {
+      text: "typed before\n\nqueued text",
+      attachments: [],
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      bare: true,
+    };
+
+    const edited: ComposerDraft = {
+      text: "typed EDITED before\n\nqueued text",
+      attachments: [],
+      runtimeMode: "full-access",
+      interactionMode: "plan",
+      bare: true,
+    };
+
+    expect(undoComposerDraftMergeState({ [draftKey]: edited }, draftKey, snapshot, merged)).toEqual(
+      {
+        [draftKey]: {
+          text: "typed EDITED before",
+          attachments: [],
+          runtimeMode: "approval-required",
+          interactionMode: "plan",
+        },
+      },
+    );
+    // A Bare toggle made during the merge is the user's, so rollback keeps it.
+    const plainMerge: ComposerDraft = { ...merged, bare: undefined };
+    expect(
+      undoComposerDraftMergeState(
+        { [draftKey]: { ...plainMerge, bare: true } },
+        draftKey,
+        snapshot,
+        plainMerge,
+      )[draftKey]?.bare,
+    ).toBe(true);
   });
 
   it("takes out only what the merge inserted when the user edited during it", () => {
