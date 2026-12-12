@@ -373,7 +373,8 @@ const make = Effect.gen(function* () {
   const delegateGroup: RemoteDelegation["Service"]["delegateGroup"] = Effect.fn(
     "RemoteDelegation.delegateGroup",
   )(function* (scope, input, group) {
-    const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
+    const threadId = scope.thread.threadId;
+    const parent = yield* threads.getThreadRecords(threadId, ["runs", "subagents"]).pipe(
       Effect.mapError(
         () =>
           // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; any failed read is reported as thread not found
@@ -455,6 +456,7 @@ const make = Effect.gen(function* () {
       selection: parent.thread.purposeSelection,
       parentThreadId: parent.thread.id,
       parentRun,
+      nativeSubagents: parent.subagents,
     }).pipe(
       Effect.mapError(
         (error) => new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
@@ -640,7 +642,7 @@ const make = Effect.gen(function* () {
           message: "The destination is no longer linked here.",
         });
       }
-      const existing = (yield* threads.getThreadRecords(scope.thread.threadId, ["subagents"]).pipe(
+      const tasks = (yield* threads.getThreadRecords(scope.thread.threadId, ["subagents"]).pipe(
         Effect.mapError(
           () =>
             // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
@@ -649,7 +651,8 @@ const make = Effect.gen(function* () {
               message: "Unable to read the originating task identity.",
             }),
         ),
-      )).subagents.find(
+      )).subagents;
+      const existing = tasks.find(
         (task) =>
           task.remoteChild?.launch?.clientRequestId === `delegate:${scope.thread.threadId}:${key}`,
       );
@@ -712,6 +715,7 @@ const make = Effect.gen(function* () {
         selection: parent.thread.purposeSelection,
         parentThreadId: parent.thread.id,
         parentRun,
+        nativeSubagents: tasks,
         requireReference: prismRole === "worker" && !isRetry,
       }).pipe(
         Effect.mapError(
