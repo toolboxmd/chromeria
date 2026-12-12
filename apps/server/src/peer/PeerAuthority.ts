@@ -70,7 +70,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import * as PeerNoticeDelivery from "./PeerNoticeDelivery.ts";
+// Tag only: the delivery layer reaches ThreadManagementService and would close an import cycle.
+import * as PeerNoticeDelivery from "./PeerNoticeDeliveryService.ts";
 import * as Invocation from "../mcp/McpInvocationContext.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";

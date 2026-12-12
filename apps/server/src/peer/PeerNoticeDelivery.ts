@@ -1,29 +1,10 @@
-import {
-  CommandId,
-  MessageId,
-  OrchestratorMcpFailure,
-  OrchestratorMcpThreadSendResult,
-  type RunId,
-  type PeerReturnPair,
-} from "@t3tools/contracts";
-import * as Context from "effect/Context";
+import { CommandId, MessageId, OrchestratorMcpFailure } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
+import { PeerNoticeDelivery } from "./PeerNoticeDeliveryService.ts";
 
-/** The authority owner verifies the pair before entering ordinary thread intake. */
-export class PeerNoticeDelivery extends Context.Service<
-  PeerNoticeDelivery,
-  {
-    readonly deliver: (
-      pair: PeerReturnPair,
-      runId: RunId,
-      text: string,
-      mode: "auto" | "queue",
-      identity: string,
-    ) => Effect.Effect<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure>;
-  }
->()("t3/peer/PeerNoticeDelivery") {}
+export { PeerNoticeDelivery } from "./PeerNoticeDeliveryService.ts";
 
 export const unavailable: PeerNoticeDelivery["Service"] = {
   deliver: () =>
