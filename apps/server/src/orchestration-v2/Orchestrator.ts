@@ -20125,7 +20125,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         return;
       }
-      if (yield* prismRecovery.holdsFinalization(childThreadId, childRun.id)) return;
+      // An explicit Stop already cancelled this run's Prism recovery, so a queued successor that
+      // starts first must not hold the stopped follow-up's result back from the parent.
+      const stopRequested =
+        childRun.status === "interrupted" &&
+        childResult.turnItems.some(
+          (item) => item.runId === childRun.id && item.type === "run_interrupt_request",
+        );
+      if (!stopRequested && (yield* prismRecovery.holdsFinalization(childThreadId, childRun.id)))
+        return;
 
       const now = yield* DateTime.now;
       const result = subagentResultForRun(
