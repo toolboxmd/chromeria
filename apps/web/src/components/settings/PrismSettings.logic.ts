@@ -16,7 +16,11 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";
 import { colorKey } from "./ColorPicker.logic";
-import { planScopedSettingsClear, planScopedSettingsPatch } from "./scopedSettings";
+import {
+  isConnectedWithConfig,
+  planScopedSettingsClear,
+  planScopedSettingsPatch,
+} from "./scopedSettings";
 
 export function movePrismPreference<T extends Color>(
   models: readonly T[],
@@ -219,12 +223,40 @@ function withProjectEntries(
   };
 }
 
+/**
+ * Role kits must match across All environments, so a write waits until every selected one can
+ * take it; the generic planner would skip unready environments and the barrier would see success.
+ */
+function unreadyAllEnvironmentsPlan(
+  scope: Parameters<typeof planScopedSettingsPatch>[0],
+  environments: Parameters<typeof planScopedSettingsPatch>[1],
+): ReturnType<typeof planScopedSettingsPatch> | null {
+  if (scope.kind !== "all") return null;
+  const unready = scope.environmentIds.flatMap((id) => {
+    const environment = environments.find((candidate) => candidate.environmentId === id);
+    if (!environment) return [id];
+    return isConnectedWithConfig(environment) ? [] : [environment.label];
+  });
+  if (unready.length === 0) return null;
+  const labels = unready.join(", ");
+  return {
+    serverWrites: [],
+    clientPatch: {},
+    hasClientWrite: false,
+    unavailableReason: m(
+      msg`Nothing was saved. These selected environments are not connected or are still loading settings: ${{ labels }}. Try again when they are ready, or select one environment.`,
+    ),
+  };
+}
+
 /** One role edit; a project override stores only the edited role field or lane. */
 export function planPrismRolePatch(
   scope: Parameters<typeof planScopedSettingsPatch>[0],
   environments: Parameters<typeof planScopedSettingsPatch>[1],
   update: PrismRoleUpdate,
 ): ReturnType<typeof planScopedSettingsPatch> {
+  const unready = unreadyAllEnvironmentsPlan(scope, environments);
+  if (unready) return unready;
   const patch = prismRolePatch(update);
   // The generic planner completes object values from the effective kits;
   // a project's Prism override keeps only what it set.
@@ -246,11 +278,14 @@ export function planPrismKitsReset(
   roles: readonly PrismRole[],
 ): ReturnType<typeof planScopedSettingsPatch> {
   if (scope.kind !== "project" && scope.kind !== "checkout") {
-    return planScopedSettingsPatch(scope, environments, {
-      prismRoles: Object.fromEntries(
-        roles.map((role) => [role, DEFAULT_SERVER_SETTINGS.prismRoles[role]]),
-      ),
-    });
+    return (
+      unreadyAllEnvironmentsPlan(scope, environments) ??
+      planScopedSettingsPatch(scope, environments, {
+        prismRoles: Object.fromEntries(
+          roles.map((role) => [role, DEFAULT_SERVER_SETTINGS.prismRoles[role]]),
+        ),
+      })
+    );
   }
   return withProjectEntries(
     planScopedSettingsClear(scope, environments, ["prismRoles"]),

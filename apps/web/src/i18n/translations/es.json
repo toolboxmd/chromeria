@@ -19064,6 +19064,11 @@
   "1c1929d5704758d3": "Entornos vinculados",
   "b8ecb2cb20ab8cdb": "Avanzado",
   "58ffcfea4554cae0": "El trabajo nuevo usa estos permisos. El trabajo delegado existente conserva su límite original.",
+  "dec2db9b23825faf": [
+    "No se guardó nada. Estos entornos seleccionados no están conectados o aún están cargando la configuración: ",
+    ["labels"],
+    ". Vuelve a intentarlo cuando estén listos o selecciona un solo entorno."
+  ],
   "ab4edfcbe8583e10": "Selecciona un entorno específico para editar los respaldos de instancia.",
   "ca34f4835e379673": "Fácil",
   "1c42b852c4ad3ca5": "Media",

@@ -19082,6 +19082,11 @@
   "1c1929d5704758d3": "Ambientes vinculados",
   "b8ecb2cb20ab8cdb": "Avançado",
   "58ffcfea4554cae0": "Novos trabalhos usam estas permissões. O trabalho delegado existente mantém seu limite original.",
+  "dec2db9b23825faf": [
+    "Nada foi salvo. Estes ambientes selecionados não estão conectados ou ainda estão carregando as configurações: ",
+    ["labels"],
+    ". Tente novamente quando estiverem prontos ou selecione um único ambiente."
+  ],
   "ab4edfcbe8583e10": "Selecione um ambiente específico para editar os fallbacks de instância.",
   "ca34f4835e379673": "Fácil",
   "1c42b852c4ad3ca5": "Médio",

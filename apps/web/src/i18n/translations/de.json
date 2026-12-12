@@ -19139,6 +19139,11 @@
   "1c1929d5704758d3": "Verknüpfte Umgebungen",
   "b8ecb2cb20ab8cdb": "Erweitert",
   "58ffcfea4554cae0": "Neue Arbeit verwendet diese Berechtigungen. Bereits delegierte Arbeit behält ihre ursprüngliche Obergrenze.",
+  "dec2db9b23825faf": [
+    "Nichts wurde gespeichert. Diese ausgewählten Umgebungen sind nicht verbunden oder laden noch ihre Einstellungen: ",
+    ["labels"],
+    ". Versuche es erneut, wenn sie bereit sind, oder wähle eine einzelne Umgebung."
+  ],
   "ab4edfcbe8583e10": "Wähle eine bestimmte Umgebung aus, um Instanz-Fallbacks zu bearbeiten.",
   "ca34f4835e379673": "Leicht",
   "1c42b852c4ad3ca5": "Mittel",

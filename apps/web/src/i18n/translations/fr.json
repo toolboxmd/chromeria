@@ -19151,6 +19151,11 @@
   "1c1929d5704758d3": "Environnements associés",
   "b8ecb2cb20ab8cdb": "Avancé",
   "58ffcfea4554cae0": "Le nouveau travail utilise ces permissions. Le travail délégué existant conserve son plafond d’origine.",
+  "dec2db9b23825faf": [
+    "Rien n’a été enregistré. Ces environnements sélectionnés ne sont pas connectés ou chargent encore leurs paramètres : ",
+    ["labels"],
+    ". Réessayez lorsqu’ils sont prêts, ou sélectionnez un seul environnement."
+  ],
   "ab4edfcbe8583e10": "Sélectionnez un environnement spécifique pour modifier les instances de secours.",
   "ca34f4835e379673": "Facile",
   "1c42b852c4ad3ca5": "Moyen",
