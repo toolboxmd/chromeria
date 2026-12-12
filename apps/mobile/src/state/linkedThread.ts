@@ -3,40 +3,14 @@ import {
   connectLinkedEnvironment,
   type LinkedThreadTarget,
 } from "@t3tools/client-runtime/linked-thread";
-import type { EnvironmentId, OrchestrationV2Subagent } from "@t3tools/contracts";
 import { useState } from "react";
 
 import { connectPairingUrl, reachesEnvironment } from "../connection/onboarding";
 import { linkedEnvironmentPrefillAtom } from "../features/connection/linkedEnvironmentPrefill";
 import { buildPairingUrl } from "../features/connection/pairing";
-import { useEnvironments } from "./environments";
-import { peerLinkEnvironment, useLinkedEnvironments } from "./peerLinks";
+import { peerLinkEnvironment } from "./peerLinks";
 import { useEnvironmentQuery } from "./query";
 import { useAtomCommand } from "./use-atom-command";
-
-/**
- * What places a delegated task's thread: this app's own connections, and the links `environmentId`
- * holds. Links are listed only while a task runs somewhere this app is not connected to.
- */
-export function useLinkedThreadReach(
-  environmentId: EnvironmentId,
-  subagents: ReadonlyArray<Pick<OrchestrationV2Subagent, "childThreadId" | "remoteChild">>,
-) {
-  const { presentationById } = useEnvironments();
-  const ownConnection = (id: EnvironmentId) => {
-    const own = presentationById.get(id);
-    return own && { connected: own.connection.phase === "connected" };
-  };
-  const remote = subagents.flatMap((subagent) =>
-    subagent.childThreadId === null &&
-    subagent.remoteChild !== undefined &&
-    ownConnection(subagent.remoteChild.environmentId)?.connected !== true
-      ? [subagent.remoteChild.environmentId]
-      : [],
-  );
-  const links = useLinkedEnvironments(remote.length > 0 ? environmentId : null, remote);
-  return { ownConnection, isLinked: (id: EnvironmentId) => links.has(id) };
-}
 
 export type LinkedEnvironmentConnectState =
   | { readonly phase: "idle" | "connecting" }

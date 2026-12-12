@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -51,6 +52,9 @@ import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 
 const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
+  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provide(Layer.mock(BareLaunch.BareLaunch)({})),
+  Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
 );
@@ -554,7 +558,21 @@ const cancelBackgroundOnlyTask = (
             ...scope,
             thread: { ...scope.thread!, threadId: task.childThreadId! },
           };
-          const delegated = yield* service.delegateTask(childScope, { task: "Reply OK." });
+          const delegated = yield* service.delegateTask(childScope, {
+            task: "Reply OK.",
+            purposeIntent: {
+              version: 1,
+              intent: {
+                type: "reference",
+                reference: {
+                  host: "github.com",
+                  repository: "example/repo",
+                  kind: "issue",
+                  number: 1,
+                },
+              },
+            },
+          });
           assert.equal(delegated.status, "starting");
           return undefined;
         }
