@@ -1,4 +1,5 @@
 import { ReadAloudSection } from "./ReadAloudSection";
+import { PromachosVoiceSection } from "./PromachosVoiceSection";
 import { msg, useGT, useMessages, type Msg } from "gt-react-native";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
@@ -468,6 +469,7 @@ export function SettingsVoiceAdvancedRouteScreen() {
           })}
         </SettingsSection>
         <ReadAloudSection />
+        <PromachosVoiceSection />
       </ScrollView>
     </SettingsScreen>
   );

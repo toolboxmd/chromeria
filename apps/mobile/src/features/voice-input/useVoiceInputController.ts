@@ -46,7 +46,7 @@ export function useVoiceInputController(input: {
 
   const start = useCallback(() => {
     const captured = latestInput.current;
-    if (!captured.ownerKey || captured.disabled) return;
+    if (!captured.ownerKey || captured.disabled || global.isBlockedByVoiceCall) return;
     void session.start({
       ...createVoiceInputTarget(
         captured.ownerKey,
@@ -61,12 +61,13 @@ export function useVoiceInputController(input: {
       ),
       label: captured.label,
     });
-  }, [session]);
+  }, [session, global.isBlockedByVoiceCall]);
   const owns = global.ownerKey === input.ownerKey;
   const state = owns ? global.state : IDLE_STATE;
   const isBusy = voiceInputBlocksSubmission(state);
   return {
     isAvailable: global.isAvailable && (!global.isBusy || global.ownerKey === input.ownerKey),
+    isBlockedByVoiceCall: global.isBlockedByVoiceCall,
     state,
     audioLevels: global.audioLevels,
     elapsedSeconds: global.elapsedSeconds,
