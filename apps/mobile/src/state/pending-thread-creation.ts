@@ -170,8 +170,21 @@ export function pendingThreadCreationShell(
   if (!creation || !modelSelection) {
     return null;
   }
-  return sharedPendingThreadCreationShell(
-    { ...message, modelSelection, creation },
-    deriveUnsentThreadTitle(message, resolve),
-  );
+  return {
+    ...sharedPendingThreadCreationShell(
+      { ...message, modelSelection, creation },
+      deriveUnsentThreadTitle(message, resolve),
+    ),
+    // Fork: the queued thread lists under the purpose its first message declared.
+    purposeSelection: {
+      revision: 0,
+      scope:
+        message.purposeIntent?.intent.type === "reference"
+          ? { type: "single", reference: message.purposeIntent.intent.reference }
+          : {
+              type: "unscoped",
+              reason: message.purposeIntent === undefined ? "legacy_no_intent" : "deliberate",
+            },
+    },
+  };
 }

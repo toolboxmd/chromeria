@@ -1,6 +1,7 @@
 import { Button } from "../../components/ui/Button";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import * as Dialog from "../../components/ui/Dialog";
+import { purposeSelectionOf } from "@t3tools/contracts";
 import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import {
   makeMcpAppHost,
@@ -26,7 +27,7 @@ import { AsyncResult } from "effect/reactivity";
 import Constants from "expo-constants";
 import { msg, T, useGT, Var } from "gt-react-native";
 import { useNavigation } from "@react-navigation/native";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { use, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Platform, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
@@ -41,7 +42,7 @@ import { uuidv4 } from "../../lib/uuid";
 import { webViewDecelerationRate } from "../../lib/webViewDecelerationRate";
 import { useAssetUrlState } from "../../state/assets";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { resolveThreadLink, useThreadShell } from "../../state/entities";
+import { resolveThreadLink, useServerConfigs, useThreadShell } from "../../state/entities";
 import { mcpAppEnvironment } from "../../state/mcpApps";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
@@ -51,6 +52,7 @@ import { useAppearancePreferences } from "../settings/appearance/AppearancePrefe
 import { mcpAppRelayDocument } from "./mcpAppRelayDocument";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
 import { MCP_APP_INLINE_MAX_HEIGHT, mcpAppInlineHeight } from "./mcpAppSizing";
+import { PromachosChatContext } from "../promachos/PromachosBubbles";
 
 const ROW_BOTTOM_MARGIN = 8;
 const PRODUCT_NAME = "T3 Code";
@@ -212,9 +214,12 @@ export function ThreadMcpApp(props: {
   const conversation = useThreadShell(
     scopeThreadRef(props.environmentId, props.conversationThreadId),
   );
+  const serverConfigs = useServerConfigs();
   const awaitingUser =
     conversation?.hasPendingApprovals === true || conversation?.hasPendingUserInput === true;
   const live = {
+    conversation,
+    serverConfigs,
     awaitingUser,
     theme,
     props,
@@ -393,7 +398,22 @@ export function ThreadMcpApp(props: {
           throw new McpAppHostRefusal({ message: "Declined by the user." });
         }
         requireCurrentDocument();
+        const current = latest.current;
         await enqueueThreadOutboxMessage({
+          ...(current.conversation === null ||
+          current.serverConfigs
+            .get(current.props.environmentId)
+            ?.environment.capabilities.executionPurposeVersions?.includes(1) !== true
+            ? {}
+            : {
+                purposeIntent: {
+                  version: 1,
+                  intent: {
+                    type: "selection",
+                    expectedRevision: purposeSelectionOf(current.conversation).revision,
+                  },
+                },
+              }),
           environmentId: latest.current.props.environmentId,
           threadId: latest.current.props.conversationThreadId,
           messageId: MessageId.make(uuidv4()),
@@ -541,7 +561,10 @@ export function ThreadMcpApp(props: {
   if (presentedFullscreen) {
     return (
       <View
-        style={{ height: framedHeight, marginBottom: ROW_BOTTOM_MARGIN }}
+        style={{
+          height: framedHeight,
+          marginBottom: use(PromachosChatContext) ? 0 : ROW_BOTTOM_MARGIN,
+        }}
         className="items-center justify-center rounded-lg border border-border"
       >
         <Text className="text-sm text-foreground-muted">
@@ -556,7 +579,10 @@ export function ThreadMcpApp(props: {
   if (closed) {
     return (
       <View
-        style={{ height: framedHeight, marginBottom: ROW_BOTTOM_MARGIN }}
+        style={{
+          height: framedHeight,
+          marginBottom: use(PromachosChatContext) ? 0 : ROW_BOTTOM_MARGIN,
+        }}
         className="items-center justify-center gap-2 rounded-lg border border-border"
       >
         <Text className="text-sm text-foreground-muted">
@@ -581,7 +607,14 @@ export function ThreadMcpApp(props: {
   const framed = app.prefersBorder === true && !fullscreen && !unsupported;
   return (
     <View
-      style={fullscreen ? { flex: 1 } : { height: framedHeight, marginBottom: ROW_BOTTOM_MARGIN }}
+      style={
+        fullscreen
+          ? { flex: 1 }
+          : {
+              height: framedHeight,
+              marginBottom: use(PromachosChatContext) ? 0 : ROW_BOTTOM_MARGIN,
+            }
+      }
       className={framed ? "overflow-hidden rounded-lg border border-border" : undefined}
     >
       {unsupported ? (
