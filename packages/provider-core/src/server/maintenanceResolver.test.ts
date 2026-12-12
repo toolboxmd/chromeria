@@ -77,6 +77,21 @@ const miseToolUpdate = makePackageManagedProviderMaintenanceResolver({
   mise: { tool: "package-tool" },
   nativeUpdate: null,
 });
+const claudeNativeUpdate = makePackageManagedProviderMaintenanceResolver({
+  provider: driver("claudeAgent"),
+  npmPackageName: "@anthropic-ai/claude-code",
+  nativeUpdate: {
+    args: ["update"],
+    isCommandPath: (commandPath) => {
+      const normalized = normalizeCommandPath(commandPath);
+      return (
+        normalized.endsWith("/.local/bin/claude") ||
+        normalized.endsWith("/.local/bin/claude.exe") ||
+        normalized.includes("/.local/share/claude/")
+      );
+    },
+  },
+});
 const installedPackageToolProvider: ServerProvider = {
   instanceId: ProviderInstanceId.make("packageTool"),
   driver: driver("packageTool"),
@@ -977,6 +992,70 @@ it.layer(
         },
       });
     }),
+  );
+
+  it.effect.skipIf(!symlinksSupported || windowsHost)(
+    "keeps a ~/.local/bin/claude symlink into a mise claude install manual-only",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* makeTempDir("t3-claude-mise-link");
+        const target = NodePath.join(tempDir, "mise", "installs", "claude", "2.1.289", "claude");
+        writeExecutable(target);
+        const link = NodePath.join(tempDir, ".local", "bin", "claude");
+        NodeFS.mkdirSync(NodePath.dirname(link), { recursive: true });
+        NodeFS.symlinkSync(target, link);
+
+        const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
+          claudeNativeUpdate,
+          { binaryPath: link, env: { PATH: "" } },
+        ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
+
+        expect(capabilities.update).toBeNull();
+      }),
+  );
+
+  it.effect.skipIf(!symlinksSupported || windowsHost)(
+    "keeps a real native Claude install on claude update",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* makeTempDir("t3-claude-native");
+        const target = NodePath.join(tempDir, ".local", "share", "claude", "versions", "2.1.299");
+        writeExecutable(target);
+        const link = NodePath.join(tempDir, ".local", "bin", "claude");
+        NodeFS.mkdirSync(NodePath.dirname(link), { recursive: true });
+        NodeFS.symlinkSync(target, link);
+
+        const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
+          claudeNativeUpdate,
+          { binaryPath: link, env: { PATH: "" } },
+        ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
+
+        expect(capabilities.update).toMatchObject({
+          executable: link,
+          args: ["update"],
+          lockKey: "claudeAgent-native",
+        });
+      }),
+  );
+
+  it.effect.skipIf(!symlinksSupported || windowsHost)(
+    "keeps a ~/.local/bin/claude symlink into the Homebrew mise keg manual-only",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* makeTempDir("t3-claude-mise-keg");
+        const target = NodePath.join(tempDir, "Cellar", "mise", "2026.10.4", "bin", "mise");
+        writeExecutable(target);
+        const link = NodePath.join(tempDir, ".local", "bin", "claude");
+        NodeFS.mkdirSync(NodePath.dirname(link), { recursive: true });
+        NodeFS.symlinkSync(target, link);
+
+        const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
+          claudeNativeUpdate,
+          { binaryPath: link, env: { PATH: "" } },
+        ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
+
+        expect(capabilities.update).toBeNull();
+      }),
   );
 
   it("recognizes Homebrew kegs and casks from the real executable path", () => {
