@@ -4952,7 +4952,7 @@ sources and reasons.
   "id": "bridge-linked-thread",
   "purpose": "An environment session can validate a thread on a linked environment and send one message into it, through the peer tools the destination already serves.",
   "issues": ["https://github.com/toolboxmd/chromeria/issues/1308"],
-  "prs": ["https://github.com/toolboxmd/chromeria/compare/main...feat/bridge-linked-thread"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1311"],
   "newFiles": [
     "apps/server/src/fork/bridgeLinkedThread.ts",
     "apps/server/src/fork/bridgeLinkedThread.test.ts"
