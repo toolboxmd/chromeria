@@ -13,7 +13,7 @@ test(
       await t3.open("/settings/connections");
       await pairSecondServer(screen, await server.ready);
       await server.stop();
-      await screen.getByText(/^Scenario is (reconnecting|offline)$/).waitFor();
+      await screen.getByText("T3 Code on Scenario did not answer", { exact: true }).waitFor();
 
       await app.open("/settings/prism");
       await screen.getByRole("button", "Reset role settings", { exact: true }).tap();
