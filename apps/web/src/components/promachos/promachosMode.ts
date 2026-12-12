@@ -4,24 +4,33 @@
  * project the sidebar merges with one, so the Promachos runs on any machine.
  */
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import type { EnvironmentId, ProjectId, ScopedProjectRef } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { useRouter } from "@tanstack/react-router";
 import { useEffect, useSyncExternalStore } from "react";
 import * as Schema from "effect/Schema";
+import { Atom } from "effect/reactivity";
 
 import { promachosMultipleModelSelections } from "@t3tools/client-runtime/promachos/start";
 
+import { environmentCatalog } from "../../connection/catalog";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
-import { useClientSettings } from "../../hooks/useSettings";
+import { useClientSettings, useClientSettingsHydrationStatus } from "../../hooks/useSettings";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useProjects, useServerConfigs, useThreadShell } from "../../state/entities";
+import { environmentPresentations } from "../../state/presentation";
+import { environmentProjects } from "../../state/projects";
+import { serverEnvironment } from "../../state/server";
+import { environmentShell } from "../../state/shell";
 import { useThreadRouteTarget } from "../../hooks/useThreadRouteTarget";
 import { resolveThreadRouteTarget } from "../../threadRoutes";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import {
   NO_PROMACHOS_VIEW_PLACES,
+  promachosOpenPlaceView,
   promachosViewPath,
   recordPromachosPlace,
   threadRouteTargetHref,
@@ -35,6 +44,29 @@ import {
 } from "@t3tools/client-runtime/promachos/conversations";
 
 const PROMACHOS_MODE_STORAGE_KEY = "chromeria:promachos-mode";
+
+const NO_MEMBERSHIP_FACTS = { ready: false as const };
+
+/** Per-environment live-versus-cache facts. Not ready until the catalog is. */
+const promachosMembershipFactsAtom = Atom.make((get) => {
+  const catalog = get(environmentCatalog.catalogValueAtom);
+  if (!catalog.isReady) return NO_MEMBERSHIP_FACTS;
+  const configs = get(environmentPresentations.serverConfigsAtom);
+  const live = new Map<EnvironmentId, { settingsLive: boolean; projectsLive: boolean }>();
+  for (const environmentId of enabledEnvironmentIds(catalog)) {
+    live.set(environmentId, {
+      settingsLive:
+        configs.has(environmentId) && get(serverEnvironment.configLiveAtom(environmentId)),
+      projectsLive: get(environmentShell.statusAtom(environmentId)) === "live",
+    });
+  }
+  return {
+    ready: true as const,
+    live,
+    configs,
+    projects: get(environmentProjects.projectsAtom),
+  };
+}).pipe(Atom.withLabel("promachos-membership-facts"));
 
 export function usePromachosMode(): [boolean, (enabled: boolean) => void] {
   const [enabled, setEnabled] = useLocalStorage(PROMACHOS_MODE_STORAGE_KEY, false, Schema.Boolean);
@@ -86,19 +118,31 @@ export function useRecordPromachosViewPlace(): void {
   const draft = useComposerDraftStore((store) =>
     target?.kind === "draft" ? store.getDraftSession(target.draftId) : null,
   );
-  const { refs } = usePromachosHome();
   const router = useRouter();
   const open = thread ?? draft;
-  // Unknown until the thread's own environment has sent its settings: a home thread would read
-  // as Code's. Other machines do not matter; a later correction moves the place to its view.
-  const configs = useServerConfigs();
+  // The thread's own environment must have answered live. A cached config would call a home
+  // conversation Code, and leaving the page would never correct that place.
+  const facts = useAtomValue(promachosMembershipFactsAtom);
+  const grouping = useClientSettings(selectProjectGroupingSettings);
+  const hydration = useClientSettingsHydrationStatus();
+  const settingsReady = hydration === "ready" || hydration === "failed";
   const [promachosMode] = usePromachosMode();
+  const projectRef = open == null ? null : scopeProjectRef(open.environmentId, open.projectId);
+  const own =
+    facts.ready && projectRef !== null ? facts.live.get(projectRef.environmentId) : undefined;
+  const homes = facts.ready ? promachosHomes(facts.configs, facts.projects, null) : [];
+  const namedHomes = facts.ready
+    ? [...facts.configs.values()].filter((config) => config.settings.promachosHome !== null).length
+    : 0;
   const view: PromachosView | null =
-    target === null || !open || !configs.has(open.environmentId)
+    projectRef === null || !settingsReady || !facts.ready
       ? null
-      : isInPromachosHome(scopeProjectRef(open.environmentId, open.projectId), refs)
-        ? "promachos"
-        : "code";
+      : promachosOpenPlaceView({
+          ownSettingsLive: own?.settingsLive === true,
+          ownProjectsLive: own?.projectsLive === true,
+          inHome: isInPromachosHome(projectRef, promachosHomeRefs(facts.projects, homes, grouping)),
+          namedHomeMissing: homes.length < namedHomes,
+        });
   const path = target === null ? null : threadRouteTargetHref(router, target);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records the open thread in module state; links, history and the palette open threads, so no single handler can
   useEffect(() => {

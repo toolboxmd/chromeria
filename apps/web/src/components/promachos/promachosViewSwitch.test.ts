@@ -1,14 +1,50 @@
+import { promachosMembership } from "@t3tools/client-runtime/promachos/conversations";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   followCodeSidebarRoute,
   NO_PROMACHOS_VIEW_PLACES,
+  promachosOpenPlaceView,
   promachosViewPath,
   recordPromachosPlace,
+  type PromachosViewPlaces,
 } from "./promachosViewSwitch";
 
 const chat = (path: string) => ({ view: "promachos" as const, path });
 const code = (path: string) => ({ view: "code" as const, path });
+
+function remember(
+  places: PromachosViewPlaces,
+  place: Parameters<typeof promachosOpenPlaceView>[0],
+  path: string,
+): PromachosViewPlaces {
+  const view = promachosOpenPlaceView(place);
+  return view === null ? places : recordPromachosPlace(places, { view, path }, true);
+}
+
+const cachedPhone = {
+  ownSettingsLive: false,
+  ownProjectsLive: true,
+  inHome: false,
+  namedHomeMissing: false,
+};
+const knownHome = {
+  ownSettingsLive: true,
+  ownProjectsLive: true,
+  inHome: true,
+  namedHomeMissing: false,
+};
+const outsideHome = {
+  ownSettingsLive: true,
+  ownProjectsLive: true,
+  inHome: false,
+  namedHomeMissing: false,
+};
+
+function switchToCode(places: PromachosViewPlaces): string {
+  return promachosViewPath({ to: "code", places, path: "/", openThreadView: null });
+}
 
 describe("Promachos view places", () => {
   it("returns each view to the thread last open in it, however that thread was opened", () => {
@@ -52,6 +88,84 @@ describe("Promachos view places", () => {
         path: "/env/chat-1",
         openThreadView: "promachos",
       }),
+    ).toBe("/");
+  });
+
+  it("does not reopen a conversation left before the home on another environment was known", () => {
+    // The phone's environment still shows a cached copy that names no home. The conversation
+    // was created there. This client must not treat it as Code, or leaving it and switching
+    // to Code navigates back to it.
+    const phone = {
+      environmentId: EnvironmentId.make("env-phone"),
+      projectId: ProjectId.make("home-phone"),
+    };
+    const desktop = {
+      environmentId: EnvironmentId.make("env-desktop"),
+      projectId: ProjectId.make("home-desktop"),
+    };
+    const project = (ref: typeof phone) => ({
+      environmentId: ref.environmentId,
+      id: ref.projectId,
+      workspaceRoot: `/${ref.environmentId}/promachos`,
+      repositoryIdentity: {
+        canonicalKey: "github.com/me/promachos",
+        locator: {
+          source: "git-remote" as const,
+          remoteName: "origin",
+          remoteUrl: "github.com/me/promachos",
+        },
+      },
+    });
+    const named = (projectId: string | null) => ({
+      settings: { promachosHome: projectId === null ? null : ProjectId.make(projectId) },
+    });
+    const grouping = {
+      sidebarProjectGroupingMode: "repository" as const,
+      sidebarProjectGroupingOverrides: {},
+    };
+    const projects = [project(desktop), project(phone)];
+    // The phone's settings are still the launch cache, so membership cannot say "out".
+    expect(
+      promachosMembership({
+        projectRef: phone,
+        configs: new Map([
+          [desktop.environmentId, named("home-desktop")],
+          [phone.environmentId, named(null)],
+        ]),
+        projects,
+        grouping,
+        environments: [
+          { settingsLive: true, projectsLive: true },
+          { settingsLive: false, projectsLive: true },
+        ],
+      }),
+    ).toBe("unknown");
+    const path = "/env-phone/phone-chat";
+    let places = remember(NO_PROMACHOS_VIEW_PLACES, cachedPhone, path);
+    // The user leaves the conversation. Nothing records it again.
+    expect(switchToCode(places)).toBe("/");
+
+    // A Code thread already open stays Code's place; the unknown conversation must not replace it.
+    places = remember(
+      recordPromachosPlace(NO_PROMACHOS_VIEW_PLACES, code("/env-desktop/code-1"), false),
+      cachedPhone,
+      path,
+    );
+    expect(switchToCode(places)).toBe("/env-desktop/code-1");
+
+    // Once the phone answers live and the open conversation is in the home, Code does not keep it.
+    places = remember(NO_PROMACHOS_VIEW_PLACES, knownHome, path);
+    expect(promachosViewPath({ to: "code", places, path, openThreadView: "promachos" })).toBe("/");
+  });
+
+  it("still returns Code to a thread that is outside the home", () => {
+    // Another environment still on its cache does not erase this. Code keeps its own thread.
+    const places = remember(NO_PROMACHOS_VIEW_PLACES, outsideHome, "/env-desktop/code-1");
+    expect(switchToCode(places)).toBe("/env-desktop/code-1");
+    expect(
+      switchToCode(
+        remember(NO_PROMACHOS_VIEW_PLACES, { ...outsideHome, namedHomeMissing: true }, "/env/x"),
+      ),
     ).toBe("/");
   });
 

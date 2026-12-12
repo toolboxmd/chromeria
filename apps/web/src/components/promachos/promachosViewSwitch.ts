@@ -14,6 +14,22 @@ import {
 
 export type PromachosView = "code" | "promachos";
 
+/**
+ * Which view an open thread belongs to, or null while its own environment has not answered live
+ * or a named home's project has not arrived. A cached "no" would record a conversation from
+ * another device as Code, and leaving it would not correct that. Another environment still on
+ * its cache does not matter: Code threads stay remembered.
+ */
+export function promachosOpenPlaceView(input: {
+  readonly ownSettingsLive: boolean;
+  readonly ownProjectsLive: boolean;
+  readonly inHome: boolean;
+  readonly namedHomeMissing: boolean;
+}): PromachosView | null {
+  if (!input.ownSettingsLive || !input.ownProjectsLive || input.namedHomeMissing) return null;
+  return input.inHome ? "promachos" : "code";
+}
+
 export const threadRouteTargetKey = (target: ThreadRouteTarget | null): string | null =>
   target === null
     ? null
