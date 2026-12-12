@@ -7,11 +7,14 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentId,
+  OrchestratorMcpClientRequestId,
   OrchestratorMcpFailure,
   ThreadId,
 } from "@t3tools/contracts";
+import { sha256 } from "@noble/hashes/sha2";
 import * as ByteSize from "effect/ByteSize";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
@@ -26,7 +29,6 @@ const PREFIX = "/api/orchestration/linked-threads";
 const PATH = new RegExp(`^${PREFIX}/([^/]+)/([^/]+)$`);
 const MAX_BODY = 200_000;
 const MAX_TEXT = 120_000;
-const MAX_REQUEST_ID = 512;
 
 const limits = {
   runtimeMode: "full-access",
@@ -47,10 +49,15 @@ const SendResult = Schema.Struct({
 });
 const SendBody = Schema.Struct({
   text: Schema.String,
-  clientRequestId: Schema.String,
+  clientRequestId: OrchestratorMcpClientRequestId,
 });
 const isPeerFailure = Schema.is(OrchestratorMcpFailure);
-const decodeSendBody = Schema.decodeUnknownOption(SendBody);
+const decodeSendBody = Schema.decodeUnknownEffect(SendBody);
+
+// Receipts on the destination are one namespace for the shared peer session.
+// Binding the id to the calling session keeps another session's retry from replaying or rejecting this send.
+const peerRequestId = (sessionId: string, clientRequestId: string) =>
+  Hex.encode(sha256(new TextEncoder().encode(`${sessionId}\0${clientRequestId}`)));
 
 const json = (status: number, body: unknown) =>
   HttpServerResponse.jsonUnsafe(body, { status, headers: { "cache-control": "no-store" } });
@@ -147,30 +154,34 @@ export const layer = HttpRouter.use((router) =>
       if (!admitted.scopes.includes(scope)) return reason(403, "scope_required");
       const target = yield* targetOf();
       if (HttpServerResponse.isHttpServerResponse(target)) return target;
+      // A bad POST must not reach the peer. An unavailable peer would otherwise hide invalid_body.
+      let body: typeof SendBody.Type | undefined;
+      if (send) {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const raw = yield* request.json.pipe(
+          Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(MAX_BODY)),
+          Effect.option,
+        );
+        if (Option.isNone(raw)) return reason(400, "invalid_body");
+        const decoded = yield* decodeSendBody(raw.value).pipe(Effect.option);
+        if (
+          Option.isNone(decoded) ||
+          decoded.value.text.trim().length === 0 ||
+          decoded.value.text.length > MAX_TEXT
+        ) {
+          return reason(400, "invalid_body");
+        }
+        if (admitted.sessionId.length === 0) return reason(401, "unauthorized");
+        body = decoded.value;
+      }
       const thread = yield* readThread(target);
       if (HttpServerResponse.isHttpServerResponse(thread)) return thread;
-      if (!send) {
+      if (!send || body === undefined) {
         return json(200, {
           threadId: thread.threadId,
           archived: false,
           readOnly: false,
         });
-      }
-      const request = yield* HttpServerRequest.HttpServerRequest;
-      const raw = yield* request.json.pipe(
-        Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(MAX_BODY)),
-        Effect.option,
-      );
-      if (Option.isNone(raw)) return reason(400, "invalid_body");
-      const body = decodeSendBody(raw.value);
-      if (
-        Option.isNone(body) ||
-        body.value.text.trim().length === 0 ||
-        body.value.text.length > MAX_TEXT ||
-        body.value.clientRequestId.trim().length === 0 ||
-        body.value.clientRequestId.length > MAX_REQUEST_ID
-      ) {
-        return reason(400, "invalid_body");
       }
       const sent = yield* peers
         .call({
@@ -178,9 +189,9 @@ export const layer = HttpRouter.use((router) =>
           tool: "t3_thread_send",
           arguments: {
             threadId: target.threadId,
-            message: body.value.text,
+            message: body.text,
             mode: "auto",
-            clientRequestId: body.value.clientRequestId,
+            clientRequestId: peerRequestId(admitted.sessionId, body.clientRequestId),
           },
           limits,
           success: SendResult,
