@@ -1,5 +1,6 @@
 import {
   isPrismRunGroupRole,
+  PRISM_DELEGATE_ROLES,
   PRISM_ROLE_DESCRIPTIONS,
   PRISM_ROLE_LABELS,
   PrismLane,
@@ -17,6 +18,7 @@ import {
   MonitorIcon,
   HammerIcon,
   ListChecksIcon,
+  PenLineIcon,
   PencilRulerIcon,
   ScaleIcon,
   SearchCheckIcon,
@@ -56,23 +58,14 @@ import {
   type ColorProviderChoice,
 } from "./ColorPicker.logic";
 
-const PAGE_ROLES = [
-  "planner",
-  "researcher",
-  "designer",
-  "worker",
-  "computer-use",
-  "roast",
-  "reviewer",
-  "judge",
-] as const;
-type PageRole = (typeof PAGE_ROLES)[number];
+type PageRole = (typeof PRISM_DELEGATE_ROLES)[number];
 
 const ROLE_ICONS: Record<PageRole, ReactNode> = {
   planner: <ListChecksIcon />,
   researcher: <SearchIcon />,
   designer: <PencilRulerIcon />,
   worker: <HammerIcon />,
+  writer: <PenLineIcon />,
   "computer-use": <MonitorIcon />,
   roast: <FlameIcon />,
   reviewer: <SearchCheckIcon />,
@@ -276,7 +269,7 @@ export function PrismSettings() {
           </p>
         )}
         <SettingsGroup className="overflow-hidden">
-          {PAGE_ROLES.map((role) => (
+          {PRISM_DELEGATE_ROLES.map((role) => (
             <RoleItem
               key={role}
               role={role}

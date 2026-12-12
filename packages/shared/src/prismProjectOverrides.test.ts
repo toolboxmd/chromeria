@@ -53,7 +53,7 @@ describe("Prism project override writes", () => {
     prismRoles: {
       ...Object.fromEntries(
         Object.entries(DEFAULT_SERVER_SETTINGS.prismRoles).filter(
-          ([role]) => role !== "computer-use",
+          ([role]) => role !== "computer-use" && role !== "writer",
         ),
       ),
       worker: {

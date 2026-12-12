@@ -185,7 +185,7 @@ const harness = (
           }
           return bound === null ? "/project" : "/worktree";
         }),
-      role: (state, _task, launching) =>
+      role: (state, _task, threadId) =>
         (options.beforeRole ?? Effect.void).pipe(
           Effect.andThen(
             state.role === null
@@ -196,7 +196,8 @@ const harness = (
                   )
                 : Effect.succeed({
                     // A post only takes the kit; a launch takes Prism's model too.
-                    modelSelection: launching ? { ...selection, model: options.role } : selection,
+                    modelSelection:
+                      threadId === null ? { ...selection, model: options.role } : selection,
                     kitText: "KIT",
                   }),
           ),
@@ -600,13 +601,15 @@ it.effect("a role needs no outcome check, until the task gets one", () =>
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("a ui-lane task cannot post into a bound thread, whose model is not the ui kit's", () =>
+it.effect("restricted tasks cannot start in a bound thread", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
     const bound = yield* harness({ role: "picked-model" });
     const fields = { checkCommand: "check", checkReason: "outcome", role: "worker" };
     const error = yield* Effect.flip(bound.save({ ...fields, lane: "ui" }));
     assert.include(error.message, "ui lane");
+    const writer = yield* Effect.flip(bound.save({ role: "writer" }));
+    assert.include(writer.message, "writer");
     yield* bound.save({ ...fields, lane: "medium" });
     assert.equal((yield* bound.state()).lane, "medium");
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

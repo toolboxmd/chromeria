@@ -339,7 +339,7 @@ it.effect("rebuilds outbox admission after restart and retains native retirement
   }).pipe(Effect.provide(runtime)),
 );
 
-it.effect("refuses the ui lane for Colors and White", () =>
+it.effect("refuses the ui lane and fallbacks outside Prism for Writer", () =>
   Effect.gen(function* () {
     yield* setup;
     const launch = yield* Launch.SpectrumLaunchService;
@@ -353,6 +353,7 @@ it.effect("refuses the ui lane for Colors and White", () =>
         ],
       },
       { ...withoutModerator, white: { selection, lane: "ui" as const } },
+      { ...withoutModerator, white: { role: "writer" as const, fallbacks: [{ selection }] } },
     ]) {
       const error = yield* Effect.flip(launch.register(request));
       assert.nestedPropertyVal(error, "cause.code", "invalid_request");

@@ -514,41 +514,50 @@ const makeEngine = Effect.gen(function* () {
         return yield* new ScheduledTaskCheckError({ message: "Target project not found." });
       return project.value.workspaceRoot;
     }),
-    role: (state, task, launching) =>
-      state.role === null
-        ? Effect.succeed(null)
-        : prism
-            .resolve({
-              bare: task.bare !== undefined,
-              projectId: task.projectId,
-              role: state.role,
-              // A post keeps its thread's model; a ui task only posts into the thread it launched.
-              lane: launching ? (state.lane ?? undefined) : undefined,
-              // A post keeps its thread's model, so only the kit is taken. A launch asks
-              // Prism for a model and validates it like any unattended launch; with no
-              // eligible model the run retries rather than using the task's own model.
-              ...(launching
-                ? {
-                    validate: (selection: ModelSelection) =>
-                      Prism.validateLaunchSelection(selection, task.bare !== undefined).pipe(
-                        Effect.provideService(ProviderAdapterRegistryV2, adapters),
-                        Effect.provideService(ProviderRegistry.ProviderRegistry, providers),
-                      ),
-                  }
-                : { explicit: task.modelSelection }),
-            })
-            .pipe(
-              Effect.map((picked) => ({
-                modelSelection: picked.modelSelection,
-                kitText: picked.kitText === "" ? null : picked.kitText,
-              })),
-              Effect.mapError(
-                (error) =>
-                  new ScheduledTaskCheckError({
-                    message: `Prism could not start role ${state.role}: ${error.message}`,
-                  }),
-              ),
-            ),
+    role: Effect.fn("ScheduledTaskChecks.role")(function* (state, task, threadId) {
+      if (state.role === null) return null;
+      const launching = threadId === null;
+      // A schedule can retain its creator's model after Prism launched a different one.
+      let explicit = task.modelSelection;
+      if (state.role === "writer" && threadId !== null) {
+        const shell = yield* shellOf(threadId);
+        if (!shell)
+          return yield* new ScheduledTaskCheckError({ message: "Writer thread not found." });
+        explicit = shell.modelSelection;
+      }
+      return yield* prism
+        .resolve({
+          bare: task.bare !== undefined,
+          projectId: task.projectId,
+          role: state.role,
+          // A post keeps its thread's model; a ui task only posts into the thread it launched.
+          lane: launching ? (state.lane ?? undefined) : undefined,
+          // A post keeps its thread's model, so only the kit is taken. A launch asks
+          // Prism for a model and validates it like any unattended launch; with no
+          // eligible model the run retries rather than using the task's own model.
+          ...(launching
+            ? {
+                validate: (selection: ModelSelection) =>
+                  Prism.validateLaunchSelection(selection, task.bare !== undefined).pipe(
+                    Effect.provideService(ProviderAdapterRegistryV2, adapters),
+                    Effect.provideService(ProviderRegistry.ProviderRegistry, providers),
+                  ),
+              }
+            : { explicit }),
+        })
+        .pipe(
+          Effect.map((picked) => ({
+            modelSelection: picked.modelSelection,
+            kitText: picked.kitText === "" ? null : picked.kitText,
+          })),
+          Effect.mapError(
+            (error) =>
+              new ScheduledTaskCheckError({
+                message: `Prism could not start role ${state.role}: ${error.message}`,
+              }),
+          ),
+        );
+    }),
   });
   return { runs, changes, sql };
 });
@@ -826,14 +835,16 @@ const decoratedLayer = Layer.effect(
               "Webhook tasks cannot have an outcome check, a Prism role or a shell command.",
               input.id,
             );
-          // Its first run can bind it to the thread that run launched on a ui Color.
+          // A first run can bind a restricted task to the thread Prism launched for it.
           if (
-            state?.lane === "ui" &&
+            (state?.lane === "ui" || state?.role === "writer") &&
             (input.threadId ?? null) !== null &&
             input.threadId !== existing?.threadId
           )
             return yield* refused(
-              "A ui lane task must launch its own thread on the ui lane's Colors, so it cannot be bound to a thread.",
+              state.role === "writer"
+                ? "A writer task must launch on a writing Color, so it cannot be bound to a thread."
+                : "A ui lane task must launch its own thread on the ui lane's Colors, so it cannot be bound to a thread.",
               input.id,
             );
           let schedule = input.schedule;

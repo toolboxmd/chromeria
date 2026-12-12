@@ -25,6 +25,7 @@ export const PRISM_DELEGATE_ROLES = [
   "researcher",
   "designer",
   "worker",
+  "writer",
   "computer-use",
   "roast",
   "reviewer",
@@ -131,21 +132,23 @@ export type Color = typeof Color.Type;
 
 const modelList = Schema.Array(Color).pipe(Schema.withDecodingDefault(Effect.succeed([])));
 
+const opusModels = Schema.Array(Color).pipe(
+  Schema.withDecodingDefault(
+    Effect.succeed([
+      {
+        instanceId: defaultInstanceIdForDriver(ProviderDriverKind.make("claudeAgent")),
+        model: "claude-opus-5-5",
+        effort: "medium",
+      },
+    ]),
+  ),
+);
+
 export const PrismLaneModels = Schema.Struct({
   easy: modelList,
   medium: modelList,
   hard: modelList,
-  ui: Schema.Array(Color).pipe(
-    Schema.withDecodingDefault(
-      Effect.succeed([
-        {
-          instanceId: defaultInstanceIdForDriver(ProviderDriverKind.make("claudeAgent")),
-          model: "claude-opus-5-5",
-          effort: "medium",
-        },
-      ]),
-    ),
-  ),
+  ui: opusModels,
 }).pipe(Schema.withDecodingDefault(Effect.succeed({})));
 export type PrismLaneModels = typeof PrismLaneModels.Type;
 
@@ -155,6 +158,7 @@ export const PRISM_ROLE_LABELS: Record<PrismRole, string> = {
   researcher: "Researcher",
   designer: "Designer",
   worker: "Worker",
+  writer: "Writer",
   "computer-use": "Computer use",
   roast: "Roast",
   reviewer: "Reviewer",
@@ -172,6 +176,8 @@ export const PRISM_ROLE_DESCRIPTIONS: Record<PrismRole, string> = {
     "Proposes or compares designs, interfaces and plans for a goal, and recommends one. Changes nothing.",
   worker:
     "Implements the task and commits as it goes. Use optional lane for difficulty: easy, medium, hard; or ui for UI and frontend work, which runs only on the ui lane's Colors.",
+  writer:
+    "Writes and edits docs, copy, emails, posts, comments and replies. Runs only on writing Colors.",
   "computer-use":
     "Drives the browser (preview_*) and desktop; reports back. Gets all browser or desktop driving, even checks you start, unless the user chose another tool. A page open plus one snapshot, read or screenshot stays inline; a child given that driving does it.",
   roast:
@@ -250,6 +256,9 @@ export const PrismRoleKits = Schema.Struct({
   researcher: runGroupKit,
   designer: runGroupKit,
   worker: workerKit,
+  writer: Schema.Struct({ ...kitFields, models: opusModels }).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   "computer-use": computerUseKit,
   roast: runGroupKit,
   reviewer: runGroupKit,
@@ -307,7 +316,7 @@ const singleListKitPatch = Schema.Struct({
   ...kitPatchFields,
   models: Schema.optionalKey(Schema.Array(Color)),
 });
-/** Worker and Planner may write only a Run of 1: they change things, so they never run as a group. */
+/** Roles that can change things may specify only a Run of 1. */
 const singleRun = {
   run: Schema.optionalKey(
     Schema.Literal(1).annotate({ message: "Run above 1 is only for read-only roles." }),
@@ -321,6 +330,7 @@ const runGroupKitPatch = Schema.Struct({
 /** Per-role, per-field, per-lane update; arrays (skills, a model list) replace whole. */
 export const PrismRoleKitsPatch = Schema.Struct({
   planner: Schema.optionalKey(Schema.Struct({ ...singleListKitPatch.fields, ...singleRun })),
+  writer: Schema.optionalKey(Schema.Struct({ ...singleListKitPatch.fields, ...singleRun })),
   "computer-use": Schema.optionalKey(Schema.Struct({ ...singleListKitPatch.fields, ...singleRun })),
   researcher: Schema.optionalKey(runGroupKitPatch),
   designer: Schema.optionalKey(runGroupKitPatch),
@@ -348,7 +358,7 @@ export type PrismRoleKitsPatch = typeof PrismRoleKitsPatch.Type;
 /**
  * A project's `prismRoles` override: only the roles, fields and lanes the project set. Present values
  * overlay the environment kit and absent ones inherit it, so later environment changes still apply.
- * A present empty model list runs that role on the caller's model; removed roles are dropped.
+ * A present empty model list inherits the caller's model except for Writer and the worker's ui lane.
  */
 export const PrismProjectRoleKits = Schema.Record(Schema.String, Schema.Unknown).pipe(
   Schema.decodeTo(

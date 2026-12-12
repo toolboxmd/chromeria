@@ -139,14 +139,14 @@ export interface CheckedRunDeps {
     readonly threadId: ThreadId | null;
   }) => Effect.Effect<string, ScheduledTaskCheckError>;
   /**
-   * The Prism pick for a task with a role, null without one. `launching` asks
+   * The Prism pick for a task with a role, null without one. A null thread ID asks
    * for a model for a new thread; a post only uses the kit. It fails when a
    * role cannot be honored; a role never falls back to the task's model.
    */
   readonly role: (
     state: CheckState,
     task: ScheduledTask,
-    launching: boolean,
+    threadId: ThreadId | null,
   ) => Effect.Effect<
     { readonly modelSelection: ModelSelection; readonly kitText: string | null } | null,
     ScheduledTaskCheckError
@@ -351,7 +351,9 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
     const kind = run.hasWork ? "continue" : "start";
     // A new-thread run launches until its thread exists, each time as a new send.
     const launching = task.threadId === null && (index === 0 || threadMissing);
-    const picked = yield* deps.role(state, task, launching).pipe(Effect.result);
+    const picked = yield* deps
+      .role(state, task, launching ? null : run.threadId)
+      .pipe(Effect.result);
     if (picked._tag === "Failure") {
       const failed = yield* retry(state, run, picked.failure.message, now, destination);
       return { _tag: "refused", state: failed, error: picked.failure } as const;
@@ -659,7 +661,7 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
             // Nothing judges a role task without a check, so it runs as a plain task in its role.
             if (state.kind === "agent" && activeCheck(state) === undefined) {
               const role = yield* deps
-                .role(state, task, task.threadId === null)
+                .role(state, task, task.threadId)
                 .pipe(
                   Effect.tapError((error) =>
                     trigger === "scheduled"
@@ -1005,7 +1007,11 @@ export const makeCheckedRuns = Effect.fnUntraced(function* (deps: CheckedRunDeps
       );
     if (checkFields && commandField)
       return yield* fail("A command task runs a shell command and has no outcome check or role.");
-    // A post keeps its thread's model, so only a task that launches can honor the ui lane.
+    // A post keeps its thread's model, so restricted roles must launch their own thread.
+    if (fields.role === "writer" && state?.role !== "writer" && input.threadId !== null)
+      return yield* fail(
+        "A writer task must launch on a writing Color. Set bindToCurrentThread to false.",
+      );
     // Binding a task already on the lane is refused by `upsert`, which knows its current thread.
     if (fields.lane === "ui" && state?.lane !== "ui" && input.threadId !== null)
       return yield* fail(

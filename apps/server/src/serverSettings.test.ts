@@ -312,7 +312,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           }),
         );
         const initial = yield* service.getSettings;
-        assert.deepEqual(initial.prismRoles, opaque.prismRoles);
+        assert.deepEqual(initial.prismRoles, { ...DEFAULT_PRISM_ROLE_KITS, ...opaque.prismRoles });
         assert.isUndefined(initial.wightModes);
         assert.deepEqual(
           initial.threadIdleModes,
@@ -2190,7 +2190,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             Record<string, unknown>
           >,
         )
-          .filter(([role]) => role !== "computer-use")
+          .filter(([role]) => role !== "computer-use" && role !== "writer")
           // Builds before the ui lane stored only the three difficulty lanes.
           .map(([role, { run: _run, ...kit }]) =>
             role === "worker"

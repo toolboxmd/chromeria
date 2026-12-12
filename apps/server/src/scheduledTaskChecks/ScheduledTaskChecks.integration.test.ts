@@ -1617,7 +1617,7 @@ it.effect(
     }).pipe(Effect.scoped),
 );
 
-it.effect("a direct upsert cannot bind a ui lane task to a thread", () =>
+it.effect("a direct upsert cannot bind a restricted task to a thread", () =>
   Effect.gen(function* () {
     const database = yield* tempDatabase;
     yield* TestClock.setTime(Date.parse(CANONICAL));
@@ -1630,7 +1630,7 @@ it.effect("a direct upsert cannot bind a ui lane task to a thread", () =>
         next: null,
         threadId: null,
       });
-      yield* writeCheckState(null, { ...checkState(id), role: "worker", lane: "ui" });
+      const ui = yield* writeCheckState(null, { ...checkState(id), role: "worker", lane: "ui" });
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       const input = {
         purposeIntent: { version: 1, intent: { type: "unscoped" } } as const,
@@ -1648,6 +1648,9 @@ it.effect("a direct upsert cannot bind a ui lane task to a thread", () =>
       const bound = yield* Effect.exit(service.upsert({ ...input, threadId }));
       assert.isTrue(Exit.isFailure(bound));
       assert.include(String(bound), "cannot be bound to a thread");
+      yield* writeCheckState(ui, { ...ui, role: "writer", lane: null });
+      const writing = yield* Effect.flip(service.upsert({ ...input, threadId }));
+      assert.include(writing.message, "writer");
       const unbound = yield* service.upsert({ ...input, threadId: null });
       assert.isNull(unbound.task.threadId);
       // Its own first run may have bound it; that task can still be edited.

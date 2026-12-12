@@ -365,14 +365,18 @@ const make = Effect.gen(function* () {
           ]
             .filter(Boolean)
             .join("\n\n");
-      // UI work must land on a UI Color: the ui lane never inherits the caller's
-      // model, and callers often pass an inherited model as `explicit`.
       const ui = input.lane === "ui";
       if (ui && input.role !== "worker")
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message: "The ui lane is only for the worker role.",
         });
+      // Callers can pass an inherited model as an explicit target.
+      const restricted = ui
+        ? "worker's ui lane"
+        : input.role === "writer"
+          ? "writer role"
+          : undefined;
       const driverForInstance = (
         snapshot: readonly ServerProvider[],
         instanceId: ProviderInstanceId,
@@ -391,11 +395,11 @@ const make = Effect.gen(function* () {
       if (input.explicit !== undefined) {
         const explicit = input.explicit;
         const modelSelection = input.validate ? yield* input.validate(explicit) : explicit;
-        const providers = ui
+        const providers = restricted
           ? (yield* registry.getProviders).map((p) => withWorkspaceCatalog(p, input.workspaceRoot))
           : [];
         // A Color may name a model by an alias of the slug a selection carries.
-        const isUiColor = (selection: ModelSelection) =>
+        const isConfiguredColor = (selection: ModelSelection) =>
           preferences.some((color) => {
             if (
               color.instanceId !== selection.instanceId &&
@@ -419,18 +423,18 @@ const make = Effect.gen(function* () {
               findProviderModel(selectionProvider, selection.model)?.slug ?? selection.model;
             return expectedSlug === selectionSlug;
           });
-        if (ui && !isUiColor(explicit) && !isUiColor(modelSelection))
+        if (restricted && !isConfiguredColor(explicit) && !isConfiguredColor(modelSelection))
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
-            message: `${modelSelection.instanceId}/${modelSelection.model} is not one of the worker's ui lane Colors. Omit the model to use them.`,
+            message: `${modelSelection.instanceId}/${modelSelection.model} is not one of the ${restricted} Colors. Omit the model to use them.`,
           });
         return { modelSelection, modelSelections: [modelSelection], kitText };
       }
       let rawProviders = yield* registry.getProviders;
-      if (ui && preferences.length === 0)
+      if (restricted && preferences.length === 0)
         return yield* new OrchestratorMcpFailure({
           code: "provider_unavailable",
-          message: "The worker's ui lane has no Colors. Add one in Settings > Prism.",
+          message: `The ${restricted} has no Colors. Add one in Settings > Prism.`,
         });
       const instant = yield* DateTime.now;
       const now = DateTime.toEpochMillis(instant);
