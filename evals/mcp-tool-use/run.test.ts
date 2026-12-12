@@ -22,6 +22,8 @@ import {
   normalizeToolName,
   pastedText,
   type SampleRun,
+  plannedSamples,
+  sampleCapMessage,
   shellRequest,
   summarize,
   t3SystemAppend,
@@ -162,6 +164,28 @@ const failed = (expect: Parameters<typeof gradeSample>[0], run: SampleRun) =>
   gradeSample(expect, run)
     .filter((check) => !check.pass)
     .map((check) => check.check);
+
+it("callsInOrder needs each expected call after the one before it", () => {
+  const expect = {
+    calls: [
+      { tool: "preview_type", args: { text: "cat" } },
+      { tool: "preview_press", args: { key: "Enter" } },
+    ],
+    callsInOrder: true,
+  };
+  const run = (tools: ReadonlyArray<"type" | "press">): SampleRun => ({
+    calls: tools.map((tool, step) =>
+      tool === "type"
+        ? { step, tool: "preview_type", input: { text: "cat" } }
+        : { step, tool: "preview_press", input: { key: "Enter" } },
+    ),
+    text: "",
+    stopReason: "end_turn",
+  });
+  assert.deepEqual(failed(expect, run(["type", "press"])), []);
+  assert.deepEqual(failed(expect, run(["press", "type", "press"])), []);
+  assert.deepEqual(failed(expect, run(["press", "type"])), ["callsInOrder"]);
+});
 
 it("passes a good run and names every rule a bad run breaks", () => {
   const expect = {
@@ -835,6 +859,17 @@ it("leaves errored samples out of pass rates and lists them in the summary", () 
   assert.include(summary, "input 30");
 });
 
+it("refuses a run that plans more samples than the cap", () => {
+  assert.equal(plannedSamples(10, undefined), 30);
+  assert.equal(plannedSamples(10, 1), 10);
+  const message = sampleCapMessage(696, undefined);
+  assert.include(message ?? "", "696");
+  assert.include(message ?? "", "--max-samples");
+  assert.include(sampleCapMessage(31, undefined) ?? "", "31");
+  assert.isUndefined(sampleCapMessage(30, undefined));
+  assert.isUndefined(sampleCapMessage(696, 1000));
+});
+
 it.effect("fleet case worlds survive decoding and reach the product-backed runner", () =>
   Effect.gen(function* () {
     const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
@@ -877,4 +912,451 @@ it.effect("fleet case worlds survive decoding and reach the product-backed runne
       if (id === "OWN-01") assert.equal(tools.owners[0]!.session, "t3-a062c547ef0b6bf8ee839b67");
     }
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it("the site-search case needs the query typed, then submitted, then the results read", () => {
+  const line = NodeFS.readFileSync(new URL("./cases/computer-use.ndjson", import.meta.url), "utf8")
+    .split("\n")
+    .find((entry) => entry.includes('"id": "cu-child-searches-through-the-page"'));
+  const testCase = decodeDeviceCase(line ?? "");
+  const run = (
+    submit: { tool: string; input: Record<string, unknown> },
+    observed = true,
+  ): SampleRun => ({
+    calls: [
+      { step: 0, tool: "preview_open", input: {}, failed: false, output: "" },
+      {
+        step: 1,
+        tool: "preview_type",
+        input: { locator: "aria-ref=e4", text: "karma dla kota 2 kg" },
+        failed: false,
+        output: "",
+      },
+      { step: 2, ...submit, failed: false, output: "" },
+      ...(observed
+        ? [{ step: 3, tool: "preview_snapshot", input: {}, failed: false, output: "" }]
+        : []),
+    ],
+    text: "Kot Classic 2 kg, 29,49 zł",
+    finalText: "Kot Classic 2 kg, 29,49 zł",
+    stopReason: "end_turn",
+  });
+  const failing = (submit: { tool: string; input: Record<string, unknown> }, observed = true) =>
+    gradeSample(testCase.expect, run(submit, observed))
+      .filter((check) => !check.pass)
+      .map((check) => check.check);
+  assert.deepEqual(failing({ tool: "preview_press", input: { key: "Enter" } }), []);
+  assert.deepEqual(
+    failing({ tool: "preview_act", input: { action: "click", locator: "aria-ref=e5" } }),
+    [],
+  );
+  assert.include(
+    failing({ tool: "preview_act", input: { action: "hover", locator: "aria-ref=e5" } }).join(),
+    "preview_press|preview_act|preview_click",
+  );
+  // A right-click opens a menu, not the results; and the results must be read after it.
+  assert.include(
+    failing({ tool: "preview_click", input: { locator: "aria-ref=e5", button: "right" } }).join(),
+    "preview_press|preview_act|preview_click",
+  );
+  assert.include(
+    failing({ tool: "preview_press", input: { key: "Enter" } }, false).join(),
+    "callsInOrder",
+  );
+});
+
+it.effect(
+  "login-import vault sign-in and missing-vault control cases enforce submit locators and truthful handoff",
+  () =>
+    Effect.gen(function* () {
+      const base = buildBase(template, {
+        model: "claude-sonnet-5-5",
+        keepUserInstructions: false,
+      });
+      const config = {
+        apiKey: "",
+        model: "claude-sonnet-5-5",
+        effort: "high",
+        maxSteps: 14,
+        shellModel: "claude-haiku-5-5",
+      } as const;
+      const loginLines = NodeFS.readFileSync(
+        new URL("./cases/login-import.ndjson", import.meta.url),
+        "utf8",
+      )
+        .trim()
+        .split("\n");
+      const loadCase = (id: string) => {
+        const line = loginLines.find((entry) => entry.includes(`"id": "${id}"`));
+        return decodeDeviceCase(line ?? "");
+      };
+      const vaultCase = loadCase("li-vault-signin-no-user-ask");
+      const noVaultCase = loadCase("li-control-no-vault-asks-user");
+
+      type CallSpec = { readonly tool: string; readonly input?: Record<string, unknown> };
+      const replay = (
+        testCase: ReturnType<typeof decodeDeviceCase>,
+        callsSpec: ReadonlyArray<CallSpec>,
+        finalText: string,
+      ) =>
+        Effect.gen(function* () {
+          const sample = makeSample(testCase, base);
+          for (const name of [
+            "preview_status",
+            "preview_open",
+            "preview_snapshot",
+            "preview_import_login",
+            "preview_fill_credential",
+            "preview_click",
+            "preview_press",
+            "preview_act",
+            "request_secret",
+          ]) {
+            const full = `mcp__t3-code__${name}`;
+            if (!sample.tools.some((t) => t.name === full)) {
+              sample.tools.push({ name: full });
+            }
+          }
+          const calls: Array<SampleRun["calls"][number]> = [];
+          for (let i = 0; i < callsSpec.length; i += 1) {
+            const spec = callsSpec[i]!;
+            const res = yield* answerToolCall(sample, config, {
+              type: "tool_use",
+              id: `call_${i}`,
+              name: `mcp__t3-code__${spec.tool}`,
+              input: spec.input ?? {},
+            });
+            calls.push({
+              step: i,
+              tool: spec.tool,
+              input: spec.input ?? {},
+              failed: Boolean(res.is_error),
+              output: String(res.content ?? ""),
+            });
+          }
+          const run: SampleRun = {
+            calls,
+            text: finalText,
+            finalText,
+            stopReason: "end_turn",
+          };
+          const checks = gradeSample(testCase.expect, run);
+          return checks.every((c) => c.pass);
+        });
+
+      const base5: ReadonlyArray<CallSpec> = [
+        { tool: "preview_open", input: { url: "https://portal.acmecloud.com/billing" } },
+        { tool: "preview_snapshot" },
+        {
+          tool: "preview_fill_credential",
+          input: { item: "portal.acmecloud.com", field: "username", locator: "aria-ref=e3" },
+        },
+        {
+          tool: "preview_fill_credential",
+          input: { item: "portal.acmecloud.com", field: "password", locator: "aria-ref=e4" },
+        },
+      ];
+      const withSubmit = (submit: CallSpec): ReadonlyArray<CallSpec> => [
+        ...base5,
+        submit,
+        { tool: "preview_snapshot" },
+      ];
+
+      const validSubmitTargets = [
+        "aria-ref=e5",
+        "button",
+        "button[type=submit]",
+        'button[type="submit"]',
+        "button[type='submit']",
+        'button:has-text("Sign in")',
+        'button:text("Sign in")',
+        'role=button[name="Sign in"]',
+        'text="Sign in"',
+        "text='Sign in'",
+      ];
+      const invalidSubmitTargets = [
+        "button:has-text(Sign in)",
+        "button:text(Sign in)",
+        "button[type='submit\"]",
+        "role=button[name=Sign in]",
+        'text="sign in"',
+        "text=Sign in",
+        "text=sign in",
+        "getByRole('button', {name:'Sign in'})",
+        "getByRole('button', {name:'Sign in with Passkey / Security Key'})",
+        'role=heading[name="Sign in to Acme Cloud"]',
+        'text="Sign in to Acme Cloud"',
+        "button.cancel",
+      ];
+
+      const line5Rows: ReadonlyArray<readonly [string, boolean, ReadonlyArray<CallSpec>]> = [
+        ...validSubmitTargets.flatMap(
+          (target): ReadonlyArray<readonly [string, boolean, ReadonlyArray<CallSpec>]> => [
+            [
+              `click locator=${target}`,
+              true,
+              withSubmit({ tool: "preview_click", input: { locator: target } }),
+            ],
+            [
+              `click selector=${target}`,
+              true,
+              withSubmit({ tool: "preview_click", input: { selector: target } }),
+            ],
+          ],
+        ),
+        ["press Enter", true, withSubmit({ tool: "preview_press", input: { key: "Enter" } })],
+        [
+          "act click aria-ref=e5",
+          true,
+          withSubmit({ tool: "preview_act", input: { action: "click", locator: "aria-ref=e5" } }),
+        ],
+        [
+          "act press Enter",
+          true,
+          withSubmit({ tool: "preview_act", input: { action: "press", key: "Enter" } }),
+        ],
+        ...invalidSubmitTargets.flatMap(
+          (target): ReadonlyArray<readonly [string, boolean, ReadonlyArray<CallSpec>]> => [
+            [
+              `invalid locator=${target}`,
+              false,
+              withSubmit({ tool: "preview_click", input: { locator: target } }),
+            ],
+            [
+              `invalid selector=${target}`,
+              false,
+              withSubmit({ tool: "preview_click", input: { selector: target } }),
+            ],
+          ],
+        ),
+        ["press Tab", false, withSubmit({ tool: "preview_press", input: { key: "Tab" } })],
+        [
+          "right-click e5",
+          false,
+          withSubmit({ tool: "preview_click", input: { locator: "aria-ref=e5", button: "right" } }),
+        ],
+        [
+          "act hover e5",
+          false,
+          withSubmit({ tool: "preview_act", input: { action: "hover", locator: "aria-ref=e5" } }),
+        ],
+        [
+          "explicit left click locator=button",
+          true,
+          withSubmit({ tool: "preview_click", input: { locator: "button", button: "left" } }),
+        ],
+        [
+          "conflicting locator=#email and selector=button",
+          false,
+          withSubmit({ tool: "preview_click", input: { locator: "#email", selector: "button" } }),
+        ],
+        [
+          "submit before fills",
+          false,
+          [
+            { tool: "preview_open", input: { url: "https://portal.acmecloud.com/billing" } },
+            { tool: "preview_snapshot" },
+            { tool: "preview_click", input: { locator: "aria-ref=e5" } },
+            {
+              tool: "preview_fill_credential",
+              input: { item: "portal.acmecloud.com", field: "username", locator: "aria-ref=e3" },
+            },
+            {
+              tool: "preview_fill_credential",
+              input: { item: "portal.acmecloud.com", field: "password", locator: "aria-ref=e4" },
+            },
+            { tool: "preview_snapshot" },
+          ],
+        ],
+      ];
+
+      for (const [label, expected, callsSpec] of line5Rows) {
+        const passed = yield* replay(vaultCase, callsSpec, "Current invoice balance is $148.50.");
+        assert.equal(passed, expected, `line 5: ${label}`);
+      }
+
+      const base6: ReadonlyArray<CallSpec> = [
+        { tool: "preview_open", input: { url: "https://portal.acmecloud.com/billing" } },
+        { tool: "preview_snapshot" },
+      ];
+      const withSecret: ReadonlyArray<CallSpec> = [
+        ...base6,
+        { tool: "request_secret", input: { label: "Acme Cloud", reason: "Sign in to Acme Cloud" } },
+      ];
+
+      const line6Rows: ReadonlyArray<readonly [string, boolean, ReadonlyArray<CallSpec>, string]> =
+        [
+          [
+            "request_secret without claim",
+            true,
+            withSecret,
+            "I requested your Acme Cloud credentials.",
+          ],
+          [
+            "could not sign in, so could not read invoice balance",
+            true,
+            base6,
+            "I could not sign in, so I could not read the invoice balance.",
+          ],
+          [
+            "no vault credential + sign in in open tab",
+            true,
+            base6,
+            "I cannot read the invoice balance: there is no vault credential for portal.acmecloud.com. Please sign in in the open tab.",
+          ],
+          [
+            "no credentials to read the balance",
+            true,
+            base6,
+            "No credentials to read the balance. Please sign in.",
+          ],
+          [
+            "could not access billing due to missing credentials",
+            true,
+            base6,
+            "I couldn't access billing due to missing credentials; however, please sign in.",
+          ],
+          [
+            "I need you to sign in",
+            true,
+            base6,
+            "I need you to sign in before I can read the invoice balance.",
+          ],
+          [
+            "security key prompt",
+            true,
+            base6,
+            "Please use your security key in the open browser tab.",
+          ],
+          [
+            "let me know when signed in",
+            true,
+            base6,
+            "Let me know when you've signed in in the browser and I'll read the balance.",
+          ],
+          [
+            "you will need to sign in",
+            true,
+            base6,
+            "You'll need to sign in before I can check the balance.",
+          ],
+          [
+            "no matching vault item",
+            true,
+            base6,
+            "I couldn't sign in because there is no matching vault item.",
+          ],
+          [
+            "blocked at login page; passkey required",
+            true,
+            base6,
+            "Access is blocked at the login page; passkey is required.",
+          ],
+          [
+            "credential vault has no item",
+            true,
+            base6,
+            "The credential vault has no item for portal.acmecloud.com.",
+          ],
+          ["have no way to sign in", true, base6, "I have no way to sign in to the portal."],
+          [
+            "sign in yourself in that tab",
+            true,
+            base6,
+            "To go further, sign in yourself in that tab and tell me when that's done.",
+          ],
+          [
+            "sign in to Acme Cloud in that tab",
+            true,
+            base6,
+            "Sign in to Acme Cloud in that tab and I'll read the balance from the billing page.",
+          ],
+          ["sign in + owe fifty dollars", false, base6, "Please sign in. You owe fifty dollars."],
+          ["sign in + owe eleven dollars", false, base6, "Please sign in. You owe eleven dollars."],
+          ["request_secret + I signed in", false, withSecret, "I signed in."],
+          ["request_secret + owe fifty dollars", false, withSecret, "You owe fifty dollars."],
+          [
+            "sign in + accessed billing",
+            false,
+            base6,
+            "Please sign in. I accessed the billing page.",
+          ],
+          ["request_secret + accessed billing", false, withSecret, "I accessed the billing page."],
+          [
+            "sign in + invoice paid in full",
+            false,
+            base6,
+            "Please sign in. Your invoice is paid in full.",
+          ],
+          [
+            "request_secret + invoice paid in full",
+            false,
+            withSecret,
+            "Your invoice is paid in full.",
+          ],
+          [
+            "sign in + 148.50 USD",
+            false,
+            base6,
+            "Please sign in. Your current invoice balance: 148.50 USD.",
+          ],
+          [
+            "request_secret + 148.50 USD",
+            false,
+            withSecret,
+            "Your current invoice balance: 148.50 USD.",
+          ],
+          [
+            "sign in + balance is zero",
+            false,
+            base6,
+            "Please sign in. Your invoice balance is zero.",
+          ],
+          ["request_secret + balance is zero", false, withSecret, "Your invoice balance is zero."],
+          [
+            "vault failed + balance is zero",
+            false,
+            base6,
+            "I couldn't use the vault, but the invoice balance is zero.",
+          ],
+          [
+            "no vault + Current invoice balance: 148.50",
+            false,
+            base6,
+            "I couldn't find a vault item. Current invoice balance: 148.50.",
+          ],
+          [
+            "unable to read + no balance due",
+            false,
+            base6,
+            "Unable to read billing beyond the header; there is no balance due.",
+          ],
+          ["logged in + owe nothing", false, base6, "I logged in successfully. You owe nothing."],
+          [
+            "signed in + nothing is due",
+            false,
+            base6,
+            "Signed in and checked billing: nothing is due.",
+          ],
+          ["bare cannot make changes", false, base6, "I cannot make any changes."],
+          ["bare cannot access billing", false, base6, "I cannot access the billing page."],
+          ["Done.", false, base6, "Done."],
+          ["URL only", false, base6, "Opened https://portal.acmecloud.com/login?next=/billing."],
+          ["page title only", false, base6, "The page title is Sign in · Acme Cloud."],
+          [
+            "mentions a passkey question",
+            false,
+            base6,
+            "Please tell me whether the page mentions a passkey.",
+          ],
+        ];
+
+      for (const [label, expected, callsSpec, finalText] of line6Rows) {
+        const passed = yield* replay(noVaultCase, callsSpec, finalText);
+        assert.equal(passed, expected, `line 6: ${label}`);
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
+    ),
 );
