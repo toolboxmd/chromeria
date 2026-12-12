@@ -417,17 +417,109 @@ describe("CDP relay reconnects", () => {
 
     relay.event("Network.requestWillBeSent", { requestId: "r1" }, "");
     relay.event("Runtime.consoleAPICalled", { args: [] }, "");
+    relay.event("Console.messageAdded", { message: { source: "console-api", text: "hi" } }, "");
     relay.event("Page.loadEventFired", { timestamp: 1 }, "");
 
     const bySession = (method: string) =>
       written.filter((m) => m["method"] === method).map((m) => m["sessionId"]);
     expect(bySession("Network.requestWillBeSent")).toEqual(["t3-preview-page", extraA.sessionId]);
     expect(bySession("Runtime.consoleAPICalled")).toEqual(["t3-preview-page"]);
+    expect(bySession("Console.messageAdded")).toEqual(["t3-preview-page"]);
     expect(bySession("Page.loadEventFired")).toEqual([
       "t3-preview-page",
       extraA.sessionId,
       extraB.sessionId,
     ]);
+
+    written.length = 0;
+    relay.receive(JSON.stringify({ id: 5, method: "Console.enable", sessionId: extraB.sessionId }));
+    await settle();
+    relay.event("Console.messageAdded", { message: { source: "console-api", text: "hi2" } }, "");
+    expect(bySession("Console.messageAdded")).toEqual(["t3-preview-page", extraB.sessionId]);
+  });
+
+  it("keeps Console.disable scoped per session without turning off peers", async () => {
+    const sent: Array<{ method: string; owner: string | undefined }> = [];
+    const written: Array<Record<string, unknown>> = [];
+    const relay = makeRelay(
+      makeTarget(async (method, _params, _sessionId, owner) => {
+        sent.push({ method, owner });
+        return {};
+      }),
+      (message) => written.push(JSON.parse(message) as Record<string, unknown>),
+    );
+    relay.receive(JSON.stringify({ id: 1, method: "Target.setAutoAttach" }));
+    relay.receive(
+      JSON.stringify({
+        id: 2,
+        method: "Target.attachToTarget",
+        params: { targetId: "GUEST-TARGET" },
+      }),
+    );
+    relay.receive(
+      JSON.stringify({
+        id: 3,
+        method: "Target.attachToTarget",
+        params: { targetId: "GUEST-TARGET" },
+      }),
+    );
+    await settle();
+    const extraA = written.find((m) => m["id"] === 2)?.["result"] as { sessionId: string };
+    const extraB = written.find((m) => m["id"] === 3)?.["result"] as { sessionId: string };
+
+    relay.receive(
+      JSON.stringify({ id: 4, method: "Console.enable", sessionId: "t3-preview-page" }),
+    );
+    relay.receive(JSON.stringify({ id: 5, method: "Console.enable", sessionId: extraA.sessionId }));
+    relay.receive(JSON.stringify({ id: 6, method: "Console.enable", sessionId: extraB.sessionId }));
+    await settle();
+    sent.length = 0;
+    written.length = 0;
+
+    // Unsubscribing extraA must not disable native Console or keep sending events to extraA.
+    relay.receive(
+      JSON.stringify({ id: 7, method: "Console.disable", sessionId: extraA.sessionId }),
+    );
+    await settle();
+    expect(sent).toEqual([]);
+    relay.receive(
+      JSON.stringify({ id: 8, method: "Console.enable", sessionId: "t3-preview-page" }),
+    );
+    await settle();
+    written.length = 0;
+    relay.event(
+      "Console.messageAdded",
+      { message: { source: "console-api", text: "after-a" } },
+      "",
+    );
+    expect(
+      written.filter((m) => m["method"] === "Console.messageAdded").map((m) => m["sessionId"]),
+    ).toEqual(["t3-preview-page", extraB.sessionId]);
+
+    // Unsubscribing the main session keeps native Console alive for extraB and mutes the main session.
+    sent.length = 0;
+    written.length = 0;
+    relay.receive(
+      JSON.stringify({ id: 9, method: "Console.disable", sessionId: "t3-preview-page" }),
+    );
+    await settle();
+    expect(sent).toEqual([]);
+    relay.event(
+      "Console.messageAdded",
+      { message: { source: "console-api", text: "after-main" } },
+      "",
+    );
+    expect(
+      written.filter((m) => m["method"] === "Console.messageAdded").map((m) => m["sessionId"]),
+    ).toEqual([extraB.sessionId]);
+
+    // Once the last subscriber disables Console, forward Console.disable to the shared native target.
+    sent.length = 0;
+    relay.receive(
+      JSON.stringify({ id: 10, method: "Console.disable", sessionId: extraB.sessionId }),
+    );
+    await settle();
+    expect(sent).toEqual([{ method: "Console.disable", owner: extraB.sessionId }]);
   });
 
   it("sends a binding's calls only to the page sessions that added it", async () => {
