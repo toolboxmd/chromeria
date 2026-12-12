@@ -23,25 +23,6 @@ function remember(
   return view === null ? places : recordPromachosPlace(places, { view, path }, true);
 }
 
-const cachedPhone = {
-  ownSettingsLive: false,
-  ownProjectsLive: true,
-  inHome: false,
-  namedHomeMissing: false,
-};
-const knownHome = {
-  ownSettingsLive: true,
-  ownProjectsLive: true,
-  inHome: true,
-  namedHomeMissing: false,
-};
-const outsideHome = {
-  ownSettingsLive: true,
-  ownProjectsLive: true,
-  inHome: false,
-  namedHomeMissing: false,
-};
-
 function switchToCode(places: PromachosViewPlaces): string {
   return promachosViewPath({ to: "code", places, path: "/", openThreadView: null });
 }
@@ -91,19 +72,18 @@ describe("Promachos view places", () => {
     ).toBe("/");
   });
 
-  it("does not reopen a conversation left before the home on another environment was known", () => {
-    // The phone's environment still shows a cached copy that names no home. The conversation
-    // was created there. This client must not treat it as Code, or leaving it and switching
-    // to Code navigates back to it.
-    const phone = {
-      environmentId: EnvironmentId.make("env-phone"),
-      projectId: ProjectId.make("home-phone"),
+  it("records a place only for the membership classes that are settled", () => {
+    // Two checkouts of one repository. A names no home. B may name its checkout, which grouping
+    // then pulls A into. A cached B can hide that.
+    const a = {
+      environmentId: EnvironmentId.make("env-a"),
+      projectId: ProjectId.make("proj-a"),
     };
-    const desktop = {
-      environmentId: EnvironmentId.make("env-desktop"),
-      projectId: ProjectId.make("home-desktop"),
+    const b = {
+      environmentId: EnvironmentId.make("env-b"),
+      projectId: ProjectId.make("proj-b"),
     };
-    const project = (ref: typeof phone) => ({
+    const project = (ref: typeof a) => ({
       environmentId: ref.environmentId,
       id: ref.projectId,
       workspaceRoot: `/${ref.environmentId}/promachos`,
@@ -123,50 +103,145 @@ describe("Promachos view places", () => {
       sidebarProjectGroupingMode: "repository" as const,
       sidebarProjectGroupingOverrides: {},
     };
-    const projects = [project(desktop), project(phone)];
-    // The phone's settings are still the launch cache, so membership cannot say "out".
-    expect(
-      promachosMembership({
-        projectRef: phone,
-        configs: new Map([
-          [desktop.environmentId, named("home-desktop")],
-          [phone.environmentId, named(null)],
-        ]),
-        projects,
-        grouping,
-        environments: [
-          { settingsLive: true, projectsLive: true },
-          { settingsLive: false, projectsLive: true },
-        ],
-      }),
-    ).toBe("unknown");
-    const path = "/env-phone/phone-chat";
-    let places = remember(NO_PROMACHOS_VIEW_PLACES, cachedPhone, path);
-    // The user leaves the conversation. Nothing records it again.
-    expect(switchToCode(places)).toBe("/");
-
-    // A Code thread already open stays Code's place; the unknown conversation must not replace it.
-    places = remember(
-      recordPromachosPlace(NO_PROMACHOS_VIEW_PLACES, code("/env-desktop/code-1"), false),
-      cachedPhone,
-      path,
-    );
-    expect(switchToCode(places)).toBe("/env-desktop/code-1");
-
-    // Once the phone answers live and the open conversation is in the home, Code does not keep it.
-    places = remember(NO_PROMACHOS_VIEW_PLACES, knownHome, path);
-    expect(promachosViewPath({ to: "code", places, path, openThreadView: "promachos" })).toBe("/");
+    const projects = [project(a), project(b)];
+    const live = { settingsLive: true, projectsLive: true };
+    const none = new Map([
+      [a.environmentId, named(null)],
+      [b.environmentId, named(null)],
+    ]);
+    const bHome = new Map([
+      [a.environmentId, named(null)],
+      [b.environmentId, named("proj-b")],
+    ]);
+    const base = { projectRef: a, projects, grouping };
+    const rows: Array<{
+      readonly membership: "unknown" | "in" | "out";
+      readonly view: "promachos" | "code" | null;
+      readonly input: Parameters<typeof promachosOpenPlaceView>[0];
+    }> = [
+      {
+        membership: "unknown",
+        view: null,
+        input: {
+          ...base,
+          configs: none,
+          environments: [live, { settingsLive: false, projectsLive: true }],
+        },
+      },
+      {
+        membership: "unknown",
+        view: null,
+        input: {
+          ...base,
+          configs: none,
+          environments: [live, { settingsLive: true, projectsLive: false }],
+        },
+      },
+      {
+        membership: "unknown",
+        view: null,
+        input: {
+          ...base,
+          configs: new Map([
+            [a.environmentId, named(null)],
+            [b.environmentId, named("not-delivered")],
+          ]),
+          environments: [live, live],
+        },
+      },
+      {
+        membership: "unknown",
+        view: null,
+        input: { ...base, projectRef: null, configs: none, environments: [live, live] },
+      },
+      {
+        membership: "in",
+        view: "promachos",
+        input: { ...base, configs: bHome, environments: [live, live] },
+      },
+      {
+        membership: "out",
+        view: "code",
+        input: { ...base, configs: none, environments: [live, live] },
+      },
+    ];
+    for (const row of rows) {
+      expect(promachosMembership(row.input)).toBe(row.membership);
+      expect(promachosOpenPlaceView(row.input)).toBe(row.view);
+    }
   });
 
-  it("still returns Code to a thread that is outside the home", () => {
-    // Another environment still on its cache does not erase this. Code keeps its own thread.
-    const places = remember(NO_PROMACHOS_VIEW_PLACES, outsideHome, "/env-desktop/code-1");
-    expect(switchToCode(places)).toBe("/env-desktop/code-1");
+  it("does not reopen a conversation left while another environment still hid its home", () => {
+    const a = {
+      environmentId: EnvironmentId.make("env-a"),
+      projectId: ProjectId.make("proj-a"),
+    };
+    const b = {
+      environmentId: EnvironmentId.make("env-b"),
+      projectId: ProjectId.make("proj-b"),
+    };
+    const project = (ref: typeof a) => ({
+      environmentId: ref.environmentId,
+      id: ref.projectId,
+      workspaceRoot: `/${ref.environmentId}/promachos`,
+      repositoryIdentity: {
+        canonicalKey: "github.com/me/promachos",
+        locator: {
+          source: "git-remote" as const,
+          remoteName: "origin",
+          remoteUrl: "github.com/me/promachos",
+        },
+      },
+    });
+    const named = (projectId: string | null) => ({
+      settings: { promachosHome: projectId === null ? null : ProjectId.make(projectId) },
+    });
+    const grouping = {
+      sidebarProjectGroupingMode: "repository" as const,
+      sidebarProjectGroupingOverrides: {},
+    };
+    const projects = [project(a), project(b)];
+    const live = { settingsLive: true, projectsLive: true };
+    const hidden = {
+      projectRef: a,
+      configs: new Map([
+        [a.environmentId, named(null)],
+        [b.environmentId, named(null)],
+      ]),
+      projects,
+      grouping,
+      environments: [live, { settingsLive: false, projectsLive: true }],
+    };
+    const path = "/env-a/conversation";
+    let places = remember(NO_PROMACHOS_VIEW_PLACES, hidden, path);
+    // The user leaves. B then names its checkout as the home. Nothing records the conversation.
+    expect(switchToCode(places)).toBe("/");
     expect(
-      switchToCode(
-        remember(NO_PROMACHOS_VIEW_PLACES, { ...outsideHome, namedHomeMissing: true }, "/env/x"),
-      ),
-    ).toBe("/");
+      promachosMembership({
+        ...hidden,
+        configs: new Map([
+          [a.environmentId, named(null)],
+          [b.environmentId, named("proj-b")],
+        ]),
+        environments: [live, live],
+      }),
+    ).toBe("in");
+    expect(switchToCode(places)).toBe("/");
+
+    // An unknown conversation does not replace a Code thread recorded when membership was out.
+    const outside = {
+      ...hidden,
+      configs: hidden.configs,
+      environments: [live, live],
+    };
+    places = remember(
+      recordPromachosPlace(NO_PROMACHOS_VIEW_PLACES, code("/env-a/code-1"), false),
+      hidden,
+      path,
+    );
+    expect(switchToCode(places)).toBe("/env-a/code-1");
+    places = remember(NO_PROMACHOS_VIEW_PLACES, outside, "/env-a/code-1");
+    expect(switchToCode(places)).toBe("/env-a/code-1");
   });
 
   it("opens the landing page in Code, and stays put in Promachos, when nothing is remembered", () => {

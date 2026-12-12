@@ -4,6 +4,7 @@
  * shelves where they were.
  */
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { promachosMembership } from "@t3tools/client-runtime/promachos/conversations";
 import type { AnyRouter } from "@tanstack/react-router";
 
 import {
@@ -15,19 +16,16 @@ import {
 export type PromachosView = "code" | "promachos";
 
 /**
- * Which view an open thread belongs to, or null while its own environment has not answered live
- * or a named home's project has not arrived. A cached "no" would record a conversation from
- * another device as Code, and leaving it would not correct that. Another environment still on
- * its cache does not matter: Code threads stay remembered.
+ * Which view an open thread belongs to. Null while membership is unknown: a cached "no" on any
+ * connected environment can hide a home another device chose, and leaving the page would never
+ * correct a Code place recorded from that. "in" and "out" are the two views.
  */
-export function promachosOpenPlaceView(input: {
-  readonly ownSettingsLive: boolean;
-  readonly ownProjectsLive: boolean;
-  readonly inHome: boolean;
-  readonly namedHomeMissing: boolean;
-}): PromachosView | null {
-  if (!input.ownSettingsLive || !input.ownProjectsLive || input.namedHomeMissing) return null;
-  return input.inHome ? "promachos" : "code";
+export function promachosOpenPlaceView(
+  input: Parameters<typeof promachosMembership>[0],
+): PromachosView | null {
+  const membership = promachosMembership(input);
+  if (membership === "unknown") return null;
+  return membership === "in" ? "promachos" : "code";
 }
 
 export const threadRouteTargetKey = (target: ThreadRouteTarget | null): string | null =>

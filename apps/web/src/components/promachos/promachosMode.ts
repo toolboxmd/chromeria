@@ -120,28 +120,24 @@ export function useRecordPromachosViewPlace(): void {
   );
   const router = useRouter();
   const open = thread ?? draft;
-  // The thread's own environment must have answered live. A cached config would call a home
-  // conversation Code, and leaving the page would never correct that place.
+  // Same rule as promachosMembership: unknown until every enabled environment has answered
+  // live. A cached "no" on another machine can hide a home, and leaving would not correct a
+  // Code place recorded from it. Grouping comes from client settings, so wait until those settle.
   const facts = useAtomValue(promachosMembershipFactsAtom);
   const grouping = useClientSettings(selectProjectGroupingSettings);
   const hydration = useClientSettingsHydrationStatus();
   const settingsReady = hydration === "ready" || hydration === "failed";
   const [promachosMode] = usePromachosMode();
   const projectRef = open == null ? null : scopeProjectRef(open.environmentId, open.projectId);
-  const own =
-    facts.ready && projectRef !== null ? facts.live.get(projectRef.environmentId) : undefined;
-  const homes = facts.ready ? promachosHomes(facts.configs, facts.projects, null) : [];
-  const namedHomes = facts.ready
-    ? [...facts.configs.values()].filter((config) => config.settings.promachosHome !== null).length
-    : 0;
   const view: PromachosView | null =
     projectRef === null || !settingsReady || !facts.ready
       ? null
       : promachosOpenPlaceView({
-          ownSettingsLive: own?.settingsLive === true,
-          ownProjectsLive: own?.projectsLive === true,
-          inHome: isInPromachosHome(projectRef, promachosHomeRefs(facts.projects, homes, grouping)),
-          namedHomeMissing: homes.length < namedHomes,
+          projectRef,
+          environments: [...facts.live.values()],
+          configs: facts.configs,
+          projects: facts.projects,
+          grouping,
         });
   const path = target === null ? null : threadRouteTargetHref(router, target);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records the open thread in module state; links, history and the palette open threads, so no single handler can
