@@ -353,6 +353,8 @@ describe("mobile task permissions", () => {
       state.grantedEnvironments.add("secondary");
       state.serverConfig = {
         ...state.serverConfig,
+        // Upstream's prompt suggestion read needs settings once the thread has a run.
+        settings: { ...DEFAULT_SERVER_SETTINGS, promptSuggestionsEnabled: false },
         environment: {
           capabilities: {
             freshContext: true,
@@ -630,7 +632,7 @@ describe("mobile task permissions", () => {
     const claude = ProviderInstanceId.make("claudeAgent");
     state.serverConfig = {
       ...state.serverConfig,
-      settings: DEFAULT_SERVER_SETTINGS,
+      settings: { ...DEFAULT_SERVER_SETTINGS, promptSuggestionsEnabled: false },
       providers: [
         {
           instanceId: ProviderInstanceId.make("codex"),
