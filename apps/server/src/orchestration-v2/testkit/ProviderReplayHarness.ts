@@ -216,6 +216,8 @@ export interface ProviderReplayLayerOptions {
    * orchestrator offers. It is a reference, so the layer's type cannot name it.
    */
   readonly continuationRequests?: Layer.Layer<never>;
+  /** Fork: `false` leaves continuation wakes to the test, as before the worker joined the core. */
+  readonly runContinuationWorker?: boolean;
   /** Fork: tests that exercise the last-attempt failure path without retry backoff. */
   readonly effectWorkerOptions?: Pick<EffectWorker.OrchestrationEffectWorkerOptions, "maxAttempts">;
   /** Fork: replaces the installation gate, such as to hold a provider install open. */
@@ -380,7 +382,9 @@ export function layerWithRegistry<Error>(
     }),
   );
   const layerReplayRuntime = Layer.mergeAll(
-    RuntimeLayer.layerCore,
+    options.runContinuationWorker === false
+      ? RuntimeLayer.layerCoreWithoutContinuationWorker
+      : RuntimeLayer.layerCore,
     RuntimeLayer.layerEventSink,
     EffectOutbox.layer,
     // The same memoized instances the orchestrator and run execution service use.

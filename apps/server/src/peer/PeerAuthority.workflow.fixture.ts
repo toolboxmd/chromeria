@@ -895,7 +895,7 @@ export const makeNode = Effect.fn("PeerAuthority.makeNode")(
         : Runtime.layerWithRegistry(
             { name: `peer-authority-${descriptor.label}` },
             Adapters.layerFromAdapters([providerAdapter]),
-            { databaseLayer: db, runEffectWorker: false },
+            { databaseLayer: db, runEffectWorker: false, runContinuationWorker: false },
           ).pipe(Layer.fresh, Layer.build);
       const commandOutput = Context.getOption(runtime, CommandOutputHub.CommandOutputHub);
       if (productionKernel)

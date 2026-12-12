@@ -463,7 +463,8 @@ const layerMcpSignInProvided = McpSignIn.layer.pipe(
  * generation, and worktree restore.
  * Production provides them with `layerLeaves`; tests provide their own, so both run this graph.
  */
-export const layerCore = Layer.mergeAll(
+// Fork: replay tests that dispatch continuation wakes themselves build the core without its worker.
+export const layerCoreWithoutContinuationWorker = Layer.mergeAll(
   layerCommandReceiptStoreProvided,
   layerRecoveryWaitProvided,
   layerOrchestratorProvided,
@@ -476,8 +477,12 @@ export const layerCore = Layer.mergeAll(
   layerProviderRuntimeRecoveryProvided,
   layerProjectionMaintenanceProvided,
   layerLegacyV1ThreadImporterProvided,
-  layerProviderContinuationWorkerProvided,
   layerThreadTitleRegenerationProvided,
+);
+
+export const layerCore = Layer.merge(
+  layerCoreWithoutContinuationWorker,
+  layerProviderContinuationWorkerProvided,
 );
 
 const layerSpectrumProvided = Spectrum.layer.pipe(
