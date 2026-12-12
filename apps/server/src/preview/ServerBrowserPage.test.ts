@@ -892,7 +892,56 @@ describe("server browser click", () => {
   });
 });
 
-describe("recording encoder cursor", () => {
+describe("recording encoder", () => {
+  it("bounds dense recording frames and pauses paints until the encoder makes progress", async () => {
+    let now = 0;
+    let tick = () => {};
+    let progress = () => {};
+    const drawImage = vi.fn();
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ({ drawImage, fillRect() {} }),
+      captureStream: () => ({}),
+    };
+    class Recorder {
+      static isTypeSupported = () => true;
+      onstart = () => {};
+      ondataavailable = (_event: { data: Blob }) => {};
+      start() {
+        progress = () => this.ondataavailable({ data: new Blob(["encoded"]) });
+        this.onstart();
+      }
+    }
+    const sandbox = NodeVM.createContext({
+      Uint8Array,
+      Blob,
+      Path2D: function Path2D() {},
+      MediaRecorder: Recorder,
+      performance: { now: () => now },
+      setInterval: (callback: () => void) => {
+        tick = callback;
+      },
+      createImageBitmap: async () => ({ width: 3840, height: 2160, close() {} }),
+      document: { createElement: () => canvas },
+      window: {} as { __t3Recorder?: { frame(data: string, width: number): Promise<boolean> } },
+    });
+    NodeVM.runInContext(ServerBrowserPage.recordingEncoderScript(60), sandbox);
+    const recorder = sandbox.window.__t3Recorder!;
+    await recorder.frame("", 1920);
+    expect([canvas.width, canvas.height]).toEqual([1920, 1080]);
+    expect(drawImage).toHaveBeenCalledWith(expect.anything(), 0, 0, 1920, 1080);
+    for (now = 20; now <= 5000; now += 20) tick();
+    const before = drawImage.mock.calls.length;
+    expect(before).toBeGreaterThan(1);
+    tick();
+    await recorder.frame("", 1920);
+    expect(drawImage).toHaveBeenCalledTimes(before);
+    progress();
+    tick();
+    expect(drawImage).toHaveBeenCalledTimes(before + 1);
+  });
+
   it("glides the agent cursor to its target and rings the click on arrival", async () => {
     let now = 0;
     const drawn: Array<{

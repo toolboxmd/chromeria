@@ -94,7 +94,9 @@ and annotations work there too.
 
 Record browser interactions from the tab toolbar. **Settings → Browser** sets
 **Browser recording frame rate**, **Show key presses in recordings** and **Show
-mouse presses in recordings**.
+mouse presses in recordings**. Server recordings fit within 1920 × 1080 pixels
+(1080 × 1920 in portrait) and keep the page’s aspect ratio. The limit leaves
+the viewport and screenshots unchanged.
 
 ## Values an agent sees on a page
 

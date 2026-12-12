@@ -1681,8 +1681,11 @@ export const recordingEncoderScript = (frameRate: BrowserRecordingFrameRate) => 
     const eased = 1 - (1 - t) ** 3;
     return { x: cursor.fromX + (cursor.x - cursor.fromX) * eased, y: cursor.fromY + (cursor.y - cursor.fromY) * eased };
   };
-  const paint = () => {
-    if (!frame) return;
+  // Count active timer ticks, so suspending the page cannot exhaust the budget.
+  // Stop feeding a stalled recorder after four seconds without encoded output.
+  let ticksWithoutOutput = 0;
+  const paint = (final = false) => {
+    if (!frame || (!final && ticksWithoutOutput >= 4 * ${frameRate})) return;
     const now = performance.now();
     const fit = Math.min(canvas.width / frame.width, canvas.height / frame.height);
     const width = frame.width * fit;
@@ -1733,11 +1736,14 @@ export const recordingEncoderScript = (frameRate: BrowserRecordingFrameRate) => 
       const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
       if (tooLarge) { bitmap.close(); return false; }
       if (!recorder) {
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
+        // At 2x, a 1080p viewport would allocate a 4K encoder before the first
+        // encoded chunk. Fit either orientation without changing page geometry.
+        const fit = Math.min(1, 1920 / Math.max(bitmap.width, bitmap.height), 1080 / Math.min(bitmap.width, bitmap.height));
+        canvas.width = Math.max(1, Math.round(bitmap.width * fit));
+        canvas.height = Math.max(1, Math.round(bitmap.height * fit));
         const mimeType = ["video/mp4;codecs=avc1.640033", "video/webm;codecs=vp9", "video/webm"].find((type) => MediaRecorder.isTypeSupported(type));
-        const bitsPerSecond = Math.min(50e6, Math.max(2.5e6, bitmap.width * bitmap.height * ${frameRate} * 0.05));
-        recorder = new MediaRecorder(canvas.captureStream(${frameRate}), { mimeType, videoBitsPerSecond: bitsPerSecond });
+        const bitsPerSecond = Math.min(50e6, Math.max(2.5e6, canvas.width * canvas.height * ${frameRate} * 0.05));
+        recorder = new MediaRecorder(canvas.captureStream(${frameRate}), { mimeType, videoBitsPerSecond: bitsPerSecond, videoKeyFrameIntervalDuration: 1000 });
         started = new Promise((resolve, reject) => {
           recorder.onstart = resolve;
           recorder.onerror = (event) => reject(event.error);
@@ -1756,12 +1762,13 @@ export const recordingEncoderScript = (frameRate: BrowserRecordingFrameRate) => 
             for (const track of recorder.stream.getTracks()) track.stop();
             return;
           }
+          ticksWithoutOutput = 0;
           sizeBytes += event.data.size;
           chunks.push(event.data);
         };
         recorder.start(1000);
         // captureStream only emits on a paint; repainting an idle frame lets the encoder sharpen it.
-        idleTimer = setInterval(paint, 1000 / ${frameRate});
+        idleTimer = setInterval(() => { ticksWithoutOutput++; paint(); }, 1000 / ${frameRate});
       }
       // Frame px per page CSS px, before fitting into the canvas.
       bitmap.cssScale = bitmap.width / cssWidth;
@@ -1801,11 +1808,12 @@ export const recordingEncoderScript = (frameRate: BrowserRecordingFrameRate) => 
         ]);
         const initial = nextFrame();
         void video.play().catch(() => {});
+        paint(true);
         await initial;
         if (recorder.state !== "inactive") {
           const delivered = nextFrame();
           recorder.stream.getVideoTracks()[0].requestFrame();
-          paint();
+          paint(true);
           await delivered;
         }
         video.pause();
