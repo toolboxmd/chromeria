@@ -51,21 +51,28 @@ export const NO_PROMACHOS_VIEW_PLACES: PromachosViewPlaces = {
 };
 
 /**
- * Remembers an open thread or draft as the place of the view it belongs to. It is recorded as
- * threads open, not at the switch, so a thread opened from the other view still counts. A thread
- * first taken for the other view (its home was not known yet) stops being that view's place.
+ * Remembers the open thread as the place of the view that is active. A thread opened in the
+ * other view is not that view's place, including while its home is still unknown.
  */
 export function recordPromachosPlace(
   places: PromachosViewPlaces,
   open: { readonly view: PromachosView; readonly path: string },
   promachosMode: boolean,
 ): PromachosViewPlaces {
-  const other = open.view === "code" ? "promachos" : "code";
+  const active: PromachosView = promachosMode ? "promachos" : "code";
+  if (open.view !== active) {
+    // The same Code thread, opened again from Promachos, was not shown in the Code sidebar.
+    if (open.view === "code" && places.code === open.path) {
+      return { ...places, codeShownInCode: false };
+    }
+    return places;
+  }
+  const other: PromachosView = active === "code" ? "promachos" : "code";
   return {
     ...places,
-    [open.view]: open.path,
+    [active]: open.path,
     [other]: places[other] === open.path ? null : places[other],
-    codeShownInCode: open.view === "code" ? !promachosMode : places.codeShownInCode,
+    codeShownInCode: active === "code" ? true : places.codeShownInCode,
   };
 }
 
