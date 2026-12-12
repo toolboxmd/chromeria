@@ -21867,7 +21867,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.type === "delegated_task.remote.group.request" ||
       command.type === "prepared-run.release" ||
       command.type === "prepared-run.retry" ||
-      command.type === "queue.resume";
+      command.type === "queue.resume" ||
+      command.type === "queued-run.start";
     const stopping =
       command.type === "thread.stop" ||
       (command.type === "run.interrupt" && command.holdQueue === true);
@@ -21900,10 +21901,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
         limitRecoveryRequestId,
       );
-    // A person retrying a stopped workspace setup resumes the thread, as their message would.
+    // A person retrying a stopped workspace setup, or sending one held message now, resumes
+    // the thread as their message would. Only clients issue queued-run.start; agents cannot.
     const explicitResume =
       (command.type === "message.dispatch" && explicitMessage(command)) ||
-      command.type === "prepared-run.retry";
+      command.type === "prepared-run.retry" ||
+      command.type === "queued-run.start";
     const resume = explicitResume || armedContinuation;
     const humanOverride = command.type === "message.dispatch" && humanMessage(command);
     const heldProviderWake =
@@ -22384,7 +22387,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }
-    if (command.type === "message.dispatch" && resume && state?.retired) {
+    if (
+      (command.type === "message.dispatch" || command.type === "queued-run.start") &&
+      resume &&
+      state?.retired
+    ) {
       yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.threadId));
     }
     // The wake takes ancestor locks, so it cannot run under ours.

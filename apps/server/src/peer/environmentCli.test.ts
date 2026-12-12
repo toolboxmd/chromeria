@@ -10,6 +10,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 import type * as CliError from "effect/cli/CliError";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import { cli } from "../binCli.ts";
 import { descriptorOf, servePeer } from "./PeerLinks.testkit.ts";
@@ -21,7 +22,9 @@ const run = (
   void,
   Command.Error<typeof cli> | CliError.CliError,
   Command.Services<typeof cli> | Command.Environment
-> => Command.runWith(cli, { version: "test" })(args);
+> =>
+  // The CLI's program root supplies a real client; the loopback test client would dial its own server.
+  Command.runWith(cli, { version: "test" })(args).pipe(Effect.provide(FetchHttpClient.layer));
 const output = TestConsole.logLines.pipe(
   Effect.map((lines) => lines.findLast((line): line is string => typeof line === "string") ?? ""),
 );
