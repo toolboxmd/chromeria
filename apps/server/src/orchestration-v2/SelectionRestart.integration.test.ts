@@ -317,7 +317,7 @@ it.live.each(["unchanged", "messageId", "mode", "legacy"] as const)(
                 release,
               }),
             ),
-            { databaseLayer: database },
+            { databaseLayer: database, enableRegistryInstances: true },
           ),
           CommandReceiptStore.layer.pipe(Layer.provide(database)),
           database,
