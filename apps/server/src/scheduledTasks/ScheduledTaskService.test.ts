@@ -1451,6 +1451,7 @@ it.effect("a task paused while the scheduler checks for a queued run does not st
         title: "Check progress",
         prompt: "Check progress",
         enabled: true,
+        purposeIntent: { version: 1, intent: { type: "unscoped" } },
         schedule: { type: "interval", everyMs: 60_000 },
         projectId: ProjectId.make("project:test"),
         threadId,

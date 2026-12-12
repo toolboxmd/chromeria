@@ -305,7 +305,13 @@ it.effect.each([
                   providerInstanceId: run.providerInstanceId,
                   event,
                 });
-                expect(normalized).toEqual([]);
+                // Upstream's ingestor ends the stored root turn from its turn.terminal.
+                expect(
+                  normalized.map((event) => [
+                    event.type,
+                    event.type === "provider-turn.updated" ? event.payload.status : null,
+                  ]),
+                ).toEqual([["provider-turn.updated", "completed"]]);
               }
               yield* TestClock.setTime(epoch + index * interval);
               return event;
