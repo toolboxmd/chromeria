@@ -14,7 +14,7 @@ import {
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { msg, useGT } from "gt-react-native";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { use, type ReactNode, useEffect, useMemo, useState } from "react";
 import { View } from "react-native";
 
 import { Button } from "../../components/ui/Button";
@@ -26,6 +26,7 @@ import { useEnvironmentScope } from "../../state/session";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { GUEST_PENDING_BUBBLE_CLASS_NAME, GuestMessageName } from "./guestMessageStyle";
+import { feedRowClassName, PromachosChatContext } from "../promachos/PromachosBubbles";
 
 const NO_GUEST_SHARE_ATOM = Atom.make<ThreadGuestShare | null>(null);
 
@@ -162,7 +163,7 @@ export function ThreadGuestPendingMessage(props: {
   };
 
   return (
-    <View className="items-end pb-5">
+    <View className={feedRowClassName(use(PromachosChatContext), "pb-5", "items-end")}>
       <GuestMessageName name={guestName} />
       <View className={GUEST_PENDING_BUBBLE_CLASS_NAME} style={{ maxWidth: props.bubbleMaxWidth }}>
         {message.text ? (

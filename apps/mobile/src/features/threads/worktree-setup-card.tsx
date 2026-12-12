@@ -1,3 +1,4 @@
+import { use } from "react";
 import { msg, T, useGT, useMessages, type Msg } from "gt-react-native";
 
 import type { MessageResolver } from "../../i18n/messages";
@@ -19,6 +20,7 @@ import { Sheet } from "../../components/ui/Sheet";
 import { ShimmeringWorkContent } from "./thread-work-log";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
 import { worktreeSetupCardMode } from "./worktree-setup-state";
+import { feedRowClassName, PromachosChatContext } from "../promachos/PromachosBubbles";
 
 export interface WorktreeSetupCardProps {
   snapshot: WorktreeSetupSnapshot;
@@ -95,7 +97,10 @@ function WorktreeSetupHeaderCard(props: WorktreeSetupCardProps & SetupDetailsCon
           : gt`Worktree ready`;
 
   return (
-    <View accessibilityLabel={gt`Worktree setup`} className="py-1">
+    <View
+      accessibilityLabel={gt`Worktree setup`}
+      className={feedRowClassName(use(PromachosChatContext), "py-1", "")}
+    >
       <View className="min-h-11 flex-row items-center gap-2 border-b border-border px-1">
         <HeaderLabel label={label} active={running && !detailsOpen} failed={failed} />
         <Text
@@ -197,7 +202,11 @@ function WorktreeSetupSummaryRow(props: WorktreeSetupCardProps & SetupDetailsCon
       accessibilityRole="button"
       accessibilityLabel={gt`${{ label }}. Show setup details.`}
       onPress={props.onOpenDetails}
-      className="mb-1 min-h-8 flex-row items-center px-1 active:opacity-70"
+      className={feedRowClassName(
+        use(PromachosChatContext),
+        "mb-1",
+        "min-h-8 flex-row items-center px-1 active:opacity-70",
+      )}
       style={{ columnGap: 8 }}
     >
       <View className="w-6 items-center">
@@ -242,7 +251,7 @@ const PREPARING_STAGES: ReadonlyArray<WorktreeSetupStage> = WORKTREE_SETUP_STAGE
 export function WorktreePreparingHeader() {
   const gt = useGT();
   return (
-    <View className="py-1">
+    <View className={feedRowClassName(use(PromachosChatContext), "py-1", "")}>
       <View className="min-h-11 flex-row items-center border-b border-border px-1">
         <HeaderLabel label={gt`Setting up worktree…`} active />
       </View>

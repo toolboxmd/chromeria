@@ -1,3 +1,4 @@
+import { AndroidPromachosTab } from "../../promachos/PromachosTabScreen";
 import { useGT } from "gt-react-native";
 import { AndroidHomeFabLayout } from "../../home/AndroidHomeFab";
 import { useAndroidFloatingTabs } from "../../settings/appearance/AppearancePreferencesProvider";
@@ -83,6 +84,13 @@ function WorkspaceRoot() {
       <WorkspacePageFrame width={workspacePageWidth ?? null}>
         <WorkspaceExtraTab tab={tab} />
       </WorkspacePageFrame>
+    ) : tab === "promachos" && !layout.usesSplitView ? (
+      <>
+        <AppBar embedded title={gt`Promachos`} />
+        <ScreenContent>
+          <AndroidPromachosTab />
+        </ScreenContent>
+      </>
     ) : layout.usesSplitView ? (
       <>
         <NativeStackScreenOptions options={{ headerShown: false }} />
@@ -91,7 +99,9 @@ function WorkspaceRoot() {
           title={
             tab === "issues"
               ? gt({ context: "screen title, list of issues" })`Issues`
-              : gt`Pull requests`
+              : tab === "promachos"
+                ? gt`Promachos`
+                : gt`Pull requests`
           }
         />
         <WorkspaceEmptyDetail tab={tab} />

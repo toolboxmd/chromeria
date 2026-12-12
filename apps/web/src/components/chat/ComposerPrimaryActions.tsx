@@ -74,6 +74,10 @@ interface ComposerPrimaryActionsProps {
   onInterrupt: () => void;
   compactBeforeSendTokens?: number | null;
   hideCompactToggle?: boolean;
+  /** Fork: a Promachos chat's send button takes the theme's ink, without the stage art. */
+  plainSend?: boolean;
+  /** Fork: shown in place of the disabled Send button when the composer is empty (Promachos voice call). */
+  emptyPrimaryAction?: ReactNode;
   keepFullHistory?: boolean;
   onToggleKeepFullHistory?: () => void;
 }
@@ -323,6 +327,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   canResume = false,
   preserveComposerFocusOnPointerDown = false,
   isEditingQueuedMessage = false,
+  plainSend = false,
+  emptyPrimaryAction,
   onSubmitMessage,
   onResume,
   onPreviousPendingQuestion,
@@ -353,7 +359,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     }) === "queue";
   const alternateAction = alternateComposerDispatchAction(followUpBehavior);
   const isSendDisabled = !canOperateThread || sendDisabledReason !== null;
-  const stageBackdropVariant = useSidebarStageBackdropVariant(environmentIdentificationMode);
+  const stageArt = useSidebarStageBackdropVariant(environmentIdentificationMode);
+  const stageBackdropVariant = plainSend ? null : stageArt;
 
   const renderStopGenerationButton = (insidePendingAction: boolean) => (
     <StopGenerationButton
@@ -568,19 +575,25 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     </button>
   );
 
-  const submit = (
-    <ComposerJoinedActions
-      key="submit"
-      speechAction={speechAction}
-      notice={speechNotice}
-      fill={{ art: sendButtonArt }}
-    >
-      <Tooltip>
-        <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
-        <TooltipPopup>{submitTooltip}</TooltipPopup>
-      </Tooltip>
-    </ComposerJoinedActions>
-  );
+  const submit =
+    !hasSendableContent && !showResume && !isBusyOrHeld && emptyPrimaryAction !== undefined ? (
+      // The Promachos call button keeps its own look, so the mic sits beside it unfilled.
+      <ComposerJoinedActions key="submit" speechAction={speechAction} notice={speechNotice}>
+        {emptyPrimaryAction}
+      </ComposerJoinedActions>
+    ) : (
+      <ComposerJoinedActions
+        key="submit"
+        speechAction={speechAction}
+        notice={speechNotice}
+        fill={{ art: sendButtonArt }}
+      >
+        <Tooltip>
+          <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
+          <TooltipPopup>{submitTooltip}</TooltipPopup>
+        </Tooltip>
+      </ComposerJoinedActions>
+    );
   if (compactTokens === null || hideCompactToggle) {
     return withStopButton(
       <>

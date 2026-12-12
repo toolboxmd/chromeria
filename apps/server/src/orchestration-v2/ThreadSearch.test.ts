@@ -941,6 +941,155 @@ it.layer(layerTest)("ThreadSearch.searchThreads", (it) => {
       );
     }),
   );
+
+  it.effect(
+    "skips exact no-reply assistant messages and strips standalone first/last markers before matching and snippets",
+    () =>
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const search = yield* ThreadSearch.ThreadSearch;
+        const project = ProjectId.make("project:no-reply-search");
+        yield* createProject(project);
+        const quietThread = ThreadId.make("thread:no-reply-quiet");
+        const strippedThread = ThreadId.make("thread:no-reply-stripped");
+        const userThread = ThreadId.make("thread:no-reply-user");
+        const linkedMarkerThread = ThreadId.make("thread:no-reply-link");
+        yield* Effect.forEach(
+          [
+            thread(quietThread, project, { title: "Quiet wake" }),
+            message(quietThread, "quiet-1", "assistant", "  [[no-reply]]  "),
+            thread(strippedThread, project, { title: "Stripped wake" }),
+            message(
+              strippedThread,
+              "stripped-1",
+              "assistant",
+              "[[no-reply]]\nCanary deployment verified.\n[[no-reply]]",
+            ),
+            thread(userThread, project, { title: "User asks about marker" }),
+            message(userThread, "user-1", "user", "Why did it send [[no-reply]]?"),
+            // Real Markdown link whose normalized `search_text` is `[[no-reply]]`: must stay searchable.
+            thread(linkedMarkerThread, project, { title: "Marker docs link" }),
+            message(
+              linkedMarkerThread,
+              "link-1",
+              "assistant",
+              "[&#91;&#91;no-reply&#93;&#93;](https://example.org/guide)",
+            ),
+          ],
+          projections.apply,
+          { discard: true },
+        );
+
+        const sql = yield* SqlClient.SqlClient;
+        const storedSearchText = yield* sql<{ readonly search_text: string | null }>`
+          SELECT search_text
+          FROM orchestration_v2_projection_messages
+          WHERE message_id = 'link-1'
+        `;
+        assert.equal(storedSearchText[0]?.search_text, "[[no-reply]]");
+
+        const markerHits = yield* search.search({ query: "no-reply", projectIds: [project] });
+        assert.deepEqual(
+          markerHits.matches.map((match) => ({
+            threadId: match.threadId,
+            snippet: match.snippet,
+          })),
+          [
+            { threadId: userThread, snippet: "Why did it send [[no-reply]]?" },
+            { threadId: linkedMarkerThread, snippet: "[[no-reply]]" },
+          ],
+        );
+
+        const contentHits = yield* search.search({ query: "Canary", projectIds: [project] });
+        assert.deepEqual(
+          contentHits.matches.map((match) => ({
+            threadId: match.threadId,
+            snippet: match.snippet,
+          })),
+          [{ threadId: strippedThread, snippet: "Canary deployment verified." }],
+        );
+
+        // 2,000 and 10,000 trailing exact-marker rows must not exhaust the SQL hit limit or FTS cutoff.
+        const buriedThread = ThreadId.make("thread:no-reply-buried");
+        yield* projections.apply(thread(buriedThread, project, { title: "Buried reply" }));
+        yield* projections.apply(
+          message(buriedThread, "buried-real", "assistant", "This reply confirms the deploy."),
+        );
+        const insertSilentMarkers = (startIndex: number, count: number) =>
+          sql`
+            WITH RECURSIVE seq(n) AS (
+              SELECT ${startIndex}
+              UNION ALL
+              SELECT n + 1 FROM seq WHERE n + 1 < ${startIndex + count}
+            )
+            INSERT INTO orchestration_v2_projection_messages (
+              message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json
+            )
+            SELECT
+              'buried-marker-' || n,
+              ${buriedThread},
+              NULL,
+              NULL,
+              'assistant',
+              0,
+              '2026-04-06T12:10:00.000Z',
+              '2026-04-06T12:10:00.000Z',
+              json_object(
+                'id', 'buried-marker-' || n,
+                'threadId', ${buriedThread},
+                'runId', NULL,
+                'nodeId', NULL,
+                'role', 'assistant',
+                'text', '[[no-reply]]',
+                'createdBy', 'agent',
+                'creationSource', 'provider',
+                'streaming', json('false'),
+                'createdAt', '2026-04-06T12:10:00.000Z',
+                'updatedAt', '2026-04-06T12:10:00.000Z'
+              )
+            FROM seq
+          `;
+
+        const expectedReplyMatches = [
+          { threadId: userThread, snippet: "Why did it send [[no-reply]]?" },
+          { threadId: buriedThread, snippet: "This reply confirms the deploy." },
+          { threadId: linkedMarkerThread, snippet: "[[no-reply]]" },
+        ];
+
+        yield* insertSilentMarkers(0, 2_000);
+        const ftsMatches2k = yield* sql<{ readonly count: number }>`
+          SELECT count(*) AS count
+          FROM orchestration_v2_message_search
+          WHERE orchestration_v2_message_search MATCH '"reply"'
+        `;
+        assert.isAtLeast(ftsMatches2k[0]?.count ?? 0, 2_002);
+        const replyHits2k = yield* search.search({ query: "reply", projectIds: [project] });
+        assert.deepEqual(
+          replyHits2k.matches.map((match) => ({
+            threadId: match.threadId,
+            snippet: match.snippet,
+          })),
+          expectedReplyMatches,
+        );
+
+        // Push past the 10,000-row FTS candidate cutoff with 8,000 more silent markers (10,000 total).
+        yield* insertSilentMarkers(2_000, 8_000);
+        const ftsMatches10k = yield* sql<{ readonly count: number }>`
+          SELECT count(*) AS count
+          FROM orchestration_v2_message_search
+          WHERE orchestration_v2_message_search MATCH '"reply"'
+        `;
+        assert.isAtLeast(ftsMatches10k[0]?.count ?? 0, 10_002);
+        const replyHits10k = yield* search.search({ query: "reply", projectIds: [project] });
+        assert.deepEqual(
+          replyHits10k.matches.map((match) => ({
+            threadId: match.threadId,
+            snippet: match.snippet,
+          })),
+          expectedReplyMatches,
+        );
+      }),
+  );
 });
 
 it.effect("starts snippets a few words before the match so one line shows it", () =>

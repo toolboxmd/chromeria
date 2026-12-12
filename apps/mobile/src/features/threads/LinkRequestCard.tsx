@@ -30,7 +30,7 @@ import {
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { msg, T, useGT, useMessages, Var } from "gt-react-native";
-import { useMemo, useRef, useState } from "react";
+import { use, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, View, type ColorValue } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -52,6 +52,7 @@ import { SettingsSection } from "../settings/components/SettingsSection";
 import { Button } from "../../components/ui/Button";
 import { Sheet } from "../../components/ui/Sheet";
 import { RUNTIME_MODE_CHOICES } from "./thread-settings-options";
+import { feedRowClassName, PromachosChatContext } from "../promachos/PromachosBubbles";
 
 /** The same five levels as web's access picker: read-only, then the runtime modes. */
 export const LINK_ACCESS_CHOICES: ReadonlyArray<{
@@ -103,7 +104,13 @@ export function LinkRequestCard(props: {
           ? "xmark"
           : "minus";
   return (
-    <View className="mb-3 min-h-9 flex-row items-center gap-2 px-1">
+    <View
+      className={feedRowClassName(
+        use(PromachosChatContext),
+        "mb-3",
+        "min-h-9 flex-row items-center gap-2 px-1",
+      )}
+    >
       <SymbolView name={icon} size={13} tintColor={props.iconColor} type="monochrome" />
       <Text className="flex-1 font-sans text-sm text-foreground-muted" numberOfLines={2}>
         {display.label}
@@ -144,7 +151,13 @@ function PendingLinkRequest(props: {
   };
 
   return (
-    <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">
+    <View
+      className={feedRowClassName(
+        use(PromachosChatContext),
+        "mb-3",
+        "gap-3 rounded-[20px] border border-border bg-card-alt p-4",
+      )}
+    >
       <View className="gap-1">
         <Text className="font-t3-bold text-base text-foreground">
           {item.url === undefined
