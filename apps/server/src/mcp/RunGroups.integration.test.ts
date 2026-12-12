@@ -462,8 +462,8 @@ const withParent = <A, E>(
           },
         },
         layerRegistry,
-        { installationGateLayer },
-      ).pipe(Layer.provide(layerOffers));
+        { installationGateLayer, continuationRequests: layerOffers },
+      );
       const layerSettings = ServerSettings.layerTest(settings);
       const layerOrchestration = Layer.merge(
         layerOrchestrator,
