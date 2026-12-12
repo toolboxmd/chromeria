@@ -79,6 +79,7 @@ const makeTestLayer = (
       {
         databaseLayer: layerDatabase,
         runEffectWorker: false,
+        runContinuationWorker: false,
         ...(wrapProjectionStore ? { wrapProjectionStore } : {}),
       },
     ),
