@@ -1,16 +1,26 @@
-import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
+import type {
+  ProjectThreadAwarenessV2Input,
+  SubagentRequestAwareness,
+} from "@t3tools/shared/agentAwareness";
 import {
   isIntermediateCheckpointBaseline,
   findProviderHandoffAtRewindBoundary,
   applyOrchestrationV2ThreadVisit,
   pendingGuestMessageCount,
 } from "@t3tools/contracts";
+import { threadHistoryTurnStarts } from "./threadHistoryPaging.ts";
+import * as Ref from "effect/Ref";
+import * as Equal from "effect/Equal";
+import type { ProviderSessionId } from "@t3tools/contracts";
+import { executionPurposesEqual, NativeExecutionSegment } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
+import { keepContinuationSource } from "../prism/continuationProjection.ts";
+import { mergeRestartCut, RESTART_CUT_REASONS } from "@t3tools/shared/restartCut";
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Digest from "effect/crypto/Digest";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import { makeThreadFind } from "./ThreadFind.ts";
+import { makeThreadFind, findProjectedThreadItems } from "./ThreadFind.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
 import type {
@@ -66,8 +76,10 @@ import {
   IDLE_COMPACTION_TEXT,
   idleCompactionOf,
   isProviderNativeSubagentThread,
+  isKeepWarmPingMessage,
   isQueuedProviderThreadPlaceholder,
   OrchestrationV2AppThreadJson as OrchestrationV2AppThreadJsonSchema,
+  OrchestrationV2AppThreadLineage,
   OrchestrationV2CheckpointJson as OrchestrationV2CheckpointJsonSchema,
   OrchestrationV2CheckpointScopeJson as OrchestrationV2CheckpointScopeJsonSchema,
   OrchestrationV2ContextHandoffJson as OrchestrationV2ContextHandoffJsonSchema,
@@ -90,6 +102,9 @@ import {
   CheckpointScopeId,
   CheckpointId,
   EnvironmentId,
+  isStrictIsoDateTime,
+  PeerTaskSnapshotRequest,
+  ProviderRequestKind,
   ThreadId,
   TurnItemId,
   NodeId,
@@ -102,10 +117,21 @@ import {
   derivePendingBackgroundWork,
   deriveRunningSubagentCount,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  untransferredDelegatedRuns,
+  pendingDelegatedChildTasks,
+  withPendingDelegatedChildWork,
+} from "../childThreads/delegatedFollowups.ts";
+import {
+  delegatedFollowupRecoveryQuery,
+  pendingDelegatedChildQuery,
+} from "../childThreads/delegatedFollowupQueries.ts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -121,6 +147,10 @@ import {
   JAVASCRIPT_TRIM_WHITESPACE,
 } from "./deferredCommandMessage.ts";
 import { readableSearchText } from "./messageSearchIndex.ts";
+import {
+  conversationPreviewFromProjection,
+  loadLatestConversationPreviewsFromSql,
+} from "../promachos/conversationPreview.ts";
 import {
   isFoldableTurnItemCandidate,
   isFoldableWorkItem,
@@ -233,6 +263,7 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   | "pendingRuntimeRequest"
   | "latestRunCompletedAt"
   | "updatedAt"
+  | "transportRecovery"
   | "limitRecovery"
   | "snoozedUntil"
 >;
@@ -542,6 +573,7 @@ export interface ProjectionRecordFilter {
   /** Keeps the run `latestExecutedRun` picks even when `runStatuses` excludes it. Ignores `includeLatestRun`. */
   readonly includeLatestExecutedRun?: true;
   readonly providerTurnThreadIds?: ReadonlyArray<ProviderThreadId>;
+  readonly providerTurnStatuses?: ReadonlyArray<OrchestrationV2ProviderTurn["status"]>;
   /** Keeps the highest-ordinal turn of the selected provider thread. */
   readonly latestProviderTurnOnly?: true;
   /** Only the provider turn whose token usage was updated last. */
@@ -644,6 +676,14 @@ export interface ShellSnapshotOptions {
   readonly worktreePath?: string;
   readonly threadIds?: ReadonlyArray<ThreadId>;
   readonly groupId?: string;
+}
+
+export interface ThreadShellOptions {
+  /**
+   * Populate `latestVisibleMessage` by reading candidate messages for the thread.
+   * Callers that only inspect thread status/metadata omit this so they never scan messages.
+   */
+  readonly includeLatestVisibleMessage?: boolean;
 }
 
 /** What a shell subscriber's trims read from an active thread, without building its shell. */
@@ -782,9 +822,17 @@ export interface ProjectionStoreV2Shape {
     options?: {
       /** Limits catch-up scans to active listed threads that may be live or completed after this UTC ISO cutoff, plus live subagent children. */
       readonly completedAfter?: string;
+      /** Limits startup child discovery to active subagent and side-chat children sharing this lineage.rootThreadId. */
+      readonly rootThreadId?: ThreadId;
+      /** Resolves raw-lineage ownerThreadId on targeted single-thread reads without schema-decoding intermediates. */
+      readonly includeOwner?: boolean;
     },
   ) => Effect.Effect<
-    { readonly threads: ReadonlyArray<AgentAwarenessThread> },
+    {
+      readonly threads: ReadonlyArray<AgentAwarenessThread>;
+      /** Present candidate rows whose local data failed to read or decode, attributed to their parentThreadId owner (never siblings sharing a root). */
+      readonly unreadableThreads?: ReadonlyArray<UnreadableAwarenessThread>;
+    },
     ProjectionStoreV2Error
   >;
   readonly getShellSnapshot: (
@@ -822,6 +870,7 @@ export interface ProjectionStoreV2Shape {
   >;
   readonly getThreadShell: (
     threadId: ThreadId,
+    options?: ThreadShellOptions,
   ) => Effect.Effect<OrchestrationV2ThreadShell | null, ProjectionStoreV2Error>;
   readonly hasProviderThread: (
     threadId: ThreadId,
@@ -869,8 +918,7 @@ export interface ProjectionStoreV2Shape {
   >;
   /**
    * Delegated tasks in a linked environment with work left for this one: no
-   * result yet, or cancelled or stopped here without that stop reaching there,
-   * including a Stop after the task had its result.
+   * result yet, continuable attached jobs, or an outstanding Stop obligation.
    */
   readonly getOpenRemoteDelegatedTasks: Effect.Effect<
     ReadonlyArray<{ readonly parentThreadId: ThreadId; readonly taskId: NodeId }>,
@@ -1041,6 +1089,14 @@ export interface ProjectionStoreV2Shape {
       readonly exclude?: ReadonlyArray<string>;
     },
   ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
+  /** Cancelled cuts with terminal or missing exact intent, excluding linked replacements. */
+  readonly getUnresolvedRestartCuts: (
+    afterRunId?: RunId,
+    limit?: number,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly threadId: ThreadId; readonly runId: RunId }>,
+    ProjectionStoreV2Error
+  >;
   readonly getUnreadableThreadIds: () => Effect.Effect<
     ReadonlyArray<ThreadId>,
     ProjectionStoreV2Error
@@ -1180,19 +1236,101 @@ function upsertProviderTurn(
   const current = turns.find((turn) => turn.id === next.id);
   return upsertById(turns, {
     ...next,
+    ...((next.nativeInputs ?? current?.nativeInputs) === undefined
+      ? {}
+      : {
+          nativeInputs: [
+            ...new Map(
+              [...(current?.nativeInputs ?? []), ...(next.nativeInputs ?? [])].map((input) => [
+                `${input.validation}:${input.nativeId}`,
+                input,
+              ]),
+            ).values(),
+          ],
+        }),
     ...((next.tokenUsage ?? current?.tokenUsage) === undefined
       ? {}
       : { tokenUsage: next.tokenUsage ?? current?.tokenUsage }),
   });
 }
 
+const encodeNativeSource = Schema.encodeSync(
+  Schema.fromJsonString(NativeExecutionSegment.fields.source),
+);
+
+/** Preserve native participation after roster removal, stale lifecycle updates and restart. */
+function preserveNativeSegments(
+  current: ReadonlyArray<NativeExecutionSegment> | undefined,
+  next: ReadonlyArray<NativeExecutionSegment> | undefined,
+): ReadonlyArray<NativeExecutionSegment> | undefined {
+  if (current === undefined) return next;
+  const merged = new Map(current.map((segment) => [segment.id, segment]));
+  for (const segment of next ?? []) {
+    const prior = merged.get(segment.id);
+    if (prior === undefined) {
+      merged.set(segment.id, segment);
+      continue;
+    }
+    if (
+      prior.nativeSessionId !== segment.nativeSessionId ||
+      prior.nativeOperationId !== segment.nativeOperationId ||
+      prior.nativeChildId !== segment.nativeChildId ||
+      prior.kind !== segment.kind ||
+      encodeNativeSource(prior.source) !== encodeNativeSource(segment.source) ||
+      !executionPurposesEqual(prior.purpose, segment.purpose)
+    ) {
+      throw new ProjectionStoreApplyEventError({ eventType: "native-execution-purpose-change" });
+    }
+    const priorBoundary = prior.boundary;
+    let boundary: NativeExecutionSegment["boundary"] =
+      priorBoundary.state === "unresolved" ? segment.boundary : priorBoundary;
+    if (priorBoundary.state === "native_turns" && segment.boundary.state === "native_turns") {
+      const first = priorBoundary.nativeTurnIds[0];
+      boundary = {
+        state: "native_turns",
+        nativeTurnIds: [
+          first,
+          ...new Set(
+            [...priorBoundary.nativeTurnIds.slice(1), ...segment.boundary.nativeTurnIds].filter(
+              (id) => id !== first,
+            ),
+          ),
+        ],
+      };
+    }
+    merged.set(segment.id, {
+      ...segment,
+      boundary,
+      status:
+        prior.status === "ended" || prior.status === "interrupted" ? prior.status : segment.status,
+      noticeIds: [...new Set([...prior.noticeIds, ...segment.noticeIds])],
+      wakeDispositions: [...new Set([...prior.wakeDispositions, ...segment.wakeDispositions])],
+    });
+  }
+  return [...merged.values()];
+}
+
+function preserveProviderThreadEvidence(
+  current: OrchestrationV2ProviderThread | undefined,
+  next: OrchestrationV2ProviderThread,
+): OrchestrationV2ProviderThread {
+  const nativeOperations = preserveNativeSegments(current?.nativeOperations, next.nativeOperations);
+  return { ...next, ...(nativeOperations === undefined ? {} : { nativeOperations }) };
+}
+
+/** A stale run snapshot must not erase fields that other events recorded on the run. */
 function preserveRunRecordedFields(
   current: OrchestrationV2Run | undefined,
   next: OrchestrationV2Run,
 ): OrchestrationV2Run {
   if (current === undefined) return next;
+  if (!executionPurposesEqual(current.purpose, next.purpose)) {
+    throw new ProjectionStoreApplyEventError({ eventType: "run.updated" });
+  }
+  const restartCut = mergeRestartCut(current.restartCut, next.restartCut);
   return {
     ...next,
+    ...(restartCut === undefined ? {} : { restartCut }),
     ...(next.delegatedCompletion === undefined && current.delegatedCompletion !== undefined
       ? { delegatedCompletion: current.delegatedCompletion }
       : {}),
@@ -1208,14 +1346,27 @@ function preserveRunRecordedFields(
   };
 }
 
+function restartCutPageSize(limit: number | undefined): number {
+  return limit === undefined || !Number.isFinite(limit)
+    ? 100
+    : Math.min(500, Math.max(1, Math.trunc(limit)));
+}
+
 function preserveCompletionDelivery(
   current: OrchestrationV2Subagent | undefined,
   next: OrchestrationV2Subagent,
 ): OrchestrationV2Subagent {
-  if (next.completionDelivery !== undefined || current?.completionDelivery === undefined) {
-    return next;
-  }
-  return { ...next, completionDelivery: current.completionDelivery };
+  const nativeSegments = preserveNativeSegments(current?.nativeSegments, next.nativeSegments);
+  return {
+    ...next,
+    ...(nativeSegments === undefined ? {} : { nativeSegments }),
+    ...(next.completionSource === undefined && current?.completionSource !== undefined
+      ? { completionSource: current.completionSource }
+      : {}),
+    ...(next.completionDelivery === undefined && current?.completionDelivery !== undefined
+      ? { completionDelivery: current.completionDelivery }
+      : {}),
+  };
 }
 
 export function emptyProjection<
@@ -1393,7 +1544,10 @@ export function applyToProjection(
         providerThreads: upsertById(
           base.providerThreads,
           attributePendingBackgroundTasks(
-            event.payload,
+            preserveProviderThreadEvidence(
+              base.providerThreads.find((thread) => thread.id === event.payload.id),
+              event.payload,
+            ),
             base.providerThreads.find((thread) => thread.id === event.payload.id),
             event,
           ),
@@ -1465,6 +1619,19 @@ type ShellPendingTurnItem = OrchestrationV2TurnItem & {
   readonly owedDelivery?: boolean;
 };
 
+export interface UnreadableAwarenessThread {
+  readonly threadId: ThreadId;
+  readonly parentThreadId: ThreadId | null;
+  readonly ownerThreadId: ThreadId | null;
+}
+
+export interface LocalPendingWaitAwareness {
+  readonly kind: OrchestrationV2PendingRuntimeRequestSummary["kind"];
+  readonly userOnly?: boolean;
+  /** Raw stored timestamp string (never normalized via DateTime.make before strict ISO checks). */
+  readonly durableCreatedAt: string | null;
+}
+
 export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
   Pick<
     OrchestrationV2ThreadShell,
@@ -1478,7 +1645,12 @@ export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
     | "activeRunId"
     | "latestRunId"
     | "hasActionableProposedPlan"
-  >;
+  > & {
+    readonly remotePendingRequests?: ReadonlyArray<SubagentRequestAwareness>;
+    readonly localPendingWaits?: ReadonlyArray<LocalPendingWaitAwareness>;
+    /** Top-level awareness owner resolved through raw lineage without schema-decoding intermediates. */
+    readonly ownerThreadId?: ThreadId | null;
+  };
 
 type ShellThreadRow = {
   readonly fork_run_ids_json: string | null;
@@ -1507,6 +1679,7 @@ type ShellThreadRow = {
   readonly blocking_run_background_wake: number;
   readonly blocking_failure_payload_json: string | null;
   readonly pending_request_payload_json: string | null;
+  readonly remote_pending_requests_json: string | null;
   readonly pending_secret_request_payload_json: string | null;
   readonly pending_link_request_payload_json: string | null;
   readonly latest_user_message_at: string | null;
@@ -1680,6 +1853,9 @@ const decodeThreadPayload = Schema.decodeUnknownEffect(
 );
 const decodeRunPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2RunJsonSchema),
+);
+const decodeRunPurpose = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ purpose: OrchestrationV2RunJsonSchema.fields.purpose })),
 );
 const decodeRunAttemptPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2RunAttemptJsonSchema),
@@ -2089,12 +2265,261 @@ const waitsOnUser = (
     linkCardStillAsks(item, latestUserAuthoredMessageAt) &&
     linkCardStillAsks(item, latestCompletedRunRequestedAt)) ||
   (item.type === "secret_request" && item.runId !== null && liveRunIds.has(item.runId));
+interface RemotePendingRequestsSummary {
+  readonly kind: "approval" | "user_input" | null;
+  readonly requests: ReadonlyArray<SubagentRequestAwareness>;
+}
+
+interface DecodedRemotePendingRequest {
+  readonly kind: "approval" | "user_input";
+  readonly awareness: SubagentRequestAwareness | null;
+}
+
+function summarizeRemotePendingRequests(
+  entries: ReadonlyArray<DecodedRemotePendingRequest>,
+): RemotePendingRequestsSummary {
+  if (entries.length === 0) return { kind: null, requests: [] };
+  let kind: "approval" | "user_input" | null = null;
+  const byId = new Map<string, SubagentRequestAwareness>();
+  for (const entry of entries) {
+    if (entry.kind === "approval") {
+      kind = "approval";
+    } else if (kind === null) {
+      kind = "user_input";
+    }
+    const item = entry.awareness;
+    if (item === null) continue;
+    const existing = byId.get(item.requestId);
+    if (
+      existing === undefined ||
+      DateTime.isGreaterThan(item.updatedAt, existing.updatedAt) ||
+      (existing.waitsForInput === true && item.waitsForInput !== true)
+    ) {
+      byId.set(item.requestId, item);
+    }
+  }
+  const requests = [...byId.values()].toSorted((left, right) =>
+    left.requestId.localeCompare(right.requestId),
+  );
+  return { kind, requests };
+}
+
+const RemotePendingAwarenessRequestKind = Schema.Union([
+  ProviderRequestKind,
+  Schema.Literal("user_input"),
+]);
+// Validate only the identity and live-wait fields awareness needs; malformed optional metadata
+// (firstObservedAt, detail, route, revision) falls back instead of dropping a well-formed request.
+const decodeRemotePendingAwarenessRequest = Schema.decodeUnknownOption(
+  Schema.Struct({
+    environmentId: PeerTaskSnapshotRequest.fields.environmentId,
+    threadId: PeerTaskSnapshotRequest.fields.threadId,
+    requestId: PeerTaskSnapshotRequest.fields.requestId,
+    kind: RemotePendingAwarenessRequestKind,
+    responseType: Schema.Literal("live"),
+    firstObservedAt: Schema.optional(Schema.Unknown),
+  }),
+);
+const decodeRemotePendingRequestArray = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.Unknown)),
+);
+const decodeRemotePendingRequestEntry = Schema.decodeUnknownOption(
+  Schema.Struct({
+    request: Schema.Unknown,
+    snapshotObservedAt: Schema.optional(Schema.Unknown),
+  }),
+);
+
+function firstValidUtc(...candidates: ReadonlyArray<unknown>): Option.Option<DateTime.Utc> {
+  for (const candidate of candidates) {
+    if (isStrictIsoDateTime(candidate)) {
+      const parsed = DateTime.make(candidate);
+      if (Option.isSome(parsed)) return parsed;
+    }
+  }
+  return Option.none();
+}
+
+function toRemotePendingDecodedRequest(
+  rawRequest: unknown,
+  snapshotObservedAt: unknown,
+): DecodedRemotePendingRequest | null {
+  const decoded = decodeRemotePendingAwarenessRequest(rawRequest);
+  if (Option.isNone(decoded)) return null;
+  const request = decoded.value;
+  const waitsForInput = request.kind === "user_input";
+  // Awareness publication requires a parent-stamped firstObservedAt or a strictly valid
+  // snapshot.observedAt; pre-upgrade rows with neither stay visible in the thread shell and
+  // alert once the next snapshot merge stamps firstObservedAt from the parent clock.
+  const updatedAt = firstValidUtc(request.firstObservedAt, snapshotObservedAt);
+  return {
+    kind: waitsForInput ? "user_input" : "approval",
+    awareness: Option.isSome(updatedAt)
+      ? {
+          requestId: `remote:${request.environmentId}:${request.threadId}:${request.requestId}`,
+          updatedAt: updatedAt.value,
+          waitsForInput,
+        }
+      : null,
+  };
+}
+
+function remotePendingRequestsSummary(
+  tasks: ReadonlyArray<OrchestrationV2Subagent>,
+): RemotePendingRequestsSummary {
+  const entries: DecodedRemotePendingRequest[] = [];
+  for (const task of tasks) {
+    const remote = task.remoteChild;
+    if (
+      task.completionDelivery?.state === "disposed" ||
+      remote?.stop !== undefined ||
+      (remote?.availability !== "current" && remote?.availability !== "stale")
+    )
+      continue;
+    for (const request of remote.snapshot?.requests ?? []) {
+      const entry = toRemotePendingDecodedRequest(request, remote.snapshot?.observedAt);
+      if (entry !== null) entries.push(entry);
+    }
+  }
+  return summarizeRemotePendingRequests(entries);
+}
+
+function decodeRemotePendingRequestsRow(raw: string | null): RemotePendingRequestsSummary {
+  if (raw === null) return { kind: null, requests: [] };
+  const parsed = decodeRemotePendingRequestArray(raw);
+  if (Option.isNone(parsed)) return { kind: null, requests: [] };
+  const entries: DecodedRemotePendingRequest[] = [];
+  for (const rawEntry of parsed.value) {
+    const entry = decodeRemotePendingRequestEntry(rawEntry);
+    if (Option.isNone(entry)) continue;
+    const decoded = toRemotePendingDecodedRequest(
+      entry.value.request,
+      entry.value.snapshotObservedAt,
+    );
+    if (decoded !== null) entries.push(decoded);
+  }
+  return summarizeRemotePendingRequests(entries);
+}
+
+export function rollsUpToParentAwareness(lineage: {
+  readonly relationshipToParent?: string | null | undefined;
+  readonly sideChat?: boolean | undefined;
+}): boolean {
+  return lineage.relationshipToParent === "subagent" || lineage.sideChat === true;
+}
+
+interface RawThreadLineage {
+  readonly parentThreadId: ThreadId | null;
+  readonly relationshipToParent: string | null;
+  readonly sideChat: boolean;
+}
+
+const decodeLineageParentThreadId = Schema.decodeUnknownOption(
+  OrchestrationV2AppThreadLineage.fields.parentThreadId,
+);
+const decodeLineageRelationship = Schema.decodeUnknownOption(
+  OrchestrationV2AppThreadLineage.fields.relationshipToParent,
+);
+const decodeLineageSideChat = Schema.decodeUnknownOption(Schema.UndefinedOr(Schema.Boolean));
+
+function decodeRawThreadLineage(lineageJson: string | null): RawThreadLineage | null {
+  if (lineageJson === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(lineageJson);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    const parentThreadId = decodeLineageParentThreadId(record.parentThreadId);
+    const relationshipToParent = decodeLineageRelationship(record.relationshipToParent);
+    const sideChat = decodeLineageSideChat(record.sideChat);
+    if (
+      Option.isNone(parentThreadId) ||
+      Option.isNone(relationshipToParent) ||
+      Option.isNone(sideChat)
+    ) {
+      return null;
+    }
+    return {
+      parentThreadId: parentThreadId.value,
+      relationshipToParent: relationshipToParent.value,
+      sideChat: sideChat.value === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function rawStoredTimestampString(
+  payloadJson: string,
+  field: "createdAt" | "startedAt",
+): string | null {
+  try {
+    const parsed: unknown = JSON.parse(payloadJson);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const value = (parsed as Record<string, unknown>)[field];
+      return typeof value === "string" ? value : null;
+    }
+  } catch {
+    // Malformed JSON is handled by schema decoding below.
+  }
+  return null;
+}
 
 const linkCardStillAsks = (item: OrchestrationV2TurnItem, movedOnAt: DateTime.Utc | null) =>
   movedOnAt === null || !DateTime.isGreaterThan(movedOnAt, item.startedAt ?? item.updatedAt);
 
+function localPendingWaitsFromProjection(
+  projection: OrchestrationV2ThreadProjection,
+): ReadonlyArray<LocalPendingWaitAwareness> {
+  const runs = projection.runs.filter((run) => !isSilentRunForShell(run, projection));
+  const liveRunIds = new Set(runs.filter(isActivityRunForShell).map((run) => run.id));
+  const latestUserAuthoredMessageAt =
+    projection.messages
+      .filter(
+        (message) =>
+          message.role === "user" &&
+          !isSilentPrompt(message) &&
+          message.createdBy === "user" &&
+          message.scheduledTaskId === undefined,
+      )
+      .toSorted(
+        (left, right) =>
+          DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
+      )[0]?.updatedAt ?? null;
+  const latestCompletedRunRequestedAt =
+    runs
+      .filter((run) => run.status === "completed")
+      .toSorted(
+        (left, right) =>
+          DateTime.toEpochMillis(right.requestedAt) - DateTime.toEpochMillis(left.requestedAt),
+      )[0]?.requestedAt ?? null;
+  const waits: Array<LocalPendingWaitAwareness> = [];
+  for (const request of projection.runtimeRequests) {
+    if (request.status !== "pending") continue;
+    waits.push({
+      kind: request.kind,
+      durableCreatedAt: DateTime.formatIso(request.createdAt),
+    });
+  }
+  for (const item of projection.turnItems) {
+    if (
+      item.status !== "waiting" ||
+      !waitsOnUser(item, liveRunIds, latestUserAuthoredMessageAt, latestCompletedRunRequestedAt) ||
+      secretRequestAsPendingInput(item) === null
+    ) {
+      continue;
+    }
+    waits.push({
+      kind: "user_input",
+      userOnly: true,
+      durableCreatedAt: item.startedAt !== null ? DateTime.formatIso(item.startedAt) : null,
+    });
+  }
+  return waits;
+}
+
 export function threadShellFromProjection(
   projection: OrchestrationV2ThreadProjection,
+  pendingChildTasks: ReadonlyArray<OrchestrationV2Subagent> = [],
 ): OrchestrationV2ThreadShell {
   const providerSession =
     projection.providerSessions
@@ -2131,7 +2556,7 @@ export function threadShellFromProjection(
   );
 
   const userMessages = projection.messages
-    .filter((message) => message.role === "user" && idleCompactionOf(message) === undefined)
+    .filter((message) => message.role === "user" && !isSilentPrompt(message))
     .toSorted(
       (left, right) =>
         DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
@@ -2202,6 +2627,8 @@ export function threadShellFromProjection(
     interactionMode: projection.thread.interactionMode,
     branch: projection.thread.branch,
     worktreePath: projection.thread.worktreePath,
+    purposeSelection: projection.thread.purposeSelection,
+    purposeDeliveries: projection.thread.purposeDeliveries,
     pullRequests: threadPullRequestsOf(projection.thread),
     ...(projection.thread.linkedPullRequest === undefined
       ? {}
@@ -2216,6 +2643,7 @@ export function threadShellFromProjection(
     ...(projection.thread.activeOrderKey == null
       ? {}
       : { activeOrderAt: projection.thread.activeOrderAt ?? null }),
+    forkSpectrumRunning: projection.thread.forkSpectrumRunning,
     lineage: projection.thread.lineage,
     forkedFrom: projection.thread.forkedFrom,
     activeProviderThreadId: projection.thread.activeProviderThreadId,
@@ -2260,13 +2688,19 @@ export function threadShellFromProjection(
     pendingGuestMessageCount: pendingGuestMessageCount(projection.thread.guestShare),
     // Thread detail owns message bodies. Keeping them out of shell rows makes
     // initial hydration and streaming updates independent of transcript size.
-    latestVisibleMessage: null,
+    remotePendingRequest: remotePendingRequestsSummary(projection.subagents).kind,
+    latestVisibleMessage: conversationPreviewFromProjection(projection),
     latestUserMessageAt: latestUserMessage?.updatedAt ?? null,
     latestUserAuthoredMessageAt,
     hasActionableProposedPlan: projection.plans.some(
       (plan) => plan.kind === "proposed_plan" && plan.status === "active",
     ),
-    pendingBackgroundTasks: [...pendingBackgroundTasks],
+    pendingBackgroundTasks: withPendingDelegatedChildWork({
+      pending: pendingBackgroundTasks,
+      latestRunStatus: latestRun?.status,
+      hasActiveRun: activeRun !== null,
+      tasks: pendingChildTasks,
+    }),
     ...(runningSubagentCount > 0 || pendingBackgroundTasks.some((task) => task.kind === "subagent")
       ? { runningSubagentCount }
       : {}),
@@ -2297,11 +2731,18 @@ export function threadShellFromProjection(
     ...(projection.thread.toolOverrides === undefined
       ? {}
       : { toolOverrides: projection.thread.toolOverrides }),
+    // Fork: thread people (toolboxmd/chromeria#170).
+    ...(projection.thread.owner === undefined ? {} : { owner: projection.thread.owner }),
+    ...(projection.thread.coOwners === undefined ? {} : { coOwners: projection.thread.coOwners }),
+    ...(projection.thread.prismRole === undefined
+      ? {}
+      : { prismRole: projection.thread.prismRole }),
     lastVisitedAt: projection.thread.lastVisitedAt,
     opens: projection.thread.opens ?? null,
     titleRegeneration: projection.thread.titleRegeneration ?? null,
     lastTitleRegeneration: projection.thread.lastTitleRegeneration ?? null,
     limitRecovery: projection.thread.limitRecovery ?? null,
+    transportRecovery: projection.thread.transportRecovery ?? null,
     deletedAt: projection.thread.deletedAt,
   };
 }
@@ -2334,15 +2775,21 @@ function activeProviderGoalForShell(
   return providerThreads.find((thread) => thread.id === activeProviderThreadId)?.goal ?? null;
 }
 
+/** T3 Code's own idle compactions and keep-warm pings, which the shell does not present. */
+const isSilentPrompt = (message: OrchestrationV2ThreadProjection["messages"][number]) =>
+  idleCompactionOf(message) !== undefined || isKeepWarmPingMessage(message);
+
 function isSilentRunForShell(
   run: OrchestrationV2ThreadProjection["runs"][number],
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems">,
 ): boolean {
+  // A failed ping stops keep-warm; it never becomes the thread's reply.
+  if (isKeepWarmPingMessage({ id: run.userMessageId })) return true;
+  const prompt = projection.messages.find((message) => message.id === run.userMessageId);
+  if (prompt === undefined) return false;
   return (
     run.status !== "failed" &&
-    projection.messages.some(
-      (message) => message.id === run.userMessageId && idleCompactionOf(message) !== undefined,
-    ) &&
+    idleCompactionOf(prompt) !== undefined &&
     !projection.turnItems.some(
       (item) => item.runId === run.id && item.type === "compaction" && item.status === "failed",
     )
@@ -2400,8 +2847,11 @@ type ShellThreadState = {
   readonly lastErrorCode: OrchestrationV2ThreadShell["lastErrorCode"];
   readonly usageLimitResetAt: OrchestrationV2ThreadShell["usageLimitResetAt"];
   readonly pendingRuntimeRequest: OrchestrationV2PendingRuntimeRequestSummary | null;
+  readonly remotePendingRequest?: "approval" | "user_input" | null;
+  readonly remotePendingRequests?: ReadonlyArray<SubagentRequestAwareness>;
   readonly latestUserMessageAt: DateTime.Utc | null;
   readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
+  readonly latestVisibleMessage: OrchestrationV2ThreadShell["latestVisibleMessage"];
   readonly hasActionableProposedPlan: boolean;
   readonly pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"];
   readonly runningSubagentCount: number;
@@ -2538,6 +2988,8 @@ function shellFromState(input: {
     interactionMode: input.state.thread.interactionMode,
     branch: input.state.thread.branch,
     worktreePath: input.state.thread.worktreePath,
+    purposeSelection: input.state.thread.purposeSelection,
+    purposeDeliveries: input.state.thread.purposeDeliveries,
     pullRequests: threadPullRequestsOf(input.state.thread),
     ...(input.state.thread.linkedPullRequest === undefined
       ? {}
@@ -2552,6 +3004,7 @@ function shellFromState(input: {
     ...(input.state.thread.activeOrderKey == null
       ? {}
       : { activeOrderAt: input.state.thread.activeOrderAt ?? null }),
+    forkSpectrumRunning: input.state.thread.forkSpectrumRunning,
     lineage: input.state.thread.lineage,
     forkedFrom: input.state.thread.forkedFrom,
     activeProviderThreadId: input.state.thread.activeProviderThreadId,
@@ -2584,8 +3037,9 @@ function shellFromState(input: {
     lastErrorCode: input.state.lastErrorCode,
     usageLimitResetAt: input.state.usageLimitResetAt,
     pendingRuntimeRequest: input.state.pendingRuntimeRequest,
+    remotePendingRequest: input.state.remotePendingRequest ?? null,
     pendingGuestMessageCount: pendingGuestMessageCount(input.state.thread.guestShare),
-    latestVisibleMessage: null,
+    latestVisibleMessage: input.state.latestVisibleMessage,
     latestUserMessageAt: input.state.latestUserMessageAt,
     latestUserAuthoredMessageAt: input.state.latestUserAuthoredMessageAt,
     hasActionableProposedPlan: input.state.hasActionableProposedPlan,
@@ -2615,11 +3069,18 @@ function shellFromState(input: {
     ...(input.state.thread.toolOverrides === undefined
       ? {}
       : { toolOverrides: input.state.thread.toolOverrides }),
+    // Fork: thread people (toolboxmd/chromeria#170).
+    ...(input.state.thread.owner === undefined ? {} : { owner: input.state.thread.owner }),
+    ...(input.state.thread.coOwners === undefined ? {} : { coOwners: input.state.thread.coOwners }),
+    ...(input.state.thread.prismRole === undefined
+      ? {}
+      : { prismRole: input.state.thread.prismRole }),
     lastVisitedAt: input.state.thread.lastVisitedAt,
     opens: input.state.thread.opens ?? null,
     titleRegeneration: input.state.thread.titleRegeneration ?? null,
     lastTitleRegeneration: input.state.thread.lastTitleRegeneration ?? null,
     limitRecovery: input.state.thread.limitRecovery ?? null,
+    transportRecovery: input.state.thread.transportRecovery ?? null,
     deletedAt: input.state.thread.deletedAt,
   };
 }
@@ -2837,6 +3298,25 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       string,
       { readonly sequence: number; readonly index: TimelineIndex }
     >();
+    const keepRestartCut = (payload: Statement.Fragment) => sql`
+      CASE
+        WHEN json_type(orchestration_v2_projection_runs.payload_json, '$.restartCut') IS NULL
+        THEN ${payload}
+        WHEN json_extract(orchestration_v2_projection_runs.payload_json, '$.restartCut.continuation') = 'scheduled'
+          AND json_extract(excluded.payload_json, '$.restartCut.continuation') = 'declined'
+        THEN json_set(
+          ${payload}, '$.restartCut',
+          json_set(
+            json_extract(excluded.payload_json, '$.restartCut'), '$.cutAt',
+            json_extract(orchestration_v2_projection_runs.payload_json, '$.restartCut.cutAt')
+          )
+        )
+        ELSE json_set(
+          ${payload}, '$.restartCut',
+          json_extract(orchestration_v2_projection_runs.payload_json, '$.restartCut')
+        )
+      END
+    `;
 
     const apply: ProjectionStoreV2Shape["apply"] =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -2996,6 +3476,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             }
             case "run.created":
             case "run.updated": {
+              const currentRows = yield* sql<{ payload_json: string }>`
+              SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ${event.payload.id}
+            `;
+              const current =
+                currentRows[0] === undefined
+                  ? undefined
+                  : yield* decodeRunPurpose(currentRows[0].payload_json);
+              if (
+                current !== undefined &&
+                !executionPurposesEqual(current.purpose, event.payload.purpose)
+              ) {
+                return yield* new ProjectionStoreApplyEventError({ eventType: event.type });
+              }
               const payloadJson = yield* encodeRunPayload(event.payload);
               const payload = parseEncodedPayload(payloadJson);
               yield* sql`
@@ -3034,12 +3527,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 requested_at = excluded.requested_at,
                 completed_at = excluded.completed_at,
                 payload_json = ${keepRecordedRunOutput(
-                  keepRecordedRunField(
+                  keepRestartCut(
                     keepRecordedRunField(
-                      keepRecordedRunField(sql`excluded.payload_json`, "$.delegatedCompletion"),
-                      "$.restartCancelledBackgroundWork",
+                      keepRecordedRunField(
+                        keepRecordedRunField(
+                          keepContinuationSource(sql, sql`excluded.payload_json`),
+                          "$.delegatedCompletion",
+                        ),
+                        "$.restartCancelledBackgroundWork",
+                      ),
+                      "$.explicitQueue",
                     ),
-                    "$.explicitQueue",
                   ),
                 )}
             `;
@@ -3166,7 +3664,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               break;
             }
             case "subagent.updated": {
-              const payloadJson = yield* encodeSubagentPayload(event.payload);
+              const existingRows =
+                yield* sql<PayloadRow>`SELECT payload_json FROM orchestration_v2_projection_subagents WHERE subagent_id = ${event.payload.id} LIMIT 1`;
+              const existing = existingRows[0];
+              const previous =
+                existing === undefined
+                  ? undefined
+                  : yield* decodeSubagentPayload(existing.payload_json);
+              const payloadJson = yield* encodeSubagentPayload(
+                preserveCompletionDelivery(previous, event.payload),
+              );
               const payload = parseEncodedPayload(payloadJson);
               yield* sql`
               INSERT INTO orchestration_v2_projection_subagents (
@@ -3295,23 +3802,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               break;
             }
             case "provider-thread.updated": {
-              const existingRows = pendingBackgroundTasksNeedStamps(
-                event.payload.pendingBackgroundTasks ?? [],
-              )
-                ? yield* sql<PayloadRow>`
-                    SELECT payload_json
-                    FROM orchestration_v2_projection_provider_threads
-                    WHERE provider_thread_id = ${event.payload.id}
-                    LIMIT 1
-                  `
-                : [];
+              const existingRows =
+                yield* sql<PayloadRow>`SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = ${event.payload.id} LIMIT 1`;
               const existing = existingRows[0];
+              const previous =
+                existing === undefined
+                  ? undefined
+                  : yield* decodeProviderThreadPayload(existing.payload_json);
               const payloadJson = yield* encodeProviderThreadPayload(
                 attributePendingBackgroundTasks(
-                  event.payload,
-                  existing === undefined
-                    ? undefined
-                    : yield* decodeProviderThreadPayload(existing.payload_json),
+                  preserveProviderThreadEvidence(previous, event.payload),
+                  previous,
                   event,
                 ),
               );
@@ -3391,15 +3892,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               break;
             }
             case "provider-turn.updated": {
-              const existingRows =
-                event.payload.tokenUsage === undefined
-                  ? yield* sql<PayloadRow>`
+              const existingRows = yield* sql<PayloadRow>`
                     SELECT payload_json
                     FROM orchestration_v2_projection_provider_turns
                     WHERE provider_turn_id = ${event.payload.id}
                     LIMIT 1
-                  `
-                  : [];
+                  `;
               const existing = existingRows[0];
               const providerTurn =
                 existing === undefined
@@ -5421,6 +5919,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ${filter?.providerTurnAttemptIds === undefined ? sql`` : sql`AND run_attempt_id IN (SELECT value FROM json_each(${encodeIdList(filter.providerTurnAttemptIds)}))`}
               ${filter?.providerTurnAttemptId === undefined ? sql`` : sql`AND run_attempt_id IS ${filter.providerTurnAttemptId}`}
               ${filter?.providerTurnThreadIds === undefined ? sql`` : sql`AND provider_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.providerTurnThreadIds)}))`}
+              ${filter?.providerTurnStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.providerTurnStatuses)}))`}
               ${
                 filter?.latestProviderTurnUsageOnly === true
                   ? sql`AND json_extract(payload_json, '$.tokenUsage') IS NOT NULL
@@ -6107,6 +6606,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 latest.status = 'cancelled'
                 AND json_extract(latest.payload_json, '$.startedAt') IS NULL
               )
+              -- A refused keep-warm ping stops keep-warm; it never arms the thread's recovery.
+              AND coalesce(json_extract(latest.payload_json, '$.userMessageId'), '')
+                NOT LIKE 'keep-warm:%'
             -- latestExecutedRun: the run that ended last (runRanAfter).
             ORDER BY latest.completed_at IS NULL DESC, latest.completed_at DESC,
               latest.ordinal DESC, latest.run_id DESC
@@ -6259,11 +6761,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               return sql`
                 SELECT item.thread_id FROM orchestration_v2_projection_turn_items AS item
                 JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
-                WHERE item.type = 'user_message' AND item.status = 'pending'
+                WHERE item.type IN ('user_message', 'notification') AND item.status = 'pending'
                   AND run.status IN ('completed', 'interrupted', 'failed', 'cancelled')
-                  AND CASE WHEN json_valid(item.payload_json)
+                  AND (item.type = 'notification' OR CASE WHEN json_valid(item.payload_json)
                     THEN json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
-                    ELSE 0 END
+                    ELSE 0 END)
               `;
             case "delegated-completions":
               return sql`
@@ -6273,36 +6775,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   ELSE 0 END
               `;
             case "subagent-results":
-              return sql`
-                SELECT child.thread_id FROM orchestration_v2_projection_threads AS child
-                WHERE CASE WHEN json_valid(child.payload_json) THEN
-                  json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                  AND json_extract(child.payload_json, '$.lineage.parentThreadId') IS NOT NULL
-                  AND json_extract(child.payload_json, '$.forkedFrom.type') = 'node'
-                  ELSE 0 END
-                  AND (EXISTS (
-                    SELECT 1 FROM orchestration_v2_projection_runs AS requested
-                    JOIN orchestration_v2_projection_subagents AS task
-                      ON task.subagent_id = json_extract(requested.payload_json, '$.delegatedTaskId')
-                    WHERE requested.thread_id = child.thread_id
-                      AND requested.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
-                      AND task.child_thread_id = child.thread_id
-                      AND json_extract(task.payload_json, '$.origin') = 'app_owned'
-                      AND json_extract(task.payload_json, '$.result') IS NULL
-                  ) OR (
-                    -- The original task still waits for the latest unheld work.
-                    (SELECT status FROM orchestration_v2_projection_runs
-                     WHERE thread_id = child.thread_id
-                       AND NOT (status = 'queued' AND json_extract(payload_json, '$.queueHeld') IS 1)
-                     ORDER BY ordinal DESC LIMIT 1
-                    ) IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
-                    AND NOT EXISTS (
-                    SELECT 1 FROM orchestration_v2_projection_context_transfers
-                    WHERE source_thread_id = child.thread_id
-                      AND target_thread_id = json_extract(child.payload_json, '$.lineage.parentThreadId')
-                      AND type = 'subagent_result'
-                  )))
-              `;
+              return delegatedFollowupRecoveryQuery(sql);
             case "restart-continuations":
               return sql`
                 SELECT thread_id FROM (
@@ -6445,6 +6918,42 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
+    const getUnresolvedRestartCuts = Effect.fn("ProjectionStore.getUnresolvedRestartCuts")(
+      function* (afterRunId?: RunId, limit?: number) {
+        const rows = yield* sql<{ readonly thread_id: string; readonly run_id: string }>`
+          SELECT source.thread_id, source.run_id
+          FROM orchestration_v2_projection_runs AS source
+          LEFT JOIN orchestration_v2_effect_outbox AS intent
+            ON intent.effect_id = 'effect:restart-continuation:' || source.run_id
+            AND intent.thread_id = source.thread_id
+            AND intent.effect_type = 'provider-runtime.continue'
+            AND json_extract(intent.payload_json, '$.type') = 'provider-runtime.continue'
+            AND json_extract(intent.payload_json, '$.sourceRunId') = source.run_id
+          WHERE source.run_id > ${afterRunId ?? ""}
+            AND source.status = 'cancelled'
+            AND (
+              json_extract(source.payload_json, '$.restartCut.continuation') = 'scheduled'
+              OR (json_type(source.payload_json, '$.restartCut') IS NULL AND intent.effect_id IS NOT NULL)
+            )
+            AND (intent.effect_id IS NULL OR intent.status IN ('succeeded', 'failed', 'cancelled'))
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runs AS replacement
+              WHERE replacement.thread_id = source.thread_id
+                AND json_extract(replacement.payload_json, '$.restartContinuationOfRunId') = source.run_id
+            )
+          ORDER BY source.run_id ASC
+          LIMIT ${restartCutPageSize(limit)}
+        `;
+        return rows.map((row) => ({
+          threadId: ThreadId.make(row.thread_id),
+          runId: RunId.make(row.run_id),
+        }));
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
+    // Decode every canonical row once. Full thread reads repeat shared sessions,
+    // provider threads, transfers, and inherited fork histories for each owner.
     const getUnreadableThreadIds = Effect.fn("ProjectionStore.getUnreadableThreadIds")(
       function* () {
         const actualThreadIds = new Set<ThreadId>();
@@ -10449,10 +10958,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
       )`;
     };
+    // Mirrors isSilentPrompt: T3 Code's own idle compactions and keep-warm pings.
+    const isSilentPromptMessage = (alias: string) =>
+      sql`(${isIdleCompactionMessage(alias)} OR ${sql.literal(`${alias}.message_id`)} LIKE 'keep-warm:%')`;
     // Mirrors isSilentRunForShell.
     const isSilentShellRun = (alias: string) => {
       const run = sql.literal(alias);
-      return sql`(
+      return sql`((
+        coalesce(json_extract(${run}.payload_json, '$.userMessageId'), '') LIKE 'keep-warm:%'
+      ) OR (
         ${run}.status <> 'failed'
         AND EXISTS (
           SELECT 1 FROM orchestration_v2_projection_messages prompt
@@ -10464,7 +10978,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             AND compaction.type = 'compaction'
             AND compaction.status = 'failed'
         )
-      )`;
+      ))`;
     };
     // The newest run not held or outlived before it started, matching latestUnheldRun.
     const presentedShellRunId = (threadId: Statement.Fragment) => sql`(
@@ -10639,6 +11153,36 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 LIMIT 1
               ) AS pending_request_payload_json,
               (
+                SELECT json_group_array(json_object(
+                  'request', CASE WHEN request.type='object' THEN json(request.value) END,
+                  'snapshotObservedAt', CASE WHEN json_valid(task.payload_json)
+                    THEN json_extract(task.payload_json,'$.remoteChild.snapshot.observedAt')
+                  END
+                ))
+                FROM orchestration_v2_projection_subagents task,
+                  json_each(
+                    CASE WHEN json_valid(task.payload_json)
+                      AND json_type(task.payload_json,'$.remoteChild.snapshot.requests')='array'
+                      THEN task.payload_json ELSE '{}' END,
+                    '$.remoteChild.snapshot.requests'
+                  ) request
+                WHERE task.thread_id=t.thread_id
+                  AND request.type='object'
+                  AND CASE WHEN json_valid(task.payload_json)
+                    THEN json_extract(task.payload_json,'$.remoteChild.availability')
+                    END IN ('current','stale')
+                  AND CASE WHEN json_valid(task.payload_json)
+                    THEN json_extract(task.payload_json,'$.remoteChild.stop')
+                    END IS NULL
+                  AND COALESCE(task.completion_delivery_state,'')<>'disposed'
+                  AND CASE WHEN request.type='object'
+                    THEN json_extract(request.value,'$.responseType')
+                    END='live'
+                  AND CASE WHEN request.type='object'
+                    THEN json_extract(request.value,'$.kind')
+                    END IN ('command','file-read','file-change','mcp-elicitation','permission','user_input')
+              ) AS remote_pending_requests_json,
+              (
                 SELECT secret.payload_json
                 -- Keep runs outermost and read only live items, so a running run's settled
                 -- history is never fetched. The status IN term must match active_run_idx exactly.
@@ -10677,7 +11221,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 FROM orchestration_v2_projection_messages message
                 WHERE message.thread_id = t.thread_id
                   AND message.role = 'user'
-                  AND NOT ${isIdleCompactionMessage("message")}
+                  AND NOT ${isSilentPromptMessage("message")}
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_message_at,
@@ -10688,7 +11232,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND message.role = 'user'
                   AND json_extract(message.payload_json, '$.createdBy') = 'user'
                   AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
-                  AND NOT ${isIdleCompactionMessage("message")}
+                  AND NOT ${isSilentPromptMessage("message")}
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_authored_message_at,
@@ -10721,6 +11265,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   candidate.status = 'cancelled'
                   AND json_extract(candidate.payload_json, '$.startedAt') IS NULL
                 )
+                -- A keep-warm ping is never the thread's reply, even when it hit a limit.
+                AND coalesce(json_extract(candidate.payload_json, '$.userMessageId'), '')
+                  NOT LIKE 'keep-warm:%'
               -- latestExecutedRun: the run that ended last (runRanAfter).
               ORDER BY candidate.completed_at IS NULL DESC, candidate.completed_at DESC,
                 candidate.ordinal DESC, candidate.run_id DESC
@@ -10982,6 +11529,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     )(function* (input: {
       readonly providerThreadRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
       readonly pendingTurnItemRows: ReadonlyArray<ShellPendingTurnItemRow>;
+      readonly pendingChildRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
     }) {
       const providerThreadsByThreadId = new Map<
         ThreadId,
@@ -11016,7 +11564,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         pendingTurnItemsByThreadId.set(threadId, existing);
       }
 
-      return { providerThreadsByThreadId, pendingTurnItemsByThreadId };
+      const pendingChildTasksByThreadId = new Map<ThreadId, Array<OrchestrationV2Subagent>>();
+      for (const row of input.pendingChildRows) {
+        const task = yield* decodeSubagentPayload(row.payload_json);
+        const threadId = ThreadId.make(row.thread_id);
+        const tasks = pendingChildTasksByThreadId.get(threadId) ?? [];
+        tasks.push(task);
+        pendingChildTasksByThreadId.set(threadId, tasks);
+      }
+      return { providerThreadsByThreadId, pendingTurnItemsByThreadId, pendingChildTasksByThreadId };
     });
 
     const getSettlementCandidates: ProjectionStoreV2Shape["getSettlementCandidates"] = (threadId) =>
@@ -11034,7 +11590,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 SELECT message.updated_at
                 FROM orchestration_v2_projection_messages message
                 WHERE message.thread_id = t.thread_id AND message.role = 'user'
-                  AND NOT ${isIdleCompactionMessage("message")}
+                  AND NOT ${isSilentPromptMessage("message")}
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_user_message_at,
@@ -11042,7 +11598,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 SELECT message.updated_at
                 FROM orchestration_v2_projection_messages message
                 WHERE message.thread_id = t.thread_id AND message.role = 'user'
-                  AND NOT ${isIdleCompactionMessage("message")}
+                  AND NOT ${isSilentPromptMessage("message")}
                   AND (
                     json_extract(message.payload_json, '$.createdBy') = 'user'
                     OR (
@@ -11128,7 +11684,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     WHERE message.thread_id = t.thread_id AND message.role = 'user'
                       AND json_extract(message.payload_json, '$.createdBy') = 'user'
                       AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
-                      AND NOT ${isIdleCompactionMessage("message")}
+                      AND NOT ${isSilentPromptMessage("message")}
                       AND message.updated_at > COALESCE(
                         json_extract(link.payload_json, '$.startedAt'), link.updated_at
                       )
@@ -11138,11 +11694,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           `;
             if (rows.length === 0) return [];
             const threadIds = rows.map((row) => ThreadId.make(row.thread_id));
-            const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
-              yield* pendingBackgroundDataByThreadId({
-                providerThreadRows: yield* selectShellProviderThreadRows(threadIds),
-                pendingTurnItemRows: yield* selectShellPendingTurnItemRows(threadIds),
-              });
+            const {
+              providerThreadsByThreadId,
+              pendingTurnItemsByThreadId,
+              pendingChildTasksByThreadId,
+            } = yield* pendingBackgroundDataByThreadId({
+              providerThreadRows: yield* selectShellProviderThreadRows(threadIds),
+              pendingTurnItemRows: yield* selectShellPendingTurnItemRows(threadIds),
+              pendingChildRows: yield* pendingDelegatedChildQuery(sql, threadIds),
+            });
             return yield* Effect.forEach(rows, (row) =>
               Effect.gen(function* () {
                 const thread = yield* decodeThreadPayload(row.payload_json);
@@ -11182,16 +11742,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   activityRunStartedAt: null,
                   pendingRuntimeRequest: null,
                   pendingGuestMessageCount: pendingGuestMessageCount(thread.guestShare),
-                  pendingBackgroundTasks: derivePendingBackgroundWork({
-                    latestRun:
-                      latestRunId === null || status === "idle"
-                        ? null
-                        : { id: latestRunId, ordinal: 0, status },
-                    providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],
-                    turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
-                    activeProviderThreadId: thread.activeProviderThreadId,
+                  pendingBackgroundTasks: withPendingDelegatedChildWork({
+                    latestRunStatus: status,
                     hasActiveRun: false,
-                    pullRequests: thread.pullRequests,
+                    tasks: pendingChildTasksByThreadId.get(thread.id) ?? [],
+                    pending: derivePendingBackgroundWork({
+                      latestRun:
+                        latestRunId === null || status === "idle"
+                          ? null
+                          : { id: latestRunId, ordinal: 0, status },
+                      providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],
+                      turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
+                      activeProviderThreadId: thread.activeProviderThreadId,
+                      hasActiveRun: false,
+                      pullRequests: thread.pullRequests,
+                    }),
                   }),
                 } satisfies ProjectionSettlementCandidate;
               }),
@@ -11208,14 +11773,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       WHERE origin = 'app_owned'
         AND child_thread_id IS NULL
         AND json_type(payload_json, '$.remoteChild') = 'object'
-        AND (
-          json_type(payload_json, '$.result') = 'null'
-          OR (
-            json_extract(payload_json, '$.status') IN ('cancelled', 'interrupted')
-            AND json_type(payload_json, '$.remoteChild.stoppedThere') IS NOT 'true'
-          )
-          OR json_type(payload_json, '$.remoteChild.stoppedThere') = 'false'
-        )
+        AND (json_extract(payload_json, '$.remoteChild.stop.state') IS NOT 'not_started' OR json_type(payload_json, '$.remoteChild.cancelIntent') = 'object')
+        AND NOT (json_extract(payload_json, '$.remoteChild.availability') IS 'lost' AND json_extract(payload_json, '$.result') IS NOT NULL)
+        AND ((json_type(payload_json, '$.remoteChild.threadId') = 'text' AND json_extract(payload_json, '$.remoteChild.launch.lifecycleVersion') = 1) OR json_extract(payload_json, '$.result') IS NULL OR json_extract(payload_json, '$.remoteChild.stop.state') IN ('pending','unconfirmed','acknowledged') OR json_extract(payload_json, '$.remoteChild.stoppedThere') = 0 OR (status IN ('cancelled','interrupted') AND json_extract(payload_json, '$.remoteChild.stoppedThere') IS NOT 1) OR json_type(payload_json, '$.remoteChild.cancelIntent') = 'object')
     `.pipe(
       Effect.map((rows) =>
         rows.map((row) => ({
@@ -11335,6 +11895,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ThreadId,
           ReadonlyArray<ShellPendingTurnItem>
         >;
+        readonly pendingChildTasksByThreadId: ReadonlyMap<
+          ThreadId,
+          ReadonlyArray<OrchestrationV2Subagent>
+        >;
+        readonly latestPreviewByThreadId: ReadonlyMap<
+          ThreadId,
+          OrchestrationV2ThreadShell["latestVisibleMessage"]
+        >;
       }) {
         const {
           row,
@@ -11343,6 +11911,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           shellItemCountsByThreadId,
           providerThreadsByThreadId,
           pendingTurnItemsByThreadId,
+          pendingChildTasksByThreadId,
+          latestPreviewByThreadId,
         } = input;
         const thread = yield* decodeThreadPayload(row.payload_json);
         const latestUserAuthoredMessageAt =
@@ -11446,8 +12016,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ordinal: 0,
                 status: latestRunStatus,
               };
-        const pendingBackgroundTasks = [
-          ...derivePendingBackgroundWork({
+        const pendingBackgroundTasks = withPendingDelegatedChildWork({
+          latestRunStatus,
+          hasActiveRun: row.active_run_id !== null,
+          tasks: pendingChildTasksByThreadId.get(thread.id) ?? [],
+          pending: derivePendingBackgroundWork({
             latestRun: latestRunForBackground,
             providerThreads,
             turnItems: pendingTurnItems,
@@ -11455,13 +12028,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             hasActiveRun: row.active_run_id !== null,
             pullRequests: thread.pullRequests,
           }),
-        ];
+        });
         const runningSubagentCount = deriveRunningSubagentCount({
           latestRun: latestRunForBackground,
           providerThreads,
           turnItems: pendingTurnItems.filter((item) => item.owedDelivery !== true),
           activeProviderThreadId: thread.activeProviderThreadId,
         });
+        const remotePending = decodeRemotePendingRequestsRow(row.remote_pending_requests_json);
         return {
           thread,
           latestRunId,
@@ -11495,11 +12069,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             row.last_error,
           ),
           pendingRuntimeRequest,
+          remotePendingRequest: remotePending.kind,
+          remotePendingRequests: remotePending.requests,
           latestUserMessageAt:
             row.latest_user_message_at === null
               ? null
               : DateTime.makeUnsafe(row.latest_user_message_at),
           latestUserAuthoredMessageAt,
+          latestVisibleMessage: latestPreviewByThreadId.get(thread.id) ?? null,
           hasActionableProposedPlan: row.has_actionable_proposed_plan === 1,
           pendingBackgroundTasks,
           runningSubagentCount,
@@ -11568,6 +12145,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         sequenceRows,
         providerThreadRows,
         pendingTurnItemRows,
+        pendingChildRows,
+        latestPreviewByThreadId,
       ] = yield* Effect.all([
         readForThreadIds(selectShellRunRows, forkSourceIds),
         readForThreadIds(selectShellRunItemCounts, forkSourceIds),
@@ -11589,6 +12168,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ),
           ),
         ),
+        readForThreadIds((ids) => pendingDelegatedChildQuery(sql, ids)),
+        loadLatestConversationPreviewsFromSql(sql, [...targetThreadIds]),
       ]);
       return {
         targetThreadIds,
@@ -11599,6 +12180,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         sequenceRows,
         providerThreadRows,
         pendingTurnItemRows,
+        pendingChildRows,
+        latestPreviewByThreadId,
       };
     });
 
@@ -11611,14 +12194,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       sequenceRows,
       providerThreadRows,
       pendingTurnItemRows,
+      pendingChildRows,
+      latestPreviewByThreadId,
     }: Effect.Success<ReturnType<typeof readShellSnapshotRows>>) {
       const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
         runRows,
         itemCountRows,
       });
       const shellItemCountsByThreadId = shellItemCountMap(shellItemCountRows);
-      const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
-        yield* pendingBackgroundDataByThreadId({ providerThreadRows, pendingTurnItemRows });
+      const { providerThreadsByThreadId, pendingTurnItemsByThreadId, pendingChildTasksByThreadId } =
+        yield* pendingBackgroundDataByThreadId({
+          providerThreadRows,
+          pendingTurnItemRows,
+          pendingChildRows,
+        });
       const states = yield* Effect.forEach(threadRows, (row) =>
         shellThreadStateFromRow({
           row,
@@ -11627,6 +12216,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           shellItemCountsByThreadId,
           providerThreadsByThreadId,
           pendingTurnItemsByThreadId,
+          pendingChildTasksByThreadId,
+          latestPreviewByThreadId,
         }),
       );
       const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));
@@ -11708,6 +12299,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         THEN json_array_length(provider_thread.payload_json, '$.pendingBackgroundTasks') > 0
         ELSE 0 END
     `;
+    // Plain-column correlated lookup so candidate queries touch no JSON and SQLite seeks
+    // orchestration_v2_projection_subagents_thread_idx instead of scanning all subagent rows.
+    const hasOpenRemoteSubagentSql = sql`
+      EXISTS (
+        SELECT 1
+        FROM orchestration_v2_projection_subagents task
+          INDEXED BY orchestration_v2_projection_subagents_thread_idx
+        WHERE task.thread_id = t.thread_id
+          AND task.child_thread_id IS NULL
+          AND COALESCE(task.completion_delivery_state, '') <> 'disposed'
+      )
+    `;
     const mayBeLiveSql = sql`
       t.thread_id IN (
         SELECT r.thread_id FROM orchestration_v2_projection_runs r
@@ -11746,23 +12349,578 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       OR CASE WHEN ${indexedField("$.pullRequests[0]", "json_type")} IS NOT NULL
         THEN EXISTS (
           SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') link
-          WHERE json_type(link.value, '$.watch') IS NOT NULL
+          WHERE CASE WHEN link.type = 'object' THEN json_type(link.value, '$.watch') END IS NOT NULL
         )
         ELSE 0 END
     `;
+
+    const sideChatPendingTasksSql = sql`
+      t.thread_id IN (
+        SELECT provider_thread.thread_id
+        FROM orchestration_v2_projection_provider_threads provider_thread,
+          json_each(CASE WHEN json_valid(provider_thread.payload_json)
+            THEN provider_thread.payload_json ELSE '{}' END,
+            '$.pendingBackgroundTasks') task
+        WHERE ${providerThreadHasPendingTasksSql}
+          AND CASE WHEN task.type = 'object'
+            THEN json_extract(task.value, '$.needsUserAction')
+          END = 1
+      )
+    `;
+
+    const isRelevantRootChildAwareness = (thread: AgentAwarenessThread): boolean => {
+      if (thread.lineage.relationshipToParent === "subagent") {
+        const runStatus = thread.activityRunStatus ?? thread.status;
+        return (
+          runStatus === "queued" ||
+          runStatus === "preparing" ||
+          runStatus === "starting" ||
+          runStatus === "running" ||
+          runStatus === "waiting" ||
+          thread.pendingRuntimeRequest !== null ||
+          (thread.localPendingWaits?.length ?? 0) > 0 ||
+          (thread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+          (thread.remotePendingRequests?.length ?? 0) > 0
+        );
+      }
+      if (thread.lineage.sideChat === true) {
+        return (
+          (thread.pendingBackgroundTasks ?? []).some((task) => task.needsUserAction === true) ||
+          (thread.remotePendingRequests?.length ?? 0) > 0
+        );
+      }
+      return false;
+    };
+
+    const readAwarenessRowBundle = Effect.fn("ProjectionStore.readAwarenessRowBundle")(function* (
+      threadRows: ReadonlyArray<ShellThreadRow>,
+    ) {
+      const ids = threadRows.map((row) => ThreadId.make(row.thread_id));
+      const providerThreadRows = ids.length === 0 ? [] : yield* selectShellProviderThreadRows(ids);
+      const pendingTurnItemRows =
+        ids.length === 0
+          ? []
+          : yield* selectShellPendingTurnItemRows(
+              ids,
+              threadRows.flatMap((row) =>
+                row.active_run_id !== null && row.active_run_status === "running"
+                  ? [row.active_run_id]
+                  : [],
+              ),
+            );
+      const pendingChildRows = ids.length === 0 ? [] : yield* pendingDelegatedChildQuery(sql, ids);
+      const pendingRuntimeRequestRows =
+        ids.length === 0
+          ? ([] as ReadonlyArray<PayloadRow & { readonly thread_id: string }>)
+          : yield* sql<PayloadRow & { readonly thread_id: string }>`
+              SELECT request.thread_id, request.payload_json
+              FROM orchestration_v2_projection_runtime_requests request
+              WHERE request.thread_id IN ${sql.in(ids)}
+                AND request.status = 'pending'
+            `;
+      const pendingSecretCardRows =
+        ids.length === 0
+          ? ([] as ReadonlyArray<PayloadRow & { readonly thread_id: string }>)
+          : yield* sql<PayloadRow & { readonly thread_id: string }>`
+              SELECT secret.thread_id, secret.payload_json
+              FROM orchestration_v2_projection_runs r
+                INDEXED BY orchestration_v2_projection_runs_thread_status_idx
+              CROSS JOIN orchestration_v2_projection_turn_items secret
+                INDEXED BY orchestration_v2_projection_turn_items_active_run_idx
+              WHERE r.thread_id IN ${sql.in(ids)}
+                AND r.status IN ('preparing', 'starting', 'running', 'waiting')
+                AND secret.thread_id = r.thread_id AND secret.run_id = r.run_id
+                AND secret.status IN ('pending', 'running', 'waiting')
+                AND secret.type = 'secret_request' AND secret.status = 'waiting'
+            `;
+      const pendingLinkCardRows =
+        ids.length === 0
+          ? ([] as ReadonlyArray<PayloadRow & { readonly thread_id: string }>)
+          : yield* sql<PayloadRow & { readonly thread_id: string }>`
+              SELECT link.thread_id, link.payload_json
+              FROM orchestration_v2_projection_turn_items link
+                INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
+              WHERE link.thread_id IN ${sql.in(ids)}
+                AND link.type = 'link_request' AND link.status = 'waiting'
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs later
+                  WHERE later.thread_id = link.thread_id AND later.status = 'completed'
+                    AND later.requested_at > COALESCE(
+                      CASE WHEN json_valid(link.payload_json)
+                        THEN json_extract(link.payload_json, '$.startedAt')
+                      END,
+                      link.updated_at
+                    )
+                    AND NOT ${isSilentShellRun("later")}
+                )
+            `;
+      return {
+        threadRows,
+        providerThreadRows,
+        pendingTurnItemRows,
+        pendingChildRows,
+        pendingRuntimeRequestRows,
+        pendingSecretCardRows,
+        pendingLinkCardRows,
+      };
+    });
+
+    const decodeAwarenessRowBundle = Effect.fn("ProjectionStore.decodeAwarenessRowBundle")(
+      function* (bundle: {
+        readonly threadRows: ReadonlyArray<ShellThreadRow>;
+        readonly providerThreadRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+        readonly pendingTurnItemRows: ReadonlyArray<ShellPendingTurnItemRow>;
+        readonly pendingChildRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+        readonly pendingRuntimeRequestRows: ReadonlyArray<
+          PayloadRow & { readonly thread_id: string }
+        >;
+        readonly pendingSecretCardRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+        readonly pendingLinkCardRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+      }) {
+        if (bundle.threadRows.length === 0) {
+          return [] as ReadonlyArray<AgentAwarenessThread>;
+        }
+        const {
+          providerThreadsByThreadId,
+          pendingTurnItemsByThreadId,
+          pendingChildTasksByThreadId,
+        } = yield* pendingBackgroundDataByThreadId({
+          providerThreadRows: bundle.providerThreadRows,
+          pendingTurnItemRows: bundle.pendingTurnItemRows,
+          pendingChildRows: bundle.pendingChildRows,
+        });
+        const pendingRuntimeRequestRowsByThreadId = new Map<
+          string,
+          Array<PayloadRow & { readonly thread_id: string }>
+        >();
+        for (const reqRow of bundle.pendingRuntimeRequestRows) {
+          const existing = pendingRuntimeRequestRowsByThreadId.get(reqRow.thread_id);
+          if (existing) existing.push(reqRow);
+          else pendingRuntimeRequestRowsByThreadId.set(reqRow.thread_id, [reqRow]);
+        }
+        const pendingSecretCardRowsByThreadId = new Map<
+          string,
+          Array<PayloadRow & { readonly thread_id: string }>
+        >();
+        for (const cardRow of bundle.pendingSecretCardRows) {
+          const existing = pendingSecretCardRowsByThreadId.get(cardRow.thread_id);
+          if (existing) existing.push(cardRow);
+          else pendingSecretCardRowsByThreadId.set(cardRow.thread_id, [cardRow]);
+        }
+        const pendingLinkCardRowsByThreadId = new Map<
+          string,
+          Array<PayloadRow & { readonly thread_id: string }>
+        >();
+        for (const cardRow of bundle.pendingLinkCardRows) {
+          const existing = pendingLinkCardRowsByThreadId.get(cardRow.thread_id);
+          if (existing) existing.push(cardRow);
+          else pendingLinkCardRowsByThreadId.set(cardRow.thread_id, [cardRow]);
+        }
+        return yield* Effect.forEach(bundle.threadRows, (row) =>
+          Effect.gen(function* () {
+            const state = yield* shellThreadStateFromRow({
+              row,
+              // Awareness never consumes timeline counts or inherited fork history.
+              runsByThreadId: new Map(),
+              itemCountsByThreadId: new Map(),
+              shellItemCountsByThreadId: new Map(),
+              providerThreadsByThreadId,
+              pendingTurnItemsByThreadId,
+              pendingChildTasksByThreadId,
+              latestPreviewByThreadId: new Map(),
+            });
+            const localPendingWaits: Array<LocalPendingWaitAwareness> = [];
+            for (const reqRow of pendingRuntimeRequestRowsByThreadId.get(row.thread_id) ?? []) {
+              const req = yield* decodeRuntimeRequestPayload(reqRow.payload_json).pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "treating malformed pending runtime request as live for awareness liveness",
+                      {
+                        threadId: row.thread_id,
+                        cause: Cause.pretty(cause),
+                      },
+                    ).pipe(Effect.as(null)),
+                ),
+              );
+              if (req === null) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: null,
+                });
+                continue;
+              }
+              localPendingWaits.push({
+                kind: req.kind,
+                durableCreatedAt: rawStoredTimestampString(reqRow.payload_json, "createdAt"),
+              });
+            }
+            for (const cardRow of pendingSecretCardRowsByThreadId.get(row.thread_id) ?? []) {
+              const item = yield* decodeTurnItemPayload(cardRow.payload_json).pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "treating malformed waiting secret_request card as live for awareness liveness",
+                      {
+                        threadId: row.thread_id,
+                        cause: Cause.pretty(cause),
+                      },
+                    ).pipe(Effect.as(null)),
+                ),
+              );
+              if (item === null) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: null,
+                });
+                continue;
+              }
+              if (secretRequestAsPendingInput(item) !== null) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: rawStoredTimestampString(cardRow.payload_json, "startedAt"),
+                });
+              }
+            }
+            for (const cardRow of pendingLinkCardRowsByThreadId.get(row.thread_id) ?? []) {
+              const item = yield* decodeTurnItemPayload(cardRow.payload_json).pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "treating malformed waiting link_request card as live for awareness liveness",
+                      {
+                        threadId: row.thread_id,
+                        cause: Cause.pretty(cause),
+                      },
+                    ).pipe(Effect.as(null)),
+                ),
+              );
+              if (item === null) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: null,
+                });
+                continue;
+              }
+              if (
+                item.type === "link_request" &&
+                linkCardStillAsks(item, state.latestUserAuthoredMessageAt) &&
+                secretRequestAsPendingInput(item) !== null
+              ) {
+                localPendingWaits.push({
+                  kind: "user_input",
+                  userOnly: true,
+                  durableCreatedAt: rawStoredTimestampString(cardRow.payload_json, "startedAt"),
+                });
+              }
+            }
+            return {
+              id: state.thread.id,
+              projectId: state.thread.projectId,
+              creationSource: state.thread.creationSource,
+              archivedAt: state.thread.archivedAt,
+              snoozedUntil: state.thread.snoozedUntil ?? null,
+              snoozedAt: state.thread.snoozedAt ?? null,
+              pendingGuestMessageCount: pendingGuestMessageCount(state.thread.guestShare),
+              activeRunId: state.activeRunId,
+              latestRunId: state.latestRunId,
+              hasActionableProposedPlan: state.hasActionableProposedPlan,
+              title: state.thread.title,
+              lineage: state.thread.lineage,
+              ...(state.thread.delegatedFrom == null
+                ? {}
+                : { delegatedFrom: state.thread.delegatedFrom }),
+              modelSelection: state.thread.modelSelection,
+              settledOverride: state.thread.settledOverride,
+              updatedAt: state.updatedAt,
+              status: state.latestRunStatus,
+              activityRunStatus: state.activityRunStatus,
+              latestRunCompletedAt: state.latestRunCompletedAt,
+              latestRunStopRequested: state.latestRunStopRequested,
+              latestRunBackgroundWake: state.latestRunBackgroundWake,
+              pendingRuntimeRequest: state.pendingRuntimeRequest,
+              localPendingWaits,
+              pendingBackgroundTasks: state.pendingBackgroundTasks,
+              remotePendingRequest: state.remotePendingRequest ?? null,
+              remotePendingRequests: state.remotePendingRequests ?? [],
+            } satisfies AgentAwarenessThread;
+          }),
+        );
+      },
+    );
+
+    interface AwarenessOwnerWalkMemo {
+      readonly lineageById: Map<
+        ThreadId,
+        { readonly found: boolean; readonly lineage: RawThreadLineage | null }
+      >;
+      readonly ownerById: Map<ThreadId, ThreadId>;
+    }
+
+    // Walk parentThreadId matching main's rollup (archived intermediaries included, decoding only
+    // raw $.lineage fields with main's schemas so corrupt fields elsewhere never break the chain).
+    // Stop at the last reached thread on a missing or undecodable link, memoizing each node once.
+    const resolveAwarenessOwnerThread = Effect.fnUntraced(function* (
+      id: ThreadId,
+      knownOwnLineage?: RawThreadLineage,
+      memo?: AwarenessOwnerWalkMemo,
+    ): Effect.fn.Return<UnreadableAwarenessThread> {
+      const readLineage = Effect.fnUntraced(function* (targetId: ThreadId): Effect.fn.Return<{
+        readonly found: boolean;
+        readonly lineage: RawThreadLineage | null;
+      }> {
+        const cached = memo?.lineageById.get(targetId);
+        if (cached !== undefined) return cached;
+        const rows = yield* sql<{ readonly lineage_json: string | null }>`
+          SELECT
+            CASE
+              WHEN json_valid(payload_json) AND json_type(payload_json, '$.lineage') = 'object'
+              THEN json_extract(payload_json, '$.lineage')
+              ELSE NULL
+            END AS lineage_json
+          FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${targetId}
+            AND deleted_at IS NULL
+          LIMIT 1
+        `.pipe(
+          Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly lineage_json: string | null }>),
+        );
+        const row = rows[0];
+        if (row === undefined) {
+          const entry = { found: false, lineage: null };
+          memo?.lineageById.set(targetId, entry);
+          return entry;
+        }
+        const entry = { found: true, lineage: decodeRawThreadLineage(row.lineage_json) };
+        memo?.lineageById.set(targetId, entry);
+        return entry;
+      });
+
+      const ownLineage =
+        knownOwnLineage !== undefined ? knownOwnLineage : (yield* readLineage(id)).lineage;
+      if (ownLineage === null) {
+        memo?.ownerById.set(id, id);
+        return { threadId: id, parentThreadId: null, ownerThreadId: id };
+      }
+      const cachedOwner = memo?.ownerById.get(id);
+      if (cachedOwner !== undefined) {
+        return {
+          threadId: id,
+          parentThreadId: ownLineage.parentThreadId,
+          ownerThreadId: cachedOwner,
+        };
+      }
+      const seen = new Set<ThreadId>([id]);
+      const walked: Array<ThreadId> = [id];
+      let lastReachedId: ThreadId = id;
+      let currentLineage: RawThreadLineage = ownLineage;
+      let resolvedOwner: ThreadId | null = null;
+      let hitCycle = false;
+      while (rollsUpToParentAwareness(currentLineage)) {
+        const nextParentId = currentLineage.parentThreadId;
+        if (nextParentId === null) break;
+        if (seen.has(nextParentId)) {
+          hitCycle = true;
+          break;
+        }
+        const memoParentOwner = memo?.ownerById.get(nextParentId);
+        if (memoParentOwner !== undefined) {
+          resolvedOwner = memoParentOwner;
+          break;
+        }
+        seen.add(nextParentId);
+        const parent = yield* readLineage(nextParentId);
+        if (!parent.found) break;
+        lastReachedId = nextParentId;
+        walked.push(nextParentId);
+        if (parent.lineage === null) break;
+        currentLineage = parent.lineage;
+      }
+      const ownerThreadId = resolvedOwner ?? lastReachedId;
+      if (!hitCycle && memo !== undefined) {
+        for (const nodeId of walked) {
+          memo.ownerById.set(nodeId, ownerThreadId);
+        }
+      }
+      return {
+        threadId: id,
+        parentThreadId: ownLineage.parentThreadId,
+        ownerThreadId,
+      };
+    });
+
+    const attachAwarenessOwnerThreadIds = Effect.fnUntraced(function* (
+      awarenessThreads: ReadonlyArray<AgentAwarenessThread>,
+      sharedMemo?: AwarenessOwnerWalkMemo,
+    ): Effect.fn.Return<ReadonlyArray<AgentAwarenessThread>> {
+      if (!awarenessThreads.some((thread) => rollsUpToParentAwareness(thread.lineage))) {
+        return awarenessThreads;
+      }
+      const memo: AwarenessOwnerWalkMemo = sharedMemo ?? {
+        lineageById: new Map(),
+        ownerById: new Map(),
+      };
+      for (const thread of awarenessThreads) {
+        memo.lineageById.set(thread.id, {
+          found: true,
+          lineage: {
+            parentThreadId: thread.lineage.parentThreadId,
+            relationshipToParent: thread.lineage.relationshipToParent,
+            sideChat: thread.lineage.sideChat === true,
+          },
+        });
+      }
+      const enriched: Array<AgentAwarenessThread> = [];
+      for (const thread of awarenessThreads) {
+        if (!rollsUpToParentAwareness(thread.lineage)) {
+          enriched.push(thread);
+          continue;
+        }
+        const resolved = yield* resolveAwarenessOwnerThread(
+          thread.id,
+          memo.lineageById.get(thread.id)?.lineage ?? undefined,
+          memo,
+        );
+        enriched.push({ ...thread, ownerThreadId: resolved.ownerThreadId });
+      }
+      return enriched;
+    });
+
+    const readSingleAwarenessThreadIsolated = (id: ThreadId) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const threadRows = yield* selectShellThreadRows(id, { location: "active" });
+            return yield* readAwarenessRowBundle(threadRows);
+          }),
+        )
+        .pipe(
+          Effect.flatMap(decodeAwarenessRowBundle),
+          Effect.map(
+            (threads) =>
+              ({ _tag: "ok" as const, threads }) as
+                | { readonly _tag: "ok"; readonly threads: ReadonlyArray<AgentAwarenessThread> }
+                | { readonly _tag: "unreadable"; readonly threadId: ThreadId },
+          ),
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("reporting unreadable awareness thread", {
+                threadId: id,
+                cause: Cause.pretty(cause),
+              }).pipe(
+                Effect.as({
+                  _tag: "unreadable" as const,
+                  threadId: id,
+                }),
+              ),
+          ),
+        );
 
     const getAgentAwarenessSnapshot = Effect.fn("ProjectionStore.getAgentAwarenessSnapshot")(
       function* (
         threadId?: ThreadId,
         options?: {
           readonly completedAfter?: string;
+          readonly rootThreadId?: ThreadId;
+          readonly includeOwner?: boolean;
         },
       ) {
-        const { threadRows, providerThreadRows, pendingTurnItemRows } = yield* sql.withTransaction(
-          Effect.gen(function* () {
-            let threadRows: ReadonlyArray<ShellThreadRow>;
-            if (threadId === undefined && options?.completedAfter !== undefined) {
-              const completedAfter = options.completedAfter;
+        if (threadId === undefined && options?.rootThreadId !== undefined) {
+          const rootThreadId = options.rootThreadId;
+          // Select candidate child ids using only the rootThreadId index and plain columns (no
+          // row JSON parsing); JSON decoding and filtering happen inside each thread's isolated read.
+          const candidates = yield* sql<{
+            readonly thread_id: string;
+          }>`
+            SELECT t.thread_id
+            FROM orchestration_v2_projection_threads t
+            WHERE t.deleted_at IS NULL
+              AND t.archived_at IS NULL
+              AND ${indexedField("$.lineage.rootThreadId")} = ${rootThreadId}
+              AND t.thread_id <> ${rootThreadId}
+              AND (
+                t.thread_id IN (
+                  SELECT r.thread_id FROM orchestration_v2_projection_runs r
+                  WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                )
+                OR t.thread_id IN (
+                  SELECT request.thread_id FROM orchestration_v2_projection_runtime_requests request
+                  WHERE request.status = 'pending'
+                )
+                OR t.thread_id IN (
+                  SELECT item.thread_id
+                  FROM orchestration_v2_projection_turn_items item ${PENDING_ITEMS_INDEX}
+                  WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+                    AND item.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
+                )
+                OR t.thread_id IN (
+                  SELECT link_request.thread_id
+                  FROM orchestration_v2_projection_turn_items link_request
+                    INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
+                  WHERE link_request.type = 'link_request'
+                    AND link_request.status = 'waiting'
+                )
+                OR EXISTS (
+                  SELECT 1
+                  FROM orchestration_v2_projection_provider_threads provider_thread
+                  WHERE provider_thread.thread_id = t.thread_id
+                )
+                OR ${hasOpenRemoteSubagentSql}
+              )
+          `;
+          const results = yield* Effect.forEach(candidates, (row) =>
+            readSingleAwarenessThreadIsolated(ThreadId.make(row.thread_id)),
+          );
+          const threads: Array<AgentAwarenessThread> = [];
+          const unreadableIds: Array<ThreadId> = [];
+          const ownerMemo: AwarenessOwnerWalkMemo = {
+            lineageById: new Map(),
+            ownerById: new Map(),
+          };
+          for (const result of results) {
+            if (result._tag === "unreadable") {
+              unreadableIds.push(result.threadId);
+            } else {
+              for (const thread of result.threads) {
+                ownerMemo.lineageById.set(thread.id, {
+                  found: true,
+                  lineage: {
+                    parentThreadId: thread.lineage.parentThreadId,
+                    relationshipToParent: thread.lineage.relationshipToParent,
+                    sideChat: thread.lineage.sideChat === true,
+                  },
+                });
+                if (isRelevantRootChildAwareness(thread)) {
+                  threads.push(thread);
+                }
+              }
+            }
+          }
+          const enrichedThreads = yield* attachAwarenessOwnerThreadIds(threads, ownerMemo);
+          const unreadableThreads = yield* Effect.forEach(unreadableIds, (unreadableId) =>
+            resolveAwarenessOwnerThread(unreadableId, undefined, ownerMemo),
+          );
+          return unreadableThreads.length > 0
+            ? { threads: enrichedThreads, unreadableThreads }
+            : { threads: enrichedThreads };
+        }
+
+        if (threadId === undefined && options?.completedAfter !== undefined) {
+          const completedAfter = options.completedAfter;
+          const {
+            bundle: mainBundle,
+            mainCandidateIds,
+            mainChildIds,
+          } = yield* sql.withTransaction(
+            Effect.gen(function* () {
               const candidates = yield* sql<{
                 readonly thread_id: string;
                 readonly is_child: number;
@@ -11802,99 +12960,122 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND t.archived_at IS NULL
                   AND ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'
                   AND ${indexedField("$.lineage.sideChat")} = 1
-                  AND t.thread_id IN (
-                    SELECT provider_thread.thread_id
-                    FROM orchestration_v2_projection_provider_threads provider_thread,
-                      json_each(CASE WHEN json_valid(provider_thread.payload_json)
-                        THEN provider_thread.payload_json ELSE '{}' END,
-                        '$.pendingBackgroundTasks') task
-                    WHERE ${providerThreadHasPendingTasksSql}
-                      AND json_extract(task.value, '$.needsUserAction') = 1
-                  )
+                  AND ${sideChatPendingTasksSql}
               `;
-              if (candidates.length === 0) {
-                return { threadRows: [], providerThreadRows: [], pendingTurnItemRows: [] };
-              }
-              const candidateIds = candidates.map((row) => ThreadId.make(row.thread_id));
-              const childIds = new Set(
+              const mainCandidateIds = new Set(candidates.map((row) => row.thread_id));
+              const mainChildIds = new Set(
                 candidates.flatMap((row) => (row.is_child === 1 ? [row.thread_id] : [])),
               );
+              if (candidates.length === 0) {
+                return {
+                  bundle: {
+                    threadRows: [] as ReadonlyArray<ShellThreadRow>,
+                    providerThreadRows: [] as ReadonlyArray<
+                      PayloadRow & { readonly thread_id: string }
+                    >,
+                    pendingTurnItemRows: [] as ReadonlyArray<ShellPendingTurnItemRow>,
+                    pendingChildRows: [] as ReadonlyArray<
+                      PayloadRow & { readonly thread_id: string }
+                    >,
+                    pendingRuntimeRequestRows: [] as ReadonlyArray<
+                      PayloadRow & { readonly thread_id: string }
+                    >,
+                    pendingSecretCardRows: [] as ReadonlyArray<
+                      PayloadRow & { readonly thread_id: string }
+                    >,
+                    pendingLinkCardRows: [] as ReadonlyArray<
+                      PayloadRow & { readonly thread_id: string }
+                    >,
+                  },
+                  mainCandidateIds,
+                  mainChildIds,
+                };
+              }
+              const candidateIds = candidates.map((row) => ThreadId.make(row.thread_id));
               const fetchedRows = yield* selectShellThreadRows(undefined, {
                 location: "active",
                 threadIds: candidateIds,
               });
-              threadRows =
-                childIds.size === 0
+              const threadRows =
+                mainChildIds.size === 0
                   ? fetchedRows
                   : [
-                      ...fetchedRows.filter((row) => !childIds.has(row.thread_id)),
-                      ...fetchedRows.filter((row) => childIds.has(row.thread_id)),
+                      ...fetchedRows.filter((row) => !mainChildIds.has(row.thread_id)),
+                      ...fetchedRows.filter((row) => mainChildIds.has(row.thread_id)),
                     ];
-            } else {
-              threadRows = yield* selectShellThreadRows(
-                threadId,
-                threadId === undefined ? { location: "active", listedOnly: true } : {},
-              );
+              return {
+                bundle: yield* readAwarenessRowBundle(threadRows),
+                mainCandidateIds,
+                mainChildIds,
+              };
+            }),
+          );
+          const mainThreads = yield* decodeAwarenessRowBundle(mainBundle);
+
+          // Select remote-only candidate ids from plain columns only (no JSON), then decode and
+          // filter each thread individually so any corrupt row or malformed element skips only it.
+          const remoteCandidates = yield* sql<{
+            readonly thread_id: string;
+          }>`
+            SELECT t.thread_id
+            FROM orchestration_v2_projection_threads t
+            WHERE t.deleted_at IS NULL
+              AND t.archived_at IS NULL
+              AND ${hasOpenRemoteSubagentSql}
+          `;
+          const extraRemoteCandidates = remoteCandidates.filter(
+            (row) => !mainCandidateIds.has(row.thread_id),
+          );
+          if (extraRemoteCandidates.length === 0) {
+            return { threads: yield* attachAwarenessOwnerThreadIds(mainThreads) };
+          }
+          const remoteListedThreads: Array<AgentAwarenessThread> = [];
+          const remoteChildThreads: Array<AgentAwarenessThread> = [];
+          for (const candidate of extraRemoteCandidates) {
+            const decoded = yield* readSingleAwarenessThreadIsolated(
+              ThreadId.make(candidate.thread_id),
+            );
+            if (decoded._tag === "unreadable") continue;
+            for (const thread of decoded.threads) {
+              if ((thread.remotePendingRequests?.length ?? 0) === 0) continue;
+              if (rollsUpToParentAwareness(thread.lineage)) {
+                remoteChildThreads.push(thread);
+              } else {
+                remoteListedThreads.push(thread);
+              }
             }
-            const ids = threadRows.map((row) => ThreadId.make(row.thread_id));
-            const providerThreadRows =
-              ids.length === 0 ? [] : yield* selectShellProviderThreadRows(ids);
-            const pendingTurnItemRows =
-              ids.length === 0
-                ? []
-                : yield* selectShellPendingTurnItemRows(
-                    ids,
-                    threadRows.flatMap((row) =>
-                      row.active_run_id !== null && row.active_run_status === "running"
-                        ? [row.active_run_id]
-                        : [],
-                    ),
-                  );
-            return { threadRows, providerThreadRows, pendingTurnItemRows };
+          }
+          if (remoteListedThreads.length === 0 && remoteChildThreads.length === 0) {
+            return { threads: yield* attachAwarenessOwnerThreadIds(mainThreads) };
+          }
+          const mainListedThreads = mainThreads.filter((thread) => !mainChildIds.has(thread.id));
+          const mainChildThreads = mainThreads.filter((thread) => mainChildIds.has(thread.id));
+          return {
+            threads: yield* attachAwarenessOwnerThreadIds([
+              ...mainListedThreads,
+              ...remoteListedThreads,
+              ...mainChildThreads,
+              ...remoteChildThreads,
+            ]),
+          };
+        }
+
+        const bundle = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const threadRows = yield* selectShellThreadRows(
+              threadId,
+              threadId === undefined ? { location: "active", listedOnly: true } : {},
+            );
+            return yield* readAwarenessRowBundle(threadRows);
           }),
         );
-        const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
-          yield* pendingBackgroundDataByThreadId({ providerThreadRows, pendingTurnItemRows });
-        const threads = yield* Effect.forEach(threadRows, (row) =>
-          shellThreadStateFromRow({
-            row,
-            // Awareness never consumes timeline counts or inherited fork history.
-            runsByThreadId: new Map(),
-            itemCountsByThreadId: new Map(),
-            shellItemCountsByThreadId: new Map(),
-            providerThreadsByThreadId,
-            pendingTurnItemsByThreadId,
-          }).pipe(
-            Effect.map((state): AgentAwarenessThread => ({
-              id: state.thread.id,
-              projectId: state.thread.projectId,
-              creationSource: state.thread.creationSource,
-              archivedAt: state.thread.archivedAt,
-              snoozedUntil: state.thread.snoozedUntil ?? null,
-              snoozedAt: state.thread.snoozedAt ?? null,
-              pendingGuestMessageCount: pendingGuestMessageCount(state.thread.guestShare),
-              activeRunId: state.activeRunId,
-              latestRunId: state.latestRunId,
-              hasActionableProposedPlan: state.hasActionableProposedPlan,
-              title: state.thread.title,
-              lineage: state.thread.lineage,
-              ...(state.thread.delegatedFrom == null
-                ? {}
-                : { delegatedFrom: state.thread.delegatedFrom }),
-              modelSelection: state.thread.modelSelection,
-              settledOverride: state.thread.settledOverride,
-              updatedAt: state.updatedAt,
-              status: state.latestRunStatus,
-              activityRunStatus: state.activityRunStatus,
-              latestRunCompletedAt: state.latestRunCompletedAt,
-              latestRunStopRequested: state.latestRunStopRequested,
-              latestRunBackgroundWake: state.latestRunBackgroundWake,
-              pendingRuntimeRequest: state.pendingRuntimeRequest,
-              pendingBackgroundTasks: state.pendingBackgroundTasks,
-            })),
-          ),
-        );
-        return { threads };
+        const threads = yield* decodeAwarenessRowBundle(bundle);
+        return {
+          threads:
+            threadId !== undefined && options?.includeOwner === true
+              ? yield* attachAwarenessOwnerThreadIds(threads)
+              : threads,
+        };
       },
       Effect.mapError(shellSnapshotReadError),
     );
@@ -12172,7 +13353,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       };
     }, Effect.mapError(shellSnapshotReadError));
 
-    const getThreadShell: ProjectionStoreV2Shape["getThreadShell"] = (threadId) =>
+    const getThreadShell: ProjectionStoreV2Shape["getThreadShell"] = (threadId, options) =>
       sql
         .withTransaction(
           Effect.gen(function* () {
@@ -12207,6 +13388,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               shellItemCountRows,
               providerThreadRows,
               pendingTurnItemRows,
+              pendingChildRows,
+              latestPreviewByThreadId,
             ] = yield* Effect.all([
               forkSourceIds.length === 0
                 ? Effect.succeed([] as ReadonlyArray<ShellRunRow>)
@@ -12224,14 +13407,27 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     : [],
                 ),
               ),
+              pendingDelegatedChildQuery(sql, threadIds),
+              options?.includeLatestVisibleMessage === true
+                ? loadLatestConversationPreviewsFromSql(sql, [threadId])
+                : Effect.succeed(
+                    new Map<ThreadId, OrchestrationV2ThreadShell["latestVisibleMessage"]>(),
+                  ),
             ]);
             const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
               runRows,
               itemCountRows,
             });
             const shellItemCountsByThreadId = shellItemCountMap(shellItemCountRows);
-            const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
-              yield* pendingBackgroundDataByThreadId({ providerThreadRows, pendingTurnItemRows });
+            const {
+              providerThreadsByThreadId,
+              pendingTurnItemsByThreadId,
+              pendingChildTasksByThreadId,
+            } = yield* pendingBackgroundDataByThreadId({
+              providerThreadRows,
+              pendingTurnItemRows,
+              pendingChildRows,
+            });
 
             const states = yield* Effect.forEach([...rowsByThreadId.values()], (row) =>
               shellThreadStateFromRow({
@@ -12241,6 +13437,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 shellItemCountsByThreadId,
                 providerThreadsByThreadId,
                 pendingTurnItemsByThreadId,
+                pendingChildTasksByThreadId,
+                latestPreviewByThreadId,
               }),
             );
             const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));
@@ -12329,6 +13527,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
+      getUnresolvedRestartCuts: readOnReader(getUnresolvedRestartCuts),
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readOnReader(getThreadSnapshot),
       getThreadSnapshotWindow: readOnReader(getThreadSnapshotWindow),
@@ -12338,5 +13537,1789 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       searchThreadStream,
       getThreadAttachmentIds: readOnReader(getThreadAttachmentIds),
     } satisfies ProjectionStoreV2Shape;
+  }),
+);
+
+export interface ProjectionReplayState {
+  readonly projections: Map<ThreadId, OrchestrationV2ThreadProjection>;
+  readonly providerSessionThreadIds: Map<ProviderSessionId, ReadonlySet<ThreadId>>;
+  readonly providerThreadInstanceIds: Map<ProviderThreadId, ProviderInstanceId>;
+}
+
+function makeProjectionReplayState(): ProjectionReplayState {
+  return {
+    projections: new Map(),
+    providerSessionThreadIds: new Map(),
+    providerThreadInstanceIds: new Map(),
+  };
+}
+
+function applyToProjectionReplayState(
+  state: ProjectionReplayState,
+  event: OrchestrationV2DomainEvent,
+): boolean {
+  if (event.type === "thread.created" && !state.projections.has(event.threadId)) {
+    state.projections.set(event.threadId, emptyProjection(event));
+    return true;
+  }
+
+  const current = state.projections.get(event.threadId);
+  if (current === undefined) {
+    return false;
+  }
+
+  let next = applyToProjection(current, event);
+  if (event.type === "provider-session.updated") {
+    const boundThreadIds = state.providerSessionThreadIds.get(event.payload.id);
+    if (boundThreadIds?.has(event.threadId) !== true) {
+      next = { ...next, providerSessions: current.providerSessions };
+    }
+  }
+  state.projections.set(event.threadId, next);
+
+  switch (event.type) {
+    case "provider-thread.updated": {
+      state.providerThreadInstanceIds.set(event.payload.id, event.payload.providerInstanceId);
+      // SQL's upsert moves the provider-thread row and its roster to appThreadId.
+      for (const [threadId, projection] of state.projections) {
+        if (threadId === event.payload.appThreadId) {
+          if (threadId !== event.threadId) {
+            state.projections.set(threadId, applyToProjection(projection, event));
+          }
+          continue;
+        }
+        const providerThreads = projection.providerThreads.filter(
+          (thread) => thread.id !== event.payload.id,
+        );
+        if (providerThreads.length !== projection.providerThreads.length) {
+          state.projections.set(threadId, { ...projection, providerThreads });
+        }
+      }
+      break;
+    }
+    case "provider-session.attached": {
+      const boundThreadIds = new Set(state.providerSessionThreadIds.get(event.payload.id) ?? []);
+      boundThreadIds.add(event.threadId);
+      state.providerSessionThreadIds.set(event.payload.id, boundThreadIds);
+      for (const threadId of boundThreadIds) {
+        if (threadId === event.threadId) continue;
+        const projection = state.projections.get(threadId);
+        if (projection === undefined) continue;
+        state.projections.set(threadId, {
+          ...projection,
+          providerSessions: upsertById(projection.providerSessions, event.payload),
+        });
+      }
+      break;
+    }
+    case "provider-session.updated": {
+      const boundThreadIds = state.providerSessionThreadIds.get(event.payload.id) ?? [];
+      for (const threadId of boundThreadIds) {
+        if (threadId === event.threadId) continue;
+        const projection = state.projections.get(threadId);
+        if (projection === undefined) continue;
+        state.projections.set(threadId, {
+          ...projection,
+          providerSessions: upsertById(projection.providerSessions, event.payload),
+        });
+      }
+      break;
+    }
+    case "provider-session.detached": {
+      const boundThreadIds = new Set(
+        state.providerSessionThreadIds.get(event.payload.providerSessionId) ?? [],
+      );
+      boundThreadIds.delete(event.threadId);
+      if (boundThreadIds.size === 0) {
+        state.providerSessionThreadIds.delete(event.payload.providerSessionId);
+      } else {
+        state.providerSessionThreadIds.set(event.payload.providerSessionId, boundThreadIds);
+      }
+      break;
+    }
+  }
+
+  return true;
+}
+
+// Only steer delivery leaves a notification item pending, and it keeps no input intent.
+export function isSteerTurnItem(item: OrchestrationV2TurnItem): boolean {
+  return (
+    item.type === "notification" ||
+    (item.type === "user_message" &&
+      (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer"))
+  );
+}
+
+function needsRecovery(
+  projection: OrchestrationV2ThreadProjection,
+  kind: ProjectionRecoveryKind,
+  parent?: Pick<OrchestrationV2ThreadProjection, "subagents" | "contextTransfers">,
+): boolean {
+  if (projection.thread.deletedAt !== null) return false;
+  switch (kind) {
+    case "queued-runs":
+      return (
+        projection.thread.archivedAt === null &&
+        projection.runs.some((run) => run.status === "queued") &&
+        !projection.runs.some((run) =>
+          ["preparing", "starting", "running", "waiting"].includes(run.status),
+        )
+      );
+    case "delegated-completions":
+      return projection.runs.some((run) => run.delegatedCompletion?.delivery != null);
+    case "unread-steers": {
+      const settledRunIds = new Set(
+        projection.runs
+          .filter((run) => ["completed", "interrupted", "failed", "cancelled"].includes(run.status))
+          .map((run) => run.id),
+      );
+      return projection.turnItems.some(
+        (item) =>
+          item.status === "pending" &&
+          item.runId !== null &&
+          settledRunIds.has(item.runId) &&
+          isSteerTurnItem(item),
+      );
+    }
+    case "restart-continuations":
+      return (
+        projection.providerSessions.some(
+          (session) => session.status !== "stopped" && session.status !== "error",
+        ) ||
+        projection.runs.some(
+          (run) => run.status === "starting" && run.restartContinuationOfRunId !== undefined,
+        )
+      );
+    case "subagent-results": {
+      const parentThreadId = projection.thread.lineage.parentThreadId;
+      if (
+        projection.thread.lineage.relationshipToParent !== "subagent" ||
+        parentThreadId === null ||
+        projection.thread.forkedFrom?.type !== "node"
+      ) {
+        return false;
+      }
+      const transfers = [...projection.contextTransfers, ...(parent?.contextTransfers ?? [])];
+      const monitorRunIds = new Set(
+        projection.messages
+          .filter((message) => message.notification?.source.kind === "monitor")
+          .map((message) => message.runId),
+      );
+      const latestResult = projection.runs
+        .filter(
+          (run) =>
+            ["completed", "interrupted", "failed", "cancelled"].includes(run.status) &&
+            (run.startedAt !== null ||
+              run.ordinal === 1 ||
+              run.restartContinuationOfRunId !== undefined ||
+              (run.status === "cancelled" && run.restartCut !== undefined)) &&
+            !monitorRunIds.has(run.id),
+        )
+        .reduce<OrchestrationV2Run | undefined>(
+          (latest, run) => (latest === undefined || runRanAfter(run, latest) ? run : latest),
+          undefined,
+        );
+      const restartResultNeedsRecovery =
+        latestResult !== undefined &&
+        !(
+          latestResult.restartCut?.continuation === "declined" &&
+          latestResult.restartCut.reason === RESTART_CUT_REASONS.TASK_SETTLED
+        ) &&
+        ((latestResult.status === "cancelled" && latestResult.restartCut !== undefined) ||
+          latestResult.restartContinuationOfRunId !== undefined) &&
+        !projection.runs.some(
+          (run) =>
+            !monitorRunIds.has(run.id) &&
+            (["preparing", "starting", "running", "waiting"].includes(run.status) ||
+              (run.status === "queued" && run.queueHeld !== true)),
+        ) &&
+        !transfers.some(
+          (transfer) =>
+            transfer.type === "subagent_result" &&
+            transfer.sourceThreadId === projection.thread.id &&
+            transfer.targetThreadId === parentThreadId &&
+            transfer.sourcePoint.runId === latestResult.id,
+        );
+      const originalTaskId = projection.thread.forkedFrom.nodeId;
+      return (
+        (parent?.subagents ?? []).some(
+          (task) =>
+            task.origin === "app_owned" &&
+            task.childThreadId === projection.thread.id &&
+            (task.result === null || task.id === originalTaskId) &&
+            untransferredDelegatedRuns(projection, task.id, parent?.contextTransfers ?? []).length >
+              0,
+        ) ||
+        (["completed", "interrupted", "failed", "cancelled", "rolled_back"].includes(
+          latestUnheldRun(projection.runs)?.status ?? "idle",
+        ) &&
+          !transfers.some(
+            (transfer) =>
+              transfer.type === "subagent_result" &&
+              transfer.sourceThreadId === projection.thread.id &&
+              transfer.targetThreadId === parentThreadId,
+          )) ||
+        restartResultNeedsRecovery
+      );
+    }
+    case "runtime":
+      return (
+        projection.runs.some(
+          (run) =>
+            ["preparing", "starting", "running", "waiting"].includes(run.status) ||
+            (run.status === "queued" && run.queueHeld !== true),
+        ) ||
+        projection.runtimeRequests.some((request) => request.status === "pending") ||
+        projection.subagents.some(
+          (subagent) =>
+            subagent.origin === "provider_native" &&
+            ["pending", "running", "waiting"].includes(subagent.status),
+        ) ||
+        projection.providerSessions.some(
+          (session) => session.status !== "stopped" && session.status !== "error",
+        ) ||
+        projection.providerThreads.some(
+          (thread) =>
+            thread.status === "active" || (thread.pendingBackgroundTasks?.length ?? 0) > 0,
+        ) ||
+        projection.turnItems.some(
+          (item) =>
+            ["command_execution", "dynamic_tool", "subagent"].includes(item.type) &&
+            ["pending", "running", "waiting"].includes(item.status) &&
+            !projection.runs.some((run) => run.id === item.runId && run.status === "rolled_back"),
+        )
+      );
+  }
+}
+
+const settledLeafNodeKinds: ReadonlySet<OrchestrationV2ExecutionNode["kind"]> = new Set([
+  "tool_call",
+  "assistant_message",
+  "reasoning",
+]);
+const settledNodeStatuses: ReadonlySet<OrchestrationV2ExecutionNode["status"]> = new Set([
+  "completed",
+  "interrupted",
+  "failed",
+  "cancelled",
+  "rolled_back",
+]);
+const activeRunStatuses: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
+  "preparing",
+  "queued",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+const isSettledLeafNode = (
+  node: OrchestrationV2ExecutionNode,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+) =>
+  settledLeafNodeKinds.has(node.kind) &&
+  settledNodeStatuses.has(node.status) &&
+  node.runId !== null &&
+  !runs.some((run) => run.id === node.runId && activeRunStatuses.has(run.status));
+
+export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
+  ProjectionStoreV2,
+  Effect.gen(function* () {
+    const replayState = yield* Ref.make(makeProjectionReplayState());
+    const sequence = yield* Ref.make(0);
+
+    const service: ProjectionStoreV2Shape = {
+      // Zero is a valid floor: the export then measures itself.
+      getTranscriptByteFloor: () => Effect.succeed(0),
+      hasProviderThread: (_threadId, providerThreadId) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) =>
+            [...state.projections.values()].some((projection) =>
+              projection.providerThreads.some((thread) => thread.id === providerThreadId),
+            ),
+          ),
+        ),
+      getSubagentCount: (threadId) =>
+        service.getThreadProjection(threadId).pipe(Effect.map((p) => p.subagents.length)),
+      getRunCount: (threadId) =>
+        service.getThreadProjection(threadId).pipe(Effect.map((p) => p.runs.length)),
+      // The source's runs up to the fork point; the SQL store also keeps a frozen copy.
+      getForkSourceRunIds: (threadId) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) => {
+            const forkedFrom = state.projections.get(threadId)?.thread.forkedFrom;
+            if (forkedFrom?.type !== "run") return [];
+            const runs = state.projections.get(forkedFrom.threadId)?.runs ?? [];
+            const limit = runs.find((run) => run.id === forkedFrom.runId)?.ordinal;
+            return limit === undefined
+              ? []
+              : runs
+                  .filter((run) => run.ordinal <= limit && run.status !== "rolled_back")
+                  .map((run) => run.id);
+          }),
+        ),
+      findAppOwnedTaskThreadId: (taskId) =>
+        Ref.get(replayState).pipe(
+          Effect.map(
+            (state) =>
+              [...state.projections.entries()].find(([, projection]) =>
+                projection.subagents.some(
+                  (task) => task.id === taskId && task.origin === "app_owned",
+                ),
+              )?.[0] ?? null,
+          ),
+        ),
+      hasPendingDelegatedCompletion: (childThreadId) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) =>
+            [...state.projections.values()].some((parent) =>
+              parent.subagents.some((task) => {
+                if (task.childThreadId !== childThreadId || task.origin !== "app_owned")
+                  return false;
+                if (task.result === null) return true;
+                const owner = parent.runs.find((run) => run.id === task.runId);
+                return (
+                  task.completionDelivery?.state === "claimed" &&
+                  owner?.delegatedCompletion?.disposition === "open" &&
+                  owner.delegatedCompletion.delivery !== undefined
+                );
+              }),
+            ),
+          ),
+        ),
+      listLiveNestedThreads: (threadId) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) => {
+            const rootThreadId = state.projections.get(threadId)?.thread.lineage.rootThreadId;
+            if (rootThreadId === undefined) return [];
+            return [...state.projections.values()]
+              .flatMap(({ thread }) =>
+                thread.lineage.rootThreadId === rootThreadId &&
+                thread.deletedAt === null &&
+                thread.lineage.parentThreadId !== null &&
+                (thread.lineage.relationshipToParent === "subagent" ||
+                  thread.lineage.sideChat === true)
+                  ? [{ threadId: thread.id, parentThreadId: thread.lineage.parentThreadId }]
+                  : [],
+              )
+              .toSorted((a, b) => (a.threadId < b.threadId ? -1 : a.threadId > b.threadId ? 1 : 0));
+          }),
+        ),
+      listAppOwnedChildThreadIds: (threadId) =>
+        service
+          .getThreadProjection(threadId)
+          .pipe(
+            Effect.map((p) =>
+              p.subagents
+                .filter((task) => task.origin === "app_owned" && task.childThreadId !== null)
+                .map((task) => task.childThreadId!),
+            ),
+          ),
+      getMessagesById: (threadId, ids) =>
+        service
+          .getThreadProjection(threadId)
+          .pipe(
+            Effect.map(
+              (p) => new Map(p.messages.filter((m) => ids.includes(m.id)).map((m) => [m.id, m])),
+            ),
+          ),
+      getThreadTitles: (ids) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) =>
+            Object.fromEntries(
+              [...state.projections.values()]
+                .filter((p) => ids.includes(p.thread.id))
+                .map((p) => [p.thread.id, p.thread.title]),
+            ),
+          ),
+        ),
+      getThreadLinkMetadata: (ids) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) =>
+            Object.fromEntries(
+              [...state.projections.values()]
+                .filter((p) => ids.includes(p.thread.id) && p.thread.deletedAt === null)
+                .map((p) => [
+                  p.thread.id,
+                  { title: p.thread.title, projectId: p.thread.projectId },
+                ]),
+            ),
+          ),
+        ),
+      countThreads: () =>
+        Ref.get(replayState).pipe(
+          Effect.map(
+            (state) =>
+              [...state.projections.values()].filter((p) => p.thread.deletedAt === null).length,
+          ),
+        ),
+      listActiveThreads: (projectId) =>
+        service.getShellSnapshot().pipe(
+          Effect.map(({ threads }) =>
+            threads
+              .filter(
+                (thread) =>
+                  thread.archivedAt === null &&
+                  (projectId === undefined || thread.projectId === projectId),
+              )
+              .map((thread): ActiveThreadListEntry => ({
+                id: thread.id,
+                projectId: thread.projectId,
+                title: thread.title,
+                lineage: thread.lineage,
+                settledOverride: thread.settledOverride,
+                settledAt: thread.settledAt,
+                snoozedUntil: thread.snoozedUntil,
+                updatedAt: thread.updatedAt,
+              })),
+          ),
+        ),
+      listActiveShellIndex: () =>
+        Effect.all([service.getShellSnapshot(), Ref.get(replayState)]).pipe(
+          Effect.map(([{ threads }, state]) =>
+            threads.map((thread) => ({
+              id: thread.id,
+              projectId: thread.projectId,
+              lineage: thread.lineage,
+              settledOverride: thread.settledOverride,
+              settledAt: thread.settledAt,
+              pinnedAt: thread.pinnedAt,
+              snoozedUntil: thread.snoozedUntil,
+              mayBeLive: true,
+              hasRemoteTasks:
+                state.projections
+                  .get(thread.id)
+                  ?.subagents.some(
+                    (task) =>
+                      task.origin === "app_owned" &&
+                      task.childThreadId === null &&
+                      task.remoteChild !== undefined,
+                  ) ?? false,
+            })),
+          ),
+        ),
+      getHeldQueuedRuns: (threadId) =>
+        service
+          .getThreadProjection(threadId)
+          .pipe(
+            Effect.map((p) =>
+              p.runs.filter((run) => run.status === "queued" && run.queueHeld === true),
+            ),
+          ),
+      getPullRequestSnapshot: Effect.fn("ProjectionStore.memory.getPullRequestSnapshot")(
+        function* ({ threadId, unsettledOnly = false }) {
+          const state = yield* Ref.get(replayState);
+          const threads = [...state.projections.values()]
+            .map((p) => p.thread)
+            .filter(
+              (t) =>
+                t.deletedAt === null &&
+                (threadId === undefined ? t.archivedAt === null : t.id === threadId) &&
+                (!unsettledOnly || (t.settledAt === null && t.settledOverride !== "settled")),
+            )
+            .toSorted(
+              (a, b) =>
+                DateTime.toEpochMillis(a.updatedAt) - DateTime.toEpochMillis(b.updatedAt) ||
+                a.id.localeCompare(b.id),
+            );
+          return {
+            snapshotSequence: yield* Ref.get(sequence),
+            threads: threads.map((t) => ({ ...t, pullRequests: threadPullRequestsOf(t) })),
+          };
+        },
+      ),
+      getAgentAwarenessSnapshot: (threadId, options) =>
+        Effect.zip(service.getShellSnapshot(), Ref.get(replayState)).pipe(
+          Effect.map(([snapshot, state]) => ({
+            snapshotSequence: snapshot.snapshotSequence,
+            threads: [...snapshot.threads, ...snapshot.archivedThreads]
+              .filter((t) => {
+                if (threadId !== undefined) return t.id === threadId;
+                if (options?.rootThreadId !== undefined) {
+                  return (
+                    t.archivedAt === null &&
+                    t.lineage.rootThreadId === options.rootThreadId &&
+                    (t.lineage.relationshipToParent === "subagent" || t.lineage.sideChat === true)
+                  );
+                }
+                return true;
+              })
+              .map((t) => {
+                const projection = state.projections.get(t.id);
+                const subagents = projection?.subagents ?? [];
+                const remotePending = remotePendingRequestsSummary(subagents);
+                const localPendingWaits =
+                  projection !== undefined ? localPendingWaitsFromProjection(projection) : [];
+                return {
+                  id: t.id,
+                  projectId: t.projectId,
+                  creationSource: t.creationSource,
+                  archivedAt: t.archivedAt,
+                  activeRunId: t.activeRunId,
+                  latestRunId: t.latestRunId,
+                  hasActionableProposedPlan: t.hasActionableProposedPlan,
+                  title: t.title,
+                  lineage: t.lineage,
+                  modelSelection: t.modelSelection,
+                  settledOverride: t.settledOverride,
+                  updatedAt: t.updatedAt,
+                  status: t.status,
+                  activityRunStatus: t.activityRunStatus,
+                  latestRunCompletedAt: t.latestRunCompletedAt,
+                  latestRunStopRequested: t.latestRunStopRequested,
+                  pendingRuntimeRequest: t.pendingRuntimeRequest,
+                  localPendingWaits,
+                  pendingBackgroundTasks: t.pendingBackgroundTasks,
+                  ...(t.remotePendingRequest === undefined
+                    ? {}
+                    : { remotePendingRequest: t.remotePendingRequest }),
+                  remotePendingRequests: remotePending.requests,
+                };
+              }),
+          })),
+        ),
+      getLimitRecoveryWakeAt: (now) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) => {
+            const wakes = [...state.projections.values()]
+              .flatMap((p) =>
+                p.thread.deletedAt === null && p.thread.limitRecovery?.autoResume === true
+                  ? [
+                      Date.parse(p.thread.limitRecovery.resetAt),
+                      p.thread.snoozedUntil == null
+                        ? NaN
+                        : DateTime.toEpochMillis(p.thread.snoozedUntil),
+                    ]
+                  : [],
+              )
+              .filter((ms) => Number.isFinite(ms) && ms > DateTime.toEpochMillis(now));
+            return wakes.length === 0 ? null : Math.min(...wakes);
+          }),
+        ),
+
+      apply:
+        /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
+        Effect.fnUntraced(function* (event) {
+          const result = yield* Ref.modify(replayState, (existing) => {
+            const next: ProjectionReplayState = {
+              projections: new Map(existing.projections),
+              providerSessionThreadIds: new Map(existing.providerSessionThreadIds),
+              providerThreadInstanceIds: new Map(existing.providerThreadInstanceIds),
+            };
+            if (!applyToProjectionReplayState(next, event)) {
+              return [
+                new ProjectionStoreThreadNotFoundError({ threadId: event.threadId }),
+                existing,
+              ] as const;
+            }
+            return [undefined, next] as const;
+          });
+
+          if (result) {
+            return yield* result;
+          }
+          yield* Ref.update(sequence, (current) => current + 1);
+        }),
+      getShellSnapshot: Effect.fn("ProjectionStore.getShellSnapshot")(function* (options) {
+        const existing = (yield* Ref.get(replayState)).projections;
+        const selectedThreadIds = [...existing.entries()]
+          .filter(([, projection]) => {
+            if (
+              options?.projectId !== undefined &&
+              projection.thread.projectId !== options.projectId
+            ) {
+              return false;
+            }
+            if (
+              options?.unsettledOnly &&
+              (projection.thread.settledAt !== null ||
+                projection.thread.settledOverride === "settled")
+            ) {
+              return false;
+            }
+            if (options?.familyOf !== undefined) {
+              const member = existing.get(options.familyOf)?.thread;
+              if (
+                member === undefined ||
+                projection.thread.lineage.rootThreadId !== member.lineage.rootThreadId
+              ) {
+                return false;
+              }
+            }
+            if (
+              options?.threadIds !== undefined &&
+              !options.threadIds.includes(projection.thread.id)
+            ) {
+              return false;
+            }
+            if (
+              options?.worktreePath !== undefined &&
+              projection.thread.worktreePath !== options.worktreePath
+            ) {
+              return false;
+            }
+            if (options?.location === "active") return projection.thread.archivedAt === null;
+            if (options?.location === "archive") return projection.thread.archivedAt !== null;
+            return true;
+          })
+          .map(([threadId]) => threadId);
+        const shells = yield* Effect.forEach(
+          selectedThreadIds.toSorted((left, right) => String(left).localeCompare(String(right))),
+          (threadId) =>
+            service
+              .getThreadProjection(threadId)
+              .pipe(
+                Effect.map((projection) =>
+                  threadShellFromProjection(
+                    projection,
+                    pendingDelegatedChildTasks(projection, existing),
+                  ),
+                ),
+              ),
+        );
+        const visible = shells.filter((thread) => thread.deletedAt === null);
+        return {
+          schemaVersion: ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION,
+          snapshotSequence: yield* Ref.get(sequence),
+          threads: visible.filter((thread) => thread.archivedAt === null),
+          archivedThreads: visible.filter((thread) => thread.archivedAt !== null),
+        };
+      }),
+      listActiveSubagentThreadIds: Effect.fn("ProjectionStore.listActiveSubagentThreadIds")(
+        function* () {
+          const existing = (yield* Ref.get(replayState)).projections;
+          return [...existing.values()]
+            .filter(
+              ({ thread }) =>
+                thread.deletedAt === null &&
+                thread.archivedAt === null &&
+                thread.lineage.relationshipToParent === "subagent",
+            )
+            .map(({ thread }) => thread.id);
+        },
+      ),
+      listOlderSettledThreads: Effect.fn("ProjectionStore.listOlderSettledThreads")(function* ({
+        before,
+        projectIds,
+        limit,
+      }) {
+        const older = [...(yield* Ref.get(replayState)).projections.values()].flatMap(
+          ({ thread }) => {
+            if (
+              thread.deletedAt !== null ||
+              thread.archivedAt !== null ||
+              thread.lineage.relationshipToParent === "subagent" ||
+              thread.settledOverride !== "settled" ||
+              thread.settledAt === null ||
+              (projectIds !== undefined && !projectIds.includes(thread.projectId))
+            ) {
+              return [];
+            }
+            const settledAt = DateTime.formatIso(thread.settledAt);
+            const below =
+              settledAt < before.settledAt ||
+              (before.threadId !== undefined &&
+                settledAt === before.settledAt &&
+                thread.id > before.threadId);
+            return below ? [{ thread, settledAt }] : [];
+          },
+        );
+        const counts = new Map<ProjectId, number>();
+        for (const { thread } of limit === 0 ? older : []) {
+          counts.set(thread.projectId, (counts.get(thread.projectId) ?? 0) + 1);
+        }
+        return {
+          threadIds: older
+            .toSorted((left, right) =>
+              left.settledAt !== right.settledAt
+                ? left.settledAt > right.settledAt
+                  ? -1
+                  : 1
+                : left.thread.id < right.thread.id
+                  ? -1
+                  : 1,
+            )
+            .slice(0, limit)
+            .map(({ thread }) => thread.id),
+          counts: Array.from(counts, ([projectId, count]) => ({ projectId, count })),
+        };
+      }),
+      readShellSnapshot: (options) =>
+        service.getShellSnapshot(options).pipe(Effect.map(Effect.succeed)),
+      getThreadShell: Effect.fn("ProjectionStore.getThreadShell")(function* (threadId, options) {
+        const existing = (yield* Ref.get(replayState)).projections;
+        if (!existing.has(threadId)) {
+          return null;
+        }
+        const shell = yield* service
+          .getThreadProjection(threadId)
+          .pipe(
+            Effect.map((projection) =>
+              threadShellFromProjection(
+                projection,
+                pendingDelegatedChildTasks(projection, existing),
+              ),
+            ),
+          );
+        if (shell.deletedAt !== null) {
+          return null;
+        }
+        return options?.includeLatestVisibleMessage === true
+          ? shell
+          : { ...shell, latestVisibleMessage: null };
+      }),
+      findGuestShareThreadId: Effect.fn("ProjectionStore.findGuestShareThreadId")(
+        function* (shareId) {
+          const existing = (yield* Ref.get(replayState)).projections;
+          for (const { thread } of existing.values()) {
+            if (thread.guestShare?.id === shareId) return thread.id;
+          }
+          return null;
+        },
+      ),
+      getThread: Effect.fn("ProjectionStore.getThread")(function* (threadId) {
+        const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+        if (projection === undefined) {
+          return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+        }
+        return projection.thread;
+      }),
+      findThread: (threadId) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) => state.projections.get(threadId)?.thread ?? null),
+        ),
+      getSettlementCandidates: Effect.fn("ProjectionStore.getSettlementCandidates")(
+        function* (threadId) {
+          const projections = (yield* Ref.get(replayState)).projections;
+          return [...projections.values()]
+            .filter(
+              ({ thread, runs, runtimeRequests }) =>
+                (threadId === undefined || thread.id === threadId) &&
+                thread.deletedAt === null &&
+                thread.archivedAt === null &&
+                thread.settledOverride === null &&
+                thread.pinnedAt == null &&
+                thread.autoSettleDisabledAt == null &&
+                !runs.some(isActivityRunForShell) &&
+                !runtimeRequests.some((request) => request.status === "pending"),
+            )
+            .map((projection) => {
+              const shell = threadShellFromProjection(
+                projection,
+                pendingDelegatedChildTasks(projection, projections),
+              );
+              return {
+                ...shell,
+                lastSnoozeWakeAt: projection.thread.lastSnoozeWakeAt ?? null,
+                latestUserAuthoredMessageAt: shell.latestUserAuthoredMessageAt ?? null,
+                // Latest user or MCP agent message, as the SQL candidate query reads it.
+                latestResumingMessageAt: projection.messages
+                  .filter(
+                    (message) =>
+                      message.role === "user" &&
+                      (message.createdBy === "user" ||
+                        (message.createdBy === "agent" && message.creationSource === "mcp")),
+                  )
+                  .map((message) => message.updatedAt)
+                  .reduce<DateTime.Utc | null>(
+                    (latest, at) =>
+                      latest === null || DateTime.isGreaterThan(at, latest) ? at : latest,
+                    null,
+                  ),
+              };
+            })
+            .toSorted(
+              (left, right) =>
+                DateTime.toEpochMillis(left.updatedAt) - DateTime.toEpochMillis(right.updatedAt) ||
+                left.id.localeCompare(right.id),
+            );
+        },
+      ),
+      getThreadWorktreePaths: (options) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) =>
+            [...state.projections.values()].flatMap(({ thread }) =>
+              thread.deletedAt === null &&
+              (options?.includeArchived === true || thread.archivedAt === null) &&
+              thread.worktreePath !== null
+                ? [{ threadId: thread.id, worktreePath: thread.worktreePath }]
+                : [],
+            ),
+          ),
+        ),
+      getOpenRemoteDelegatedTasks: Effect.succeed([]),
+      getThreadsWithPullRequests: (threadId) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) =>
+            [...state.projections.values()]
+              .map(({ thread }) => thread)
+              .filter(
+                (thread) =>
+                  (threadId === undefined || thread.id === threadId) &&
+                  thread.deletedAt === null &&
+                  thread.archivedAt === null &&
+                  (thread.pullRequests ?? []).length > 0,
+              )
+              .toSorted(
+                (left, right) =>
+                  DateTime.toEpochMillis(left.updatedAt) -
+                    DateTime.toEpochMillis(right.updatedAt) || left.id.localeCompare(right.id),
+              )
+              .map((thread): ProjectionThreadPullRequests => ({
+                id: thread.id,
+                projectId: thread.projectId,
+                lineage: thread.lineage,
+                settledOverride: thread.settledOverride,
+                settledAt: thread.settledAt,
+                pullRequests: thread.pullRequests ?? [],
+              })),
+          ),
+        ),
+      getLimitRecoveryCandidates: (options) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) =>
+            [...state.projections.values()]
+              .filter(
+                ({ thread }) =>
+                  thread.deletedAt === null &&
+                  thread.archivedAt === null &&
+                  thread.settledOverride !== "settled",
+              )
+              .map((projection) =>
+                threadShellFromProjection(
+                  projection,
+                  pendingDelegatedChildTasks(projection, state.projections),
+                ),
+              )
+              .filter(
+                (thread) =>
+                  thread.status === "failed" &&
+                  thread.lastErrorClass === "usage_limit" &&
+                  thread.usageLimitResetAt !== null &&
+                  thread.pendingRuntimeRequest === null,
+              )
+              .filter((thread) => {
+                const resetMs = Date.parse(thread.usageLimitResetAt!);
+                const nowMs = DateTime.toEpochMillis(options.now);
+                if (
+                  !Number.isFinite(resetMs) ||
+                  resetMs <= DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt)
+                )
+                  return false;
+                if (
+                  thread.limitRecovery?.runId !== thread.latestRunId ||
+                  thread.limitRecovery.resetAt !== thread.usageLimitResetAt
+                ) {
+                  return options.autoResume || (options.snooze && resetMs > nowMs);
+                }
+                return (
+                  thread.limitRecovery.autoResume &&
+                  resetMs <= nowMs &&
+                  (thread.snoozedUntil == null ||
+                    DateTime.toEpochMillis(thread.snoozedUntil) <= nowMs)
+                );
+              })
+              .toSorted((left, right) => left.id.localeCompare(right.id)),
+          ),
+        ),
+      getRecoveryThreadIds: Effect.fn("ProjectionStore.getRecoveryThreadIds")(function* (kind) {
+        const projections = (yield* Ref.get(replayState)).projections;
+        return [...projections.values()]
+          .filter((projection) =>
+            needsRecovery(
+              projection,
+              kind,
+              projection.thread.lineage.parentThreadId === null
+                ? undefined
+                : projections.get(projection.thread.lineage.parentThreadId),
+            ),
+          )
+          .toSorted(
+            (left, right) =>
+              DateTime.toEpochMillis(left.thread.updatedAt) -
+                DateTime.toEpochMillis(right.thread.updatedAt) ||
+              left.thread.id.localeCompare(right.thread.id),
+          )
+          .map((projection) => projection.thread.id);
+      }),
+      getUnresolvedRestartCuts: Effect.fn("ProjectionStore.getUnresolvedRestartCuts")(
+        function* (afterRunId, limit) {
+          const projections = (yield* Ref.get(replayState)).projections;
+          // The memory projection has no durable outbox; scheduled intents are missing here.
+          return [...projections.values()]
+            .flatMap((projection) =>
+              projection.runs.filter(
+                (run) =>
+                  run.id > (afterRunId ?? "") &&
+                  run.status === "cancelled" &&
+                  run.restartCut?.continuation === "scheduled" &&
+                  !projection.runs.some((next) => next.restartContinuationOfRunId === run.id),
+              ),
+            )
+            .toSorted((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+            .slice(0, restartCutPageSize(limit))
+            .map((run) => ({ threadId: run.threadId, runId: run.id }));
+        },
+      ),
+      getUnreadableThreadIds: () => Effect.succeed([]),
+      getPendingNativeUserInputs: Effect.fn("ProjectionStore.getPendingNativeUserInputs")(
+        function* (threadId, providerTurnId) {
+          const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+          if (projection === undefined) return { runtimeRequests: [], nodes: [], turnItems: [] };
+          const runtimeRequests = projection.runtimeRequests.filter(
+            (request) =>
+              request.providerTurnId === providerTurnId &&
+              request.kind === "user_input" &&
+              request.status === "pending" &&
+              request.responseCapability.type !== "message",
+          );
+          const requestIds = new Set(runtimeRequests.map((request) => request.id));
+          const nodeIds = new Set(runtimeRequests.map((request) => request.nodeId));
+          return {
+            runtimeRequests,
+            nodes: projection.nodes.filter((node) => nodeIds.has(node.id)),
+            turnItems: projection.turnItems.filter(
+              (item) => item.type === "user_input_request" && requestIds.has(item.requestId),
+            ),
+          };
+        },
+      ),
+      getPlan: Effect.fn("ProjectionStore.getPlan")(function* (threadId, planId) {
+        const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+        if (projection === undefined)
+          return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+        return projection.plans.find((plan) => plan.id === planId);
+      }),
+      hasUnpairedRunInterruptRequest: Effect.fn("ProjectionStore.hasUnpairedRunInterruptRequest")(
+        function* (threadId, requestId, resultId) {
+          const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+          return (
+            projection !== undefined &&
+            projection.turnItems.some((item) => item.id === requestId) &&
+            !projection.turnItems.some((item) => item.id === resultId)
+          );
+        },
+      ),
+      hasRunInterruptRequest: Effect.fn("ProjectionStore.hasRunInterruptRequest")(
+        function* (threadId, runId) {
+          const projection = yield* service.getThreadProjection(threadId);
+          return projection.turnItems.some(
+            (item) => item.runId === runId && item.type === "run_interrupt_request",
+          );
+        },
+      ),
+      getRunProviderRecords: Effect.fn("ProjectionStore.getRunProviderRecords")(
+        function* (threadId, runId, nodeId) {
+          const projection = yield* service.getThreadProjection(threadId);
+          const runs = projection.runs.filter((run) => run.id === runId);
+          const run = runs[0];
+          const attempts = projection.attempts.filter(
+            (attempt) => attempt.id === run?.activeAttemptId,
+          );
+          const attemptTurnId = attempts[0]?.providerTurnId;
+          const attemptTurns = projection.providerTurns.filter(
+            (turn) => turn.runAttemptId !== null && turn.runAttemptId === run?.activeAttemptId,
+          );
+          return {
+            thread: projection.thread,
+            runs,
+            nodes: projection.nodes.filter((node) => node.id === nodeId),
+            providerThreads: projection.providerThreads.filter(
+              (thread) => thread.id === run?.providerThreadId,
+            ),
+            attempts,
+            // A steered run's attempt can point at a provider turn that another attempt started.
+            providerTurns:
+              attemptTurns.length > 0 || attemptTurnId == null
+                ? attemptTurns
+                : projection.providerTurns.filter((turn) => turn.id === attemptTurnId),
+          };
+        },
+      ),
+      getRunCardRecords: Effect.fn("ProjectionStore.getRunCardRecords")(
+        function* (threadId, runId, nodeId, cardType) {
+          const records = yield* service.getRunProviderRecords(threadId, runId, nodeId);
+          const projection = yield* service.getThreadProjection(threadId);
+          return {
+            ...records,
+            turnItems: projection.turnItems.filter((item) => item.type === cardType),
+          };
+        },
+      ),
+      isNodeStored: (node) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) => {
+            const stored = state.projections
+              .get(node.threadId)
+              ?.nodes.find((candidate) => candidate.id === node.id);
+            return stored !== undefined && Equal.equals(stored, node);
+          }),
+        ),
+      getMessageCount: (threadId) =>
+        Ref.get(replayState).pipe(
+          Effect.map((state) => state.projections.get(threadId)?.messages.length ?? 0),
+        ),
+      getNextTurnItemOrdinal: (threadId) =>
+        Ref.get(replayState).pipe(
+          Effect.map(
+            (state) =>
+              (state.projections
+                .get(threadId)
+                ?.turnItems.reduce((max, item) => Math.max(max, item.ordinal), 0) ?? 0) + 1,
+          ),
+        ),
+      getTurnItem: ({ threadId, itemId }) =>
+        Ref.get(replayState).pipe(
+          Effect.map(
+            (state) =>
+              state.projections.get(threadId)?.turnItems.find((item) => item.id === itemId) ?? null,
+          ),
+        ),
+      getThreadAttachmentIds: (threadId) =>
+        service.getThreadProjection(threadId).pipe(
+          Effect.map((projection) => [
+            ...new Set([
+              ...projection.messages.flatMap((message) =>
+                message.attachments.map((attachment) => attachment.id),
+              ),
+              ...(projection.thread.guestShare?.messages ?? []).flatMap((message) =>
+                message.status === "pending"
+                  ? (message.attachments ?? []).map((attachment) => attachment.id)
+                  : [],
+              ),
+              ...threadHtmlRenderAttachmentIds(
+                threadId,
+                projection.turnItems.flatMap((item) =>
+                  item.type === "dynamic_tool" ? [item] : [],
+                ),
+              ),
+            ]),
+          ]),
+        ),
+      getThreadRecords: Effect.fn("ProjectionStore.getThreadRecords")(
+        function* (threadId, fields, filter) {
+          const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+          if (projection === undefined)
+            return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+          const latestRun = projection.runs
+            .filter((run) => run.status !== "cancelled" || run.startedAt !== null)
+            .reduce<OrchestrationV2Run | undefined>(
+              (latest, run) =>
+                latest === undefined || run.ordinal > latest.ordinal ? run : latest,
+              undefined,
+            );
+          const providerTurns = projection.providerTurns.filter(
+            (row) =>
+              (filter?.providerTurnAttemptIds === undefined ||
+                (row.runAttemptId !== null &&
+                  filter.providerTurnAttemptIds.includes(row.runAttemptId))) &&
+              (filter?.providerTurnThreadIds === undefined ||
+                filter.providerTurnThreadIds.includes(row.providerThreadId)) &&
+              (filter?.providerTurnStatuses === undefined ||
+                filter.providerTurnStatuses.includes(row.status)),
+          );
+          const selected = {
+            ...projection,
+            messages: projection.messages.filter(
+              (row) =>
+                (filter?.messageRunIds === undefined ||
+                  (row.runId !== null && filter.messageRunIds.includes(row.runId))) &&
+                (filter?.messageIds === undefined || filter.messageIds.includes(row.id)) &&
+                (filter?.messageRoles === undefined || filter.messageRoles.includes(row.role)) &&
+                (filter?.monitorNotificationsOnly !== true ||
+                  row.notification?.source.kind === "monitor") &&
+                (filter?.delegatedTaskMessagesOnly !== true ||
+                  (row.role === "user" &&
+                    (row.notification?.source.kind === "monitor" ||
+                      row.delegatedCompletion !== undefined))),
+            ),
+            runs: projection.runs.filter(
+              (row) =>
+                (filter?.runIds === undefined || filter.runIds.includes(row.id)) &&
+                (filter?.runStatuses === undefined ||
+                  filter.runStatuses.includes(row.status) ||
+                  (filter.includeLatestRun === true && row.id === latestRun?.id)),
+            ),
+            providerThreads: projection.providerThreads.filter(
+              (row) =>
+                filter?.providerThreadIds === undefined ||
+                filter.providerThreadIds.includes(row.id),
+            ),
+            providerTurns:
+              filter?.latestProviderTurnUsageOnly === true
+                ? providerTurns
+                    .filter((row) => row.tokenUsage != null)
+                    .toSorted(
+                      (a, b) =>
+                        Date.parse(b.tokenUsage!.updatedAt) - Date.parse(a.tokenUsage!.updatedAt) ||
+                        a.providerThreadId.localeCompare(b.providerThreadId) ||
+                        a.ordinal - b.ordinal,
+                    )
+                    .slice(0, 1)
+                : providerTurns,
+            runtimeRequests: projection.runtimeRequests.filter(
+              (row) =>
+                filter?.runtimeRequestStatuses === undefined ||
+                filter.runtimeRequestStatuses.includes(row.status),
+            ),
+            contextTransfers: projection.contextTransfers.filter(
+              (row) =>
+                filter?.contextTransferStatuses === undefined ||
+                filter.contextTransferStatuses.includes(row.status),
+            ),
+            subagents: projection.subagents.filter(
+              (row) =>
+                (filter?.subagentIds === undefined || filter.subagentIds.includes(row.id)) &&
+                (filter?.subagentRunIds === undefined ||
+                  (row.runId !== null && filter.subagentRunIds.includes(row.runId))) &&
+                (filter?.omitSettledSubagents === undefined ||
+                  (filter.omitSettledSubagents !== true &&
+                    filter.omitSettledSubagents.except.includes(row.id)) ||
+                  !(
+                    ["completed", "failed", "cancelled", "interrupted"].includes(row.status) &&
+                    ["acknowledged", "delivered", "disposed"].includes(
+                      row.completionDelivery?.state ?? "",
+                    ) &&
+                    !projection.runs.some(
+                      (run) =>
+                        run.id === row.runId &&
+                        ["preparing", "queued", "starting", "running", "waiting"].includes(
+                          run.status,
+                        ),
+                    )
+                  )),
+            ),
+            turnItems: projection.turnItems.filter(
+              (row) =>
+                (filter?.turnItemRunIds === undefined ||
+                  filter.turnItemRunIds.includes(row.runId)) &&
+                (filter?.turnItemNodeIds === undefined ||
+                  (row.nodeId !== null && filter.turnItemNodeIds.includes(row.nodeId))) &&
+                (filter?.turnItemTypes === undefined || filter.turnItemTypes.includes(row.type)) &&
+                (filter?.turnItemStatuses === undefined ||
+                  filter.turnItemStatuses.includes(row.status)) &&
+                (filter?.turnItemRunId === undefined || filter.turnItemRunId === row.runId),
+            ),
+            nodes:
+              filter?.omitSettledLeafNodes === true
+                ? projection.nodes.filter(
+                    (node) =>
+                      !isSettledLeafNode(node, projection.runs) &&
+                      (filter.nodeIds === undefined || filter.nodeIds.includes(node.id)),
+                  )
+                : projection.nodes.filter(
+                    (node) => filter?.nodeIds === undefined || filter.nodeIds.includes(node.id),
+                  ),
+          };
+          return Object.fromEntries([
+            ["thread", projection.thread],
+            ...fields.map((field) => [field, selected[field]]),
+          ]) as ProjectionRecords<(typeof fields)[number]>;
+        },
+      ),
+      getRuntimeRequest: Effect.fn("ProjectionStore.getRuntimeRequest")(
+        function* (threadId, requestId) {
+          const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+          if (projection === undefined)
+            return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+          return projection.runtimeRequests.find((request) => request.id === requestId);
+        },
+      ),
+      getProviderControlContext: Effect.fn("ProjectionStore.getProviderControlContext")(
+        function* (threadId, target) {
+          const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+          if (projection === undefined)
+            return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+          const providerTurn = projection.providerTurns.find(
+            (turn) => turn.id === target.providerTurnId,
+          );
+          return {
+            providerThread: projection.providerThreads.find(
+              (thread) => thread.id === target.providerThreadId,
+            ),
+            providerTurn,
+            attempt:
+              target.attemptId === undefined
+                ? undefined
+                : projection.attempts.find((attempt) => attempt.id === target.attemptId),
+            message:
+              target.messageId === undefined
+                ? undefined
+                : projection.messages.find((message) => message.id === target.messageId),
+            run:
+              target.messageId === undefined || providerTurn === undefined
+                ? undefined
+                : projection.runs.find((run) => run.activeAttemptId === providerTurn.runAttemptId),
+          };
+        },
+      ),
+      getRunningTurnContext: Effect.fn("ProjectionStore.getRunningTurnContext")(
+        function* (threadId) {
+          const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+          if (projection === undefined)
+            return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+          const run = projection.runs.find((run) => run.status === "running");
+          return {
+            run,
+            providerThread: projection.providerThreads.find(
+              (thread) => thread.id === run?.providerThreadId,
+            ),
+            providerTurn: projection.providerTurns.find(
+              (turn) =>
+                turn.providerThreadId === run?.providerThreadId &&
+                turn.runAttemptId === run?.activeAttemptId &&
+                turn.nodeId === run?.rootNodeId &&
+                turn.status === "running",
+            ),
+          };
+        },
+      ),
+      getThreadProviderContext: Effect.fn("ProjectionStore.getThreadProviderContext")(
+        function* (threadId, targetInstanceId) {
+          const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+          if (projection === undefined)
+            return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+          const target = projection.providerThreads
+            .filter(
+              (thread) =>
+                thread.appThreadId === threadId &&
+                thread.ownerNodeId === null &&
+                thread.providerInstanceId === targetInstanceId,
+            )
+            .toSorted(
+              (a, b) =>
+                DateTime.toEpochMillis(b.updatedAt) - DateTime.toEpochMillis(a.updatedAt) ||
+                a.id.localeCompare(b.id),
+            )[0];
+          return {
+            thread: projection.thread,
+            providerSessions: projection.providerSessions,
+            providerThreads:
+              targetInstanceId === undefined
+                ? []
+                : projection.providerThreads.filter(
+                    (thread) =>
+                      thread.id === projection.thread.activeProviderThreadId ||
+                      thread.id === target?.id,
+                  ),
+          };
+        },
+      ),
+      getRuntimeResponseContext: Effect.fn("ProjectionStore.getRuntimeResponseContext")(
+        function* (threadId, requestId) {
+          const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+          if (projection === undefined)
+            return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+          const request = projection.runtimeRequests.find((request) => request.id === requestId);
+          return {
+            request,
+            node: projection.nodes.find((node) => node.id === request?.nodeId),
+            item: projection.turnItems.find(
+              (item) =>
+                item.nodeId === request?.nodeId &&
+                (item.type === "approval_request" || item.type === "user_input_request") &&
+                item.requestId === requestId,
+            ),
+            session: projection.providerSessions.find(
+              (session) =>
+                request?.responseCapability.type === "live" &&
+                session.id === request.responseCapability.providerSessionId,
+            ),
+          };
+        },
+      ),
+      getCheckpointContext: Effect.fn("ProjectionStore.getCheckpointContext")(function* (threadId) {
+        const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+        if (projection === undefined) {
+          return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+        }
+        return {
+          runs: projection.runs.map(({ id, ordinal, status }) => ({ id, ordinal, status })),
+          checkpointScopes: projection.checkpointScopes.map(({ id, runId, kind, cwd }) => ({
+            id,
+            runId,
+            kind,
+            cwd,
+          })),
+          checkpoints: projection.checkpoints.map(
+            ({ scopeId, runId, ordinalWithinScope, appRunOrdinal, status, ref }) => ({
+              scopeId,
+              runId,
+              ordinalWithinScope,
+              appRunOrdinal,
+              status,
+              ref,
+            }),
+          ),
+        };
+      }),
+      getCheckpointCaptureContext: Effect.fn("ProjectionStore.getCheckpointCaptureContext")(
+        function* (threadId, target) {
+          const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+          if (projection === undefined)
+            return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+          const run = projection.runs.find((candidate) => candidate.id === target.runId);
+          const repositoryScopes = projection.checkpointScopes
+            .filter((candidate) => candidate.kind === "manual")
+            .toSorted((left, right) => left.id.localeCompare(right.id));
+          return {
+            sideChat: projection.thread.lineage.sideChat === true,
+            run,
+            rootNode: projection.nodes.find((candidate) => candidate.id === run?.rootNodeId),
+            scope: projection.checkpointScopes.find((candidate) => candidate.id === target.scopeId),
+            providerThread: projection.providerThreads.find(
+              (candidate) => candidate.id === run?.providerThreadId,
+            ),
+            preservedCheckpointOrdinals: projection.checkpoints
+              .filter(
+                (candidate) =>
+                  candidate.scopeId === target.scopeId &&
+                  (candidate.status === "ready" ||
+                    (candidate.status === "missing" && candidate.runId !== null)),
+              )
+              .map((candidate) => candidate.ordinalWithinScope),
+            thread: {
+              projectId: projection.thread.projectId,
+              worktreePath: projection.thread.worktreePath,
+            },
+            repositoryScopes: repositoryScopes,
+            repositoryScopesWithBaseline: projection.checkpoints
+              .filter(
+                (candidate) =>
+                  candidate.ordinalWithinScope === Math.max(0, (run?.ordinal ?? 0) - 1) &&
+                  repositoryScopes.some((scope) => scope.id === candidate.scopeId) &&
+                  (candidate.status === "ready" ||
+                    (candidate.status === "missing" && candidate.runId !== null)),
+              )
+              .map((candidate) => candidate.scopeId),
+          };
+        },
+      ),
+      getCheckpointRollbackContext: Effect.fn("ProjectionStore.getCheckpointRollbackContext")(
+        function* (threadId, target) {
+          const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+          if (projection === undefined)
+            return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+          const { thread } = projection;
+          const providerThread = projection.providerThreads.find(
+            (candidate) => candidate.id === target.providerThreadId,
+          );
+          const checkpoint = projection.checkpoints.find(
+            (candidate) => candidate.id === target.checkpointId,
+          );
+          const scope = projection.checkpointScopes.find(
+            (candidate) => candidate.id === target.scopeId,
+          );
+          const context: ProjectionCheckpointRollbackContext = {
+            thread,
+            providerThread,
+            checkpoint,
+            scope,
+            providerSession: undefined,
+            targetAttempt: undefined,
+            providerTurns: [],
+            rolledBackAttemptIds: [],
+            runsToRollback: [],
+            rootNodes: [],
+            staleCheckpoints: [],
+          };
+          if (
+            providerThread === undefined ||
+            providerThread.providerSessionId === null ||
+            checkpoint === undefined ||
+            scope === undefined ||
+            checkpoint.scopeId !== scope.id ||
+            checkpoint.status !== "ready" ||
+            providerThread.id !== thread.activeProviderThreadId ||
+            providerThread.providerInstanceId !== thread.modelSelection.instanceId
+          )
+            return context;
+
+          const targetOrdinal = checkpoint.appRunOrdinal ?? 0;
+          const targetRun = projection.runs.find((run) => run.ordinal === targetOrdinal);
+          const attempt = projection.attempts.find(
+            (attempt) => attempt.id === targetRun?.activeAttemptId,
+          );
+          const runsToRollback = projection.runs.filter(
+            (run) =>
+              run.ordinal > targetOrdinal &&
+              (run.status === "completed" ||
+                run.status === "interrupted" ||
+                run.status === "failed" ||
+                run.status === "cancelled"),
+          );
+          const rootNodeIds = new Set(runsToRollback.map((run) => run.rootNodeId));
+          const rolledBackRunIds = new Set(
+            projection.runs.filter((run) => run.status === "rolled_back").map((run) => run.id),
+          );
+          return {
+            ...context,
+            targetAttempt:
+              attempt === undefined
+                ? undefined
+                : { id: attempt.id, providerTurnId: attempt.providerTurnId },
+            runsToRollback,
+            rootNodes: projection.nodes.filter((node) => rootNodeIds.has(node.id)),
+            rolledBackAttemptIds: projection.attempts
+              .filter((attempt) => rolledBackRunIds.has(attempt.runId))
+              .map((attempt) => attempt.id),
+            providerSession: projection.providerSessions.find(
+              (session) => session.id === providerThread.providerSessionId,
+            ),
+            providerTurns: projection.providerTurns.filter(
+              (turn) =>
+                turn.providerThreadId === providerThread.id ||
+                turn.id === attempt?.providerTurnId ||
+                (attempt !== undefined && turn.runAttemptId === attempt.id),
+            ),
+            staleCheckpoints: projection.checkpoints.filter(
+              (candidate) =>
+                candidate.scopeId === scope.id &&
+                candidate.appRunOrdinal !== null &&
+                candidate.appRunOrdinal > targetOrdinal &&
+                candidate.status === "ready",
+            ),
+          };
+        },
+      ),
+      getRunMessage: Effect.fn("ProjectionStore.getRunMessage")(function* (threadId, runId) {
+        const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+        if (projection === undefined)
+          return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+        const run = projection.runs.find((candidate) => candidate.id === runId);
+        return projection.messages.find((message) => message.id === run?.userMessageId);
+      }),
+      // The memory store reads every run, so it never sets a floor.
+      getDelegatedChildControls: Effect.fn("ProjectionStore.getDelegatedChildControls")(
+        function* (threadId) {
+          const records = yield* service.getThreadRecords(
+            threadId,
+            ["runs", "messages", "subagents", "providerThreads"],
+            { messageRoles: ["user"], delegatedTaskMessagesOnly: true },
+          );
+          return { ...records, runsFloor: undefined };
+        },
+      ),
+      getRun: Effect.fn("ProjectionStore.getRun")(function* (threadId, runId) {
+        const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+        if (projection === undefined)
+          return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+        return projection.runs.find((candidate) => candidate.id === runId);
+      }),
+      canStartQueuedRun: Effect.fn("ProjectionStore.canStartQueuedRun")(function* (threadId) {
+        const projection = (yield* Ref.get(replayState)).projections.get(threadId);
+        if (projection === undefined)
+          return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+        return (
+          projection.thread.archivedAt === null &&
+          projection.thread.deletedAt === null &&
+          projection.runs.some((run) => run.status === "queued") &&
+          !projection.runs.some(
+            (run) =>
+              run.status === "preparing" ||
+              run.status === "starting" ||
+              run.status === "running" ||
+              run.status === "waiting" ||
+              (run.status === "queued" && run.queueHeld === true),
+          )
+        );
+      }),
+      getThreadProjection: Effect.fn("ProjectionStore.getThreadProjection")(function* (threadId) {
+        const { projections: existing, providerThreadInstanceIds } = yield* Ref.get(replayState);
+        const readProjection = (
+          targetThreadId: ThreadId,
+          seenThreadIds: ReadonlySet<ThreadId>,
+        ): OrchestrationV2ThreadProjection | null => {
+          const projection = existing.get(targetThreadId);
+          if (!projection) {
+            return null;
+          }
+          const forkedFrom = projection.thread.forkedFrom;
+          if (forkedFrom?.type !== "run" || seenThreadIds.has(forkedFrom.threadId)) {
+            return withLocalVisibleTurnItems(projection);
+          }
+          const sourceProjection = readProjection(
+            forkedFrom.threadId,
+            new Set([...seenThreadIds, targetThreadId]),
+          );
+          return {
+            ...projection,
+            visibleTurnItems: buildVisibleTurnItems({
+              projection,
+              sourceProjection,
+            }),
+          };
+        };
+        const projection = readProjection(threadId, new Set());
+        if (!projection) {
+          return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+        }
+        // Match the SQL shell join, including provider threads stored on child app threads.
+        return {
+          ...projection,
+          turnItems: projection.turnItems.map((item) => {
+            const owner =
+              item.type !== "subagent" || item.providerThreadId === null
+                ? undefined
+                : providerThreadInstanceIds.get(item.providerThreadId);
+            return owner === undefined ? item : { ...item, owningProviderInstanceId: owner };
+          }),
+        };
+      }),
+      getTurnStartContext: (threadId, runId) =>
+        service.getThreadProjection(threadId).pipe(
+          Effect.map((projection) => ({
+            ...projection,
+            hasConversation:
+              projection.messages.some(
+                (message) =>
+                  message.role === "user" &&
+                  (message.text.trim().toLowerCase() !== "/compact" ||
+                    message.attachments.length > 0),
+              ) || inheritsForkConversation(projection),
+            turnItems: projection.turnItems.filter((item) => item.runId === runId),
+            // Matches the SQL store: only completed provider-native children are routed.
+            routableSubagents: projection.subagents
+              .filter(
+                (subagent) =>
+                  subagent.origin === "provider_native" && subagent.status === "completed",
+              )
+              .toSorted((left, right) => left.id.localeCompare(right.id))
+              .map((subagent) => ({
+                childThreadId: subagent.childThreadId,
+                providerThreadId: subagent.providerThreadId,
+              })),
+          })),
+        ),
+      getTurnStartHistory: (threadId, runIds) =>
+        service
+          .getThreadProjection(threadId)
+          .pipe(
+            Effect.map((projection) =>
+              projection.turnItems.filter(
+                (item) =>
+                  [
+                    "user_message",
+                    "assistant_message",
+                    "command_execution",
+                    "error",
+                    "run_interrupt_result",
+                    "file_change",
+                    "proposed_plan",
+                  ].includes(item.type) &&
+                  (runIds === undefined || (item.runId !== null && runIds.includes(item.runId))),
+              ),
+            ),
+          ),
+      getRuntimeRecoveryProjection: (threadId) => service.getThreadProjection(threadId),
+      // The three readers below mirror the SQL store's queries over the replayed projection.
+      getProviderSwitchHistory: (threadId, runIds) =>
+        service
+          .getThreadProjection(threadId)
+          .pipe(
+            Effect.map((projection) =>
+              projection.turnItems
+                .filter(
+                  (item) =>
+                    runIds === undefined || (item.runId !== null && runIds.includes(item.runId)),
+                )
+                .map((item): ProviderSwitchHistoryItem =>
+                  (HANDOFF_HISTORY_ITEM_TYPES as ReadonlyArray<string>).includes(item.type)
+                    ? item
+                    : { id: item.id, skipped: true },
+                ),
+            ),
+          ),
+      getInheritedBackgroundTurnItems: (input) =>
+        service.getThreadProjection(input.threadId).pipe(
+          Effect.map((projection) =>
+            projection.turnItems.flatMap((item): Array<ProjectionInheritedBackgroundTurnItem> => {
+              if (
+                item.runId === null ||
+                item.providerThreadId !== input.currentProviderThreadId ||
+                !["command_execution", "dynamic_tool", "subagent"].includes(item.type) ||
+                !["pending", "running", "waiting"].includes(item.status)
+              )
+                return [];
+              const run = projection.runs.find((candidate) => candidate.id === item.runId);
+              return run !== undefined &&
+                run.ordinal < input.currentRunOrdinal &&
+                ["interrupted", "failed", "cancelled"].includes(run.status)
+                ? [{ id: item.id, runId: item.runId }]
+                : [];
+            }),
+          ),
+        ),
+      getCheckpointRefresh: (threadId, runId) =>
+        service.getThreadProjection(threadId).pipe(
+          Effect.map((projection) => {
+            const runOrdinal = projection.runs.find((run) => run.id === runId)?.ordinal;
+            return {
+              scopes: projection.checkpointScopes
+                .toSorted(
+                  (left, right) =>
+                    left.ordinalWithinParent - right.ordinalWithinParent ||
+                    left.id.localeCompare(right.id),
+                )
+                .map((scope) => ({
+                  id: scope.id,
+                  cwd: scope.cwd,
+                  hasCheckpointForRun:
+                    runOrdinal !== undefined &&
+                    typeof scope.repositoryPath === "string" &&
+                    projection.checkpoints.some(
+                      (checkpoint) =>
+                        checkpoint.scopeId === scope.id &&
+                        checkpoint.ordinalWithinScope === runOrdinal &&
+                        checkpoint.runId === runId,
+                    ),
+                })),
+            };
+          }),
+        ),
+      getThreadSnapshot: (threadId) =>
+        Effect.zipWith(
+          service.getThreadProjection(threadId),
+          Ref.get(sequence),
+          (projection, snapshotSequence) => ({
+            schemaVersion: ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION,
+            snapshotSequence,
+            projection,
+          }),
+        ),
+      searchThreadStream: (input) => Stream.fromEffect(service.searchThread(input)),
+      searchThread: (input) =>
+        service
+          .getThreadSnapshot(input.threadId)
+          .pipe(
+            Effect.flatMap(({ projection, snapshotSequence }) =>
+              projection.thread.deletedAt !== null
+                ? Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId: input.threadId }))
+                : Effect.succeed(
+                    findProjectedThreadItems(
+                      projection.visibleTurnItems,
+                      input,
+                      snapshotSequence,
+                      projection.thread.worktreePath ?? undefined,
+                    ),
+                  ),
+            ),
+          ),
+      getThreadHistoryPage: (threadId, cursor, throughEntryId, conversationOnly) =>
+        service.getThreadSnapshot(threadId).pipe(
+          Effect.flatMap(({ projection, snapshotSequence }) =>
+            Effect.gen(function* () {
+              if (projection.thread.deletedAt !== null)
+                return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+              return yield* Effect.try({
+                try: () => {
+                  const visible = projection.visibleTurnItems.map((row) => ({
+                    ...row,
+                    item: projectTurnItemForWire(row.item),
+                  }));
+                  const page = selectHistoryPageFromCursor({
+                    items: visible,
+                    cursor,
+                    throughEntryId,
+                    snapshotSequence,
+                  });
+                  const items = [
+                    ...missingInterruptRequests(visible, page.items),
+                    ...page.items,
+                  ].map((row, position) => ({ ...row, position }));
+                  return {
+                    ...page,
+                    snapshotSequence,
+                    items: conversationOnly
+                      ? items.filter((row) => isConversationHistoryItem(row.item))
+                      : items,
+                  };
+                },
+                catch: (cause) => new ProjectionStoreReadError({ threadId, cause }),
+              });
+            }),
+          ),
+        ),
+      getTimelinePage: (threadId, options) =>
+        service.getThreadProjection(threadId).pipe(
+          Effect.map((projection) => {
+            const inView = (row: (typeof projection.visibleTurnItems)[number]) =>
+              options.view === "activity" ||
+              ["user_message", "assistant_message", "proposed_plan"].includes(row.item.type);
+            const after = options.afterPosition ?? -1;
+            const matching = projection.visibleTurnItems.filter((row) =>
+              options.itemId === undefined
+                ? row.position > after && inView(row)
+                : row.sourceItemId === options.itemId,
+            );
+            const before =
+              options.itemId === undefined && options.beforePosition !== undefined
+                ? matching.filter((row) => row.position < options.beforePosition!)
+                : undefined;
+            const items =
+              before === undefined
+                ? matching.slice(0, options.limit)
+                : before.slice(Math.max(0, before.length - options.limit));
+            const first = items[0]?.position ?? Number.POSITIVE_INFINITY;
+            return {
+              items,
+              totalItems: projection.visibleTurnItems.length,
+              hasMore:
+                before === undefined
+                  ? matching.length > options.limit
+                  : matching.length > before.length,
+              hasEarlier:
+                options.itemId === undefined &&
+                projection.visibleTurnItems.some(
+                  (row) => row.position > after && row.position < first && inView(row),
+                ),
+            };
+          }),
+        ),
+      getThreadSnapshotWindow: (threadId, options) =>
+        service.getThreadSnapshot(threadId).pipe(
+          Effect.map((snapshot) => {
+            const anchorIndex =
+              options.anchorItemId === undefined
+                ? snapshot.projection.visibleTurnItems.length
+                : snapshot.projection.visibleTurnItems.findIndex(
+                    (row) => row.sourceItemId === options.anchorItemId,
+                  ) + 1;
+            const candidates = snapshot.projection.visibleTurnItems.slice(0, anchorIndex);
+            const turnStarts = threadHistoryTurnStarts(candidates.map((row) => row.item));
+            const turnAnchors =
+              options.userTurnLimit === undefined
+                ? []
+                : candidates.flatMap((_row, index) => (turnStarts[index] ? [index] : []));
+            const rawStart = turnAnchors.at(-(THREAD_HISTORY_MAX_RAW_TURNS + 2)) ?? 0;
+            const anchors = turnAnchors.filter(
+              (index) => index >= rawStart && isThreadHistoryUserTurn(candidates[index]!.item),
+            );
+            const anchorLimit = (options.userTurnLimit ?? 0) + 2;
+            const start =
+              anchors.length > 0
+                ? anchors.length < anchorLimit
+                  ? rawStart
+                  : anchors.at(-anchorLimit)!
+                : Math.max(0, anchorIndex - options.rowLimit);
+            const latestTurnRows = anchors.length > 0 ? anchorIndex - anchors.at(-1)! : 0;
+            const rowLimit =
+              options.rowLimit > 0 &&
+              latestTurnRows > 0 &&
+              latestTurnRows <= THREAD_HISTORY_PAGE_POLICY.maxTurnItems
+                ? THREAD_HISTORY_TURN_SNAPSHOT_ROW_LIMIT
+                : options.rowLimit;
+            const visibleTurnItems = candidates.slice(
+              Math.max(start, anchorIndex - Math.max(0, rowLimit)),
+            );
+            return {
+              ...snapshot,
+              projection: { ...snapshot.projection, visibleTurnItems },
+            };
+          }),
+        ),
+    };
+
+    return service;
   }),
 );
