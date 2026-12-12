@@ -358,8 +358,11 @@ const make = Effect.gen(function* () {
                       new Set(context.item.questions.map((question) => question.id)),
                     ),
               decision: action.decision,
-              createdBy: "agent",
-              creationSource: "mcp",
+              // A linked client may relay a person's answer from another environment, so only an
+              // agent's own call is attributed to an agent.
+              ...(context.scope.client?.linked === true
+                ? {}
+                : { createdBy: "agent" as const, creationSource: "mcp" as const }),
             },
       )
       .pipe(
