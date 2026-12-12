@@ -79,6 +79,8 @@ export const base = Layer.mergeAll(
   Harness.layerWithRegistry({ name: "spectrum-launch" }, adapters, {
     databaseLayer: database,
     runEffectWorker: false,
+    // The spare instance is a fallback slot; upstream refuses launches on undeclared instances.
+    enableRegistryInstances: true,
   }),
 );
 export const input = {
