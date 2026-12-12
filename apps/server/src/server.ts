@@ -49,6 +49,7 @@ import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
 import * as KeepAwake from "./background/KeepAwake.ts";
 import * as ServerConfig from "./config.ts";
 import packageJson from "../package.json" with { type: "json" };
+import * as BridgeLinkedThread from "./fork/bridgeLinkedThread.ts";
 import * as ContextmdRoute from "./contextmd/ContextmdRoute.ts";
 import { withRootRequestSpans, withUntracedRequests } from "./http.ts";
 import * as ServerHttp from "./http.ts";
@@ -1025,6 +1026,7 @@ const layerMakeRoutes = Layer.mergeAll(
     GuestHttp.layer,
     LinkThreadHttp.layer,
     ContextmdRoute.layer,
+    BridgeLinkedThread.layer,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
