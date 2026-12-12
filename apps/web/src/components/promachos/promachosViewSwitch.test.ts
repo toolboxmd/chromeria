@@ -164,6 +164,19 @@ describe("Promachos view places", () => {
         view: "code",
         input: { ...base, configs: none, environments: [live, live] },
       },
+      {
+        // Both shells are live and B names a home, but git identity has not arrived, so the
+        // checkouts do not group yet. That must not count as Code.
+        membership: "unknown",
+        view: null,
+        input: {
+          ...base,
+          configs: bHome,
+          projects: projects.map((project) => ({ ...project, repositoryIdentity: null })),
+          environments: [live, live],
+          unconfirmedRepositoryIdentity: true,
+        },
+      },
     ];
     for (const row of rows) {
       expect(promachosMembership(row.input)).toBe(row.membership);

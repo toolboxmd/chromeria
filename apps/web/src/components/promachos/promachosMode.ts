@@ -18,7 +18,10 @@ import { environmentCatalog } from "../../connection/catalog";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useClientSettings, useClientSettingsHydrationStatus } from "../../hooks/useSettings";
-import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
+import {
+  projectGroupsByRepository,
+  selectProjectGroupingSettings,
+} from "@t3tools/client-runtime/state/project-grouping";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useProjects, useServerConfigs, useThreadShell } from "../../state/entities";
 import { environmentPresentations } from "../../state/presentation";
@@ -53,16 +56,20 @@ const promachosMembershipFactsAtom = Atom.make((get) => {
   if (!catalog.isReady) return NO_MEMBERSHIP_FACTS;
   const configs = get(environmentPresentations.serverConfigsAtom);
   const live = new Map<EnvironmentId, { settingsLive: boolean; projectsLive: boolean }>();
+  const confirmedRoots = new Map<EnvironmentId, ReadonlySet<string>>();
   for (const environmentId of enabledEnvironmentIds(catalog)) {
+    const shell = get(environmentShell.stateValueAtom(environmentId));
     live.set(environmentId, {
       settingsLive:
         configs.has(environmentId) && get(serverEnvironment.configLiveAtom(environmentId)),
-      projectsLive: get(environmentShell.statusAtom(environmentId)) === "live",
+      projectsLive: shell.status === "live",
     });
+    confirmedRoots.set(environmentId, shell.confirmedRepositoryIdentityRoots ?? new Set());
   }
   return {
     ready: true as const,
     live,
+    confirmedRoots,
     configs,
     projects: get(environmentProjects.projectsAtom),
   };
@@ -138,6 +145,13 @@ export function useRecordPromachosViewPlace(): void {
           configs: facts.configs,
           projects: facts.projects,
           grouping,
+          // A live shell can still be waiting on git identity. Until it arrives, repository
+          // grouping can pull this project into a home, so it is not Code yet.
+          unconfirmedRepositoryIdentity: facts.projects.some(
+            (project) =>
+              projectGroupsByRepository(project, grouping) &&
+              facts.confirmedRoots.get(project.environmentId)?.has(project.workspaceRoot) !== true,
+          ),
         });
   const path = target === null ? null : threadRouteTargetHref(router, target);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records the open thread in module state; links, history and the palette open threads, so no single handler can

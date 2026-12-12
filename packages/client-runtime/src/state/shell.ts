@@ -47,6 +47,7 @@ import {
   applyShellStreamEventsWithStatus,
   type ShellStreamEvent,
   mergeShellSnapshotProjects,
+  nextConfirmedRepositoryIdentityRoots,
   reuseUnchangedThreadShells,
   sameThreadPullRequests,
 } from "./shellReducer.ts";
@@ -75,6 +76,11 @@ export interface EnvironmentShellState {
   };
   /** Sequences of the thread removals applied since the latest authoritative snapshot. */
   readonly removedAt: ReadonlyMap<ThreadId, number>;
+  /**
+   * Workspace roots whose git identity has settled. Absent on a cached shell: enrichment has
+   * not answered this session, so a null identity is not yet "no repository".
+   */
+  readonly confirmedRepositoryIdentityRoots?: ReadonlySet<string>;
 }
 
 interface ShellCommandDispatch {
@@ -584,6 +590,11 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           ...next,
           removedAt: removedAt ?? next.removedAt,
           snapshot: Option.some(applied.snapshot),
+          confirmedRepositoryIdentityRoots: nextConfirmedRepositoryIdentityRoots(
+            next.confirmedRepositoryIdentityRoots,
+            applied.snapshot.projects,
+            { kind: "fill" },
+          ),
           status: waiting ? "synchronizing" : "live",
           error: Option.none(),
         };
@@ -690,6 +701,13 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             }
           : {}),
         snapshot: Option.some(nextSnapshot),
+        confirmedRepositoryIdentityRoots: nextConfirmedRepositoryIdentityRoots(
+          next.confirmedRepositoryIdentityRoots,
+          nextSnapshot.projects,
+          item.resolvedRepositoryIdentityRoots === undefined
+            ? { kind: "authoritative" }
+            : { kind: "resolved", roots: item.resolvedRepositoryIdentityRoots },
+        ),
         status:
           fromHttp && disconnected ? "cached" : waiting || fromHttp ? "synchronizing" : "live",
         error: Option.none(),

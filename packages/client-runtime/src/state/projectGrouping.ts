@@ -146,6 +146,14 @@ export function getProjectOrderKey(
   return derivePhysicalProjectKey(project);
 }
 
+/** Repository and repository-path grouping join checkouts by git identity. Separate does not. */
+export function projectGroupsByRepository(
+  project: Pick<EnvironmentProject, "environmentId" | "workspaceRoot">,
+  settings: ProjectGroupingSettings,
+): boolean {
+  return resolveProjectGroupingMode(project, settings) !== "separate";
+}
+
 function resolveProjectGroupingMode(
   project: Pick<EnvironmentProject, "environmentId" | "workspaceRoot">,
   settings: ProjectGroupingSettings,

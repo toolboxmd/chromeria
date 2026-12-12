@@ -85,6 +85,11 @@ export function promachosMembership(input: {
   >;
   readonly projects: ReadonlyArray<HomeProject>;
   readonly grouping: ProjectGroupingSettings;
+  /**
+   * Repository grouping can still change: a live shell may carry projects whose git identity
+   * has not been enriched. A "no" from that would record a future home conversation as Code.
+   */
+  readonly unconfirmedRepositoryIdentity?: boolean;
 }): "in" | "out" | "unknown" {
   const live = input.environments.every(
     (environment) => environment.settingsLive && environment.projectsLive,
@@ -97,7 +102,10 @@ export function promachosMembership(input: {
   );
   if (homes.length < named.length) return "unknown";
   const refs = promachosHomeRefs(input.projects, homes, input.grouping);
-  return isInPromachosHome(input.projectRef, refs) ? "in" : "out";
+  if (isInPromachosHome(input.projectRef, refs)) return "in";
+  // Identities still arriving can pull this project into a home. Recording Code now would stick.
+  if (input.unconfirmedRepositoryIdentity === true) return "unknown";
+  return "out";
 }
 
 export function isInPromachosHome(
