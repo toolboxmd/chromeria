@@ -1,5 +1,5 @@
 import { orderPinnedEnvironmentsFirst } from "@t3tools/client-runtime/state/presentation";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId, SidebarThreadSortOrder } from "@t3tools/contracts";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 
@@ -43,6 +43,8 @@ export function buildHomeListFilterMenuItems(
     readonly selectedEnvironmentId: EnvironmentId | null;
     readonly selectedProjectKey: string | null;
     readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
+    readonly threadSortOrder: SidebarThreadSortOrder;
+    readonly onThreadSortOrderChange: (value: SidebarThreadSortOrder) => void;
     readonly onProjectChange: (projectKey: string | null) => void;
     readonly onSelectThreads?: () => void;
   },
@@ -102,5 +104,33 @@ export function buildHomeListFilterMenuItems(
     });
   }
 
+  items.push(
+    buildHomeThreadSortMenu(props.threadSortOrder, props.onThreadSortOrderChange, resolve),
+  );
   return items;
+}
+
+export function buildHomeThreadSortMenu(
+  threadSortOrder: SidebarThreadSortOrder,
+  onChange: (value: SidebarThreadSortOrder) => void,
+  resolve: MessageResolver,
+) {
+  return {
+    id: "thread-sort",
+    title: resolve(msg("Sort threads by")),
+    items: [
+      {
+        id: "updated_at",
+        title: resolve(msg("Recent activity")),
+        selected: threadSortOrder === "updated_at",
+        onPress: () => onChange("updated_at"),
+      },
+      {
+        id: "created_at",
+        title: resolve(msg("Date created")),
+        selected: threadSortOrder === "created_at",
+        onPress: () => onChange("created_at"),
+      },
+    ],
+  };
 }
