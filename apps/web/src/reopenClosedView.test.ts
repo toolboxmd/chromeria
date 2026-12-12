@@ -92,6 +92,20 @@ describe("reopenClosedView", () => {
     },
   );
 
+  it("reopens a closed Issue tab on the server it was read through", async () => {
+    const surface = {
+      kind: "github-issue",
+      id: "github-issue",
+      environmentId: "remote",
+      url: "https://github.com/acme/web/issues/12",
+    } as const;
+    const options = { openPreview: vi.fn(), workspaceAvailable: false };
+    expect(await reopenClosedView({ kind: "panel-tab", threadRef, surface }, options)).toBe(true);
+    const state = selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef);
+    expect(state.surfaces).toEqual([surface]);
+    expect(state.activeSurfaceId).toBe("github-issue");
+  });
+
   it("recreates a server browser tab with its saved URL, viewport, profile, zoom and appearance, then selects its new ID", async () => {
     using _runtime = vi.spyOn(previewRuntime, "previewRuntimeFor").mockReturnValue("server");
     const openPreview = vi.fn(async () => AsyncResult.success({ ...snapshot, tabId: "new-tab" }));
