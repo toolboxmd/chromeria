@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import {
   changeDraftProject,
+  createDraft,
   editDraft,
   scheduledTaskDefaultModel,
   DEFAULT_SCHEDULE,
@@ -68,6 +69,21 @@ describe("scheduleFromDraft", () => {
     expect(
       scheduleFromDraft({ ...DEFAULT_SCHEDULE, mode: "interval", intervalMinutes }),
     ).toBeNull();
+  });
+});
+
+it("replaces a checkout from the old project with a new worktree in the destination", () => {
+  const draft = {
+    ...createDraft(ProjectId.make("old"), null),
+    workspace: "existing_worktree" as const,
+    checkoutPath: "/repos/old-checkout",
+  };
+  const destination = ProjectId.make("new");
+  expect(changeDraftProject(draft, destination)).toMatchObject({
+    projectId: destination,
+    workspace: "worktree",
+    baseRef: "",
+    checkoutPath: "",
   });
 });
 
@@ -169,8 +185,9 @@ describe("scheduled task worktree base", () => {
       ...rootTask,
       workspaceStrategy: { type: "existing_worktree", worktreePath: "/work/project-a" },
     });
+    // Fork: another project's checkout cannot be reused, so the task starts a new worktree.
     expect(changeDraftProject(checkout, other)).toMatchObject({
-      workspace: "existing_worktree",
+      workspace: "worktree",
       checkoutPath: "",
     });
     const bound = editDraft({
