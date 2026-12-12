@@ -154,39 +154,44 @@ export const layer = HttpRouter.use((router) =>
       if (!admitted.scopes.includes(scope)) return reason(403, "scope_required");
       const target = yield* targetOf();
       if (HttpServerResponse.isHttpServerResponse(target)) return target;
+      // A bad POST must not reach the peer. An unavailable peer would otherwise hide invalid_body.
+      let body: typeof SendBody.Type | undefined;
+      if (send) {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const raw = yield* request.json.pipe(
+          Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(MAX_BODY)),
+          Effect.option,
+        );
+        if (Option.isNone(raw)) return reason(400, "invalid_body");
+        const decoded = yield* decodeSendBody(raw.value).pipe(Effect.option);
+        if (
+          Option.isNone(decoded) ||
+          decoded.value.text.trim().length === 0 ||
+          decoded.value.text.length > MAX_TEXT
+        ) {
+          return reason(400, "invalid_body");
+        }
+        if (admitted.sessionId.length === 0) return reason(401, "unauthorized");
+        body = decoded.value;
+      }
       const thread = yield* readThread(target);
       if (HttpServerResponse.isHttpServerResponse(thread)) return thread;
-      if (!send) {
+      if (!send || body === undefined) {
         return json(200, {
           threadId: thread.threadId,
           archived: false,
           readOnly: false,
         });
       }
-      const request = yield* HttpServerRequest.HttpServerRequest;
-      const raw = yield* request.json.pipe(
-        Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(MAX_BODY)),
-        Effect.option,
-      );
-      if (Option.isNone(raw)) return reason(400, "invalid_body");
-      const body = yield* decodeSendBody(raw.value).pipe(Effect.option);
-      if (
-        Option.isNone(body) ||
-        body.value.text.trim().length === 0 ||
-        body.value.text.length > MAX_TEXT
-      ) {
-        return reason(400, "invalid_body");
-      }
-      if (admitted.sessionId.length === 0) return reason(401, "unauthorized");
       const sent = yield* peers
         .call({
           environmentId: target.environmentId,
           tool: "t3_thread_send",
           arguments: {
             threadId: target.threadId,
-            message: body.value.text,
+            message: body.text,
             mode: "auto",
-            clientRequestId: peerRequestId(admitted.sessionId, body.value.clientRequestId),
+            clientRequestId: peerRequestId(admitted.sessionId, body.clientRequestId),
           },
           limits,
           success: SendResult,

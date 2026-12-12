@@ -251,6 +251,7 @@ it.effect("an environment session reads and messages only a stored link", () =>
         firstId,
       );
 
+      const beforeInvalid = calls.length;
       const tooLong = yield* request(
         "POST",
         `/api/orchestration/linked-threads/${linked}/thread-a`,
@@ -258,6 +259,7 @@ it.effect("an environment session reads and messages only a stored link", () =>
         { text: "hello", clientRequestId: "x".repeat(257) },
       );
       assert.deepEqual(tooLong, { status: 400, payload: { reason: "invalid_body" } });
+      assert.equal(calls.length, beforeInvalid);
       assert.equal(calls.filter((call) => call.tool === "t3_thread_send").length, 4);
 
       state.disabled = "off";
