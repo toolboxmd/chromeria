@@ -430,6 +430,7 @@ it.effect.each([
       const recover = ProviderRuntimeRecovery.ProviderRuntimeRecoveryService.use(
         (service) => service.recover,
       ).pipe(
+        // Local: the shared memo map would reuse the harness's recovery service and its settings.
         Effect.provide(
           ProviderRuntimeRecovery.layer.pipe(
             Layer.provide(
@@ -441,6 +442,7 @@ it.effect.each([
               ),
             ),
           ),
+          { local: true },
         ),
       );
       const recoverAndObserveListener = Effect.gen(function* () {
