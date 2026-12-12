@@ -48,7 +48,7 @@ describe("Prism role kits", () => {
   });
   it("keeps other roles without preferred models", () => {
     for (const [role, kit] of Object.entries(DEFAULT_PRISM_ROLE_KITS)) {
-      if (role === "computer-use") continue;
+      if (role === "computer-use" || role === "writer") continue;
       if ("models" in kit) expect(kit.models).toEqual([]);
     }
     expect(DEFAULT_PRISM_ROLE_KITS.promachos.models).toEqual([]);
@@ -58,6 +58,20 @@ describe("Prism role kits", () => {
       hard: [],
       ui: [{ instanceId: "claudeAgent", model: "claude-opus-5-5", effort: "medium" }],
     });
+  });
+
+  it("loads Writer for older settings and keeps explicit project and environment lists", () => {
+    const old = decodeServerSettings({ prismRoles: { worker: {} } });
+    expect(old.prismRoles.writer.models).toEqual([
+      { instanceId: "claudeAgent", model: "claude-opus-5-5", effort: "medium" },
+    ]);
+    const patch = { writer: { models: [] } };
+    expect(decodeKitsPatch(patch)).toEqual(patch);
+    expect(decodeProjectOverrides({ prismRoles: patch }).prismRoles).toEqual(patch);
+    expect(decodeStored("writer")).toBe("writer");
+    const request = decodeDelegate({ task: "Draft a reply.", prismRole: "writer", bare: {} });
+    expect(admitDelegateRole(request.prismRole!, false)).toBe("writer");
+    expect(request.bare).toEqual({});
   });
 
   it("defaults computer use to Claude Haiku in new and older saved settings", () => {

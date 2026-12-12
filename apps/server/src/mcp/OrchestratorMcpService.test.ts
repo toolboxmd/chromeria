@@ -12,6 +12,7 @@ import {
   MessageId,
   NodeId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+  PRISM_DELEGATE_ROLE_ERROR,
   type OrchestratorMcpCapabilitiesResult,
   type Project,
   OrchestratorMcpTarget,
@@ -3790,10 +3791,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
           const refused = yield* service.delegateTask(scope, request).pipe(Effect.flip);
           assert.equal(refused.code, "invalid_request");
-          assert.equal(
-            refused.message,
-            "prismRole must be one of: planner, researcher, designer, worker, computer-use, roast, reviewer, judge.",
-          );
+          assert.equal(refused.message, PRISM_DELEGATE_ROLE_ERROR);
           assert.equal(yield* Ref.get(dispatched), 0);
 
           // An older build accepted the same request before the upgrade.

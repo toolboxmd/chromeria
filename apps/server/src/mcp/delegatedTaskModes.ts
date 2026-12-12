@@ -145,7 +145,10 @@ export const providerOptionDescriptors = (
 /** The task as its child receives it, with the role the caller asked for. */
 export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
   // Fork: browser guidance delegates driving by default, so the computer-use child must know it is the driver.
-  const role = input.prismRole === "computer-use" ? input.prismRole : input.role;
+  const role =
+    input.prismRole === "computer-use" || input.prismRole === "writer"
+      ? input.prismRole
+      : input.role;
   return input.bare !== undefined || role === undefined || role === "general"
     ? input.task
     : `${delegatedRoleLine(role)}${input.task}`;

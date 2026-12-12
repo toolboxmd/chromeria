@@ -17,6 +17,13 @@ describe("fork orchestrator tool guidance", () => {
     expect(taskPrompt({ task: "Open /pricing.", prismRole: "computer-use", role: "test" })).toBe(
       "Act as the computer-use sub-agent for this task.\n\nOpen /pricing.",
     );
+    const writing = {
+      task: "Draft a reply.",
+      prismRole: "writer",
+      role: "implementation",
+    } as const;
+    expect(taskPrompt(writing)).toContain("Act as the writer");
+    expect(taskPrompt({ ...writing, bare: {} })).toBe(writing.task);
     expect(taskPrompt({ task: "Open /pricing.", prismRole: "reviewer" })).toBe("Open /pricing.");
   });
 

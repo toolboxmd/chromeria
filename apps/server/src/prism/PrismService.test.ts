@@ -514,7 +514,7 @@ describe("PrismService", () => {
       );
     }),
   );
-  describe("ui lane", () => {
+  describe("roles restricted to their own Colors", () => {
     const claudeId = ProviderInstanceId.make("claudeAgent");
     const opus = { instanceId: claudeId, model: "claude-opus-5-5" };
     const withProviders = (claudeEnabled: boolean, prismRoles: object) =>
@@ -549,6 +549,38 @@ describe("PrismService", () => {
           ),
         ),
       );
+    const writing = { projectId, role: "writer" as const, inherited: selection };
+    it.effect(
+      "routes bare and normal writing to Opus and only adds the Writer kit to normal work",
+      () =>
+        Effect.gen(function* () {
+          const service = yield* Prism.PrismService;
+          const normal = yield* service.resolve(writing);
+          assert.deepStrictEqual(normal.modelSelection, {
+            ...opus,
+            options: [{ id: "effort", value: "medium" }],
+          });
+          assert.strictEqual(normal.kitText, "Edit.\n\nUse these skills: prose.");
+          const bare = yield* service.resolve({ ...writing, bare: true });
+          assert.strictEqual(bare.kitText, "");
+          assert.deepStrictEqual(bare.modelSelection, normal.modelSelection);
+          const error = yield* Effect.flip(service.resolve({ ...writing, explicit: selection }));
+          assert.strictEqual(error.code, "invalid_request");
+        }).pipe(withProviders(true, { writer: { instructions: "Edit.", skills: ["prose"] } })),
+    );
+    it.effect("only tries configured writing Colors when Opus is unavailable", () =>
+      Effect.gen(function* () {
+        for (const models of [[], [opus], [opus, selection]]) {
+          yield* Effect.gen(function* () {
+            const service = yield* Prism.PrismService;
+            const result = service.resolve(writing);
+            if (models.length === 2)
+              assert.deepStrictEqual((yield* result).modelSelection, selection);
+            else assert.strictEqual((yield* Effect.flip(result)).code, "provider_unavailable");
+          }).pipe(withProviders(false, { writer: { models } }));
+        }
+      }),
+    );
     const resolveUi = Effect.gen(function* () {
       const service = yield* Prism.PrismService;
       return yield* service.resolve({

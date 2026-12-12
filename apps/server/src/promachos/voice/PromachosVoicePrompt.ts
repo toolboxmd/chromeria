@@ -1,3 +1,4 @@
+import { PRISM_DELEGATE_ROLES } from "@t3tools/contracts";
 import type {
   OrchestrationV2TurnItem,
   PromachosVoiceTranscriptEntry,
@@ -390,8 +391,7 @@ export const PROMACHOS_VOICE_TOOL_DECLARATIONS = [
         },
         prismRole: {
           type: "STRING",
-          description:
-            "Optional Prism role kit: worker, researcher, designer, planner, computer-use, roast, reviewer, or judge.",
+          description: `Optional Prism role kit: ${PRISM_DELEGATE_ROLES.join(", ")}.`,
         },
         lane: {
           type: "STRING",

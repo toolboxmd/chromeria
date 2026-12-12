@@ -214,6 +214,11 @@ it("expands a role's Colors inline under its own row, one role at a time", async
   await toggle("judge");
   await vi.waitFor(() => expect(container.querySelectorAll("li")).toHaveLength(0));
 
+  await toggle("writer");
+  expect(item("writer").textContent).toContain("claude-opus-5-5");
+  expect(colors("writer")).toBe(1);
+  expect(item("writer").querySelector('[aria-label="Run"]')).toBeNull();
+
   await toggle("worker");
   expect(colors("worker")).toBe(1);
   expect(titles("worker")).toBe(1);

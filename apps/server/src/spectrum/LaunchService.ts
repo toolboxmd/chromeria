@@ -260,7 +260,12 @@ const make = Effect.gen(function* () {
       color: SpectrumColorSpec,
       threadId: ThreadId,
     ) {
-      // Slot fallbacks start later without Prism, so they cannot preserve the ui lane.
+      // Slot fallbacks start later without Prism and could bypass a restricted list.
+      if (color.role === "writer" && color.fallbacks?.length)
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `${color.label}: configure writing fallbacks in Settings > Prism > Writer.`,
+        });
       if (color.lane === "ui")
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",

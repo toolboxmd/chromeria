@@ -202,7 +202,7 @@ const CHECK_REASON =
   "Why passing this check proves the task is done. Required with checkCommand or revertCheckVersion.";
 const Role = PrismRole.annotate({
   description:
-    "Prism role whose kit and model list start each run, such as planner or worker. A role that Prism cannot place makes the run retry; it never falls back to another model.",
+    "Prism role whose kit and model list start each run, such as planner, worker or writer. Writer needs bindToCurrentThread false and uses only writing Colors. A role that Prism cannot place makes the run retry; it never falls back to another model.",
 });
 const Lane = PrismLane.annotate({
   description:
