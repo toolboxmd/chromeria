@@ -20465,6 +20465,11 @@
   "1c1929d5704758d3": "Powiązane środowiska",
   "b8ecb2cb20ab8cdb": "Advanced",
   "58ffcfea4554cae0": "New work uses these permissions. Existing delegated work keeps its original ceiling.",
+  "dec2db9b23825faf": [
+    "Nic nie zostało zapisane. Te wybrane środowiska nie są połączone albo wciąż wczytują ustawienia: ",
+    ["labels"],
+    ". Spróbuj ponownie, gdy będą gotowe, albo wybierz jedno środowisko."
+  ],
   "ab4edfcbe8583e10": "Wybierz konkretne środowisko, aby edytować zapasowe instancje.",
   "ca34f4835e379673": "Easy",
   "1c42b852c4ad3ca5": "Medium",

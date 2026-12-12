@@ -19,6 +19,7 @@ import {
   removePrismInstanceFallback,
   syncPrismDraft,
 } from "./PrismSettings.logic";
+import { planPromachosReset } from "./PromachosSettings.logic";
 import { resolveSettingsScope } from "./settingsScope";
 import { persistScopedSettingsPatch } from "./scopedSettings";
 
@@ -86,8 +87,34 @@ describe("Prism role preferences", () => {
     expect(movePrismPreference([], 0, 1)).toEqual([]);
   });
 
-  it("replaces model arrays, including clearing them, without changing role kits or offline environments", () => {
-    const envs = [environment("one"), environment("two", false)];
+  it("writes nothing in All environments until every selected environment is ready", () => {
+    const loading = { ...environment("loading"), serverConfig: null };
+    const envs = [environment("one"), environment("offline", false), loading];
+    // "removed" left the list after the scope was resolved.
+    const scope = resolveSettingsScope({}, [], [...envs, environment("removed")]);
+    const update = { kind: "models", role: "researcher", models: [second] } as const;
+    for (const plan of [
+      planPrismRolePatch(scope, envs, update),
+      planPrismRolePatch(scope, envs, { kind: "run", role: "researcher", run: 2 }),
+      planPrismRolePatch(scope, envs, { kind: "lane", role: "worker", lane: "easy", models: [] }),
+      planPrismRolesReset(scope, envs),
+      planPromachosReset(scope, envs),
+    ]) {
+      expect(plan.serverWrites).toEqual([]);
+      expect(plan.unavailableReason).toContain("offline, loading, removed");
+    }
+    const ready = [environment("one"), environment("offline"), environment("loading")];
+    const readyScope = resolveSettingsScope({}, [], ready);
+    expect(
+      planPrismRolePatch(readyScope, ready, update).serverWrites.map((write) => write.label),
+    ).toEqual(["one", "offline", "loading"]);
+    expect(planPrismRolesReset(readyScope, ready).serverWrites.map((write) => write.label)).toEqual(
+      ["one", "offline", "loading"],
+    );
+  });
+
+  it("replaces model arrays, including clearing them, without changing role kits", () => {
+    const envs = [environment("one")];
     const scope = resolveSettingsScope({}, [], envs);
     const plan = planPrismRolePatch(scope, envs, {
       kind: "lane",

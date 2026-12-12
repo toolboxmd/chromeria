@@ -18944,6 +18944,11 @@
   "1c1929d5704758d3": "Länkade miljöer",
   "b8ecb2cb20ab8cdb": "Avancerat",
   "58ffcfea4554cae0": "Nytt arbete använder de här behörigheterna. Befintligt delegerat arbete behåller sitt ursprungliga tak.",
+  "dec2db9b23825faf": [
+    "Inget sparades. Dessa valda miljöer är inte anslutna eller läser fortfarande in inställningar: ",
+    ["labels"],
+    ". Försök igen när de är redo, eller välj en enda miljö."
+  ],
   "ab4edfcbe8583e10": "Välj en specifik miljö för att redigera instansreserver.",
   "ca34f4835e379673": "Lätt",
   "1c42b852c4ad3ca5": "Medel",

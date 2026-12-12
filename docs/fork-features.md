@@ -1494,7 +1494,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "https://github.com/toolboxmd/chromeria/issues/397",
     "https://github.com/toolboxmd/chromeria/issues/399",
     "https://github.com/toolboxmd/chromeria/issues/400",
-    "https://github.com/toolboxmd/chromeria/issues/1214"
+    "https://github.com/toolboxmd/chromeria/issues/1214",
+    "https://github.com/toolboxmd/chromeria/issues/1300"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/pull/183",
@@ -1526,7 +1527,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/settings/PrismSettings.tsx",
     "apps/web/src/routes/settings.prism.tsx",
     "apps/web/src/routes/_chat.settings.prism.tsx",
-    "apps/web/src/routes/_chat.settings.promachos.tsx"
+    "apps/web/src/routes/_chat.settings.promachos.tsx",
+    "scripts/scenarios/prism-all-environments-names-offline-machine.e2e.ts"
   ],
   "upstreamFiles": [
     "apps/server/src/serverSettings.ts",

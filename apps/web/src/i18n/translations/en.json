@@ -18836,6 +18836,11 @@
   "1c1929d5704758d3": "Linked environments",
   "b8ecb2cb20ab8cdb": "Advanced",
   "58ffcfea4554cae0": "New work uses these permissions. Existing delegated work keeps its original ceiling.",
+  "dec2db9b23825faf": [
+    "Nothing was saved. These selected environments are not connected or are still loading settings: ",
+    ["labels"],
+    ". Try again when they are ready, or select one environment."
+  ],
   "ab4edfcbe8583e10": "Select a specific environment to edit instance fallbacks.",
   "ca34f4835e379673": "Easy",
   "1c42b852c4ad3ca5": "Medium",
