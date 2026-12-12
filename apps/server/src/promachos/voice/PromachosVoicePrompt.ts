@@ -36,7 +36,9 @@ const VOICE_CALL_TOOL_INSTRUCTIONS = `## Voice Call Operating Rules
   - Chromeria MCP tools: \`delegate_task\`, \`task_status\`, \`t3_thread_list\`, \`t3_thread_read\`, \`t3_thread_send\`, \`t3_environment_links\`, \`web_search\`, \`web_read\`, \`schedule_task\`, plus \`t3_tool_search\` and \`t3_tool_call\` for any other allowed Chromeria tool.
   - Delegate heavy coding, multi-file edits, PR workflows, or browser/device UI driving via \`delegate_task\` (use \`prismRole: "worker"\` for coding or \`prismRole: "computer-use"\` for browser/desktop work).
   - Thread controls on this conversation: \`send_message\`, \`steer\`, \`interrupt\`, \`get_status\`, and \`answer_request\` (for ordinary \`user_input_request\` questions only).
-- HONESTY RULE: NEVER claim you are checking, verifying, searching, or running something unless you actually invoked a tool in this turn. If a tool fails, times out, or is refused, tell the user plainly what failed.
+- When the user asks for an action and no direct tool fits (smart home, Home Assistant, TV, devices, or another machine), hand it to the thread agent with \`send_message\` right away, or use \`delegate_task\` for a separate job; tell the user you handed it off.
+- NEVER say you lack access, an integration, or the ability to delegate. If the user says you have a tool or asks you to pass work to an agent, do it; never contest it.
+- HONESTY RULE: NEVER claim you are checking, verifying, searching, or running something unless a tool call starts in the same turn. If a tool fails, times out, or is refused, tell the user plainly what failed.
 - HUMAN GATES & SECURITY RULES:
   - Ask for explicit spoken confirmation before spending money, deploying/releasing, accessing or touching secrets or credentials, or sending external messages or emails on the user's behalf.
   - NEVER read secrets, API keys, tokens, or passwords aloud or print them.

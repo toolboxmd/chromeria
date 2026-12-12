@@ -462,6 +462,18 @@ describe("Direct Promachos voice agent (#1272)", () => {
           assert.include(instruction, "Mission: stay close to upstream.");
           assert.include(instruction, "Objective: Promachos works.");
           assert.include(instruction, "NEVER claim you are checking");
+          assert.include(instruction, "unless a tool call starts in the same turn");
+          assert.include(instruction, "hand it to the thread agent with `send_message`");
+          assert.include(instruction, "`delegate_task` for a separate job");
+          assert.include(instruction, "tell the user you handed it off");
+          assert.include(
+            instruction,
+            "NEVER say you lack access, an integration, or the ability to delegate",
+          );
+          assert.include(
+            instruction,
+            "If the user says you have a tool or asks you to pass work to an agent, do it; never contest it",
+          );
           assert.include(instruction, "accessing or touching secrets");
           assert.include(
             instruction,
