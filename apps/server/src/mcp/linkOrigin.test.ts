@@ -833,7 +833,8 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
         },
       });
 
-      const answered = yield* call(trusted, "t3_pending_request", {
+      // Fork: a linked client answers only through verified ancestry, so a local client answers.
+      const answered = yield* call(claudeCode, "t3_pending_request", {
         action: "respond",
         threadId,
         requestId,
