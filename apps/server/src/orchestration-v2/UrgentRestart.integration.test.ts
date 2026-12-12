@@ -332,7 +332,7 @@ const withScenario = <RegistryError, E, R>(
         ProviderReplayHarness.layerWithRegistry(
           { name: "urgent-stop", runtimePolicyOverride: { cwd } },
           boundary.registry,
-          { runEffectWorker: false },
+          { runEffectWorker: false, runContinuationWorker: false, enableRegistryInstances: true },
         ),
       ),
     );

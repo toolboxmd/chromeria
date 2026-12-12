@@ -107,7 +107,12 @@ const layerTest = ThreadManagementService.layer.pipe(
       ProviderReplayHarness.layerWithRegistry(
         { name: "thread-stop" },
         ProviderAdapterRegistry.layerFromAdapters([adapter]),
-        { databaseLayer: layerDatabase, runEffectWorker: false },
+        {
+          databaseLayer: layerDatabase,
+          runEffectWorker: false,
+          runContinuationWorker: false,
+          enableRegistryInstances: true,
+        },
       ),
     ),
   ),
@@ -3083,7 +3088,12 @@ it.effect.each([
                 liveAdapter(instanceId),
                 liveAdapter(otherInstanceId),
               ]),
-              { databaseLayer: layerDatabase, runEffectWorker: false },
+              {
+                databaseLayer: layerDatabase,
+                runEffectWorker: false,
+                runContinuationWorker: false,
+                enableRegistryInstances: true,
+              },
             ),
           ),
         ),
@@ -3698,7 +3708,12 @@ it.effect("Stop reaches the provider while a steer on the same turn is still run
           ProviderReplayHarness.layerWithRegistry(
             { name: "thread-stop-behind-steer" },
             ProviderAdapterRegistry.layerFromAdapters([blockingSteerAdapter]),
-            { databaseLayer: layerDatabase, runEffectWorker: false },
+            {
+              databaseLayer: layerDatabase,
+              runEffectWorker: false,
+              runContinuationWorker: false,
+              enableRegistryInstances: true,
+            },
           ),
         ),
       ),

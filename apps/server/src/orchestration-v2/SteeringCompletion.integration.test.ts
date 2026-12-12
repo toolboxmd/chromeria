@@ -537,7 +537,7 @@ it.effect.each(
           ProviderReplayHarness.layerWithRegistry(
             { name: `steering-completion-${timing}` },
             ProviderAdapterRegistry.layerSingle(adapter),
-            { runEffectWorker: false },
+            { runEffectWorker: false, runContinuationWorker: false, enableRegistryInstances: true },
           ),
         ),
       );
@@ -572,6 +572,8 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     readonly endedTurnHold?: ProviderAdapterV2SessionRuntime["endedTurnHold"];
     readonly supportsActiveSteering?: boolean;
     readonly activeSteeringAcceptsAttachments?: boolean;
+    /** Fork: run-end restart continuation reads the harness settings, not a test-built recovery's. */
+    readonly continueThreadsAfterServerUpdate?: boolean;
     readonly supportsNativeGoals?: boolean;
     readonly onSteer?: (
       turn: ProviderAdapter.ProviderAdapterV2SteerInput,
@@ -725,7 +727,14 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
   const layer = ProviderReplayHarness.layerWithRegistry(
     { name },
     ProviderAdapterRegistry.layerFromAdapters([adapter, ...(options.extraAdapters ?? [])]),
-    { runEffectWorker: false },
+    {
+      runEffectWorker: false,
+      runContinuationWorker: false,
+      enableRegistryInstances: true,
+      ...(options.continueThreadsAfterServerUpdate === undefined
+        ? {}
+        : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),
+    },
   );
   const startFirstTurn = Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -5567,9 +5576,14 @@ it.effect.each([
     Effect.scoped(
       Effect.gen(function* () {
         const name = `accepted-wake-${label.replaceAll(" ", "-")}-${ending.replaceAll(/[ ,]+/g, "-")}`;
-        const { events, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(name);
         const continues = ending === "restart";
         const scheduled = continues || ending === "restart, continuation declined";
+        const { events, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+          name,
+          false,
+          undefined,
+          { continueThreadsAfterServerUpdate: scheduled },
+        );
         yield* Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;

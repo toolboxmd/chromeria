@@ -45,7 +45,7 @@ import * as EffectOutbox from "../EffectOutbox.ts";
 import * as EffectWorker from "../EffectWorker.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
-import type * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
+import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "../ProviderRuntimeRecoveryService.ts";
 import * as ProviderTurnStartServiceTestkit from "../ProviderTurnStartService.testkit.ts";
 import * as RuntimeLayer from "../runtimeLayer.ts";
@@ -216,6 +216,8 @@ export interface ProviderReplayLayerOptions {
    * orchestrator offers. It is a reference, so the layer's type cannot name it.
    */
   readonly continuationRequests?: Layer.Layer<never>;
+  /** Fork: enables every instance in the replay registry, as the pre-absorption harness did. */
+  readonly enableRegistryInstances?: boolean;
   /** Fork: `false` leaves continuation wakes to the test, as before the worker joined the core. */
   readonly runContinuationWorker?: boolean;
   /** Fork: tests that exercise the last-attempt failure path without retry backoff. */
@@ -296,25 +298,27 @@ export function layerWithRegistry<Error>(
       };
     }),
   );
-  const layerServerSettings = Layer.unwrap(
-    Effect.map(ManagedPolicy.fromDocument("/test/policy.json", options.managedPolicy), (policy) =>
-      ServerSettings.layerTest(
-        {
-          // Replays were recorded without prompt suggestions, which ask the provider for more.
-          promptSuggestionsEnabled: false,
-          responseStreamingMode: options.responseStreamingMode ?? "turn",
-          ...(options.continueThreadsAfterServerUpdate === undefined
-            ? {}
-            : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),
-          ...(options.threadGroupsEnabled === undefined
-            ? {}
-            : { threadGroupsEnabled: options.threadGroupsEnabled }),
-          ...options.settings,
-        },
-        policy.summary,
+  const layerServerSettingsWith = (registryInstances: ProviderReplayLayerOptions["settings"]) =>
+    Layer.unwrap(
+      Effect.map(ManagedPolicy.fromDocument("/test/policy.json", options.managedPolicy), (policy) =>
+        ServerSettings.layerTest(
+          {
+            ...registryInstances,
+            // Replays were recorded without prompt suggestions, which ask the provider for more.
+            promptSuggestionsEnabled: false,
+            responseStreamingMode: options.responseStreamingMode ?? "turn",
+            ...(options.continueThreadsAfterServerUpdate === undefined
+              ? {}
+              : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),
+            ...(options.threadGroupsEnabled === undefined
+              ? {}
+              : { threadGroupsEnabled: options.threadGroupsEnabled }),
+            ...options.settings,
+          },
+          policy.summary,
+        ),
       ),
-    ),
-  ).pipe(Layer.orDie);
+    ).pipe(Layer.orDie);
   const wrapProjectionStore = options.wrapProjectionStore;
   // Projection writes go through the event sink's own store; the graph reads through this one.
   const layerProjectionStore =
@@ -332,12 +336,31 @@ export function layerWithRegistry<Error>(
       set: () => Effect.void,
     })),
   ).pipe(Layer.provide(McpProviderSessions.layer));
+  // Fork: with the worker off, as before the absorption, the test's own queue (if any) is used.
   const layerContinuationRequests =
-    options.continuationRequests ?? ProviderContinuationRequests.layer;
+    options.continuationRequests ??
+    (options.runContinuationWorker === false ? Layer.empty : ProviderContinuationRequests.layer);
+  const layerRegistryProvided = registryLayer.pipe(
+    Layer.provide(Layer.merge(layerContinuationRequests, layerMcpProviderSessions)),
+  );
+  // Fork: the pre-absorption harness enabled every replay instance; fork tests opt back in.
+  const layerServerSettings =
+    options.enableRegistryInstances === true
+      ? Layer.unwrap(
+          Effect.gen(function* () {
+            const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+            const instances = yield* Effect.forEach(yield* registry.list(), (instanceId) =>
+              Effect.map(
+                registry.get(instanceId),
+                (adapter) => [instanceId, { driver: adapter.driver, enabled: true }] as const,
+              ),
+            );
+            return layerServerSettingsWith({ providerInstances: Object.fromEntries(instances) });
+          }),
+        ).pipe(Layer.provide(layerRegistryProvided), Layer.orDie)
+      : layerServerSettingsWith(undefined);
   const layerLeaves = Layer.mergeAll(
-    registryLayer.pipe(
-      Layer.provide(Layer.merge(layerContinuationRequests, layerMcpProviderSessions)),
-    ),
+    layerRegistryProvided,
     layerContinuationRequests,
     RuntimePolicy.layerEnforcingCeiling.pipe(
       Layer.provide(

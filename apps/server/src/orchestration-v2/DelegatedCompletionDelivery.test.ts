@@ -167,7 +167,10 @@ const layerTestProviderInstanceRegistry = Layer.merge(
 );
 
 const layerTest = Layer.mergeAll(
-  RuntimeLayer.layer.pipe(Layer.provide(Layer.mock(BareProviders.ProviderRegistry)({}))),
+  // The continuation worker runs only where a suite adds it, as before upstream moved it into the core.
+  RuntimeLayer.layerWithoutContinuationWorker.pipe(
+    Layer.provide(Layer.mock(BareProviders.ProviderRegistry)({})),
+  ),
   RuntimeLayer.layerEventSink,
   ThreadCommandExecutor.layer,
   EffectOutbox.layer,

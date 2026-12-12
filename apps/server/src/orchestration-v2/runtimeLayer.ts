@@ -522,6 +522,13 @@ export const layer = Layer.mergeAll(layerCore, layerEventSink, EffectOutbox.laye
   Layer.provideMerge(layerLeaves),
 );
 
+/** Fork: `layer` without its continuation worker, for tests that drive continuation wakes. */
+export const layerWithoutContinuationWorker = Layer.mergeAll(
+  layerCoreWithoutContinuationWorker,
+  layerEventSink,
+  EffectOutbox.layer,
+).pipe(Layer.provideMerge(layerLeaves));
+
 export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(layerLeaves));
 
 export const layerProduction = Layer.mergeAll(
