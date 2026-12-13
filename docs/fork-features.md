@@ -1885,6 +1885,8 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/features/layout/workspace/navigation-tabs.ts",
     "apps/mobile/src/features/layout/workspace/workspace-selection-store.test.ts",
     "apps/mobile/src/features/layout/workspace/workspace-selection-store.ts",
+    "apps/mobile/src/features/layout/workspace/workspace-tab-navigation.test.ts",
+    "apps/mobile/src/features/layout/workspace/workspace-tab-navigation.ts",
     "apps/mobile/src/features/layout/workspace/workspace-tabs-state.test.ts",
     "apps/mobile/src/features/layout/workspace/workspace-tabs-state.ts",
     "apps/mobile/src/features/threads/new-task-flow-provider.test.tsx",

@@ -4,7 +4,46 @@ import {
   type SettingsPageTarget,
 } from "../../settings/components/settings-page-targets";
 import { settingsNavigationState } from "../../settings/settings-navigation";
-import type { WorkspaceTab } from "./workspace-tabs-state";
+import {
+  effectiveHiddenNavigationTabs,
+  resolveSelectedNavigationTab,
+} from "./navigation-tab-order";
+import {
+  resolveWorkspaceTabOrder,
+  workspaceTabsReducer,
+  type WorkspaceTab,
+  type WorkspaceTabsState,
+} from "./workspace-tabs-state";
+
+type SavedWorkspaceTabs = {
+  readonly hiddenNavigationTabs?: readonly unknown[];
+  readonly navigationTabOrder?: readonly unknown[];
+  readonly sharedSlotTab?: unknown;
+};
+
+/**
+ * Moves the selection off a tab the user has hidden or that no longer exists.
+ * The noted tab is what a later deep link is recorded under, so it has to be the resolved tab.
+ */
+export function rememberWorkspaceTabSelection(
+  state: WorkspaceTabsState,
+  saved: SavedWorkspaceTabs | undefined,
+  note: (tab: WorkspaceTab) => void,
+): WorkspaceTabsState {
+  const order = resolveWorkspaceTabOrder(saved?.navigationTabOrder);
+  const hidden = effectiveHiddenNavigationTabs(
+    saved?.hiddenNavigationTabs,
+    state.selectedTab,
+    saved?.sharedSlotTab,
+  );
+  const selected = resolveSelectedNavigationTab(order, hidden, state.selectedTab);
+  const next =
+    selected && selected !== state.selectedTab
+      ? workspaceTabsReducer(state, { type: "select", tab: selected })
+      : state;
+  note(next.selectedTab);
+  return next;
+}
 
 type RouteLike = {
   readonly name: string;
@@ -156,13 +195,16 @@ function sameIssue(left: IssueSelection | undefined, right: Omit<IssueSelection,
 /**
  * The page each tab shows in a root route chain: the newest chat, pull request and issue, and
  * the Settings page directly above the Settings route. Returns `previous` when nothing changed.
+ * A Promachos conversation is that tab's page, so it is not stored as Chats'.
  */
 export function workspaceSelectionsIn(
   routes: readonly RouteLike[],
   previous: WorkspaceSelections,
+  shown?: { readonly tab?: WorkspaceTab | "settings" },
 ): WorkspaceSelections {
   let next = previous;
-  const thread = routes.findLast((route) => route.name === "Thread");
+  const thread =
+    shown?.tab === "promachos" ? undefined : routes.findLast((route) => route.name === "Thread");
   const environmentId = stringParam(thread?.params, "environmentId");
   const threadId = stringParam(thread?.params, "threadId");
   if (
