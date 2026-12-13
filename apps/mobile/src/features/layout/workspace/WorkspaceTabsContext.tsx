@@ -4,7 +4,7 @@ import { createContext, use, useMemo, useState, type Dispatch, type ReactNode } 
 
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../../state/preferences";
 import { useAtomCommand } from "../../../state/use-atom-command";
-import { launchWorkspaceTab } from "./workspace-selection-store";
+import { launchWorkspaceTab, noteWorkspaceShownTab } from "./workspace-selection-store";
 import {
   effectiveHiddenNavigationTabs,
   isSharedSlotTab,
@@ -108,13 +108,16 @@ export function WorkspaceTabsProvider(props: {
   readonly initialTab?: WorkspaceTab;
 }) {
   const registry = use(RegistryContext);
-  const [model] = useState(() =>
-    createWorkspaceTabsModel(props.initialTab ?? launchWorkspaceTab()),
-  );
+  const [model] = useState(() => {
+    const initial = props.initialTab ?? launchWorkspaceTab();
+    if (initial) noteWorkspaceShownTab(initial);
+    return createWorkspaceTabsModel(initial);
+  });
   // Keeps the tab state alive without re-rendering this provider on each change.
   useAtomMount(model.resolved);
   const savePreferences = useAtomCommand(saveMobilePreferences);
   const dispatch = (action: WorkspaceTabsAction) => {
+    if (action.type === "select") noteWorkspaceShownTab(action.tab);
     const previous = registry.get(model.resolved).selectedTab;
     registry.set(model.stored, workspaceTabsReducer(registry.get(model.resolved), action));
     if (action.type === "select" && isSharedSlotTab(action.tab))

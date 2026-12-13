@@ -35,6 +35,7 @@ import {
   type NavigationTab,
 } from "./navigation-tab-order";
 import { resolveWorkspaceLaunch } from "./workspace-launch";
+import type { WorkspaceTab } from "./workspace-tabs-state";
 import {
   rememberedSettingsPage,
   rememberedThreadReopens,
@@ -113,7 +114,9 @@ export function currentWorkspaceSelections() {
 export function recordWorkspaceSelections(state: NavigationState | undefined) {
   if (!REMEMBERS || !state) return;
   const routes = state.routes.slice(0, state.index + 1);
-  selections = workspaceSelectionsIn(routes, selections);
+  selections = workspaceSelectionsIn(routes, selections, {
+    tab: shownTab ?? launchTab,
+  });
   // Opening another chat, or anything from the reopened one, makes what is on screen the user's.
   if (
     reopened &&
@@ -244,6 +247,13 @@ export function settingsLinkPage() {
 }
 
 let launchTab: NavigationTab | undefined;
+// The tab on screen. A Promachos conversation must not be written as Chats' page.
+let shownTab: WorkspaceTab | undefined;
+
+/** The tab the workspace is showing, so a Promachos conversation is not remembered as a chat. */
+export function noteWorkspaceShownTab(tab: WorkspaceTab) {
+  shownTab = tab;
+}
 
 /** Fork: the tab a cold start without a link opens on, once `launchWorkspaceURL` has run. */
 export function launchWorkspaceTab() {

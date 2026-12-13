@@ -156,13 +156,16 @@ function sameIssue(left: IssueSelection | undefined, right: Omit<IssueSelection,
 /**
  * The page each tab shows in a root route chain: the newest chat, pull request and issue, and
  * the Settings page directly above the Settings route. Returns `previous` when nothing changed.
+ * A Promachos conversation is that tab's page, so it is not stored as Chats'.
  */
 export function workspaceSelectionsIn(
   routes: readonly RouteLike[],
   previous: WorkspaceSelections,
+  shown?: { readonly tab?: WorkspaceTab | "settings" },
 ): WorkspaceSelections {
   let next = previous;
-  const thread = routes.findLast((route) => route.name === "Thread");
+  const thread =
+    shown?.tab === "promachos" ? undefined : routes.findLast((route) => route.name === "Thread");
   const environmentId = stringParam(thread?.params, "environmentId");
   const threadId = stringParam(thread?.params, "threadId");
   if (

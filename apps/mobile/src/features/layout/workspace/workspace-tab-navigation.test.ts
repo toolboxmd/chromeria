@@ -36,6 +36,25 @@ describe("workspace tab selections", () => {
     expect(afterSettings.settings).toBe("SettingsAppearance");
     expect(workspaceSelectionsIn([home, thread], afterSettings)).toBe(afterSettings);
   });
+
+  it("keeps a Promachos conversation out of the Chats page", () => {
+    const promachos = {
+      key: "prom",
+      name: "Thread",
+      params: { environmentId: "env", threadId: "prom-1" },
+    };
+    const chats = workspaceSelectionsIn([home, thread], {});
+    const afterPromachos = workspaceSelectionsIn([home, promachos], chats, { tab: "promachos" });
+    expect(afterPromachos).toBe(chats);
+    const phone = { columns: false, fromAnotherTab: true, check: available };
+    const back = workspaceTabNavigationState({ routes: [home] }, "threads", afterPromachos, phone);
+    expect(back.routes.at(-1)).toMatchObject({ key: "thread", params: thread.params });
+    const onlyPromachos = workspaceSelectionsIn([home, promachos], {}, { tab: "promachos" });
+    expect(onlyPromachos.threads).toBeUndefined();
+    expect(
+      names(workspaceTabNavigationState({ routes: [home] }, "threads", onlyPromachos, phone)),
+    ).toEqual(["Home"]);
+  });
 });
 
 describe("opening a workspace tab", () => {
