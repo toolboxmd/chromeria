@@ -54,7 +54,7 @@ export function useVoiceInputController(input: {
   const start = useCallback(() => {
     const captured = latestInput.current;
     const { ownerKey } = captured;
-    if (!ownerKey || captured.disabled) return;
+    if (!ownerKey || captured.disabled || global.isBlockedByVoiceCall) return;
     const ownsDraft = () => mounted.current && latestInput.current.ownerKey === ownerKey;
     void session.start({
       ...createVoiceInputTarget(
@@ -105,7 +105,7 @@ export function useVoiceInputController(input: {
         rootNavigationRef.dispatch(StackActions.push(route.name, params));
       },
     });
-  }, [route.key, route.name, route.params, session]);
+  }, [route.key, route.name, route.params, session, global.isBlockedByVoiceCall]);
   const owns = global.ownerKey === input.ownerKey;
   const globalNote = !global.ownerFocused && global.state.errorCode === "no-speech";
   const state = owns && !globalNote ? global.state : IDLE_STATE;
@@ -124,6 +124,7 @@ export function useVoiceInputController(input: {
   );
   return {
     isAvailable,
+    isBlockedByVoiceCall: global.isBlockedByVoiceCall,
     state,
     audioLevels: global.audioLevels,
     elapsedSeconds: global.elapsedSeconds,
