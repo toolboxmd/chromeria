@@ -119,17 +119,27 @@ const directFullAccessPeer = (caller: Pick<Caller, "scope"> & { readonly caller:
   );
 };
 
+/** A plain delivery starts or queues a turn. Steer, restart, and a cleared session do not. */
+const plainInboundDelivery = (params: unknown) => {
+  if (typeof params !== "object" || params === null) return false;
+  const delivery = params as { readonly mode?: unknown; readonly freshContext?: unknown };
+  const mode = delivery.mode;
+  if (mode !== undefined && mode !== "auto" && mode !== "queue") return false;
+  return delivery.freshContext !== true;
+};
+
 /**
  * A bare full-access link may deliver text into a local thread.
- * No local thread and no authority envelope. Other thread writes stay fenced.
+ * No local thread and no authority envelope. Steer, restart, and freshContext stay fenced.
  * A foreign link origin still fails.
  */
 export const allowsDirectInboundSend = (
   toolName: string | undefined,
+  params: unknown,
   caller: Pick<Caller, "scope"> & { readonly caller: unknown },
   target: Pick<OrchestrationV2ThreadShell, "linkOrigin">,
 ) => {
-  if (toolName !== "t3_thread_send") return false;
+  if (toolName !== "t3_thread_send" || !plainInboundDelivery(params)) return false;
   if (caller.scope.thread !== undefined || caller.scope.authority !== undefined) return false;
   if (!directFullAccessPeer(caller)) return false;
   const origin = target.linkOrigin;

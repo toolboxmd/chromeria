@@ -3075,6 +3075,36 @@ it.live("a bare full-access link can send text into an unstamped local thread", 
         fullCredential,
       );
       expect(sent.isError, json(sent.content)).not.toBe(true);
+      const steered = yield* nativeCall(
+        b,
+        local,
+        "t3_thread_send",
+        {
+          threadId: local,
+          message: "Must not steer",
+          mode: "steer",
+          clientRequestId: "inbound-steer",
+        },
+        undefined,
+        fullCredential,
+      );
+      expect(steered.isError, json(steered.content)).toBe(true);
+      expect(json(steered.content)).toContain("outside the link's current resource scope");
+      const cleared = yield* nativeCall(
+        b,
+        local,
+        "t3_thread_send",
+        {
+          threadId: local,
+          message: "Must not clear",
+          freshContext: true,
+          clientRequestId: "inbound-clear",
+        },
+        undefined,
+        fullCredential,
+      );
+      expect(cleared.isError, json(cleared.content)).toBe(true);
+      expect(json(cleared.content)).toContain("outside the link's current resource scope");
       const renamed = yield* nativeCall(
         b,
         local,

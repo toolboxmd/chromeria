@@ -355,7 +355,7 @@ export const writesThreads = <P, A, E, R>(
           .pipe(Effect.mapError(unavailable));
         if (target !== null && target.deletedAt === null) {
           yield* assertTargetWithinLimits(caller.limits, target, caller.scope.client);
-          if (!allowsDirectInboundSend(tool?.name, caller, target)) {
+          if (!allowsDirectInboundSend(tool?.name, params, caller, target)) {
             yield* assertSameLink(caller, target);
           }
         }
