@@ -124,6 +124,15 @@ export const THREAD_SHELL_WIRE_POLICY = {
   titleRegeneration: "null",
   lastTitleRegeneration: "null",
   deletedAt: "null",
+  // Fork fields are optional on the shell, so absent stays absent.
+  purposeSelection: "keep",
+  purposeDeliveries: "keep",
+  forkSpectrumRunning: "keep",
+  owner: "keep",
+  prismRole: "keep",
+  coOwners: "keep",
+  remotePendingRequest: "keep",
+  transportRecovery: "keep",
 } as const satisfies ShellWirePolicy<ThreadShellEncoded, ThreadShellDerivedKey>;
 
 export const PROJECT_SHELL_WIRE_POLICY = {
