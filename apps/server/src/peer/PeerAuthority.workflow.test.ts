@@ -3034,6 +3034,116 @@ it.live("legacy direct full access keeps unstamped schedule operations and the t
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
 );
 
+it.live("a bare full-access link can send text into an unstamped local thread", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* makeNode(descriptorOf("inbound-b", "B", { peerAuthority: 1 }));
+      const a = yield* makeNode(descriptorOf("inbound-a", "A", { peerAuthority: 1 }));
+      const narrow = yield* makeNode(descriptorOf("inbound-n", "N", { peerAuthority: 1 }));
+      yield* linkTo(a.links, b, "full-access");
+      const parent = ThreadId.make("inbound-parent");
+      const local = ThreadId.make("inbound-local");
+      const foreign = ThreadId.make("inbound-foreign");
+      yield* seedParent(a, parent);
+      yield* seedParent(b, local);
+      yield* activeProvider(b, local);
+      yield* a.forwarding.call(
+        caller(a, parent),
+        ProjectToolkit.tools.t3_project_list,
+        b.environmentId,
+        {},
+      );
+      const fullHeader = (yield* Ref.get(b.bearers)).at(-1)!;
+      const issued = yield* b.registry.issue({
+        threadId: local,
+        providerInstanceId: instanceId,
+      });
+      const fullCredential = {
+        ...issued,
+        config: { ...issued.config, endpoint: `${b.url}/mcp`, authorizationHeader: fullHeader },
+      };
+      const sent = yield* nativeCall(
+        b,
+        local,
+        "t3_thread_send",
+        {
+          threadId: local,
+          message: "Inbound reply",
+          clientRequestId: "inbound-once",
+        },
+        undefined,
+        fullCredential,
+      );
+      expect(sent.isError, json(sent.content)).not.toBe(true);
+      const renamed = yield* nativeCall(
+        b,
+        local,
+        "t3_thread_update",
+        {
+          threadId: local,
+          action: "rename",
+          title: "Forbidden inbound takeover",
+        },
+        undefined,
+        fullCredential,
+      );
+      expect(renamed.isError).toBe(true);
+      expect((yield* b.threads.getThreadShell(local))?.title).not.toBe(
+        "Forbidden inbound takeover",
+      );
+      yield* seedParent(b, foreign, {
+        sessionId: "other-link-session",
+        label: "Elsewhere",
+      });
+      const foreignSend = yield* nativeCall(
+        b,
+        local,
+        "t3_thread_send",
+        {
+          threadId: foreign,
+          message: "Must not land",
+          clientRequestId: "inbound-foreign",
+        },
+        undefined,
+        fullCredential,
+      );
+      expect(foreignSend.isError).toBe(true);
+      const beforeNarrow = (yield* Ref.get(b.bearers)).length;
+      yield* linkTo(narrow.links, b, "auto");
+      const narrowParent = ThreadId.make("inbound-narrow-parent");
+      yield* seedParent(narrow, narrowParent);
+      yield* narrow.forwarding.call(
+        caller(narrow, narrowParent),
+        ProjectToolkit.tools.t3_project_list,
+        b.environmentId,
+        {},
+      );
+      expect((yield* Ref.get(b.bearers)).length).toBeGreaterThan(beforeNarrow);
+      const narrowCredential = {
+        ...issued,
+        config: {
+          ...issued.config,
+          endpoint: `${b.url}/mcp`,
+          authorizationHeader: (yield* Ref.get(b.bearers)).at(-1)!,
+        },
+      };
+      const narrowed = yield* nativeCall(
+        b,
+        local,
+        "t3_thread_send",
+        {
+          threadId: local,
+          message: "Narrow must fail",
+          clientRequestId: "inbound-narrow",
+        },
+        undefined,
+        narrowCredential,
+      );
+      expect(narrowed.isError).toBe(true);
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeServices.layer, layerFixtureHostServices))),
+);
+
 it.live.each([{ retired: "source-run" }, { retired: "link" }] as const)(
   "round5: newly joint-created work remains usable after both creators narrow, $retired retirement",
   ({ retired }) =>
