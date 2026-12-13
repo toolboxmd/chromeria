@@ -50,7 +50,7 @@ import {
 import { antigravityServesT3Code, makeAntigravityAcpRuntime } from "./acp/AntigravityAcpSupport.ts";
 import {
   buildAntigravityAcpSpawnInput,
-  prepareAntigravityProfile,
+  prepareAntigravityRuntimeProfile,
 } from "./antigravityAuthSupport.ts";
 import {
   isLauncherExecutable,
@@ -997,7 +997,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
               .remove(directory, { recursive: true, force: true })
               .pipe(retryWhileWindowsHoldsHandles, Effect.orDie),
         );
-        const profile = yield* prepareAntigravityProfile({
+        const profile = yield* prepareAntigravityRuntimeProfile({
           profileDirectory,
           platform,
           baseEnv: environment,
