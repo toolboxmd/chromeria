@@ -45,6 +45,7 @@ import * as DesktopChannel from "./DesktopBrowserChannel.ts";
 import * as Manager from "./Manager.ts";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import { SiteHolds } from "./SiteHold.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
 import { previewViewportSize } from "./ServerBrowserContexts.ts";
@@ -4351,6 +4352,48 @@ it.live("a person taking the tab stops an action queued for its site", () =>
       yield* Fiber.join(running);
       expect(yield* Fiber.join(queued)).toMatchObject({ reason: "humanControl" });
       expect(yield* scrolled(), "the queued scroll never reached the page").toBe(0);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  ["fetch", "ct.captcha-delivery.com/i.js", undefined],
+  ["xhr", "geo.captcha-delivery.com/c.js", "antiBotChallenge"],
+  ["fetch", "captcha-delivery.com 't':'bv'", "antiBotBlocked"],
+] as const)("DataDome API %s response with %s", ([resourceType, body, reason]) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      const page = contexts[0]!.page;
+      page.commit("https://shop.test/");
+      const settle = vi
+        .spyOn(SiteHolds.prototype, "waitForChallengeSettle")
+        .mockResolvedValue("clean");
+      yield* Effect.addFinalizer(() => Effect.sync(() => settle.mockRestore()));
+      const { response } = pendingDocument(page, "https://shop.test/api");
+      page.emit("response", {
+        ...response,
+        headers: () => ({ "x-dd-b": "1" }),
+        request: () => ({
+          ...response.request(),
+          resourceType: () => resourceType,
+          isNavigationRequest: () => false,
+        }),
+        text: async () => body,
+      });
+      const action = broker.invoke<number>({
+        scope,
+        tabId,
+        operation: "evaluate",
+        input: { expression: "1" },
+      });
+      if (reason) {
+        expect(yield* Effect.flip(action)).toMatchObject({ reason });
+        expect(settle).not.toHaveBeenCalled();
+      } else {
+        yield* action;
+        expect(settle).toHaveBeenCalledWith(tabId, "shop.test");
+      }
     }),
   ).pipe(Effect.provide(layer)),
 );

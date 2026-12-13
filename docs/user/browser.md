@@ -139,7 +139,12 @@ such as dev servers, keep instant input.
 
 ## Anti-bot checks
 
-When a site answers an agent with an anti-bot check or block (DataDome,
+When a site sends a DataDome device check, even while a page is already open,
+Chromeria waits briefly before asking you to step in. If the tab loads a new
+page on the same site without a check during that time, the agent can continue.
+DataDome sliders and blocks stop the agent immediately.
+
+If an anti-bot check remains or a site blocks the agent (DataDome,
 Cloudflare, Akamai, HUMAN or Imperva), agents stop acting on that site in that
 browser profile, and the tab opens for you with a banner. The thread's chat
 shows the same notice above the composer, with **Open tab** to reach the tab.

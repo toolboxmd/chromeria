@@ -2082,51 +2082,33 @@ const make = Effect.gen(function* () {
         });
         const isDocument = isMainNavigation(response.request());
         // A same-site DataDome API answer can itself be the check a page shows without navigating.
+        const answer = { status: response.status(), headers: response.headers() };
         if (
-          !isDocument &&
-          isSameSiteApiCheckResponse({
+          isDocument ||
+          (isSameSiteApiCheckResponse({
             resourceType: response.request().resourceType(),
-            status: response.status(),
-            headers: response.headers(),
+            ...answer,
           }) &&
-          siteOf(response.url()) === siteOf(page.url())
+            siteOf(response.url()) === siteOf(page.url()))
         ) {
-          const answer = { status: response.status(), headers: response.headers() };
-          const classified = suspectCheck(tab, response.url());
-          tab.siteHoldCheck = Promise.all([
-            tab.siteHoldCheck,
-            response
-              .text()
-              .catch(() => "")
-              .then((body) => {
-                const verdict = classifyAntiBotPage({ ...answer, html: body.slice(0, 65_536) });
-                if (verdict) return raiseSiteHold(tab, verdict, response.url(), classified.at);
-              })
-              .catch(constVoid)
-              .finally(classified.done),
-          ]).then(constVoid);
-        }
-        if (isDocument) {
-          const document = {
-            status: response.status(),
-            headers: response.headers(),
-          };
           const challengeGeneration =
             navigationGenerations.get(response.request()) ?? tab.navigationGeneration;
-          if (document.status >= 400 || document.headers["cf-mitigated"] !== undefined) {
-            tab.cleanDocument = null;
+          if (answer.status >= 400 || answer.headers["cf-mitigated"] !== undefined) {
+            if (isDocument) tab.cleanDocument = null;
             const classified = suspectCheck(tab, response.url());
             // Cloudflare's header alone decides a challenge, so its body is not waited for.
-            const decided = document.headers["cf-mitigated"] === "challenge";
+            const decided = answer.headers["cf-mitigated"] === "challenge";
             tab.siteHoldCheck = Promise.all([
               tab.siteHoldCheck,
               (decided ? Promise.resolve("") : response.text().catch(() => ""))
-                .then(async (html) => {
-                  const verdict = classifyAntiBotPage({ ...document, html });
+                .then(async (body) => {
+                  const html = isDocument ? body : body.slice(0, 65_536);
+                  const verdict = classifyAntiBotPage({ ...answer, html });
                   if (!verdict) return;
                   const site = siteOf(response.url());
                   if (
                     site !== undefined &&
+                    (isDocument || verdict.vendor === "datadome") &&
                     maySelfResolveChallenge(verdict, html) &&
                     !tab.closing &&
                     siteHolds.covering(siteHoldScope(tab), tab.threadId, site).length === 0
@@ -2141,17 +2123,29 @@ const make = Effect.gen(function* () {
                     const outcome = await siteHolds.waitForChallengeSettle(tab.tabId, site);
                     if (outcome !== "hold") return;
                   }
-                  return raiseSiteHold(tab, verdict, response.url(), classified.at);
+                  return raiseSiteHold(
+                    tab,
+                    verdict,
+                    response.url(),
+                    classified.at,
+                    answer.status,
+                    isDocument ? "document" : response.request().resourceType(),
+                  );
                 })
                 .catch(constVoid)
                 .finally(classified.done),
             ]).then(constVoid);
-          } else if (document.status >= 200 && document.status < 300 && document.status !== 204) {
+          } else if (
+            isDocument &&
+            answer.status >= 200 &&
+            answer.status < 300 &&
+            answer.status !== 204
+          ) {
             const site = siteOf(response.url());
             if (site !== undefined) {
               tab.cleanDocument = {
                 site,
-                status: document.status,
+                status: answer.status,
                 generation: challengeGeneration,
                 navigated: false,
                 committed: false,
@@ -3981,7 +3975,9 @@ const make = Effect.gen(function* () {
     tab: ServerTab,
     verdict: NonNullable<ReturnType<typeof classifyAntiBotPage>>,
     url: string,
-    receivedAt?: number,
+    receivedAt: number,
+    status: number,
+    resourceType: string,
   ) => {
     const site = siteOf(url);
     if (site === undefined || tab.closing) return;
@@ -3990,11 +3986,7 @@ const make = Effect.gen(function* () {
     const metAt = Date.now();
     for (const covering of siteHolds.covering(siteHoldScope(tab), tab.threadId, site))
       covering.metAt = Math.max(covering.metAt, metAt);
-    if (
-      receivedAt !== undefined &&
-      siteHolds.dismissed(siteHoldScope(tab), tab.threadId, site, receivedAt)
-    )
-      return;
+    if (siteHolds.dismissed(siteHoldScope(tab), tab.threadId, site, receivedAt)) return;
     const hold: HeldSite = {
       site,
       ...verdict,
@@ -4005,7 +3997,16 @@ const make = Effect.gen(function* () {
       metAt,
     };
     if (!siteHolds.create(siteHoldScope(tab), hold)) return;
-    runFork(Effect.logInfo("Site hold raised", { site, vendor: hold.vendor, kind: hold.kind }));
+    runFork(
+      Effect.logInfo("Site hold raised", {
+        site,
+        vendor: hold.vendor,
+        kind: hold.kind,
+        url: new URL(url).origin,
+        status,
+        resourceType,
+      }),
+    );
     // Page watches run caller code on the page, so they stop with the agent.
     for (const covered of tabs.values())
       if (covered === tab || siteHoldOf(covered) === hold) stopTabWatches(covered, "revoked");
