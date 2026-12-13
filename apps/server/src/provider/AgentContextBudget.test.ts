@@ -1,4 +1,9 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { HostResources } from "../resourceTelemetry/HostResources.ts";
+import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
+import * as IssueLinks from "../issueLinks/IssueLinks.ts";
+import * as SpectrumLaunchService from "../spectrum/LaunchService.ts";
+import * as Database from "../persistence/Sqlite.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts";
@@ -18,7 +23,6 @@ import { DeviceService } from "../device/DeviceService.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { GitManager } from "../git/GitManager.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
-import { HostResources } from "../resourceTelemetry/HostResources.ts";
 import { McpSignIn } from "../mcpApps/McpSignIn.ts";
 import { TaskFolders } from "../workspace/TaskFolders.ts";
 import { WorkspaceFolders } from "../workspace/WorkspaceFolders.ts";
@@ -68,6 +72,10 @@ import budget from "./agentContextBudget.json" with { type: "json" };
 const toolHandlerServices = Layer.mergeAll(
   Layer.mock(AnalyticsService)({}),
   Layer.mock(AssetSigner)({}),
+  Layer.mock(BareLaunch.BareLaunch)({}),
+  Layer.mock(IssueLinks.IssueLinks)({}),
+  Layer.mock(SpectrumLaunchService.SpectrumLaunchService)({}),
+  Database.layerMemory,
   Layer.mock(DeviceService)({}),
   Layer.mock(DocumentText)({}),
   Layer.mock(EnvironmentThemeService)({}),
@@ -79,6 +87,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(WorkspaceFolders)({}),
   Layer.mock(IssueService)({}),
   Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "" }),
+  Layer.mock(HostResources)({}),
   Layer.mock(McpProviderSessions)({}),
   ThreadViewers.layer,
   Layer.mock(OrchestratorV2)({}),
