@@ -77,6 +77,25 @@ export function recordPromachosPlace(
 }
 
 /**
+ * Records `next` only when the open thread changes. Switching views under the same thread
+ * does not store it, so a loading misread cannot become Code's place on the way to Code.
+ */
+export function syncPromachosOpenPlace(
+  places: PromachosViewPlaces,
+  open: { readonly view: PromachosView; readonly path: string } | null,
+  next: { readonly view: PromachosView; readonly path: string } | null,
+  promachosMode: boolean,
+): {
+  readonly places: PromachosViewPlaces;
+  readonly open: { readonly view: PromachosView; readonly path: string } | null;
+} {
+  if (next !== null && (open === null || open.view !== next.view || open.path !== next.path)) {
+    return { places: recordPromachosPlace(places, next, promachosMode), open: next };
+  }
+  return { places, open: next };
+}
+
+/**
  * The page to show after switching to `to`. `openThreadView` is the view the open thread or
  * draft belongs to, null when the page is not a thread.
  */

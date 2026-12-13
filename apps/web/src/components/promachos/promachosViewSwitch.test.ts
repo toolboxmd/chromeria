@@ -5,6 +5,7 @@ import {
   NO_PROMACHOS_VIEW_PLACES,
   promachosViewPath,
   recordPromachosPlace,
+  syncPromachosOpenPlace,
 } from "./promachosViewSwitch";
 
 const chat = (path: string) => ({ view: "promachos" as const, path });
@@ -85,6 +86,38 @@ describe("Promachos view places", () => {
         openThreadView: "promachos",
       }),
     ).toBe("/env/code-1");
+
+    // Switching to Code while that conversation is still open must not adopt it.
+    const stayed = syncPromachosOpenPlace(
+      remembered,
+      code("/env/chat-1"),
+      code("/env/chat-1"),
+      false,
+    );
+    expect(stayed.places.code).toBe("/env/code-1");
+    expect(stayed.open).toEqual(code("/env/chat-1"));
+    const left = syncPromachosOpenPlace(stayed.places, stayed.open, null, false);
+    expect(left.places.code).toBe("/env/code-1");
+    expect(
+      promachosViewPath({
+        to: "code",
+        places: left.places,
+        path: "/",
+        openThreadView: null,
+      }),
+    ).toBe("/env/code-1");
+
+    // The same path, once classified as Promachos while that view is active, is Promachos's place.
+    const settled = syncPromachosOpenPlace(
+      remembered,
+      code("/env/chat-1"),
+      chat("/env/chat-1"),
+      true,
+    );
+    expect(settled.places).toMatchObject({ code: "/env/code-1", promachos: "/env/chat-1" });
+    // A different thread opened in Code is that view's place.
+    const opened = syncPromachosOpenPlace(remembered, null, code("/env/code-2"), false);
+    expect(opened.places.code).toBe("/env/code-2");
   });
 
   it("opens the landing page in Code, and stays put in Promachos, when nothing is remembered", () => {
