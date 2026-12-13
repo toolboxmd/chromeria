@@ -39,6 +39,8 @@ const identityFor = (key: string, attempt = "1"): ProviderEventRouteIdentity => 
   runId: RunId.make(`run:${key}`),
   attemptId: RunAttemptId.make(`attempt:${key}:${attempt}`),
   providerThreadId: ProviderThreadId.make(`provider-thread:${key}`),
+  // Fork: routing also owns the run's root node, the parent of its subagent rows.
+  rootNodeId: NodeId.make(`node:thread:${key}`),
 });
 
 /** Whether `identity`'s run accepts `event`, and the routing state after it. */
