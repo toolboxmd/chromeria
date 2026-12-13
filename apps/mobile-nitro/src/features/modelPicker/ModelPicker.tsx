@@ -75,6 +75,7 @@ import {
   type ModelOption,
   optionDescriptors,
   withOption,
+  withWorkspaceCatalogConfig,
 } from "./modelOptions.ts";
 import { ProviderIcon } from "./ProviderIcon.tsx";
 
@@ -143,6 +144,8 @@ export function useThreadPicks(ref: ThreadRef | null) {
       ? environmentProjects.projectAtom({ environmentId: ref.environmentId, projectId })
       : NO_PROJECT,
   );
+  const workspaceRoot = shell?.worktreePath ?? project?.workspaceRoot ?? null;
+  const effectiveConfig = withWorkspaceCatalogConfig(config, workspaceRoot);
   const selection: ModelSelection | null =
     settings.modelSelection ??
     (shell
@@ -151,10 +154,10 @@ export function useThreadPicks(ref: ThreadRef | null) {
         )
       : null) ??
     (draftProjectId ? defaultNewThreadModel(config, project) : null);
-  const options = buildModelOptions(config, selection, projectId);
-  const current = findModelOption(config, options, selection);
+  const options = buildModelOptions(effectiveConfig, selection, projectId);
+  const current = findModelOption(effectiveConfig, options, selection);
   return {
-    config,
+    config: effectiveConfig,
     projectId,
     options,
     selection,
@@ -653,8 +656,20 @@ function ModelPickerContent() {
   const threadTarget = isDraftTarget(target) ? null : target;
   const draftTarget = isDraftTarget(target) ? target : null;
   const threadPicks = useThreadPicks(threadTarget);
-  const draftConfig = useAtomValue(
+  const draftTargetProject = useAtomValue(
+    draftTarget && draftTarget.projectId
+      ? environmentProjects.projectAtom({
+          environmentId: draftTarget.environmentId,
+          projectId: draftTarget.projectId,
+        })
+      : NO_PROJECT,
+  );
+  const rawDraftConfig = useAtomValue(
     serverEnvironment.configValueAtom(draftTarget?.environmentId ?? null),
+  );
+  const draftConfig = withWorkspaceCatalogConfig(
+    rawDraftConfig,
+    draftTargetProject?.workspaceRoot ?? null,
   );
   const draftOptions = draftTarget
     ? buildModelOptions(draftConfig, draftTarget.selection, draftTarget.projectId)

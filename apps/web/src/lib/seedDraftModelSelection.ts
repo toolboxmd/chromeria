@@ -30,6 +30,7 @@ export function seedDraftModelSelection(draftId: DraftId, projectRef: ScopedProj
     providers,
     ...(settings ? { settings } : {}),
     projectId: projectRef.projectId,
+    workspaceRoot: project?.workspaceRoot ?? null,
     now: Date.now(),
   });
   const selection = resolution.fallback ? resolution.selection : defaultSelection;
