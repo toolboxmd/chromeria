@@ -119,6 +119,23 @@ const directFullAccessPeer = (caller: Pick<Caller, "scope"> & { readonly caller:
   );
 };
 
+/**
+ * A bare full-access link may deliver text into a local thread.
+ * No local thread and no authority envelope. Other thread writes stay fenced.
+ * A foreign link origin still fails.
+ */
+export const allowsDirectInboundSend = (
+  toolName: string | undefined,
+  caller: Pick<Caller, "scope"> & { readonly caller: unknown },
+  target: Pick<OrchestrationV2ThreadShell, "linkOrigin">,
+) => {
+  if (toolName !== "t3_thread_send") return false;
+  if (caller.scope.thread !== undefined || caller.scope.authority !== undefined) return false;
+  if (!directFullAccessPeer(caller)) return false;
+  const origin = target.linkOrigin;
+  return origin === undefined || origin.sessionId === caller.scope.client?.sessionId;
+};
+
 /** Preserve legacy direct access and explicitly granted descendant environment operations. */
 export const assertNotLinked = (
   caller: Pick<Caller, "scope" | "caller" | "limits">,

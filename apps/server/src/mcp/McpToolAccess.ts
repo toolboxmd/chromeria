@@ -30,6 +30,7 @@ import {
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as ToolFailures from "./ToolFailures.ts";
 import {
+  allowsDirectInboundSend,
   assertFullAccessNamingLink,
   assertNotLinked,
   assertSameLink,
@@ -344,6 +345,7 @@ export const writesThreads = <P, A, E, R>(
   declare((params: P) =>
     Effect.gen(function* () {
       const caller = yield* writingCaller;
+      const tool = yield* McpRouting.CurrentTool;
       for (const threadId of McpRouting.isRemote(params, caller.scope)
         ? []
         : threads(params, caller.scope)) {
@@ -353,7 +355,9 @@ export const writesThreads = <P, A, E, R>(
           .pipe(Effect.mapError(unavailable));
         if (target !== null && target.deletedAt === null) {
           yield* assertTargetWithinLimits(caller.limits, target, caller.scope.client);
-          yield* assertSameLink(caller, target);
+          if (!allowsDirectInboundSend(tool?.name, caller, target)) {
+            yield* assertSameLink(caller, target);
+          }
         }
       }
       // Modes can rise after this check; the orchestrator rechecks under lock and records refusal before handlers wrap errors.
