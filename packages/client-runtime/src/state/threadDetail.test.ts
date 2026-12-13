@@ -6,7 +6,11 @@ import {
   EventId,
   MessageId,
   NodeId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   RunId,
+  RuntimeRequestId,
+  ThreadId,
   TurnItemId,
   type OrchestrationV2Checkpoint,
   type OrchestrationV2ConversationMessage,
@@ -656,4 +660,82 @@ describe("deriveWorkspaceMutationId", () => {
       deriveWorkspaceMutationId(running, null),
     );
   });
+});
+
+it("pendingRemoteTasksAtomFamily orders reachable remote requests before stale siblings", () => {
+  const registry = AtomRegistry.make();
+  const envId = EnvironmentId.make("env-1");
+  const makeRemoteSubagent = (id: string, availability: "current" | "stale") => ({
+    id: NodeId.make(id),
+    threadId: v2ThreadId,
+    runId: RunId.make("run-1"),
+    parentNodeId: NodeId.make("node-parent"),
+    origin: "app_owned" as const,
+    createdBy: "agent" as const,
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    providerThreadId: null,
+    childThreadId: null,
+    nativeTaskRef: null,
+    prompt: "Run task",
+    title: id,
+    model: null,
+    completionWake: "always" as const,
+    status: "running" as const,
+    result: null,
+    startedAt: v2Now,
+    completedAt: null,
+    updatedAt: v2Now,
+    remoteChild: {
+      environmentId: EnvironmentId.make("env-remote"),
+      threadId: ThreadId.make(`remote-${id}`),
+      label: "Build machine",
+      availability,
+      snapshot: {
+        sequence: 1,
+        observedAt: "2026-06-20T00:00:00.000Z",
+        title: id,
+        workState: "working" as const,
+        pendingChildren: 0,
+        queuedRuns: 0,
+        recoveryWaiting: false,
+        incomplete: false,
+        executionSettled: false,
+        pendingQuestions: 0,
+        requestCount: 1,
+        requests: [
+          {
+            environmentId: EnvironmentId.make("env-remote"),
+            threadId: ThreadId.make(`remote-${id}`),
+            requestId: RuntimeRequestId.make(`req-${id}`),
+            revision: 1,
+            kind: "command",
+            responseType: "live" as const,
+          },
+        ],
+      },
+    },
+  });
+  const projection: OrchestrationV2ThreadProjection = {
+    ...v2Projection,
+    subagents: [
+      makeRemoteSubagent("stale-first", "stale"),
+      makeRemoteSubagent("reachable-second", "current"),
+    ],
+  };
+  const stateAtom = Atom.make(
+    AsyncResult.success({
+      ...EMPTY_ENVIRONMENT_THREAD_STATE,
+      data: Option.some(projection),
+    }),
+  );
+  const detailAtoms = createEnvironmentThreadDetailAtoms(() => stateAtom);
+  const pending = registry.get(
+    detailAtoms.pendingRemoteTasksAtom({ environmentId: envId, threadId: v2ThreadId }),
+  );
+  expect(pending.map((task) => task.id)).toEqual([
+    NodeId.make("reachable-second"),
+    NodeId.make("stale-first"),
+  ]);
+  registry.dispose();
 });

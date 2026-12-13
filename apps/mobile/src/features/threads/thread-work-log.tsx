@@ -1,5 +1,8 @@
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { Button } from "../../components/ui/Button";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
+import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { ProposedPlanCard } from "./ProposedPlanCard";
 import {
   WorkLogLabel,
@@ -104,7 +107,11 @@ import {
   type ToolGroupSummaryKind,
   workEntryViewedImagePath,
 } from "@t3tools/client-runtime/work-log/presentation";
-import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
+import {
+  notificationChildThreadId,
+  notificationSubagentId,
+} from "@t3tools/client-runtime/state/thread-execution";
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import type { MarkdownImageRenderer } from "../../native/SelectableMarkdownText";
 import type { FilePreviewSource } from "../../components/ui/FilePreviewModal";
 import { FilePreviewGallery } from "../../components/ui/FilePreviewGallery";
@@ -1041,6 +1048,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     (typeof lookedUpTitle === "string" ? lookedUpTitle.trim() : "") ||
     readTarget?.title;
 
+  const openLinkedRead = useOpenLinkedThreadRead();
   const canSignInToMcp = useAtomValue(
     threadEnvironment.mcpSignInStart.permissionAtom(props.environmentId),
   );
@@ -1072,6 +1080,23 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     expanded && row.fetchesDetail && !streamsOutput
       ? { environmentId: props.environmentId, row: row.projectedItem }
       : null,
+  );
+  const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
+  // A remote delegated task's notification names only the task, so resolve
+  // its work through the parent's live record, including negotiated source viewing.
+  const notifiedTaskId =
+    row.projectedItem.item.type === "notification"
+      ? notificationSubagentId(row.projectedItem.item.source)
+      : undefined;
+  const [viewRemote, setViewRemote] = useState(false);
+  const notifiedAgent = useAtomValue(
+    environmentThreadDetails.threadAtom(
+      scopeThreadRef(props.environmentId, row.projectedItem.item.threadId),
+    ),
+    (thread) => {
+      if (notifiedTaskId === undefined) return null;
+      return thread?.projection.subagents.find((agent) => agent.id === notifiedTaskId) ?? null;
+    },
   );
   const failureItem = row.projectedItem.item;
   if (failureItem.type === "error" && failureItem.status === "failed") {
@@ -1188,8 +1213,18 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
       : null;
   // Signed in or turned off, the notice is an ordinary row again.
   const opensMcpSignIn = mcpSignInTarget !== null && !mcpSignedIn && !mcpTurnedOff;
+  const notifiedTarget = resolveSubagentOpen(
+    notifiedAgent !== null
+      ? subagentChildTarget(notifiedAgent)
+      : notifiedSubagentThreadId === undefined
+        ? null
+        : { threadId: notifiedSubagentThreadId, environmentId: null },
+    notifiedAgent?.remoteChild,
+    props.environmentId,
+    (id) => connectedEnvironmentIds.includes(id),
+  );
   // A sign-in notice opens its sheet instead; a nested button would be out of VoiceOver's reach.
-  const canExpand = row.canExpand && notifiedSubagentThreadId === undefined && !opensMcpSignIn;
+  const canExpand = row.canExpand && notifiedTarget === null && !opensMcpSignIn;
   const reasoning = row.projectedItem.item.type === "reasoning" ? row.projectedItem.item : null;
   const fetchedItem = fetchedDetail.data?.item ?? null;
   const fetchedReasoning = fetchedItem?.type === "reasoning" ? fetchedItem : null;
@@ -1310,11 +1345,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
           ) : null
         }
         accessibilityRole={
-          notifiedSubagentThreadId !== undefined
-            ? "link"
-            : canExpand || opensMcpSignIn
-              ? "button"
-              : undefined
+          notifiedTarget !== null ? "link" : canExpand || opensMcpSignIn ? "button" : undefined
         }
         accessibilityLabel={
           failed
@@ -1326,7 +1357,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
                 : accessiblePreview
         }
         accessibilityHint={
-          notifiedSubagentThreadId !== undefined
+          notifiedTarget !== null
             ? gt`Opens this agent's thread. Long press to copy.`
             : opensMcpSignIn
               ? gt`Opens the sign-in. Long press to copy.`
@@ -1338,11 +1369,23 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
         }
         accessibilityState={canExpand ? { expanded } : undefined}
         onPress={() => {
-          if (notifiedSubagentThreadId !== undefined) {
+          if (notifiedTarget?.kind === "source") {
+            setViewRemote(true);
+            return;
+          }
+          if (notifiedTarget?.kind === "direct") {
             openLinkedThread({
-              environmentId: String(props.environmentId),
-              threadId: String(notifiedSubagentThreadId),
+              environmentId: notifiedTarget.target.environmentId ?? props.environmentId,
+              threadId: notifiedTarget.target.threadId,
             });
+            return;
+          }
+          if (notifiedTarget?.kind === "linked") {
+            openLinkedRead(
+              notifiedTarget.target,
+              notifiedTarget.target,
+              notifiedAgent?.title ?? null,
+            );
             return;
           }
           if (opensMcpSignIn) {
@@ -1629,6 +1672,13 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
             </>
           ) : null}
         </Animated.View>
+      ) : null}
+      {viewRemote && notifiedAgent !== null ? (
+        <RemoteTaskViewer
+          environmentId={props.environmentId}
+          task={notifiedAgent}
+          onClose={() => setViewRemote(false)}
+        />
       ) : null}
     </Animated.View>
   );

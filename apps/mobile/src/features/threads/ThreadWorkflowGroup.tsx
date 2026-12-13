@@ -1,3 +1,4 @@
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
@@ -60,7 +61,13 @@ export function ThreadWorkflowGroup(props: {
   const rail = workflowRail(group, m);
   const open = rail.find((item) => item.key === selected);
   const label = group.workflow.workflowName ?? group.workflow.title;
-  const { statusLabel, tone } = resolveSubagentRowPresentation(props.subagent, false, m);
+  const childTarget = subagentChildTarget(props.subagent);
+  const child = useThreadShell(
+    childTarget === null
+      ? null
+      : scopeThreadRef(childTarget.environmentId ?? props.environmentId, childTarget.threadId),
+  )?.source;
+  const { statusLabel, tone } = resolveSubagentRowPresentation(props.subagent, false, child, m);
   const stop = useSubagentStop({ environmentId: props.environmentId, subagent: props.subagent });
 
   return (
@@ -209,6 +216,7 @@ function WorkflowMemberRow(props: {
       childThreadId: threadId,
     },
     false,
+    shell?.source,
     m,
   );
   const { detail, error } = workflowMemberDetail(member);
