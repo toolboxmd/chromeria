@@ -89,8 +89,8 @@ export function useRecordPromachosViewPlace(): void {
   const { refs } = usePromachosHome();
   const router = useRouter();
   const open = thread ?? draft;
-  // Unknown until the thread's own environment has sent its settings: a home thread would read
-  // as Code's. Other machines do not matter; a later correction moves the place to its view.
+  // Membership can still read a home thread as Code. Only the active view's place is written,
+  // so that misread is not stored. See `recordPromachosPlace`.
   const configs = useServerConfigs();
   const [promachosMode] = usePromachosMode();
   const view: PromachosView | null =
