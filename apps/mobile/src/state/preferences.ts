@@ -1,3 +1,4 @@
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
 import { createRuntimeCommand } from "@t3tools/client-runtime/state/runtime";
 import * as Effect from "effect/Effect";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
@@ -148,3 +149,9 @@ export async function loadResizeImageAttachments(): Promise<boolean> {
     .catch(() => undefined);
   return resizeImageAttachmentsFromPreferences(loaded);
 }
+
+export const mobileThreadSortOrderAtom = Atom.make(
+  (get) =>
+    AsyncResult.getOrElse(get(mobilePreferencesAtom), () => null)?.threadSortOrder ??
+    DEFAULT_CLIENT_SETTINGS.sidebarThreadSortOrder,
+);
