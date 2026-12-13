@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
+import { initialWorkspaceTabsState, type WorkspaceTab } from "./workspace-tabs-state";
 import {
+  rememberWorkspaceTabSelection,
   workspaceSelectionsIn,
   workspaceTabNavigationState,
   workspaceTabPage,
@@ -35,6 +37,24 @@ describe("workspace tab selections", () => {
     );
     expect(afterSettings.settings).toBe("SettingsAppearance");
     expect(workspaceSelectionsIn([home, thread], afterSettings)).toBe(afterSettings);
+  });
+
+  it("remembers a chat opened after Promachos was hidden", () => {
+    const noted: WorkspaceTab[] = [];
+    const next = rememberWorkspaceTabSelection(
+      initialWorkspaceTabsState("promachos"),
+      { hiddenNavigationTabs: ["promachos"] },
+      (tab) => noted.push(tab),
+    );
+    expect(next.selectedTab).toBe("threads");
+    expect(noted).toEqual(["threads"]);
+    const chats = workspaceSelectionsIn([home, thread], {});
+    const opened = workspaceSelectionsIn(
+      [home, { key: "b", name: "Thread", params: { environmentId: "env", threadId: "chat-b" } }],
+      chats,
+      { tab: noted[0] },
+    );
+    expect(opened.threads).toMatchObject({ threadId: "chat-b" });
   });
 
   it("keeps a Promachos conversation out of the Chats page", () => {
