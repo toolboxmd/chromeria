@@ -119,6 +119,7 @@ import { fileAttachmentTooLargeMessage } from "@t3tools/client-runtime/state/att
 import { observeResize } from "~/lib/observeResize";
 import { useOwnerWindow } from "~/lib/ownerWindow";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { SiteHoldBanner } from "./SiteHoldBanner";
 
 type SavedCaptureArtifact = Pick<
   DesktopPreviewScreenshotArtifact | SavedBrowserRecording,
@@ -1078,6 +1079,12 @@ export function PreviewView({
         }
       />
 
+      {snapshot?.siteHold ? (
+        <SiteHoldBanner
+          hold={snapshot.siteHold}
+          onDone={() => void adjustServerTab({ clear: "siteHold" })}
+        />
+      ) : null}
       <div ref={serverBodyRef} className="relative min-h-0 flex-1 overflow-hidden">
         {runtimeTabId && snapshot && isServerTab ? (
           <>
