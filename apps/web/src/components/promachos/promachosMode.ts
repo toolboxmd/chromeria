@@ -23,7 +23,7 @@ import { useComposerDraftStore } from "../../composerDraftStore";
 import {
   NO_PROMACHOS_VIEW_PLACES,
   promachosViewPath,
-  recordPromachosPlace,
+  syncPromachosOpenPlace,
   threadRouteTargetHref,
   threadRouteTargetKey,
   type PromachosView,
@@ -89,8 +89,8 @@ export function useRecordPromachosViewPlace(): void {
   const { refs } = usePromachosHome();
   const router = useRouter();
   const open = thread ?? draft;
-  // Membership can still read a home thread as Code. Only the active view's place is written,
-  // so that misread is not stored. See `recordPromachosPlace`.
+  // Membership can still read a home thread as Code. A place is written only for the active view,
+  // and only when the open thread changes, so switching views under it does not store the misread.
   const configs = useServerConfigs();
   const [promachosMode] = usePromachosMode();
   const view: PromachosView | null =
@@ -102,9 +102,14 @@ export function useRecordPromachosViewPlace(): void {
   const path = target === null ? null : threadRouteTargetHref(router, target);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records the open thread in module state; links, history and the palette open threads, so no single handler can
   useEffect(() => {
-    openThread = view === null || path === null ? null : { view, path };
-    if (openThread !== null)
-      viewPlaces = recordPromachosPlace(viewPlaces, openThread, promachosMode);
+    const synced = syncPromachosOpenPlace(
+      viewPlaces,
+      openThread,
+      view === null || path === null ? null : { view, path },
+      promachosMode,
+    );
+    viewPlaces = synced.places;
+    openThread = synced.open;
   }, [view, path, promachosMode]);
 }
 
