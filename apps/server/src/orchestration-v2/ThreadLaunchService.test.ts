@@ -51,6 +51,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import * as BareLaunch from "./BareLaunch.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 
@@ -170,6 +171,7 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
       update: () => Effect.die("unused"),
       finishClone: () => Effect.die("unused"),
       delete: () => Effect.die("unused"),
+      restore: () => Effect.die("unused"),
       listPage: () => Effect.die("unused"),
       getById: (id) => Effect.succeed(id === projectId ? Option.some(project) : Option.none()),
       getByWorkspaceRoot: () => Effect.succeedSome(project),
@@ -211,6 +213,7 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     }),
   );
   const layerLaunch = ThreadLaunch.layer.pipe(
+    Layer.provide(BareLaunch.layer),
     Layer.provide(
       Layer.mergeAll(
         layerOrchestrator,
@@ -314,7 +317,7 @@ const preparationSettled = (threadId: ThreadId) =>
     ) {
       return initial;
     }
-    yield* threads.streamStoredEventsFrom({ threadId }).pipe(
+    yield* threads.streamStoredEventsFrom({ threadId, afterSequence: 0 }).pipe(
       Stream.filter((stored) => {
         if (stored.event.type !== "run.updated") return false;
         const status = stored.event.payload.status;

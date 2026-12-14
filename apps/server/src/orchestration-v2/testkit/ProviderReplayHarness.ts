@@ -10,6 +10,7 @@ import type {
   ResponseStreamingMode,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -32,29 +33,26 @@ import * as ProjectSetupScriptRunner from "../../project/ProjectSetupScriptRunne
 import * as WorktreeSetupTracker from "../../project/WorktreeSetupTracker.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
+import * as PrismStreamClock from "../../prism/streamClock.ts";
+import * as ContextmdServing from "../../contextmd/ContextmdServing.ts";
 import * as TextGeneration from "../../textGeneration/TextGeneration.ts";
 import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import { ThreadWorktreeRestore } from "../../workspace/restoreMissingWorktree.ts";
 import * as EffectOutbox from "../EffectOutbox.ts";
 import * as EffectWorker from "../EffectWorker.ts";
-import type * as EventSink from "../EventSink.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
-import type * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
+import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "../ProviderRuntimeRecoveryService.ts";
-import type * as ProviderSessionManager from "../ProviderSessionManager.ts";
 import * as ProviderTurnStartServiceTestkit from "../ProviderTurnStartService.testkit.ts";
 import * as RuntimeLayer from "../runtimeLayer.ts";
 import * as RuntimePolicy from "../RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import * as CommandOutputRecorder from "./CommandOutputRecorder.ts";
-import {
-  runOrchestratorV2Scenario,
-  type OrchestratorV2ScenarioStepError,
-  type OrchestratorV2Scenario,
-  type OrchestratorV2ScenarioResult,
-} from "./OrchestratorScenario.ts";
+import { runOrchestratorV2Scenario, type OrchestratorV2Scenario } from "./OrchestratorScenario.ts";
 import {
   makeProviderReplayGate,
   type ProviderReplayGate,
@@ -218,6 +216,16 @@ export interface ProviderReplayLayerOptions {
    * orchestrator offers. It is a reference, so the layer's type cannot name it.
    */
   readonly continuationRequests?: Layer.Layer<never>;
+  /** Fork: enables every instance in the replay registry, as the pre-absorption harness did. */
+  readonly enableRegistryInstances?: boolean;
+  /** Fork: `false` leaves continuation wakes to the test, as before the worker joined the core. */
+  readonly runContinuationWorker?: boolean;
+  /** Fork: tests that exercise the last-attempt failure path without retry backoff. */
+  readonly effectWorkerOptions?: Pick<EffectWorker.OrchestrationEffectWorkerOptions, "maxAttempts">;
+  /** Fork: replaces the installation gate, such as to hold a provider install open. */
+  readonly installationGateLayer?:
+    | Layer.Layer<ProviderInstallationGate.ProviderInstallationGate>
+    | undefined;
 }
 
 export function runOrchestratorV2ProviderReplayScenario<
@@ -227,16 +235,7 @@ export function runOrchestratorV2ProviderReplayScenario<
   scenario: OrchestratorV2ProviderReplayScenario<Transcript>,
   harness: OrchestratorV2ProviderReplayHarness<Transcript, Error>,
   options: ProviderReplayLayerOptions = {},
-): Effect.Effect<
-  OrchestratorV2ScenarioResult,
-  | Orchestrator.OrchestratorV2Error
-  | OrchestratorV2ScenarioStepError
-  | Error
-  | MigrationError
-  | PlatformError.PlatformError
-  | SqlError,
-  never
-> {
+) {
   const replayGate = makeProviderReplayGate(
     scenario.steps?.flatMap((step) =>
       step.type === "release_replay_gate" || step.type === "release_replay_gate_after_waiting"
@@ -260,14 +259,7 @@ export function layerProviderReplay<Transcript extends ProviderReplayTranscript,
   scenario: OrchestratorV2ProviderReplayScenario<Transcript>,
   harness: OrchestratorV2ProviderReplayHarness<Transcript, Error>,
   options: ProviderReplayLayerOptions & { readonly replayGate?: ProviderReplayGate } = {},
-): Layer.Layer<
-  | Orchestrator.OrchestratorV2
-  | EffectWorker.OrchestrationEffectWorkerV2
-  | EventSink.EventSinkV2
-  | CommandOutputRecorder.CommandOutputRecorder
-  | ProviderSessionManager.ProviderSessionManagerV2,
-  Error | MigrationError | PlatformError.PlatformError | SqlError
-> {
+) {
   const layerRegistry = harness.makeProviderAdapterRegistryLayer(
     scenario.transcript,
     options.replayGate === undefined ? {} : { replayGate: options.replayGate },
@@ -306,25 +298,27 @@ export function layerWithRegistry<Error>(
       };
     }),
   );
-  const layerServerSettings = Layer.unwrap(
-    Effect.map(ManagedPolicy.fromDocument("/test/policy.json", options.managedPolicy), (policy) =>
-      ServerSettings.layerTest(
-        {
-          // Replays were recorded without prompt suggestions, which ask the provider for more.
-          promptSuggestionsEnabled: false,
-          responseStreamingMode: options.responseStreamingMode ?? "turn",
-          ...(options.continueThreadsAfterServerUpdate === undefined
-            ? {}
-            : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),
-          ...(options.threadGroupsEnabled === undefined
-            ? {}
-            : { threadGroupsEnabled: options.threadGroupsEnabled }),
-          ...options.settings,
-        },
-        policy.summary,
+  const layerServerSettingsWith = (registryInstances: ProviderReplayLayerOptions["settings"]) =>
+    Layer.unwrap(
+      Effect.map(ManagedPolicy.fromDocument("/test/policy.json", options.managedPolicy), (policy) =>
+        ServerSettings.layerTest(
+          {
+            ...registryInstances,
+            // Replays were recorded without prompt suggestions, which ask the provider for more.
+            promptSuggestionsEnabled: false,
+            responseStreamingMode: options.responseStreamingMode ?? "turn",
+            ...(options.continueThreadsAfterServerUpdate === undefined
+              ? {}
+              : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),
+            ...(options.threadGroupsEnabled === undefined
+              ? {}
+              : { threadGroupsEnabled: options.threadGroupsEnabled }),
+            ...options.settings,
+          },
+          policy.summary,
+        ),
       ),
-    ),
-  ).pipe(Layer.orDie);
+    ).pipe(Layer.orDie);
   const wrapProjectionStore = options.wrapProjectionStore;
   // Projection writes go through the event sink's own store; the graph reads through this one.
   const layerProjectionStore =
@@ -342,12 +336,31 @@ export function layerWithRegistry<Error>(
       set: () => Effect.void,
     })),
   ).pipe(Layer.provide(McpProviderSessions.layer));
+  // Fork: with the worker off, as before the absorption, the test's own queue (if any) is used.
   const layerContinuationRequests =
-    options.continuationRequests ?? ProviderContinuationRequests.layer;
+    options.continuationRequests ??
+    (options.runContinuationWorker === false ? Layer.empty : ProviderContinuationRequests.layer);
+  const layerRegistryProvided = registryLayer.pipe(
+    Layer.provide(Layer.merge(layerContinuationRequests, layerMcpProviderSessions)),
+  );
+  // Fork: the pre-absorption harness enabled every replay instance; fork tests opt back in.
+  const layerServerSettings =
+    options.enableRegistryInstances === true
+      ? Layer.unwrap(
+          Effect.gen(function* () {
+            const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+            const instances = yield* Effect.forEach(yield* registry.list(), (instanceId) =>
+              Effect.map(
+                registry.get(instanceId),
+                (adapter) => [instanceId, { driver: adapter.driver, enabled: true }] as const,
+              ),
+            );
+            return layerServerSettingsWith({ providerInstances: Object.fromEntries(instances) });
+          }),
+        ).pipe(Layer.provide(layerRegistryProvided), Layer.orDie)
+      : layerServerSettingsWith(undefined);
   const layerLeaves = Layer.mergeAll(
-    registryLayer.pipe(
-      Layer.provide(Layer.merge(layerContinuationRequests, layerMcpProviderSessions)),
-    ),
+    layerRegistryProvided,
     layerContinuationRequests,
     RuntimePolicy.layerEnforcingCeiling.pipe(
       Layer.provide(
@@ -363,6 +376,25 @@ export function layerWithRegistry<Error>(
       Layer.provide(Layer.merge(RuntimeLayer.layerEventSink, ProjectionStore.layer)),
     ),
     Layer.mock(TextGeneration.TextGeneration)(options.textGeneration ?? {}),
+    options.installationGateLayer ?? ProviderInstallationGate.layer,
+    // Fork: replays stay independent of the production stream clock; tests may provide hooks.
+    Layer.succeed(PrismStreamClock.StreamClock, {
+      beginAttempt: () => Effect.void,
+      observe: () => Effect.void,
+      endAttempt: () => Effect.void,
+      liveness: Effect.succeed([]),
+      healthySamples: Effect.succeed([]),
+    }),
+    // Fork: never the user's ContextMD serving config.
+    ContextmdServing.layer.pipe(
+      Layer.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            CONTEXTMD_SERVING_CONFIG: "/nonexistent/t3-contextmd-replay/serving.json",
+          }),
+        ),
+      ),
+    ),
     Layer.mock(ThreadWorktreeRestore)({
       restore: () => Effect.void,
       restoreLeased: () => Effect.void,
@@ -373,7 +405,9 @@ export function layerWithRegistry<Error>(
     }),
   );
   const layerReplayRuntime = Layer.mergeAll(
-    RuntimeLayer.layerCore,
+    options.runContinuationWorker === false
+      ? RuntimeLayer.layerCoreWithoutContinuationWorker
+      : RuntimeLayer.layerCore,
     RuntimeLayer.layerEventSink,
     EffectOutbox.layer,
     // The same memoized instances the orchestrator and run execution service use.
@@ -403,10 +437,23 @@ export function layerWithRegistry<Error>(
         McpSessionRegistryTestkit.layer,
         layerServerSettings,
         layerServerConfig,
+        // Fork: bare launches read the provider list; replays advertise none.
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+          refreshWorkspaceSnapshot: () => Effect.succeed([]),
+        }),
       ),
     ),
     Layer.provide(options.databaseLayer ?? SqlitePersistence.layerMemory),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provide(
+      options.effectWorkerOptions?.maxAttempts === undefined
+        ? Layer.empty
+        : Layer.succeed(
+            EffectWorker.EffectWorkerMaxAttempts,
+            options.effectWorkerOptions.maxAttempts,
+          ),
+    ),
   );
 
   if (options.runEffectWorker === false) {
