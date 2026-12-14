@@ -3230,7 +3230,8 @@ describe("CodexAdapterV2 retries, failure classification, reasoning & media", ()
         message: "Service unavailable",
         codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } },
       },
-      expectedClass: "provider_error" as const,
+      // Fork: Codex network codes stay retryable transport errors for capacity recovery.
+      expectedClass: "transport_error" as const,
     },
     {
       name: "chatgpt-sharing-prose",

@@ -614,6 +614,7 @@ const openWakeFixture = Effect.fn("openWakeFixture")(function* (
     failAbort?: boolean;
     ownedExit?: boolean;
     busy?: boolean;
+    idleOnAbort?: boolean;
   } = {},
 ) {
   const aborted: Array<string> = [];
@@ -654,6 +655,9 @@ const openWakeFixture = Effect.fn("openWakeFixture")(function* (
         ok(sessionID === "root" ? [{ id: "ses_descendant" }] : []),
       abort: async ({ sessionID }: { sessionID: string }) => {
         aborted.push(sessionID);
+        // Fork: stopping a turn holds until each aborted descendant reports idle.
+        if (opts.idleOnAbort && sessionID !== "root")
+          void ctx.nativeEvents.push(ev.status("idle", sessionID));
         if (sessionID === "root" && opts.holdAbort) {
           stats.aborting = true;
           abortStarted.resolve();
@@ -996,7 +1000,9 @@ it.layer(testLayer)("OpenCodeAdapterV2", (it) => {
       yield* thread.resume({ runtimePolicy: sup });
       assert.deepStrictEqual(
         childUpdates().at(-1)!.permission,
-        openCodeChildPermissionRules(openCodePermissionRules(sup, ["grill-me"]), [taskDeny]),
+        openCodeChildPermissionRules(openCodePermissionRules(sup, undefined, ["grill-me"]), [
+          taskDeny,
+        ]),
       );
       yield* thread.resume({ runtimePolicy: full });
       assert.equal(permAction(perms.get(child)!, "bash"), "allow");
@@ -1479,7 +1485,7 @@ it.layer(testLayer)("OpenCodeAdapterV2", (it) => {
       "never submits a waiting foreground prompt when wake ends by %s",
       (reason) =>
         Effect.gen(function* () {
-          const fx = yield* openWakeFixture();
+          const fx = yield* openWakeFixture({ idleOnAbort: reason === "stop" });
           const starting = yield* fx.thread.startTurn("follow up").pipe(Effect.forkScoped);
           yield* TestClock.adjust(0);
           assert.equal(fx.promptIds.length, 1);
@@ -1790,7 +1796,14 @@ it.layer(testLayer)("OpenCodeAdapterV2", (it) => {
                   ? [`root turn ${e.status}`]
                   : [],
             ),
-          ["subagent running", "subagent running", "root turn completed", `subagent ${outcome}`],
+          [
+            "subagent running",
+            // Fork: the child's first native input resolves the task's native segment boundary.
+            ...(starts ? ["subagent running"] : []),
+            "subagent running",
+            "root turn completed",
+            `subagent ${outcome}`,
+          ],
         );
       }),
   );
@@ -1837,10 +1850,18 @@ it.layer(testLayer)("OpenCodeAdapterV2", (it) => {
             e.providerTurn.providerThreadId.includes(child) &&
             e.providerTurn.ordinal === 2,
         );
+        // Fork: a running turn can be reported again as it progresses; count each turn once.
+        const seenTurns = new Set<string>();
         const turns = harness
           .eventsOf("provider_turn.updated")
           .map((e) => e.providerTurn)
-          .filter((t) => t.status === "running" && t.providerThreadId.includes(child));
+          .filter(
+            (t) =>
+              t.status === "running" &&
+              t.providerThreadId.includes(child) &&
+              !seenTurns.has(t.id) &&
+              Boolean(seenTurns.add(t.id)),
+          );
         assert.equal(new Set(turns.map((t) => t.providerThreadId)).size, 1);
         assert.deepEqual(
           turns.map((t) => t.ordinal),
