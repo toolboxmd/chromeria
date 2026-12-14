@@ -4,7 +4,6 @@ import {
   KEEP_WARM_PING_TEXT,
   keepWarmPingMessageId,
   MessageId,
-  PROMACHOS_KEEP_WARM_MAX_AWAY_MS,
   supportsKeepWarm,
   type KeepWarmMode,
   type KeepWarmStopReason,
@@ -84,7 +83,6 @@ export const enableDefaultKeepWarm = Effect.fn("KeepWarm.enableDefault")(functio
     OrchestrationV2ThreadShell,
     "id" | "providerInstanceId" | "lineage" | "delegatedFrom"
   >,
-  maxAwayMs: number = PROMACHOS_KEEP_WARM_MAX_AWAY_MS,
 ) {
   if (thread.lineage.parentThreadId !== null || isDelegatedAppThread(thread)) return;
   const settings = yield* ServerSettings.ServerSettingsService;
@@ -101,7 +99,6 @@ export const enableDefaultKeepWarm = Effect.fn("KeepWarm.enableDefault")(functio
         type: "keepWarm",
         enabledAt,
         hiddenRequestAt: null,
-        maxAwayMs,
         stopped: null,
       },
     },
