@@ -8,8 +8,6 @@ import { WightMode } from "./wight.ts";
 export const KEEP_WARM_INTERVAL_MS = 55 * 60_000;
 /** The user's figure: after this long without their message, warming costs more than it saves. */
 export const KEEP_WARM_MAX_AWAY_MS = 24 * 60 * 60_000;
-/** Default away cap when a new top-level Promachos thread on Claude warms automatically. */
-export const PROMACHOS_KEEP_WARM_MAX_AWAY_MS = 9 * 60 * 60_000;
 export const KEEP_WARM_PING_TEXT =
   "Keep-warm ping from T3 Code while the user is away. Reply with one word and use no tools.";
 const KEEP_WARM_MESSAGE_ID_PREFIX = "keep-warm:";
@@ -68,8 +66,7 @@ const epoch = (value: string | null | undefined): number | null => {
 
 /**
  * When a keep-warm thread pings next and when it stops by itself: 55 minutes after the latest
- * request (shown or hidden), and `maxAwayMs` (default 24 hours, 9 hours for default Promachos
- * activation) after the later of the user's latest message and turning keep-warm on.
+ * request (shown or hidden), and `maxAwayMs` (default 24 hours) after the later of the user's latest message and turning keep-warm on.
  */
 export function keepWarmSchedule(
   mode: KeepWarmMode,

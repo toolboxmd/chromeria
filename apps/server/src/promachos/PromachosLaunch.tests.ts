@@ -296,7 +296,7 @@ export function registerPromachosLaunchTests<E>({
     }).pipe(Effect.provide(layerPromachos.pipe(Layer.provideMerge(harness.layer))));
   });
   it.effect(
-    "Promachos launch on Claude turns keep-warm on for 9 hours once, skipping retries, children and ordinary threads",
+    "Promachos launch on Claude turns keep-warm on for 24 hours once, skipping retries, children and ordinary threads",
     () => {
       const claudeProvider: ServerProvider = {
         ...promachosProvider,
@@ -323,16 +323,18 @@ export function registerPromachosLaunchTests<E>({
         const first = yield* launches.launch(yield* promachos.prepare(input));
         expect((yield* settings.getSettings).threadIdleModes[first.threadId]).toMatchObject({
           type: "keepWarm",
-          maxAwayMs: 9 * 60 * 60_000,
           stopped: null,
         });
+        expect((yield* settings.getSettings).threadIdleModes[first.threadId]).not.toHaveProperty(
+          "maxAwayMs",
+        );
         // Turning it off clears the entry; a retried launch must not re-enable it.
         yield* settings.updateSettings({ threadIdleModes: { [first.threadId]: null } });
         const retry = yield* launches.launch(yield* promachos.prepare(input));
         expect(retry.resumed).toBe(true);
         expect((yield* settings.getSettings).threadIdleModes[first.threadId]).toBeUndefined();
 
-        // MCP t3_thread_launch with prismRole: "promachos" passes defaultKeepWarmMaxAwayMs
+        // MCP t3_thread_launch with prismRole: "promachos" passes defaultKeepWarm
         // without recording prismRole on the thread.
         const mcpInput = {
           ...launchInput({
@@ -340,15 +342,17 @@ export function registerPromachosLaunchTests<E>({
             thread: "mcp-promachos:claude-warm",
             message: "Hello",
           }),
-          defaultKeepWarmMaxAwayMs: 9 * 60 * 60_000,
+          defaultKeepWarm: true,
         };
         const mcpFirst = yield* launches.launch(mcpInput);
         expect(mcpFirst.projection.thread.prismRole).toBeUndefined();
         expect((yield* settings.getSettings).threadIdleModes[mcpFirst.threadId]).toMatchObject({
           type: "keepWarm",
-          maxAwayMs: 9 * 60 * 60_000,
           stopped: null,
         });
+        expect((yield* settings.getSettings).threadIdleModes[mcpFirst.threadId]).not.toHaveProperty(
+          "maxAwayMs",
+        );
         yield* settings.updateSettings({ threadIdleModes: { [mcpFirst.threadId]: null } });
         const mcpRetry = yield* launches.launch(mcpInput);
         expect(mcpRetry.resumed).toBe(true);
