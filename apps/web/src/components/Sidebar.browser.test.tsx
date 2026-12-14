@@ -497,7 +497,10 @@ describe("sidebar render isolation", () => {
       new Map([
         [
           activeProject.environmentId,
-          { environment: { capabilities: {} } } as unknown as EnvironmentServerConfig,
+          {
+            environment: { capabilities: {} },
+            settings: { promachosHome: null },
+          } as unknown as EnvironmentServerConfig,
         ],
       ]),
     );
@@ -600,7 +603,10 @@ describe("sidebar settle sweep", () => {
       new Map([
         [
           activeProject.environmentId,
-          { environment: { capabilities: {} } } as unknown as EnvironmentServerConfig,
+          {
+            environment: { capabilities: {} },
+            settings: { promachosHome: null },
+          } as unknown as EnvironmentServerConfig,
         ],
       ]),
     );
@@ -741,6 +747,7 @@ describe("sidebar settled pagination", () => {
           {
             scratchWorkspaceRoot: null,
             shellThreadFamilies: false,
+            settings: { promachosHome: null },
           } as unknown as EnvironmentServerConfig,
         ],
       ]),
@@ -1080,6 +1087,8 @@ describe("sidebar thread card layout", () => {
     // A server config is what lets rows show linked pull requests and issues.
     const serverConfig = {
       environment: { capabilities: {} },
+      // Fork: Promachos mode reads each environment's home.
+      settings: { promachosHome: null },
     } as unknown as EnvironmentServerConfig;
     vi.mocked(useServerConfigs).mockReturnValue(
       new Map([
@@ -1334,7 +1343,14 @@ describe("sidebar thread group collapse", () => {
     ]);
     vi.mocked(useServerConfigs).mockReturnValue(
       new Map([
-        [proj.environmentId, { environment: { environmentId: proj.environmentId } } as never],
+        [
+          proj.environmentId,
+          {
+            environment: { environmentId: proj.environmentId },
+            // Fork: the Promachos shelf reads each environment's home setting.
+            settings: { promachosHome: null },
+          } as never,
+        ],
       ]),
     );
     vi.mocked(useThreadRouteTarget).mockReturnValue(null);
