@@ -20,6 +20,11 @@ export interface ThreadSortInput {
   }>;
 }
 
+/** Fork: the sort-order timestamps fall back to `createdAt` without an `updatedAt`. */
+export type ThreadSortTimestampInput = Omit<ThreadSortInput, "updatedAt"> & {
+  readonly updatedAt?: string;
+};
+
 export function toSortableTimestamp(iso: string | undefined): number | null {
   if (!iso) return null;
   const ms = Date.parse(iso);
@@ -87,7 +92,7 @@ function getFirstSortableTimestamp(...values: Array<string | null | undefined>):
   return null;
 }
 
-function getLatestUserMessageTimestamp(thread: ThreadSortInput): number {
+function getLatestUserMessageTimestamp(thread: ThreadSortTimestampInput): number {
   // Agents also post in the user role; only what the user wrote counts. A thread
   // the user never wrote in counts from its creation; older servers omit the field.
   if (thread.latestUserAuthoredMessageAt !== undefined) {
@@ -127,7 +132,7 @@ function getLatestUserMessageTimestamp(thread: ThreadSortInput): number {
 }
 
 export function getThreadSortTimestamp(
-  thread: ThreadSortInput,
+  thread: ThreadSortTimestampInput,
   sortOrder: SidebarThreadSortOrder | Exclude<SidebarProjectSortOrder, "manual">,
 ): number {
   if (sortOrder === "created_at") {
@@ -138,12 +143,13 @@ export function getThreadSortTimestamp(
   return getLatestUserMessageTimestamp(thread);
 }
 
-function activeThreadAnchorTimestampMs(thread: {
-  readonly createdAt: string;
-  readonly unsettledAt?: string | null | undefined;
-}): number {
+// A thread reopened from Settled rises to the top under either sort order.
+function activeThreadAnchorTimestampMs(
+  thread: ThreadSortTimestampInput & { readonly unsettledAt?: string | null | undefined },
+  sortOrder: SidebarThreadSortOrder = "created_at",
+): number {
   return Math.max(
-    toSortableTimestamp(thread.createdAt) ?? 0,
+    getThreadSortTimestamp(thread, sortOrder),
     toSortableTimestamp(thread.unsettledAt ?? undefined) ?? 0,
   );
 }
@@ -395,13 +401,15 @@ const IMPLIED_KEY_MAX_MS = 26 ** IMPLIED_KEY_WIDTH - 1;
  * anchor time, newest first, in a tier ahead of every arranged key. A move then only writes
  * the moved thread, even beside threads whose server is offline.
  */
-export function activeThreadSortKey(thread: {
-  readonly createdAt: string;
-  readonly unsettledAt?: string | null | undefined;
-  readonly activeOrderKey?: string | null | undefined;
-}): string {
+export function activeThreadSortKey(
+  thread: ThreadSortTimestampInput & {
+    readonly unsettledAt?: string | null | undefined;
+    readonly activeOrderKey?: string | null | undefined;
+  },
+  sortOrder: SidebarThreadSortOrder = "created_at",
+): string {
   if (thread.activeOrderKey != null) return thread.activeOrderKey;
-  return activeOrderKeyAt(activeThreadAnchorTimestampMs(thread));
+  return activeOrderKeyAt(activeThreadAnchorTimestampMs(thread, sortOrder));
 }
 
 export function activeOrderKeyAt(timestamp: number): string {
@@ -429,12 +437,26 @@ export interface ActiveOrder<T> {
   readonly arrangedKey: (thread: T, since: number) => string | null;
   /** When a group's first thread last returned, as seen when its group formed at `formedAt`. */
   readonly originAt?: (thread: T, formedAt: number) => number;
+  /** Fork: the time a thread's place follows; its creation or return by default. */
+  readonly anchorAt?: (thread: T) => number;
 }
 
 const ACTIVE_ORDER: ActiveOrder<ActiveOrderRow> = {
   key: activeThreadSortKey,
   arrangedKey: (thread) => thread.activeOrderKey ?? null,
 };
+
+/** Fork: Active threads newest first by `sortOrder`; dragged threads keep their saved order. */
+export function activeOrderBy<T extends ActiveOrderRow & ThreadSortTimestampInput>(
+  sortOrder: SidebarThreadSortOrder,
+): ActiveOrder<T> {
+  if (sortOrder === "created_at") return ACTIVE_ORDER;
+  return {
+    key: (thread) => activeThreadSortKey(thread, sortOrder),
+    arrangedKey: (thread) => thread.activeOrderKey ?? null,
+    anchorAt: (thread) => activeThreadAnchorTimestampMs(thread, sortOrder),
+  };
+}
 
 /**
  * Sort keys for the Active section. A group sits at its first thread's place and does not follow
@@ -450,7 +472,7 @@ export function activeSortKeys<T extends ActiveOrderRow>(
   // A first thread's return before its group formed supersedes a move saved before that return.
   const placedAt = (thread: T, formedAt?: number) =>
     Math.max(
-      activeThreadAnchorTimestampMs(thread),
+      order.anchorAt?.(thread) ?? activeThreadAnchorTimestampMs(thread),
       formedAt === undefined ? 0 : (order.originAt?.(thread, formedAt) ?? 0),
     );
   const arranged = (thread: T, formedAt?: number) =>
@@ -467,13 +489,17 @@ export function activeSortKeys<T extends ActiveOrderRow>(
   return new Map(threads.map((thread) => [thread, memberKeys.get(thread) ?? order.key(thread)]));
 }
 
-export function sortActiveThreadsByOrderKey<T extends ActiveOrderRow>(
+export function sortActiveThreadsByOrderKey<T extends ActiveOrderRow & ThreadSortTimestampInput>(
   threads: readonly T[],
-  order?: ActiveOrder<T>,
+  order?: ActiveOrder<T> | SidebarThreadSortOrder,
   context?: readonly T[],
 ): T[] {
   if (threads.length < 2) return [...threads];
-  const keys = activeSortKeys(threads, order, context);
+  const keys = activeSortKeys(
+    threads,
+    typeof order === "string" ? activeOrderBy<T>(order) : order,
+    context,
+  );
   return [...threads].sort((left, right) => {
     const leftKey = keys.get(left)!;
     const rightKey = keys.get(right)!;
