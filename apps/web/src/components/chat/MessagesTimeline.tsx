@@ -20,6 +20,19 @@ import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
 import { AudioPreviewUnmountContext } from "../files/AudioPreview";
+import {
+  PromachosInlineCardHost,
+  promachosScrollFollow,
+  PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
+} from "../promachos/PromachosChat";
+import {
+  assistantReplyOptionsForTimelineRow,
+  derivePromachosTimelineRunFacts,
+  promachosTimelineRows,
+  resolvePromachosTimelineDisclosures,
+} from "../promachos/promachosTimeline";
+import { presentAssistantReply, presentCodeViewAssistantReply } from "@t3tools/shared/noReply";
+import { useStreamingAssistantReplyHidden } from "../../state/entities";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { MarkdownFindContext } from "./markdownFindContext";
 import { ChatCanvasTimelineContext } from "./ChatCanvasContext";
@@ -79,6 +92,7 @@ import {
   BotIcon,
   CircleAlertIcon,
   MessageSquareIcon,
+  FlameIcon,
   MessagesSquareIcon,
   Minimize2Icon,
   ChevronDownIcon,
@@ -111,6 +125,7 @@ import {
   timelineTurnFoldRunIdsByEntryId,
   timelineRowHistoryEndOrdinal,
   liveAnswerPreview,
+  liveWorkEntryLabel,
   type MessagesTimelineRow,
   type TimelineLatestRun,
 } from "./MessagesTimeline.logic";
@@ -195,7 +210,9 @@ function TimelineListFooter({
   onGrow,
   status,
   children,
+  onInlineCardHost,
 }: {
+  readonly onInlineCardHost?: ((element: HTMLDivElement | null) => void) | undefined;
   readonly composerInset: number;
   readonly onGrow: (() => void) | undefined;
   readonly status: ReactNode;
@@ -215,6 +232,7 @@ function TimelineListFooter({
   }, [onGrow]);
   return (
     <div>
+      {onInlineCardHost ? <PromachosInlineCardHost hostRef={onInlineCardHost} /> : null}
       <div ref={contentRef}>{children}</div>
       <div className="relative min-h-4 overflow-clip">
         {status === null ? null : (
@@ -261,6 +279,8 @@ interface MessagesTimelineProps {
   respondingRequestIds?: TimelineRowSharedState["respondingRequestIds"];
   canOperateThread?: boolean;
   onRespondToApproval?: TimelineRowSharedState["onRespondToApproval"];
+  presentation?: "standard" | "promachos";
+  onInlineCardHost?: (element: HTMLDivElement | null) => void;
   citationRequest?: AssistantCitationRequest | null;
   citationHistory?: CitedHistory;
   onCiteAssistantText?: (
@@ -404,6 +424,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
   respondingRequestIds = EMPTY_RESPONDING_REQUEST_IDS,
   canOperateThread = false,
   onRespondToApproval,
+  presentation = "standard",
+  onInlineCardHost,
   citationRequest = null,
   citationHistory = CITED_HISTORY_LOADING,
   onCiteAssistantText,
@@ -486,6 +508,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     useAtomValue(serverEnvironment.configValueAtom(activeThreadEnvironmentId))?.environment.platform
       .os === "windows";
   const gt = useGT();
+  const m = useMessages();
   const canvas = use(ChatCanvasTimelineContext);
   const previewEndInset = canvas?.previewEndInset;
   const contentInsetEndAdjustment =
@@ -641,8 +664,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const screenReaderAnnouncements = useClientSettings(
     (settings) => settings.screenReaderAnnouncements,
   );
-  const toolCallVisibility =
-    findActive && preferredToolCallVisibility === "zen" ? "hideAll" : preferredToolCallVisibility;
+  const promachos = presentation === "promachos";
+  const toolCallVisibility = promachos
+    ? "showAll"
+    : findActive && preferredToolCallVisibility === "zen"
+      ? "hideAll"
+      : preferredToolCallVisibility;
   const revealedMessageId = citationRequest?.citation.messageId ?? null;
   // Imported turns and post-steer work fold under synthetic keys, not the entries' run ids.
   const findFoldRunIds = findActive
@@ -741,15 +768,24 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const pendingApprovalRequestIds = new Set(
     pendingApprovals.filter(isVisiblePendingApproval).map((approval) => approval.requestId),
   );
-  const rawRows = useIncrementalTimelineRows(`${listIdentityKey}\0${workspaceRoot ?? ""}`, {
+  const scrollFollow = promachosScrollFollow(
+    promachos,
+    TIMELINE_MAINTAIN_SCROLL_AT_END,
+    TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH,
+  );
+  const promachosDisclosures = resolvePromachosTimelineDisclosures(
+    { timelineEntries, latestRun, isWorking, runlessWorkActive, runningRunId },
+    promachos,
+  );
+  const projectedRows = useIncrementalTimelineRows(`${listIdentityKey}\0${workspaceRoot ?? ""}`, {
     timelineEntries,
     pendingApprovalRequestIds,
     latestRun,
     runningRunId,
-    expandedRunIds: visibleExpandedRunIds,
+    expandedRunIds: promachosDisclosures?.runs ?? visibleExpandedRunIds,
     subagentRequests,
-    expandedAttemptIds: visibleExpandedAttemptIds,
-    expandedWorkGroupIds: paintedExpandedWorkGroupIds,
+    expandedAttemptIds: promachosDisclosures?.attempts ?? visibleExpandedAttemptIds,
+    expandedWorkGroupIds: promachosDisclosures?.workGroups ?? paintedExpandedWorkGroupIds,
     isWorking,
     runlessWorkActive,
     activeTurnStartedAt,
@@ -762,6 +798,46 @@ const ConversationTimeline = memo(function ConversationTimeline({
     toolCallVisibility,
     revealedMessageId,
   });
+  const promachosReplyRunFacts = promachos
+    ? derivePromachosTimelineRunFacts(timelineEntries, {
+        hasMoreHistory: historyControls?.hasMoreHistory,
+        historyGaps: historyControls?.gaps,
+      })
+    : undefined;
+  const streamingAssistantRow = promachos
+    ? projectedRows.findLast(
+        (row): row is Extract<MessagesTimelineRow, { kind: "message" }> =>
+          row.kind === "message" && row.message.role === "assistant" && row.message.streaming,
+      )
+    : undefined;
+  const streamingAssistantCanHide =
+    streamingAssistantRow !== undefined &&
+    promachosReplyRunFacts !== undefined &&
+    (() => {
+      const opts = assistantReplyOptionsForTimelineRow(
+        streamingAssistantRow,
+        promachosReplyRunFacts,
+      );
+      return opts.runHasUser === false && !opts.runHasFailedSendToUser && !opts.hasAttachments;
+    })();
+  const streamingAssistantHidden = useStreamingAssistantReplyHidden(
+    streamingAssistantCanHide ? citationThreadRef : null,
+    streamingAssistantCanHide ? streamingAssistantRow?.projectedItem?.item.id : undefined,
+  );
+  const rawRows = promachos
+    ? promachosTimelineRows(projectedRows, {
+        labelForLiveWork: (entry, active) =>
+          liveWorkEntryLabel(entry, workspaceRoot, active, m, windowsHost),
+        subagentFallbackLabel: gt`Subagent`,
+        runFacts: promachosReplyRunFacts,
+        hasMoreHistory: historyControls?.hasMoreHistory,
+        historyGaps: historyControls?.gaps,
+        isStreamingMessageHidden:
+          streamingAssistantRow !== undefined && streamingAssistantCanHide
+            ? (row) => (row.id === streamingAssistantRow.id ? streamingAssistantHidden : null)
+            : undefined,
+      })
+    : projectedRows;
   const rows = useStableRows(rawRows, listIdentityKey);
   // A shrinking bottom inset is a layout settle: it can reveal an earlier row whose measured
   // height the animated follow only chases, so the end follows instantly until new rows land.
@@ -799,12 +875,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const row = rows.find(
       (candidate) => candidate.kind === "message" && candidate.message.id === messageId,
     );
-    return row?.kind === "message" &&
-      row.message.role === "assistant" &&
-      !row.message.streaming &&
-      row.message.text.trim()
-      ? row.message.text
-      : null;
+    if (row?.kind !== "message" || row.message.role !== "assistant" || row.message.streaming) {
+      return null;
+    }
+    const presented = promachos
+      ? presentAssistantReply(row.message.text, { streaming: false })
+      : presentCodeViewAssistantReply(row.message.text, { streaming: false });
+    return presented.kind === "text" && presented.text.trim() ? presented.text : null;
   };
   const readFromHere =
     readAloudSettings.provider === "off"
@@ -838,7 +915,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   );
   // Run status/timestamps change per stream event; keep them out of shared row context.
   const runs = useStableHandoffRuns(runsProp);
-  const minimapItems = deriveTimelineMinimapItems(rows);
+  const minimapItems = promachos ? [] : deriveTimelineMinimapItems(rows);
   const minimapRowIndices = minimapItems.map((item) => item.rowIndex);
   const restoreRowIndex =
     restoringThreadPosition && rememberedPosition?.atEnd === false
@@ -1327,8 +1404,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
           !prefersReducedMotion &&
           settlingListIdentity === null &&
           !insetSettling
-        ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
-        : TIMELINE_MAINTAIN_SCROLL_AT_END;
+        ? scrollFollow.smooth
+        : scrollFollow.normal;
   // Legend animates every end pin of an animated list and queues resize pins behind a running
   // smooth scroll, so narrowing the timeline or shrinking its height pushes the live end away.
   // The scroll observer fires before Legend's item ResizeObserver, so also pin after rewrapped
@@ -1351,7 +1428,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     });
   };
   const pinEndOnResize = useStableCallback((previousHeight?: number) => {
-    if (maintainScrollAtEnd !== TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH) return;
+    if (maintainScrollAtEnd !== scrollFollow.smooth) return;
     const list = listRef.current;
     if (!list) return;
     const state = list.getState();
@@ -1432,6 +1509,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     respondingRequestIds,
     canOperateThread,
     onRespondToApproval,
+    promachos,
     citationRequest: readyCitationRequest,
     onReplyToResponse,
     listRef,
@@ -1736,7 +1814,10 @@ const ConversationTimeline = memo(function ConversationTimeline({
     <TimelineRowCtx value={sharedState}>
       {gapControls(item.id)}
       <div
-        className="messages-timeline-row-frame"
+        className={cn(
+          "messages-timeline-row-frame",
+          promachos && "relative hover:z-20 focus-within:z-20",
+        )}
         onPlayCapture={(event) => onAudioPlaybackChange(item.id, event)}
         onPauseCapture={(event) => onAudioPlaybackChange(item.id, event)}
         onEndedCapture={(event) => onAudioPlaybackChange(item.id, event)}
@@ -1766,6 +1847,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       composerInset={anchoredEndSpace ? 0 : contentInsetEndAdjustment}
       onGrow={onFooterGrow}
       status={footerStatus}
+      onInlineCardHost={onInlineCardHost}
     >
       {gapControls(null)}
       {footer}
@@ -1832,9 +1914,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
         <TimelineRowActivityCtx value={activityState}>
           <TooltipScrollDismissArea
             ref={attachTimelineViewportElement}
-            className="relative h-full min-h-0"
+            className={cn(
+              "relative h-full min-h-0",
+              // oxlint-disable-next-line shadcn/require-static-classes -- Shares the Promachos token scope with the inline card host.
+              promachos && PROMACHOS_NEUTRAL_PRIMARY_CLASS_NAME,
+            )}
             data-assistant-citation-viewport="true"
             data-timeline-loading={loading ? "true" : undefined}
+            data-promachos-timeline={promachos ? "" : undefined}
             // Scopes the find ::highlight rules in index.css to a timeline that is searching.
             data-thread-find-highlights={findActive ? "" : undefined}
           >
@@ -2065,6 +2152,7 @@ function getItemType(item: MessagesTimelineRow) {
 }
 
 const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {
+  const ctx = use(TimelineRowCtx);
   const isExpandedToolGroup = row.kind === "work" && row.isExpandedToolGroup;
   const isWorkLogEvent =
     row.kind === "event" &&
@@ -2089,20 +2177,22 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
             : row.kind === "message" && row.groupedWithNext
               ? "pb-1"
               : (row.kind === "message" &&
-                    row.message.role === "assistant" &&
-                    !row.showAssistantMeta) ||
+                    (ctx.promachos ||
+                      (row.message.role === "assistant" && !row.showAssistantMeta))) ||
                   row.kind === "worktree-setup" ||
                   row.kind === "context-compaction" ||
                   row.kind === "event" ||
                   row.kind === "attempt-fold" ||
                   row.kind === "html-render" ||
                   row.kind === "sent-message" ||
+                  row.kind === "keep-warm" ||
                   row.kind === "mcp-app" ||
                   row.kind === "viewed-images"
                 ? "pb-2"
                 : "pb-4",
         (row.kind === "message" && row.message.role === "assistant") ||
-          row.kind === "assistant-meta"
+          row.kind === "assistant-meta" ||
+          (ctx.promachos && row.kind === "sent-message")
           ? "group/assistant"
           : null,
       )}
@@ -2140,6 +2230,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "turn-fold" ? <TurnFoldTimelineRow key={row.id} row={row} /> : null}
       {row.kind === "attempt-fold" ? <AttemptFoldTimelineRow row={row} /> : null}
       {row.kind === "context-compaction" ? <ContextCompactionTimelineRow row={row} /> : null}
+      {row.kind === "keep-warm" ? <KeepWarmTimelineRow row={row} /> : null}
       {row.kind === "message" && row.message.role === "user" ? <UserMessageRow row={row} /> : null}
       {row.kind === "message" && row.message.role === "assistant" ? (
         <AssistantTimelineRow row={row} />
@@ -2177,6 +2268,23 @@ function WorktreeSetupTimelineRow({
       }
       onOpenTerminal={onOpenTerminal}
     />
+  );
+}
+
+function KeepWarmTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "keep-warm" }> }) {
+  return (
+    <div
+      role="separator"
+      aria-label={row.label}
+      className="mx-auto flex w-full max-w-(--chat-content-max-width) items-center gap-3 py-1 text-xs text-muted-foreground"
+    >
+      <span className="h-px flex-1 bg-border/70" />
+      <span className="flex min-w-0 items-center gap-1.5">
+        <FlameIcon aria-hidden="true" className="size-3" />
+        {row.label}
+      </span>
+      <span className="h-px flex-1 bg-border/70" />
+    </div>
   );
 }
 
