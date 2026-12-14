@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
+import { initialWorkspaceTabsState, type WorkspaceTab } from "./workspace-tabs-state";
 import {
+  rememberWorkspaceTabSelection,
   workspaceSelectionsIn,
   workspaceTabNavigationState,
   workspaceTabPage,
@@ -35,6 +37,43 @@ describe("workspace tab selections", () => {
     );
     expect(afterSettings.settings).toBe("SettingsAppearance");
     expect(workspaceSelectionsIn([home, thread], afterSettings)).toBe(afterSettings);
+  });
+
+  it("remembers a chat opened after Promachos was hidden", () => {
+    const noted: WorkspaceTab[] = [];
+    const next = rememberWorkspaceTabSelection(
+      initialWorkspaceTabsState("promachos"),
+      { hiddenNavigationTabs: ["promachos"] },
+      (tab) => noted.push(tab),
+    );
+    expect(next.selectedTab).toBe("threads");
+    expect(noted).toEqual(["threads"]);
+    const chats = workspaceSelectionsIn([home, thread], {});
+    const opened = workspaceSelectionsIn(
+      [home, { key: "b", name: "Thread", params: { environmentId: "env", threadId: "chat-b" } }],
+      chats,
+      { tab: noted[0] },
+    );
+    expect(opened.threads).toMatchObject({ threadId: "chat-b" });
+  });
+
+  it("keeps a Promachos conversation out of the Chats page", () => {
+    const promachos = {
+      key: "prom",
+      name: "Thread",
+      params: { environmentId: "env", threadId: "prom-1" },
+    };
+    const chats = workspaceSelectionsIn([home, thread], {});
+    const afterPromachos = workspaceSelectionsIn([home, promachos], chats, { tab: "promachos" });
+    expect(afterPromachos).toBe(chats);
+    const phone = { columns: false, fromAnotherTab: true, check: available };
+    const back = workspaceTabNavigationState({ routes: [home] }, "threads", afterPromachos, phone);
+    expect(back.routes.at(-1)).toMatchObject({ key: "thread", params: thread.params });
+    const onlyPromachos = workspaceSelectionsIn([home, promachos], {}, { tab: "promachos" });
+    expect(onlyPromachos.threads).toBeUndefined();
+    expect(
+      names(workspaceTabNavigationState({ routes: [home] }, "threads", onlyPromachos, phone)),
+    ).toEqual(["Home"]);
   });
 });
 
