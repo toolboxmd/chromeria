@@ -15,6 +15,7 @@ import {
   CommandId,
   MessageId,
   ThreadId,
+  purposeSelectionOf,
   type ModelSelection,
   type RuntimeMode,
   type ScopedThreadRef,
@@ -26,6 +27,7 @@ import { m } from "../../i18n/messages";
 import * as Dialog from "../../components/ui/Dialog";
 import { uuidv4 } from "../../lib/uuid";
 import { appAtomRegistry } from "../../state/atom-registry";
+import { serverEnvironment } from "../../state/server";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { waitForThreadShell } from "./threadForkNavigation";
@@ -149,6 +151,19 @@ export function useStartSideChat() {
       environmentId: source.environmentId,
       input: {
         threadId: targetThreadId,
+        ...(appAtomRegistry
+          .get(serverEnvironment.configValueAtom(source.environmentId))
+          ?.environment.capabilities.executionPurposeVersions?.includes(1)
+          ? {
+              purposeIntent: {
+                version: 1 as const,
+                intent: {
+                  type: "selection" as const,
+                  expectedRevision: purposeSelectionOf(sideChat).revision,
+                },
+              },
+            }
+          : {}),
         message: { messageId: MessageId.make(uuidv4()), role: "user", ...content },
         modelSelection: settings.modelSelection,
         titleSeed,
