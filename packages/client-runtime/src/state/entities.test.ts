@@ -7,12 +7,14 @@ import {
   RunId,
   RuntimeRequestId,
   TurnItemId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   formatWorkingDurationLabel,
+  isThreadVisibleInNavigation,
   presentThreadShell,
   resolveThreadWorkingStartedAt,
   workingDurationShownMs,
@@ -25,6 +27,39 @@ import { derivePendingThreadRequests } from "./threadRequests.ts";
 const environmentId = EnvironmentId.make("environment-v2");
 
 describe("V2 client presentation", () => {
+  it("keeps ordinary threads visible while hiding delegated children and preserving user forks", () => {
+    const ordinary = presentThreadShell(environmentId, v2ThreadShell);
+    expect(ordinary.delegatedFrom).toBeNull();
+    for (const delegatedFrom of [null, undefined]) {
+      expect(isThreadVisibleInNavigation({ ...ordinary, delegatedFrom })).toBe(true);
+    }
+    const remoteChild = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      delegatedFrom: {
+        environmentId: EnvironmentId.make("remote-parent"),
+        threadId: ThreadId.make("parent"),
+        title: "Parent",
+      },
+    });
+    expect(isThreadVisibleInNavigation(remoteChild)).toBe(false);
+    expect(isThreadVisibleInNavigation(remoteChild, "child")).toBe(true);
+    const fork = {
+      ...remoteChild,
+      lineage: { ...remoteChild.lineage, relationshipToParent: "fork" as const },
+    };
+    expect(isThreadVisibleInNavigation(fork)).toBe(true);
+    expect(isThreadVisibleInNavigation({ ...fork, archivedAt: ordinary.createdAt })).toBe(false);
+    expect(
+      isThreadVisibleInNavigation(
+        {
+          ...ordinary,
+          lineage: { ...ordinary.lineage, relationshipToParent: "subagent" },
+        },
+        "child",
+      ),
+    ).toBe(false);
+  });
+
   it("changes the shown working duration exactly when its label changes", () => {
     let changes = 0;
     for (let ms = -1_000; ms <= 2 * 60 * 60 * 1_000; ms += 250) {

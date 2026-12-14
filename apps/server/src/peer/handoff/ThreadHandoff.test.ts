@@ -46,6 +46,8 @@ import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadImportService from "../../orchestration-v2/ThreadImportService.ts";
+import * as BareLaunch from "../../orchestration-v2/BareLaunch.ts";
+import * as ProjectCloneTracker from "../../project/ProjectCloneTracker.ts";
 import * as ThreadLaunch from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import {
@@ -226,6 +228,8 @@ const unusedServices = Layer.mergeAll(
   Layer.mock(PeerLinks.PeerLinks)({}),
   // The box takes moves; it never starts one.
   Layer.mock(ThreadHandoff.ThreadHandoff)({}),
+  Layer.mock(BareLaunch.BareLaunch)({}),
+  Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({ get: () => Effect.succeed(null) }),
 );
 
 /** The box: its real tools on a real /mcp, with uploads, on its own repo. */
@@ -494,7 +498,7 @@ const until = (
   id: ThreadId,
   done: (projection: OrchestrationV2ThreadProjection) => boolean,
 ) =>
-  orchestrator.streamStoredEvents.pipe(
+  orchestrator.streamStoredEventsFrom({ afterSequence: 0 }).pipe(
     Stream.filter((stored) => stored.event.threadId === id),
     Stream.mapEffect(() => orchestrator.getThreadProjection(id)),
     Stream.filter(done),
@@ -696,10 +700,16 @@ it.live("a thread whose subagents were stopped moves with their task and their w
         .pipe(Effect.flip);
       expect(refused.message).toContain("subagents are still working");
 
-      yield* a.threads.stopDelegatedTasks({
+      // Fork: a propagated stop reaches a subagent only after its parent's own Stop with the
+      // same command retired the parent, as the thread-stop tool does.
+      const stopCommandId = CommandId.make("command:delegate:laptop-login:stop");
+      yield* a.threads.dispatch({
+        type: "thread.stop",
+        commandId: stopCommandId,
         threadId,
-        commandId: CommandId.make("command:delegate:laptop-login:stop"),
+        stopDelegatedTasks: false,
       });
+      yield* a.threads.stopDelegatedTasks({ threadId, commandId: stopCommandId });
       // The subagent worked in a checkout of its own, and left a file there.
       const child = (yield* a.orchestrator.getThreadProjection(threadId)).subagents[0]!
         .childThreadId!;

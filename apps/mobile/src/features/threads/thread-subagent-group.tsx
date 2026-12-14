@@ -1,20 +1,28 @@
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
+import { resolveSubagentOpen } from "@t3tools/client-runtime/state/remote-tasks";
+import { RemoteTaskViewer } from "./RemoteTaskViewer";
 import { useAtomValue } from "@effect/atom-react";
 import { part, plural, useGT, useMessages } from "gt-react-native";
 import { Pressable } from "react-native";
+import { useState } from "react";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRuntime";
-import type { EnvironmentId, OrchestrationV2TurnItem } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  OrchestrationV2Subagent,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
 import { AppText as Text } from "../../components/ui/AppText";
 import type { ThreadFeedEntry } from "@t3tools/client-runtime/work-log/thread-feed";
 import { environmentThreadDetails } from "../../state/threads";
+import { useThreadShell } from "../../state/entities";
 import { subagentCardElapsed } from "./subagent-card-presentation";
 import { SubagentProviderMark, useSubagentProvider } from "./SubagentRow";
 import { SubagentStatusDot } from "./SubagentStatusDot";
 import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
-import { subagentThreadTarget } from "@t3tools/client-runtime/state/thread-subagents";
-import { useLinkedThreadReach } from "../../state/linkedThread";
+import { subagentChildTarget } from "@t3tools/client-runtime/state/thread-relationships";
 import { WorkLogBlock, WorkLogIconSlot, WorkLogPressable } from "./work-log-layout";
 
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
@@ -33,13 +41,41 @@ function AgentElapsed({ agent }: { agent: SubagentItem }) {
   ) : null;
 }
 
+// Fork: the child thread's own shell says when it awaits approval or input, here or remotely.
+function AgentRowStatus({
+  agent,
+  environmentId,
+}: {
+  agent: SubagentItem & Pick<OrchestrationV2Subagent, "childThreadId" | "remoteChild">;
+  environmentId: EnvironmentId;
+}) {
+  const messages = useMessages();
+  const childTarget = subagentChildTarget(agent);
+  const child = useThreadShell(
+    childTarget === null
+      ? null
+      : scopeThreadRef(childTarget.environmentId ?? environmentId, childTarget.threadId),
+  )?.source;
+  const presentation = resolveSubagentRowPresentation(agent, false, child, messages);
+  return (
+    <>
+      <Text numberOfLines={1} className="min-w-0 flex-1 font-t3-medium text-sm text-foreground">
+        {presentation.title}
+      </Text>
+      <AgentElapsed agent={agent} />
+      <Text className="text-xs text-foreground-muted">{presentation.statusLabel}</Text>
+      <SubagentStatusDot tone={presentation.tone} placement="sheet" />
+    </>
+  );
+}
+
 export function ThreadSubagentGroup(props: {
   readonly entry: Extract<ThreadFeedEntry, { type: "activity-group" }>;
   readonly onToggle: (groupId: string, anchorKey: string) => void;
   readonly environmentId: EnvironmentId;
 }) {
   const gt = useGT();
-  const messages = useMessages();
+  const [remoteTaskId, setRemoteTaskId] = useState<string | null>(null);
   const navigation = useNavigation();
   const openInspector = useOpenThreadInspector();
   const openLinkedRead = useOpenLinkedThreadRead();
@@ -60,37 +96,62 @@ export function ThreadSubagentGroup(props: {
       completedAt: live?.completedAt ?? item.completedAt,
       result: live?.result ?? item.result,
       progress: live?.progress ?? item.progress,
+      // A remote launch attaches its thread on the live record after the
+      // turn item was first projected.
+      childThreadId: live?.childThreadId ?? item.childThreadId,
+      remoteChild: live?.remoteChild ?? item.remoteChild,
     };
   });
-  const reach = useLinkedThreadReach(props.environmentId, agents);
+  const selectedRemote = agents.find((agent) => agent.subagentId === remoteTaskId);
+  const connectedEnvironmentIds = useAtomValue(connectedEnvironmentIdsAtom);
   return (
     <WorkLogBlock continues={props.entry.continuesWorkLog}>
+      {selectedRemote ? (
+        <RemoteTaskViewer
+          environmentId={props.environmentId}
+          task={{
+            id: selectedRemote.subagentId,
+            threadId: selectedRemote.threadId,
+            title: selectedRemote.title,
+            result: selectedRemote.result,
+            remoteChild: selectedRemote.remoteChild,
+          }}
+          onClose={() => setRemoteTaskId(null)}
+        />
+      ) : null}
       {agents.map((agent) => {
-        const presentation = resolveSubagentRowPresentation(agent, false, messages);
         // A task in a linked environment opens there, if this app is connected to it.
-        const target = subagentThreadTarget(
-          agent,
+        const route = resolveSubagentOpen(
+          subagentChildTarget(agent),
+          agent.remoteChild,
           props.environmentId,
-          reach.ownConnection,
-          reach.isLinked,
+          (id) => connectedEnvironmentIds.includes(id),
         );
         return (
           <WorkLogPressable
             key={agent.id}
             accessible
-            accessibilityRole={target === null ? undefined : "link"}
+            accessibilityRole={route === null ? undefined : "link"}
             accessibilityHint={
-              target === null
-                ? gt`Provider-managed agent`
-                : target.linked === undefined
-                  ? gt`Opens this agent's thread`
-                  : gt`Opens a read-only view of this agent's thread on ${{ label: target.linked.label }}`
+              route?.kind === "source"
+                ? gt`Runs on ${{ label: agent.remoteChild?.label }}, available through this conversation`
+                : route === null
+                  ? agent.remoteChild
+                    ? gt`Running on ${{ label: agent.remoteChild.label }}. Its thread opens once the launch there is attached`
+                    : gt`Provider-managed agent`
+                  : route.kind === "direct"
+                    ? gt`Opens this agent's thread`
+                    : gt`Opens a read-only view of this agent's thread on ${{ label: route.target.label }}`
             }
-            disabled={target === null}
+            disabled={route === null}
             onPress={() => {
-              if (target === null) return;
-              if (target.linked !== undefined) {
-                openLinkedRead(target, target.linked, agent.title, {
+              if (route?.kind === "source") {
+                setRemoteTaskId(agent.subagentId);
+                return;
+              }
+              if (route === null) return;
+              if (route.kind === "linked") {
+                openLinkedRead(route.target, route.target, agent.title, {
                   source: {
                     environmentId: props.environmentId,
                     threadId: members[0]!.threadId,
@@ -98,21 +159,23 @@ export function ThreadSubagentGroup(props: {
                 });
                 return;
               }
+              const threadId = route.target.threadId;
+              const environmentId = route.target.environmentId ?? props.environmentId;
               if (
                 openInspector(
                   { environmentId: props.environmentId, threadId: members[0]!.threadId },
                   {
                     type: "thread",
-                    environmentId: target.environmentId,
-                    threadId: target.threadId,
+                    environmentId,
+                    threadId,
                   },
                 )
               )
                 return;
               navigation.dispatch(
                 StackActions.push("Thread", {
-                  environmentId: String(target.environmentId),
-                  threadId: String(target.threadId),
+                  environmentId: String(environmentId),
+                  threadId: String(threadId),
                 }),
               );
             }}
@@ -120,15 +183,7 @@ export function ThreadSubagentGroup(props: {
             <WorkLogIconSlot>
               <AgentMark item={agent} environmentId={props.environmentId} />
             </WorkLogIconSlot>
-            <Text
-              numberOfLines={1}
-              className="min-w-0 flex-1 font-t3-medium text-sm text-foreground"
-            >
-              {presentation.title}
-            </Text>
-            <AgentElapsed agent={agent} />
-            <Text className="text-xs text-foreground-muted">{presentation.statusLabel}</Text>
-            <SubagentStatusDot tone={presentation.tone} placement="sheet" />
+            <AgentRowStatus agent={agent} environmentId={props.environmentId} />
           </WorkLogPressable>
         );
       })}

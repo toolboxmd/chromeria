@@ -486,6 +486,17 @@ export function summarizeT3ToolCalls(
           );
       break;
     }
+    case "queue-resume": {
+      const count = countEntities(threadIds);
+      label = done
+        ? resolve(
+            msg`${plural({ count }, { one: part`Resumed ${{ count }} held queue`, other: part`Resumed ${{ count }} held queues` })}`,
+          )
+        : resolve(
+            msg`${plural({ count }, { one: part`Tried to resume ${{ count }} held queue`, other: part`Tried to resume ${{ count }} held queues` })}`,
+          );
+      break;
+    }
     case "queue-reorder": {
       const count = countEntities(entityIds("queuedRunId"));
       label = done
@@ -575,6 +586,17 @@ export function summarizeT3ToolCalls(
                 other: part`Tried to answer ${{ count }} pending question requests`,
               },
             )}`,
+          );
+      break;
+    }
+    case "question-dismiss": {
+      const count = countEntities(entityIds("requestId"));
+      label = done
+        ? resolve(
+            msg`${plural({ count }, { one: part`Dismissed ${{ count }} pending question request`, other: part`Dismissed ${{ count }} pending question requests` })}`,
+          )
+        : resolve(
+            msg`${plural({ count }, { one: part`Tried to dismiss ${{ count }} pending question request`, other: part`Tried to dismiss ${{ count }} pending question requests` })}`,
           );
       break;
     }
@@ -743,45 +765,65 @@ export function summarizeT3ToolCalls(
       const count = selected.length;
       label = done
         ? resolve(
-            msg`${plural(
-              { count },
-              {
-                one: part`Asked to link ${{ count }} environment`,
-                other: part`Asked to link ${{ count }} environments`,
-              },
-            )}`,
+            msg`${plural({ count }, { one: part`Linked ${{ count }} environment`, other: part`Linked ${{ count }} environments` })}`,
           )
         : resolve(
-            msg`${plural(
-              { count },
-              {
-                one: part`Tried to ask to link ${{ count }} environment`,
-                other: part`Tried to ask to link ${{ count }} environments`,
-              },
-            )}`,
+            msg`${plural({ count }, { one: part`Tried to link ${{ count }} environment`, other: part`Tried to link ${{ count }} environments` })}`,
           );
       break;
     }
     case "environment-unlink": {
-      const count = countEntities(entityIds("environmentId"));
+      const count = selected.length;
       label = done
         ? resolve(
-            msg`${plural(
-              { count },
-              {
-                one: part`Forgot ${{ count }} linked environment`,
-                other: part`Forgot ${{ count }} linked environments`,
-              },
-            )}`,
+            msg`${plural({ count }, { one: part`Unlinked ${{ count }} environment`, other: part`Unlinked ${{ count }} environments` })}`,
           )
         : resolve(
-            msg`${plural(
-              { count },
-              {
-                one: part`Tried to forget ${{ count }} linked environment`,
-                other: part`Tried to forget ${{ count }} linked environments`,
-              },
-            )}`,
+            msg`${plural({ count }, { one: part`Tried to unlink ${{ count }} environment`, other: part`Tried to unlink ${{ count }} environments` })}`,
+          );
+      break;
+    }
+    case "attachment-inspect": {
+      const capabilitiesOnly = selected.every(
+        (call) => asRecord(call.input?.source)?.type === "capabilities",
+      );
+      if (capabilitiesOnly) {
+        const count = selected.length;
+        label = done
+          ? resolve(
+              msg`${plural({ count }, { one: part`Checked attachment transfer support ${{ count }} time`, other: part`Checked attachment transfer support ${{ count }} times` })}`,
+            )
+          : resolve(
+              msg`${plural({ count }, { one: part`Tried to check attachment transfer support ${{ count }} time`, other: part`Tried to check attachment transfer support ${{ count }} times` })}`,
+            );
+        break;
+      }
+      const count = countEntities(
+        selected.map((call) => id(asRecord(call.input?.source)?.attachmentId)),
+      );
+      label = done
+        ? resolve(
+            msg`${plural({ count }, { one: part`Inspected ${{ count }} attachment upload`, other: part`Inspected ${{ count }} attachment uploads` })}`,
+          )
+        : resolve(
+            msg`${plural({ count }, { one: part`Tried to inspect ${{ count }} attachment upload`, other: part`Tried to inspect ${{ count }} attachment uploads` })}`,
+          );
+      break;
+    }
+    case "attachment-acquire": {
+      const count = countEntities(
+        selected.map(
+          (call) =>
+            id(asRecord(asRecord(call.output?.resource)?.reference)?.attachmentId) ??
+            id(call.input?.clientRequestId),
+        ),
+      );
+      label = done
+        ? resolve(
+            msg`${plural({ count }, { one: part`Recorded acquisition of ${{ count }} attachment`, other: part`Recorded acquisition of ${{ count }} attachments` })}`,
+          )
+        : resolve(
+            msg`${plural({ count }, { one: part`Tried to acquire ${{ count }} attachment`, other: part`Tried to acquire ${{ count }} attachments` })}`,
           );
       break;
     }
