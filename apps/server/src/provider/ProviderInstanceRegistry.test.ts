@@ -718,6 +718,59 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.provide(layerTest)),
   );
 
+  it.live.skipIf(windowsHost)(
+    "keeps streamed Claude setup-token limits across limits refreshes",
+    () =>
+      Effect.gen(function* () {
+        const fixtures = yield* makeTildeProviderFixtures();
+        const instanceId = ProviderInstanceId.make("claude_setup_token");
+        const { registry } = yield* makeProviderInstanceRegistry({
+          drivers: [ClaudeDriver],
+          configMap: {
+            [instanceId]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+              environment: [
+                { name: "CLAUDE_CODE_OAUTH_TOKEN", value: "setup-token", sensitive: true },
+              ],
+              config: makeClaudeConfig({
+                enabled: true,
+                binaryPath: fixtures.claudeBinaryPath,
+                homePath: fixtures.claudeHomePath,
+              }),
+            },
+          },
+        });
+        const instance = yield* registry.getInstance(instanceId);
+        expect(instance).toBeDefined();
+
+        const initial = yield* instance!.snapshot.refresh;
+        expect(initial.usageLimits?.unavailable?.reason).toBe("probeFailed");
+
+        yield* instance!.snapshot.applyUsageLimits({
+          checkedAt: "2026-12-04T18:00:00.000Z",
+          clearsProbeFailure: true,
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session",
+              label: "Session",
+              usedPercent: 32,
+              windowDurationMins: 300,
+            },
+          ],
+        });
+        const streamed = yield* instance!.snapshot.getSnapshot;
+        expect(streamed.usageLimits?.unavailable).toBeUndefined();
+        expect(streamed.usageLimits?.windows.map((window) => window.usedPercent)).toEqual([32]);
+
+        yield* instance!.snapshot.refreshUsage!();
+        const afterRefresh = yield* instance!.snapshot.getSnapshot;
+        expect(afterRefresh.usageLimits?.unavailable).toBeUndefined();
+        expect(afterRefresh.usageLimits?.windows.map((window) => window.usedPercent)).toEqual([32]);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live.skipIf(windowsHost)("refreshes Claude usage after redeeming a reset", () =>
     Effect.gen(function* () {
       const { outcome, after } = yield* redeemClaudeReset({
