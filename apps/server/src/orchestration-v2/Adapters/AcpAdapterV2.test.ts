@@ -4354,7 +4354,7 @@ describe("AcpAdapterV2", () => {
     );
 
   it.effect.each(["unpolled", "polled"] as const)(
-    "staggered pre-settle completion waits for native wake output when task B is %s",
+    "staggered pre-settle completion offers once both tasks end when task B is %s",
     (taskB) =>
       Effect.gen(function* () {
         const promptGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
@@ -4396,7 +4396,8 @@ describe("AcpAdapterV2", () => {
           yield* acp.controller().emitSessionUpdate(u.done("tool-call-monitor-b"));
         yield* Deferred.succeed(promptGate, END_TURN);
         assert.equal((yield* t1.awaitTerminal()).status, "completed");
-        assert.lengthOf(acp.offers, 0);
+        // Fork: kept midTurn marks offer once the last task has ended, without native wake output.
+        assert.lengthOf(acp.offers, taskB === "polled" ? 1 : 0);
 
         if (taskB === "unpolled") {
           const bEndNotice = {
@@ -4409,10 +4410,11 @@ describe("AcpAdapterV2", () => {
             }),
           );
           yield* acp.controller().emitSessionUpdate(bEndNotice.update);
-          assert.lengthOf(acp.offers, 0);
+          assert.lengthOf(acp.offers, 1);
         }
         assert.isTrue(yield* acp.harness.session.hasPendingBackgroundWork!);
         yield* acp.controller().emitSessionUpdate(u.msg("Both background tasks finished."));
+        // Fork: the native wake output adds no second continuation.
         assert.lengthOf(acp.offers, 1);
       }).pipe(Effect.provide(layerTest)),
   );
