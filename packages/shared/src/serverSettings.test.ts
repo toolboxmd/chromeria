@@ -102,7 +102,8 @@ describe("serverSettings helpers", () => {
       worktreeOnMerge: true,
       worktreeOnDelete: false,
       worktreeUnchanged: false,
-      worktreeKeepWhen: "uncommitted-changes",
+      worktreeKeepWhen: "any-local-files",
+      regenerableIgnoredPaths: [],
       browserArtifactsAfterDays: null,
       logsAfterDays: 30,
     });
