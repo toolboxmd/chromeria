@@ -5,6 +5,8 @@ import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -21,15 +23,26 @@ import {
   codexRoutesSpendNativeQuota,
   makeCodexSkillsProbe,
   mapCodexModelCapabilities,
+  readCodexAccountLimits,
 } from "./CodexProvider.ts";
+import { READ_BOUND, withinReadBound } from "../prism/CodexCredits.ts";
 
 const defaultCodexSettings = Schema.decodeSync(CodexSettings)({});
 
-function makeFakeCodexAppServers() {
+function makeFakeCodexAppServers(
+  input: {
+    readonly results?: Readonly<Record<string, unknown>>;
+    readonly startupWorkRunning?: () => boolean;
+    /** Completed when `initialize` arrives, which then gets no answer. */
+    readonly stallHandshake?: Deferred.Deferred<void>;
+  } = {},
+) {
+  const processGroupChecks: Array<string> = [];
   const helpers: Array<{
     readonly codexHome: unknown;
     readonly crash: Effect.Effect<void>;
     readonly requests: Array<unknown>;
+    readonly methods: Array<string>;
     closed: boolean;
   }> = [];
   // `busy` stands in for `pgrep -g`: whether Codex's process group still runs its startup work.
@@ -42,17 +55,21 @@ function makeFakeCodexAppServers() {
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
       if (command._tag === "StandardCommand" && command.command === "pgrep") {
+        processGroupChecks.push(String(command.args[1]));
         yield* Deferred.succeed(startupWork.polled, undefined);
-        const code = ChildProcessSpawner.ExitCode(startupWork.busy ? 0 : 1);
+        // Codex's own startup work runs in its process group beside the app-server.
+        const running = startupWork.busy || input.startupWorkRunning?.() === true;
+        const group = running ? `${command.args[1]}\n4242\n` : "";
+        const code = ChildProcessSpawner.ExitCode(running ? 0 : 1);
         return ChildProcessSpawner.makeHandle({
-          pid: ChildProcessSpawner.ProcessId(1),
+          pid: ChildProcessSpawner.ProcessId(4243),
           exitCode: Effect.succeed(code),
           exitStatus: Effect.succeed({ _tag: "Exited", code } as const),
           isRunning: Effect.succeed(false),
           kill: () => Effect.void,
           unref: Effect.succeed(Effect.void),
           stdin: Sink.drain,
-          stdout: startupWork.busy ? Stream.make(new TextEncoder().encode("1\n")) : Stream.empty,
+          stdout: Stream.make(new TextEncoder().encode(group)),
           stderr: Stream.empty,
           all: Stream.empty,
           getInputFd: () => Sink.drain,
@@ -69,6 +86,7 @@ function makeFakeCodexAppServers() {
         codexHome: command._tag === "StandardCommand" ? command.options.env?.CODEX_HOME : undefined,
         crash,
         requests: [] as Array<unknown>,
+        methods: [] as Array<string>,
         closed: false,
       };
       helpers.push(helper);
@@ -94,6 +112,8 @@ function makeFakeCodexAppServers() {
                 readonly params?: { readonly cwds: ReadonlyArray<string> };
               };
               if (frame.id === undefined) return Effect.void;
+              if (frame.method === "initialize" && input.stallHandshake)
+                return Deferred.succeed(input.stallHandshake, undefined);
               if (frame.method === "initialize") {
                 return respond(frame.id, {
                   codexHome: "/codex-home",
@@ -102,6 +122,9 @@ function makeFakeCodexAppServers() {
                   userAgent: "codex/0.0.0",
                 });
               }
+              helper.methods.push(frame.method);
+              if (input.results && frame.method in input.results)
+                return respond(frame.id, input.results[frame.method]);
               if (frame.method === "account/read") {
                 return startupWork.holdAccount
                   ? Deferred.succeed(startupWork.accountRequested, undefined)
@@ -135,7 +158,7 @@ function makeFakeCodexAppServers() {
       });
     }),
   );
-  return { helpers, spawner, startupWork };
+  return { helpers, spawner, startupWork, processGroupChecks };
 }
 
 it.effect("reuses one Codex skills helper per launch until it idles out", () =>
@@ -208,6 +231,82 @@ it.effect("closing the provider stops a probed Codex during or after the probe",
     yield* Scope.close(duringProbe, Exit.void);
     assert.strictEqual(helpers[1]!.closed, true);
   }).pipe(Effect.provide(NodeServices.layer), Effect.provideService(HostProcess.Platform, "linux")),
+);
+
+it.effect("reads the account's own limits and leaves Codex's startup work to finish", () =>
+  Effect.gen(function* () {
+    let startupWorkRunning = true;
+    const rateLimits = {
+      limitId: "codex",
+      secondary: { usedPercent: 100, resetsAt: 1_796_083_200 },
+      credits: { hasCredits: true, unlimited: false, balance: "60011" },
+    };
+    const results = (config: unknown) => ({
+      "account/read": {
+        account: { type: "chatgpt", email: "a@example.com", planType: "pro" },
+        requiresOpenaiAuth: true,
+      },
+      "config/read": { config, origins: {} },
+      "account/rateLimits/read": {
+        rateLimits: { limitId: "codex" },
+        rateLimitsByLimitId: { codex: rateLimits },
+      },
+    });
+    const native = makeFakeCodexAppServers({
+      results: results({}),
+      startupWorkRunning: () => startupWorkRunning,
+    });
+    const read = (spawner: ChildProcessSpawner.ChildProcessSpawner["Service"]) =>
+      readCodexAccountLimits({ binaryPath: "codex", cwd: "/", environment: {} }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+
+    assert.deepStrictEqual(yield* read(native.spawner), { route: "native", rateLimits });
+    assert.deepStrictEqual(native.helpers[0]!.methods, [
+      "account/read",
+      "config/read",
+      "account/rateLimits/read",
+    ]);
+    // The answer returns at once, but stopping Codex mid-fetch would strand its ssh.
+    yield* TestClock.adjust("30 seconds");
+    assert.strictEqual(native.helpers[0]!.closed, false);
+    startupWorkRunning = false;
+    yield* TestClock.adjust("500 millis");
+    assert.strictEqual(native.helpers[0]!.closed, true);
+
+    const proxy = makeFakeCodexAppServers({
+      results: results({ openai_base_url: "http://127.0.0.1:8317/v1" }),
+    });
+    assert.deepStrictEqual(yield* read(proxy.spawner), { route: "other" });
+    assert.deepStrictEqual(proxy.helpers[0]!.methods, ["account/read", "config/read"]);
+  }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+);
+
+it.effect("ends a read stalled before its handshake through the startup teardown", () =>
+  Effect.gen(function* () {
+    let startupWorkRunning = true;
+    const stallHandshake = yield* Deferred.make<void>();
+    const codex = makeFakeCodexAppServers({
+      stallHandshake,
+      startupWorkRunning: () => startupWorkRunning,
+    });
+    const decision = yield* Effect.forkChild(
+      withinReadBound(
+        readCodexAccountLimits({ binaryPath: "codex", cwd: "/", environment: {} }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, codex.spawner),
+        ),
+      ),
+    );
+    yield* Deferred.await(stallHandshake);
+    // The decision returns at the bound while Codex's startup work still runs.
+    yield* TestClock.adjust(READ_BOUND);
+    assert.isTrue(Option.isNone(yield* Fiber.join(decision)));
+    assert.deepStrictEqual(codex.processGroupChecks, [String(900_000_001)]);
+    assert.strictEqual(codex.helpers[0]!.closed, false);
+    startupWorkRunning = false;
+    yield* TestClock.adjust("500 millis");
+    assert.strictEqual(codex.helpers[0]!.closed, true);
+  }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
 );
 
 it("maps current Codex model capability fields", () => {
