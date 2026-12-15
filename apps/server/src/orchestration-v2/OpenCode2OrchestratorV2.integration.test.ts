@@ -77,10 +77,42 @@ const mcpRules = (name: string) => [
   { action: "t3u-*", resource: "*", effect: "deny" },
 ];
 const FULL_ACCESS = [{ action: "*", resource: "*", effect: "allow" }];
+const hiddenNativeActions = [
+  "browser",
+  "websearch",
+  "task",
+  "subagent",
+  "todowrite",
+  "todoread",
+  "webfetch",
+  "execute",
+  "experimental_image_generate",
+  "list",
+  "lsp",
+  "batch",
+  "codesearch",
+  "multiedit",
+  "apply_patch",
+  "opencode.*",
+  "opencode_*",
+  "automation_create",
+  "automation_list",
+  "automation_pause",
+  "automation_resume",
+  "automation_delete",
+  "session_rename",
+  "session_move",
+  "worktree_create",
+  "worktree_list",
+  "models",
+  "artifact_create",
+  "artifact_read",
+  "artifact_update",
+  "artifact_delete",
+] as const;
 const HIDDEN_OPENCODE_TOOLS = [
-  { action: "browser", resource: "*", effect: "deny" },
-  { action: "skill", resource: "browser", effect: "deny" },
-  { action: "websearch", resource: "*", effect: "deny" },
+  ...hiddenNativeActions.map((action) => ({ action, resource: "*", effect: "deny" as const })),
+  { action: "skill", resource: "browser", effect: "deny" as const },
 ];
 
 const t3Rules = (name: string) => [...FULL_ACCESS, ...mcpRules(name), ...HIDDEN_OPENCODE_TOOLS];

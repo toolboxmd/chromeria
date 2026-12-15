@@ -115,11 +115,43 @@ const mcpRules = [
   rule("t3-code-c26f2f1fb6fbbcc2_*", "*", "allow"),
   rule("t3u-*", "*", "deny"),
 ];
-// Fork: T3 sessions deny OpenCode's desktop browser tools so agents use T3's browser.
+// Fork: T3 sessions deny native tools Chromeria replaces. Glob, grep and edit stay.
+const hiddenNativeActions = [
+  "browser",
+  "websearch",
+  "task",
+  "subagent",
+  "todowrite",
+  "todoread",
+  "webfetch",
+  "execute",
+  "experimental_image_generate",
+  "list",
+  "lsp",
+  "batch",
+  "codesearch",
+  "multiedit",
+  "apply_patch",
+  "opencode.*",
+  "opencode_*",
+  "automation_create",
+  "automation_list",
+  "automation_pause",
+  "automation_resume",
+  "automation_delete",
+  "session_rename",
+  "session_move",
+  "worktree_create",
+  "worktree_list",
+  "models",
+  "artifact_create",
+  "artifact_read",
+  "artifact_update",
+  "artifact_delete",
+] as const;
 const desktopBrowserRules = [
-  rule("browser", "*", "deny"),
+  ...hiddenNativeActions.map((action) => rule(action, "*", "deny")),
   rule("skill", "browser", "deny"),
-  rule("websearch", "*", "deny"),
 ];
 const t3Rules = [rule("*", "*", "allow"), ...mcpRules, ...desktopBrowserRules];
 const buildPaths = [

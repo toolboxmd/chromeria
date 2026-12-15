@@ -530,6 +530,43 @@ const userMcpRules = (
     ...staleUserMcpServers.map((name) => rule(`${name}_*`, "deny")),
   ].toSorted((left, right) => left.action.length - right.action.length);
 
+// Permission actions, not tool titles. `opencode.*` / `opencode_*` cover the 2.3.2 namespace
+// ids (`opencode.automation_create`) and the underscored actions (`opencode_watch_mcp_event`).
+// Short names cover a registration that checks the unprefixed tool name. Missing actions no-op.
+const HIDDEN_NATIVE_ACTIONS = [
+  "browser",
+  "websearch",
+  "task",
+  "subagent",
+  "todowrite",
+  "todoread",
+  "webfetch",
+  "execute",
+  "experimental_image_generate",
+  "list",
+  "lsp",
+  "batch",
+  "codesearch",
+  "multiedit",
+  "apply_patch",
+  "opencode.*",
+  "opencode_*",
+  "automation_create",
+  "automation_list",
+  "automation_pause",
+  "automation_resume",
+  "automation_delete",
+  "session_rename",
+  "session_move",
+  "worktree_create",
+  "worktree_list",
+  "models",
+  "artifact_create",
+  "artifact_read",
+  "artifact_update",
+  "artifact_delete",
+] as const;
+
 interface UserToolRules {
   /** Registered names of the thread's MCP servers. */
   readonly mcpServers: ReadonlyArray<string>;
@@ -566,13 +603,12 @@ const sessionRules = (
   ...(policy.interactionMode === "plan" ? [rule("edit", "deny")] : []),
   ...paths,
   ...t3McpRules(mcpServerName, userTools.mcpServers, userTools.staleMcpServers),
-  // OpenCode's `browser` tools and skill bind only to its desktop app, never to this headless
-  // server, and its keyless `websearch` asks for a provider and often returns nothing; T3's
-  // `preview_*`, `web_search` and `web_read` replace them. Last match wins, so these denies
-  // hide them even after full access's `*` allow; the skill deny names only `browser`.
-  rule("browser", "deny"),
+  // OpenCode 2.3.2 hides a tool when the last rule for its permission denies "*".
+  // These follow full access and saved grants, and user MCP allows still win after them.
+  // Glob and grep stay: Claude's preset and bare list both keep them. `edit` also gates
+  // write, patch and worktree_remove. The skill deny names only `browser`.
+  ...HIDDEN_NATIVE_ACTIONS.map((action) => rule(action, "deny")),
   { action: "skill", resource: "browser", effect: "deny" },
-  rule("websearch", "deny"),
   ...userMcpRules(userTools.mcpServers, userTools.staleMcpServers),
   // Skills the user switched off follow every allow, including saved grants.
   ...userTools.disabledSkills.map((name): Rule => ({
