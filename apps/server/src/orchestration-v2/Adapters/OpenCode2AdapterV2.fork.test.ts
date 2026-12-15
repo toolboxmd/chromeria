@@ -1522,7 +1522,10 @@ it.layer(Layer.merge(McpProviderSessions.layer, NodeCrypto.layer))(
                 config: {
                   type: "remote",
                   url: "http://127.0.0.1:3773/mcp",
-                  headers: { Authorization: `Bearer credential-${index}` },
+                  headers: {
+                    Authorization: `Bearer credential-${index}`,
+                    "t3-tool-exposure": "deferred",
+                  },
                   oauth: false,
                 },
               }),

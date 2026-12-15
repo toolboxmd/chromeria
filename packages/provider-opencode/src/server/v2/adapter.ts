@@ -45,6 +45,7 @@ import {
   type RunId,
   type RuntimeRequestId,
   ThreadId,
+  type ThreadBare,
 } from "@t3tools/contracts";
 import type * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -69,7 +70,11 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as OpenCode2Client from "./OpenCode2Client.ts";
 import * as OpenCode2Server from "./OpenCode2Server.ts";
 import * as OpenCode2Bare from "./bare.ts";
-import { BareLaunchError, namesT3Mcp } from "@t3tools/provider-core/server/bareLaunch";
+import {
+  BareLaunchError,
+  bareT3ToolNames,
+  namesT3Mcp,
+} from "@t3tools/provider-core/server/bareLaunch";
 import * as OpenCodeRuntime from "../OpenCodeRuntime.ts";
 import { readableProviderErrorMessage } from "../providerErrorMessage.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
@@ -529,6 +534,14 @@ const userMcpRules = (
     ...userMcpServers.map((name) => rule(`${name}_*`, "allow")),
     ...staleUserMcpServers.map((name) => rule(`${name}_*`, "deny")),
   ].toSorted((left, right) => left.action.length - right.action.length);
+
+// A bare launch that names individual T3 tools keeps them listed upfront: its credential
+// hides tool_search, so deferral would hide those tools too.
+function t3McpHeaders(authorization: string, bare: ThreadBare | undefined) {
+  return bareT3ToolNames(bare) === undefined
+    ? { Authorization: authorization, [McpProviderSession.MCP_TOOL_EXPOSURE_HEADER]: "deferred" }
+    : { Authorization: authorization };
+}
 
 // OpenCode 2.3.2 permission actions. The key is options.permission or the
 // underscored effective name (`opencode_session_move`), never a dotted id.
@@ -5430,9 +5443,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             config: new Mcp.RemoteConfig({
               type: "remote",
               url: mcpSession!.endpoint,
-              // OpenCode 2's code mode already lists a partial catalog and finds the rest with
-              // its own `search`, so deferring behind T3's `tool_search` would only hide tools.
-              headers: { Authorization: wanted.credential },
+              // OpenCode 2 denies execute for every resource, which removes Code Mode and lists
+              // MCP tools directly. deferred keeps that list to the core set plus tool_search.
+              // OpenCode reloads those direct tools on notifications/tools/list_changed.
+              headers: t3McpHeaders(wanted.credential, bare),
               oauth: false,
             }),
           })
