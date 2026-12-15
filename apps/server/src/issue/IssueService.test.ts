@@ -168,6 +168,8 @@ function projectServiceLayer(projects: ReadonlyArray<OrchestrationProjectShell>)
       bootstrap: unexpected("ProjectService.bootstrap"),
       update: unexpected("ProjectService.update"),
       finishClone: unexpected("ProjectService.finishClone"),
+      // Fork: projects can be restored.
+      restore: unexpected("ProjectService.restore"),
       delete: unexpected("ProjectService.delete"),
       getById: unexpected("ProjectService.getById"),
       getByWorkspaceRoot: unexpected("ProjectService.getByWorkspaceRoot"),

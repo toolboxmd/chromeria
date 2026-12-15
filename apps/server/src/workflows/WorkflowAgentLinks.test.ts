@@ -63,6 +63,9 @@ const peer = (answers: Record<string, ReadonlyArray<unknown>>, disabled?: string
             const answer = left.get(input.tool)?.shift();
             return isFailure(answer) ? Effect.fail(answer) : decodeAnswer(input.success, answer);
           }),
+        // Fork: the peer client also uploads attachments and runs a lifecycle; workflows use neither.
+        uploadAttachment: () => Effect.die("unused peer attachment upload"),
+        start: Effect.void,
       }),
     ),
     peerLinksLayer(disabled),

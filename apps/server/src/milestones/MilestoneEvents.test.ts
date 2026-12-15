@@ -190,6 +190,8 @@ const serve = Effect.gen(function* () {
         Layer.succeed(
           McpSessionRegistry.McpSessionRegistry,
           McpSessionRegistry.McpSessionRegistry.of({
+            // Fork: the registry also resolves a thread's MCP scope.
+            scopeForThread: () => Effect.undefined,
             issue: ({ threadId, providerInstanceId }) =>
               Effect.succeed({
                 config: {

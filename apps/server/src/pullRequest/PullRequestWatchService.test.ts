@@ -1,5 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
+  CommandId,
   EventId,
   ProjectId,
   ProviderInstanceId,
@@ -210,6 +211,8 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
   );
   return {
     commands,
+    // Fork: the caller's command id and purpose reach the watch command.
+    service,
     getThread: () => engine.getThreadShell(THREAD_ID),
     setWatching: (watching: boolean, target: PullRequestTarget) =>
       service.setWatching({ threadId: THREAD_ID, target, watching }),
@@ -272,6 +275,32 @@ describe("PullRequestWatchService", () => {
           url: "https://github.com/t3tools/t3code/pull/9",
         });
         expect(result).toMatchObject({ wasWatching: false, checksState: "passing" });
+      }),
+    ),
+  );
+
+  // Fork: MCP watches carry their request's command id and execution purpose.
+  it.effect("a watch keeps the caller's command id and purpose", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const purposeIntent = { version: 1, intent: { type: "unscoped" } } as const;
+        yield* harness.service.setWatching({
+          threadId: THREAD_ID,
+          target: { repository: "t3tools/t3code", number: 9 },
+          watching: true,
+          commandId: CommandId.make("server:mcp-pr-watch:request-1"),
+          purposeIntent,
+        });
+        expect(yield* Ref.get(harness.commands)).toMatchObject([
+          {
+            type: "thread.pull-request.watch",
+            commandId: "server:mcp-pr-watch:request-1",
+            purposeIntent,
+            number: 9,
+            watching: true,
+          },
+        ]);
       }),
     ),
   );

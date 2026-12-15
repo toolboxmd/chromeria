@@ -22,6 +22,7 @@ import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -62,6 +63,8 @@ const makeHarness = Effect.fn(function* (options: {
   readonly opening?: Deferred.Deferred<void>;
   readonly previousSession?: TerminalSessionSnapshot;
   readonly shell?: string;
+  // Fork: lets a case read a linked or unreadable thread origin.
+  readonly getThreadShell?: ProjectionStore.ProjectionStoreV2["Service"]["getThreadShell"];
 }) {
   const listeners = new Set<(event: TerminalEvent) => Effect.Effect<void>>();
   const openedSessions: TerminalSessionSnapshot[] = [];
@@ -184,7 +187,18 @@ const makeHarness = Effect.fn(function* (options: {
         Layer.mergeAll(
           terminals,
           layerProjectService,
-          layerProjectionStore,
+          options.getThreadShell === undefined
+            ? layerProjectionStore
+            : Layer.effect(
+                ProjectionStore.ProjectionStoreV2,
+                Effect.gen(function* () {
+                  const store = yield* ProjectionStore.ProjectionStoreV2;
+                  return ProjectionStore.ProjectionStoreV2.of({
+                    ...store,
+                    getThreadShell: options.getThreadShell!,
+                  });
+                }),
+              ).pipe(Layer.provide(layerProjectionStore)),
           layerSettings,
           layerNode,
         ),
@@ -240,6 +254,28 @@ describe("ProjectSetupScriptRunner", () => {
       const submitted = yield* Queue.take(writes);
       expect(submitted).toContain("$global:LASTEXITCODE");
       expect(submitted).not.toContain("\x1b[200~");
+    }),
+  );
+
+  // Fork: a linked environment's thread never runs this environment's setup script.
+  it.effect("skips a linked environment's thread and refuses one whose origin cannot be read", () =>
+    Effect.gen(function* () {
+      const linked = yield* makeHarness({
+        getThreadShell: (id) =>
+          Effect.succeed({
+            ...liveThreadShell(id),
+            linkOrigin: { sessionId: "s", label: "Laptop" },
+          }),
+      });
+      expect(yield* linked.start).toEqual({ status: "skipped-for-link" });
+      expect(yield* Queue.size(linked.writes)).toBe(0);
+      const unread = yield* makeHarness({
+        getThreadShell: (id) =>
+          Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId: id })),
+      });
+      const error = yield* unread.start.pipe(Effect.flip);
+      expect(error._tag).toBe("ProjectSetupScriptOperationError");
+      expect(yield* Queue.size(unread.writes)).toBe(0);
     }),
   );
 

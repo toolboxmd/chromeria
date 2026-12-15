@@ -496,7 +496,22 @@ const cancelBackgroundOnlyTask = (
             ...scope,
             thread: { ...scope.thread!, threadId: task.childThreadId! },
           };
-          const delegated = yield* service.delegateTask(childScope, { task: "Reply OK." });
+          // Fork: a child names what its delegated work is for.
+          const delegated = yield* service.delegateTask(childScope, {
+            task: "Reply OK.",
+            purposeIntent: {
+              version: 1,
+              intent: {
+                type: "reference",
+                reference: {
+                  host: "github.com",
+                  repository: "example/repo",
+                  kind: "issue",
+                  number: 1,
+                },
+              },
+            },
+          });
           assert.equal(delegated.status, "starting");
           return undefined;
         }

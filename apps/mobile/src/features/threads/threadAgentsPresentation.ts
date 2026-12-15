@@ -13,11 +13,20 @@ import {
 import { REASONING_EFFORT_OPTION_IDS } from "@t3tools/client-runtime/state/thread-execution";
 import {
   orchestrationV2SubagentDisplayStatus,
+  type EnvironmentId,
   type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadShell,
   type ServerProvider,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 import { msg } from "gt-react-native";
+
+import {
+  threadRelationshipLiveStatus,
+  threadRelationshipLiveStatusLabel,
+  subagentChildTarget,
+} from "@t3tools/client-runtime/state/thread-relationships";
 
 import { m, type MessageResolver } from "../../i18n/messages";
 
@@ -32,6 +41,13 @@ export interface SubagentRowPresentation {
   readonly canOpenThread: boolean;
   /** The linked environment the task runs in, when it runs in one. */
   readonly runsOn: string | null;
+}
+
+export interface SubagentThreadTarget {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  /** Set when the thread is read through the environment that links to it, not opened there. */
+  readonly linked?: { readonly viaEnvironmentId: EnvironmentId; readonly label: string };
 }
 
 function rowTitle(
@@ -75,6 +91,27 @@ function rowStatusLabel(
   }
 }
 
+/** A remote child's own state can be newer than its task's, so rows show and sort by this. */
+export function subagentRowState(
+  subagent: Pick<OrchestrationV2Subagent, "status" | "remoteChild">,
+  child?: OrchestrationV2ThreadShell | null,
+) {
+  const liveStatus = threadRelationshipLiveStatus(child, subagent.remoteChild);
+  const shellStatus = child?.activityRunStatus ?? child?.status;
+  const status =
+    subagent.remoteChild !== undefined && shellStatus != null
+      ? shellStatus === "queued" || shellStatus === "preparing" || shellStatus === "starting"
+        ? "pending"
+        : shellStatus === "rolled_back"
+          ? "interrupted"
+          : shellStatus
+      : subagent.remoteChild?.snapshot !== undefined &&
+          subagent.remoteChild.snapshot.workState !== "result_available"
+        ? "running"
+        : (subagent.remoteChild?.latestResult?.status ?? subagent.status);
+  return { status, liveStatus, live: liveStatus !== null || isActiveSubagentStatus(status) };
+}
+
 export function resolveSubagentRowPresentation(
   subagent: Pick<
     OrchestrationV2Subagent,
@@ -87,18 +124,27 @@ export function resolveSubagentRowPresentation(
     | "childThreadId"
     | "remoteChild"
   >,
-  canOpenRemote = false,
+  _canOpenRemote = false,
+  child?: OrchestrationV2ThreadShell | null,
   resolve: MessageResolver = m,
 ): SubagentRowPresentation {
-  const live = isActiveSubagentStatus(subagent.status);
+  const { status, liveStatus, live } = subagentRowState(subagent, child);
   return {
     title: rowTitle(subagent, resolve),
     detail: subagentCardPreview(subagent),
-    statusLabel: rowStatusLabel(orchestrationV2SubagentDisplayStatus(subagent), resolve),
-    tone: rowTone(subagent.status),
+    statusLabel:
+      subagent.remoteChild?.availability === "stale"
+        ? resolve(msg("Last known state"))
+        : subagent.remoteChild?.stop && !live
+          ? resolve(msg`Stop ${{ state: subagent.remoteChild.stop.state }}`)
+          : (threadRelationshipLiveStatusLabel(liveStatus, resolve) ??
+            rowStatusLabel(
+              status === subagent.status ? orchestrationV2SubagentDisplayStatus(subagent) : status,
+              resolve,
+            )),
+    tone: liveStatus === null ? rowTone(status) : "working",
     live,
-    canOpenThread:
-      subagent.childThreadId !== null || (subagent.remoteChild !== undefined && canOpenRemote),
+    canOpenThread: subagentChildTarget(subagent) !== null,
     runsOn: subagent.remoteChild?.label ?? null,
   };
 }
