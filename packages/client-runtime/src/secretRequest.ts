@@ -2,6 +2,8 @@ import { errorDisplayMessage } from "./errors/translatable.ts";
 import {
   SecretReference,
   secretRequestPageUrl,
+  SECRET_REQUEST_SINGLE_FIELD_NAME,
+  type SecretRequestField,
   type OrchestrationV2TurnItem,
   type SecretProviderId,
   type SecretRequestAnswerInput,
@@ -19,67 +21,20 @@ export type SecretRequestItem = Extract<
   { readonly type: "secret_request" }
 >;
 
-export const secretRequestPrivacyLabel = (
-  item: Pick<SecretRequestItem, "delivery">,
-  resolve: M = mFallback,
-) =>
-  item.delivery === "file"
-    ? resolve(msg("Agent access for 24h"))
-    : resolve(msg("Hidden from agent"));
+/** Fork: every delivery reaches the agent privately, so the short label promises only that. */
+export const secretRequestPrivacyLabel = (_item: SecretRequestItem, resolve: M = mFallback) =>
+  resolve(msg("Kept out of chat"));
 
-/** A `file` request lets the agent's commands read the value, so its card must not promise more. */
 export const secretRequestPrivacyNote = (
-  item: Pick<SecretRequestItem, "delivery" | "fields">,
+  item: Pick<SecretRequestItem, "destination">,
   resolve: M = mFallback,
 ) =>
-  item.delivery !== "file"
-    ? resolve(msg("Stored securely, never shown to the agent"))
-    : item.fields === undefined
-      ? resolve(
-          msg("Kept out of chat, in a private file this agent's commands can read for 24 hours"),
-        )
-      : resolve(
-          msg("Kept out of chat, in private files this agent's commands can read for 24 hours"),
-        );
-const SECRET_REQUEST_DEFAULT_PLACEHOLDER = msg("Paste the secret");
-
-export interface SecretRequestInput {
-  /** Key in the card's values: the field name, or "" for a request without fields. */
-  readonly key: string;
-  readonly label: string;
-  readonly placeholder: string;
-  /** Masked, with a toggle to show it. */
-  readonly secret: boolean;
-  /** May be left empty. */
-  readonly optional: boolean;
-}
-
-export function secretRequestInputs(
-  item: Pick<SecretRequestItem, "label" | "placeholder" | "fields">,
-  resolve: M = mFallback,
-): ReadonlyArray<SecretRequestInput> {
-  if (item.fields === undefined) {
-    return [
-      {
-        key: "",
-        label: item.label,
-        placeholder: item.placeholder ?? resolve(SECRET_REQUEST_DEFAULT_PLACEHOLDER),
-        secret: true,
-        optional: false,
-      },
-    ];
-  }
-  return item.fields.map((field) => {
-    const optional = field.optional === true;
-    return {
-      key: field.name,
-      label: optional ? resolve(msg`${{ label: field.label }} (optional)`) : field.label,
-      placeholder: field.placeholder ?? "",
-      secret: field.secret !== false,
-      optional,
-    };
-  });
-}
+  item.destination === undefined
+    ? resolve(msg("Sent privately to the agent, never shown in chat"))
+    : resolve(
+        msg`Sent privately to ${{ environment: item.destination.environmentLabel }} for project ${{ projectId: item.destination.projectId }}, never shown in chat`,
+      );
+export const SECRET_REQUEST_DEFAULT_PLACEHOLDER = msg("Paste the secret");
 
 // Backticks, <angle brackets> and markdown link targets (balanced parentheses allowed) keep their
 // exact text; a bare link drops trailing sentence punctuation.
@@ -299,43 +254,80 @@ export function secretRequestReference(
     : undefined;
 }
 
-/** A card value by input key. Own keys only: a field may be named `constructor`. */
-export const secretRequestValue = (values: Readonly<Record<string, string>>, key: string) =>
-  Object.hasOwn(values, key) ? (values[key] ?? "") : "";
+/**
+ * The inputs a card shows: its fields, or one field titled by the request itself. An optional
+ * field's label says so.
+ */
+export function secretRequestFields(
+  item: Pick<SecretRequestItem, "label" | "placeholder" | "fields">,
+  resolve: M = mFallback,
+): ReadonlyArray<SecretRequestField> {
+  if (item.fields === undefined) {
+    return [
+      {
+        name: SECRET_REQUEST_SINGLE_FIELD_NAME,
+        label: item.label,
+        ...(item.placeholder === undefined ? {} : { placeholder: item.placeholder }),
+      },
+    ];
+  }
+  return item.fields.map((field) =>
+    field.optional === true
+      ? { ...field, label: resolve(msg`${{ label: field.label }} (optional)`) }
+      : field,
+  );
+}
+
+const hasValue = (values: ReadonlyMap<string, string>, name: string) =>
+  (values.get(name) ?? "").trim().length > 0;
+
+/** Whether every required field, and at least one, has a value; otherwise Save stays disabled. */
+export function secretRequestComplete(
+  item: Pick<SecretRequestItem, "label" | "placeholder" | "fields">,
+  values: ReadonlyMap<string, string>,
+): boolean {
+  const fields = secretRequestFields(item);
+  return (
+    fields.every((field) => field.optional === true || hasValue(values, field.name)) &&
+    fields.some((field) => hasValue(values, field.name))
+  );
+}
 
 export type SecretRequestReply =
-  /** Keyed by `SecretRequestInput.key`. */
-  | { readonly type: "save"; readonly values: Readonly<Record<string, string>> }
-  /** Single-value cards only: the server reads it through `source`. */
+  | { readonly type: "save"; readonly values: ReadonlyMap<string, string> }
   | { readonly type: "reference"; readonly source: SecretRequestSource; readonly reference: string }
   | { readonly type: "decline" };
 
-/** Null until every required input (and at least one) has a value, or while a reference is not `source`'s syntax. */
 export function secretRequestAnswerInput(
-  item: Pick<SecretRequestItem, "id" | "threadId" | "label" | "placeholder" | "fields">,
+  item: Pick<SecretRequestItem, "id" | "threadId"> &
+    Partial<Pick<SecretRequestItem, "label" | "placeholder" | "fields">>,
   answer: SecretRequestReply,
 ): SecretRequestAnswerInput | null {
-  const base = { threadId: item.threadId, turnItemId: item.id };
-  if (answer.type === "decline") return { ...base, answer: { type: "decline" } };
+  if (answer.type === "decline") {
+    return { threadId: item.threadId, turnItemId: item.id, answer: { type: "decline" } };
+  }
   if (answer.type === "reference") {
-    const reference =
-      item.fields === undefined
-        ? secretRequestReference(answer.source, answer.reference)
-        : undefined;
-    return reference === undefined ? null : { ...base, answer: { type: "reference", reference } };
+    if (item.fields !== undefined) return null;
+    const reference = secretRequestReference(answer.source, answer.reference);
+    return reference === undefined
+      ? null
+      : { threadId: item.threadId, turnItemId: item.id, answer: { type: "reference", reference } };
   }
-  const entries: Array<readonly [string, string]> = [];
-  for (const input of secretRequestInputs(item)) {
-    const value = secretRequestValue(answer.values, input.key).trim();
-    if (value.length > 0) entries.push([input.key, value]);
-    else if (!input.optional) return null;
-  }
-  if (entries.length === 0) return null;
-  if (item.fields === undefined) {
-    return { ...base, answer: { type: "save", secret: entries[0]?.[1] ?? "" } };
-  }
-
-  return { ...base, answer: { type: "save", values: Object.fromEntries(entries) } };
+  // oxlint-disable-next-line t3code/no-untranslated-copy -- only fills the type for field names; never shown
+  const card = { ...item, label: item.label ?? "Secret" };
+  if (!secretRequestComplete(card, answer.values)) return null;
+  // An optional field left empty is left out.
+  const entries = secretRequestFields(card)
+    .filter((field) => hasValue(answer.values, field.name))
+    .map((field) => [field.name, answer.values.get(field.name) ?? ""] as const);
+  const secrets = Object.fromEntries(entries);
+  const secret = item.fields === undefined ? entries[0]?.[1] : undefined;
+  // A card without fields is answered as servers before multi-field cards expect.
+  return {
+    threadId: item.threadId,
+    turnItemId: item.id,
+    answer: secret !== undefined ? { type: "save", secret } : { type: "save", secrets },
+  };
 }
 
 const USER_FACING_FAILURE_TAGS = new Set(["SecretRequestError", "EnvironmentAuthorizationError"]);
