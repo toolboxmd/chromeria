@@ -18,7 +18,6 @@ import {
   ChevronDownIcon,
   ChevronUpIcon,
   FileIcon,
-  MailIcon,
   PaperclipIcon,
   SendIcon,
   XIcon,
@@ -164,7 +163,7 @@ export function OutboundMessageCard(props: {
         className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-2xl px-3 py-2.5 text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
         <span className="flex size-7.5 shrink-0 items-center justify-center rounded-lg bg-info">
-          <MailIcon aria-hidden className="size-4.5 fill-white stroke-info" />
+          <MailAppGlyph />
         </span>
         <span className="shrink-0 text-sm font-semibold">{gt`Mail`}</span>
         <Badge variant={STATUS_BADGE[status]} className="shrink-0">
@@ -286,6 +285,23 @@ export function OutboundMessageCard(props: {
         </div>
       ) : null}
     </section>
+  );
+}
+
+/** A white envelope whose flap stays visible; lucide's Mail draws its flap under the body, so a filled body hides it. */
+function MailAppGlyph() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden className="size-5.5">
+      <rect x="2" y="4.5" width="20" height="15" rx="2.5" className="fill-white" />
+      <path
+        d="m3 6.5 9 6.25 9-6.25"
+        fill="none"
+        className="stroke-info"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
   );
 }
 
