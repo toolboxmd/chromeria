@@ -530,41 +530,39 @@ const userMcpRules = (
     ...staleUserMcpServers.map((name) => rule(`${name}_*`, "deny")),
   ].toSorted((left, right) => left.action.length - right.action.length);
 
-// Permission actions, not tool titles. `opencode.*` / `opencode_*` cover the 2.3.2 namespace
-// ids (`opencode.automation_create`) and the underscored actions (`opencode_watch_mcp_event`).
-// Short names cover a registration that checks the unprefixed tool name. Missing actions no-op.
+// OpenCode 2.3.2 permission actions. The key is options.permission or the
+// underscored effective name (`opencode_session_move`), never a dotted id.
+// No `opencode_*`: that also hides a user MCP tool such as `opencode_docs_search`.
+// `edit` also gates write, patch, and opencode_worktree_remove. `task` aliases subagent.
 const HIDDEN_NATIVE_ACTIONS = [
   "browser",
   "websearch",
-  "task",
   "subagent",
   "todowrite",
-  "todoread",
   "webfetch",
   "execute",
   "experimental_image_generate",
-  "list",
-  "lsp",
-  "batch",
-  "codesearch",
-  "multiedit",
-  "apply_patch",
-  "opencode.*",
-  "opencode_*",
-  "automation_create",
-  "automation_list",
-  "automation_pause",
-  "automation_resume",
-  "automation_delete",
-  "session_rename",
-  "session_move",
-  "worktree_create",
-  "worktree_list",
-  "models",
-  "artifact_create",
-  "artifact_read",
-  "artifact_update",
-  "artifact_delete",
+  "opencode_session_rename",
+  "opencode_session_move",
+  "opencode_worktree_create",
+  "opencode_worktree_list",
+  "opencode_models",
+  "opencode_automation_create",
+  "opencode_automation_list",
+  "opencode_automation_pause",
+  "opencode_automation_resume",
+  "opencode_automation_delete",
+  "opencode_artifact_create",
+  "opencode_artifact_read",
+  "opencode_artifact_update",
+  "opencode_artifact_delete",
+  "opencode_list_mcp_resources",
+  "opencode_read_mcp_resource",
+  "opencode_watch_mcp_event",
+  "console_watch_watch",
+  "console_watch_unwatch",
+  "console_watch_watches",
+  "console_watch_events",
 ] as const;
 
 interface UserToolRules {
@@ -605,8 +603,8 @@ const sessionRules = (
   ...t3McpRules(mcpServerName, userTools.mcpServers, userTools.staleMcpServers),
   // OpenCode 2.3.2 hides a tool when the last rule for its permission denies "*".
   // These follow full access and saved grants, and user MCP allows still win after them.
-  // Glob and grep stay: Claude's preset and bare list both keep them. `edit` also gates
-  // write, patch and worktree_remove. The skill deny names only `browser`.
+  // Glob and grep stay. `edit` also gates write, patch, and opencode_worktree_remove.
+  // The skill deny names only `browser`.
   ...HIDDEN_NATIVE_ACTIONS.map((action) => rule(action, "deny")),
   { action: "skill", resource: "browser", effect: "deny" },
   ...userMcpRules(userTools.mcpServers, userTools.staleMcpServers),
