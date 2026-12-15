@@ -6,6 +6,7 @@ import {
   preloadThreadPullRequestsPanel,
 } from "./chat/rightPanelSurfacePreload";
 import { m, type MessageResolver } from "../i18n/messages";
+import { parseIssueUrl } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   threadRuntimeIsActive,
@@ -42,7 +43,9 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import {
   Bot,
+  CircleDot,
   CircleDotIcon,
+  Network,
   Smartphone,
   ChevronDown,
   ChevronLeft,
@@ -184,6 +187,8 @@ export interface RightPanelTabsProps {
   onAddSubagents?: (() => void) | undefined;
   /** Absent where side chats are not offered. */
   onAddSideChat?: (() => void) | undefined;
+  /** Fork: the project's feature map (toolboxmd/chromeria#235); absent where there is none. */
+  onAddMap?: () => void;
   browserAvailable: boolean;
   terminalAvailable: boolean;
   diffAvailable: boolean;
@@ -196,6 +201,7 @@ export interface RightPanelTabsProps {
   sideChatAvailable?: boolean;
   /** Overrides the default reason while side chats are available but cannot start. */
   sideChatDisabledReason?: string | null;
+  mapAvailable?: boolean;
   pullRequestStatusSeeds?: Readonly<Record<string, PullRequestTabStatusSeed>>;
   children: ReactNode;
 }
@@ -224,6 +230,7 @@ const SURFACE_DISABLED_REASONS = {
   device: msg("Devices are only available from a thread."),
   subagents: msg("This thread has no subagents yet."),
   sideChat: msg("Side chats start after the first message."),
+  map: msg("The map is only available for a GitHub project on a server that reads it."),
 } as const;
 
 // Closed keepMounted popups must stop blocking shortcuts once their exit transition ends.
@@ -251,6 +258,7 @@ const SURFACE_UNAVAILABLE_HINTS = {
   device: msg("Available from a thread."),
   subagents: msg("No subagents in this thread yet."),
   sideChat: msg("Available after the first message."),
+  map: msg("Available for GitHub projects."),
 } as const;
 
 type TabContextMenuAction =
@@ -378,6 +386,8 @@ function RightPanelEmptyState(props: {
   onAddSubagents?: (() => void) | undefined;
   /** Absent where side chats are not offered. */
   onAddSideChat?: (() => void) | undefined;
+  /** Fork: the project's feature map (toolboxmd/chromeria#235); absent where there is none. */
+  onAddMap?: () => void;
   browserAvailable: boolean;
   terminalAvailable: boolean;
   diffAvailable: boolean;
@@ -388,6 +398,7 @@ function RightPanelEmptyState(props: {
   subagentsAvailable: boolean;
   sideChatAvailable: boolean;
   sideChatDisabledReason: string | null;
+  mapAvailable?: boolean;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -480,6 +491,15 @@ function RightPanelEmptyState(props: {
           },
         ]
       : []),
+    {
+      // Fork: the project's feature map (toolboxmd/chromeria#235).
+      label: msg({ context: "right panel surface showing the project feature map" })`Map`,
+      icon: Network,
+      shortcut: "A",
+      available: props.mapAvailable === true && props.onAddMap !== undefined,
+      disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.map),
+      onClick: () => props.onAddMap?.(),
+    },
   ] as const;
 
   type SurfaceAction = (typeof actions)[number];
@@ -568,7 +588,7 @@ function RightPanelEmptyState(props: {
           {actions.map((action) =>
             action.available ? (
               <div
-                key={action.label}
+                key={action.shortcut}
                 className="group relative"
                 onMouseEnter={() => setHighlight(availableActions.indexOf(action))}
                 onMouseLeave={() =>
@@ -630,7 +650,7 @@ function RightPanelEmptyState(props: {
               </div>
             ) : (
               <DisabledReasonTooltip
-                key={action.label}
+                key={action.shortcut}
                 reason={action.disabledReason}
                 trigger={
                   <div
@@ -681,6 +701,12 @@ function surfaceTitle(
     case "issue":
       // A git host numbers its issues; a tracker with keys of its own, such as Linear, names them.
       return /^\d+$/.test(surface.key) ? `#${surface.key}` : surface.key;
+    case "github-issue": {
+      const issue = parseIssueUrl(surface.url);
+      return issue === null ? resolve(msg("Issue")) : `#${issue.number}`;
+    }
+    case "map":
+      return resolve(msg({ context: "right panel surface showing the project feature map" })`Map`);
     case "device":
       return surface.title ?? surface.target?.name ?? resolve(msg("Device"));
     case "thread":
@@ -803,6 +829,10 @@ function SurfaceIcon({
       return <MessagesSquare className="size-3 shrink-0" />;
     case "workflow-run":
       return <WorkflowIcon className="size-3 shrink-0" />;
+    case "github-issue":
+      return <CircleDot className="size-3 shrink-0" />;
+    case "map":
+      return <Network className="size-3 shrink-0" />;
     case "device":
       return surface.target?.platform === "ios" ? (
         <AppleIcon className="size-3 shrink-0" />
@@ -1423,6 +1453,15 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
           },
         ]
       : []),
+    {
+      // Fork: the project's feature map (toolboxmd/chromeria#235).
+      label: msg({ context: "right panel surface showing the project feature map" })`Map`,
+      icon: Network,
+      shortcut: "A",
+      available: props.mapAvailable === true && props.onAddMap !== undefined,
+      disabledReason: messages(SURFACE_DISABLED_REASONS.map),
+      onClick: () => props.onAddMap?.(),
+    },
   ] as const;
   const canAddSurface = addSurfaceActions.some((action) => action.available);
 
@@ -1837,7 +1876,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                       const Icon = action.icon;
                       if (action.label === "Browser" && action.available) {
                         return (
-                          <MenuSub key={action.label}>
+                          <MenuSub key={action.shortcut}>
                             <MenuSubTrigger
                               className="[&>svg:last-child]:ms-0"
                               aria-keyshortcuts={action.shortcut}
@@ -1877,7 +1916,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                       }
                       return (
                         <SurfaceMenuItem
-                          key={action.label}
+                          key={action.shortcut}
                           available={action.available}
                           disabledReason={action.disabledReason}
                           shortcut={action.shortcut}
@@ -1969,6 +2008,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             onAddDevice={props.onAddDevice}
             onAddSubagents={props.onAddSubagents}
             onAddSideChat={props.onAddSideChat}
+            {...(props.onAddMap === undefined ? {} : { onAddMap: props.onAddMap })}
             browserAvailable={props.browserAvailable}
             terminalAvailable={props.terminalAvailable}
             diffAvailable={props.diffAvailable}
@@ -1979,6 +2019,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             subagentsAvailable={props.subagentsAvailable === true}
             sideChatAvailable={props.sideChatAvailable === true}
             sideChatDisabledReason={props.sideChatDisabledReason ?? null}
+            mapAvailable={props.mapAvailable === true}
           />
         ) : (
           props.children
