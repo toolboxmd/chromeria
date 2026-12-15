@@ -737,9 +737,8 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
         : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),
     },
   );
-  const startFirstTurn = Effect.gen(function* () {
+  const createThread = Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
     const threadId = ThreadId.make(`thread:${name}`);
     yield* orchestrator.dispatch({
       type: "thread.create",
@@ -755,6 +754,12 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
       createdBy: "user",
       creationSource: "web",
     });
+    return threadId;
+  });
+  const startFirstTurn = Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const threadId = yield* createThread;
     const running = yield* orchestrator.streamDomainEvents.pipe(
       Stream.filter(
         (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
@@ -784,7 +789,17 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     yield* (yield* ThreadCommandExecutor.ThreadCommandExecutor).withLock(threadId, Effect.void);
     return threadId;
   });
-  return { cwd, events, started, steered, steeredSelections, interrupted, layer, startFirstTurn };
+  return {
+    cwd,
+    events,
+    started,
+    steered,
+    steeredSelections,
+    interrupted,
+    layer,
+    createThread,
+    startFirstTurn,
+  };
 });
 
 it.effect.each([
@@ -6381,6 +6396,70 @@ it.effect(
           ThreadManagementService.layer.pipe(
             Layer.provideMerge(layer),
             Layer.provideMerge(SqlitePersistence.layerMemory),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provide(
+              CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+            ),
+          ),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "reopens an unclaimed Send when startup interrupts an idle thread before provider acceptance",
+  () =>
+    Effect.gen(function* () {
+      const { layer, createThread, started } =
+        yield* nextTurnSelectionHarness("mail-before-acceptance");
+      yield* Effect.gen(function* () {
+        const manager = yield* ThreadManagementService.ThreadManagementService;
+        const mail = yield* manager.outboundMessages;
+        const threadId = yield* createThread;
+        const fields = { to: "b@example.org", subject: "Lunch", body: "Today?", attachmentIds: [] };
+        const card = yield* mail.record({
+          threadId,
+          commandId: CommandId.make("mail-before-start"),
+          chips: [],
+          envelope: {
+            from: "a@example.org",
+            to: fields.to,
+            cc: "",
+            subject: fields.subject,
+            body: fields.body,
+            replyToMessageId: null,
+            attachments: [],
+          },
+        });
+        const ref = { threadId, ...card };
+        const pending = yield* mail.send({ ...ref, fields }, manager.sendToThread);
+        assert.isTrue(pending.status === "sending" && !pending.claimed);
+        assert.isEmpty(started);
+        const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService.pipe(
+          Effect.provide(
+            ProviderRuntimeRecovery.layer.pipe(
+              Layer.provide(Layer.mergeAll(ServerSettings.layerTest(), layerIdAllocator)),
+            ),
+          ),
+        );
+        yield* mail.recover(() => Effect.die("No files exist before claim"));
+        yield* recovery.reconcile("startup");
+        yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).drain();
+        const recovered = yield* mail.load(ref);
+        assert.equal(recovered.status, "failed");
+        assert.equal(
+          (yield* Effect.flip(mail.claim({ ...ref, revision: pending.revision }))).code,
+          "conflict",
+        );
+        assert.equal(
+          (yield* mail.edit({ ...ref, revision: recovered.revision, fields })).status,
+          "draft",
+        );
+        assert.isEmpty(started);
+      }).pipe(
+        Effect.provide(
+          ThreadManagementService.layer.pipe(
+            Layer.provideMerge(layer),
             Layer.provide(ServerSettings.layerTest()),
             Layer.provide(
               CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),

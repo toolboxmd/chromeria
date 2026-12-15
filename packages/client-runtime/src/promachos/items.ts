@@ -375,7 +375,7 @@ export interface OutboundMailDraft {
   readonly state: () => OutboundMailDraftState;
   readonly receive: (message: OutboundMessage) => void;
   readonly edit: (fields: OutboundMailFields) => void;
-  readonly send: () => Promise<OutboundMailResult | null>;
+  readonly send: (shown?: OutboundMailFields) => Promise<OutboundMailResult | null>;
   readonly chip: (chip: string) => Promise<OutboundMailResult | null>;
   readonly dispose: () => void;
 }
@@ -473,6 +473,7 @@ export function createOutboundMailDraft(options: {
       failure = result.failure;
     }
     changed();
+    return result;
   };
   const startTimer = () => {
     cancelTimer?.();
@@ -494,9 +495,11 @@ export function createOutboundMailDraft(options: {
     failure = null;
     changed();
     return serially(async () => {
-      if (kind === "chip" && local !== null) await save();
-      const shown = local ?? outboundMailFields(message);
-      const result = await settle(run(message.revision, shown));
+      const flushed = kind === "chip" && local !== null ? await save() : undefined;
+      const result =
+        flushed && !flushed.ok
+          ? flushed
+          : await settle(run(message.revision, local ?? outboundMailFields(message)));
       pending = null;
       if (result.ok) {
         local = null;
@@ -524,7 +527,8 @@ export function createOutboundMailDraft(options: {
       changed();
       startTimer();
     },
-    send: () => act("send", (revision, fields) => options.transport.send(revision, fields)),
+    send: (shown) =>
+      act("send", (revision, fields) => options.transport.send(revision, shown ?? fields)),
     chip: (chip) => act("chip", (revision) => options.transport.chip(revision, chip)),
     dispose: () => {
       disposed = true;

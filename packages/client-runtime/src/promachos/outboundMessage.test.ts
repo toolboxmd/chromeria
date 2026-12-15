@@ -59,7 +59,7 @@ const saved = (revision: number, body: string, status = "draft" as const): Outbo
   envelope: { ...base.envelope, body },
 });
 
-function harness() {
+function harness(initial: OutboundMessage = draft) {
   const calls: Array<{ kind: string; revision: number; value: OutboundMailFields | string }> = [];
   const answers: Array<(result: OutboundMailResult) => void> = [];
   const timers: Array<() => void> = [];
@@ -69,11 +69,15 @@ function harness() {
       answers.push((result) =>
         result.ok
           ? resolve(result.message)
-          : reject(new OutboundMessageError({ code: "conflict", message: result.failure.message })),
+          : reject(
+              result.failure.kind === "unavailable"
+                ? new Error(result.failure.message)
+                : new OutboundMessageError({ code: "conflict", message: result.failure.message }),
+            ),
       );
     });
   const mail = createOutboundMailDraft({
-    initial: draft,
+    initial,
     transport: { edit: call("edit"), send: call("send"), chip: call("chip") },
     onChange: () => undefined,
     schedule: (run) => {
@@ -150,4 +154,49 @@ it("drops local edits once another device sends the mail", () => {
   mail.edit(fields("Unsent words"));
   mail.receive({ ...saved(2, "Sent words"), status: "sent", messageId: "m-1" });
   expect(mail.state()).toMatchObject({ unsaved: false, fields: fields("Sent words") });
+});
+
+it("keeps offline edits when another device saves before a chip can flush them", async () => {
+  const { mail, calls, flushTimers, answer } = harness(saved(0, "Original"));
+  mail.edit(fields("Offline edit"));
+  await flushTimers();
+  await answer({ ok: false, failure: { kind: "unavailable", message: "Offline" } });
+  expect(mail.state().failure?.kind).toBe("unavailable");
+  mail.receive(saved(1, "Their edit"));
+  const request = mail.chip("Shorter");
+  const failure = { kind: "conflict", message: "Changed" } as const;
+  await answer({ ok: false, failure });
+  expect(calls.map((call) => [call.kind, call.revision])).toEqual([
+    ["edit", 0],
+    ["edit", 0],
+  ]);
+  expect(await request).toEqual({ ok: false, failure });
+  expect(mail.state()).toMatchObject({
+    fields: fields("Offline edit"),
+    unsaved: true,
+    conflict: true,
+    failure,
+    pending: null,
+  });
+});
+
+it("sends the visible native editor fields when the watch has newer text", async () => {
+  const { mail, calls, answer } = harness();
+  const shown = { ...mail.state().fields, body: "Still visible" };
+  mail.receive({
+    ...saved(2, "Remote"),
+    envelope: {
+      ...base.envelope,
+      to: "other@example.org",
+      subject: "Remote subject",
+      body: "Remote",
+    },
+  });
+  const sent = mail.send(shown);
+  await answer({
+    ok: true,
+    message: { ...saved(3, shown.body), status: "sending", claimed: false },
+  });
+  expect(await sent).toMatchObject({ ok: true });
+  expect(calls).toEqual([{ kind: "send", revision: 2, value: shown }]);
 });

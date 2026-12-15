@@ -10,9 +10,17 @@ import type {
   TurnItemId,
 } from "@t3tools/contracts";
 import { msg } from "gt-i18n";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState, type Ref } from "react";
 import { type StackNavigationProp, useNavigation } from "nitro-ui-navigation";
-import { Image, ScrollView, ScrollViewContent, Text, TextInput, View } from "nitro-ui-renderer";
+import {
+  Image,
+  ScrollView,
+  ScrollViewContent,
+  Text,
+  TextInput,
+  type TextInputRef,
+  View,
+} from "nitro-ui-renderer";
 
 import {
   type MessageResolver as M,
@@ -111,6 +119,16 @@ export function OutboundMailCard(props: {
   const expanded = toggled?.status === message.status ? toggled.expanded : !display.collapsed;
   const [editing, setEditing] = useState(false);
   const isEditing = editing && display.editable && state.pending === null;
+  const recipient = useRef<TextInputRef>(null);
+  const subject = useRef<TextInputRef>(null);
+  const body = useRef<TextInputRef>(null);
+  // Nitro reads defaultValue only at mount. setText preserves the selection without remounting.
+  useLayoutEffect(() => {
+    if (!isEditing || state.unsaved) return;
+    recipient.current?.setText(fields.to);
+    subject.current?.setText(fields.subject);
+    body.current?.setText(fields.body);
+  }, [isEditing, state.unsaved, fields.to, fields.subject, fields.body]);
   const attachments = message.envelope.attachments.filter((file) =>
     fields.attachmentIds.includes(file.id),
   );
@@ -199,6 +217,7 @@ export function OutboundMailCard(props: {
         <View layout={{ gap: 12, paddingLeft: 16, paddingRight: 16, paddingBottom: 16 }}>
           {isEditing ? (
             <TextInput
+              ref={subject}
               defaultValue={fields.subject}
               placeholder={m(msg("Subject"))}
               onTextChanged={(change) => editFields({ subject: change.text })}
@@ -216,6 +235,7 @@ export function OutboundMailCard(props: {
             />
             <HeaderRow
               label={m(msg({ context: "mail recipient" })`To`)}
+              inputRef={recipient}
               value={fields.to}
               onChange={
                 isEditing ? (to) => editFields({ to: to.replace(/[\r\n]/g, "") }) : undefined
@@ -230,6 +250,7 @@ export function OutboundMailCard(props: {
           </View>
           {isEditing ? (
             <TextInput
+              ref={body}
               defaultValue={fields.body}
               multiline
               onTextChanged={(change) => editFields({ body: change.text })}
@@ -318,8 +339,14 @@ export function OutboundMailCard(props: {
                   fullWidth
                   disabled={state.pending !== null || fields.to.trim() === ""}
                   onPress={() => {
+                    const shown = {
+                      ...fields,
+                      to: recipient.current?.text ?? fields.to,
+                      subject: subject.current?.text ?? fields.subject,
+                      body: body.current?.text ?? fields.body,
+                    };
                     setEditing(false);
-                    void draft.send();
+                    void draft.send(shown);
                   }}
                 />
               </View>
@@ -347,6 +374,7 @@ export function OutboundMailCard(props: {
 function HeaderRow(props: {
   readonly label: string;
   readonly value: string;
+  readonly inputRef?: Ref<TextInputRef>;
   readonly onChange?: ((value: string) => void) | undefined;
 }) {
   const theme = useTheme();
@@ -368,6 +396,7 @@ function HeaderRow(props: {
         </Text>
         {props.onChange ? (
           <TextInput
+            ref={props.inputRef}
             defaultValue={props.value}
             onTextChanged={(change) => props.onChange?.(change.text)}
             layout={{ flex: 1, height: 32 }}

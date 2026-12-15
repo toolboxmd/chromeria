@@ -32,8 +32,8 @@ export const ensureOutboundMessages = Effect.gen(function* () {
   yield* sql`CREATE TABLE IF NOT EXISTS outbound_messages (
     thread_id TEXT NOT NULL, item_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, message TEXT NOT NULL
   )`;
-  yield* sql`CREATE INDEX IF NOT EXISTS outbound_messages_claimed ON outbound_messages(item_id)
-    WHERE json_extract(message,'$.claimed') = 1`;
+  yield* sql`CREATE INDEX IF NOT EXISTS outbound_messages_sending ON outbound_messages(item_id)
+    WHERE json_extract(message,'$.status') = 'sending'`;
 });
 
 type Item = Extract<OrchestrationV2TurnItem, { type: "outbound_message" }>;
@@ -349,18 +349,29 @@ export const makeOutboundMessages = Effect.fn("OutboundMessages.make")(function*
       thread_id: string;
       item_id: string;
       revision: number;
-    }>`SELECT thread_id,item_id,revision FROM outbound_messages WHERE json_extract(message,'$.claimed') = 1`;
+    }>`SELECT thread_id,item_id,revision FROM outbound_messages WHERE json_extract(message,'$.status') = 'sending'`;
     for (const row of rows) {
       const ref = {
         threadId: ThreadId.make(row.thread_id),
         itemId: TurnItemId.make(row.item_id),
         revision: row.revision,
       };
-      yield* report(ref, {
-        status: "failed",
-        error: "Delivery unknown after restart. Check sent mail before sending again.",
+      yield* Effect.gen(function* () {
+        const item = yield* read(ref);
+        const message = item.outboundMessage;
+        if (message.status !== "sending") return;
+        yield* commit(actionId(ref, "result"), {
+          ...item,
+          outboundMessage: {
+            ...draft(message),
+            status: "failed",
+            error: message.claimed
+              ? "Delivery unknown after restart. Check sent mail before sending again."
+              : "The server restarted before the agent claimed this mail. Review it and send again.",
+          },
+        });
+        if (message.claimed) yield* cleanup(ref);
       }).pipe(
-        Effect.tap(() => cleanup(ref)),
         Effect.catch(() =>
           Effect.logWarning("Could not recover a pending mail delivery.", { itemId: ref.itemId }),
         ),
