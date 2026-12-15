@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as BareProviders from "../provider/ProviderRegistry.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { assert, it } from "@effect/vitest";
@@ -165,7 +166,11 @@ const layerRuntime = (dbPath: string) => {
   );
   const layerCheckpointStore = CheckpointStore.layer.pipe(Layer.provide(layerVcs));
   return Layer.mergeAll(
-    RuntimeLayer.layer.pipe(Layer.provide(RuntimeLayer.layerProjectService)),
+    RuntimeLayer.layer.pipe(
+      // Chromeria: bare launches read the provider list; this upgrade advertises none.
+      Layer.provide(BareProviders.layerEmpty),
+      Layer.provide(RuntimeLayer.layerProjectService),
+    ),
     RuntimeLayer.layerProjectService,
   ).pipe(
     Layer.provide(layerNoopProjectEnrichment),

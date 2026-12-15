@@ -14,6 +14,7 @@ import * as CheckpointStore from "../src/checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../src/config.ts";
 import * as ServerEnvironment from "../src/environment/ServerEnvironment.ts";
 import * as GitWorkflow from "../src/git/GitWorkflowService.ts";
+import * as BareLaunch from "../src/orchestration-v2/BareLaunch.ts";
 import * as CommandReceiptStore from "../src/orchestration-v2/CommandReceiptStore.ts";
 import * as EventSink from "../src/orchestration-v2/EventSink.ts";
 import * as EventStore from "../src/orchestration-v2/EventStore.ts";
@@ -152,7 +153,11 @@ const layerProjectOrchestration = Layer.mergeAll(
   Layer.fresh(ThreadHandoff.layer),
 ).pipe(Layer.provideMerge(layerWorkspaceServices));
 
-const layerLaunch = ThreadLaunch.layer.pipe(Layer.provideMerge(layerProjectOrchestration));
+const layerLaunch = ThreadLaunch.layer.pipe(
+  // Fork: thread launch and scheduled tasks read bare launches.
+  Layer.provideMerge(BareLaunch.layer),
+  Layer.provideMerge(layerProjectOrchestration),
+);
 
 /**
  * Real supporting service graph for MCP orchestrator / project / thread toolkits over an

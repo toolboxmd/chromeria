@@ -21,6 +21,7 @@ import * as CheckpointStore from "../src/checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../src/config.ts";
 import * as GitWorkflow from "../src/git/GitWorkflowService.ts";
 import { CodexProviderCapabilities } from "../src/orchestration-v2/Adapters/CodexAdapter.ts";
+import * as BareLaunch from "../src/orchestration-v2/BareLaunch.ts";
 import * as CommandReceiptStore from "../src/orchestration-v2/CommandReceiptStore.ts";
 import * as EffectOutbox from "../src/orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../src/orchestration-v2/EventSink.ts";
@@ -361,6 +362,19 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
       ? Scheduler.layer
       : Layer.succeed(Scheduler.Scheduler, Scheduler.Scheduler.of(options.scheduler));
 
+  // Fork: the fork's scheduled task and thread launch services also read bare schedules and the
+  // server config.
+  const layerBareLaunch = BareLaunch.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerGitWorkflow,
+        ProviderRegistry.layerEmpty,
+        ProviderAdapterRegistry.layerFromAdapters(options.adapters ?? [defaultCodexAdapter]),
+        layerNode,
+      ),
+    ),
+  );
+
   const base = Layer.mergeAll(
     layerDatabase,
     layerScheduler,
@@ -371,6 +385,8 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
     layerSecretStore,
     layerProjectService,
   ).pipe(
+    Layer.provideMerge(layerBareLaunch),
+    Layer.provideMerge(layerConfig),
     Layer.provideMerge(layerOrchestrator),
     Layer.provideMerge(layerManagedPolicy),
     Layer.provideMerge(NodeCrypto.layer),
