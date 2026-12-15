@@ -290,7 +290,7 @@ export const makeOutboundMessages = Effect.fn("OutboundMessages.make")(function*
       {
         send: dispatch,
         notice: { itemId: item.id, action: "send" },
-        text: `The user pressed Send on mail ${item.id} revision ${item.outboundMessage.revision}. Claim it once with t3_outbound_message_claim. Send the returned headers, bodyFile and attachmentPaths with your mail tool without changing them. Then report the outcome once with t3_outbound_message_result. If the outcome is unknown, report failed and never resend.`,
+        text: `The user pressed Send on mail ${item.id} revision ${item.outboundMessage.revision}. Claim it once with t3_outbound_message_claim. Send the returned headers, bodyFile and attachmentPaths with your mail tool without changing them. Then report the outcome once with t3_outbound_message_result, using the revision the claim returned. If the outcome is unknown, report failed and never resend.`,
       },
     );
   });
