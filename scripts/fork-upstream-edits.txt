@@ -588,6 +588,8 @@ apps/server/src/pullRequest/PullRequestWatchService.ts
 apps/server/src/pullRequest/PullRequestWatchService.test.ts
 packages/client-runtime/src/work-log/threadFeed.ts
 apps/web/src/session-logic.ts
+apps/web/src/components/chat/TimelineV2EventRow.tsx
+apps/web/src/components/chat/composerFocusRedirect.ts
 
 # Chrome login mirror (#520)
 packages/shared/src/desktopBootstrapToken.test.ts
