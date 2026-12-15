@@ -60,6 +60,7 @@ export function useVoiceInputController(input: {
       !ownerKey ||
       ownerKey !== input.ownerKey ||
       captured.disabled ||
+      global.isBlockedByVoiceCall ||
       captured.hidden ||
       !session.getSnapshot().focusedOwners.has(ownerKey)
     )
@@ -115,7 +116,7 @@ export function useVoiceInputController(input: {
         rootNavigationRef.dispatch(StackActions.push(route.name, params));
       },
     });
-  }, [input.ownerKey, route.key, route.name, route.params, session]);
+  }, [input.ownerKey, route.key, route.name, route.params, session, global.isBlockedByVoiceCall]);
   const owns = global.ownerKey === input.ownerKey;
   const globalNote = !global.ownerFocused && global.state.errorCode === "no-speech";
   const state = owns && !globalNote ? global.state : IDLE_STATE;
@@ -136,6 +137,7 @@ export function useVoiceInputController(input: {
   );
   return {
     isAvailable,
+    isBlockedByVoiceCall: global.isBlockedByVoiceCall,
     state,
     audioLevels: global.audioLevels,
     elapsedSeconds: global.elapsedSeconds,
