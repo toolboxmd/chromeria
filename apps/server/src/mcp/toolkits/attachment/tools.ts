@@ -131,38 +131,35 @@ const draftTool = Tool.make("t3_outbound_message", {
   ...shared,
   dependencies: [...shared.dependencies, DocumentText.DocumentText],
   description:
-    "Present an editable mail draft in this conversation instead of writing it in chat. Returns immediately. Use t3_attachment_prepare_upload first for each attachment. Supply suggested edits as chips. To revise a draft, pass replaces with its current itemId and revision. Never send until the card Send action wakes you.",
-  parameters: McpRouting.parameters(
-    Schema.Struct({
-      from: OutboundMailEnvelope.fields.from,
-      to: OutboundMailEnvelope.fields.to,
-      cc: Schema.optional(OutboundMailEnvelope.fields.cc),
-      subject: OutboundMailEnvelope.fields.subject,
-      body: OutboundMailEnvelope.fields.body,
-      replyToMessageId: Schema.optional(OutboundMailEnvelope.fields.replyToMessageId),
-      attachments: Schema.optional(Schema.Array(McpAttachmentInput).check(Schema.isMaxLength(8))),
-      chips: Schema.optional(OutboundMailChips),
-      replaces: Schema.optional(mailRef),
-    }),
-  ),
+    "Show an editable mail draft. Upload via t3_attachment_prepare_upload. Suggest edits as chips. Await card Send.",
+  parameters: Schema.Struct({
+    from: OutboundMailEnvelope.fields.from,
+    to: OutboundMailEnvelope.fields.to,
+    cc: Schema.optional(OutboundMailEnvelope.fields.cc),
+    subject: OutboundMailEnvelope.fields.subject,
+    body: OutboundMailEnvelope.fields.body,
+    replyToMessageId: Schema.optional(OutboundMailEnvelope.fields.replyToMessageId),
+    attachments: Schema.optional(Schema.Array(McpAttachmentInput).check(Schema.isMaxLength(8))),
+    chips: Schema.optional(OutboundMailChips),
+    replaces: Schema.optional(mailRef),
+    ...McpRouting.compactFields,
+  }),
   success: mailRef,
 })
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 const readMailTool = Tool.make("t3_outbound_message_read", {
   ...shared,
-  description:
-    "Read the current mail draft and revision in this conversation before revising it. Reading is never approval to send.",
-  parameters: McpRouting.parameters(Schema.Struct({ itemId: TurnItemId })),
+  description: "Read current draft and revision.",
+  parameters: Schema.Struct({ itemId: TurnItemId, ...McpRouting.compactFields }),
   success: OutboundMessage,
 })
   .annotate(Tool.Readonly, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 const claimMailTool = Tool.make("t3_outbound_message_claim", {
   ...shared,
-  description:
-    "Only after a card Send wake, claim that exact itemId and revision once. Use the returned From, To, Cc, subject, reply target, bodyFile and attachmentPaths unchanged with gog or himalaya. Report the returned revision using t3_outbound_message_result. Never repeat a delivery on conflict or unknown outcome.",
-  parameters: McpRouting.parameters(mailRef),
+  description: "Claim once after card Send. Send returned headers and files unchanged.",
+  parameters: Schema.Struct({ ...mailRef.fields, ...McpRouting.compactFields }),
   success: Schema.Struct({
     ...mailRef.fields,
     from: Schema.String,
@@ -179,16 +176,15 @@ const claimMailTool = Tool.make("t3_outbound_message_claim", {
 const resultMailTool = Tool.make("t3_outbound_message_result", {
   ...shared,
   description:
-    "Report the claim revision and the mail tool's actual messageId on success. Report failed for an error or unknown outcome and do not resend.",
-  parameters: McpRouting.parameters(
-    Schema.Struct({
-      ...mailRef.fields,
-      result: Schema.Union([
-        Schema.Struct({ status: Schema.Literal("sent"), messageId: TrimmedNonEmptyString }),
-        Schema.Struct({ status: Schema.Literal("failed"), error: TrimmedNonEmptyString }),
-      ]),
-    }),
-  ),
+    "Use claim revision and mail tool messageId. If delivery is unknown, report failed and never resend.",
+  parameters: Schema.Struct({
+    ...mailRef.fields,
+    result: Schema.Union([
+      Schema.Struct({ status: Schema.Literal("sent"), messageId: TrimmedNonEmptyString }),
+      Schema.Struct({ status: Schema.Literal("failed"), error: TrimmedNonEmptyString }),
+    ]),
+    ...McpRouting.compactFields,
+  }),
   success: mailRef,
 })
   .annotate(Tool.Destructive, true)
