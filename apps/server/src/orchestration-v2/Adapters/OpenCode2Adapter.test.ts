@@ -115,7 +115,13 @@ const mcpRules = [
   rule("t3-code-c26f2f1fb6fbbcc2_*", "*", "allow"),
   rule("t3u-*", "*", "deny"),
 ];
-const t3Rules = [rule("*", "*", "allow"), ...mcpRules];
+// Fork: T3 sessions deny OpenCode's desktop browser tools so agents use T3's browser.
+const desktopBrowserRules = [
+  rule("browser", "*", "deny"),
+  rule("skill", "browser", "deny"),
+  rule("websearch", "*", "deny"),
+];
+const t3Rules = [rule("*", "*", "allow"), ...mcpRules, ...desktopBrowserRules];
 const buildPaths = [
   rule("external_directory", "/home/.local/share/opencode/tool-output/*", "allow"),
 ];
@@ -125,6 +131,7 @@ const supervisedRules = [
   rule("external_directory", "*", "ask"),
   ...buildPaths,
   ...mcpRules,
+  ...desktopBrowserRules,
 ];
 const sessionInfo = (ov: Record<string, unknown> = {}) => ({
   id: SESSION,
@@ -1373,7 +1380,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         ...req("session.update", { sessionID: SESSION, permissions: supervisedRules }),
         ...req("session.update", {
           sessionID: CHILD,
-          permissions: [...supervisedRules.slice(0, 3), ...mcpRules],
+          permissions: [...supervisedRules.slice(0, 3), ...mcpRules, ...desktopBrowserRules],
         }),
         ...promptSeq(),
         execOk(),
@@ -3471,6 +3478,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
               rule("t3-code-*", "*", "deny"),
               rule("t3-code-7c81f4ba96860743_*", "*", "allow"),
               rule("t3u-*", "*", "deny"),
+              ...desktopBrowserRules,
             ],
           }),
           ...req("session.move", { sessionID: FORK, directory: target }),
