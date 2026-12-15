@@ -22,6 +22,22 @@ import {
 
 export const TranscriptionPostProcessingOutput = Schema.Struct({ transcription: Schema.String });
 
+export const CaptchaAnswerOutput = Schema.Struct({
+  present: Schema.Boolean,
+  kind: Schema.optional(Schema.Literals(["type", "click", "drag", "press", "select"])),
+  text: Schema.optional(Schema.String),
+  locator: Schema.optional(Schema.String),
+  x: Schema.optional(Schema.Finite),
+  y: Schema.optional(Schema.Finite),
+  source: Schema.optional(Schema.String),
+  target: Schema.optional(Schema.String),
+  key: Schema.optional(Schema.String),
+  values: Schema.optional(Schema.Array(Schema.String)),
+});
+
+const CAPTCHA_ANSWER_PROMPT =
+  'Read the captcha widget in the attached page screenshot and answer with one JSON object: "present" true when a captcha widget is visible, "kind" one of type, click, drag, press or select for the single action that completes it, then the fields that action needs: text for type; locator (an aria-ref or selector from the page) or x and y in page pixels for click; source and target locators for drag; key for press; values and locator for select. present false with no other fields when no captcha widget is visible. Use at most one action. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.';
+
 // Only for runners that decode JSON from plain text: with an enforced schema, also asking for
 // a JSON object makes some models put a JSON string inside the "transcription" field.
 const TRANSCRIPTION_JSON_REPLY_INSTRUCTION =
@@ -244,12 +260,27 @@ export function fromRunner(
     });
   });
 
+  const generateCaptchaAnswer: ProviderTextGeneration["generateCaptchaAnswer"] = Effect.fn(
+    `${name}.generateCaptchaAnswer`,
+  )(function* (input) {
+    return yield* run({
+      operation: "generateCaptchaAnswer",
+      cwd: input.cwd,
+      modelSelection: input.modelSelection,
+      attachments: input.attachments,
+      responseTimeout: input.responseTimeout,
+      prompt: CAPTCHA_ANSWER_PROMPT,
+      outputSchema: CaptchaAnswerOutput,
+    });
+  });
+
   return {
     generateCommitMessage,
     generatePrContent,
     generateBranchName,
     generateThreadTitle,
     generateReviewGuide,
+    generateCaptchaAnswer,
     generateTranscriptionPostProcessing,
   } satisfies ProviderTextGeneration;
 }

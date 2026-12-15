@@ -407,6 +407,7 @@ const makeTestProviderInstance = (overrides: Partial<ProviderInstance> = {}): Pr
       generateBranchName: unusedMethod,
       generateThreadTitle: unusedMethod,
       generateReviewGuide: unusedMethod,
+      generateCaptchaAnswer: unusedMethod,
     },
     ...overrides,
   };

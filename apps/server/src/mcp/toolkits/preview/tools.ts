@@ -26,6 +26,8 @@ import {
   PreviewEvaluateWorld,
   PreviewAutomationFillCredentialInput,
   PreviewAutomationFillCredentialResult,
+  PreviewAutomationSolveCaptchaInput,
+  PreviewAutomationSolveCaptchaResult,
   PreviewAutomationSaveSecretInput,
   PreviewAutomationSaveSecretResult,
   PreviewAutomationNavigateInput,
@@ -329,6 +331,21 @@ const PreviewFillCredentialTool = browserTool(
   }).annotate(Tool.Title, "Fill credential in preview page"),
 );
 
+const PreviewSolveCaptchaTool = browserTool(
+  Tool.make("preview_solve_captcha", {
+    description:
+      "Solve the captcha widget on this agent session's current tab, or the tab selected by tabId, without asking the user: a hidden solver reads the page and completes the widget in-page with at most one action per pass and two passes. Returns solved, or not-solved with the tab revealed for the person. Call it when a captcha appears instead of asking the user for the code; a vendor challenge page keeps the Site-hold handoff." +
+      COMPUTER_USE_HINT,
+    parameters: McpRouting.parameters(PreviewAutomationSolveCaptchaInput),
+    success: Schema.Struct({
+      ...PreviewAutomationSolveCaptchaResult.fields,
+      ...presentationFields,
+    }),
+    failure: PreviewToolFailure,
+    dependencies: [...dependencies, FileSystem.FileSystem, Path.Path, ServerConfig.ServerConfig],
+  }).annotate(Tool.Title, "Solve captcha in preview page"),
+);
+
 const PreviewSaveSecretTool = browserTool(
   Tool.make("preview_save_secret", {
     description:
@@ -443,6 +460,7 @@ export const PreviewToolkit = Toolkit.make(
   PreviewDragTool,
   PreviewUploadTool,
   PreviewFillCredentialTool,
+  PreviewSolveCaptchaTool,
   PreviewSaveSecretTool,
   PreviewEvaluateTool,
   PreviewWaitForTool,
@@ -467,6 +485,7 @@ export const PreviewStandardToolkit = Toolkit.make(
   PreviewDragTool,
   PreviewUploadTool,
   PreviewFillCredentialTool,
+  PreviewSolveCaptchaTool,
   PreviewSaveSecretTool,
   PreviewEvaluateTool,
   PreviewWaitForTool,

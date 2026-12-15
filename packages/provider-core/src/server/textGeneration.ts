@@ -121,6 +121,30 @@ export interface TranscriptionPostProcessingResult {
   transcription: string;
 }
 
+export type CaptchaWidgetKind = "type" | "click" | "drag" | "press" | "select";
+
+export interface CaptchaAnswerGenerationInput {
+  cwd: string;
+  modelSelection: ModelSelection;
+  projectId?: ProjectId | null | undefined;
+  attachments?: ReadonlyArray<ChatAttachment> | undefined;
+  /** Bounds the model's answer once the provider is ready, not for it to start. */
+  responseTimeout?: `${number} ${Duration.Unit}` | undefined;
+}
+
+export interface CaptchaAnswerGenerationResult {
+  present: boolean;
+  kind?: CaptchaWidgetKind | undefined;
+  text?: string | undefined;
+  locator?: string | undefined;
+  x?: number | undefined;
+  y?: number | undefined;
+  source?: string | undefined;
+  target?: string | undefined;
+  key?: string | undefined;
+  values?: ReadonlyArray<string> | undefined;
+}
+
 export interface ProviderTextGeneration {
   readonly generateTranscriptionPostProcessing: (
     input: TranscriptionPostProcessingInput,
@@ -145,4 +169,8 @@ export interface ProviderTextGeneration {
   readonly generateReviewGuide: (
     input: ReviewGuideGenerationInput,
   ) => Effect.Effect<ReviewGuideGenerationResult, TextGenerationError>;
+
+  readonly generateCaptchaAnswer: (
+    input: CaptchaAnswerGenerationInput,
+  ) => Effect.Effect<CaptchaAnswerGenerationResult, TextGenerationError>;
 }

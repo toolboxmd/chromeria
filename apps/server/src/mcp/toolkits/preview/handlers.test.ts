@@ -34,7 +34,10 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadsLayer } from "../../McpToolAccess.testkit.ts";
 import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
-import { claimPreviewRecording, layerStandard } from "./handlers.ts";
+import { claimPreviewRecording, layerStandard, solveCaptcha } from "./handlers.ts";
+import * as Manager from "../../../preview/Manager.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
+import * as TextGeneration from "../../../textGeneration/TextGeneration.ts";
 
 it.effect("preview_open navigates the opened tab to a dev server in one tool call", () =>
   Effect.scoped(
@@ -350,3 +353,143 @@ it.effect.each([
     }),
   ).pipe(Effect.provide(registered));
 });
+
+const solveCaptchaSnapshot = (visibleText: string) => ({
+  url: "https://shop.test/cart",
+  title: "Cart",
+  loading: false,
+  visibleText,
+  accessibilityTree: [{ role: "img", name: visibleText }],
+  consoleEntries: [],
+  networkEntries: [],
+  actionTimeline: [],
+  screenshot: { mimeType: "image/png" as const, data: "AA==", width: 10, height: 10 },
+});
+
+it.effect.each([
+  ["solved", "checked out"],
+  ["not-solved", "captcha 4821"],
+] as const)(
+  "preview_solve_captcha %s solves in-page or reveals the tab",
+  ([scenario, secondText]) => {
+    let reveals = 0;
+    const database = Sqlite.layerMemory.pipe(
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-solve-captcha-" })),
+      Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+    );
+    const services = Layer.mergeAll(
+      Receipts.layer,
+      Layer.effect(Broker.PreviewAutomationBroker, Broker.make),
+      Layer.mock(Threads.ThreadManagementService)({
+        getThreadShell: (id) => Effect.succeed(liveThreadShell(id, {})),
+      }),
+      Layer.effect(
+        TextGeneration.TextGeneration,
+        Effect.succeed(
+          TextGeneration.TextGeneration.of({
+            generateTranscriptionPostProcessing: () => Effect.die("unused"),
+            generateCommitMessage: () => Effect.die("unused"),
+            generatePrContent: () => Effect.die("unused"),
+            generateBranchName: () => Effect.die("unused"),
+            generateThreadTitle: () => Effect.die("unused"),
+            generateReviewGuide: () => Effect.die("unused"),
+            generateCaptchaAnswer: () =>
+              Effect.succeed({ present: true, kind: "type", text: "4821", locator: "#captcha" }),
+          }),
+        ),
+      ),
+      Layer.effect(
+        Manager.PreviewManager,
+        Effect.succeed(
+          Manager.PreviewManager.of({
+            open: () => Effect.die("unused"),
+            reportStatus: () => Effect.die("unused"),
+            markHeadless: () => Effect.die("unused"),
+            announce: () => Effect.die("unused"),
+            requestReveal: () =>
+              Effect.sync(() => {
+                reveals++;
+              }),
+            setSiteHold: () => Effect.die("unused"),
+            resize: () => Effect.die("unused"),
+            adjust: () => Effect.die("unused"),
+            close: () => Effect.die("unused"),
+            registerSiteHoldClear: () => Effect.die("unused"),
+            registerBeforeClose: () => Effect.die("unused"),
+            list: () => Effect.die("unused"),
+            events: Stream.empty,
+            subscribeServerEvents: Effect.die("unused"),
+            subscribeEvents: Effect.die("unused"),
+          }),
+        ),
+      ),
+      ServerSettings.layerTest({
+        defaultModelSelection: { instanceId: "claude-code", model: "claude-x" },
+      }),
+    ).pipe(Layer.provideMerge(database));
+    const registered = McpHttpServer.toolkitRegistration(
+      PreviewStandardToolkit,
+      PreviewHandlers.layerStandard,
+    ).pipe(Layer.provideMerge(McpHttpServer.layerInProcessMcpServer), Layer.provideMerge(services));
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* Broker.PreviewAutomationBroker;
+        const ready = yield* Deferred.make<void>();
+        const tabId = PreviewTabId.make("solve-tab");
+        let snapshots = 0;
+        let acts = 0;
+        yield* Stream.runForEach(
+          yield* broker.connect({
+            clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+            environmentId: recordingScope.environmentId,
+            supportedOperations: ["snapshot", "type", "status"],
+          }),
+          (event) =>
+            Effect.gen(function* () {
+              if (event.type === "connected") {
+                yield* Deferred.succeed(ready, undefined);
+                return;
+              }
+              const request = event.request;
+              if (request.operation === "snapshot") snapshots++;
+              if (request.operation === "type") acts++;
+              yield* broker.respond({
+                clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+                connectionId: event.connectionId,
+                requestId: request.requestId,
+                ok: true,
+                result:
+                  request.operation === "status"
+                    ? {
+                        available: true,
+                        visible: true,
+                        tabId,
+                        url: "https://shop.test/cart",
+                        title: "Cart",
+                        loading: false,
+                      }
+                    : request.operation === "snapshot"
+                      ? solveCaptchaSnapshot(snapshots === 1 ? "captcha 4821" : secondText)
+                      : {},
+              });
+            }),
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(ready);
+        const result = yield* solveCaptcha({ tabId }).pipe(
+          Effect.provideService(Invocation.McpInvocationContext, recordingScope),
+        );
+        if (scenario === "solved") {
+          expect(result).toMatchObject({ solved: true, revealed: false });
+          expect(reveals).toBe(0);
+          expect(acts).toBe(1);
+          expect(snapshots).toBe(2);
+        } else {
+          expect(result).toMatchObject({ solved: false, revealed: true });
+          expect(reveals).toBe(1);
+          expect(acts).toBe(2);
+          expect(snapshots).toBe(4);
+        }
+      }),
+    ).pipe(Effect.provide(registered));
+  },
+);

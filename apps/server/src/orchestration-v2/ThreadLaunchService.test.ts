@@ -192,6 +192,7 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
       generateCommitMessage: () => Effect.die("unused"),
       generatePrContent: () => Effect.die("unused"),
       generateReviewGuide: () => Effect.die("unused"),
+      generateCaptchaAnswer: () => Effect.die("unused"),
       generateThreadTitle: () => Effect.succeed({ title: "Generated title" }),
       generateBranchName:
         options.generateBranchName ?? (() => Effect.succeed({ branch: "generated-branch" })),

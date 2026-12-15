@@ -76,6 +76,7 @@ const layerUnusedTextGeneration = Layer.succeed(
     generateThreadTitle: () => Effect.die("unused text generation"),
     generateReviewGuide: () => Effect.die("unused text generation"),
     generateTranscriptionPostProcessing: () => Effect.die("unused text generation"),
+    generateCaptchaAnswer: () => Effect.die("unused text generation"),
   }),
 );
 

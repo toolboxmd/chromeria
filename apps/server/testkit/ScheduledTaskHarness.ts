@@ -332,6 +332,7 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
           generateCommitMessage: () => Effect.die("unused"),
           generatePrContent: () => Effect.die("unused"),
           generateReviewGuide: () => Effect.die("unused"),
+          generateCaptchaAnswer: () => Effect.die("unused"),
           generateThreadTitle: () => Effect.succeed({ title: "Scheduled task" }),
           generateBranchName: () => Effect.succeed({ branch: "scheduled-branch" }),
         }),

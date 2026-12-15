@@ -33,6 +33,8 @@ export type {
   ReviewGuideGenerationResult,
   ThreadTitleGenerationInput,
   ThreadTitleGenerationResult,
+  CaptchaAnswerGenerationInput,
+  CaptchaAnswerGenerationResult,
   TranscriptionPostProcessingInput,
   TranscriptionPostProcessingResult,
 } from "@t3tools/provider-core/server/textGeneration";
@@ -47,6 +49,7 @@ type TextGenerationOp =
   | "generateBranchName"
   | "generateThreadTitle"
   | "generateReviewGuide"
+  | "generateCaptchaAnswer"
   | "generateTranscriptionPostProcessing";
 
 const resolveInstance = (
@@ -174,6 +177,14 @@ export const make = Effect.gen(function* () {
     );
   });
   return TextGeneration.of({
+    generateCaptchaAnswer: Effect.fn("TextGeneration.generateCaptchaAnswer")(function (input) {
+      return generate(
+        "generateCaptchaAnswer",
+        input.modelSelection,
+        input.projectId,
+        (service, modelSelection) => service.generateCaptchaAnswer({ ...input, modelSelection }),
+      );
+    }),
     generateCommitMessage: Effect.fn("TextGeneration.generateCommitMessage")(function (input) {
       return generate(
         "generateCommitMessage",

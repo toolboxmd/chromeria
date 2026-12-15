@@ -158,6 +158,7 @@ function makeBenchmarkProviderInstance(provider: ServerProvider): ProviderInstan
       generateBranchName: unusedMethod,
       generateThreadTitle: unusedMethod,
       generateReviewGuide: unusedMethod,
+      generateCaptchaAnswer: unusedMethod,
     },
   };
 }
