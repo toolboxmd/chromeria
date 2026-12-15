@@ -64,6 +64,8 @@ import * as PreviewManager from "../preview/Manager.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
+import * as CredentialVault from "../preview/CredentialVault.ts";
+import * as IssueLinks from "../issueLinks/IssueLinks.ts";
 import * as ServerBrowser from "../preview/ServerBrowser.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
@@ -223,7 +225,6 @@ const layerIdentityAndStores = Layer.mergeAll(
 ).pipe(Layer.provideMerge(layerSecrets));
 
 const layerVcs = Layer.mergeAll(
-  ServerBrowser.layer,
   GitVcsDriver.layer,
   VcsDriverRegistry.layer,
   Layer.effect(DeviceService.DeviceService, DeviceService.makeWithHosts(new Map())),
@@ -285,8 +286,15 @@ const layerVcsStatusAndTasks = Layer.mergeAll(
 
 const layerRuntime = RuntimeLayer.layerProduction.pipe(Layer.provideMerge(layerVcsStatusAndTasks));
 
+// Fork: the server browser reads threads and fills vault credentials, and issue links read
+// threads, so both sit on the runtime as in the server.
+const layerForkServices = Layer.mergeAll(
+  ServerBrowser.layer.pipe(Layer.provide(CredentialVault.layer)),
+  IssueLinks.layerLive,
+).pipe(Layer.provideMerge(layerRuntime));
+
 const layerPeerCore = Layer.mergeAll(PeerLinks.layer, HandoffGit.layer).pipe(
-  Layer.provideMerge(layerRuntime),
+  Layer.provideMerge(layerForkServices),
 );
 
 const layerPeerClients = PeerMcpClient.layer.pipe(Layer.provideMerge(layerPeerCore));
