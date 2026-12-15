@@ -61,6 +61,7 @@ import { LinkRequestCard } from "./LinkRequestCard";
 import { FeedbackRequestCard } from "./FeedbackRequestCard";
 import { HandoffRequestCard } from "./HandoffRequestCard";
 import { SecretRequestCard } from "./SecretRequestCard";
+import { OutboundMailCard } from "../mail/OutboundMailCard";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import {
   WorktreePreparingHeader,
@@ -2680,6 +2681,23 @@ function renderFeedEntryRow(
         environmentId={props.environmentId}
         projectedItem={entry.activities[0]!.projectedItem}
         iconColor={iconSubtleColor}
+      />
+    );
+  }
+
+  if (
+    entry.type === "activity-group" &&
+    entry.activities.length === 1 &&
+    entry.activities[0]!.projectedItem.item.type === "outbound_message"
+  ) {
+    const { item } = entry.activities[0]!.projectedItem;
+    return (
+      <OutboundMailCard
+        environmentId={props.environmentId}
+        threadId={item.threadId}
+        itemId={item.id}
+        message={item.outboundMessage}
+        onPressPreview={props.onPressPreview}
       />
     );
   }

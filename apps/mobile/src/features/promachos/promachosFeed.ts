@@ -50,6 +50,7 @@ function isStandaloneCardActivity(activity: ThreadFeedActivity): boolean {
     item.type === "handoff_request" ||
     item.type === "link_request" ||
     item.type === "proposed_plan" ||
+    item.type === "outbound_message" ||
     (item.type === "compaction" && item.status === "failed")
   );
 }

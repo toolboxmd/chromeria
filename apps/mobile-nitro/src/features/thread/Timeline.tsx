@@ -92,6 +92,7 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { Shimmer } from "../../ui/Shimmer.tsx";
 import { type Theme, useTheme } from "../../ui/theme.ts";
 import { alert, prompt } from "../../ui/uikit.ts";
+import { OutboundMailCard } from "../mail/OutboundMailCard.tsx";
 import { AgentRequestCard, isAgentRequestActivityGroup } from "./AgentRequestCards.tsx";
 import {
   FileQuoteCard,
@@ -1825,6 +1826,15 @@ const ActivityGroup = memo(function ActivityGroup(props: {
   }
   if (item.type === "proposed_plan")
     return <ProposedPlan planId={item.id} markdown={item.markdown} />;
+  if (item.type === "outbound_message") {
+    return (
+      <OutboundMailCard
+        threadRef={{ environmentId: threadRef.environmentId, threadId: item.threadId }}
+        itemId={item.id}
+        message={item.outboundMessage}
+      />
+    );
+  }
   if (item.type === "subagent") {
     return <Subagents entry={entry} />;
   }
