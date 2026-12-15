@@ -290,7 +290,7 @@ export const makeOutboundMessages = Effect.fn("OutboundMessages.make")(function*
       {
         send: dispatch,
         notice: { itemId: item.id, action: "send" },
-        text: `Send approved mail ${item.id} revision ${item.outboundMessage.revision}. Use t3_outbound_message_claim once, send the frozen files and envelope, then t3_outbound_message_result. Never retry an unknown delivery.`,
+        text: `The user pressed Send on mail ${item.id} revision ${item.outboundMessage.revision}. Claim it once with t3_outbound_message_claim. Send the returned headers, bodyFile and attachmentPaths with your mail tool without changing them. Then report the outcome once with t3_outbound_message_result. If the outcome is unknown, report failed and never resend.`,
       },
     );
   });
@@ -309,7 +309,7 @@ export const makeOutboundMessages = Effect.fn("OutboundMessages.make")(function*
       {
         send: dispatch,
         notice: { itemId: item.id, action: "chip", chip: input.chip },
-        text: `Revise mail ${item.id} revision ${message.revision} using t3_outbound_message_read then t3_outbound_message with replaces. Suggestion: ${input.chip}. Do not send.`,
+        text: `The user chose the suggestion "${input.chip}" for mail ${item.id} revision ${message.revision}. Read the latest fields with t3_outbound_message_read, then record a new draft with t3_outbound_message and replaces. Do not send.`,
       },
     );
   });

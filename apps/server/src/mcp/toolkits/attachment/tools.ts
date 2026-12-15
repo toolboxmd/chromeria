@@ -131,7 +131,7 @@ const draftTool = Tool.make("t3_outbound_message", {
   ...shared,
   dependencies: [...shared.dependencies, DocumentText.DocumentText],
   description:
-    "Show an editable mail draft. Upload via t3_attachment_prepare_upload. Suggest edits as chips. Await card Send.",
+    "Draft every mail for the user here, not in chat. Upload attachments first with t3_attachment_prepare_upload. Suggest a few short edits as chips. Send only after a Send wake.",
   parameters: Schema.Struct({
     from: OutboundMailEnvelope.fields.from,
     to: OutboundMailEnvelope.fields.to,
@@ -150,7 +150,7 @@ const draftTool = Tool.make("t3_outbound_message", {
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 const readMailTool = Tool.make("t3_outbound_message_read", {
   ...shared,
-  description: "Read current draft and revision.",
+  description: "Read a mail's latest fields.",
   parameters: Schema.Struct({ itemId: TurnItemId, ...McpRouting.compactFields }),
   success: OutboundMessage,
 })
@@ -158,7 +158,7 @@ const readMailTool = Tool.make("t3_outbound_message_read", {
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 const claimMailTool = Tool.make("t3_outbound_message_claim", {
   ...shared,
-  description: "Claim once after card Send. Send returned headers and files unchanged.",
+  description: "Claim a mail revision to send.",
   parameters: Schema.Struct({ ...mailRef.fields, ...McpRouting.compactFields }),
   success: Schema.Struct({
     ...mailRef.fields,
@@ -175,8 +175,7 @@ const claimMailTool = Tool.make("t3_outbound_message_claim", {
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 const resultMailTool = Tool.make("t3_outbound_message_result", {
   ...shared,
-  description:
-    "Use claim revision and mail tool messageId. If delivery is unknown, report failed and never resend.",
+  description: "Report a claimed mail as sent, with your mail tool's messageId, or failed.",
   parameters: Schema.Struct({
     ...mailRef.fields,
     result: Schema.Union([
