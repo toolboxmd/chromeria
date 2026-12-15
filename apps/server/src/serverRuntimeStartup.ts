@@ -1,3 +1,4 @@
+import { removeMailFiles } from "./promachos/OutboundMailFiles.ts";
 import {
   CommandId,
   DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL,
@@ -606,7 +607,14 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           Effect.andThen(runForkV1Backfills(forkV1Backfills)),
         ),
       ),
-      recover: runStartupPhase("orchestration-v2.recovery", providerRuntimeRecovery.recover),
+      recover: runStartupPhase(
+        "orchestration-v2.recovery",
+        orchestrator.outboundMessages.pipe(
+          Effect.flatMap((mail) => mail.recover(removeMailFiles)),
+          Effect.catch(() => Effect.logWarning("Could not recover pending mail deliveries.")),
+          Effect.andThen(providerRuntimeRecovery.recover),
+        ),
+      ),
       recoverDelegatedTasks: runStartupPhase(
         "orchestration-v2.delegated-tasks.recover",
         orchestrator.recoverDelegatedTasks,

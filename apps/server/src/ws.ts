@@ -8,6 +8,7 @@ import { stopSpectrum } from "./spectrum/humanStopRpc.ts";
 import { abandonScheduledReport } from "./spectrum/humanReportRpc.ts";
 import { SPECTRUM_WS_METHODS } from "@t3tools/contracts";
 import type * as PromachosLaunch from "./promachos/PromachosLaunch.ts";
+import { OUTBOUND_MESSAGE_WS_METHODS } from "@t3tools/contracts";
 import * as PromachosRpc from "./promachos/PromachosRpc.ts";
 import * as PromachosVoiceService from "./promachos/voice/PromachosVoiceService.ts";
 import { withoutPromachosClaims } from "./promachos/PromachosClientCommands.ts";
@@ -4143,6 +4144,32 @@ export const layerWsRpc = (
             Effect.mapError(
               (cause) => new OrchestrationDispatchCommandError({ message: cause.message, cause }),
             ),
+          ),
+        [OUTBOUND_MESSAGE_WS_METHODS.watch]: (input) =>
+          Stream.unwrap(
+            threadManagement.outboundMessages.pipe(
+              Effect.map((outboundMessages) => outboundMessages.watch(input)),
+            ),
+          ),
+        [OUTBOUND_MESSAGE_WS_METHODS.edit]: (input) =>
+          threadManagement.outboundMessages.pipe(
+            Effect.flatMap((outboundMessages) => outboundMessages.edit(input)),
+          ),
+        [OUTBOUND_MESSAGE_WS_METHODS.send]: (input) =>
+          threadManagement.outboundMessages.pipe(
+            Effect.flatMap((outboundMessages) =>
+              outboundMessages.send(input, threadManagement.sendToThread),
+            ),
+          ),
+        [OUTBOUND_MESSAGE_WS_METHODS.chip]: (input) =>
+          threadManagement.outboundMessages.pipe(
+            Effect.flatMap((outboundMessages) =>
+              outboundMessages.chip(input, threadManagement.sendToThread),
+            ),
+          ),
+        [OUTBOUND_MESSAGE_WS_METHODS.discard]: (input) =>
+          threadManagement.outboundMessages.pipe(
+            Effect.flatMap((outboundMessages) => outboundMessages.discard(input)),
           ),
         [PROMACHOS_HOME_WS_METHODS.create]: (input) => promachos.createHome(input),
         [PROMACHOS_VOICE_WS_METHODS.startVoiceCall]: (input) =>

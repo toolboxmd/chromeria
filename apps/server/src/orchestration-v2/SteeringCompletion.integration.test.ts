@@ -6158,3 +6158,183 @@ it.effect(
       }).pipe(Effect.provide(layer));
     }),
 );
+
+it.effect(
+  "outbound mail freezes one reviewed version, steers once and never sends from a chip",
+  () =>
+    Effect.gen(function* () {
+      const { steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness("outbound-mail");
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const manager = yield* ThreadManagementService.ThreadManagementService;
+        const mail = yield* manager.outboundMessages;
+        const threadId = yield* startFirstTurn;
+        const envelope = {
+          from: "me@example.org",
+          to: "a@example.org",
+          cc: "copy@example.org",
+          replyToMessageId: "reply",
+          subject: "Lunch",
+          body: "Today?",
+          attachments: [],
+        };
+        const first = yield* mail.record({
+          threadId,
+          commandId: CommandId.make("first-mail"),
+          envelope: {
+            ...envelope,
+            attachments: [
+              {
+                id: ChatAttachmentId.make("file-1"),
+                type: "file",
+                name: "file.pdf",
+                sizeBytes: 12,
+                mimeType: "application/pdf",
+              },
+            ],
+          },
+          chips: ["Shorter"],
+        });
+        const ref = { threadId, ...first };
+        const fields = {
+          to: "b@example.org",
+          body: "Tomorrow?",
+          subject: "Dinner",
+          attachmentIds: [],
+        };
+        const listening = yield* Deferred.make<void>();
+        const secondDevice = yield* mail.watch(ref).pipe(
+          Stream.tap(() => Deferred.succeed(listening, undefined)),
+          Stream.take(2),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* Deferred.await(listening);
+        const saved = yield* mail.edit({ ...ref, fields });
+        const observed = yield* Fiber.join(secondDevice);
+        assert.deepEqual(
+          observed.map((card) => card.revision),
+          [0, 1],
+        );
+        assert.deepEqual(observed[1], saved);
+        assert.equal((yield* mail.load(ref)).revision, 1);
+        assert.equal(
+          (yield* Effect.flip(
+            mail.edit({
+              ...ref,
+              revision: 1,
+              fields: { ...fields, attachmentIds: [ChatAttachmentId.make("file-1")] },
+            }),
+          )).code,
+          "invalid",
+        );
+        const beforeSend = (yield* manager.getTurnItem(ref)).item;
+        assert.isTrue(
+          beforeSend?.type === "outbound_message" && beforeSend.outboundMessage.revision === 0,
+        );
+        assert.equal((yield* Effect.flip(mail.edit({ ...ref, fields }))).code, "conflict");
+        assert.deepEqual(yield* mail.watch(ref).pipe(Stream.take(1), Stream.runCollect), [saved]);
+        const shown = {
+          ...ref,
+          revision: saved.revision,
+          fields: { ...fields, body: "Tomorrow at 7?\n\nSee you." },
+        };
+        const sent = yield* mail.send(shown, manager.sendToThread);
+        assert.equal(sent.status, "sending");
+        assert.deepEqual(sent.envelope, {
+          ...envelope,
+          to: fields.to,
+          subject: fields.subject,
+          body: shown.fields.body,
+        });
+        assert.equal((yield* Effect.flip(mail.send(shown, manager.sendToThread))).code, "conflict");
+        assert.equal(
+          (yield* Effect.flip(mail.edit({ ...shown, revision: sent.revision }))).code,
+          "conflict",
+        );
+        yield* worker.drain();
+        assert.equal(steered.length, 1);
+        assert.include(steered[0]!, first.itemId);
+        const frozen = { ...ref, revision: sent.revision };
+        const attempt = yield* mail.claim(frozen);
+        assert.deepEqual(attempt.envelope, sent.envelope);
+        assert.equal((yield* Effect.flip(mail.claim(frozen))).code, "conflict");
+        assert.equal(
+          (yield* Effect.flip(mail.claim({ ...ref, revision: attempt.revision }))).code,
+          "conflict",
+        );
+        const failed = yield* mail.report(
+          { ...ref, revision: attempt.revision },
+          { status: "failed", error: "Delivery unknown" },
+        );
+        const reopened = yield* mail.edit({ ...shown, revision: failed.revision });
+        assert.equal(reopened.status, "draft");
+        const chip = yield* mail.chip(
+          { ...ref, revision: reopened.revision, chip: "Shorter" },
+          manager.sendToThread,
+        );
+        yield* worker.drain();
+        assert.equal(steered.length, 2);
+        assert.include(steered[1]!, "Shorter");
+        assert.equal(
+          (yield* Effect.flip(mail.claim({ ...ref, revision: chip.revision }))).code,
+          "conflict",
+        );
+        const second = yield* mail.record({
+          threadId,
+          commandId: CommandId.make("second-mail"),
+          envelope,
+          chips: [],
+          replaces: { ...ref, revision: chip.revision },
+        });
+        assert.equal((yield* mail.load(ref)).status, "replaced");
+        assert.equal((yield* mail.discard({ ...second, threadId })).status, "discarded");
+        assert.equal((yield* mail.load({ ...second, threadId })).status, "discarded");
+        const third = yield* mail.record({
+          threadId,
+          commandId: CommandId.make("third-mail"),
+          envelope,
+          chips: [],
+        });
+        const next = { threadId, ...third };
+        const approved = yield* mail.send({ ...next, fields }, manager.sendToThread);
+        const claimed = yield* mail.claim({ ...next, revision: approved.revision });
+        const delivered = yield* mail.report(
+          { ...next, revision: claimed.revision },
+          { status: "sent", messageId: "real-id" },
+        );
+        assert.equal(delivered.status, "sent");
+        yield* worker.drain();
+        assert.equal(steered.length, 3);
+        const projected = (yield* manager.getTurnItem(next)).item;
+        assert.isTrue(
+          projected?.type === "outbound_message" &&
+            projected.outboundMessage.status === "sent" &&
+            projected.outboundMessage.messageId === "real-id",
+        );
+        const fourth = yield* mail.record({
+          threadId,
+          commandId: CommandId.make("fourth-mail"),
+          envelope,
+          chips: [],
+        });
+        const lost = { ...fourth, threadId };
+        const pending = yield* mail.send({ ...lost, fields }, manager.sendToThread);
+        yield* mail.claim({ ...lost, revision: pending.revision });
+        yield* mail.recover(() => Effect.void);
+        yield* worker.drain();
+        assert.equal((yield* mail.load(lost)).status, "failed");
+        assert.equal(steered.length, 4);
+      }).pipe(
+        Effect.provide(
+          ThreadManagementService.layer.pipe(
+            Layer.provideMerge(layer),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provide(
+              CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+            ),
+          ),
+        ),
+      );
+    }),
+);

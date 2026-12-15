@@ -1,5 +1,6 @@
 import {
   ORCHESTRATION_V2_WS_METHODS,
+  OUTBOUND_MESSAGE_WS_METHODS,
   PROMACHOS_HOME_WS_METHODS,
   PROMACHOS_VOICE_WS_METHODS,
   SCHEDULED_TASK_RUNS_WS_METHODS,
@@ -23,6 +24,11 @@ type WsRpcMethod = RpcGroup.Rpcs<typeof WsRpcGroup>["_tag"];
 const RPC_AGGREGATES = {
   [SPECTRUM_WS_METHODS.abandonReport]: "spectrum",
   [SPECTRUM_WS_METHODS.stop]: "spectrum",
+  [OUTBOUND_MESSAGE_WS_METHODS.watch]: "promachos",
+  [OUTBOUND_MESSAGE_WS_METHODS.edit]: "promachos",
+  [OUTBOUND_MESSAGE_WS_METHODS.send]: "promachos",
+  [OUTBOUND_MESSAGE_WS_METHODS.discard]: "promachos",
+  [OUTBOUND_MESSAGE_WS_METHODS.chip]: "promachos",
   [PROMACHOS_HOME_WS_METHODS.create]: "promachos",
   [PROMACHOS_VOICE_WS_METHODS.startVoiceCall]: "promachos",
   [PROMACHOS_VOICE_WS_METHODS.getVoiceCallTranscript]: "promachos",

@@ -20,6 +20,9 @@ _Avoid_: T3 Code Fork, Bridge, T3 (for our code)
 The upstream project this fork tracks (`pingdotgg/t3code`) and anything built
 from it. Short form: T3.
 
+**Outbound message card**:
+An editable draft in a conversation. Send approves the exact version shown for the agent to deliver.
+
 **Promachos**:
 The one bot the user talks to: a colleague with its own personality who works
 across every Satrapy, does work itself and hands larger chunks to Drafters

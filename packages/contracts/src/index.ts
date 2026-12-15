@@ -100,6 +100,7 @@ export * from "./prism.ts";
 export * from "./wight.ts";
 export * from "./threadIdleMode.ts";
 export * from "./promachosHome.ts";
+export * from "./outboundMessage.ts";
 export * from "./promachosVoice.ts";
 export * from "./spectrumSettings.ts";
 

@@ -1,4 +1,5 @@
 import type {
+  OutboundMessage,
   EnvironmentId,
   NodeId,
   OrchestrationV2RemoteTaskChild,
@@ -39,6 +40,7 @@ export function promachosTurnItemDisposition(
   item: OrchestrationV2TurnItem,
 ): PromachosTurnItemDisposition {
   switch (item.type) {
+    case "outbound_message":
     case "user_message":
     case "assistant_message":
     case "proposed_plan":
@@ -289,4 +291,21 @@ export function promachosStartsTimeGroup(lastAtMs: number, atMs: number): boolea
   if (!Number.isFinite(lastAtMs)) return false;
   // oxlint-disable-next-line effecttsgo/global-date -- the device's local calendar, outside any Effect.
   return new Date(lastAtMs).toDateString() !== new Date(atMs).toDateString();
+}
+
+export function outboundMessageDisplay(
+  message: OutboundMessage,
+  labels?: { mail: string; status: string },
+) {
+  const { status, envelope } = message;
+  const editable = status === "draft" || status === "failed";
+  const collapsed = status === "sent" || status === "discarded" || status === "replaced";
+  const label = labels?.status ?? status.charAt(0).toUpperCase() + status.slice(1);
+  return {
+    editable,
+    collapsed,
+    label,
+    summary: [labels?.mail ?? "Mail", label, envelope.to].join(" · "),
+    error: status === "failed" ? message.error : null,
+  };
 }

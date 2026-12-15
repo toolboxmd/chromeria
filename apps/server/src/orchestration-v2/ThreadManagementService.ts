@@ -493,6 +493,7 @@ export type ThreadManagementError = typeof ThreadManagementError.Type;
 type ThreadManagementFailure = ThreadManagementError | Orchestrator.OrchestratorV2Error;
 
 export interface ThreadManagementServiceShape {
+  readonly outboundMessages: Orchestrator.OrchestratorV2["Service"]["outboundMessages"];
   readonly withAgentLinkLock: ThreadCommandExecutor.ThreadCommandExecutor["Service"]["withLinkLock"];
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -2560,6 +2561,7 @@ const make = Effect.gen(function* () {
         );
       },
     ),
+    outboundMessages: orchestrator.outboundMessages,
     getTurnItem: Effect.fn("ThreadManagementService.getTurnItem")(function (input) {
       return ensureProjectionTranscript(input.threadId).pipe(
         Effect.andThen(orchestrator.getTurnItem(input)),
