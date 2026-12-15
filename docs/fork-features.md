@@ -4312,7 +4312,7 @@ sources and reasons.
 ```json
 {
   "id": "opencode-deferred-tools",
-  "purpose": "OpenCode 1.x and OpenCode 2 register the T3 MCP server with deferred tool exposure, so a new thread lists the core tools plus tool_search instead of every schema. A bare launch that names individual T3 tools keeps them listed upfront. OpenCode 2 denies execute for every resource, which removes Code Mode and lists MCP tools directly, so that header is what limits the direct list. OpenCode reloads direct tools on notifications/tools/list_changed. Session rules still hide OpenCode's desktop-only browser tools and skill and its keyless websearch. Drop when upstream sends the exposure header from the OpenCode adapter or replaces deferred listing.",
+  "purpose": "OpenCode 1.x and OpenCode 2 register the T3 MCP server with deferred tool exposure, so a new thread lists the core tools plus tool_search instead of every schema. A bare launch that names individual T3 tools keeps them listed upfront. Normal OpenCode 2 threads allow execute, so Code Mode keeps MCP tools off the direct request list and the deferred header only limits the catalog. Session rules still hide OpenCode's desktop-only browser tools and skill and its keyless websearch. Drop when upstream sends the exposure header from the OpenCode adapter or replaces deferred listing.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/778",
     "https://github.com/toolboxmd/chromeria/issues/1013",

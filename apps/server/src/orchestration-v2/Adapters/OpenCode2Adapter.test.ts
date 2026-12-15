@@ -123,7 +123,6 @@ const hiddenNativeActions = [
   "subagent",
   "todowrite",
   "webfetch",
-  "execute",
   "experimental_image_generate",
   "opencode_session_rename",
   "opencode_session_move",

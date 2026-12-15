@@ -543,17 +543,16 @@ function t3McpHeaders(authorization: string, bare: ThreadBare | undefined) {
     : { Authorization: authorization };
 }
 
-// OpenCode 2.3.2 permission actions. The key is options.permission or the
-// underscored effective name (`opencode_session_move`), never a dotted id.
+// OpenCode 2.3.2 keys: `options.permission` or the underscored name, never a dotted id.
 // No `opencode_*`: that also hides a user MCP tool such as `opencode_docs_search`.
-// MCP resource list, read, and watch stay: they reach the user's configured servers.
+// Resource list, read, and watch stay. `execute` is absent: denying it wholly turns
+// Code Mode off and lists every remaining tool directly, which busts the oMLX prefix cache.
 const HIDDEN_NATIVE_ACTIONS = [
   "browser",
   "websearch",
   "subagent",
   "todowrite",
   "webfetch",
-  "execute",
   "experimental_image_generate",
   "opencode_session_rename",
   "opencode_session_move",
@@ -5443,9 +5442,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             config: new Mcp.RemoteConfig({
               type: "remote",
               url: mcpSession!.endpoint,
-              // OpenCode 2 denies execute for every resource, which removes Code Mode and lists
-              // MCP tools directly. deferred keeps that list to the core set plus tool_search.
-              // OpenCode reloads those direct tools on notifications/tools/list_changed.
+              // Code Mode keeps MCP tools off the direct list. deferred still starts the
+              // catalog at the core set plus tool_search; OpenCode reloads on list_changed.
               headers: t3McpHeaders(wanted.credential, bare),
               oauth: false,
             }),
