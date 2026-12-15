@@ -68,6 +68,10 @@ import * as ProjectSetupScriptRunner from "./project/ProjectSetupScriptRunner.ts
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
+import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
+import * as PrismStreamClock from "./prism/streamClock.ts";
+import * as ContextmdServing from "./contextmd/ContextmdServing.ts";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
 import { ServerActivation } from "./serverActivation.ts";
@@ -273,6 +277,26 @@ const layerStartupDependencies = (options: {
         McpProviderSessions.layer,
         McpSessionRegistryTestkit.layer,
         ProviderInstanceRegistry.layerEmpty,
+        // Fork: the runtime admits through the install gate, reads providers, times streams
+        // and serves ContextMD; startup never reaches any of them here.
+        ProviderInstallationGate.layer,
+        ProviderRegistry.layerEmpty,
+        Layer.succeed(PrismStreamClock.StreamClock, {
+          beginAttempt: () => Effect.void,
+          observe: () => Effect.void,
+          endAttempt: () => Effect.void,
+          liveness: Effect.succeed([]),
+          healthySamples: Effect.succeed([]),
+        }),
+        ContextmdServing.layer.pipe(
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                CONTEXTMD_SERVING_CONFIG: "/nonexistent/t3-startup-test/serving.json",
+              }),
+            ),
+          ),
+        ),
         CommandOutputHub.layer.pipe(
           Layer.provide(Layer.merge(RuntimeLayer.layerEventSink, ProjectionStore.layer)),
         ),
@@ -415,6 +439,9 @@ const layerStartupDependencies = (options: {
             }),
           ),
         prepareRun: () => Effect.void,
+        // Fork: startup bootstrap never configures MCP or replays a launch.
+        configureMcp: () => Effect.die("unused configureMcp"),
+        replayOrLaunch: (_input, launch) => launch,
       }),
     ),
     Layer.succeed(

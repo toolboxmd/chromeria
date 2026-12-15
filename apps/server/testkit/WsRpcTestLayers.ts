@@ -119,6 +119,18 @@ import * as WorkspaceFileSystem from "../src/workspace/WorkspaceFileSystem.ts";
 import * as WorkspaceFolders from "../src/workspace/WorkspaceFolders.ts";
 import * as WorkspacePaths from "../src/workspace/WorkspacePaths.ts";
 import { ThreadWorktreeRestore } from "../src/workspace/restoreMissingWorktree.ts";
+import * as AuthSessions from "../src/persistence/AuthSessions.ts";
+import * as DeviceHubProxy from "../src/device/DeviceHubProxy.ts";
+import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
+import * as IssueLinks from "../src/issueLinks/IssueLinks.ts";
+import * as ForkIssueService from "../src/issues/IssueService.ts";
+import * as PeerAuthority from "../src/peer/PeerAuthority.ts";
+import * as PendingRequestService from "../src/childThreads/PendingRequestService.ts";
+import * as ServerBrowserStream from "../src/preview/ServerBrowserStream.ts";
+import * as RemoteDelegation from "../src/peer/RemoteDelegation.ts";
+import * as ResetRedemptions from "../src/prism/ResetRedemptions.ts";
+import * as SpectrumReportService from "../src/spectrum/ReportService.ts";
+import * as VcsDriverRegistry from "../src/vcs/VcsDriverRegistry.ts";
 
 export const unusedEffect = Effect.die("unused");
 export const unusedMethod = () => unusedEffect;
@@ -227,6 +239,11 @@ export const makeEnvironmentAuth = (
     otherSessionRevocationCount: unusedEffect,
     issueMcpClientSession: unusedMethod,
     consumeMcpApprovalCode: unusedMethod,
+    // Fork: session renewal enrollments and session people.
+    listRenewalEnrollments: unusedMethod,
+    approveRenewalEnrollment: unusedMethod,
+    rejectRenewalEnrollment: unusedMethod,
+    setClientSessionPerson: unusedMethod,
     ...overrides,
   });
 
@@ -354,6 +371,8 @@ export const makeProjectService = (
     getShell: unusedMethod,
     listShells: unusedMethod,
     topologyRevision: unusedEffect,
+    // Fork: deleted projects can be restored.
+    restore: unusedMethod,
     ...overrides,
   });
 
@@ -423,6 +442,9 @@ export const makeServerBrowser = (
     openDownload: unusedMethod,
     clearProfile: unusedMethod,
     profileReporter: unusedEffect,
+    // Fork: desktop cookie mirroring.
+    mirrorCookies: unusedMethod,
+    mirrorResets: unusedStream,
     ...overrides,
   });
 
@@ -461,6 +483,18 @@ export const makeSessionStore = (
     revokeByProofKey: unusedMethod,
     markConnected: unusedMethod,
     markDisconnected: unusedMethod,
+    // Fork: MCP OAuth, session renewal, viewer tokens and session people.
+    issueMcpOAuthTokens: unusedMethod,
+    refreshMcpOAuthToken: unusedMethod,
+    renewSession: unusedMethod,
+    issueViewerToken: unusedMethod,
+    authenticateViewerToken: unusedMethod,
+    admitViewerToken: unusedMethod,
+    verifyViewerToken: unusedMethod,
+    awaitViewerInvalidation: unusedMethod,
+    closeViewer: unusedMethod,
+    getPerson: unusedMethod,
+    setPerson: unusedMethod,
     ...overrides,
   });
 
@@ -538,10 +572,15 @@ export const makeThreadManagementService = (
     recoverDelegatedTask: unusedMethod,
     cancelDelegatedTask: unusedMethod,
     delegatedTaskResultPending: unusedMethod,
-    streamStoredEvents: unusedStream,
     streamStoredEventsFrom: unusedStreamMethod,
     streamDomainEvents: unusedStream,
     streamDomainEventsFrom: unusedStreamMethod,
+    // Fork: restart cuts, run recovery reads, receipt lookup and the agent link lock.
+    readRestartCutView: unusedMethod,
+    readRunRecovery: unusedMethod,
+    receiptThreadId: unusedMethod,
+    recordRestartCutDecline: unusedMethod,
+    withAgentLinkLock: unusedMethod,
     ...overrides,
   });
 
@@ -752,6 +791,15 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
       sessionsForThread: unusedMethod,
       agentClaims: unusedMethod,
       releaseIdleClaim: unusedMethod,
+      // Fork: device command catalog, agent sessions, viewers and Android mirrors.
+      agentCli: unusedEffect,
+      checkCommandAccess: unusedMethod,
+      commandCatalog: unusedMethod,
+      executeCommand: unusedMethod,
+      closeIdleAgentSessions: unusedMethod,
+      retryPendingAndroidMirrors: unusedMethod,
+      hasPendingAndroidMirrorCleanup: unusedMethod,
+      authorizeViewer: unusedMethod,
     }),
   ),
   Layer.succeed(DirectEndpoints.DirectEndpoints, makeDirectEndpoints()),
@@ -908,10 +956,13 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
       getThreadLinkMetadata: unusedMethod,
       getThreadTitles: unusedMethod,
       getThreadEventSequence: unusedMethod,
-      streamStoredEvents: unusedStream,
       streamStoredEventsFrom: unusedStreamMethod,
       streamDomainEvents: unusedStream,
       streamDomainEventsFrom: unusedStreamMethod,
+      // Fork: restart cuts and delegated task questions.
+      readRestartCutView: unusedMethod,
+      reconcileDelegatedTaskQuestion: unusedMethod,
+      recordRestartCutDecline: unusedMethod,
     }),
   ),
   Layer.succeed(
@@ -1185,7 +1236,9 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
     SecretRequests.SecretRequests,
     SecretRequests.SecretRequests.of({
       answer: unusedMethod,
-      savedRef: unusedMethod,
+      // Fork: saved secrets are read by name and captured values saved directly.
+      saved: unusedMethod,
+      saveCaptured: unusedMethod,
       consume: unusedMethod,
       saveToFile: unusedMethod,
       savePasted: unusedMethod,
@@ -1313,6 +1366,9 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
       resolveClientWorkspaceStrategy: unusedMethod,
       retryPreparation: unusedMethod,
       prepareRun: unusedMethod,
+      // Fork: per-thread MCP configuration and idempotent launches.
+      configureMcp: unusedMethod,
+      replayOrLaunch: unusedMethod,
     }),
   ),
   Layer.succeed(ThreadManagement.ThreadManagementService, makeThreadManagementService()),
@@ -1392,6 +1448,19 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
       scan: unusedMethod,
     }),
   ),
+  // Fork: services only fork RPC handlers require; a test that calls one dies.
+  Layer.mock(AuthSessions.AuthSessionRepository)({}),
+  Layer.mock(DeviceHubProxy.DeviceViewers)({}),
+  Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+  Layer.mock(IssueLinks.IssueLinks)({}),
+  Layer.mock(ForkIssueService.IssueService)({}),
+  Layer.mock(PeerAuthority.PeerAuthority)({}),
+  Layer.mock(PendingRequestService.PendingRequests)({}),
+  Layer.mock(ServerBrowserStream.PreviewViewers)({}),
+  Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+  Layer.mock(ResetRedemptions.ResetRedemptions)({}),
+  Layer.mock(SpectrumReportService.SpectrumReportService)({}),
+  Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({}),
 );
 
 export const layerWsRpcConfigSources = Layer.mergeAll(
