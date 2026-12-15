@@ -1,8 +1,4 @@
-import {
-  outboundMailFailure,
-  type OutboundMailResult,
-  type OutboundMailTransport,
-} from "@t3tools/client-runtime/promachos/items";
+import type { OutboundMailTransport } from "@t3tools/client-runtime/promachos/items";
 import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcSubscriptionAtomFamily,
@@ -47,15 +43,9 @@ const commands = {
 
 const options = (label: string) => ({ label, reportFailure: false, reportDefect: false });
 
-function settle(result: AtomCommandResult<OutboundMessage, unknown>): OutboundMailResult {
-  if (result._tag === "Success") return { ok: true, message: result.value };
-  const failure = squashAtomCommandFailure(result);
-  return {
-    ok: false,
-    failure: outboundMailFailure(
-      typeof failure === "object" && failure !== null ? failure : { message: String(failure) },
-    ),
-  };
+function settle(result: AtomCommandResult<OutboundMessage, unknown>): OutboundMessage {
+  if (result._tag === "Success") return result.value;
+  throw squashAtomCommandFailure(result);
 }
 
 /** The card's RPCs against one environment. */
