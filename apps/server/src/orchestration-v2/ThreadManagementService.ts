@@ -27,6 +27,7 @@ import {
   type OrchestrationV2ForceStopThreadResult,
   type ModelSelection,
   type OrchestrationV2Actor,
+  type OutboundMessageAttribution,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
   type OrchestrationV2GetTurnItemResult,
@@ -184,6 +185,7 @@ export type ThreadManagementTerminalRunStatus = Extract<
 >;
 
 export interface ThreadManagementSendInput {
+  readonly outboundMessage?: OutboundMessageAttribution;
   readonly purposeIntent?: import("@t3tools/contracts").PurposeIntent | undefined;
   readonly purposeSource?: import("@t3tools/contracts").ExecutionPurpose | undefined;
   readonly projectId: ProjectId;
@@ -1278,6 +1280,11 @@ const make = Effect.gen(function* () {
       ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
       ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
       text: notice?.text ?? input.text,
+      ...(input.outboundMessage === undefined
+        ? {}
+        : {
+            context: { version: 1 as const, records: [], outboundMessage: input.outboundMessage },
+          }),
       attachments: input.attachments,
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
       ...(input.freshContext ? { freshContext: true } : {}),

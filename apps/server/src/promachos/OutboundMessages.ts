@@ -8,6 +8,7 @@ import {
   type OrchestrationV2TurnItem,
   type OutboundMailEnvelope,
   type OutboundMessageRef,
+  type OutboundMessageAttribution,
   type OutboundMessageAction,
   type OutboundMessageChip,
   type OutboundMessageEdit,
@@ -119,7 +120,7 @@ export const makeOutboundMessages = Effect.fn("OutboundMessages.make")(function*
     commandId: CommandId,
     item: Item,
     previous?: Item,
-    wake?: { send: Send; text: string },
+    wake?: { send: Send; text: string; notice: OutboundMessageAttribution },
   ) {
     const { threadId } = item;
     const now = yield* DateTime.now;
@@ -163,7 +164,8 @@ export const makeOutboundMessages = Effect.fn("OutboundMessages.make")(function*
           mode: "auto",
           text: wake.text,
           attachments: [],
-          createdBy: "user",
+          createdBy: "system",
+          outboundMessage: wake.notice,
           creationSource: "server",
         })
         .pipe(
@@ -209,16 +211,18 @@ export const makeOutboundMessages = Effect.fn("OutboundMessages.make")(function*
     if (old && (old.threadId !== threadId || !editable(old.outboundMessage)))
       return yield* conflict();
     const now = yield* DateTime.now;
+    const shell = yield* store.getThreadShell(threadId);
+    if (!shell) return yield* invalid("Unknown thread.");
     const item: Item = {
       id,
       threadId,
-      runId: null,
+      runId: shell.activeRunId ?? shell.latestRunId,
       nodeId: null,
       providerThreadId: null,
       providerTurnId: null,
       nativeItemRef: null,
       parentItemId: null,
-      ordinal: yield* store.getNextTurnItemOrdinal(threadId),
+      ordinal: 0,
       status: "completed",
       title: "Mail",
       startedAt: now,
@@ -285,6 +289,7 @@ export const makeOutboundMessages = Effect.fn("OutboundMessages.make")(function*
       undefined,
       {
         send: dispatch,
+        notice: { itemId: item.id, action: "send" },
         text: `Send approved mail ${item.id} revision ${item.outboundMessage.revision}. Use t3_outbound_message_claim once, send the frozen files and envelope, then t3_outbound_message_result. Never retry an unknown delivery.`,
       },
     );
@@ -303,6 +308,7 @@ export const makeOutboundMessages = Effect.fn("OutboundMessages.make")(function*
       undefined,
       {
         send: dispatch,
+        notice: { itemId: item.id, action: "chip", chip: input.chip },
         text: `Revise mail ${item.id} revision ${message.revision} using t3_outbound_message_read then t3_outbound_message with replaces. Suggestion: ${input.chip}. Do not send.`,
       },
     );

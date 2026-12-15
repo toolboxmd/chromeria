@@ -336,11 +336,22 @@ export const ChildRequestNoticeAttribution = Schema.Struct({
 });
 export type ChildRequestNoticeAttribution = typeof ChildRequestNoticeAttribution.Type;
 
+export const OutboundMessageAttribution = Schema.Union([
+  Schema.Struct({ itemId: TurnItemId, action: Schema.Literal("send") }),
+  Schema.Struct({
+    itemId: TurnItemId,
+    action: Schema.Literal("chip"),
+    chip: TrimmedNonEmptyString,
+  }),
+]);
+export type OutboundMessageAttribution = typeof OutboundMessageAttribution.Type;
+
 /** Structured context riding on a user message. Undecodable records are dropped, not fatal. */
 export const OrchestrationMessageContext = Schema.Struct({
   version: Schema.Literal(1),
   guest: Schema.optional(GuestMessageAttribution),
   childRequest: Schema.optional(ChildRequestNoticeAttribution),
+  outboundMessage: Schema.optional(OutboundMessageAttribution),
   records: Schema.Array(Schema.Unknown)
     .check(
       Schema.isMaxLength(COMPOSER_CONTEXT_MAX_RECORDS),

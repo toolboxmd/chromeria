@@ -51,6 +51,7 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as StreamClock from "../prism/streamClock.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapter.ts";
@@ -6196,6 +6197,26 @@ it.effect(
           chips: ["Shorter"],
         });
         const ref = { threadId, ...first };
+        const sql = yield* SqlClient.SqlClient;
+        const engine = yield* Orchestrator.OrchestratorV2;
+        const original = (yield* manager.getTurnItem(ref)).item!;
+        const timeline = yield* engine.getThreadProjection(threadId);
+        const firstPrompt = timeline.turnItems.find((item) => item.type === "user_message")!;
+        // The mobile fixture restores the projected item without a position allocation.
+        assert.isAbove(original.ordinal, firstPrompt.ordinal);
+        const ordinal = 1_000_013;
+        yield* sql`DELETE FROM orchestration_v2_turn_item_positions WHERE turn_item_id=${ref.itemId}`;
+        yield* sql`UPDATE orchestration_v2_projection_turn_items SET ordinal=${ordinal},run_id=NULL,
+          payload_json=json_set(payload_json,'$.ordinal',${ordinal},'$.runId',NULL)
+          WHERE turn_item_id=${ref.itemId}`;
+        const assertPosition = Effect.gen(function* () {
+          const [row] = yield* sql<{
+            ordinal: number;
+            payload: number;
+          }>`SELECT ordinal,json_extract(payload_json,'$.ordinal') AS payload
+            FROM orchestration_v2_projection_turn_items WHERE turn_item_id=${ref.itemId}`;
+          assert.deepEqual(row, { ordinal, payload: ordinal });
+        });
         const fields = {
           to: "b@example.org",
           body: "Tomorrow?",
@@ -6211,6 +6232,7 @@ it.effect(
         );
         yield* Deferred.await(listening);
         const saved = yield* mail.edit({ ...ref, fields });
+        yield* assertPosition;
         const observed = yield* Fiber.join(secondDevice);
         assert.deepEqual(
           observed.map((card) => card.revision),
@@ -6240,6 +6262,7 @@ it.effect(
           fields: { ...fields, body: "Tomorrow at 7?\n\nSee you." },
         };
         const sent = yield* mail.send(shown, manager.sendToThread);
+        yield* assertPosition;
         assert.equal(sent.status, "sending");
         assert.deepEqual(sent.envelope, {
           ...envelope,
@@ -6257,6 +6280,7 @@ it.effect(
         assert.include(steered[0]!, first.itemId);
         const frozen = { ...ref, revision: sent.revision };
         const attempt = yield* mail.claim(frozen);
+        yield* assertPosition;
         assert.deepEqual(attempt.envelope, sent.envelope);
         assert.equal((yield* Effect.flip(mail.claim(frozen))).code, "conflict");
         assert.equal(
@@ -6267,6 +6291,7 @@ it.effect(
           { ...ref, revision: attempt.revision },
           { status: "failed", error: "Delivery unknown" },
         );
+        yield* assertPosition;
         const reopened = yield* mail.edit({ ...shown, revision: failed.revision });
         assert.equal(reopened.status, "draft");
         const chip = yield* mail.chip(
@@ -6274,6 +6299,7 @@ it.effect(
           manager.sendToThread,
         );
         yield* worker.drain();
+        yield* assertPosition;
         assert.equal(steered.length, 2);
         assert.include(steered[1]!, "Shorter");
         assert.equal(
@@ -6287,9 +6313,32 @@ it.effect(
           chips: [],
           replaces: { ...ref, revision: chip.revision },
         });
+        yield* assertPosition;
         assert.equal((yield* mail.load(ref)).status, "replaced");
         assert.equal((yield* mail.discard({ ...second, threadId })).status, "discarded");
         assert.equal((yield* mail.load({ ...second, threadId })).status, "discarded");
+        const wakes = (yield* engine.getThreadProjection(threadId)).messages.filter((message) =>
+          message.text.includes(first.itemId),
+        );
+        assert.deepEqual(
+          wakes.map(({ createdBy, creationSource, context }) => ({
+            createdBy,
+            creationSource,
+            notice: context?.outboundMessage,
+          })),
+          [
+            {
+              createdBy: "system",
+              creationSource: "server",
+              notice: { itemId: first.itemId, action: "send" },
+            },
+            {
+              createdBy: "system",
+              creationSource: "server",
+              notice: { itemId: first.itemId, action: "chip", chip: "Shorter" },
+            },
+          ],
+        );
         const third = yield* mail.record({
           threadId,
           commandId: CommandId.make("third-mail"),
@@ -6297,6 +6346,7 @@ it.effect(
           chips: [],
         });
         const next = { threadId, ...third };
+        const thirdOrdinal = (yield* manager.getTurnItem(next)).item!.ordinal;
         const approved = yield* mail.send({ ...next, fields }, manager.sendToThread);
         const claimed = yield* mail.claim({ ...next, revision: approved.revision });
         const delivered = yield* mail.report(
@@ -6307,6 +6357,7 @@ it.effect(
         yield* worker.drain();
         assert.equal(steered.length, 3);
         const projected = (yield* manager.getTurnItem(next)).item;
+        assert.equal(projected?.ordinal, thirdOrdinal);
         assert.isTrue(
           projected?.type === "outbound_message" &&
             projected.outboundMessage.status === "sent" &&
@@ -6329,6 +6380,7 @@ it.effect(
         Effect.provide(
           ThreadManagementService.layer.pipe(
             Layer.provideMerge(layer),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
             Layer.provide(ServerSettings.layerTest()),
             Layer.provide(
               CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),

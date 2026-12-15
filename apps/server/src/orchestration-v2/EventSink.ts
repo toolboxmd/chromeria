@@ -596,19 +596,22 @@ const layerBase: Layer.Layer<
             normalized.push(event);
             continue;
           }
-          const payload = yield* turnItemPositions.normalize(
-            event.payload,
-            event.payload.runId === null ? undefined : runOrdinals.get(event.payload.runId),
-            event.payload.id === moveTurnItemToEnd,
-          );
-          // Compare after position allocation, inside the write transaction.
-          // Independent deliveries and commands can repeat a stored snapshot.
           const previous =
-            pendingItems.get(payload.id) ??
+            pendingItems.get(event.payload.id) ??
             (yield* projectionStore.getTurnItem({
-              threadId: payload.threadId,
-              itemId: payload.id,
+              threadId: event.payload.threadId,
+              itemId: event.payload.id,
             }));
+          // A restored mail card can have a projected ordinal without a position allocation.
+          const payload =
+            event.payload.type === "outbound_message" && previous?.type === "outbound_message"
+              ? { ...event.payload, ordinal: previous.ordinal }
+              : yield* turnItemPositions.normalize(
+                  event.payload,
+                  event.payload.runId === null ? undefined : runOrdinals.get(event.payload.runId),
+                  event.payload.id === moveTurnItemToEnd,
+                );
+          // Independent deliveries and commands can repeat a stored snapshot.
           if (previous !== null && previous !== undefined) {
             const unchanged =
               (yield* ProjectionStore.encodeTurnItemPayload(previous)) ===

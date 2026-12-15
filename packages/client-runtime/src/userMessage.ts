@@ -1,6 +1,7 @@
 import {
   type ChatAttachment,
   type ChildRequestNoticeAttribution,
+  type OutboundMessageAttribution,
   type ChatFileAttachment,
   type ComposerContextRecord,
   type GuestMessageAttribution,
@@ -158,6 +159,7 @@ export function resolveUserMessagePresentation(message: {
   readonly context?:
     | {
         readonly guest?: GuestMessageAttribution | undefined;
+        readonly outboundMessage?: OutboundMessageAttribution | undefined;
         readonly childRequest?: ChildRequestNoticeAttribution | undefined;
       }
     | undefined;
@@ -174,6 +176,14 @@ export function resolveUserMessagePresentation(message: {
     return { text: message.text, attribution: null, scheduledTaskId: undefined };
   }
   // Fork: only the server relay sends as the system; WebSocket intake stamps clients as the user.
+  const mail = message.context?.outboundMessage;
+  if (mail !== undefined && message.createdBy === "system" && message.creationSource === "server") {
+    return {
+      text: ["Mail", mail.action === "chip" ? mail.chip : "Send"].join(" · "),
+      attribution: "agent",
+      scheduledTaskId: undefined,
+    };
+  }
   const childRequest = message.context?.childRequest;
   if (
     childRequest !== undefined &&

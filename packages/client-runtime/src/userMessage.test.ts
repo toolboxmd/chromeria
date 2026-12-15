@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { ComposerContextId, GuestMessageId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
+import {
+  ComposerContextId,
+  GuestMessageId,
+  RuntimeRequestId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts";
 
 import {
   resolveChildRequestNoticeState,
@@ -125,6 +131,23 @@ describe("resolveUserMessagePresentation", () => {
     expect(resolveUserMessagePresentation({ ...wake, createdBy: "user" })).toMatchObject({
       attribution: null,
     });
+    for (const action of [{ action: "send" }, { action: "chip", chip: "Shorter" }] as const) {
+      const outboundMessage = { itemId: TurnItemId.make("mail:1"), ...action };
+      const mail = {
+        ...wake,
+        id: "mail:1",
+        text: "Agent instructions",
+        context: { outboundMessage },
+      };
+      expect(resolveUserMessagePresentation({ ...mail, createdBy: "system" })).toMatchObject({
+        attribution: "agent",
+        text: action.action === "send" ? "Mail · Send" : "Mail · Shorter",
+      });
+      expect(resolveUserMessagePresentation({ ...mail, createdBy: "user" })).toMatchObject({
+        attribution: null,
+        text: mail.text,
+      });
+    }
     // A wake naming its child is that child's notice; the same claim from a client stays the user's.
     const childRequest = {
       childThreadId: ThreadId.make("thread:child"),

@@ -1952,6 +1952,11 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "packages/shared/src/threadFindText.ts"
   ],
   "sharedFiles": [
+    "apps/server/src/childThreads/childRequestContext.ts",
+    "apps/server/src/orchestration-v2/EventSink.ts",
+    "packages/client-runtime/src/userMessage.ts",
+    "packages/client-runtime/src/userMessage.test.ts",
+    "packages/contracts/src/composerContext.ts",
     "apps/server/src/childThreads/ForkCommitPlan.ts",
     "apps/server/src/mcp/OrchestratorMcpService.ts",
     "apps/server/src/mcp/toolkits/attachment/handlers.ts",
