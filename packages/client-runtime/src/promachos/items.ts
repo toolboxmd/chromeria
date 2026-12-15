@@ -1,4 +1,7 @@
 import type {
+  EnvironmentAuthorizationError,
+  OutboundMessageError,
+  OutboundMailFields,
   OutboundMessage,
   EnvironmentId,
   NodeId,
@@ -307,5 +310,215 @@ export function outboundMessageDisplay(
     label,
     summary: [labels?.mail ?? "Mail", label, envelope.to].join(" · "),
     error: status === "failed" ? message.error : null,
+  };
+}
+
+export function outboundMailFields(message: OutboundMessage): OutboundMailFields {
+  const { to, subject, body, attachments } = message.envelope;
+  return { to, subject, body, attachmentIds: attachments.map((file) => file.id) };
+}
+
+function sameMailFields(a: OutboundMailFields, b: OutboundMailFields): boolean {
+  return (
+    a.to === b.to &&
+    a.subject === b.subject &&
+    a.body === b.body &&
+    a.attachmentIds.length === b.attachmentIds.length &&
+    a.attachmentIds.every((id, index) => id === b.attachmentIds[index])
+  );
+}
+
+export type OutboundMailFailureKind = OutboundMessageError["code"] | "unauthorized";
+
+export interface OutboundMailFailure {
+  readonly kind: OutboundMailFailureKind;
+  readonly message: string;
+}
+
+export function outboundMailFailure(
+  error: OutboundMessageError | EnvironmentAuthorizationError | { readonly message?: string },
+): OutboundMailFailure {
+  if ("_tag" in error && error._tag === "OutboundMessageError") {
+    return { kind: error.code, message: error.message };
+  }
+  if ("_tag" in error && error._tag === "EnvironmentAuthorizationError") {
+    return { kind: "unauthorized", message: error.message };
+  }
+  return { kind: "unavailable", message: error.message ?? "" };
+}
+
+export type OutboundMailResult =
+  | { readonly ok: true; readonly message: OutboundMessage }
+  | { readonly ok: false; readonly failure: OutboundMailFailure };
+
+/** The card's RPCs; each resolves with the server's current card or a parsed failure. */
+export interface OutboundMailTransport {
+  readonly edit: (revision: number, fields: OutboundMailFields) => Promise<OutboundMailResult>;
+  readonly send: (revision: number, fields: OutboundMailFields) => Promise<OutboundMailResult>;
+  readonly chip: (revision: number, chip: string) => Promise<OutboundMailResult>;
+}
+
+export interface OutboundMailDraftState {
+  /** Newest server copy seen from the watch stream or an RPC answer. */
+  readonly message: OutboundMessage;
+  /** What the card shows: unsaved local edits over the server copy. */
+  readonly fields: OutboundMailFields;
+  readonly unsaved: boolean;
+  readonly saving: boolean;
+  readonly pending: "send" | "chip" | null;
+  /** Another device saved first; the local edits stay and the next save goes over its revision. */
+  readonly conflict: boolean;
+  readonly failure: OutboundMailFailure | null;
+}
+
+export interface OutboundMailDraft {
+  readonly state: () => OutboundMailDraftState;
+  readonly receive: (message: OutboundMessage) => void;
+  readonly edit: (fields: OutboundMailFields) => void;
+  readonly send: () => Promise<OutboundMailResult | null>;
+  readonly chip: (chip: string) => Promise<OutboundMailResult | null>;
+  readonly dispose: () => void;
+}
+
+/**
+ * Autosaves one mail card: edits coalesce for `saveDelayMs`, every RPC runs one at a time with
+ * the revision the edits were made on, and a conflict keeps the user's unsaved text on screen.
+ */
+export function createOutboundMailDraft(options: {
+  readonly initial: OutboundMessage;
+  readonly transport: OutboundMailTransport;
+  readonly onChange: (state: OutboundMailDraftState) => void;
+  readonly saveDelayMs?: number;
+  readonly schedule?: (run: () => void, delayMs: number) => () => void;
+}): OutboundMailDraft {
+  const schedule =
+    options.schedule ??
+    ((run: () => void, delayMs: number) => {
+      // oxlint-disable-next-line effecttsgo/global-timers -- Card autosave runs in the client, outside an Effect runtime.
+      const handle = setTimeout(run, delayMs);
+      return () => clearTimeout(handle);
+    });
+  const saveDelayMs = options.saveDelayMs ?? 600;
+  let message = options.initial;
+  let local: OutboundMailFields | null = null;
+  let base = message.revision;
+  let saving = false;
+  let pending: OutboundMailDraftState["pending"] = null;
+  let conflict = false;
+  let failure: OutboundMailFailure | null = null;
+  let cancelTimer: (() => void) | null = null;
+  let saveQueued = false;
+  let queue: Promise<unknown> = Promise.resolve();
+  let disposed = false;
+
+  const state = (): OutboundMailDraftState => ({
+    message,
+    fields: local ?? outboundMailFields(message),
+    unsaved: local !== null,
+    saving,
+    pending,
+    conflict,
+    failure,
+  });
+  const changed = () => {
+    if (!disposed) options.onChange(state());
+  };
+  const editable = () => message.status === "draft" || message.status === "failed";
+  const adopt = (next: OutboundMessage) => {
+    if (next.revision < message.revision) return;
+    message = next;
+    if (local === null) base = next.revision;
+    else if (!editable() || sameMailFields(local, outboundMailFields(next))) {
+      local = null;
+      conflict = false;
+      base = next.revision;
+    }
+  };
+  const serially = <A>(run: () => Promise<A>): Promise<A> => {
+    const next = queue.then(run);
+    queue = next.catch(() => undefined);
+    return next;
+  };
+  const save = async () => {
+    saveQueued = false;
+    if (local === null || !editable()) return;
+    const sent = local;
+    saving = true;
+    changed();
+    const result = await options.transport.edit(base, sent);
+    saving = false;
+    if (result.ok) {
+      failure = null;
+      conflict = false;
+      adopt(result.message);
+      if (local !== null) {
+        base = result.message.revision;
+        if (!sameMailFields(local, sent)) startTimer();
+        else local = null;
+      }
+    } else if (result.failure.kind === "conflict") {
+      conflict = local !== null;
+      base = message.revision;
+    } else {
+      failure = result.failure;
+    }
+    changed();
+  };
+  const startTimer = () => {
+    cancelTimer?.();
+    cancelTimer = schedule(() => {
+      cancelTimer = null;
+      if (saveQueued || disposed) return;
+      saveQueued = true;
+      void serially(save);
+    }, saveDelayMs);
+  };
+  const act = (
+    kind: "send" | "chip",
+    run: (revision: number, fields: OutboundMailFields) => Promise<OutboundMailResult>,
+  ) => {
+    if (pending !== null || !editable()) return Promise.resolve(null);
+    cancelTimer?.();
+    cancelTimer = null;
+    pending = kind;
+    failure = null;
+    changed();
+    return serially(async () => {
+      if (kind === "chip" && local !== null) await save();
+      const shown = local ?? outboundMailFields(message);
+      const result = await run(message.revision, shown);
+      pending = null;
+      if (result.ok) {
+        local = null;
+        conflict = false;
+        adopt(result.message);
+      } else {
+        failure = result.failure;
+      }
+      changed();
+      return result;
+    });
+  };
+
+  return {
+    state,
+    receive: (next) => {
+      const before = message.revision;
+      adopt(next);
+      if (message.revision !== before) changed();
+    },
+    edit: (fields) => {
+      if (!editable() || pending !== null) return;
+      local = sameMailFields(fields, outboundMailFields(message)) ? null : fields;
+      if (local === null) base = message.revision;
+      changed();
+      startTimer();
+    },
+    send: () => act("send", (revision, fields) => options.transport.send(revision, fields)),
+    chip: (chip) => act("chip", (revision) => options.transport.chip(revision, chip)),
+    dispose: () => {
+      disposed = true;
+      cancelTimer?.();
+    },
   };
 }

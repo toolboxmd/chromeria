@@ -151,6 +151,45 @@ it("keeps historical plan detail accessible from its paged turn item", () => {
   expect(messageFoldRunId(entries, item.id, presented)).toBe(runId);
 });
 
+it("keeps a mail card outside the finished run's work fold", () => {
+  const mail = {
+    ...base("mail", "2026-08-29T00:00:00.000Z", 1),
+    type: "outbound_message",
+    outboundMessage: {
+      channel: "mail",
+      revision: 0,
+      status: "draft",
+      chips: [],
+      envelope: {
+        from: "a@example.org",
+        to: "b@example.org",
+        cc: "",
+        subject: "Lunch",
+        body: "Today?",
+        replyToMessageId: null,
+        attachments: [],
+      },
+    },
+  } satisfies OrchestrationV2TurnItem;
+  const presented = deriveThreadFeedPresentation(
+    buildThreadFeed([
+      projected(userMessage(), 0),
+      projected(command(), 1),
+      projected(mail, 2),
+      projected(assistantMessage(), 3),
+    ]),
+    null,
+    new Set(),
+  );
+  expect(presented.map((entry) => entry.type)).toEqual([
+    "message",
+    "run-fold",
+    "activity-group",
+    "message",
+  ]);
+  expect(presented[2]).toMatchObject({ activities: [{ projectedItem: { item: mail } }] });
+});
+
 it("shows a compact command as one mobile divider before, during, and after compaction", () => {
   const startedAt = "2026-06-20T00:00:01.000Z";
   const prompt = projected({ ...userMessage(), text: "/compact", idleCompaction: "onReturn" }, 0);

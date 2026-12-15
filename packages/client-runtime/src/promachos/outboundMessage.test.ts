@@ -1,6 +1,10 @@
 import { expect, it } from "vite-plus/test";
-import { TurnItemId, type OutboundMessage } from "@t3tools/contracts";
-import { outboundMessageDisplay } from "./items.ts";
+import { TurnItemId, type OutboundMailFields, type OutboundMessage } from "@t3tools/contracts";
+import {
+  createOutboundMailDraft,
+  outboundMessageDisplay,
+  type OutboundMailResult,
+} from "./items.ts";
 
 const base = {
   channel: "mail",
@@ -35,3 +39,106 @@ it.each([
     });
   },
 );
+
+const draft: OutboundMessage = { ...base, status: "draft" };
+const fields = (body: string): OutboundMailFields => ({
+  to: "b@example.org",
+  subject: "Lunch",
+  body,
+  attachmentIds: [],
+});
+const saved = (revision: number, body: string, status = "draft" as const): OutboundMessage => ({
+  ...base,
+  status,
+  revision,
+  envelope: { ...base.envelope, body },
+});
+
+function harness() {
+  const calls: Array<{ kind: string; revision: number; value: OutboundMailFields | string }> = [];
+  const answers: Array<(result: OutboundMailResult) => void> = [];
+  const timers: Array<() => void> = [];
+  const call = (kind: string) => (revision: number, value: OutboundMailFields | string) =>
+    new Promise<OutboundMailResult>((resolve) => {
+      calls.push({ kind, revision, value });
+      answers.push(resolve);
+    });
+  const mail = createOutboundMailDraft({
+    initial: draft,
+    transport: { edit: call("edit"), send: call("send"), chip: call("chip") },
+    onChange: () => undefined,
+    schedule: (run) => {
+      timers.push(run);
+      return () => timers.splice(timers.indexOf(run), 1);
+    },
+  });
+  // The draft chains each RPC behind the previous one; a few microtasks let a chained call start.
+  const settle = async () => {
+    for (const _ of [1, 2, 3, 4, 5]) await Promise.resolve();
+  };
+  const flushTimers = async () => {
+    for (const run of timers.splice(0)) run();
+    await settle();
+  };
+  const answer = async (result: OutboundMailResult) => {
+    await settle();
+    answers.shift()!(result);
+    await settle();
+  };
+  return { mail, calls, flushTimers, answer };
+}
+
+it("coalesces edits into one save and serializes the next on the answered revision", async () => {
+  const { mail, calls, flushTimers, answer } = harness();
+  mail.edit(fields("Today at 1?"));
+  mail.edit(fields("Today at 12?"));
+  await flushTimers();
+  expect(calls).toEqual([{ kind: "edit", revision: 1, value: fields("Today at 12?") }]);
+  mail.edit(fields("Today at noon?"));
+  await flushTimers();
+  expect(calls).toHaveLength(1);
+  await answer({ ok: true, message: saved(2, "Today at 12?") });
+  expect(calls[1]).toEqual({ kind: "edit", revision: 2, value: fields("Today at noon?") });
+  await answer({ ok: true, message: saved(3, "Today at noon?") });
+  expect(mail.state()).toMatchObject({ unsaved: false, saving: false, conflict: false });
+});
+
+it("keeps local edits on a conflict and saves the next edit over the newest revision", async () => {
+  const { mail, calls, flushTimers, answer } = harness();
+  mail.edit(fields("Mine"));
+  await flushTimers();
+  mail.receive(saved(2, "Theirs"));
+  await answer({ ok: false, failure: { kind: "conflict", message: "Changed" } });
+  expect(mail.state()).toMatchObject({ conflict: true, unsaved: true, fields: fields("Mine") });
+  mail.edit(fields("Mine, again"));
+  await flushTimers();
+  expect(calls[1]).toEqual({ kind: "edit", revision: 2, value: fields("Mine, again") });
+});
+
+it("sends the shown fields instead of waiting for the autosave", async () => {
+  const { mail, calls, answer } = harness();
+  mail.edit(fields("Typed just now"));
+  const sent = mail.send();
+  await answer({ ok: true, message: saved(2, "Typed just now", "sending" as never) });
+  expect(calls).toEqual([{ kind: "send", revision: 1, value: fields("Typed just now") }]);
+  expect(await sent).toMatchObject({ ok: true });
+  expect(mail.state()).toMatchObject({ unsaved: false, pending: null });
+});
+
+it("saves unsaved edits before a chip so the agent revises what the user sees", async () => {
+  const { mail, calls, answer } = harness();
+  mail.edit(fields("Shorter"));
+  void mail.chip("More casual");
+  await answer({ ok: true, message: saved(2, "Shorter") });
+  expect(calls.map(({ kind, revision }) => [kind, revision])).toEqual([
+    ["edit", 1],
+    ["chip", 2],
+  ]);
+});
+
+it("drops local edits once another device sends the mail", () => {
+  const { mail } = harness();
+  mail.edit(fields("Unsent words"));
+  mail.receive({ ...saved(2, "Sent words"), status: "sent", messageId: "m-1" });
+  expect(mail.state()).toMatchObject({ unsaved: false, fields: fields("Sent words") });
+});
