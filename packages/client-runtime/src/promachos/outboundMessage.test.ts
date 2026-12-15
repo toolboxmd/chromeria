@@ -1,5 +1,10 @@
 import { expect, it } from "vite-plus/test";
-import { TurnItemId, type OutboundMailFields, type OutboundMessage } from "@t3tools/contracts";
+import {
+  OutboundMessageError,
+  TurnItemId,
+  type OutboundMailFields,
+  type OutboundMessage,
+} from "@t3tools/contracts";
 import {
   createOutboundMailDraft,
   outboundMessageDisplay,
@@ -59,9 +64,13 @@ function harness() {
   const answers: Array<(result: OutboundMailResult) => void> = [];
   const timers: Array<() => void> = [];
   const call = (kind: string) => (revision: number, value: OutboundMailFields | string) =>
-    new Promise<OutboundMailResult>((resolve) => {
+    new Promise<OutboundMessage>((resolve, reject) => {
       calls.push({ kind, revision, value });
-      answers.push(resolve);
+      answers.push((result) =>
+        result.ok
+          ? resolve(result.message)
+          : reject(new OutboundMessageError({ code: "conflict", message: result.failure.message })),
+      );
     });
   const mail = createOutboundMailDraft({
     initial: draft,

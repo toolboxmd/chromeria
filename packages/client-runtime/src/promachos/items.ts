@@ -313,7 +313,7 @@ export function outboundMessageDisplay(
   };
 }
 
-export function outboundMailFields(message: OutboundMessage): OutboundMailFields {
+function outboundMailFields(message: OutboundMessage): OutboundMailFields {
   const { to, subject, body, attachments } = message.envelope;
   return { to, subject, body, attachmentIds: attachments.map((file) => file.id) };
 }
@@ -335,7 +335,7 @@ export interface OutboundMailFailure {
   readonly message: string;
 }
 
-export function outboundMailFailure(
+function outboundMailFailure(
   error: OutboundMessageError | EnvironmentAuthorizationError | { readonly message?: string },
 ): OutboundMailFailure {
   if ("_tag" in error && error._tag === "OutboundMessageError") {
@@ -351,11 +351,11 @@ export type OutboundMailResult =
   | { readonly ok: true; readonly message: OutboundMessage }
   | { readonly ok: false; readonly failure: OutboundMailFailure };
 
-/** The card's RPCs; each resolves with the server's current card or a parsed failure. */
+/** The card's RPCs; each resolves with the server's current card or rejects with its error. */
 export interface OutboundMailTransport {
-  readonly edit: (revision: number, fields: OutboundMailFields) => Promise<OutboundMailResult>;
-  readonly send: (revision: number, fields: OutboundMailFields) => Promise<OutboundMailResult>;
-  readonly chip: (revision: number, chip: string) => Promise<OutboundMailResult>;
+  readonly edit: (revision: number, fields: OutboundMailFields) => Promise<OutboundMessage>;
+  readonly send: (revision: number, fields: OutboundMailFields) => Promise<OutboundMessage>;
+  readonly chip: (revision: number, chip: string) => Promise<OutboundMessage>;
 }
 
 export interface OutboundMailDraftState {
@@ -434,6 +434,16 @@ export function createOutboundMailDraft(options: {
       base = next.revision;
     }
   };
+  const settle = (request: Promise<OutboundMessage>): Promise<OutboundMailResult> =>
+    request.then(
+      (message) => ({ ok: true, message }),
+      (error: unknown) => ({
+        ok: false,
+        failure: outboundMailFailure(
+          typeof error === "object" && error !== null ? (error as { message?: string }) : {},
+        ),
+      }),
+    );
   const serially = <A>(run: () => Promise<A>): Promise<A> => {
     const next = queue.then(run);
     queue = next.catch(() => undefined);
@@ -445,7 +455,7 @@ export function createOutboundMailDraft(options: {
     const sent = local;
     saving = true;
     changed();
-    const result = await options.transport.edit(base, sent);
+    const result = await settle(options.transport.edit(base, sent));
     saving = false;
     if (result.ok) {
       failure = null;
@@ -475,7 +485,7 @@ export function createOutboundMailDraft(options: {
   };
   const act = (
     kind: "send" | "chip",
-    run: (revision: number, fields: OutboundMailFields) => Promise<OutboundMailResult>,
+    run: (revision: number, fields: OutboundMailFields) => Promise<OutboundMessage>,
   ) => {
     if (pending !== null || !editable()) return Promise.resolve(null);
     cancelTimer?.();
@@ -486,7 +496,7 @@ export function createOutboundMailDraft(options: {
     return serially(async () => {
       if (kind === "chip" && local !== null) await save();
       const shown = local ?? outboundMailFields(message);
-      const result = await run(message.revision, shown);
+      const result = await settle(run(message.revision, shown));
       pending = null;
       if (result.ok) {
         local = null;
