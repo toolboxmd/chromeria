@@ -18,6 +18,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { HttpRouter, HttpServer } from "effect/http";
@@ -124,6 +125,9 @@ it.effect.each([
       { _tag: "frame", data: frame, ack: Effect.void },
     ]);
     const browser = ServerBrowser.ServerBrowser.of({
+      // Fork: the server browser also mirrors Chrome login cookies.
+      mirrorCookies: () => Effect.void,
+      mirrorResets: Stream.empty,
       clearProfile: () => Effect.void,
       profileReporter: Effect.succeed(() => Effect.void),
       openDownload: () => Effect.succeedNone,
@@ -136,6 +140,10 @@ it.effect.each([
             setPaused: () => Effect.void,
             setFrameCap: () => Effect.void,
             input: (message) =>
+              Effect.sync(() => {
+                if (inputs.push(message) > mutations.length) delivered.resolve();
+              }),
+            enqueueInput: (message) =>
               Effect.sync(() => {
                 if (inputs.push(message) > mutations.length) delivered.resolve();
               }),
@@ -165,6 +173,9 @@ it.effect.each([
     const viewports: unknown[] = [];
     const frames: Uint8Array[] = [];
     socket.addEventListener("error", () => received.reject(new Error("stream failed")));
+    socket.addEventListener("close", (event) => {
+      received.reject(new Error(`stream closed before frame: ${event.code} ${event.reason}`));
+    });
     socket.addEventListener("message", (event) => {
       if (typeof event.data === "string") {
         viewports.push(JSON.parse(event.data));
@@ -189,7 +200,15 @@ it.effect.each([
       { type: "viewport", width: 1280, height: 800 },
     ]);
     expect(inputs).toEqual(canOperate ? [...mutations, null] : []);
-    expect(attachments).toEqual([
+    // Fork: attachments also carry the session's recheck, viewer identity and disconnect reason.
+    expect(
+      attachments.map(
+        ({ authorize: _authorize, resourceViewerId: _viewerId, disconnectReason, ...input }) => ({
+          ...input,
+          disconnectReason: disconnectReason?.(),
+        }),
+      ),
+    ).toEqual([
       {
         threadId: "thread",
         tabId: "tab",
@@ -197,6 +216,7 @@ it.effect.each([
         maxHeight: 800,
         quality: 70,
         canOperate,
+        disconnectReason: "transport",
       },
     ]);
   }),
@@ -227,6 +247,9 @@ it.effect("sends replies ahead of stale frames and only the newest frame after a
           }),
       );
     const browser = ServerBrowser.ServerBrowser.of({
+      // Fork: the server browser also mirrors Chrome login cookies.
+      mirrorCookies: () => Effect.void,
+      mirrorResets: Stream.empty,
       clearProfile: () => Effect.void,
       profileReporter: Effect.succeed(() => Effect.void),
       openDownload: () => Effect.succeedNone,
@@ -237,6 +260,7 @@ it.effect("sends replies ahead of stale frames and only the newest frame after a
           setPaused: () => Effect.void,
           setFrameCap: () => Effect.void,
           input: () => Effect.void,
+          enqueueInput: () => Effect.void,
         }),
     });
     const services = yield* Layer.build(
@@ -341,6 +365,9 @@ it.effect.each([
   Effect.gen(function* () {
     let attachments = 0;
     const browser = ServerBrowser.ServerBrowser.of({
+      // Fork: the server browser also mirrors Chrome login cookies.
+      mirrorCookies: () => Effect.void,
+      mirrorResets: Stream.empty,
       clearProfile: () => Effect.void,
       profileReporter: Effect.succeed(() => Effect.void),
       openDownload: () => Effect.succeedNone,
@@ -376,6 +403,9 @@ it.effect("serves a tab's download only to an authorized session", () =>
     yield* fs.writeFileString(path, "report contents");
     const requests: Array<unknown> = [];
     const browser = ServerBrowser.ServerBrowser.of({
+      // Fork: the server browser also mirrors Chrome login cookies.
+      mirrorCookies: () => Effect.void,
+      mirrorResets: Stream.empty,
       clearProfile: () => Effect.void,
       profileReporter: Effect.succeed(() => Effect.void),
       openDownload: (input) =>
@@ -389,10 +419,12 @@ it.effect("serves a tab's download only to an authorized session", () =>
       attachViewer: () => Effect.die("unused"),
     });
     const { auth, handler } = yield* makeWebHandler(browser);
-    const serve = (scopes: ReadonlyArray<AuthEnvironmentScope>, url: string) =>
+    const serve = (scopes: ReadonlyArray<AuthEnvironmentScope>, url: string, method = "GET") =>
       Effect.gen(function* () {
         const { ticket } = yield* issueMediaTicket(auth, scopes);
-        return yield* Effect.promise(() => handler(new Request(`${url}&wsTicket=${ticket}`)));
+        return yield* Effect.promise(() =>
+          handler(new Request(`${url}&wsTicket=${ticket}`, { method })),
+        );
       });
     const base = "http://t3.test/api/preview-stream/download?threadId=thread&tabId=tab";
     const denied = yield* serve([], `${base}&id=download-1`);
@@ -404,6 +436,13 @@ it.effect("serves a tab's download only to an authorized session", () =>
       'attachment; filename="Q3 report.csv"',
     );
     expect(yield* Effect.promise(() => response.text())).toBe("report contents");
+    // Fork: HEAD answers a download's size without its body, with the same authorization.
+    const head = yield* serve([AuthOrchestrationReadScope], `${base}&id=download-1`, "HEAD");
+    expect(head.status).toBe(200);
+    expect(head.headers.get("content-length")).toBe("15");
+    expect(yield* Effect.promise(() => head.text())).toBe("");
+    const deniedHead = yield* serve([], `${base}&id=download-1`, "HEAD");
+    expect(deniedHead.status).toBe(403);
     const missing = yield* serve([AuthOrchestrationReadScope], `${base}&id=other`);
     expect(missing.status).toBe(404);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -416,6 +455,9 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
       files: Array<{ name: string; mimeType: string; text: string }>;
     }> = [];
     const browser = ServerBrowser.ServerBrowser.of({
+      // Fork: the server browser also mirrors Chrome login cookies.
+      mirrorCookies: () => Effect.void,
+      mirrorResets: Stream.empty,
       clearProfile: () => Effect.void,
       profileReporter: Effect.succeed(() => Effect.void),
       openDownload: () => Effect.succeedNone,
@@ -503,6 +545,9 @@ it.effect.each([
 ])("tells viewers the command that sets up the host ($need)", ({ error, need, command }) =>
   Effect.gen(function* () {
     const browser = ServerBrowser.ServerBrowser.of({
+      // Fork: the server browser also mirrors Chrome login cookies.
+      mirrorCookies: () => Effect.void,
+      mirrorResets: Stream.empty,
       clearProfile: () => Effect.void,
       profileReporter: Effect.succeed(() => Effect.void),
       openDownload: () => Effect.succeedNone,
@@ -563,6 +608,9 @@ it.effect("pauses, resumes and resizes frame streaming over the wire for read-on
       ack: Queue.offer(ackedFrames, id).pipe(Effect.asVoid),
     });
     const browser = ServerBrowser.ServerBrowser.of({
+      // Fork: the server browser also mirrors Chrome login cookies.
+      mirrorCookies: () => Effect.void,
+      mirrorResets: Stream.empty,
       clearProfile: () => Effect.void,
       profileReporter: Effect.succeed(() => Effect.void),
       openDownload: () => Effect.succeedNone,
@@ -578,6 +626,7 @@ it.effect("pauses, resumes and resizes frame streaming over the wire for read-on
               }).pipe(Effect.andThen(Queue.offer(pauseEvents, paused)), Effect.asVoid),
             setFrameCap: (maxWidth, maxHeight) => Queue.offer(frameCaps, [maxWidth, maxHeight]),
             input: () => Effect.die("read-only viewer must not forward page input"),
+            enqueueInput: () => Effect.die("read-only viewer must not forward page input"),
           };
         }),
     });
@@ -627,8 +676,9 @@ it.effect("pauses, resumes and resizes frame streaming over the wire for read-on
     });
 
     yield* Effect.promise(() => opened.promise);
+    // Fork: attachments also carry the session's recheck and viewer identity.
     expect(attachments).toEqual([
-      {
+      expect.objectContaining({
         threadId: "thread",
         tabId: "tab",
         maxWidth: 1280,
@@ -636,7 +686,7 @@ it.effect("pauses, resumes and resizes frame streaming over the wire for read-on
         quality: 70,
         canOperate: false,
         paused: true,
-      },
+      }),
     ]);
 
     // Frames offered while paused are acked and never written to the WebSocket.
