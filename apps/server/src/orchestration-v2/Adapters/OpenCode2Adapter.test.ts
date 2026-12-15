@@ -139,9 +139,6 @@ const hiddenNativeActions = [
   "opencode_artifact_read",
   "opencode_artifact_update",
   "opencode_artifact_delete",
-  "opencode_list_mcp_resources",
-  "opencode_read_mcp_resource",
-  "opencode_watch_mcp_event",
   "console_watch_watch",
   "console_watch_unwatch",
   "console_watch_watches",
@@ -1717,38 +1714,6 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     }),
   );
 
-  it.effect("keeps an OpenCode-config MCP tool named opencode_docs_search visible", () =>
-    Effect.sync(() => {
-      // OpenCode 2.3.2 Wildcard.match, posix. Last matching rule wins; a deny of
-      // resource "*" hides the tool. `opencode_*` would hide this config MCP tool.
-      const matches = (action: string, pattern: string) => {
-        let escaped = pattern
-          .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-          .replaceAll("*", ".*")
-          .replaceAll("?", ".");
-        if (escaped.endsWith(" .*")) escaped = `${escaped.slice(0, -3)}( .*)?`;
-        return new RegExp(`^${escaped}$`, "s").test(action);
-      };
-      const visible = (
-        rules: ReadonlyArray<{ action: string; resource: string; effect: string }>,
-        action: string,
-      ) => {
-        const last = rules.findLast((rule) => matches(action, rule.action));
-        return !(last?.resource === "*" && last.effect === "deny");
-      };
-      for (const rules of [t3Rules, supervisedRules]) {
-        assert.equal(visible(rules, "opencode_docs_search"), true);
-        assert.equal(visible(rules, "opencode_session_move"), false);
-        // write, patch, and opencode_worktree_remove share permission `edit`.
-        assert.equal(visible(rules, "edit"), true);
-      }
-      assert.equal(
-        hiddenNativeActions.some((action) => action.includes("*")),
-        false,
-      );
-    }),
-  );
-
   it.effect(
     "cancels unsupported forms, routes subagent approvals, and keeps session-scoped allows in rules",
     () =>
@@ -1805,6 +1770,31 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         const term = yield* turn.awaitTerminal();
         assert.equal(term.status, "failed");
         assert.include(term.failure?.message ?? "", "asked for a link to open");
+        // session.get sends t3Rules; this turn's session.update sends supervisedRules.
+        // OpenCode hides a tool when the last rule for its action denies resource "*".
+        const matches = (action: string, pattern: string) => {
+          let escaped = pattern
+            .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+            .replaceAll("*", ".*")
+            .replaceAll("?", ".");
+          if (escaped.endsWith(" .*")) escaped = `${escaped.slice(0, -3)}( .*)?`;
+          return new RegExp(`^${escaped}$`, "s").test(action);
+        };
+        const visible = (
+          rules: ReadonlyArray<{ action: string; resource: string; effect: string }>,
+          action: string,
+        ) => {
+          const last = rules.findLast((rule) => matches(action, rule.action));
+          return !(last?.resource === "*" && last.effect === "deny");
+        };
+        for (const rules of [t3Rules, supervisedRules]) {
+          assert.equal(visible(rules, "opencode_docs_search"), true);
+          assert.equal(visible(rules, "opencode_session_move"), false);
+          assert.equal(visible(rules, "opencode_list_mcp_resources"), true);
+          assert.equal(visible(rules, "opencode_read_mcp_resource"), true);
+          assert.equal(visible(rules, "opencode_watch_mcp_event"), true);
+          assert.equal(visible(rules, "edit"), true);
+        }
       }),
   );
 

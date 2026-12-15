@@ -533,7 +533,7 @@ const userMcpRules = (
 // OpenCode 2.3.2 permission actions. The key is options.permission or the
 // underscored effective name (`opencode_session_move`), never a dotted id.
 // No `opencode_*`: that also hides a user MCP tool such as `opencode_docs_search`.
-// `edit` also gates write, patch, and opencode_worktree_remove. `task` aliases subagent.
+// MCP resource list, read, and watch stay: they reach the user's configured servers.
 const HIDDEN_NATIVE_ACTIONS = [
   "browser",
   "websearch",
@@ -556,9 +556,6 @@ const HIDDEN_NATIVE_ACTIONS = [
   "opencode_artifact_read",
   "opencode_artifact_update",
   "opencode_artifact_delete",
-  "opencode_list_mcp_resources",
-  "opencode_read_mcp_resource",
-  "opencode_watch_mcp_event",
   "console_watch_watch",
   "console_watch_unwatch",
   "console_watch_watches",
@@ -604,7 +601,7 @@ const sessionRules = (
   // OpenCode 2.3.2 hides a tool when the last rule for its permission denies "*".
   // These follow full access and saved grants, and user MCP allows still win after them.
   // Glob and grep stay. `edit` also gates write, patch, and opencode_worktree_remove.
-  // The skill deny names only `browser`.
+  // Skill deny names only `browser`. `task` is the alias of `subagent`.
   ...HIDDEN_NATIVE_ACTIONS.map((action) => rule(action, "deny")),
   { action: "skill", resource: "browser", effect: "deny" },
   ...userMcpRules(userTools.mcpServers, userTools.staleMcpServers),
