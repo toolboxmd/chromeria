@@ -1,9 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   createOutboundMailDraft,
-  outboundMailFailure,
   type OutboundMailDraftState,
-  type OutboundMailResult,
 } from "@t3tools/client-runtime/promachos/items";
 import {
   createEnvironmentRpcCommand,
@@ -41,15 +39,11 @@ const chipMail = createEnvironmentRpcCommand(connectionAtomRuntime, {
   tag: OUTBOUND_MESSAGE_WS_METHODS.chip,
 });
 
-function mailResult(result: AtomCommandResult<OutboundMessage, unknown>): OutboundMailResult {
-  if (result._tag === "Success") return { ok: true, message: result.value };
-  const error = squashAtomCommandFailure(result);
-  return {
-    ok: false,
-    failure: outboundMailFailure(
-      typeof error === "object" && error !== null ? (error as { message?: string }) : {},
-    ),
-  };
+/** Resolves with the card, or rejects with the RPC error for the draft session to read. */
+async function card(request: Promise<AtomCommandResult<OutboundMessage, unknown>>) {
+  const result = await request;
+  if (result._tag === "Success") return result.value;
+  throw squashAtomCommandFailure(result);
 }
 
 /**
@@ -74,14 +68,12 @@ export function useOutboundMail(props: {
       initial: props.initial,
       onChange: setState,
       transport: {
-        edit: async (revision, fields) =>
-          mailResult(await edit({ environmentId, input: { threadId, itemId, revision, fields } })),
-        send: async (revision, fields) =>
-          mailResult(await send({ environmentId, input: { threadId, itemId, revision, fields } })),
-        chip: async (revision, value) =>
-          mailResult(
-            await chip({ environmentId, input: { threadId, itemId, revision, chip: value } }),
-          ),
+        edit: (revision, fields) =>
+          card(edit({ environmentId, input: { threadId, itemId, revision, fields } })),
+        send: (revision, fields) =>
+          card(send({ environmentId, input: { threadId, itemId, revision, fields } })),
+        chip: (revision, value) =>
+          card(chip({ environmentId, input: { threadId, itemId, revision, chip: value } })),
       },
     }),
   );

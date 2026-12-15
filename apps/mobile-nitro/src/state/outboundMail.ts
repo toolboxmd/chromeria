@@ -1,9 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   createOutboundMailDraft,
-  outboundMailFailure,
   type OutboundMailDraftState,
-  type OutboundMailResult,
 } from "@t3tools/client-runtime/promachos/items";
 import {
   createEnvironmentRpcCommand,
@@ -43,15 +41,11 @@ const chipMail = createEnvironmentRpcCommand(connectionAtomRuntime, {
 });
 const quiet = { reportFailure: false, reportDefect: false } as const;
 
-function mailResult(result: AtomCommandResult<OutboundMessage, unknown>): OutboundMailResult {
-  if (result._tag === "Success") return { ok: true, message: result.value };
-  const error = squashAtomCommandFailure(result);
-  return {
-    ok: false,
-    failure: outboundMailFailure(
-      typeof error === "object" && error !== null ? (error as { message?: string }) : {},
-    ),
-  };
+/** Resolves with the card, or rejects with the RPC error for the draft session to read. */
+async function card(request: Promise<AtomCommandResult<OutboundMessage, unknown>>) {
+  const result = await request;
+  if (result._tag === "Success") return result.value;
+  throw squashAtomCommandFailure(result);
 }
 
 /**
@@ -72,27 +66,27 @@ export function useOutboundMail(props: {
       initial: props.initial,
       onChange: setState,
       transport: {
-        edit: async (revision, fields) =>
-          mailResult(
-            await runAtomCommand(
+        edit: (revision, fields) =>
+          card(
+            runAtomCommand(
               appAtomRegistry,
               editMail,
               { environmentId, input: { threadId, itemId, revision, fields } },
               quiet,
             ),
           ),
-        send: async (revision, fields) =>
-          mailResult(
-            await runAtomCommand(
+        send: (revision, fields) =>
+          card(
+            runAtomCommand(
               appAtomRegistry,
               sendMail,
               { environmentId, input: { threadId, itemId, revision, fields } },
               quiet,
             ),
           ),
-        chip: async (revision, chip) =>
-          mailResult(
-            await runAtomCommand(
+        chip: (revision, chip) =>
+          card(
+            runAtomCommand(
               appAtomRegistry,
               chipMail,
               { environmentId, input: { threadId, itemId, revision, chip } },
