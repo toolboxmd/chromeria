@@ -530,6 +530,38 @@ const userMcpRules = (
     ...staleUserMcpServers.map((name) => rule(`${name}_*`, "deny")),
   ].toSorted((left, right) => left.action.length - right.action.length);
 
+// OpenCode 2.3.2 permission actions. The key is options.permission or the
+// underscored effective name (`opencode_session_move`), never a dotted id.
+// No `opencode_*`: that also hides a user MCP tool such as `opencode_docs_search`.
+// MCP resource list, read, and watch stay: they reach the user's configured servers.
+const HIDDEN_NATIVE_ACTIONS = [
+  "browser",
+  "websearch",
+  "subagent",
+  "todowrite",
+  "webfetch",
+  "execute",
+  "experimental_image_generate",
+  "opencode_session_rename",
+  "opencode_session_move",
+  "opencode_worktree_create",
+  "opencode_worktree_list",
+  "opencode_models",
+  "opencode_automation_create",
+  "opencode_automation_list",
+  "opencode_automation_pause",
+  "opencode_automation_resume",
+  "opencode_automation_delete",
+  "opencode_artifact_create",
+  "opencode_artifact_read",
+  "opencode_artifact_update",
+  "opencode_artifact_delete",
+  "console_watch_watch",
+  "console_watch_unwatch",
+  "console_watch_watches",
+  "console_watch_events",
+] as const;
+
 interface UserToolRules {
   /** Registered names of the thread's MCP servers. */
   readonly mcpServers: ReadonlyArray<string>;
@@ -566,13 +598,12 @@ const sessionRules = (
   ...(policy.interactionMode === "plan" ? [rule("edit", "deny")] : []),
   ...paths,
   ...t3McpRules(mcpServerName, userTools.mcpServers, userTools.staleMcpServers),
-  // OpenCode's `browser` tools and skill bind only to its desktop app, never to this headless
-  // server, and its keyless `websearch` asks for a provider and often returns nothing; T3's
-  // `preview_*`, `web_search` and `web_read` replace them. Last match wins, so these denies
-  // hide them even after full access's `*` allow; the skill deny names only `browser`.
-  rule("browser", "deny"),
+  // OpenCode 2.3.2 hides a tool when the last rule for its permission denies "*".
+  // These follow full access and saved grants, and user MCP allows still win after them.
+  // Glob and grep stay. `edit` also gates write, patch, and opencode_worktree_remove.
+  // Skill deny names only `browser`. `task` is the alias of `subagent`.
+  ...HIDDEN_NATIVE_ACTIONS.map((action) => rule(action, "deny")),
   { action: "skill", resource: "browser", effect: "deny" },
-  rule("websearch", "deny"),
   ...userMcpRules(userTools.mcpServers, userTools.staleMcpServers),
   // Skills the user switched off follow every allow, including saved grants.
   ...userTools.disabledSkills.map((name): Rule => ({

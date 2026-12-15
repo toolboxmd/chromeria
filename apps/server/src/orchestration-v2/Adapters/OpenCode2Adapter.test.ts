@@ -115,11 +115,38 @@ const mcpRules = [
   rule("t3-code-c26f2f1fb6fbbcc2_*", "*", "allow"),
   rule("t3u-*", "*", "deny"),
 ];
-// Fork: T3 sessions deny OpenCode's desktop browser tools so agents use T3's browser.
+// Fork: T3 sessions deny native tools Chromeria replaces. Glob, grep and edit stay.
+// Names match OpenCode 2.3.2 effective permission actions. No wildcard.
+const hiddenNativeActions = [
+  "browser",
+  "websearch",
+  "subagent",
+  "todowrite",
+  "webfetch",
+  "execute",
+  "experimental_image_generate",
+  "opencode_session_rename",
+  "opencode_session_move",
+  "opencode_worktree_create",
+  "opencode_worktree_list",
+  "opencode_models",
+  "opencode_automation_create",
+  "opencode_automation_list",
+  "opencode_automation_pause",
+  "opencode_automation_resume",
+  "opencode_automation_delete",
+  "opencode_artifact_create",
+  "opencode_artifact_read",
+  "opencode_artifact_update",
+  "opencode_artifact_delete",
+  "console_watch_watch",
+  "console_watch_unwatch",
+  "console_watch_watches",
+  "console_watch_events",
+] as const;
 const desktopBrowserRules = [
-  rule("browser", "*", "deny"),
+  ...hiddenNativeActions.map((action) => rule(action, "*", "deny")),
   rule("skill", "browser", "deny"),
-  rule("websearch", "*", "deny"),
 ];
 const t3Rules = [rule("*", "*", "allow"), ...mcpRules, ...desktopBrowserRules];
 const buildPaths = [
@@ -1743,6 +1770,31 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         const term = yield* turn.awaitTerminal();
         assert.equal(term.status, "failed");
         assert.include(term.failure?.message ?? "", "asked for a link to open");
+        // session.get sends t3Rules; this turn's session.update sends supervisedRules.
+        // OpenCode hides a tool when the last rule for its action denies resource "*".
+        const matches = (action: string, pattern: string) => {
+          let escaped = pattern
+            .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+            .replaceAll("*", ".*")
+            .replaceAll("?", ".");
+          if (escaped.endsWith(" .*")) escaped = `${escaped.slice(0, -3)}( .*)?`;
+          return new RegExp(`^${escaped}$`, "s").test(action);
+        };
+        const visible = (
+          rules: ReadonlyArray<{ action: string; resource: string; effect: string }>,
+          action: string,
+        ) => {
+          const last = rules.findLast((rule) => matches(action, rule.action));
+          return !(last?.resource === "*" && last.effect === "deny");
+        };
+        for (const rules of [t3Rules, supervisedRules]) {
+          assert.equal(visible(rules, "opencode_docs_search"), true);
+          assert.equal(visible(rules, "opencode_session_move"), false);
+          assert.equal(visible(rules, "opencode_list_mcp_resources"), true);
+          assert.equal(visible(rules, "opencode_read_mcp_resource"), true);
+          assert.equal(visible(rules, "opencode_watch_mcp_event"), true);
+          assert.equal(visible(rules, "edit"), true);
+        }
       }),
   );
 
