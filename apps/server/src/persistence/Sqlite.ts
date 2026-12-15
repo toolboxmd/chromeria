@@ -21,6 +21,7 @@ import {
 import { missingDatabaseError } from "./databaseMigrationHead.ts";
 import { ensureScheduledTaskOriginsSchema } from "./forkScheduledTaskOriginsSchema.ts";
 import { ensureScheduledTaskRunsIndex } from "./forkScheduledTaskRunsSchema.ts";
+import { ensureOutboundMessages } from "../promachos/OutboundMessages.ts";
 import { ensureThreadPeopleSchema } from "./forkThreadPeopleSchema.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
 import * as ServerConfig from "../config.ts";
@@ -113,6 +114,7 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
         yield* sql`ANALYZE sqlite_schema;`;
       }
       yield* ensureThreadPeopleSchema;
+      yield* ensureOutboundMessages;
       yield* ensureScheduledTaskOriginsSchema;
       yield* ensureScheduledTaskBareSchema;
       yield* ensureExecutionPurposeSchema;

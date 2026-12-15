@@ -1,6 +1,12 @@
 import * as McpRouting from "../../McpRouting.ts";
 import { McpAttachmentInput } from "./input.ts";
 import {
+  OutboundMailEnvelope,
+  OutboundMailChips,
+  OutboundMessage,
+  TurnItemId,
+  NonNegativeInt,
+  TrimmedNonEmptyString,
   AgentAttachmentCreateUploadUrlInput,
   PeerAttachmentInspectSource,
   PeerAttachmentInspectResult,
@@ -119,7 +125,74 @@ const AttachmentSendTool = Tool.make("t3_thread_send_attachments", {
 })
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
+const mailRef = Schema.Struct({ itemId: TurnItemId, revision: NonNegativeInt });
+
+const draftTool = Tool.make("t3_outbound_message", {
+  ...shared,
+  dependencies: [...shared.dependencies, DocumentText.DocumentText],
+  description:
+    "Draft every mail for the user here, not in chat. Upload attachments first with t3_attachment_prepare_upload. Suggest a few short edits as chips. Send only after a Send wake.",
+  parameters: Schema.Struct({
+    from: OutboundMailEnvelope.fields.from,
+    to: OutboundMailEnvelope.fields.to,
+    cc: Schema.optional(OutboundMailEnvelope.fields.cc),
+    subject: OutboundMailEnvelope.fields.subject,
+    body: OutboundMailEnvelope.fields.body,
+    replyToMessageId: Schema.optional(OutboundMailEnvelope.fields.replyToMessageId),
+    attachments: Schema.optional(Schema.Array(McpAttachmentInput).check(Schema.isMaxLength(8))),
+    chips: Schema.optional(OutboundMailChips),
+    replaces: Schema.optional(mailRef),
+    ...McpRouting.compactFields,
+  }),
+  success: mailRef,
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+const readMailTool = Tool.make("t3_outbound_message_read", {
+  ...shared,
+  description: "Read a mail's latest fields.",
+  parameters: Schema.Struct({ itemId: TurnItemId, ...McpRouting.compactFields }),
+  success: OutboundMessage,
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+const claimMailTool = Tool.make("t3_outbound_message_claim", {
+  ...shared,
+  description: "Claim a mail revision to send.",
+  parameters: Schema.Struct({ ...mailRef.fields, ...McpRouting.compactFields }),
+  success: Schema.Struct({
+    ...mailRef.fields,
+    from: Schema.String,
+    to: Schema.String,
+    cc: Schema.String,
+    subject: Schema.String,
+    replyToMessageId: Schema.NullOr(Schema.String),
+    bodyFile: Schema.String,
+    attachmentPaths: Schema.Array(Schema.String),
+  }),
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+const resultMailTool = Tool.make("t3_outbound_message_result", {
+  ...shared,
+  description: "Report a claimed mail as sent, with your mail tool's messageId, or failed.",
+  parameters: Schema.Struct({
+    ...mailRef.fields,
+    result: Schema.Union([
+      Schema.Struct({ status: Schema.Literal("sent"), messageId: TrimmedNonEmptyString }),
+      Schema.Struct({ status: Schema.Literal("failed"), error: TrimmedNonEmptyString }),
+    ]),
+    ...McpRouting.compactFields,
+  }),
+  success: mailRef,
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 export const AttachmentToolkit = Toolkit.make(
+  draftTool,
+  readMailTool,
+  claimMailTool,
+  resultMailTool,
   AttachmentUploadTool,
   AttachmentInspectTool,
   AttachmentAcquireTool,

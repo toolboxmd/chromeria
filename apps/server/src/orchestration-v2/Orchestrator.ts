@@ -33,6 +33,7 @@ import {
   restartContinuationSource,
 } from "../childThreads/delegatedFollowups.ts";
 import * as PrismRecovery from "../prism/RecoveryHooks.ts";
+import { makeOutboundMessages, type OutboundMessages } from "../promachos/OutboundMessages.ts";
 import { ForkDispatchPlans } from "../fork/ForkDispatchPlans.ts";
 import type {
   OrchestrationV2ThreadLinkMetadata,
@@ -571,6 +572,7 @@ export interface OrchestratorV2DispatchResult {
 }
 
 export interface OrchestratorV2Shape {
+  readonly outboundMessages: Effect.Effect<OutboundMessages>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   /** Settles one delegated child; sourceRunId also releases a declined restart continuation. */
@@ -2097,6 +2099,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
+  const outboundMessages = yield* makeOutboundMessages(
+    forkSql,
+    projectionStore,
+    eventSink,
+    idAllocator.allocate,
+  );
   const prismRecovery = yield* PrismRecovery.RecoveryHooks;
   const wightAdmission = yield* WightAdmission.AdmissionHooks;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
@@ -22575,7 +22583,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(pendingAdmission === undefined ? [] : [pendingAdmission]),
       ...(plan.forkPlans ?? []),
       ...prismRecovery.commitPlans(command, plan.events),
-      ...(yield* ForkDispatchPlans),
+      ...(yield* ForkDispatchPlans).filter(
+        (entry) => entry.commandId === undefined || entry.commandId === command.commandId,
+      ),
     ];
     if (
       plan.events.length === 0 &&
@@ -22632,6 +22642,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? yield* mapDispatchError(command)(newlyResumedThreadIds(plan.events))
         : [];
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
+    const extraEvents = commitPlans.flatMap((entry) => entry.events ?? []);
     const committed = yield* eventSink
       .commitCommand({
         commandId: command.commandId,
@@ -22640,7 +22651,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         acceptedAt,
         events:
           cancelledTask === undefined
-            ? plan.events
+            ? extraEvents.length === 0
+              ? plan.events
+              : [...plan.events, ...extraEvents]
             : [
                 ...plan.events,
                 yield* makeSystemEvent({
@@ -24017,6 +24030,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
       },
     ),
+    outboundMessages: Effect.succeed(outboundMessages),
     getTurnItem: Effect.fn("OrchestratorV2.getTurnItem")(function (input) {
       return projectionStore
         .getTurnItem(input)

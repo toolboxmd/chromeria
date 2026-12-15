@@ -92,6 +92,7 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { Shimmer } from "../../ui/Shimmer.tsx";
 import { type Theme, useTheme } from "../../ui/theme.ts";
 import { alert, prompt } from "../../ui/uikit.ts";
+import { OutboundMailCard } from "../mail/OutboundMailCard.tsx";
 import { AgentRequestCard, isAgentRequestActivityGroup } from "./AgentRequestCards.tsx";
 import {
   FileQuoteCard,
@@ -684,6 +685,36 @@ const AutomationMessage = memo(function AutomationMessage(props: {
   );
 });
 
+/** A mail card's Send or suggestion wake: the agent's instruction, shown as what the user did. */
+function MailActionChip(props: { readonly text: string }) {
+  const theme = useTheme();
+  const m = useMessages();
+  return (
+    <View layout={USER_OUTER_LAYOUT}>
+      <View
+        layout={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          minHeight: 32,
+          paddingLeft: 12,
+          paddingRight: 12,
+          borderWidth: 1,
+        }}
+        style={{ borderColor: theme.border, cornerRadius: 16 }}
+      >
+        <Icon name="envelope" size={12} color={theme.iconSubtle} />
+        <Text fontSize={13} fontWeight="medium" color={theme.muted} numberOfLines={1}>
+          {m(msg("Agent"))}
+        </Text>
+        <Text fontSize={13} color={theme.foreground} numberOfLines={1}>
+          {props.text}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
 const UserMessage = memo(function UserMessage(props: {
   readonly entry: Extract<ThreadFeedEntry, { type: "message" }>;
 }) {
@@ -708,6 +739,9 @@ const UserMessage = memo(function UserMessage(props: {
       ? message.projectedItem.item.modelSwitch
       : undefined;
   const presentation = resolveUserMessagePresentation(message);
+  if (presentation.attribution === "agent" && message.context?.outboundMessage !== undefined) {
+    return <MailActionChip text={presentation.text} />;
+  }
   const body = splitUserMessageFileQuotes(
     withoutVoiceReferences(presentation.text, message.context, message.attachments ?? []),
     message.context?.records,
@@ -1825,6 +1859,15 @@ const ActivityGroup = memo(function ActivityGroup(props: {
   }
   if (item.type === "proposed_plan")
     return <ProposedPlan planId={item.id} markdown={item.markdown} />;
+  if (item.type === "outbound_message") {
+    return (
+      <OutboundMailCard
+        threadRef={{ environmentId: threadRef.environmentId, threadId: item.threadId }}
+        itemId={item.id}
+        message={item.outboundMessage}
+      />
+    );
+  }
   if (item.type === "subagent") {
     return <Subagents entry={entry} />;
   }

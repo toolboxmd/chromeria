@@ -598,6 +598,7 @@ function itemIsProminent(item: OrchestrationV2TurnItem): boolean {
     item.type === "thread_created" ||
     item.type === "system_notice" ||
     item.type === "proposed_plan" ||
+    item.type === "outbound_message" ||
     item.type === "secret_request" ||
     item.type === "feedback_request" ||
     item.type === "handoff_request" ||
@@ -693,6 +694,7 @@ function itemIcon(item: OrchestrationV2TurnItem): ThreadFeedActivity["icon"] {
       return "globe";
     case "approval_request":
       return item.requestKind === "permission" ? "lock" : "message";
+    case "outbound_message":
     case "user_input_request":
     case "user_message":
     case "assistant_message":
@@ -788,6 +790,8 @@ function itemSummary(
       return item.answeredBy
         ? requestAnsweredByLabel(item.answeredBy)
         : resolve(msg("Approval requested"));
+    case "outbound_message":
+      return item.title ?? item.outboundMessage.envelope.subject;
     case "user_input_request":
       return item.answeredBy
         ? requestAnsweredByLabel(item.answeredBy)
@@ -859,6 +863,8 @@ function itemPreview(item: OrchestrationV2TurnItem, resolve: M): string | null {
       return item.patterns?.join(", ") ?? null;
     case "approval_request":
       return item.prompt ?? null;
+    case "outbound_message":
+      return item.outboundMessage.envelope.subject;
     case "user_input_request":
       return item.questions.map((question) => question.question).join(" · ") || null;
     case "checkpoint": {

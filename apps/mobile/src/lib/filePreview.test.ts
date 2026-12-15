@@ -281,6 +281,8 @@ vi.mock("react-native-safe-area-context", () => ({
 }));
 vi.mock("expo-haptics", () => ({ selectionAsync: async () => {} }));
 vi.mock("expo-image", () => ({ Image: () => null }));
+vi.mock("react-native-webview", () => ({ WebView: () => null }));
+vi.mock("../connection/runtime", () => ({ connectionAtomRuntime: {} }));
 vi.mock("expo/fetch", () => ({}));
 vi.mock("react-native-svg", () => ({}));
 vi.mock("uniwind", () => ({

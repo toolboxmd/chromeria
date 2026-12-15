@@ -31,18 +31,28 @@ import { assertTargetWithinLimits, unavailable } from "./threadAccess.ts";
 import * as RequestReceipts from "./McpRequestReceipts.ts";
 import * as Ref from "effect/Ref";
 
+const clientRequestIdSchema = Schema.String.check(Schema.isMaxLength(512));
+const capabilitiesSchema = Schema.Array(PeerCapability);
+
+export const compactFields = {
+  clientRequestId: Schema.optional(clientRequestIdSchema),
+  environmentId: Schema.optional(EnvironmentId),
+  contextThreadId: Schema.optional(ThreadId),
+  contextCapabilities: Schema.optional(capabilitiesSchema),
+};
+
 /** Destination-owned resources are addressed in that environment, never copied implicitly. */
 export const fields = {
-  environmentId: Schema.optional(EnvironmentId).annotate({
+  environmentId: compactFields.environmentId.annotate({
     description:
       "Run this tool on a linked environment. IDs, paths and pending uploads name destination resources. delegate_task keeps its source parent and launches its child there. Omit for this environment.",
   }),
-  contextThreadId: Schema.optional(ThreadId).annotate({
+  contextThreadId: compactFields.contextThreadId.annotate({
     description:
       "For a tool acting as its caller, select a destination thread within this link’s resource scope and permissions. Panels belong to that destination thread; rendered HTML is displayed in this thread.",
   }),
   contextCapabilities: Schema.optional(
-    Schema.Array(PeerCapability).annotate({
+    capabilitiesSchema.annotate({
       description: "Peer transport metadata, set automatically from the calling credential.",
     }),
   ),
@@ -53,7 +63,7 @@ export const parameters = <F extends Schema.Struct.Fields>(schema: Schema.Struct
     // Retain existing field order for legacy authority digests, then add defaults.
     ...schema.fields,
     clientRequestId: Schema.optional(
-      Schema.String.check(Schema.isMaxLength(512)).annotate({
+      clientRequestIdSchema.annotate({
         description:
           "With negotiated durable requests, reuse this key for the same intended operation across credential renewal or restart. Changed semantic input conflicts. An outcome_unknown must not be retried under a fresh key without inspecting its destination.",
       }),

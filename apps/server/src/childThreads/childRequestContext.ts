@@ -1,14 +1,20 @@
 import type { OrchestrationMessageContext } from "@t3tools/contracts";
 
-/** The relay owns a wake's child attribution; an edit's context can neither change nor drop it. */
+/** Only the server can set a wake's attribution. Edits must preserve it. */
 export function keepChildRequestAttribution<
   C extends { readonly context?: OrchestrationMessageContext | undefined },
 >(next: C, original: OrchestrationMessageContext | undefined): C {
   if (next.context === undefined) return next;
-  const { childRequest: _claimed, ...context } = next.context;
+  const { childRequest: _claimed, outboundMessage: _mail, ...context } = next.context;
   const childRequest = original?.childRequest;
   return {
     ...next,
-    context: childRequest === undefined ? context : { ...context, childRequest },
+    context: {
+      ...context,
+      ...(childRequest === undefined ? {} : { childRequest }),
+      ...(original?.outboundMessage === undefined
+        ? {}
+        : { outboundMessage: original.outboundMessage }),
+    },
   };
 }

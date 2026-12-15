@@ -1,5 +1,6 @@
 import { DeviceViewerOpenInput } from "./device.ts";
 import { PreviewViewerOpenInput } from "./preview.ts";
+import { OUTBOUND_MESSAGE_WS_METHODS } from "./outboundMessage.ts";
 import { PROMACHOS_HOME_WS_METHODS } from "./promachosHome.ts";
 import { PROMACHOS_VOICE_WS_METHODS } from "./promachosVoice.ts";
 import * as Schema from "effect/Schema";
@@ -51,6 +52,11 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Listing models spends the stored API key, so only those who can choose a model may.
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
+  [OUTBOUND_MESSAGE_WS_METHODS.watch]: AuthOrchestrationReadScope,
+  [OUTBOUND_MESSAGE_WS_METHODS.edit]: AuthOrchestrationOperateScope,
+  [OUTBOUND_MESSAGE_WS_METHODS.send]: AuthOrchestrationOperateScope,
+  [OUTBOUND_MESSAGE_WS_METHODS.discard]: AuthOrchestrationOperateScope,
+  [OUTBOUND_MESSAGE_WS_METHODS.chip]: AuthOrchestrationOperateScope,
   [PROMACHOS_HOME_WS_METHODS.create]: AuthOrchestrationOperateScope,
   [PROMACHOS_VOICE_WS_METHODS.startVoiceCall]: AuthOrchestrationOperateScope,
   [PROMACHOS_VOICE_WS_METHODS.getVoiceCallTranscript]: AuthOrchestrationReadScope,

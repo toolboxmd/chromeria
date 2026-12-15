@@ -1403,6 +1403,8 @@ function withoutWebhookSigningSecret(toolInput: unknown): unknown {
 
 function turnItemText(item: OrchestrationV2TurnItem): string | null {
   switch (item.type) {
+    case "outbound_message":
+      return jsonText({ itemId: item.id, status: item.outboundMessage.status });
     case "notification":
       return [item.summary, item.detail].filter((part) => part !== undefined).join("\n");
     case "user_message":

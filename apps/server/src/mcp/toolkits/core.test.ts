@@ -1,3 +1,7 @@
+import * as SqlClient from "effect/sql/SqlClient";
+import * as FileSystem from "effect/FileSystem";
+import { ServerConfig } from "../../config.ts";
+import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { expect, it } from "@effect/vitest";
 import {
   ChatImageAttachment,
@@ -1227,6 +1231,86 @@ it.effect("an answered question reports already answered instead of not found", 
             ),
         }),
       }),
+    ),
+  );
+});
+
+it.effect("mail claim materializes only the approved body and retained uploads once", () => {
+  const support = layerCoreSupport({
+    prefix: "t3-outbound-mail-",
+    seedThreads: [
+      McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: RunId.make("mail-run") }),
+    ],
+  });
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const fs = yield* FileSystem.FileSystem;
+    const config = yield* ServerConfig;
+    const call = (name: string, args: Record<string, unknown>) =>
+      server
+        .callTool({ name, arguments: args })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const files = yield* Effect.forEach(["first.png", "second.png"], (name) =>
+      Effect.gen(function* () {
+        const upload = { name, mimeType: "image/png", sizeBytes: 4 };
+        const prepared = yield* call("t3_attachment_prepare_upload", { upload });
+        const { attachmentId } = prepared.structuredContent as { attachmentId: string };
+        const attachment = ChatImageAttachment.make({ ...upload, type: "image", id: attachmentId });
+        const path = resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment });
+        yield* fs.makeDirectory(config.attachmentsDir, { recursive: true });
+        yield* fs.writeFileString(path!, name.slice(0, 4));
+        return attachment;
+      }),
+    );
+    const result = yield* call("t3_outbound_message", {
+      from: "a@example.org",
+      to: "b@example.org",
+      subject: "Images",
+      body: "Draft",
+      attachments: files,
+    });
+    expect(result.isError).toBe(false);
+    const { itemId } = result.structuredContent as { itemId: TurnItemId };
+    const mail = yield* threads.outboundMessages;
+    expect((yield* mail.load({ threadId, itemId })).envelope.attachments).toHaveLength(2);
+    const body = "Line one\n\nŻółć\n";
+    // This toolkit fixture has no provider. Seed the reviewed version at the claim boundary.
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE outbound_messages SET revision=1,
+      message=json_set(json_remove(message,'$.envelope.attachments[0]'),
+        '$.revision',1,'$.envelope.body',${body},'$.status','sending','$.claimed',json('false'))
+      WHERE item_id=${itemId}`;
+    const claim = { itemId, revision: 1 };
+    const response = yield* call("t3_outbound_message_claim", claim);
+    expect(response.isError).toBe(false);
+    const { bodyFile, attachmentPaths, revision } = response.structuredContent as {
+      bodyFile: string;
+      attachmentPaths: string[];
+      revision: number;
+    };
+    expect(yield* fs.readFileString(bodyFile)).toBe(body);
+    expect(attachmentPaths).toHaveLength(1);
+    expect(yield* fs.readFileString(attachmentPaths[0]!)).toBe("seco");
+    expect((yield* call("t3_outbound_message_claim", claim)).isError).toBe(true);
+    const reported = yield* call("t3_outbound_message_result", {
+      itemId,
+      revision,
+      result: { status: "sent", messageId: "fake-123" },
+    });
+    expect(reported.isError).toBe(false);
+    expect(yield* fs.exists(bodyFile)).toBe(false);
+    expect(yield* fs.exists(attachmentPaths[0]!)).toBe(false);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerAttachmentToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(AssetSigner.layer),
+        Layer.provideMerge(support),
+      ),
     ),
   );
 });

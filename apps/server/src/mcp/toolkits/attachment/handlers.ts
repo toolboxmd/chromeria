@@ -1,3 +1,6 @@
+import { prepareMailFiles, removeMailFiles } from "../../../promachos/OutboundMailFiles.ts";
+import * as Schema from "effect/Schema";
+import { OutboundMailEnvelope } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
 import { type ChatAttachment, MessageId, OrchestratorMcpFailure } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -52,6 +55,17 @@ export function resolveAttachmentReferences(
   );
 }
 
+const decodeMail = Schema.decodeUnknownEffect(OutboundMailEnvelope);
+const mailFailure = (error: { message: string }) =>
+  new OrchestratorMcpFailure({ code: "invalid_request", message: error.message });
+const currentMail = Effect.gen(function* () {
+  const scope = yield* McpInvocationContext.requireThreadScope(
+    yield* McpInvocationContext.McpInvocationContext,
+    "Mail cards",
+  );
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  return { scope, threadId: scope.thread.threadId, mail: yield* threads.outboundMessages };
+});
 export const layer = McpToolAccess.toLayer(
   AttachmentToolkit,
   Effect.gen(function* () {
@@ -59,6 +73,73 @@ export const layer = McpToolAccess.toLayer(
     const digest = yield* Digest.Digest;
     const uploadOwners = yield* PendingUploadOwners.PendingUploadOwners;
     return {
+      t3_outbound_message: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const { scope, threadId, mail } = yield* currentMail;
+          const commandId = yield* newCommandId();
+          const files = input.attachments ?? [];
+          for (const file of files) {
+            if (
+              !Claims.attachmentIsPendingUpload(file) ||
+              !uploadOwners.owns(file.id, McpInvocationContext.pendingUploadOwner(scope))
+            )
+              return yield* mailFailure({ message: "Use this thread's pending uploads." });
+          }
+          const { attachments } = yield* Claims.claimPendingAttachments({
+            threadId,
+            commandId,
+            attachments: files,
+          });
+          const envelope = yield* decodeMail({
+            from: input.from,
+            to: input.to,
+            cc: input.cc ?? "",
+            subject: input.subject,
+            body: input.body,
+            replyToMessageId: input.replyToMessageId ?? null,
+            attachments,
+          });
+          return yield* mail.record({
+            threadId,
+            commandId,
+            envelope,
+            chips: input.chips ?? [],
+            replaces: input.replaces ? { ...input.replaces, threadId } : undefined,
+          });
+        }).pipe(Effect.mapError(mailFailure)),
+      ),
+      t3_outbound_message_read: McpToolAccess.readsAsCaller((input) =>
+        Effect.gen(function* () {
+          const { threadId, mail } = yield* currentMail;
+          return yield* mail.load({ threadId, itemId: input.itemId });
+        }).pipe(Effect.mapError(mailFailure)),
+      ),
+      t3_outbound_message_claim: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const { threadId, mail } = yield* currentMail;
+          const ref = { threadId, itemId: input.itemId, revision: input.revision };
+          const { revision, envelope } = yield* mail.claim(ref);
+          const attempt = { ...ref, revision };
+          return yield* prepareMailFiles(attempt, envelope).pipe(
+            Effect.tapError(() =>
+              mail
+                .report(attempt, { status: "failed", error: "Could not prepare mail files." })
+                .pipe(Effect.ensuring(removeMailFiles(attempt))),
+            ),
+          );
+        }).pipe(Effect.mapError(mailFailure)),
+      ),
+      t3_outbound_message_result: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const { threadId, mail } = yield* currentMail;
+          const result = yield* mail.report(
+            { threadId, itemId: input.itemId, revision: input.revision },
+            input.result,
+          );
+          yield* removeMailFiles({ threadId, itemId: input.itemId, revision: input.revision });
+          return { itemId: input.itemId, revision: result.revision };
+        }).pipe(Effect.mapError(mailFailure)),
+      ),
       // A pending upload belongs to its caller until a send claims it, so
       // linked callers may stage the uploads their own sends need.
       t3_attachment_prepare_upload: McpToolAccess.stagesAttachments((input) =>

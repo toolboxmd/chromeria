@@ -27,6 +27,7 @@ import {
   type OrchestrationV2ForceStopThreadResult,
   type ModelSelection,
   type OrchestrationV2Actor,
+  type OutboundMessageAttribution,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
   type OrchestrationV2GetTurnItemResult,
@@ -184,6 +185,7 @@ export type ThreadManagementTerminalRunStatus = Extract<
 >;
 
 export interface ThreadManagementSendInput {
+  readonly outboundMessage?: OutboundMessageAttribution;
   readonly purposeIntent?: import("@t3tools/contracts").PurposeIntent | undefined;
   readonly purposeSource?: import("@t3tools/contracts").ExecutionPurpose | undefined;
   readonly projectId: ProjectId;
@@ -493,6 +495,7 @@ export type ThreadManagementError = typeof ThreadManagementError.Type;
 type ThreadManagementFailure = ThreadManagementError | Orchestrator.OrchestratorV2Error;
 
 export interface ThreadManagementServiceShape {
+  readonly outboundMessages: Orchestrator.OrchestratorV2["Service"]["outboundMessages"];
   readonly withAgentLinkLock: ThreadCommandExecutor.ThreadCommandExecutor["Service"]["withLinkLock"];
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -1277,6 +1280,11 @@ const make = Effect.gen(function* () {
       ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
       ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
       text: notice?.text ?? input.text,
+      ...(input.outboundMessage === undefined
+        ? {}
+        : {
+            context: { version: 1 as const, records: [], outboundMessage: input.outboundMessage },
+          }),
       attachments: input.attachments,
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
       ...(input.freshContext ? { freshContext: true } : {}),
@@ -2560,6 +2568,7 @@ const make = Effect.gen(function* () {
         );
       },
     ),
+    outboundMessages: orchestrator.outboundMessages,
     getTurnItem: Effect.fn("ThreadManagementService.getTurnItem")(function (input) {
       return ensureProjectionTranscript(input.threadId).pipe(
         Effect.andThen(orchestrator.getTurnItem(input)),
