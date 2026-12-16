@@ -6,7 +6,7 @@ import { type ChatAttachment, type ModelSelection, TextGenerationError } from "@
 import { formatGeneratedBranchName, sanitizeFeatureBranchName } from "@t3tools/shared/git";
 import { extractJsonObject } from "@t3tools/shared/schemaJson";
 
-import type { ProviderTextGeneration } from "./textGeneration.ts";
+import type { CaptchaAnswerGenerationResult, ProviderTextGeneration } from "./textGeneration.ts";
 import {
   buildBranchNamePrompt,
   buildCommitMessagePrompt,
@@ -22,17 +22,22 @@ import {
 
 export const TranscriptionPostProcessingOutput = Schema.Struct({ transcription: Schema.String });
 
+// OpenAI strict structured outputs require every key, so unused fields are null on the wire;
+// decoding still accepts them absent for runners that only read plain JSON.
+const unusedAsNull = <S extends Schema.Top>(schema: S) =>
+  Schema.NullOr(schema).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null)));
+
 export const CaptchaAnswerOutput = Schema.Struct({
   present: Schema.Boolean,
-  kind: Schema.optional(Schema.Literals(["type", "click", "drag", "press", "select"])),
-  text: Schema.optional(Schema.String),
-  locator: Schema.optional(Schema.String),
-  x: Schema.optional(Schema.Finite),
-  y: Schema.optional(Schema.Finite),
-  source: Schema.optional(Schema.String),
-  target: Schema.optional(Schema.String),
-  key: Schema.optional(Schema.String),
-  values: Schema.optional(Schema.Array(Schema.String)),
+  kind: unusedAsNull(Schema.Literals(["type", "click", "drag", "press", "select"])),
+  text: unusedAsNull(Schema.String),
+  locator: unusedAsNull(Schema.String),
+  x: unusedAsNull(Schema.Finite),
+  y: unusedAsNull(Schema.Finite),
+  source: unusedAsNull(Schema.String),
+  target: unusedAsNull(Schema.String),
+  key: unusedAsNull(Schema.String),
+  values: unusedAsNull(Schema.Array(Schema.String)),
 });
 
 const CAPTCHA_ANSWER_PROMPT =
@@ -276,7 +281,20 @@ export function fromRunner(
       responseTimeout: input.responseTimeout,
       prompt: captchaAnswerPrompt(input.accessibilityTree),
       outputSchema: CaptchaAnswerOutput,
-    });
+    }).pipe(
+      Effect.map((answer): CaptchaAnswerGenerationResult => ({
+        present: answer.present,
+        kind: answer.kind ?? undefined,
+        text: answer.text ?? undefined,
+        locator: answer.locator ?? undefined,
+        x: answer.x ?? undefined,
+        y: answer.y ?? undefined,
+        source: answer.source ?? undefined,
+        target: answer.target ?? undefined,
+        key: answer.key ?? undefined,
+        values: answer.values ?? undefined,
+      })),
+    );
   });
 
   return {

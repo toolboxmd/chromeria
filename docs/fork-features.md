@@ -5049,9 +5049,12 @@ sources and reasons.
 {
   "id": "captcha-solver-tool",
   "purpose": "preview_solve_captcha lets browser agents clear captcha widgets in-page through a hidden vision solver op on ProviderTextGeneration; the user stays the last resort when two passes leave the widget standing.",
-  "issues": ["https://github.com/toolboxmd/chromeria/issues/1340"],
+  "issues": [
+    "https://github.com/toolboxmd/chromeria/issues/1340",
+    "https://github.com/toolboxmd/chromeria/issues/1372"
+  ],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/1345"],
-  "newFiles": [],
+  "newFiles": ["packages/provider-core/src/server/captchaAnswerOutput.test.ts"],
   "upstreamFiles": [
     "apps/server/src/provider/Drivers/CodexManagedProvider.ts",
     "apps/server/src/pullRequest/PullRequestReviewGuideService.test.ts",

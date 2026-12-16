@@ -1,0 +1,50 @@
+import { ProviderInstanceId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import { describe, expect, it } from "vite-plus/test";
+
+import { decodeJsonReply, fromRunner } from "./textGenerationOperations.ts";
+import { toJsonSchemaObject } from "./textGenerationUtils.ts";
+
+const captchaAnswerFrom = (reply: string) => {
+  let schema: unknown;
+  const textGeneration = fromRunner(
+    "test",
+    (request) => {
+      schema = toJsonSchemaObject(request.outputSchema);
+      return decodeJsonReply(request, "test", reply);
+    },
+    { enforcesOutputSchema: true },
+  );
+  return textGeneration
+    .generateCaptchaAnswer({
+      cwd: "/",
+      modelSelection: { instanceId: ProviderInstanceId.make("test"), model: "test" },
+    })
+    .pipe(
+      Effect.map((answer) => ({ answer, schema })),
+      Effect.runPromise,
+    );
+};
+
+describe("generateCaptchaAnswer", () => {
+  it("sends a schema that lists every property as required, as OpenAI strict mode demands", async () => {
+    const { schema } = await captchaAnswerFrom('{"present":false}');
+    const { properties, required } = schema as {
+      properties: Record<string, unknown>;
+      required: ReadonlyArray<string>;
+    };
+    expect([...required].toSorted()).toEqual(Object.keys(properties).toSorted());
+    expect(properties.kind).toMatchObject({ anyOf: expect.arrayContaining([{ type: "null" }]) });
+  });
+
+  it("decodes answers that omit or null the unused fields", async () => {
+    expect((await captchaAnswerFrom('{"present":false}')).answer).toEqual({ present: false });
+    expect(
+      (
+        await captchaAnswerFrom(
+          '{"present":true,"kind":"click","text":null,"locator":"aria-ref=e1","x":null,"y":null,"source":null,"target":null,"key":null,"values":null}',
+        )
+      ).answer,
+    ).toEqual({ present: true, kind: "click", locator: "aria-ref=e1" });
+  });
+});
