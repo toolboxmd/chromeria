@@ -65,6 +65,8 @@ const probeWith = Effect.fn("probeWith")(function* (input: {
   readonly version?: string | null;
   readonly signedIn?: boolean;
   readonly unified?: boolean;
+  readonly platform?: NodeJS.Platform;
+  readonly environment?: NodeJS.ProcessEnv;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -85,15 +87,18 @@ const probeWith = Effect.fn("probeWith")(function* (input: {
   const executablePath = path.join(root, "agy");
   yield* fs.writeFileString(executablePath, `#!/bin/sh\n${input.script}\n`);
   yield* fs.chmod(executablePath, 0o755);
-  const usage = yield* makeAntigravityUsageProbe({
+  const probe = makeAntigravityUsageProbe({
     profileDirectory,
     authMethod: "oauth-personal",
-    environment: { PATH: "/usr/bin:/bin", HOME: USER_HOME },
+    environment: input.environment ?? { PATH: "/usr/bin:/bin", HOME: USER_HOME },
     executable: Effect.succeed({
       executablePath,
       version: input.version === undefined ? "1.5.22" : input.version,
     }),
   });
+  const usage = yield* input.platform
+    ? probe.pipe(Effect.provideService(HostProcess.Platform, input.platform))
+    : probe;
   return { ...usage, profileDirectory };
 });
 
@@ -144,6 +149,8 @@ describe("Antigravity usage limits", () => {
             kind: "session",
             label: "Claude and GPT session",
             usedPercent: 0,
+            // Fork: an untouched bucket's window has not started.
+            unstarted: true,
             windowDurationMins: 300,
           },
         ]);
@@ -188,6 +195,33 @@ describe("Antigravity usage limits", () => {
         yield* usage.clear;
         expect(yield* usage.accountEmail).toBeUndefined();
       }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "reads macOS keychain sign-in without private HOME or forced file storage when no token file exists",
+      () =>
+        Effect.gen(function* () {
+          if (yield* HostProcess.isWindows) return;
+          const usage = yield* probeWith({
+            signedIn: false,
+            platform: "darwin",
+            environment: { PATH: "/usr/bin:/bin", HOME: "/Users/example" },
+            script: [
+              `[ "$HOME" = "/Users/example" ] || exit 8`,
+              `[ -z "\${SSH_CONNECTION:-}" ] || exit 7`,
+              `[ -z "\${AGY_ACP_FORCE_FILE_STORAGE:-}" ] || exit 6`,
+              `printf '%s' ${shellQuote(JSON.stringify(USAGE_OUTPUT))}`,
+            ].join("\n"),
+          });
+          const limits = yield* usage.probe;
+          expect(limits.unavailable).toBeUndefined();
+          // Order is upstream's grouping; this case checks the keychain read, not the order.
+          expect(limits.windows.map((window) => window.id).toSorted()).toEqual([
+            "3p-5h",
+            "gemini-5h",
+            "gemini-weekly",
+          ]);
+        }).pipe(Effect.scoped),
     );
 
     it.effect("uses the active unified sign-in even when the old account is still on disk", () =>

@@ -105,6 +105,7 @@ function antigravityUsageOutputToLimits(
             : "Antigravity");
       const reset = DateTime.make(bucket.reset_time ?? "");
       // An untouched bucket reports the Unix epoch: its window has not started.
+      const unstarted = Option.isSome(reset) && DateTime.toEpochMillis(reset.value) === 0;
       const resetsAt =
         Option.isSome(reset) && DateTime.toEpochMillis(reset.value) > 0
           ? DateTime.formatIso(reset.value)
@@ -118,6 +119,7 @@ function antigravityUsageOutputToLimits(
             : `${family} ${window?.kind ?? (bucket.name?.trim() || "quota")}`,
         usedPercent: clampPercent((1 - fraction) * 100),
         ...(resetsAt ? { resetsAt } : {}),
+        ...(unstarted ? { unstarted: true } : {}),
         ...(window ? { windowDurationMins: window.mins } : {}),
       });
     }
@@ -150,6 +152,8 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     yield* HostProcess.Platform,
     input.environment,
   );
+  // Fork: a Keychain sign-in (no token file) is read from the real home.
+  const userHome = yield* HostProcess.HomeDirectory;
   const profile = path.join(input.profileDirectory, "antigravity-acp");
   const legacy = "antigravity-oauth-token";
   const unified = `${legacy}-unified`;
@@ -231,7 +235,9 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     }
     const stored = copy ? yield* tokenIdentity(copy) : undefined;
     const env = antigravityUsageEnvironment(
-      input.environment,
+      !token && !input.environment.HOME
+        ? { ...input.environment, HOME: userHome }
+        : input.environment,
       token ? usageHome : undefined,
       caBundlePath,
     );
