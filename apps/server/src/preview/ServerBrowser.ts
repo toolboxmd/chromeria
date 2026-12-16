@@ -3308,6 +3308,14 @@ const make = Effect.gen(function* () {
     return loadError?.url ?? (url === "about:blank" ? null : url);
   };
 
+  let cachedServerEpoch: string | undefined;
+  const serverEpochOf = async (threadId: ThreadId) => {
+    if (cachedServerEpoch !== undefined) return cachedServerEpoch;
+    const { serverEpoch } = await runPromise(manager.list({ threadId }));
+    cachedServerEpoch = serverEpoch;
+    return serverEpoch;
+  };
+
   const statusWithTitle = async (
     tab: ServerTab | undefined,
     agentSessionId?: string,
@@ -3324,7 +3332,7 @@ const make = Effect.gen(function* () {
       };
     }
     const { threadId } = tab;
-    const { serverEpoch } = await runPromise(manager.list({ threadId }));
+    const serverEpoch = await serverEpochOf(threadId);
     const resource = (candidate: ServerTab): PreviewViewerResource => ({
       type: "preview",
       environmentId,
@@ -3669,6 +3677,7 @@ const make = Effect.gen(function* () {
 
   // A stalled viewer or recording keeps its own late answer; the capture goes on without it.
   const settleScreencasts = async (pending: ReadonlyArray<Promise<unknown> | undefined>) => {
+    if (pending.every((entry) => entry === undefined)) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const settled = await Promise.race([
       Promise.all(pending).then(() => true),
@@ -3834,12 +3843,16 @@ const make = Effect.gen(function* () {
   };
 
   let pointerSequence = 0;
-  const pointerFor =
-    (
-      tab: ServerTab,
-      authorize: () => Promise<void> = async () => {},
-    ): ServerBrowserPage.PointerReporter =>
-    async ({ x, y }, phase) => {
+  const pointerFor = (
+    tab: ServerTab,
+    authorize: () => Promise<void> = async () => {},
+  ): ServerBrowserPage.PointerReporter | null => {
+    const hasObserver =
+      tab.recording?.encoder !== undefined ||
+      tab.desktop !== null ||
+      [...tab.viewers].some((viewer) => !viewer.paused);
+    if (!hasObserver) return null;
+    return async ({ x, y }, phase) => {
       const encoder = tab.recording?.encoder;
       const hasActiveViewer = [...tab.viewers].some((viewer) => !viewer.paused);
 
@@ -3876,6 +3889,7 @@ const make = Effect.gen(function* () {
       void show("click");
       await sleepUntil(Date.now() + AGENT_CURSOR_CLICK_LEAD_MS);
     };
+  };
 
   const recordAction = <A>(tab: ServerTab, action: string, run: () => Promise<A>): Promise<A> => {
     const event: {
@@ -4644,9 +4658,17 @@ const make = Effect.gen(function* () {
                 }),
               );
               // Only an explicit show is sure to reach a client; desktop tabs are visible without a viewer.
+              // Skip waiting when zero clients are subscribed to preview events and could receive the reveal.
               const remainingMs = deadlineMs - performance.now();
-              if (reveal === true && tab.viewers.size === 0 && tab.desktop === null)
-                shown = awaitViewer(tab, Math.min(REVEAL_VIEWER_WAIT_MS, remainingMs));
+              if (reveal === true && tab.viewers.size === 0 && tab.desktop === null) {
+                const hasClients =
+                  manager.hasEventSubscribers === undefined
+                    ? true
+                    : await runPromise(manager.hasEventSubscribers);
+                if (hasClients) {
+                  shown = awaitViewer(tab, Math.min(REVEAL_VIEWER_WAIT_MS, remainingMs));
+                }
+              }
               // A desktop panel reports the revealed tab shown a few hops after the reveal.
               else if (reveal === true && !isVisible(tab))
                 shown = runPromise(
@@ -5051,40 +5073,50 @@ const make = Effect.gen(function* () {
           ...(input as PreviewAutomationClickInput),
           timeoutMs: Math.max(1, Math.floor(deadlineMs - performance.now())),
         };
-        tab.pointerAt = await recordAction(tab, "click", () =>
-          ServerBrowserPage.click(
-            tab.page,
-            clickInput,
-            pointerFor(tab, authorize),
-            authorize,
-            humanInput(tab, deadlineMs),
-          ),
+        const pointer = pointerFor(tab, authorize);
+        const human = humanInput(tab, deadlineMs);
+        const point = await recordAction(tab, "click", () =>
+          ServerBrowserPage.click(tab.page, clickInput, pointer, authorize, human),
         );
+        if (pointer !== null || human !== undefined || clickInput.x !== undefined) {
+          tab.pointerAt = point;
+        }
         return undefined;
       }
-      case "hover":
-        tab.pointerAt = await recordAction(tab, "hover", () =>
-          ServerBrowserPage.hover(
-            tab.page,
-            {
-              ...(input as PreviewAutomationHoverInput),
-              timeoutMs: Math.max(1, Math.floor(deadlineMs - performance.now())),
-            },
-            pointerFor(tab, authorize),
-            authorize,
-            humanInput(tab, deadlineMs),
-          ),
+      case "hover": {
+        const hoverInput = {
+          ...(input as PreviewAutomationHoverInput),
+          timeoutMs: Math.max(1, Math.floor(deadlineMs - performance.now())),
+        };
+        const pointer = pointerFor(tab, authorize);
+        const human = humanInput(tab, deadlineMs);
+        const point = await recordAction(tab, "hover", () =>
+          ServerBrowserPage.hover(tab.page, hoverInput, pointer, authorize, human),
         );
+        if (pointer !== null || human !== undefined || hoverInput.x !== undefined) {
+          tab.pointerAt = point;
+        }
         return undefined;
+      }
       case "select":
         return recordAction(tab, "select", () =>
-          ServerBrowserPage.select(tab.page, input as PreviewAutomationSelectInput, authorize),
+          ServerBrowserPage.select(
+            tab.page,
+            {
+              ...(input as PreviewAutomationSelectInput),
+              timeoutMs: Math.max(1, Math.floor(deadlineMs - performance.now())),
+            },
+            authorize,
+          ),
         );
       case "drag":
         return recordAction(tab, "drag", () =>
           ServerBrowserPage.drag(
             tab.page,
-            input as PreviewAutomationDragInput,
+            {
+              ...(input as PreviewAutomationDragInput),
+              timeoutMs: Math.max(1, Math.floor(deadlineMs - performance.now())),
+            },
             pointerFor(tab, authorize),
             authorize,
           ),
@@ -5303,7 +5335,40 @@ const make = Effect.gen(function* () {
       const filled = filledIn(request.threadId);
       return effect.pipe(
         Effect.match({
-          onSuccess: (result) => ({ ok: true as const, result }),
+          onSuccess: (result) => {
+            // Piggyback the tab's current URL for action operations so handlers skip a follow-up status round trip.
+            const reportPageUrl =
+              request.operation !== "status" &&
+              request.operation !== "open" &&
+              request.operation !== "navigate" &&
+              request.operation !== "snapshot" &&
+              request.operation !== "recordingStop" &&
+              request.operation !== "fillCredential" &&
+              request.operation !== "saveSecret" &&
+              request.operation !== "dialog" &&
+              request.operation !== "close" &&
+              request.operation !== "readPage" &&
+              request.operation !== "watchStart" &&
+              request.operation !== "watchStop";
+            if (!reportPageUrl) return { ok: true as const, result };
+            const resultTabId =
+              request.operation !== "evaluate" &&
+              typeof result === "object" &&
+              result !== null &&
+              "tabId" in result &&
+              typeof result.tabId === "string"
+                ? result.tabId
+                : request.tabId;
+            const tab =
+              resultTabId === undefined
+                ? latestThreadTab(request.threadId, request.agentSessionId)
+                : tabs.get(tabKey(request.threadId, resultTabId));
+            return {
+              ok: true as const,
+              result,
+              pageUrl: tab ? statusUrlOf(tab, loadErrorOf(tab)) : null,
+            };
+          },
           onFailure: (error) => ({
             ok: false as const,
             error: {

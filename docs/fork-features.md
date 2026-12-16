@@ -5052,10 +5052,11 @@ sources and reasons.
 ```json
 {
   "id": "captcha-solver-tool",
-  "purpose": "preview_solve_captcha lets browser agents clear captcha widgets in-page through a hidden vision solver op on ProviderTextGeneration; the user stays the last resort when two passes leave the widget standing.",
+  "purpose": "preview_solve_captcha lets browser agents clear captcha widgets in-page through a hidden vision solver op on ProviderTextGeneration; up to twelve passes let an image grid's tiles and its Verify fit one call, and the user stays the last resort when the widget stands.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/1340",
-    "https://github.com/toolboxmd/chromeria/issues/1372"
+    "https://github.com/toolboxmd/chromeria/issues/1372",
+    "https://github.com/toolboxmd/chromeria/issues/1376"
   ],
   "prs": ["https://github.com/toolboxmd/chromeria/pull/1345"],
   "newFiles": ["packages/provider-core/src/server/captchaAnswerOutput.test.ts"],

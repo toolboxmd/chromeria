@@ -3707,3 +3707,19 @@ it.effect("a transferred popup outlives its isolated opener and releases the con
     }),
   ).pipe(Effect.provide(layer)),
 );
+
+it.effect("PreviewManager tracks active event subscribers across subscribeEvents scopes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const manager = yield* Manager.PreviewManager;
+      expect(yield* manager.hasEventSubscribers!).toBe(false);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* manager.subscribeEvents;
+          expect(yield* manager.hasEventSubscribers!).toBe(true);
+        }),
+      );
+      expect(yield* manager.hasEventSubscribers!).toBe(false);
+    }),
+  ).pipe(Effect.provide(layer)),
+);

@@ -113,9 +113,13 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   let targetTabId = tabId;
+  let reportedPageUrl: string | null | undefined;
   const response = yield* broker.invoke<A>({
     onTargetTab: (resolvedTabId) => {
       targetTabId = resolvedTabId;
+    },
+    onPageUrl: (url) => {
+      reportedPageUrl = url;
     },
     scope,
     operation,
@@ -145,6 +149,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
         }
       : response;
   // A fill's result carries only vault data, so no live page URL rides along with it.
+  // Dialog returns PreviewAutomationStatus directly (no toolIcon field) and close just closed the tab.
   if (
     [
       "status",
@@ -154,27 +159,37 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
       "recordingStop",
       "fillCredential",
       "saveSecret",
+      "dialog",
+      "close",
     ].includes(operation)
   )
     return { result };
-  const statusTabId =
-    (operation !== "evaluate" && typeof result === "object" && result !== null
-      ? (result as { tabId?: PreviewTabId }).tabId
-      : undefined) ?? targetTabId;
-  const page = yield* broker
-    .invoke<PreviewAutomationStatus>({
-      scope,
-      operation: "status",
-      input: {},
-      timeoutMs: 500,
-      updateCurrentTab: false,
-      ...(statusTabId === undefined ? {} : { tabId: statusTabId }),
-    })
-    .pipe(Effect.orElseSucceed(() => null));
+  const pageUrl =
+    reportedPageUrl !== undefined
+      ? reportedPageUrl
+      : yield* (() => {
+          const statusTabId =
+            (operation !== "evaluate" && typeof result === "object" && result !== null
+              ? (result as { tabId?: PreviewTabId }).tabId
+              : undefined) ?? targetTabId;
+          return broker
+            .invoke<PreviewAutomationStatus>({
+              scope,
+              operation: "status",
+              input: {},
+              timeoutMs: 500,
+              updateCurrentTab: false,
+              ...(statusTabId === undefined ? {} : { tabId: statusTabId }),
+            })
+            .pipe(
+              Effect.map((page) => page.url),
+              Effect.orElseSucceed(() => null),
+            );
+        })();
   return {
     result,
-    ...(page?.url && /^https?:\/\//i.test(page.url) && page.url.length <= 4096
-      ? { toolIcon: { _tag: "website" as const, pageUrl: page.url } }
+    ...(pageUrl && /^https?:\/\//i.test(pageUrl) && pageUrl.length <= 4096
+      ? { toolIcon: { _tag: "website" as const, pageUrl } }
       : {}),
   };
 });
@@ -216,55 +231,203 @@ const invokeTargeted = <A extends object>(
   );
 };
 
-// One bounded solve per call: two passes, one action each, inside a wall budget; a failed
-// solve reveals the tab for the person instead of stalling the caller.
-const SOLVE_CAPTCHA_MAX_PASSES = 2;
+// One bounded solve per call: one action per pass inside a wall budget, so an image grid's
+// tile clicks and its Verify fit a single call; a failed solve reveals the tab for the person
+// instead of stalling the caller.
+const SOLVE_CAPTCHA_MAX_PASSES = 12;
 const SOLVE_CAPTCHA_WALL_MS = 60_000;
+// A 4x4 grid is the largest reCAPTCHA challenge; more steps per answer are a hostile page, not a widget.
+const SOLVE_CAPTCHA_MAX_STEPS = 16;
+// Targets come from a snapshot just taken, so a missing locator should fail fast instead of
+// burning Playwright's 15 s default wait.
+const SOLVE_CAPTCHA_STEP_TIMEOUT_MS = 3_000;
+const SOLVE_CAPTCHA_SNAPSHOT_TIMEOUT_MS = 15_000;
+// A page still moving after this long, or this many tree reads, is read as it stands. A
+// reCAPTCHA checkbox spins about 0.2 s before its grid opens.
+const SOLVE_CAPTCHA_SETTLE_MS = 3_000;
+const SOLVE_CAPTCHA_SETTLE_READS = 30;
+const CAPTCHA_ACTIONS_WITH_TIMEOUT: ReadonlySet<PreviewAutomationAction> = new Set([
+  "click",
+  "type",
+  "drag",
+  "select",
+]);
 
 // The tree prints refs as `[ref=t3-<namespace>-<seq>-<f1>e5]` and the click path resolves
 // only `aria-ref=<ref>`, so a ref copied bare or as `ref=` would otherwise run as CSS.
 const SNAPSHOT_REF = /^(?:ref=)?(t3-[0-9a-z]+-[0-9a-z]+-(?:f\d+)?e\d+)$/;
 const snapshotRefLocator = (locator: string | undefined) => {
-  const ref = locator === undefined ? undefined : SNAPSHOT_REF.exec(locator.trim())?.[1];
-  return ref === undefined ? locator : `aria-ref=${ref}`;
+  const trimmed = locator?.trim();
+  if (trimmed === undefined || trimmed.length === 0) return undefined;
+  const ref = SNAPSHOT_REF.exec(trimmed)?.[1];
+  return ref === undefined ? trimmed : `aria-ref=${ref}`;
 };
 
-export const captchaPlan = (
-  answer: CaptchaAnswerGenerationResult,
-): {
+const CAPTCHA_CHECKBOX_LINE =
+  /\bcheckbox\s+"(i'm not a robot|i am not a robot|i am human|verify you are human)"([^\n]*)/i;
+const CAPTCHA_OPEN_CHALLENGE =
+  /\biframe\s+"[^"]*(?:recaptcha challenge|main content of the hcaptcha challenge)[^"]*"[^:\n]*:|\bbutton\s+"(?:get a new challenge|get an audio challenge|get a visual challenge)"/i;
+const INLINE_SNAPSHOT_REF = /\[ref=(t3-[0-9a-z]+-[0-9a-z]+-(?:f\d+)?e\d+)\]/;
+
+interface CaptchaAction {
   readonly operation: PreviewAutomationAction;
   readonly input: Record<string, unknown>;
+}
+
+const findCaptchaCheckbox = (
+  tree: string | undefined,
+): {
+  readonly checked: boolean;
+  readonly disabled: boolean;
+  readonly ref: string | undefined;
 } | null => {
-  const locator = snapshotRefLocator(answer.locator);
-  switch (answer.kind) {
-    case "type":
-      return answer.text === undefined
-        ? null
-        : { operation: "type", input: { text: answer.text, locator, clear: true } };
-    case "click":
-      if (locator !== undefined) return { operation: "click", input: { locator } };
-      return answer.x !== undefined && answer.y !== undefined
-        ? { operation: "click", input: { x: answer.x, y: answer.y } }
-        : null;
-    case "drag":
-      return answer.source !== undefined && answer.target !== undefined
-        ? {
-            operation: "drag",
-            input: {
-              source: snapshotRefLocator(answer.source),
-              target: snapshotRefLocator(answer.target),
-            },
-          }
-        : null;
-    case "press":
-      return answer.key === undefined ? null : { operation: "press", input: { key: answer.key } };
-    case "select":
-      return locator !== undefined && answer.values !== undefined && answer.values.length > 0
-        ? { operation: "select", input: { locator, values: answer.values } }
-        : null;
-    default:
-      return null;
+  if (tree === undefined) return null;
+  for (const line of tree.split("\n")) {
+    const match = CAPTCHA_CHECKBOX_LINE.exec(line);
+    if (match === null) continue;
+    const attrs = match[2] ?? "";
+    return {
+      checked: /\[checked\]/i.test(attrs),
+      disabled: /\[disabled\]/i.test(attrs),
+      ref: INLINE_SNAPSHOT_REF.exec(attrs)?.[1],
+    };
   }
+  return null;
+};
+
+const hasOpenCaptchaChallenge = (tree: string | undefined): boolean =>
+  tree !== undefined && CAPTCHA_OPEN_CHALLENGE.test(tree);
+
+// A tree line's element: Playwright keeps an element's native ref (`f2e9`) across snapshots,
+// while every snapshot, navigation or frame swap re-issues the `t3-<namespace>-<generation>-`
+// prefix around it.
+const TREE_LINE_ELEMENT =
+  /^\s*- ([a-z]+)(?: "((?:[^"\\]|\\.)*)")?.*?\[ref=t3-[0-9a-z]+-[0-9a-z]+-((?:f\d+)?e\d+)\](?:.*?(\[box=-?\d+,-?\d+,-?\d+,-?\d+\]))?/;
+const TREE_REF_GENERATION = /t3-[0-9a-z]+-[0-9a-z]+-((?:f\d+)?e\d+)/g;
+
+interface TreeElement {
+  readonly ref: string;
+  readonly native: string;
+  readonly identity: string;
+  readonly box: string | undefined;
+}
+
+const treeElements = (tree: string): ReadonlyArray<TreeElement> =>
+  tree.split("\n").flatMap((line) => {
+    const match = TREE_LINE_ELEMENT.exec(line);
+    const native = match?.[3];
+    const ref = INLINE_SNAPSHOT_REF.exec(line)?.[1];
+    if (match === null || native === undefined || ref === undefined) return [];
+    return [{ ref, native, identity: `${match[1]} ${match[2] ?? ""}`, box: match[4] }];
+  });
+
+/** The tree without its ref generations, so two reads of an unchanged page compare equal. */
+const treeShape = (tree: string | undefined) => tree?.replace(TREE_REF_GENERATION, "$1");
+
+/**
+ * Maps a ref from the tree the solver read to the same element in a fresher tree: the same
+ * native ref with the same role and name, or else the one element with the same role, name
+ * and box, which is what replaced it in place. Undefined when the element is gone or ambiguous.
+ */
+const remapTreeRef = (ref: string, from: string, to: string): string | undefined => {
+  const old = treeElements(from).find((element) => element.ref === ref);
+  if (old === undefined) return undefined;
+  const fresh = treeElements(to);
+  const same = fresh.find(
+    (element) => element.native === old.native && element.identity === old.identity,
+  );
+  if (same !== undefined) return same.ref;
+  if (old.box === undefined) return undefined;
+  const inPlace = fresh.filter(
+    (element) => element.identity === old.identity && element.box === old.box,
+  );
+  return inPlace.length === 1 ? inPlace[0]?.ref : undefined;
+};
+
+const ARIA_REF_LOCATOR = /^aria-ref=(t3-[0-9a-z]+-[0-9a-z]+-((?:f\d+)?e\d+))$/;
+
+/** Rewrites every snapshot-ref step onto a fresher tree; null when any of them cannot follow. */
+export const remapCaptchaPlan = (
+  plan: ReadonlyArray<CaptchaAction>,
+  from: string,
+  to: string,
+): ReadonlyArray<CaptchaAction> | null => {
+  const remapped: Array<CaptchaAction> = [];
+  for (const step of plan) {
+    const locator = step.input["locator"];
+    const ref = typeof locator === "string" ? ARIA_REF_LOCATOR.exec(locator)?.[1] : undefined;
+    if (ref === undefined) {
+      remapped.push(step);
+      continue;
+    }
+    const next = remapTreeRef(ref, from, to);
+    if (next === undefined) return null;
+    remapped.push({ ...step, input: { ...step.input, locator: `aria-ref=${next}` } });
+  }
+  return remapped;
+};
+
+const nativeRefOf = (step: CaptchaAction | undefined) => {
+  const locator = step?.input["locator"];
+  return typeof locator === "string" ? ARIA_REF_LOCATOR.exec(locator)?.[2] : undefined;
+};
+
+const usesSnapshotRef = (step: CaptchaAction) => nativeRefOf(step) !== undefined;
+
+const clickAction = (
+  locator: string | undefined,
+  x: number | undefined,
+  y: number | undefined,
+): CaptchaAction | null =>
+  locator !== undefined
+    ? { operation: "click", input: { locator } }
+    : x !== undefined && y !== undefined
+      ? { operation: "click", input: { x, y } }
+      : null;
+
+/** The answer's own action, then a grid's remaining tile clicks and its Verify, in order. */
+export const captchaPlan = (
+  answer: CaptchaAnswerGenerationResult,
+): ReadonlyArray<CaptchaAction> | null => {
+  const locator = snapshotRefLocator(answer.locator);
+  const own: CaptchaAction | null = (() => {
+    switch (answer.kind) {
+      case "type":
+        return answer.text === undefined
+          ? null
+          : {
+              operation: "type",
+              input: {
+                text: answer.text,
+                ...(locator === undefined ? {} : { locator }),
+                clear: true,
+              },
+            };
+      case "click":
+        return clickAction(locator, answer.x, answer.y);
+      case "drag": {
+        const source = snapshotRefLocator(answer.source);
+        const target = snapshotRefLocator(answer.target);
+        return source !== undefined && target !== undefined
+          ? { operation: "drag", input: { source, target } }
+          : null;
+      }
+      case "press":
+        return answer.key === undefined ? null : { operation: "press", input: { key: answer.key } };
+      case "select":
+        return locator !== undefined && answer.values !== undefined && answer.values.length > 0
+          ? { operation: "select", input: { locator, values: answer.values } }
+          : null;
+      default:
+        return null;
+    }
+  })();
+  const steps = (answer.steps ?? []).slice(0, SOLVE_CAPTCHA_MAX_STEPS).flatMap((step) => {
+    const action = clickAction(snapshotRefLocator(step.locator), step.x, step.y);
+    return action === null ? [] : [action];
+  });
+  if (own === null) return steps.length === 0 ? null : steps;
+  return [own, ...steps];
 };
 
 const solveCaptchaOutcome = (
@@ -279,7 +442,9 @@ const solveCaptchaOutcome = (
   ...(detail === undefined ? {} : { detail }),
 });
 
-const treeOf = (snapshot: PreviewAutomationSnapshot): string | undefined =>
+const treeOf = (
+  snapshot: Pick<PreviewAutomationSnapshot, "accessibilityTree">,
+): string | undefined =>
   typeof snapshot.accessibilityTree === "string"
     ? snapshot.accessibilityTree
     : snapshot.accessibilityTree === undefined || snapshot.accessibilityTree === null
@@ -290,6 +455,7 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
   input: PreviewAutomationSolveCaptchaInput,
 ) {
   const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
+  const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   const textGenerationOption = yield* Effect.serviceOption(TextGeneration.TextGeneration);
   const managerOption = yield* Effect.serviceOption(Manager.PreviewManager);
   const serverSettingsOption = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
@@ -320,9 +486,27 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     settings === null
       ? null
       : (preferred ?? fallbackTextGenerationModelSelection(settings.providerInstances, () => true));
-  const status = yield* invokeTargeted<PreviewAutomationStatus>("status", { tabId: input.tabId });
-  const tabId = input.tabId ?? status.tabId ?? undefined;
-  const target = { tabId };
+  let tabId = input.tabId;
+  if (tabId === undefined) {
+    const status = yield* broker.invoke<PreviewAutomationStatus>({
+      scope,
+      operation: "status",
+      input: {},
+    });
+    tabId = status.tabId ?? undefined;
+  }
+  const invokeRaw = <A>(
+    operation: PreviewAutomationOperation,
+    operationInput: Record<string, unknown>,
+    timeoutMs?: number,
+  ) =>
+    broker.invoke<A>({
+      scope,
+      operation,
+      input: operationInput,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(tabId === undefined ? {} : { tabId }),
+    });
   const reveal = () =>
     tabId === undefined || managerOption._tag === "None"
       ? Effect.succeed(false)
@@ -342,10 +526,15 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
   const textGeneration = textGenerationOption.value;
   const wallMs = input.timeoutMs ?? SOLVE_CAPTCHA_WALL_MS;
   const startedAt = yield* Clock.currentTimeMillis;
+  const remainingWallMs = () =>
+    Clock.currentTimeMillis.pipe(Effect.map((now) => wallMs - (now - startedAt)));
   const askSolver = Effect.fn("PreviewToolkit.solveCaptcha.askSolver")(function* (
     image: { readonly mimeType: string; readonly data: string },
     accessibilityTree: string | undefined,
+    previousFailure: string | undefined,
   ) {
+    const remaining = yield* remainingWallMs();
+    if (remaining <= 0) return null;
     const bytes = Buffer.from(image.data, "base64");
     const attachmentId = createPendingAttachmentId(".png");
     const file = path.join(serverConfig.attachmentsDir, `${attachmentId}.png`);
@@ -361,11 +550,8 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
           }),
       ),
     );
-    const remainingSeconds = Math.max(
-      1,
-      Math.floor((wallMs - ((yield* Clock.currentTimeMillis) - startedAt)) / 1000),
-    );
-    const answer = yield* textGeneration
+    const remainingSeconds = Math.max(1, Math.floor(remaining / 1000));
+    return yield* textGeneration
       .generateCaptchaAnswer({
         cwd: process.cwd(),
         modelSelection: selection,
@@ -381,55 +567,221 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
         ],
         responseTimeout: `${remainingSeconds} seconds` as `${number} seconds`,
         accessibilityTree,
+        ...(previousFailure === undefined ? {} : { previousFailure }),
       })
-      .pipe(Effect.orElseSucceed(() => null));
-    yield* fileSystem.remove(file, { force: true }).pipe(Effect.orElseSucceed(() => undefined));
-    return answer;
+      .pipe(
+        Effect.orElseSucceed(() => null),
+        Effect.ensuring(
+          fileSystem.remove(file, { force: true }).pipe(Effect.orElseSucceed(() => undefined)),
+        ),
+      );
+  });
+  const capturePage = Effect.fn("PreviewToolkit.solveCaptcha.capturePage")(function* () {
+    const remaining = yield* remainingWallMs();
+    if (remaining <= 0) return null;
+    const snapshotResult = yield* invokeRaw<PreviewAutomationSnapshot>(
+      "snapshot",
+      { pixelsRequired: true },
+      Math.min(SOLVE_CAPTCHA_SNAPSHOT_TIMEOUT_MS, Math.max(1, remaining)),
+    ).pipe(Effect.option);
+    if (snapshotResult._tag === "None") return null;
+    const snapshot = snapshotResult.value;
+    const image = "data" in snapshot.screenshot ? snapshot.screenshot : undefined;
+    if (image === undefined) return null;
+    return { image, tree: treeOf(snapshot) };
+  });
+  // No screenshot to encode or send to a model: for settling the page and remapping refs.
+  const readTree = Effect.fn("PreviewToolkit.solveCaptcha.readTree")(function* () {
+    const remaining = yield* remainingWallMs();
+    if (remaining <= 0) return undefined;
+    const snapshotResult = yield* invokeRaw<PreviewAutomationSnapshotMetadata>(
+      "snapshot",
+      { pixelsRequired: false },
+      Math.min(SOLVE_CAPTCHA_SNAPSHOT_TIMEOUT_MS, Math.max(1, remaining)),
+    ).pipe(Effect.option);
+    return snapshotResult._tag === "Some" ? treeOf(snapshotResult.value) : undefined;
   });
   let actionFailure: string | undefined;
+  let acted = false;
+  let needsConfirm = false;
+  let sawUncheckedCaptchaCheckbox = false;
+  let solvedKind: CaptchaWidgetKind | undefined;
+  let passesRun = 0;
+  const isCheckboxSolved = (tree: string | undefined): boolean => {
+    if (!acted || !sawUncheckedCaptchaCheckbox || hasOpenCaptchaChallenge(tree)) return false;
+    const checkbox = findCaptchaCheckbox(tree);
+    return checkbox !== null && checkbox.checked;
+  };
+  // A screenshot taken mid-transition shows a half-loaded grid or a spinning checkbox, which the
+  // model misreads; read the tree until two reads agree with no checkbox spinning, and after a
+  // checkbox click until the page has also moved. True when a read shows the checkbox done, so
+  // no screenshot is needed.
+  const settle = Effect.fn("PreviewToolkit.solveCaptcha.settle")(function* (
+    before: string | undefined,
+    expectChange: boolean,
+  ) {
+    const beforeShape = treeShape(before);
+    const settleUntil = (yield* Clock.currentTimeMillis) + SOLVE_CAPTCHA_SETTLE_MS;
+    let previous: string | undefined;
+    for (let read = 0; read < SOLVE_CAPTCHA_SETTLE_READS; read++) {
+      if ((yield* Clock.currentTimeMillis) > settleUntil) return false;
+      const tree = yield* readTree();
+      if (tree === undefined) return false;
+      if (isCheckboxSolved(tree)) return true;
+      const shape = treeShape(tree);
+      const spinning =
+        findCaptchaCheckbox(tree)?.disabled === true && !hasOpenCaptchaChallenge(tree);
+      if (shape === previous && !spinning && !(expectChange && shape === beforeShape)) return false;
+      previous = shape;
+    }
+    return false;
+  });
+  const runPlan = Effect.fn("PreviewToolkit.solveCaptcha.runPlan")(function* (
+    plan: ReadonlyArray<CaptchaAction>,
+    readTreeAtPlan: string | undefined,
+  ) {
+    let steps = plan;
+    let tree = readTreeAtPlan;
+    let landed = 0;
+    let remapped = false;
+    for (let index = 0; index < steps.length;) {
+      const step = steps[index];
+      if (step === undefined) break;
+      const remaining = yield* remainingWallMs();
+      if (remaining <= 0)
+        return {
+          landed,
+          failure: `The solver's ${step.operation} did not land: solve timeout budget exhausted.`,
+        };
+      const stepTimeoutMs = Math.min(SOLVE_CAPTCHA_STEP_TIMEOUT_MS, Math.max(1, remaining));
+      const stepInput = CAPTCHA_ACTIONS_WITH_TIMEOUT.has(step.operation)
+        ? { ...step.input, timeoutMs: stepTimeoutMs }
+        : step.input;
+      const result = yield* invokeRaw<object>(step.operation, stepInput, stepTimeoutMs).pipe(
+        Effect.result,
+      );
+      if (result._tag === "Success") {
+        landed++;
+        index++;
+        continue;
+      }
+      // Refs the model read can go stale while it thinks or as the grid swaps a tile; one tree
+      // read recovers them instead of a fresh screenshot and model read.
+      if (!remapped && tree !== undefined && usesSnapshotRef(step)) {
+        remapped = true;
+        const fresh = yield* readTree();
+        const rest = fresh === undefined ? null : remapCaptchaPlan(steps.slice(index), tree, fresh);
+        const stale = "staleRef" in result.failure && result.failure.staleRef === true;
+        if (
+          fresh !== undefined &&
+          rest !== null &&
+          (stale || nativeRefOf(rest[0]) !== nativeRefOf(step))
+        ) {
+          steps = [...steps.slice(0, index), ...rest];
+          tree = fresh;
+          continue;
+        }
+      }
+      return {
+        landed,
+        failure: `The solver's ${step.operation} did not land: ${result.failure.message}`,
+      };
+    }
+    return { landed, failure: undefined };
+  });
   for (let pass = 0; pass < SOLVE_CAPTCHA_MAX_PASSES; pass++) {
-    if ((yield* Clock.currentTimeMillis) - startedAt > wallMs) break;
-    const beforeResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
-      ...target,
-      pixelsRequired: true,
-    }).pipe(Effect.option);
-    if (beforeResult._tag === "None") break;
-    const before = beforeResult.value;
-    const beforeImage = "data" in before.screenshot ? before.screenshot : undefined;
-    if (beforeImage === undefined) break;
-    const answerResult = yield* askSolver(beforeImage, treeOf(before)).pipe(Effect.option);
-    const answer = answerResult._tag === "Some" ? answerResult.value : null;
-    if (answer === null || answer.present !== true) break;
-    const plan = captchaPlan(answer);
-    if (plan === null) break;
-    const acted = yield* invokeTargeted<object>(plan.operation, { ...target, ...plan.input }).pipe(
-      Effect.result,
-    );
-    if (acted._tag === "Failure") {
-      actionFailure = `The solver's ${plan.operation} did not land: ${acted.failure.message}`;
+    if ((yield* remainingWallMs()) <= 0) break;
+    passesRun++;
+    needsConfirm = false;
+    const page = yield* capturePage();
+    if (page === null) break;
+    if (isCheckboxSolved(page.tree)) {
+      return solveCaptchaOutcome(true, false, solvedKind, undefined);
+    }
+    const checkbox = findCaptchaCheckbox(page.tree);
+    if (checkbox !== null && !checkbox.checked) {
+      sawUncheckedCaptchaCheckbox = true;
+    }
+    const challengeOpen = hasOpenCaptchaChallenge(page.tree);
+    let plan: ReadonlyArray<CaptchaAction> | null;
+    let answerKind: CaptchaWidgetKind | undefined;
+    let checkboxClick = false;
+    let skippedCheckbox: string | undefined;
+    if (
+      !acted &&
+      checkbox !== null &&
+      !checkbox.checked &&
+      checkbox.ref !== undefined &&
+      !challengeOpen
+    ) {
+      plan = [{ operation: "click", input: { locator: `aria-ref=${checkbox.ref}` } }];
+      answerKind = "click";
+      checkboxClick = true;
+    } else {
+      const answerResult = yield* askSolver(page.image, page.tree, actionFailure).pipe(
+        Effect.option,
+      );
+      const answer = answerResult._tag === "Some" ? answerResult.value : null;
+      if (answer === null) break;
+      // Each pass re-reads the page, so the next read is also the confirmation: a widget gone
+      // after an action means that action landed the solve.
+      if (answer.present !== true) {
+        // A model that calls a still-open challenge gone has misread it; the tree decides.
+        if (acted && !challengeOpen) return solveCaptchaOutcome(true, false, solvedKind, undefined);
+        break;
+      }
+      plan = captchaPlan(answer);
+      answerKind = answer.kind;
+      // Clicking the checkbox under an open grid resets the challenge the tiles were chosen for.
+      if (plan !== null && challengeOpen && checkbox?.ref !== undefined) {
+        const checkboxLocator = `aria-ref=${checkbox.ref}`;
+        const kept = plan.filter((step) => step.input["locator"] !== checkboxLocator);
+        if (kept.length < plan.length) {
+          skippedCheckbox =
+            "The challenge is open, so the checkbox click was skipped; act on its tiles and its Verify or Skip button.";
+          plan = kept.length === 0 ? null : kept;
+        }
+      }
+    }
+    // An answer that names no action is the model stalling on a widget that still stands, not a
+    // finished solve: read the page again instead of giving up.
+    if (plan === null) {
+      if (skippedCheckbox !== undefined) actionFailure = skippedCheckbox;
       continue;
     }
-    actionFailure = undefined;
-    const afterResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
-      ...target,
-      pixelsRequired: true,
-    }).pipe(Effect.option);
-    if (afterResult._tag === "None") continue;
-    const afterImage =
-      "data" in afterResult.value.screenshot ? afterResult.value.screenshot : undefined;
-    if (afterImage === undefined) continue;
-    const recheckResult = yield* askSolver(afterImage, treeOf(afterResult.value)).pipe(
-      Effect.option,
-    );
-    const recheck = recheckResult._tag === "Some" ? recheckResult.value : null;
-    if (recheck !== null && recheck.present === false)
-      return solveCaptchaOutcome(true, false, answer.kind, undefined);
+    acted = true;
+    needsConfirm = true;
+    const run = yield* runPlan(plan, page.tree);
+    actionFailure = run.failure ?? skippedCheckbox;
+    if (run.failure === undefined) solvedKind = answerKind;
+    if (run.landed > 0 && (yield* settle(page.tree, checkboxClick)))
+      return solveCaptchaOutcome(true, false, solvedKind, undefined);
+  }
+  // The last action can land after the final read, leaving a solved widget the loop never saw;
+  // confirm once more before reporting a failure.
+  if (needsConfirm) {
+    const finalPage = yield* capturePage();
+    if (finalPage !== null) {
+      if (isCheckboxSolved(finalPage.tree)) {
+        return solveCaptchaOutcome(true, false, solvedKind, undefined);
+      }
+      const finalAnswer = yield* askSolver(finalPage.image, finalPage.tree, actionFailure).pipe(
+        Effect.option,
+      );
+      if (
+        finalAnswer._tag === "Some" &&
+        finalAnswer.value !== null &&
+        finalAnswer.value.present === false &&
+        !hasOpenCaptchaChallenge(finalPage.tree)
+      )
+        return solveCaptchaOutcome(true, false, solvedKind, undefined);
+    }
   }
   return solveCaptchaOutcome(
     false,
     yield* reveal(),
     undefined,
-    actionFailure ?? "The widget survived two passes.",
+    actionFailure ?? `The widget survived ${passesRun} passes.`,
   );
 });
 

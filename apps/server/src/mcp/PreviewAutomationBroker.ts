@@ -66,6 +66,8 @@ export interface PreviewAutomationInvokeInput {
   /** Background metadata reads must not change the agent's current tab. */
   readonly updateCurrentTab?: boolean;
   readonly onTargetTab?: (tabId: PreviewTabId | undefined) => void;
+  /** Called when the host reports the tab's current URL alongside the response. */
+  readonly onPageUrl?: (pageUrl: string | null) => void;
 }
 
 export interface PreviewAutomationConnectOptions {
@@ -121,6 +123,7 @@ interface PendingRequest {
   readonly deferred: Deferred.Deferred<unknown, PreviewAutomationError>;
   readonly context: PreviewAutomationRequestErrorContext;
   readonly scope: McpInvocationContext.McpThreadInvocationScope;
+  readonly onPageUrl?: (pageUrl: string | null) => void;
 }
 
 /** A lease belongs to this exact connectionId/queue; replacing the host invalidates it. */
@@ -604,6 +607,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     });
     if (!pending) return;
     if (response.ok) {
+      if (response.pageUrl !== undefined) pending.onPageUrl?.(response.pageUrl);
       yield* Deferred.succeed(pending.deferred, response.result);
     } else {
       yield* Deferred.fail(
@@ -719,7 +723,13 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         ...selectorDiagnostics,
       };
       const pending = new Map(current.pending);
-      pending.set(requestId, { queue: connection.queue, deferred, context, scope: input.scope });
+      pending.set(requestId, {
+        queue: connection.queue,
+        deferred,
+        context,
+        scope: input.scope,
+        ...(input.onPageUrl === undefined ? {} : { onPageUrl: input.onPageUrl }),
+      });
       return [
         { connection, requestId, requestContext: context, requestSequence },
         { ...current, assignments, pending, requestSequence: current.requestSequence + 1 },
