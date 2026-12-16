@@ -66,6 +66,12 @@ describe("workspace tab selections", () => {
     const chats = workspaceSelectionsIn([home, thread], {});
     const afterPromachos = workspaceSelectionsIn([home, promachos], chats, { tab: "promachos" });
     expect(afterPromachos).toBe(chats);
+    // A link or notification opens it while Chats is the shown tab.
+    const isPromachosConversation = (shown: { readonly threadId: string }) =>
+      shown.threadId === "prom-1";
+    expect(
+      workspaceSelectionsIn([home, promachos], chats, { tab: "threads", isPromachosConversation }),
+    ).toBe(chats);
     const phone = { columns: false, fromAnotherTab: true, check: available };
     const back = workspaceTabNavigationState({ routes: [home] }, "threads", afterPromachos, phone);
     expect(back.routes.at(-1)).toMatchObject({ key: "thread", params: thread.params });

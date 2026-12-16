@@ -116,6 +116,7 @@ export function recordWorkspaceSelections(state: NavigationState | undefined) {
   const routes = state.routes.slice(0, state.index + 1);
   selections = workspaceSelectionsIn(routes, selections, {
     tab: shownTab ?? launchTab,
+    isPromachosConversation: inPromachosHome,
   });
   // Opening another chat, or anything from the reopened one, makes what is on screen the user's.
   if (
@@ -163,21 +164,31 @@ function environmentRemoved(environmentId: string) {
   );
 }
 
-/** Reads what `rememberedThreadReopens` decides from: the shell rows and the removals it applied. */
+function inPromachosHome(thread: { readonly environmentId: string; readonly threadId: string }) {
+  return appAtomRegistry.get(promachosConversationMembershipAtom(thread)) === "in";
+}
+
+function threadOpens(selection: { readonly environmentId: string; readonly threadId: string }) {
+  if (environmentRemoved(selection.environmentId)) return false;
+  const environmentId = selection.environmentId as EnvironmentId;
+  const threadId = selection.threadId as ThreadId;
+  return rememberedThreadReopens({
+    listed: appAtomRegistry
+      .get(environmentThreadShells.environmentThreadIndexAtom(environmentId))
+      .has(threadId),
+    removed: appAtomRegistry
+      .get(environmentShell.stateValueAtom(environmentId))
+      .removedAt.has(threadId),
+  });
+}
+
+/**
+ * Reads what `rememberedThreadReopens` decides from: the shell rows and the removals it applied.
+ * A Promachos conversation is never Chats' page, though an older build or a link opened before
+ * the home was known may have remembered one.
+ */
 export const workspaceSelectionCheck: WorkspaceSelectionCheck = {
-  thread: (selection) => {
-    if (environmentRemoved(selection.environmentId)) return false;
-    const environmentId = selection.environmentId as EnvironmentId;
-    const threadId = selection.threadId as ThreadId;
-    return rememberedThreadReopens({
-      listed: appAtomRegistry
-        .get(environmentThreadShells.environmentThreadIndexAtom(environmentId))
-        .has(threadId),
-      removed: appAtomRegistry
-        .get(environmentShell.stateValueAtom(environmentId))
-        .removedAt.has(threadId),
-    });
-  },
+  thread: (selection) => threadOpens(selection) && !inPromachosHome(selection),
   pullRequest: (selection) => !environmentRemoved(selection.environmentId),
   issue: (selection) => !environmentRemoved(selection.environmentId),
 };
@@ -299,7 +310,7 @@ export async function launchWorkspaceURL(): Promise<string | null> {
   // Read the chat's cached copy while the layout metrics are still on their way.
   startOpeningEnvironmentThread(thread.environmentId as EnvironmentId, thread.threadId as ThreadId);
   await metrics;
-  if (!workspaceSelectionCheck.thread(thread)) return null;
+  if (!threadOpens(thread)) return null;
   if (launch.promachosConversation) {
     // Unknown reopens it; the chat forgets it if the home turns out to have moved.
     if (appAtomRegistry.get(promachosConversationMembershipAtom(thread)) !== "out") {
@@ -311,7 +322,7 @@ export async function launchWorkspaceURL(): Promise<string | null> {
   }
   // Other tabs open on their list; Chats reopens its chat only beside the list.
   if (launch.tab !== undefined && launch.tab !== "threads") return null;
-  if (!workspaceHasColumns()) return null;
+  if (!workspaceHasColumns() || inPromachosHome(thread)) return null;
   markWorkspaceThreadReopened(thread);
   return threadURL(thread);
 }

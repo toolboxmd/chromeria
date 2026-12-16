@@ -89,6 +89,7 @@ import {
   forgetWorkspaceThread,
   launchWorkspaceTab,
   launchWorkspaceURL,
+  workspaceSelectionCheck,
   workspaceThreadReopening,
 } from "./workspace-selection-store";
 
@@ -124,6 +125,17 @@ it("reopens the tab used last, and the Promachos tab its last conversation", asy
   saved.launch = { lastWorkspaceTab: "issues" };
   expect(await launchWorkspaceURL()).toBeNull();
   expect(launchWorkspaceTab()).toBe("issues");
+});
+
+it("never reopens a Promachos conversation as the Chats page", async () => {
+  // Remembered by an older build, or by a link while membership was still unknown.
+  saved.launch = { lastWorkspaceTab: "threads" };
+  const conversation = { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID };
+  expect(workspaceSelectionCheck.thread(conversation)).toBe(true);
+  home.membership = "in";
+  expect(workspaceSelectionCheck.thread(conversation)).toBe(false);
+  expect(await launchWorkspaceURL()).toBeNull();
+  home.membership = "unknown";
 });
 
 it("forgets the saved Promachos conversation with the reopened chat its screen closed", async () => {
