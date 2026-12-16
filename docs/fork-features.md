@@ -5037,3 +5037,34 @@ sources and reasons.
   "keywords": ["linked-threads", "promachos-imsg", "1308"]
 }
 ```
+
+## captcha-solver-tool
+
+```json
+{
+  "id": "captcha-solver-tool",
+  "purpose": "preview_solve_captcha lets browser agents clear captcha widgets in-page through a hidden vision solver op on ProviderTextGeneration; the user stays the last resort when two passes leave the widget standing.",
+  "issues": ["https://github.com/toolboxmd/chromeria/issues/1340"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1345"],
+  "newFiles": [],
+  "upstreamFiles": [
+    "apps/server/benchmarks/WireTransferBenchmarkLayers.integration.ts",
+    "apps/server/src/provider/Drivers/CodexManagedProvider.ts",
+    "apps/server/src/pullRequest/PullRequestReviewGuideService.test.ts",
+    "apps/server/src/speech/http.test.ts",
+    "apps/server/src/textGeneration/CodexTextGeneration.test.ts",
+    "apps/server/src/textGeneration/CodexTextGeneration.ts",
+    "apps/server/src/textGeneration/TextGeneration.ts",
+    "apps/server/src/ws.test.ts",
+    "evals/mcp-tool-use/cases/browser-routing.ndjson",
+    "packages/provider-core/src/server/textGeneration.ts",
+    "packages/provider-core/src/server/textGenerationOperations.ts",
+    "packages/provider-fx/src/server/driver.ts",
+    "packages/provider-kiro/src/server/driver.ts",
+    "packages/provider-muse/src/server/textGeneration.ts",
+    "packages/provider-opencode/src/server/textGeneration.ts"
+  ],
+  "sharedFiles": [],
+  "keywords": ["captcha", "preview_solve_captcha", "generateCaptchaAnswer", "1340"]
+}
+```

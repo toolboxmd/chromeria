@@ -96,6 +96,7 @@ const order = [
   "worktree-unsaved-cleanup",
   "playwright-runtime-patch",
   "bridge-linked-thread",
+  "captcha-solver-tool",
   "fork-maintenance",
 ];
 
