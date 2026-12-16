@@ -971,6 +971,74 @@ describe("server browser click", () => {
     });
     expect(clicks).toHaveLength(1);
   });
+
+  it("skips pre-action scroll and boundingBox when no pointer observer or human pacing is active", async () => {
+    let scrolls = 0;
+    let boxes = 0;
+    let clicks = 0;
+    let hovers = 0;
+    let drags = 0;
+    const locator = {
+      scrollIntoViewIfNeeded: async () => {
+        scrolls++;
+      },
+      boundingBox: async () => {
+        boxes++;
+        return { x: 0, y: 0, width: 20, height: 20 };
+      },
+      click: async () => {
+        clicks++;
+      },
+      hover: async () => {
+        hovers++;
+      },
+      dragTo: async () => {
+        drags++;
+      },
+      count: async () => 1,
+    };
+    const page = {
+      locator: () => locator,
+      once: () => {},
+      off: () => {},
+    } as unknown as Page;
+
+    await ServerBrowserPage.click(page, { locator: "#go" }, null);
+    await ServerBrowserPage.hover(page, { locator: "#go" }, null);
+    await ServerBrowserPage.drag(page, { source: "#src", target: "#dst" }, null);
+    expect({ scrolls, boxes, clicks, hovers, drags }).toEqual({
+      scrolls: 0,
+      boxes: 0,
+      clicks: 1,
+      hovers: 1,
+      drags: 1,
+    });
+  });
+
+  it("reads boundingBox only once on human-paced click", async () => {
+    let boxes = 0;
+    const page = {
+      locator: () => ({
+        scrollIntoViewIfNeeded: async () => {},
+        boundingBox: async () => {
+          boxes++;
+          return { x: 10, y: 10, width: 40, height: 20 };
+        },
+        click: async () => {},
+        count: async () => 1,
+      }),
+      mouse: { move: async () => {} },
+      once: () => {},
+      off: () => {},
+    } as unknown as Page;
+
+    await ServerBrowserPage.click(page, { locator: "#go" }, null, undefined, {
+      pacing: { random: () => 0.5, sleep: async () => {} },
+      from: { x: 0, y: 0 },
+      deadline: Number.MAX_SAFE_INTEGER,
+    });
+    expect(boxes).toBe(1);
+  });
 });
 
 describe("recording encoder", () => {

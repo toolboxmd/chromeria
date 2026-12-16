@@ -180,13 +180,17 @@ const TRAVEL_BUDGET_MS = 1_500;
 /** Travels the pointer to a spot inside the target's box, as a hand would. */
 const travel = async (
   page: Page,
-  locator: Locator | null,
+  box: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  } | null,
   fallback: HumanInput.Point,
   human: HumanInputPlan,
   timeout: () => number,
   authorize: Authorize,
 ) => {
-  const box = locator === null ? null : await locator.boundingBox({ timeout: timeout() });
   const point = box ? HumanInput.pointInBox(box, human.pacing.random) : fallback;
   // A hidden tab acknowledges each move only on its next frame, about once a second,
   // so the path stops at its budget and finishes with one move onto the target.
@@ -237,14 +241,17 @@ const targetPoint = async (
   timeout: () => number,
   authorize: Authorize,
 ) => {
-  if (locator === null) return { x: input.x ?? 0, y: input.y ?? 0 };
+  if (locator === null) return { point: { x: input.x ?? 0, y: input.y ?? 0 }, box: null };
   await authorize();
   await scrollIntoView(locator, timeout());
   await authorize();
   const box = await locator.boundingBox({ timeout: timeout() });
-  if (box) return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  if (box) return { point: { x: box.x + box.width / 2, y: box.y + box.height / 2 }, box };
   const viewport = previewViewportSize(page);
-  return { x: (viewport?.width ?? 0) / 2, y: (viewport?.height ?? 0) / 2 };
+  return {
+    point: { x: (viewport?.width ?? 0) / 2, y: (viewport?.height ?? 0) / 2 },
+    box: null,
+  };
 };
 
 const SNAPSHOT_SCRIPT = `(() => {
@@ -1005,7 +1012,7 @@ export const snapshotMetadata = (input: SnapshotInput, authorize: Authorize = no
 export const click = async (
   page: Page,
   input: PreviewAutomationClickInput,
-  pointer: PointerReporter = noPointer,
+  pointer: PointerReporter | null = noPointer,
   authorize: Authorize = noAuthorization,
   human?: HumanInputPlan,
 ): Promise<{ readonly x: number; readonly y: number }> => {
@@ -1066,18 +1073,24 @@ const clickTarget = async (
   locator: Locator | null,
   input: PreviewAutomationClickInput,
   timeout: () => number,
-  pointer: PointerReporter,
+  pointer: PointerReporter | null,
   authorize: Authorize,
   human?: HumanInputPlan,
 ) => {
-  let point = await targetPoint(page, locator, input, timeout, authorize);
-  if (human) {
-    await authorize();
-    const traveled = await travel(page, locator, point, human, timeout, authorize);
-    point = traveled.point;
+  let point: HumanInput.Point = { x: input.x ?? 0, y: input.y ?? 0 };
+  if (locator === null || pointer !== null || human !== undefined) {
+    const target = await targetPoint(page, locator, input, timeout, authorize);
+    point = target.point;
+    if (human) {
+      await authorize();
+      const traveled = await travel(page, target.box, point, human, timeout, authorize);
+      point = traveled.point;
+    }
+    if (pointer !== null) {
+      await authorize();
+      await pointer(point, "click");
+    }
   }
-  await authorize();
-  await pointer(point, "click");
   const options = {
     button: input.button ?? "left",
     clickCount: input.clickCount ?? 1,
@@ -1361,20 +1374,26 @@ export const type = async (
 export const hover = async (
   page: Page,
   input: PreviewAutomationHoverInput,
-  pointer: PointerReporter = noPointer,
+  pointer: PointerReporter | null = noPointer,
   authorize: Authorize = noAuthorization,
   human?: HumanInputPlan,
 ): Promise<HumanInput.Point> => {
   const deadline = Date.now() + (input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const remaining = () => Math.max(1, deadline - Date.now());
   const locator = targetLocator(page, input);
-  let point = await targetPoint(page, locator, input, remaining, authorize);
-  if (human) {
-    await authorize();
-    point = (await travel(page, locator, point, human, remaining, authorize)).point;
+  let point: HumanInput.Point = { x: input.x ?? 0, y: input.y ?? 0 };
+  if (locator === null || pointer !== null || human !== undefined) {
+    const target = await targetPoint(page, locator, input, remaining, authorize);
+    point = target.point;
+    if (human) {
+      await authorize();
+      point = (await travel(page, target.box, point, human, remaining, authorize)).point;
+    }
+    if (pointer !== null) {
+      await authorize();
+      await pointer(point, "move");
+    }
   }
-  await authorize();
-  await pointer(point, "move");
   await authorize();
   if (locator === null) {
     await page.mouse.move(input.x ?? 0, input.y ?? 0);
@@ -1389,8 +1408,9 @@ export const select = async (
   input: PreviewAutomationSelectInput,
   authorize: Authorize = noAuthorization,
 ): Promise<PreviewAutomationSelectResult> => {
+  const deadline = Date.now() + (input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const remaining = () => Math.max(1, deadline - Date.now());
   const locator = targetLocator(page, input)!;
-  const timeout = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   // Each entry matches an option by value first, then by its visible label.
   await authorize();
   const options = await locator.evaluate(
@@ -1403,7 +1423,7 @@ export const select = async (
           )
         : null,
     undefined,
-    { timeout },
+    { timeout: remaining() },
   );
   if (options === null)
     throw new ServerBrowserOperationError({
@@ -1427,7 +1447,7 @@ export const select = async (
       resolved.length === choices.length
         ? resolved
         : choices.map((choice, index) => choice?.value ?? input.values[index]!),
-      { timeout },
+      { timeout: remaining() },
     ),
   };
 };
@@ -1435,14 +1455,19 @@ export const select = async (
 export const drag = async (
   page: Page,
   input: PreviewAutomationDragInput,
-  pointer: PointerReporter = noPointer,
+  pointer: PointerReporter | null = noPointer,
   authorize: Authorize = noAuthorization,
 ) => {
   const deadline = Date.now() + (input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const remaining = () => Math.max(1, deadline - Date.now());
   const source = targetLocator(page, { locator: input.source })!;
   const target = targetLocator(page, { locator: input.target })!;
-  const point = await targetPoint(page, source, {}, remaining, authorize);
+  if (pointer === null) {
+    await authorize();
+    await source.dragTo(target, { timeout: remaining(), steps: 5 });
+    return;
+  }
+  const { point } = await targetPoint(page, source, {}, remaining, authorize);
   await authorize();
   await pointer(point, "move");
   // Observe drag rejection immediately; an unhandled rejection during cursor movement exits the server.

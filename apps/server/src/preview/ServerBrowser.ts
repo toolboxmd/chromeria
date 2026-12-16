@@ -3844,12 +3844,16 @@ const make = Effect.gen(function* () {
   };
 
   let pointerSequence = 0;
-  const pointerFor =
-    (
-      tab: ServerTab,
-      authorize: () => Promise<void> = async () => {},
-    ): ServerBrowserPage.PointerReporter =>
-    async ({ x, y }, phase) => {
+  const pointerFor = (
+    tab: ServerTab,
+    authorize: () => Promise<void> = async () => {},
+  ): ServerBrowserPage.PointerReporter | null => {
+    const hasObserver =
+      tab.recording?.encoder !== undefined ||
+      tab.desktop !== null ||
+      [...tab.viewers].some((viewer) => !viewer.paused);
+    if (!hasObserver) return null;
+    return async ({ x, y }, phase) => {
       const encoder = tab.recording?.encoder;
       const hasActiveViewer = [...tab.viewers].some((viewer) => !viewer.paused);
 
@@ -3886,6 +3890,7 @@ const make = Effect.gen(function* () {
       void show("click");
       await sleepUntil(Date.now() + AGENT_CURSOR_CLICK_LEAD_MS);
     };
+  };
 
   const recordAction = <A>(tab: ServerTab, action: string, run: () => Promise<A>): Promise<A> => {
     const event: {
@@ -5061,40 +5066,50 @@ const make = Effect.gen(function* () {
           ...(input as PreviewAutomationClickInput),
           timeoutMs: Math.max(1, Math.floor(deadlineMs - performance.now())),
         };
-        tab.pointerAt = await recordAction(tab, "click", () =>
-          ServerBrowserPage.click(
-            tab.page,
-            clickInput,
-            pointerFor(tab, authorize),
-            authorize,
-            humanInput(tab, deadlineMs),
-          ),
+        const pointer = pointerFor(tab, authorize);
+        const human = humanInput(tab, deadlineMs);
+        const point = await recordAction(tab, "click", () =>
+          ServerBrowserPage.click(tab.page, clickInput, pointer, authorize, human),
         );
+        if (pointer !== null || human !== undefined || clickInput.x !== undefined) {
+          tab.pointerAt = point;
+        }
         return undefined;
       }
-      case "hover":
-        tab.pointerAt = await recordAction(tab, "hover", () =>
-          ServerBrowserPage.hover(
-            tab.page,
-            {
-              ...(input as PreviewAutomationHoverInput),
-              timeoutMs: Math.max(1, Math.floor(deadlineMs - performance.now())),
-            },
-            pointerFor(tab, authorize),
-            authorize,
-            humanInput(tab, deadlineMs),
-          ),
+      case "hover": {
+        const hoverInput = {
+          ...(input as PreviewAutomationHoverInput),
+          timeoutMs: Math.max(1, Math.floor(deadlineMs - performance.now())),
+        };
+        const pointer = pointerFor(tab, authorize);
+        const human = humanInput(tab, deadlineMs);
+        const point = await recordAction(tab, "hover", () =>
+          ServerBrowserPage.hover(tab.page, hoverInput, pointer, authorize, human),
         );
+        if (pointer !== null || human !== undefined || hoverInput.x !== undefined) {
+          tab.pointerAt = point;
+        }
         return undefined;
+      }
       case "select":
         return recordAction(tab, "select", () =>
-          ServerBrowserPage.select(tab.page, input as PreviewAutomationSelectInput, authorize),
+          ServerBrowserPage.select(
+            tab.page,
+            {
+              ...(input as PreviewAutomationSelectInput),
+              timeoutMs: Math.max(1, Math.floor(deadlineMs - performance.now())),
+            },
+            authorize,
+          ),
         );
       case "drag":
         return recordAction(tab, "drag", () =>
           ServerBrowserPage.drag(
             tab.page,
-            input as PreviewAutomationDragInput,
+            {
+              ...(input as PreviewAutomationDragInput),
+              timeoutMs: Math.max(1, Math.floor(deadlineMs - performance.now())),
+            },
             pointerFor(tab, authorize),
             authorize,
           ),
