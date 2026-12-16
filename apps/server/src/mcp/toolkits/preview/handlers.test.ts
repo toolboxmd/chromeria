@@ -424,7 +424,13 @@ it.effect.each([
         ),
       ),
       ServerSettings.layerTest({
-        defaultModelSelection: { instanceId: "claude-code", model: "claude-x" },
+        providerInstances: {
+          [ProviderInstanceId.make("claude-code")]: { driver: "claudeAgent" },
+        },
+        defaultModelSelection: {
+          instanceId: ProviderInstanceId.make("claude-code"),
+          model: "claude-x",
+        },
       }),
     ).pipe(Layer.provideMerge(database));
     const registered = McpHttpServer.toolkitRegistration(

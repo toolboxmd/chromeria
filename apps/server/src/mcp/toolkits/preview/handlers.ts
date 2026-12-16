@@ -38,6 +38,7 @@ import {
   type PreviewAutomationSolveCaptchaInput,
   type PreviewAutomationAction,
   type PreviewTabId,
+  type ProviderInstanceId,
 } from "@t3tools/contracts";
 import type {
   CaptchaAnswerGenerationResult,
@@ -220,7 +221,8 @@ const invokeTargeted = <A extends object>(
 // solve reveals the tab for the person instead of stalling the caller.
 const SOLVE_CAPTCHA_MAX_PASSES = 2;
 const SOLVE_CAPTCHA_WALL_MS = 60_000;
-const SOLVE_CAPTCHA_RESPONSE_TIMEOUT = "45 seconds" as const;
+// The solver needs eyes: only these drivers' text-generation runners read image attachments.
+const IMAGE_TEXT_GENERATION_DRIVERS = new Set(["codex", "claudeAgent", "opencode"]);
 
 const captchaPlan = (
   answer: CaptchaAnswerGenerationResult,
@@ -301,13 +303,19 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
           ),
         )
       : null;
+  const driverOf = (instanceId: ProviderInstanceId | undefined): string =>
+    instanceId === undefined ? "" : (settings?.providerInstances[instanceId]?.driver ?? "");
+  const preferred = settings?.defaultModelSelection ?? null;
   const selection =
     settings === null
       ? null
-      : (settings.defaultModelSelection ??
-        fallbackTextGenerationModelSelection(settings.providerInstances, () => true, {
-          defaultModelSelection: settings.defaultModelSelection,
-        }));
+      : IMAGE_TEXT_GENERATION_DRIVERS.has(driverOf(preferred?.instanceId))
+        ? preferred
+        : fallbackTextGenerationModelSelection(
+            settings.providerInstances,
+            (_instanceId, driver) => IMAGE_TEXT_GENERATION_DRIVERS.has(driver),
+            { defaultModelSelection: preferred },
+          );
   const status = yield* invokeTargeted<PreviewAutomationStatus>("status", { tabId: input.tabId });
   const tabId = input.tabId ?? status.tabId ?? undefined;
   const target = { tabId };
@@ -353,6 +361,10 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
             }),
         ),
       );
+    const remainingSeconds = Math.max(
+      5,
+      Math.floor((SOLVE_CAPTCHA_WALL_MS - ((yield* Clock.currentTimeMillis) - startedAt)) / 1000),
+    );
     const answer = yield* textGeneration
       .generateCaptchaAnswer({
         cwd: process.cwd(),
@@ -367,7 +379,7 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
             sizeBytes: bytes.length,
           },
         ],
-        responseTimeout: SOLVE_CAPTCHA_RESPONSE_TIMEOUT,
+        responseTimeout: `${remainingSeconds} seconds` as `${number} seconds`,
       })
       .pipe(Effect.orElseSucceed(() => null));
     if (answer === null || answer.present !== true) break;
