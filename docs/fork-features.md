@@ -5090,6 +5090,10 @@ sources and reasons.
   "prs": ["https://github.com/toolboxmd/chromeria/pull/1379"],
   "newFiles": [],
   "upstreamFiles": [
+    "apps/server/testkit/fixtures/opencode2_command/opencode_transcript.ndjson",
+    "apps/server/testkit/fixtures/opencode2_nested_background/opencode_transcript.ndjson",
+    "apps/server/testkit/fixtures/opencode2_skill/opencode_transcript.ndjson",
+
     "apps/server/src/textGeneration/OpenCode2TextGeneration.fixture.ts",
     "apps/server/src/textGeneration/OpenCode2TextGeneration.test.ts",
     "packages/provider-opencode/src/server/v2/textGeneration.ts",
