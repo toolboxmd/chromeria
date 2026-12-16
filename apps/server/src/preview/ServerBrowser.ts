@@ -638,8 +638,8 @@ interface PendingDialog {
 }
 
 interface ServerTab {
-  readonly authorize: () => Promise<void>;
-  readonly threadId: ThreadId;
+  authorize: () => Promise<void>;
+  threadId: ThreadId;
   readonly tabId: string;
   readonly page: Page;
   readonly cdp: CDPSession;
@@ -679,7 +679,7 @@ interface ServerTab {
   /** A desktop app was connected but did not take the tab, so it runs without the user's profile. */
   readonly desktopMissed: boolean;
   readonly profileId: string | undefined;
-  readonly openerTabId: string | undefined;
+  openerTabId: string | undefined;
 
   readonly downloads: Array<ServerDownload>;
   fileChooser: {
@@ -1107,7 +1107,12 @@ const make = Effect.gen(function* () {
   const closedPendingTabs = new Set<string>();
   const adoptedPages = new Map<
     string,
-    { readonly page: Page; readonly openerTabId: string; readonly desktopMissed: boolean }
+    {
+      readonly page: Page;
+      readonly openerTabId: string;
+      readonly desktopMissed: boolean;
+      readonly isolatedContext: boolean;
+    }
   >();
   /** Passwords and codes filled in each open session; agent results mask them. */
   const filledValues = new Map<
@@ -1189,6 +1194,13 @@ const make = Effect.gen(function* () {
   });
   const cookieMirror = new ServerCookieMirror(contexts);
 
+  // A transferred popup can outlive its opener in the same isolated context.
+  const closeUnusedContext = async (tab: ServerTab) => {
+    const context = tab.page.context();
+    for (const other of tabs.values()) if (other.page.context() === context) return;
+    await context.close().catch(constVoid);
+  };
+
   // Playwright cannot reload a crashed page, so a fresh page takes over its tab.
   const reopenCrashedTab = async (tab: ServerTab) => {
     if (tab.desktop) return dropTab(tab, true);
@@ -1216,7 +1228,7 @@ const make = Effect.gen(function* () {
       );
       dropTab(tab, false, true);
       // A context that is still closing would take the new page down with it.
-      if (tab.isolatedContext) await tab.page.context().close().catch(constVoid);
+      if (tab.isolatedContext) await closeUnusedContext(tab);
       const { sessions } = await runPromise(manager.list({ threadId: tab.threadId }));
       const snapshot = sessions.find(
         (session) => session.tabId === tab.tabId && session.runtime === "server",
@@ -1725,7 +1737,7 @@ const make = Effect.gen(function* () {
         .close({ runBeforeUnload: tab.dialog === null && tab.crash === undefined })
         .catch(() => page.close())
         .catch(constVoid);
-      if (tab.isolatedContext) void closed.then(() => page.context().close()).catch(constVoid);
+      if (tab.isolatedContext) void closed.then(() => closeUnusedContext(tab)).catch(constVoid);
     }
     void tab.recording?.encoder.close().catch(constVoid);
     void NodeFSP.rm(downloadDir(tab), { recursive: true, force: true }).catch(constVoid);
@@ -1879,7 +1891,7 @@ const make = Effect.gen(function* () {
             .catch(constVoid);
         },
         watches: new Set(),
-        isolatedContext,
+        isolatedContext: adopted?.isolatedContext ?? isolatedContext,
         desktop: desktop === null ? null : { close: desktop.close },
         // Fork: agents' server pages never go to the desktop, so only a tab it could take misses it.
         desktopMissed:
@@ -2314,10 +2326,7 @@ const make = Effect.gen(function* () {
   );
   // Tab ids are opaque server strings; hashing keeps them out of the path.
   const downloadDir = (tab: ServerTab) =>
-    NodePath.join(
-      downloadsRoot,
-      NodeCrypto.createHash("sha256").update(tabKey(tab.threadId, tab.tabId)).digest("hex"),
-    );
+    NodePath.join(downloadsRoot, NodeCrypto.createHash("sha256").update(tab.tabId).digest("hex"));
 
   const clearAbortedNavigation = (tab: ServerTab) => {
     if (tab.abortedNavigation !== null) clearTimeout(tab.abortedNavigation.timer);
@@ -2869,6 +2878,7 @@ const make = Effect.gen(function* () {
             page: popup,
             openerTabId: opener.tabId,
             desktopMissed: opener.desktopMissed,
+            isolatedContext: opener.isolatedContext,
           });
           filledValues.set(key, openerFilled);
         },
@@ -3314,7 +3324,8 @@ const make = Effect.gen(function* () {
         ...profileStatus(),
       };
     }
-    const { serverEpoch } = await runPromise(manager.list({ threadId: tab.threadId }));
+    const { threadId } = tab;
+    const { serverEpoch } = await runPromise(manager.list({ threadId }));
     const resource = (candidate: ServerTab): PreviewViewerResource => ({
       type: "preview",
       environmentId,
@@ -3336,6 +3347,7 @@ const make = Effect.gen(function* () {
             () => "",
           ).then((title) => title || null),
     ]);
+    if (threadId !== tab.threadId) throw takeoverError(tab.tabId);
     const visible = isVisible(tab);
     const status = {
       resource: resource(tab),
@@ -3891,6 +3903,117 @@ const make = Effect.gen(function* () {
     );
   };
 
+  const transfers = new Map<string, { former: Set<string>; threadTitle: string }>();
+  const takeoverError = (tabId: string) => {
+    const threadTitle = transfers.get(tabId)?.threadTitle ?? "another thread";
+    return new BrowserControlInterrupted({
+      message: `This tab was taken over by thread ${threadTitle}.`,
+      reason: { takenOverBy: threadTitle },
+    });
+  };
+  const localOwner = (threadId: string) =>
+    PreviewAutomationBroker.localTabOwnerKey(environmentId, threadId);
+  const localThreadTitle = Effect.fn("ServerBrowser.localThreadTitle")(function* (
+    threadId: ThreadId,
+  ) {
+    const shell = yield* orchestrator
+      .getThreadShell(threadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (!shell || shell.deletedAt !== null || shell.linkOrigin) return;
+    const { title } = maskFilled({ title: shell.title }, filledIn(threadId));
+    return title.replace(/https?:\/\/\S+/gi, "[URL]") || threadId;
+  });
+  const otherThreadTabs = async (request: PreviewAutomationRequest) => {
+    const result: Array<{ threadId: ThreadId; threadTitle: string; tabId: PreviewTabId }> = [];
+    if (request.agentSessionId !== localOwner(request.threadId)) return result;
+    const owners = new Set(
+      [...tabs.values()]
+        .filter(
+          (tab) =>
+            tab.threadId !== request.threadId && tab.control.agentId === localOwner(tab.threadId),
+        )
+        .map((tab) => tab.threadId),
+    );
+    if (!owners.size || !(await runPromise(localThreadTitle(request.threadId)))) return result;
+    for (const threadId of owners) {
+      const threadTitle = await runPromise(localThreadTitle(threadId));
+      if (!threadTitle) continue;
+      for (const tab of tabs.values())
+        if (tab.threadId === threadId && tab.control.agentId === localOwner(threadId))
+          result.push({ threadId, threadTitle, tabId: PreviewTabId.make(tab.tabId) });
+    }
+    return result;
+  };
+
+  const takeOtherTab = async (
+    request: PreviewAutomationRequest,
+    authorize: () => Promise<void>,
+    resourceAuthorization: () => Promise<void>,
+    deadlineMs: number,
+  ) => {
+    const { threadId, agentSessionId, tabId } = request;
+    if (!tabId || agentSessionId !== localOwner(threadId)) return;
+    const tab = [...tabs.values()].find((candidate) => candidate.tabId === tabId);
+    if (!tab || tab.desktop || tab.control.agentId !== localOwner(tab.threadId)) return;
+    const from = tab.threadId;
+    if (from === threadId || !(await runPromise(localThreadTitle(from)))) return;
+    const threadTitle = await runPromise(localThreadTitle(threadId));
+    if (!threadTitle) return;
+    if (tab.control.controller !== null)
+      throw new BrowserControlInterrupted({
+        message: "A human controls this tab.",
+        reason: "humanControl",
+      });
+    const oldKey = tabKey(from, tabId);
+    const key = tabKey(threadId, tabId);
+    return tab.control.system(async () => {
+      await authorize();
+      if (tab.control.controller !== null)
+        throw new BrowserControlInterrupted({
+          message: "A human controls this tab.",
+          reason: "humanControl",
+        });
+      if (agentAtTabLimit(agentSessionId)) assertTabCapacity(agentSessionId);
+      const moved = await runPromise(
+        manager.transfer({
+          from,
+          threadId,
+          tabId,
+          automationOwner: agentSessionId,
+          commit: () => {
+            if (
+              tabs.get(oldKey) !== tab ||
+              tab.closing ||
+              performance.now() >= deadlineMs ||
+              !tab.control.transferAgent(agentSessionId)
+            )
+              return false;
+            for (const viewer of tab.viewers) viewer.push({ _tag: "gone" });
+            tab.viewers.clear();
+            const former = transfers.get(tabId)?.former ?? new Set<string>();
+            former.add(from);
+            former.delete(threadId);
+            transfers.set(tabId, { former, threadTitle });
+            const filled = filledValues.get(oldKey);
+            filledValues.delete(oldKey);
+            if (filled) filledValues.set(key, { threadId, values: filled.values });
+            tabAuthorizations.delete(oldKey);
+            tabAuthorizations.set(key, resourceAuthorization);
+            for (const [, hold] of siteHolds.heldBy(tabId)) hold.threadId = threadId;
+            tabs.delete(oldKey);
+            tab.threadId = threadId;
+            tab.authorize = resourceAuthorization;
+            tab.openerTabId = undefined;
+            tabs.set(key, tab);
+            reportLiveTabs();
+            return true;
+          },
+        }),
+      );
+      return moved ? tab : undefined;
+    });
+  };
+
   const requireTab = async (request: PreviewAutomationRequest) => {
     if (!request.agentSessionId)
       throw new BrowserControlInterrupted({
@@ -4280,6 +4403,16 @@ const make = Effect.gen(function* () {
       performance.now() >= deadlineMs
     )
       throw new DOMException("This browser request expired.", "TimeoutError");
+    if (
+      request.tabId &&
+      request.agentSessionId === localOwner(request.threadId) &&
+      transfers.get(request.tabId)?.former.has(request.threadId) &&
+      !READ_OPERATIONS.has(request.operation) &&
+      request.operation !== "watchStop" &&
+      request.operation !== "open"
+    ) {
+      throw takeoverError(request.tabId);
+    }
     const input = request.input;
     switch (request.operation) {
       case "watchStop": {
@@ -4292,13 +4425,16 @@ const make = Effect.gen(function* () {
             : { agentSessionId: request.agentSessionId }),
         });
       }
-      case "status":
-        return statusWithTitle(
+      case "status": {
+        const status = await statusWithTitle(
           request.tabId === undefined
             ? latestThreadTab(request.threadId, request.agentSessionId)
             : tabs.get(tabKey(request.threadId, request.tabId)),
           request.agentSessionId,
         );
+        const others = await otherThreadTabs(request);
+        return others.length ? { ...status, otherThreadTabs: others } : status;
+      }
       case "open": {
         if (!request.agentSessionId)
           throw new BrowserControlInterrupted({
@@ -4320,7 +4456,7 @@ const make = Effect.gen(function* () {
             reason: "tabRequired",
           });
 
-        const found =
+        let found =
           reuse && request.tabId !== undefined
             ? await runPromise(
                 findTab(request.threadId, request.tabId).pipe(
@@ -4332,6 +4468,8 @@ const make = Effect.gen(function* () {
             : reuse
               ? latestThreadTab(request.threadId, request.agentSessionId)
               : undefined;
+        if (reuse && request.tabIdExplicit && !found)
+          found = await takeOtherTab(request, authorize, resourceAuthorization, deadlineMs);
         if (reuse && request.tabIdExplicit && !found) {
           const { sessions } = await runPromise(
             manager.list({ threadId: ThreadId.make(request.threadId) }),
@@ -4409,7 +4547,8 @@ const make = Effect.gen(function* () {
               return opened;
             },
           ));
-        if (existing?.dialog)
+        const showOnly = existing && request.tabIdExplicit && url === undefined;
+        if (existing?.dialog && !showOnly)
           throw new BrowserControlInterrupted({
             message:
               "A browser dialog is pending. Read preview_status and use preview_dialog first.",
@@ -4421,7 +4560,7 @@ const make = Effect.gen(function* () {
           async () => {
             started = true;
             // A new tab's first page may already be asking for sign-in; report it.
-            if (tab.dialog && (existing || tab.dialog.type !== "auth"))
+            if (tab.dialog && !showOnly && (existing || tab.dialog.type !== "auth"))
               throw new BrowserControlInterrupted({
                 message:
                   "A browser dialog is pending. Read preview_status and use preview_dialog first.",
@@ -4595,9 +4734,13 @@ const make = Effect.gen(function* () {
     )
       throw new PreviewWatchError({ reason: "unknown" });
     const tab = await requireTab(request);
+    const checkOwner = () => {
+      if (tab.threadId !== request.threadId) throw takeoverError(tab.tabId);
+    };
     // Closing must unblock an action waiting on a dialog, without queueing behind it.
     if (request.operation === "close") {
       await authorize();
+      checkOwner();
       if (tab.control.agentId === null)
         throw new BrowserControlInterrupted({
           message: "This tab has no agent owner. Ask the user to close it in the browser panel.",
@@ -4624,6 +4767,7 @@ const make = Effect.gen(function* () {
           message:
             "The site's answer is still being checked for an anti-bot check. Try again shortly.",
         });
+      checkOwner();
       const [held] = siteHolds.heldBy(tab.tabId);
       if (held) throw siteHoldError(held[1]);
       stopTabWatches(tab, "closed");
@@ -4635,6 +4779,7 @@ const make = Effect.gen(function* () {
     // with the same owner check, so the operation can finish and control can drain.
     if (request.operation === "dialog") {
       await authorize();
+      checkOwner();
       if (tab.control.controller !== null)
         throw new BrowserControlInterrupted({
           message: "A human controls this tab.",
@@ -5202,6 +5347,7 @@ const make = Effect.gen(function* () {
       // A closed session is a closed page; a detached desktop page is not.
       if (event.type === "closed" && !tab && pendingTabs.has(key)) closedPendingTabs.add(key);
       if (event.type === "closed") {
+        transfers.delete(event.tabId);
         tabAuthorizations.delete(key);
         filledValues.delete(key);
       }
@@ -5786,6 +5932,7 @@ const make = Effect.gen(function* () {
     };
     yield* Effect.acquireRelease(
       Effect.sync(() => {
+        if (tab.threadId !== input.threadId) return viewer.push({ _tag: "gone" });
         tab.viewers.add(viewer);
         tab.viewerAttached?.resolve();
         tab.viewerAttached = null;
@@ -5954,7 +6101,7 @@ const make = Effect.gen(function* () {
     );
     const prepareInput = Effect.fnUntraced(function* (raw: unknown) {
       const message = normalizeViewerInput(raw);
-      if (!viewer.canOperate || !message) return Effect.void;
+      if (tab.threadId !== input.threadId || !viewer.canOperate || !message) return Effect.void;
       const lane =
         message.type === "dialog"
           ? "dialog"

@@ -2,7 +2,14 @@
 
 Open **Browser** from the thread's panel menu, or click a running dev server in
 the thread's **Servers** list, then choose **Default**, a named profile, or
-**Incognito**. Each tab belongs to the thread where it was opened.
+**Incognito**. Each tab starts in the thread that opened it.
+
+If another agent has already signed in or filled out a form, ask the agent
+in your current thread to take over that tab and show it here. Both threads
+must be on the same environment. The page keeps its profile and current
+state. The previous agent can take the tab back only by explicitly opening
+it again. Choose **Take control** to drive the page yourself. Agents must
+wait until you choose **Release control**.
 
 Press `mod+f` inside a desktop browser tab to find on the page, or use the tab's
 **⋮** menu if the page intercepts `mod+f`. On macOS you can also set the desktop
@@ -216,7 +223,7 @@ retry the same cursor after a failed transaction. A reply's cursor names its las
 returned event, and an empty active reply keeps your supplied cursor.
 
 A page watch survives turn completion and thread settlement. Explicit close,
-navigation (including route changes), human takeover, thread archive/deletion,
+navigation (including route changes), takeover by a person or another agent, thread archive/deletion,
 and revoked authority end it. Stop an exact watch with
 `preview_watch_stop`. The event queue lives in the server process: restart,
 unknown watches, invalid cursors, terminal state and overflow produce explicit

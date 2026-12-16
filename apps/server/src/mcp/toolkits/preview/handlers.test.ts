@@ -420,6 +420,7 @@ it.effect.each([
         Manager.PreviewManager,
         Effect.succeed(
           Manager.PreviewManager.of({
+            transfer: () => Effect.die("unused"),
             open: () => Effect.die("unused"),
             reportStatus: () => Effect.die("unused"),
             markHeadless: () => Effect.die("unused"),

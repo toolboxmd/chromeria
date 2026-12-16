@@ -226,6 +226,11 @@ export const PreviewAutomationStatus = Schema.Struct({
       }),
     ),
   ),
+  otherThreadTabs: Schema.optional(
+    Schema.Array(
+      Schema.Struct({ threadId: ThreadId, threadTitle: Schema.String, tabId: PreviewTabId }),
+    ),
+  ),
   /** Server hosts: all thread tabs are readable. Actions need no human control, and an agent-owned tab must be ownedByCaller. */
   tabs: Schema.optional(
     Schema.Array(
@@ -993,17 +998,20 @@ export class PreviewAutomationTimeoutError extends Schema.TaggedError<PreviewAut
   }
 }
 
-export const PreviewAutomationControlReason = Schema.Literals([
-  "agentMismatch",
-  "unclaimedTab",
-  "humanControl",
-  "tabRequired",
-  "closed",
-  "interrupted",
-  "dialogPending",
-  "tabLimit",
-  "antiBotChallenge",
-  "antiBotBlocked",
+export const PreviewAutomationControlReason = Schema.Union([
+  Schema.Struct({ takenOverBy: Schema.String }),
+  Schema.Literals([
+    "agentMismatch",
+    "unclaimedTab",
+    "humanControl",
+    "tabRequired",
+    "closed",
+    "interrupted",
+    "dialogPending",
+    "tabLimit",
+    "antiBotChallenge",
+    "antiBotBlocked",
+  ]),
 ]);
 export type PreviewAutomationControlReason = typeof PreviewAutomationControlReason.Type;
 
@@ -1016,6 +1024,8 @@ export class PreviewAutomationControlInterruptedError extends Schema.TaggedError
   },
 ) {
   override get message(): string {
+    if (typeof this.reason === "object")
+      return "This tab was taken over by thread " + this.reason.takenOverBy + ".";
     if (this.reason === "agentMismatch")
       return "This browser tab belongs to another agent session. Open your own tab.";
     if (this.reason === "unclaimedTab")

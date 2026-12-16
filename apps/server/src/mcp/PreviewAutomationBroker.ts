@@ -203,9 +203,12 @@ const hostAssignmentKey = (scope: McpInvocationContext.McpThreadInvocationScope)
   peerOwnerKey(scope) ??
   `${scope.environmentId}\u0000${scope.thread.providerSessionId}\u0000${scope.thread.threadId}`;
 
+export const localTabOwnerKey = (environmentId: string, threadId: string) =>
+  environmentId + "\u0000" + threadId;
+
 /** A thread holds one MCP credential at a time and gets a new one per session, so tabs belong to the thread. */
 const tabOwnerKey = (scope: McpInvocationContext.McpThreadInvocationScope): string =>
-  peerOwnerKey(scope) ?? `${scope.environmentId}\u0000${scope.thread.threadId}`;
+  peerOwnerKey(scope) ?? localTabOwnerKey(scope.environmentId, scope.thread.threadId);
 
 const isPreviewTabId = Schema.is(PreviewTabId);
 const decodeControlReason = Schema.decodeUnknownOption(PreviewAutomationControlReason);

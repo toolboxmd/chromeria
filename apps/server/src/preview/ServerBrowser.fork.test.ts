@@ -310,7 +310,9 @@ function makeContext(onClose?: (context: BrowserContext) => void, initialUrl = "
     newPage: async () => page as unknown as Page,
     newCDPSession: async (target: unknown) => {
       const session = makeSession(
-        target === page ? undefined : (target as ReturnType<typeof makeFrame>),
+        target === page || (typeof target === "object" && target !== null && "mainFrame" in target)
+          ? undefined
+          : (target as ReturnType<typeof makeFrame>),
         cssViewport,
         (fire) => {
           page.pagehideBinding = fire;
@@ -3517,6 +3519,7 @@ const openPopup = (opener: ReturnType<typeof makeContext>["page"], openerTabId: 
     const manager = yield* Manager.PreviewManager;
     const events = yield* manager.subscribeEvents;
     const popup = makeContext();
+    popup.page.context = opener.context;
     opener.emit("popup", popup.page);
     let event = yield* PubSub.take(events);
     while (event.type !== "opened" || event.tabId === openerTabId)
@@ -3609,6 +3612,90 @@ it.effect("a tab whose renderer crashes stays open instead of vanishing", () =>
       yield* viewer.input({ type: "takeControl" });
       yield* viewer.input({ type: "reload" });
       expect(contexts[1]!.page.goto).toHaveBeenCalledWith(url, expect.anything());
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect("only an explicit local open transfers an agent tab and human control wins", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { browser, broker, tabId } = yield* ready;
+      const manager = yield* Manager.PreviewManager;
+      const sibling = asAgent("sibling");
+      const unrelated = asAgent("unrelated");
+      const remote = { ...unrelated, environmentId: EnvironmentId.make("other-environment") };
+      const discover = (caller: typeof scope) =>
+        broker.invoke<PreviewAutomationStatus>({ scope: caller, operation: "status", input: {} });
+      const take = (caller: typeof scope, open = false) =>
+        broker.invoke<PreviewAutomationStatus>({
+          scope: caller,
+          operation: "open",
+          tabId,
+          input: { open },
+        });
+      const act = (caller: typeof scope) =>
+        broker
+          .invoke<void>({ scope: caller, tabId, operation: "click", input: { locator: "#go" } })
+          .pipe(Effect.flip);
+      for (const caller of [sibling, unrelated]) {
+        expect((yield* discover(caller)).otherThreadTabs).toEqual([
+          { threadId: testThread.threadId, threadTitle: "Checkout [URL]", tabId },
+        ]);
+        expect(yield* act(caller)).toMatchObject({ _tag: "PreviewAutomationTabNotFoundError" });
+      }
+      const linked = asAgent("linked");
+      expect((yield* discover(linked)).otherThreadTabs).toBeUndefined();
+      expect(yield* take(linked).pipe(Effect.flip)).toMatchObject({
+        _tag: "PreviewAutomationTabNotFoundError",
+      });
+      expect(yield* take(remote).pipe(Effect.flip)).toMatchObject({
+        _tag: "PreviewAutomationNoAvailableHostError",
+      });
+      expect(yield* discover(remote).pipe(Effect.flip)).toMatchObject({
+        _tag: "PreviewAutomationNoAvailableHostError",
+      });
+      const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
+      yield* viewer.input({ type: "takeControl" });
+      expect(yield* take(sibling).pipe(Effect.flip)).toMatchObject({ reason: "humanControl" });
+      yield* viewer.input({ type: "releaseControl" });
+      expect((yield* take(sibling)).tabId).toBe(tabId);
+      expect((yield* act(scope)).message).toContain("taken over by thread Sibling");
+      expect((yield* take(unrelated)).tabId).toBe(tabId);
+      expect((yield* act(sibling)).message).toContain("taken over by thread Other work");
+      expect((yield* act(scope)).message).toContain("taken over by thread Other work");
+      contexts[0]!.sessions[0]!.emit("Fetch.authRequired", basicChallenge);
+      const pending = yield* discover(unrelated);
+      expect(pending.dialog?.type).toBe("auth");
+      const shown = yield* take(scope, true);
+      expect(shown.dialog).toEqual(pending.dialog);
+      expect(shown.tabId).toBe(tabId);
+      expect(contexts).toHaveLength(1);
+      expect((yield* manager.list({ threadId: unrelated.thread.threadId })).sessions).toEqual([]);
+      expect((yield* manager.list({ threadId: testThread.threadId })).sessions).toMatchObject([
+        { tabId, reveal: true, revealRequest: { force: true } },
+      ]);
+      yield* broker.invoke({ scope, tabId, operation: "close", input: {} });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect("a transferred popup outlives its isolated opener and releases the context last", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      const context = contexts[0]!;
+      const popup = yield* openPopup(context.page, tabId);
+      const parent = asAgent("parent");
+      yield* broker.invoke({
+        scope: parent,
+        tabId: popup.tabId,
+        operation: "open",
+        input: { open: false },
+      });
+      yield* broker.invoke({ scope, tabId, operation: "close", input: {} });
+      expect(context.close).not.toHaveBeenCalled();
+      yield* broker.invoke({ scope: parent, tabId: popup.tabId, operation: "close", input: {} });
+      yield* Effect.promise(() => context.closing.promise);
     }),
   ).pipe(Effect.provide(layer)),
 );
