@@ -5079,3 +5079,25 @@ sources and reasons.
   "keywords": ["captcha", "preview_solve_captcha", "generateCaptchaAnswer", "1340"]
 }
 ```
+
+## opencode-variant-defaults
+
+```json
+{
+  "id": "opencode-variant-defaults",
+  "purpose": "Show and send an inferred OpenCode reasoning level, including for saved Default choices.",
+  "issues": ["https://github.com/toolboxmd/chromeria/issues/1378"],
+  "prs": ["https://github.com/toolboxmd/chromeria/compare/main...opencode-high-default"],
+  "newFiles": [],
+  "upstreamFiles": [
+    "packages/client-runtime/src/handoff.test.ts",
+    "packages/client-runtime/src/handoff.ts",
+    "packages/provider-opencode/src/server/status.test.ts",
+    "packages/provider-opencode/src/server/status.ts",
+    "packages/shared/src/model.test.ts",
+    "packages/shared/src/model.ts"
+  ],
+  "sharedFiles": [],
+  "keywords": ["inferDefaultVariant", "omlx", "1378"]
+}
+```

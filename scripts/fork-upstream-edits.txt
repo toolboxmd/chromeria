@@ -1144,3 +1144,11 @@ packages/provider-fx/src/server/driver.ts
 packages/provider-kiro/src/server/driver.ts
 packages/provider-muse/src/server/textGeneration.ts
 packages/provider-opencode/src/server/textGeneration.ts
+
+# OpenCode reasoning defaults (#1378)
+packages/client-runtime/src/handoff.test.ts
+packages/client-runtime/src/handoff.ts
+packages/provider-opencode/src/server/status.test.ts
+packages/provider-opencode/src/server/status.ts
+packages/shared/src/model.test.ts
+packages/shared/src/model.ts

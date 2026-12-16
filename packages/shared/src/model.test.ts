@@ -7,6 +7,7 @@ import {
   createModelCapabilities,
   createModelSelection,
   getProviderOptionDescriptors,
+  getProviderOptionCurrentLabel,
   readCustomModelEntries,
   modelSelectionsEqual,
   pickModelSelection,
@@ -48,6 +49,35 @@ describe("descriptor helpers", () => {
         { id: "fastMode", value: true },
       ]),
     ).toEqual([{ id: "fastMode", value: true }]);
+  });
+
+  it("displays and sends the inferred variant for new and saved default selections", () => {
+    const caps = createModelCapabilities({
+      optionDescriptors: [
+        {
+          id: "variant",
+          label: "Reasoning",
+          type: "select",
+          currentValue: "high",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High", isDefault: true },
+          ],
+        },
+      ],
+    });
+    for (const options of [[{ id: "variant", value: "t3:default" }], []]) {
+      const descriptors = getProviderOptionDescriptors({ caps, selections: options });
+      const selection = createModelSelection(
+        ProviderInstanceId.make("opencode"),
+        "omlx/qwen4",
+        options,
+      );
+      expect(getProviderOptionCurrentLabel(descriptors[0], selection)).toBe("High");
+      expect(buildExplicitProviderOptionSelectionsFromDescriptors(descriptors, options)).toEqual([
+        { id: "variant", value: "high" },
+      ]);
+    }
   });
 
   it("dispatches an old Ultracode effort as Extra High with the Ultracode toggle", () => {

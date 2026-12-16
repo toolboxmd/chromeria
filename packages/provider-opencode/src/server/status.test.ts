@@ -560,6 +560,49 @@ it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
     }),
   );
 
+  it.effect("infers local reasoning levels and keeps Default for unranked variants", () =>
+    Effect.gen(function* () {
+      runtimeMock.state.versionStdout = "opencode v2.0.18\n";
+      const snapshot = yield* checkProvider(
+        makeOpenCodeSettings(),
+        process.cwd(),
+        undefined,
+        undefined,
+        Effect.succeed([
+          {
+            providerID: "omlx",
+            id: "qwen4",
+            name: "Qwen4",
+            variants: [{ id: "low" }, { id: "high" }, { id: "xhigh" }],
+          },
+          {
+            providerID: "omlx",
+            id: "gemma",
+            name: "Gemma",
+            variants: [{ id: "thinking" }, { id: "no-thinking" }],
+          },
+        ]),
+      );
+      const variant = (slug: string) =>
+        snapshot.models.find((model) => model.slug === slug)?.capabilities?.optionDescriptors?.[0];
+      const qwen = variant("omlx/qwen4");
+      NodeAssert.ok(qwen?.type === "select");
+      NodeAssert.equal(qwen.currentValue, "high");
+      NodeAssert.deepEqual(
+        qwen.options.filter((option) => option.isDefault).map((option) => option.id),
+        ["high"],
+      );
+      NodeAssert.deepEqual(
+        qwen.options.map((option) => option.id),
+        ["low", "high", "xhigh"],
+      );
+      const gemma = variant("omlx/gemma");
+      NodeAssert.ok(gemma?.type === "select");
+      NodeAssert.equal(gemma.currentValue, DEFAULT_VARIANT_CHOICE_ID);
+      NodeAssert.equal(gemma.options[0]?.id, DEFAULT_VARIANT_CHOICE_ID);
+    }),
+  );
+
   it.effect("lists a local OpenCode 2 binary's models in Full access only, never via 1.x", () =>
     Effect.gen(function* () {
       runtimeMock.state.versionStdout = "opencode v2.0.18\n";
@@ -607,7 +650,7 @@ it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
         ?.capabilities?.optionDescriptors?.[0];
       NodeAssert.deepEqual(
         variant?.type === "select" ? variant.options.map((option) => option.id) : [],
-        [DEFAULT_VARIANT_CHOICE_ID, "low", "medium", "high", "xhigh"],
+        ["low", "medium", "high", "xhigh"],
       );
       NodeAssert.equal(
         variant?.type === "select"
@@ -620,7 +663,7 @@ it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
       )?.capabilities?.optionDescriptors?.[0];
       const goVariantIds =
         goVariant?.type === "select" ? goVariant.options.map((option) => option.id) : [];
-      NodeAssert.deepEqual(goVariantIds, [DEFAULT_VARIANT_CHOICE_ID, "low", "high", "max"]);
+      NodeAssert.deepEqual(goVariantIds, ["low", "high", "max"]);
       NodeAssert.equal(
         goVariant?.type === "select"
           ? goVariant.options.find((option) => option.isDefault)?.id
