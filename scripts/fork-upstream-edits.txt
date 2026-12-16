@@ -283,7 +283,9 @@ packages/client-runtime/src/state/server.test.ts
 packages/client-runtime/src/state/server.ts
 packages/contracts/src/scheduledTask.ts
 
-# Spectrum settings and authenticated Stop command boundary (#176, #515).
+# Spectrum settings, Stop command and reply attachments (#176, #515, #1374).
+apps/server/src/attachmentStore.ts
+apps/server/src/attachmentStore.test.ts
 packages/shared/src/projectSettings.test.ts
 vite.config.ts
 apps/mobile/src/features/threads/ThreadRouteScreen.tsx

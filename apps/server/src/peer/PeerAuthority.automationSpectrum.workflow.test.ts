@@ -1,3 +1,4 @@
+import * as Config from "../config.ts";
 import { layerFixtureHostServices } from "./PeerAuthority.workflow.fixture.ts";
 import * as PeerLinkEvents from "./PeerLinkEvents.ts";
 import * as PubSub from "effect/PubSub";
@@ -284,6 +285,7 @@ it.live.each(["council", "free"] as const)(
         expect(reopened.generation).toBe(before.generation + 1);
         yield* a.stopConnections;
         const makeRounds = SpectrumRounds.layer.pipe(
+          Layer.provide(Config.layer(b.config)),
           Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.runtime)),
           Layer.provide(Layer.succeedContext(b.database)),
@@ -446,6 +448,7 @@ it.live.each(["council", "free"] as const)(
           ),
           Layer.provide(Receipts.layer),
           Layer.provide(ThreadCommandExecutor.layer),
+          Layer.provide(Config.layer(b.config)),
           Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.runtime)),
           Layer.provide(Layer.succeedContext(b.database)),
@@ -612,6 +615,7 @@ it.live.each(
           ),
           Layer.provide(Receipts.layer),
           Layer.provide(ThreadCommandExecutor.layer),
+          Layer.provide(Config.layer(b.config)),
           Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.runtime)),
           Layer.provide(Layer.succeedContext(b.database)),
@@ -812,6 +816,7 @@ it.live.each(["council", "free"] as const)(
           ),
           Layer.provide(Receipts.layer),
           Layer.provide(ThreadCommandExecutor.layer),
+          Layer.provide(Config.layer(b.config)),
           Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.runtime)),
           Layer.provide(Layer.succeedContext(b.database)),
@@ -1037,6 +1042,7 @@ it.live.each(["council", "free"] as const)(
           ),
           Layer.provide(Receipts.layer),
           Layer.provide(ThreadCommandExecutor.layer),
+          Layer.provide(Config.layer(b.config)),
           Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, b.authority)),
           Layer.provide(Layer.succeedContext(b.runtime)),
           Layer.provide(Layer.succeedContext(b.database)),

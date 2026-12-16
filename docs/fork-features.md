@@ -26,14 +26,16 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "https://github.com/toolboxmd/chromeria/issues/396",
     "https://github.com/toolboxmd/chromeria/issues/401",
     "https://github.com/toolboxmd/chromeria/issues/404",
-    "https://github.com/toolboxmd/chromeria/issues/515"
+    "https://github.com/toolboxmd/chromeria/issues/515",
+    "https://github.com/toolboxmd/chromeria/issues/1374"
   ],
   "prs": [
     "https://github.com/toolboxmd/chromeria/compare/fork/v2...feat/176-spectrum-v2",
     "https://github.com/toolboxmd/chromeria/pull/494",
     "https://github.com/toolboxmd/chromeria/pull/508",
     "https://github.com/toolboxmd/chromeria/pull/514",
-    "https://github.com/toolboxmd/chromeria/compare/main...fix/515-spectrum-acceptance"
+    "https://github.com/toolboxmd/chromeria/compare/main...fix/515-spectrum-acceptance",
+    "https://github.com/toolboxmd/chromeria/compare/main...fix-1374-spectrum-spill"
   ],
   "newFiles": [
     "apps/mobile/src/features/settings/spectrumReportAction.tsx",
@@ -117,6 +119,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/web/src/routes/_chat.settings.spectrum.tsx"
   ],
   "upstreamFiles": [
+    "apps/server/src/attachmentStore.ts",
+    "apps/server/src/attachmentStore.test.ts",
     "apps/mobile/src/features/threads/ThreadRouteScreen.tsx",
     "apps/mobile/src/state/use-thread-selection.ts",
     "packages/client-runtime/src/state/threadCommands.ts",
