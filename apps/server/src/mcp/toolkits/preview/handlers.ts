@@ -9,6 +9,8 @@ import { assertSameLink, callerLinkOrigin } from "../../linkOrigin.ts";
 import * as Option from "effect/Option";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Clock from "effect/Clock";
+import * as Path from "effect/Path";
 import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import {
@@ -33,18 +35,29 @@ import {
   type PreviewAutomationSnapshot,
   type PreviewAutomationSnapshotMetadata,
   type PreviewAutomationStatus,
+  type PreviewAutomationSolveCaptchaInput,
+  type PreviewAutomationAction,
   type PreviewTabId,
 } from "@t3tools/contracts";
+import {
+  type CaptchaAnswerGenerationResult,
+  type CaptchaWidgetKind,
+} from "@t3tools/provider-core/server/textGeneration";
 
 import {
   parseAttachmentUuid,
   parseAttachmentFileExtension,
   PENDING_ATTACHMENT_THREAD_SEGMENT,
+  createPendingAttachmentId,
   toSafeThreadAttachmentSegment,
 } from "../../../attachmentStore.ts";
 import { resolveAttachmentRelativePath } from "../../../attachmentPaths.ts";
 import * as ServerConfig from "../../../config.ts";
 import { recordCredentialFill } from "../../../preview/CredentialAudit.ts";
+import * as Manager from "../../../preview/Manager.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
+import * as TextGeneration from "../../../textGeneration/TextGeneration.ts";
+import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSettings";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as AttachmentStaging from "../../../assets/AttachmentStaging.ts";
@@ -202,6 +215,195 @@ const invokeTargeted = <A extends object>(
     })),
   );
 };
+
+// One bounded solve per call: two passes, one action each, inside a wall budget; a failed
+// solve reveals the tab for the person instead of stalling the caller.
+const SOLVE_CAPTCHA_MAX_PASSES = 2;
+const SOLVE_CAPTCHA_WALL_MS = 60_000;
+
+const captchaPlan = (
+  answer: CaptchaAnswerGenerationResult,
+): {
+  readonly operation: PreviewAutomationAction;
+  readonly input: Record<string, unknown>;
+} | null => {
+  switch (answer.kind) {
+    case "type":
+      return answer.text === undefined
+        ? null
+        : { operation: "type", input: { text: answer.text, locator: answer.locator, clear: true } };
+    case "click":
+      if (answer.locator !== undefined)
+        return { operation: "click", input: { locator: answer.locator } };
+      return answer.x !== undefined && answer.y !== undefined
+        ? { operation: "click", input: { x: answer.x, y: answer.y } }
+        : null;
+    case "drag":
+      return answer.source !== undefined && answer.target !== undefined
+        ? { operation: "drag", input: { source: answer.source, target: answer.target } }
+        : null;
+    case "press":
+      return answer.key === undefined ? null : { operation: "press", input: { key: answer.key } };
+    case "select":
+      return answer.locator !== undefined && answer.values !== undefined && answer.values.length > 0
+        ? { operation: "select", input: { locator: answer.locator, values: answer.values } }
+        : null;
+    default:
+      return null;
+  }
+};
+
+const solveCaptchaOutcome = (
+  solved: boolean,
+  revealed: boolean,
+  kind: CaptchaWidgetKind | undefined,
+  detail: string | undefined,
+) => ({
+  solved,
+  revealed,
+  ...(kind === undefined ? {} : { kind }),
+  ...(detail === undefined ? {} : { detail }),
+});
+
+const treeOf = (snapshot: PreviewAutomationSnapshot): string | undefined =>
+  typeof snapshot.accessibilityTree === "string"
+    ? snapshot.accessibilityTree
+    : snapshot.accessibilityTree === undefined || snapshot.accessibilityTree === null
+      ? undefined
+      : JSON.stringify(snapshot.accessibilityTree);
+
+export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
+  input: PreviewAutomationSolveCaptchaInput,
+) {
+  const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
+  const textGenerationOption = yield* Effect.serviceOption(TextGeneration.TextGeneration);
+  const managerOption = yield* Effect.serviceOption(Manager.PreviewManager);
+  const serverSettingsOption = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const serverConfig = yield* ServerConfig.ServerConfig;
+  const settings =
+    serverSettingsOption._tag === "Some"
+      ? yield* serverSettingsOption.value.getSettings.pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("Could not read fallback model settings for the captcha solver.", {
+              cause,
+            }),
+          ),
+          Effect.mapError(
+            () =>
+              new OrchestratorMcpFailure({
+                code: "capability_denied",
+                message: "Could not read fallback model settings.",
+              }),
+          ),
+        )
+      : null;
+  const preferred = settings?.defaultModelSelection ?? null;
+  // The eyes gate lives in TextGeneration.make, which knows every instance's driver;
+  // a blind preferred model falls back there instead of here guessing from settings.
+  const selection =
+    settings === null
+      ? null
+      : (preferred ?? fallbackTextGenerationModelSelection(settings.providerInstances, () => true));
+  const status = yield* invokeTargeted<PreviewAutomationStatus>("status", { tabId: input.tabId });
+  const tabId = input.tabId ?? status.tabId ?? undefined;
+  const target = { tabId };
+  const reveal = () =>
+    tabId === undefined || managerOption._tag === "None"
+      ? Effect.succeed(false)
+      : managerOption.value
+          .requestReveal({ threadId: scope.thread.threadId, tabId, force: true })
+          .pipe(
+            Effect.as(true),
+            Effect.orElseSucceed(() => false),
+          );
+  if (textGenerationOption._tag === "None" || selection === null)
+    return solveCaptchaOutcome(
+      false,
+      yield* reveal(),
+      undefined,
+      "No text-generation provider can read the page.",
+    );
+  const textGeneration = textGenerationOption.value;
+  const wallMs = input.timeoutMs ?? SOLVE_CAPTCHA_WALL_MS;
+  const startedAt = yield* Clock.currentTimeMillis;
+  const askSolver = Effect.fn("PreviewToolkit.solveCaptcha.askSolver")(function* (
+    image: { readonly mimeType: string; readonly data: string },
+    accessibilityTree: string | undefined,
+  ) {
+    const bytes = Buffer.from(image.data, "base64");
+    const attachmentId = createPendingAttachmentId(".png");
+    const file = path.join(serverConfig.attachmentsDir, `${attachmentId}.png`);
+    yield* fileSystem.writeFile(file, bytes).pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("Could not stage the captcha capture.", { cause }),
+      ),
+      Effect.mapError(
+        () =>
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Could not stage the captcha capture.",
+          }),
+      ),
+    );
+    const remainingSeconds = Math.max(
+      1,
+      Math.floor((wallMs - ((yield* Clock.currentTimeMillis) - startedAt)) / 1000),
+    );
+    const answer = yield* textGeneration
+      .generateCaptchaAnswer({
+        cwd: process.cwd(),
+        modelSelection: selection,
+        projectId: null,
+        attachments: [
+          {
+            type: "image",
+            id: attachmentId,
+            name: "captcha.png",
+            mimeType: image.mimeType,
+            sizeBytes: bytes.length,
+          },
+        ],
+        responseTimeout: `${remainingSeconds} seconds` as `${number} seconds`,
+        accessibilityTree,
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    yield* fileSystem.remove(file, { force: true }).pipe(Effect.orElseSucceed(() => undefined));
+    return answer;
+  });
+  for (let pass = 0; pass < SOLVE_CAPTCHA_MAX_PASSES; pass++) {
+    if ((yield* Clock.currentTimeMillis) - startedAt > wallMs) break;
+    const beforeResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
+      ...target,
+      pixelsRequired: true,
+    }).pipe(Effect.option);
+    if (beforeResult._tag === "None") break;
+    const before = beforeResult.value;
+    const beforeImage = "data" in before.screenshot ? before.screenshot : undefined;
+    if (beforeImage === undefined) break;
+    const answer = yield* askSolver(beforeImage, treeOf(before));
+    if (answer === null || answer.present !== true) break;
+    const plan = captchaPlan(answer);
+    if (plan === null) break;
+    const acted = yield* invokeTargeted<object>(plan.operation, { ...target, ...plan.input }).pipe(
+      Effect.option,
+    );
+    if (acted._tag === "None") continue;
+    const afterResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
+      ...target,
+      pixelsRequired: true,
+    }).pipe(Effect.option);
+    if (afterResult._tag === "None") continue;
+    const afterImage =
+      "data" in afterResult.value.screenshot ? afterResult.value.screenshot : undefined;
+    if (afterImage === undefined) continue;
+    const recheck = yield* askSolver(afterImage, treeOf(afterResult.value));
+    if (recheck !== null && recheck.present === false)
+      return solveCaptchaOutcome(true, false, answer.kind, undefined);
+  }
+  return solveCaptchaOutcome(false, yield* reveal(), undefined, "The widget survived two passes.");
+});
 
 const decodeActInput = Record.map(PreviewAutomationActInputs, (schema) =>
   Schema.decodeUnknownEffect(schema),
@@ -559,6 +761,11 @@ const handlers = {
           ),
         );
       }),
+    "external-unknown",
+  ),
+  preview_solve_captcha: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => solveCaptcha(input),
     "external-unknown",
   ),
   // The path names a file on this machine, so a call forwarded from a linked environment is refused.

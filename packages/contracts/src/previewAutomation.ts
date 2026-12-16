@@ -692,6 +692,31 @@ export const PreviewAutomationActionEvent = Schema.Struct({
 });
 export type PreviewAutomationActionEvent = typeof PreviewAutomationActionEvent.Type;
 
+export const PreviewAutomationSolveCaptchaInput = Schema.Struct({
+  ...PreviewAutomationTabTargetFields,
+  timeoutMs: OptionalTimeoutMs.annotate({
+    description: "Wall budget for the whole solve; this tool defaults it to 60000.",
+  }),
+});
+export type PreviewAutomationSolveCaptchaInput = typeof PreviewAutomationSolveCaptchaInput.Type;
+
+export const PreviewAutomationSolveCaptchaResult = Schema.Struct({
+  solved: Schema.Boolean.annotate({
+    description:
+      "The captcha widget is gone, confirmed by a second solver read of the page after the action.",
+  }),
+  revealed: Schema.Boolean.annotate({
+    description: "True when the tab was revealed for the person because the solve failed.",
+  }),
+  kind: Schema.optional(
+    Schema.Literals(["type", "click", "drag", "press", "select"]).annotate({
+      description: "The action the solver completed.",
+    }),
+  ),
+  detail: Schema.optional(Schema.String.annotate({ description: "Why the solve failed." })),
+});
+export type PreviewAutomationSolveCaptchaResult = typeof PreviewAutomationSolveCaptchaResult.Type;
+
 export const PreviewAutomationSnapshot = Schema.Struct({
   url: Schema.String,
   title: Schema.String,
