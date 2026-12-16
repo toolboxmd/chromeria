@@ -745,391 +745,405 @@ it.effect("record reads restrict provider histories to delivery identities", () 
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("idle compaction filters keep the latest run, live work and the newest usage", () =>
-  Effect.gen(function* () {
-    const store = yield* ProjectionStore.ProjectionStoreV2;
-    // Its rolled-back run 1 still has a running item, which background work must ignore.
-    const threadId = yield* addRolledBackRecoveryCandidate("idle-compaction");
-    const now = yield* DateTime.now;
-    const minutes = (count: number) => DateTime.add(now, { minutes: count });
-    const selected = ProviderThreadId.make("provider-thread:idle-selected");
-    const nodeId = NodeId.make("node:idle-compaction");
-    for (const [ordinal, status] of [
-      [2, "completed"],
-      [3, "completed"],
-      [4, "failed"],
-      // A removed or steered queued message.
-      [5, "cancelled"],
-    ] as const) {
-      const runId = RunId.make(`run:idle-compaction:${ordinal}`);
-      yield* store.apply({
-        id: EventId.make(`event:idle-compaction:run-${ordinal}`),
-        type: "run.created",
-        threadId,
-        runId,
-        nodeId,
-        driver,
-        providerInstanceId,
-        occurredAt: now,
-        payload: {
-          id: runId,
+// Fork: the memory projection store runs the same reads.
+it.effect.each([layerTest, ProjectionStore.layerMemory])(
+  "idle compaction filters keep the latest run, live work and the newest usage",
+  (layer) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      // Its rolled-back run 1 still has a running item, which background work must ignore.
+      const threadId = yield* addRolledBackRecoveryCandidate("idle-compaction");
+      const now = yield* DateTime.now;
+      const minutes = (count: number) => DateTime.add(now, { minutes: count });
+      const selected = ProviderThreadId.make("provider-thread:idle-selected");
+      const nodeId = NodeId.make("node:idle-compaction");
+      for (const [ordinal, status] of [
+        [2, "completed"],
+        [3, "completed"],
+        [4, "failed"],
+        // A removed or steered queued message.
+        [5, "cancelled"],
+      ] as const) {
+        const runId = RunId.make(`run:idle-compaction:${ordinal}`);
+        yield* store.apply({
+          id: EventId.make(`event:idle-compaction:run-${ordinal}`),
+          type: "run.created",
           threadId,
-          ordinal,
+          runId,
+          nodeId,
+          driver,
           providerInstanceId,
-          modelSelection,
-          providerThreadId: selected,
-          userMessageId: MessageId.make(`message:idle-compaction:${ordinal}`),
-          rootNodeId: nodeId,
-          activeAttemptId: null,
-          status,
-          requestedAt: now,
-          startedAt: status === "cancelled" ? null : now,
-          completedAt: now,
-          checkpointId: null,
-          contextHandoffId: null,
-        },
-      });
-    }
-    for (const [id, providerThreadId, ordinal, usageAt] of [
-      ["turn:idle-old", selected, 1, minutes(1)],
-      ["turn:idle-newest", selected, 2, minutes(3)],
-      ["turn:idle-later-ordinal", selected, 3, minutes(2)],
-      ["turn:idle-no-usage", selected, 4, null],
-      [
-        "turn:idle-other-thread",
-        ProviderThreadId.make("provider-thread:idle-other"),
-        1,
-        minutes(9),
-      ],
-    ] as const) {
-      yield* store.apply({
-        id: EventId.make(`event:${id}`),
-        type: "provider-turn.updated",
-        threadId,
-        nodeId,
-        driver,
-        occurredAt: now,
-        payload: {
-          id: ProviderTurnId.make(id),
-          providerThreadId,
-          nodeId,
-          runAttemptId: null,
-          nativeTurnRef: null,
-          ordinal,
-          status: "completed",
-          startedAt: now,
-          completedAt: now,
-          ...(usageAt === null
-            ? {}
-            : { tokenUsage: { usedTokens: 150_000, updatedAt: DateTime.formatIso(usageAt) } }),
-        },
-      });
-    }
-    for (const status of ["pending", "resolved"] as const) {
-      yield* store.apply({
-        id: EventId.make(`event:idle-compaction:request-${status}`),
-        type: "runtime-request.updated",
-        threadId,
-        nodeId,
-        occurredAt: now,
-        payload: {
-          id: RuntimeRequestId.make(`request:idle-compaction:${status}`),
-          nodeId,
-          providerTurnId: null,
-          nativeRequestRef: null,
-          kind: "user_input",
-          status,
-          responseCapability: { type: "message" },
-          createdAt: now,
-          resolvedAt: status === "pending" ? null : now,
-        },
-      });
-    }
-    for (const status of ["pending", "consumed"] as const) {
-      yield* store.apply({
-        id: EventId.make(`event:idle-compaction:transfer-${status}`),
-        type: "context-transfer.created",
-        threadId,
-        occurredAt: now,
-        payload: {
-          id: ContextTransferId.make(`transfer:idle-compaction:${status}`),
-          type: "merge_back",
-          sourceThreadId: ThreadId.make("thread:idle-compaction:side"),
-          targetThreadId: threadId,
-          sourcePoint: { threadId: ThreadId.make("thread:idle-compaction:side") },
-          basePoint: null,
-          sourceProviderInstanceId: providerInstanceId,
-          targetProviderInstanceId: providerInstanceId,
-          targetRunId: null,
-          status,
-          resolution: null,
-          createdBy: "user",
-          error: null,
-          createdAt: now,
-          updatedAt: now,
-          consumedAt: status === "pending" ? null : now,
-        },
-      });
-    }
-
-    const records = yield* store.getThreadRecords(
-      threadId,
-      ["runs", "providerTurns", "runtimeRequests", "contextTransfers"],
-      {
-        runStatuses: ["preparing", "starting", "running", "rolled_back"],
-        includeLatestRun: true,
-        providerTurnThreadIds: [selected],
-        latestProviderTurnUsageOnly: true,
-        runtimeRequestStatuses: ["pending"],
-        contextTransferStatuses: ["pending"],
-      },
-    );
-    // The failed latest run stays, so a completed earlier run is not mistaken for the latest,
-    // and a cancelled queued run never counts as the latest.
-    assert.deepEqual(
-      records.runs.map((run) => run.id),
-      ["run:idle-compaction:rolled-back", "run:idle-compaction:4"],
-    );
-    const { statements, tracer } = traceSqlStatements();
-    const statusOnly = yield* store
-      .getThreadRecords(threadId, ["runs"], {
-        runStatuses: ["preparing", "starting", "running", "rolled_back"],
-      })
-      .pipe(Effect.withTracer(tracer));
-    assert.deepEqual(
-      statusOnly.runs.map((run) => run.id),
-      ["run:idle-compaction:rolled-back"],
-    );
-    const runQuery = statements.find((statement) =>
-      statement.includes("FROM orchestration_v2_projection_runs"),
-    );
-    assert.isDefined(runQuery);
-    const sql = yield* SqlClient.SqlClient;
-    // Read only the matching runs, not every run in ordinal order.
-    const runPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-      `EXPLAIN QUERY PLAN ${runQuery}`,
-    ))
-      .map((row) => row.detail)
-      .join("\n");
-    assert.notInclude(runPlan, "orchestration_v2_projection_runs_thread_ordinal_idx");
-    assert.match(runPlan, /SEARCH orchestration_v2_projection_runs USING INDEX \w*status\w*/);
-    // The newest runs by ordinal, whatever their status, or the run that ended last, plus older runs
-    // the statuses match.
-    for (const [filter, expected] of [
-      [{ latestRunLimit: 2 }, [4, 5]],
-      [{ latestRunLimit: 2, runStatuses: ["rolled_back"] as const }, [1, 4, 5]],
-      [{ includeLatestExecutedRun: true, runStatuses: ["rolled_back"] as const }, [1, 4]],
-      [{ includeLatestRun: true, runStatuses: ["rolled_back"] as const }, [1, 4]],
-      [{ includeLatestRun: true, runStatuses: [] as const }, [4]],
-    ] as const) {
-      const traced = traceSqlStatements();
-      const recent = yield* store
-        .getThreadRecords(threadId, ["runs"], filter)
-        .pipe(Effect.withTracer(traced.tracer));
-      assert.deepEqual(
-        recent.runs.map((run) => run.ordinal),
-        [...expected],
-      );
-      const recentQuery = traced.statements.find((statement) =>
-        statement.includes("FROM orchestration_v2_projection_runs"),
-      );
-      assert.isDefined(recentQuery);
-      // Fetches the chosen runs by key instead of walking every run of the thread.
-      assert.match(
-        (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${recentQuery}`))
-          .map((row) => row.detail)
-          .join("\n"),
-        /^SEARCH orchestration_v2_projection_runs USING INDEX \w+ \(run_id=\?\)/,
-      );
-    }
-    // An id filter reads by primary key, not every row of the thread.
-    const byId = traceSqlStatements();
-    const found = yield* store
-      .getThreadRecords(
-        threadId,
-        ["runs", "nodes", "subagents", "messages", "attempts", "providerTurns", "checkpoints"],
-        {
-          runIds: [RunId.make("run:idle-compaction:4")],
-          nodeIds: [nodeId],
-          subagentIds: [nodeId],
-          messageIds: [MessageId.make("message:idle-compaction:4")],
-          attemptIds: [RunAttemptId.make("attempt:idle-compaction")],
-          providerTurnIds: [ProviderTurnId.make("turn:idle-old")],
-          checkpointIds: [CheckpointId.make("checkpoint:idle-compaction")],
-        },
-      )
-      .pipe(Effect.withTracer(byId.tracer));
-    assert.deepEqual(
-      found.runs.map((run) => run.id),
-      ["run:idle-compaction:4"],
-    );
-    assert.deepEqual(
-      found.providerTurns.map((turn) => turn.id),
-      ["turn:idle-old"],
-    );
-    // A task's turn item and a child thread's tasks are found through their own indexes.
-    yield* store
-      .getThreadRecords(threadId, ["subagents", "turnItems"], {
-        subagentChildThreadIds: [threadId],
-        turnItemNodeIds: [nodeId],
-      })
-      .pipe(Effect.withTracer(byId.tracer));
-    yield* store
-      .getThreadRecords(threadId, ["subagents"], {
-        subagentRunIds: [found.runs[0]!.id],
-        subagentStatuses: ["idle", "pending", "running", "waiting"],
-      })
-      .pipe(Effect.withTracer(byId.tracer));
-    for (const [table, index] of [
-      ...[
-        "runs",
-        "nodes",
-        "subagents",
-        "messages",
-        "run_attempts",
-        "provider_turns",
-        "checkpoints",
-      ].map((name) => [name, `sqlite_autoindex_orchestration_v2_projection_${name}_1`] as const),
-      ["subagents", "orchestration_v2_projection_subagents_child_thread_idx"],
-      ["subagents", "orchestration_v2_projection_subagents_settled_idx (thread_id=? AND status=?)"],
-      ["turn_items", "orchestration_v2_projection_turn_items_node_ordinal_idx"],
-    ] as const) {
-      const plans = yield* Effect.forEach(
-        byId.statements.filter((statement) =>
-          statement.includes(`FROM orchestration_v2_projection_${table}`),
-        ),
-        (query) => sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`),
-      );
-      assert.isTrue(
-        plans.some((plan) => plan.some((row) => row.detail.includes(`USING INDEX ${index}`))),
-        `${table} is not read through ${index}`,
-      );
-    }
-    // The filters every command reads with seek the rows they keep, not every row of the thread.
-    const command = traceSqlStatements();
-    yield* store
-      .getThreadRecords(threadId, ["nodes", "subagents", "turnItems", "contextTransfers"], {
-        turnItemTypes: ["user_message", "error"],
-        omitSettledLeafNodes: true,
-        omitSettledSubagents: true,
-        contextTransferStatuses: ["pending"],
-      })
-      .pipe(Effect.withTracer(command.tracer));
-    for (const [table, seeks] of [
-      ["turn_items", ["turn_items_thread_type_idx (thread_id=? AND type=?)"]],
-      ["nodes", ["nodes_settled_leaf_idx (thread_id=? AND <expr>=?)"]],
-      ["subagents", ["USING COVERING INDEX orchestration_v2_projection_subagents_settled_idx"]],
-      [
-        "context_transfers",
+          occurredAt: now,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: selected,
+            userMessageId: MessageId.make(`message:idle-compaction:${ordinal}`),
+            rootNodeId: nodeId,
+            activeAttemptId: null,
+            status,
+            requestedAt: now,
+            startedAt: status === "cancelled" ? null : now,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+      }
+      for (const [id, providerThreadId, ordinal, usageAt] of [
+        ["turn:idle-old", selected, 1, minutes(1)],
+        ["turn:idle-newest", selected, 2, minutes(3)],
+        ["turn:idle-later-ordinal", selected, 3, minutes(2)],
+        ["turn:idle-no-usage", selected, 4, null],
         [
-          "source_thread_status_idx (source_thread_id=? AND status=?)",
-          "target_thread_idx (target_thread_id=? AND status=?)",
+          "turn:idle-other-thread",
+          ProviderThreadId.make("provider-thread:idle-other"),
+          1,
+          minutes(9),
         ],
-      ],
-    ] as const) {
-      const query = command.statements.find((statement) =>
-        statement.includes(`FROM orchestration_v2_projection_${table}`),
-      );
-      assert.isDefined(query);
-      const plan = (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`))
-        .map((row) => row.detail)
-        .join("\n");
-      for (const seek of seeks) assert.include(plan, seek);
-    }
-    // Live items found by status alone: sorted by ordinal, SQLite would fetch every row of the thread.
-    const live = traceSqlStatements();
-    const liveItems = yield* store
-      .getThreadRecords(threadId, ["turnItems"], {
-        turnItemStatuses: ["pending", "running", "waiting"],
-      })
-      .pipe(Effect.withTracer(live.tracer));
-    assert.deepEqual(
-      liveItems.turnItems.map((item) => item.id),
-      ["item:idle-compaction:rolled-back"],
-    );
-    const liveQuery = live.statements.find((statement) =>
-      statement.includes("FROM orchestration_v2_projection_turn_items"),
-    );
-    assert.isDefined(liveQuery);
-    assert.include(
-      (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${liveQuery}`))
-        .map((row) => row.detail)
-        .join("\n"),
-      "USING COVERING INDEX orchestration_v2_projection_turn_items_thread_type_idx",
-    );
-    // Turn starts and checkpoints read one run's items; sorted, SQLite would walk the thread too.
-    const rolledBackRun = RunId.make("run:idle-compaction:rolled-back");
-    const rolledBackItem = TurnItemId.make("item:idle-compaction:rolled-back");
-    const runlessItem = TurnItemId.make("item:idle-compaction:runless");
-    yield* store.apply({
-      id: EventId.make("event:idle-compaction:runless-item"),
-      type: "turn-item.updated",
-      threadId,
-      driver,
-      occurredAt: now,
-      payload: {
-        id: runlessItem,
+      ] as const) {
+        yield* store.apply({
+          id: EventId.make(`event:${id}`),
+          type: "provider-turn.updated",
+          threadId,
+          nodeId,
+          driver,
+          occurredAt: now,
+          payload: {
+            id: ProviderTurnId.make(id),
+            providerThreadId,
+            nodeId,
+            runAttemptId: null,
+            nativeTurnRef: null,
+            ordinal,
+            status: "completed",
+            startedAt: now,
+            completedAt: now,
+            ...(usageAt === null
+              ? {}
+              : { tokenUsage: { usedTokens: 150_000, updatedAt: DateTime.formatIso(usageAt) } }),
+          },
+        });
+      }
+      for (const status of ["pending", "resolved"] as const) {
+        yield* store.apply({
+          id: EventId.make(`event:idle-compaction:request-${status}`),
+          type: "runtime-request.updated",
+          threadId,
+          nodeId,
+          occurredAt: now,
+          payload: {
+            id: RuntimeRequestId.make(`request:idle-compaction:${status}`),
+            nodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "user_input",
+            status,
+            responseCapability: { type: "message" },
+            createdAt: now,
+            resolvedAt: status === "pending" ? null : now,
+          },
+        });
+      }
+      for (const status of ["pending", "consumed"] as const) {
+        yield* store.apply({
+          id: EventId.make(`event:idle-compaction:transfer-${status}`),
+          type: "context-transfer.created",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: ContextTransferId.make(`transfer:idle-compaction:${status}`),
+            type: "merge_back",
+            sourceThreadId: ThreadId.make("thread:idle-compaction:side"),
+            targetThreadId: threadId,
+            sourcePoint: { threadId: ThreadId.make("thread:idle-compaction:side") },
+            basePoint: null,
+            sourceProviderInstanceId: providerInstanceId,
+            targetProviderInstanceId: providerInstanceId,
+            targetRunId: null,
+            status,
+            resolution: null,
+            createdBy: "user",
+            error: null,
+            createdAt: now,
+            updatedAt: now,
+            consumedAt: status === "pending" ? null : now,
+          },
+        });
+      }
+
+      const records = yield* store.getThreadRecords(
         threadId,
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 2,
-        status: "completed",
-        title: "run-less note",
-        startedAt: now,
-        completedAt: now,
-        updatedAt: now,
-        type: "command_execution",
-        input: "true",
-      },
-    });
-    for (const [runFilter, expectedIds] of [
-      [{ turnItemRunIds: [rolledBackRun] }, [rolledBackItem]],
-      [{ turnItemRunIds: [null] }, [runlessItem]],
-      [{ turnItemRunIds: [rolledBackRun, null] }, [rolledBackItem, runlessItem]],
-      [{ turnItemRunId: rolledBackRun }, [rolledBackItem]],
-    ] as const) {
-      const byRun = traceSqlStatements();
-      const runItems = yield* store
-        .getThreadRecords(threadId, ["turnItems"], runFilter)
-        .pipe(Effect.withTracer(byRun.tracer));
+        ["runs", "providerTurns", "runtimeRequests", "contextTransfers"],
+        {
+          runStatuses: ["preparing", "starting", "running", "rolled_back"],
+          includeLatestRun: true,
+          providerTurnThreadIds: [selected],
+          latestProviderTurnUsageOnly: true,
+          runtimeRequestStatuses: ["pending"],
+          contextTransferStatuses: ["pending"],
+        },
+      );
+      // The failed latest run stays, so a completed earlier run is not mistaken for the latest,
+      // and a cancelled queued run never counts as the latest.
       assert.deepEqual(
-        runItems.turnItems.map((item) => item.id),
-        [...expectedIds],
+        records.runs.map((run) => run.id),
+        ["run:idle-compaction:rolled-back", "run:idle-compaction:4"],
       );
-      const runQuery = byRun.statements.find((statement) =>
-        statement.includes("FROM orchestration_v2_projection_turn_items"),
-      );
-      assert.isDefined(runQuery);
-      assert.include(
-        (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${runQuery}`))
+      // Fork: query plans exist only in the SQLite store; the memory store runs the same reads.
+      const sqlClient = yield* Effect.serviceOption(SqlClient.SqlClient);
+      if (Option.isSome(sqlClient)) {
+        const { statements, tracer } = traceSqlStatements();
+        const statusOnly = yield* store
+          .getThreadRecords(threadId, ["runs"], {
+            runStatuses: ["preparing", "starting", "running", "rolled_back"],
+          })
+          .pipe(Effect.withTracer(tracer));
+        assert.deepEqual(
+          statusOnly.runs.map((run) => run.id),
+          ["run:idle-compaction:rolled-back"],
+        );
+        const runQuery = statements.find((statement) =>
+          statement.includes("FROM orchestration_v2_projection_runs"),
+        );
+        assert.isDefined(runQuery);
+        const sql = sqlClient.value;
+        // Read only the matching runs, not every run in ordinal order.
+        const runPlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${runQuery}`,
+        ))
           .map((row) => row.detail)
-          .join("\n"),
-        "USING COVERING INDEX orchestration_v2_projection_turn_items_thread_run_idx (thread_id=? AND run_id=?)",
+          .join("\n");
+        assert.notInclude(runPlan, "orchestration_v2_projection_runs_thread_ordinal_idx");
+        assert.match(runPlan, /SEARCH orchestration_v2_projection_runs USING INDEX \w*status\w*/);
+        // The newest runs by ordinal, whatever their status, or the run that ended last, plus older runs
+        // the statuses match.
+        for (const [filter, expected] of [
+          [{ latestRunLimit: 2 }, [4, 5]],
+          [{ latestRunLimit: 2, runStatuses: ["rolled_back"] as const }, [1, 4, 5]],
+          [{ includeLatestExecutedRun: true, runStatuses: ["rolled_back"] as const }, [1, 4]],
+          [{ includeLatestRun: true, runStatuses: ["rolled_back"] as const }, [1, 4]],
+          [{ includeLatestRun: true, runStatuses: [] as const }, [4]],
+        ] as const) {
+          const traced = traceSqlStatements();
+          const recent = yield* store
+            .getThreadRecords(threadId, ["runs"], filter)
+            .pipe(Effect.withTracer(traced.tracer));
+          assert.deepEqual(
+            recent.runs.map((run) => run.ordinal),
+            [...expected],
+          );
+          const recentQuery = traced.statements.find((statement) =>
+            statement.includes("FROM orchestration_v2_projection_runs"),
+          );
+          assert.isDefined(recentQuery);
+          // Fetches the chosen runs by key instead of walking every run of the thread.
+          assert.match(
+            (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${recentQuery}`))
+              .map((row) => row.detail)
+              .join("\n"),
+            /^SEARCH orchestration_v2_projection_runs USING INDEX \w+ \(run_id=\?\)/,
+          );
+        }
+        // An id filter reads by primary key, not every row of the thread.
+        const byId = traceSqlStatements();
+        const found = yield* store
+          .getThreadRecords(
+            threadId,
+            ["runs", "nodes", "subagents", "messages", "attempts", "providerTurns", "checkpoints"],
+            {
+              runIds: [RunId.make("run:idle-compaction:4")],
+              nodeIds: [nodeId],
+              subagentIds: [nodeId],
+              messageIds: [MessageId.make("message:idle-compaction:4")],
+              attemptIds: [RunAttemptId.make("attempt:idle-compaction")],
+              providerTurnIds: [ProviderTurnId.make("turn:idle-old")],
+              checkpointIds: [CheckpointId.make("checkpoint:idle-compaction")],
+            },
+          )
+          .pipe(Effect.withTracer(byId.tracer));
+        assert.deepEqual(
+          found.runs.map((run) => run.id),
+          ["run:idle-compaction:4"],
+        );
+        assert.deepEqual(
+          found.providerTurns.map((turn) => turn.id),
+          ["turn:idle-old"],
+        );
+        // A task's turn item and a child thread's tasks are found through their own indexes.
+        yield* store
+          .getThreadRecords(threadId, ["subagents", "turnItems"], {
+            subagentChildThreadIds: [threadId],
+            turnItemNodeIds: [nodeId],
+          })
+          .pipe(Effect.withTracer(byId.tracer));
+        yield* store
+          .getThreadRecords(threadId, ["subagents"], {
+            subagentRunIds: [found.runs[0]!.id],
+            subagentStatuses: ["idle", "pending", "running", "waiting"],
+          })
+          .pipe(Effect.withTracer(byId.tracer));
+        for (const [table, index] of [
+          ...[
+            "runs",
+            "nodes",
+            "subagents",
+            "messages",
+            "run_attempts",
+            "provider_turns",
+            "checkpoints",
+          ].map(
+            (name) => [name, `sqlite_autoindex_orchestration_v2_projection_${name}_1`] as const,
+          ),
+          ["subagents", "orchestration_v2_projection_subagents_child_thread_idx"],
+          [
+            "subagents",
+            "orchestration_v2_projection_subagents_settled_idx (thread_id=? AND status=?)",
+          ],
+          ["turn_items", "orchestration_v2_projection_turn_items_node_ordinal_idx"],
+        ] as const) {
+          const plans = yield* Effect.forEach(
+            byId.statements.filter((statement) =>
+              statement.includes(`FROM orchestration_v2_projection_${table}`),
+            ),
+            (query) => sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`),
+          );
+          assert.isTrue(
+            plans.some((plan) => plan.some((row) => row.detail.includes(`USING INDEX ${index}`))),
+            `${table} is not read through ${index}`,
+          );
+        }
+        // The filters every command reads with seek the rows they keep, not every row of the thread.
+        const command = traceSqlStatements();
+        yield* store
+          .getThreadRecords(threadId, ["nodes", "subagents", "turnItems", "contextTransfers"], {
+            turnItemTypes: ["user_message", "error"],
+            omitSettledLeafNodes: true,
+            omitSettledSubagents: true,
+            contextTransferStatuses: ["pending"],
+          })
+          .pipe(Effect.withTracer(command.tracer));
+        for (const [table, seeks] of [
+          ["turn_items", ["turn_items_thread_type_idx (thread_id=? AND type=?)"]],
+          ["nodes", ["nodes_settled_leaf_idx (thread_id=? AND <expr>=?)"]],
+          ["subagents", ["USING COVERING INDEX orchestration_v2_projection_subagents_settled_idx"]],
+          [
+            "context_transfers",
+            [
+              "source_thread_status_idx (source_thread_id=? AND status=?)",
+              "target_thread_idx (target_thread_id=? AND status=?)",
+            ],
+          ],
+        ] as const) {
+          const query = command.statements.find((statement) =>
+            statement.includes(`FROM orchestration_v2_projection_${table}`),
+          );
+          assert.isDefined(query);
+          const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+            `EXPLAIN QUERY PLAN ${query}`,
+          ))
+            .map((row) => row.detail)
+            .join("\n");
+          for (const seek of seeks) assert.include(plan, seek);
+        }
+        // Live items found by status alone: sorted by ordinal, SQLite would fetch every row of the thread.
+        const live = traceSqlStatements();
+        const liveItems = yield* store
+          .getThreadRecords(threadId, ["turnItems"], {
+            turnItemStatuses: ["pending", "running", "waiting"],
+          })
+          .pipe(Effect.withTracer(live.tracer));
+        assert.deepEqual(
+          liveItems.turnItems.map((item) => item.id),
+          ["item:idle-compaction:rolled-back"],
+        );
+        const liveQuery = live.statements.find((statement) =>
+          statement.includes("FROM orchestration_v2_projection_turn_items"),
+        );
+        assert.isDefined(liveQuery);
+        assert.include(
+          (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${liveQuery}`))
+            .map((row) => row.detail)
+            .join("\n"),
+          "USING COVERING INDEX orchestration_v2_projection_turn_items_thread_type_idx",
+        );
+        // Turn starts and checkpoints read one run's items; sorted, SQLite would walk the thread too.
+        const rolledBackRun = RunId.make("run:idle-compaction:rolled-back");
+        const rolledBackItem = TurnItemId.make("item:idle-compaction:rolled-back");
+        const runlessItem = TurnItemId.make("item:idle-compaction:runless");
+        yield* store.apply({
+          id: EventId.make("event:idle-compaction:runless-item"),
+          type: "turn-item.updated",
+          threadId,
+          driver,
+          occurredAt: now,
+          payload: {
+            id: runlessItem,
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "completed",
+            title: "run-less note",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "command_execution",
+            input: "true",
+          },
+        });
+        for (const [runFilter, expectedIds] of [
+          [{ turnItemRunIds: [rolledBackRun] }, [rolledBackItem]],
+          [{ turnItemRunIds: [null] }, [runlessItem]],
+          [{ turnItemRunIds: [rolledBackRun, null] }, [rolledBackItem, runlessItem]],
+          [{ turnItemRunId: rolledBackRun }, [rolledBackItem]],
+        ] as const) {
+          const byRun = traceSqlStatements();
+          const runItems = yield* store
+            .getThreadRecords(threadId, ["turnItems"], runFilter)
+            .pipe(Effect.withTracer(byRun.tracer));
+          assert.deepEqual(
+            runItems.turnItems.map((item) => item.id),
+            [...expectedIds],
+          );
+          const runQuery = byRun.statements.find((statement) =>
+            statement.includes("FROM orchestration_v2_projection_turn_items"),
+          );
+          assert.isDefined(runQuery);
+          assert.include(
+            (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${runQuery}`))
+              .map((row) => row.detail)
+              .join("\n"),
+            "USING COVERING INDEX orchestration_v2_projection_turn_items_thread_run_idx (thread_id=? AND run_id=?)",
+          );
+        }
+      }
+      assert.deepEqual(
+        records.providerTurns.map((turn) => turn.id),
+        ["turn:idle-newest"],
       );
-    }
-    assert.deepEqual(
-      records.providerTurns.map((turn) => turn.id),
-      ["turn:idle-newest"],
-    );
-    assert.deepEqual(
-      records.runtimeRequests.map((request) => request.id),
-      ["request:idle-compaction:pending"],
-    );
-    assert.deepEqual(
-      records.contextTransfers.map((transfer) => transfer.id),
-      ["transfer:idle-compaction:pending"],
-    );
-    const empty = yield* store.getThreadRecords(threadId, ["runs", "providerTurns"], {
-      runStatuses: [],
-      providerTurnThreadIds: [],
-      latestProviderTurnUsageOnly: true,
-    });
-    assert.deepEqual([empty.runs, empty.providerTurns], [[], []]);
-  }).pipe(Effect.provide(layerTest)),
+      assert.deepEqual(
+        records.runtimeRequests.map((request) => request.id),
+        ["request:idle-compaction:pending"],
+      );
+      assert.deepEqual(
+        records.contextTransfers.map((transfer) => transfer.id),
+        ["transfer:idle-compaction:pending"],
+      );
+      const empty = yield* store.getThreadRecords(threadId, ["runs", "providerTurns"], {
+        runStatuses: [],
+        providerTurnThreadIds: [],
+        latestProviderTurnUsageOnly: true,
+      });
+      assert.deepEqual([empty.runs, empty.providerTurns], [[], []]);
+    }).pipe(Effect.provide(layer)),
 );
 
 // One thread holds every way a run can still matter to a command. A run is requested at
@@ -1715,104 +1729,116 @@ it.effect("command reads narrow records and prompts without compaction", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("record reads filter notification sources without dropping matching message bodies", () =>
-  Effect.gen(function* () {
-    const store = yield* ProjectionStore.ProjectionStoreV2;
-    const threadId = yield* addRolledBackRecoveryCandidate("notification-filter");
-    const now = yield* DateTime.now;
-    for (const [id, role, kind] of [
-      ["ordinary", "user", null],
-      ["monitor", "user", "monitor"],
-      ["system", "user", "system"],
-      ["assistant-monitor", "assistant", "monitor"],
-      ["wake", "user", "wake"],
-    ] as const) {
-      yield* store.apply({
-        id: EventId.make(`notification-filter:${id}`),
-        type: "message.updated",
-        threadId,
-        occurredAt: now,
-        payload: {
-          id: MessageId.make(id),
+// Fork: the memory projection store runs the same reads.
+it.effect.each([layerTest, ProjectionStore.layerMemory])(
+  "record reads filter notification sources without dropping matching message bodies",
+  (layer) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* addRolledBackRecoveryCandidate("notification-filter");
+      const now = yield* DateTime.now;
+      for (const [id, role, kind] of [
+        ["ordinary", "user", null],
+        ["monitor", "user", "monitor"],
+        ["system", "user", "system"],
+        ["assistant-monitor", "assistant", "monitor"],
+        ["wake", "user", "wake"],
+      ] as const) {
+        yield* store.apply({
+          id: EventId.make(`notification-filter:${id}`),
+          type: "message.updated",
           threadId,
-          runId: null,
-          nodeId: null,
-          createdBy: "agent",
-          creationSource: "server",
-          role,
-          text: `Complete body for ${id}`,
-          attachments: [],
-          streaming: false,
-          createdAt: now,
-          updatedAt: now,
-          ...(kind === null
-            ? {}
-            : kind === "wake"
-              ? {
-                  delegatedCompletion: {
-                    parentRunId: RunId.make("run:wake-parent"),
-                    generation: 1,
-                    taskIds: [],
-                  },
-                }
-              : {
-                  notification: {
-                    source: { kind },
-                    outcome: "updated",
-                    summary: "Background notification",
-                  },
-                }),
-        },
-      });
-    }
-    const matching = yield* store.getThreadRecords(threadId, ["messages"], {
-      messageRoles: ["user"],
-      monitorNotificationsOnly: true,
-    });
-    assert.deepEqual(
-      matching.messages.map((message) => [message.id, message.text]),
-      [["monitor", "Complete body for monitor"]],
-    );
-    const delegatedTaskMessages = yield* store.getThreadRecords(threadId, ["messages"], {
-      messageRoles: ["user"],
-      delegatedTaskMessagesOnly: true,
-    });
-    assert.deepEqual(
-      delegatedTaskMessages.messages.map((message) => message.id),
-      ["monitor", "wake"],
-    );
-    const { statements, tracer } = traceSqlStatements();
-    const userMessages = yield* store
-      .getThreadRecords(threadId, ["messages"], { messageRoles: ["user"] })
-      .pipe(Effect.withTracer(tracer));
-    assert.lengthOf(userMessages.messages, 4);
-    const ordinalLookup = statements.find((statement) => statement.includes("MIN(ordinal)"));
-    // User-only reads must seek the message-ordinal index instead of scanning every turn item.
-    yield* assertReadsThroughMessageOrdinalIndex(ordinalLookup, ["thread_id=?", "<expr>=?"]);
-    // With every user item loaded, the items give the order and the lookup does not run.
-    const withItems = traceSqlStatements();
-    const ordered = yield* store
-      .getThreadRecords(threadId, ["messages", "turnItems"], {
+          occurredAt: now,
+          payload: {
+            id: MessageId.make(id),
+            threadId,
+            runId: null,
+            nodeId: null,
+            createdBy: "agent",
+            creationSource: "server",
+            role,
+            text: `Complete body for ${id}`,
+            attachments: [],
+            streaming: false,
+            createdAt: now,
+            updatedAt: now,
+            ...(kind === null
+              ? {}
+              : kind === "wake"
+                ? {
+                    delegatedCompletion: {
+                      parentRunId: RunId.make("run:wake-parent"),
+                      generation: 1,
+                      taskIds: [],
+                    },
+                  }
+                : {
+                    notification: {
+                      source: { kind },
+                      outcome: "updated",
+                      summary: "Background notification",
+                    },
+                  }),
+          },
+        });
+      }
+      const matching = yield* store.getThreadRecords(threadId, ["messages"], {
         messageRoles: ["user"],
-        turnItemTypes: ["user_message"],
-      })
-      .pipe(Effect.withTracer(withItems.tracer));
-    assert.deepEqual(ordered.messages, userMessages.messages);
-    assert.isFalse(withItems.statements.some((statement) => statement.includes("MIN(ordinal)")));
-    assert.lengthOf((yield* store.getThreadRecords(threadId, ["messages"])).messages, 5);
-    assert.lengthOf(
-      (yield* store.getThreadRecords(threadId, ["messages"], {
         monitorNotificationsOnly: true,
-      })).messages,
-      2,
-    );
-    assert.lengthOf(
-      (yield* store.getThreadRecords(threadId, ["messages"], {
-        monitorNotificationsOnly: false,
-      })).messages,
-      5,
-    );
-  }).pipe(Effect.provide(layerTest)),
+      });
+      assert.deepEqual(
+        matching.messages.map((message) => [message.id, message.text]),
+        [["monitor", "Complete body for monitor"]],
+      );
+      const delegatedTaskMessages = yield* store.getThreadRecords(threadId, ["messages"], {
+        messageRoles: ["user"],
+        delegatedTaskMessagesOnly: true,
+      });
+      assert.deepEqual(
+        delegatedTaskMessages.messages.map((message) => message.id),
+        ["monitor", "wake"],
+      );
+      // Fork: query plans exist only in the SQLite store; the memory store runs the same reads.
+      const sqlClient = yield* Effect.serviceOption(SqlClient.SqlClient);
+      if (Option.isSome(sqlClient)) {
+        const { statements, tracer } = traceSqlStatements();
+        const userMessages = yield* store
+          .getThreadRecords(threadId, ["messages"], { messageRoles: ["user"] })
+          .pipe(Effect.withTracer(tracer));
+        assert.lengthOf(userMessages.messages, 4);
+        const ordinalLookup = statements.find((statement) => statement.includes("MIN(ordinal)"));
+        // User-only reads must seek the message-ordinal index instead of scanning every turn item.
+        yield* assertReadsThroughMessageOrdinalIndex(ordinalLookup, [
+          "thread_id=?",
+          "<expr>=?",
+        ]).pipe(Effect.provideService(SqlClient.SqlClient, sqlClient.value));
+        // With every user item loaded, the items give the order and the lookup does not run.
+        const withItems = traceSqlStatements();
+        const ordered = yield* store
+          .getThreadRecords(threadId, ["messages", "turnItems"], {
+            messageRoles: ["user"],
+            turnItemTypes: ["user_message"],
+          })
+          .pipe(Effect.withTracer(withItems.tracer));
+        assert.deepEqual(ordered.messages, userMessages.messages);
+        assert.isFalse(
+          withItems.statements.some((statement) => statement.includes("MIN(ordinal)")),
+        );
+      }
+      assert.lengthOf((yield* store.getThreadRecords(threadId, ["messages"])).messages, 5);
+      assert.lengthOf(
+        (yield* store.getThreadRecords(threadId, ["messages"], {
+          monitorNotificationsOnly: true,
+        })).messages,
+        2,
+      );
+      assert.lengthOf(
+        (yield* store.getThreadRecords(threadId, ["messages"], {
+          monitorNotificationsOnly: false,
+        })).messages,
+        5,
+      );
+    }).pipe(Effect.provide(layer)),
 );
 
 it.effect("reads a delegated child's recent, unfinished and task runs without its history", () =>
@@ -2647,8 +2673,9 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
   // The owed-task hold starts from settled tasks, not from every turn item of the thread.
   const { statements, tracer } = traceSqlStatements();
   yield* store.getThreadShell(threadId).pipe(Effect.withTracer(tracer));
+  // Fork: other shell reads also select from `task`; the hold pins the settled index.
   const shellPendingQuery = statements.find((statement) =>
-    statement.includes("FROM orchestration_v2_projection_subagents task"),
+    statement.includes("INDEXED BY orchestration_v2_projection_subagents_settled_idx"),
   );
   assert.isDefined(shellPendingQuery);
   const plan = (yield* sql.unsafe<{ readonly detail: string }>(
@@ -8716,6 +8743,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           ('subagent:turn-start-commands:running', ${threadId}, NULL, 'node', 'codex',
            'provider_native', 'running', ${nowIso}, '{}')
       `;
+        // Fork: settled provider-native subagents are not routable.
+        for (const status of ["interrupted", "failed", "cancelled"]) {
+          yield* sql`
+          INSERT INTO orchestration_v2_projection_subagents (
+            subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, updated_at,
+            child_thread_id, provider_thread_id, payload_json
+          ) VALUES (
+            ${`subagent:turn-start-commands:${status}`}, ${threadId}, NULL, 'node', 'codex',
+            'provider_native', ${status}, ${nowIso}, ${`thread:turn-start-commands:${status}`},
+            ${`provider-thread:turn-start-commands:${status}`}, '{}'
+          )
+        `;
+        }
         yield* sql`
         INSERT INTO orchestration_v2_projection_context_transfers (
           context_transfer_id, source_thread_id, target_thread_id, type, status, updated_at,
@@ -10110,6 +10150,23 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           archivedAt === null,
         );
       }
+      // Fork: the same refusal on a keep-warm ping neither arms recovery nor becomes the reply.
+      const [runRow] = yield* sql<{ payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ${original.id}`;
+      yield* sql`UPDATE orchestration_v2_projection_runs
+        SET payload_json = json_set(payload_json, '$.userMessageId', 'keep-warm:limit-shell:0:1')
+        WHERE run_id = ${original.id}`;
+      assert.isUndefined(
+        (yield* store.getLimitRecoveryCandidates({ now, autoResume: true, snooze: false })).find(
+          (row) => row.id === threadId,
+        ),
+      );
+      assert.notEqual(
+        (yield* store.getShellSnapshot()).threads.find((row) => row.id === threadId)!.latestRunId,
+        original.id,
+      );
+      yield* sql`UPDATE orchestration_v2_projection_runs
+        SET payload_json = ${runRow!.payload_json} WHERE run_id = ${original.id}`;
       yield* sql`UPDATE orchestration_v2_projection_threads
         SET payload_json = json_set(payload_json, '$.settledOverride', 'settled')
         WHERE thread_id = ${threadId}`;
@@ -13250,6 +13307,158 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           },
         });
 
+        const remoteApprovalParentId = ThreadId.make(
+          "thread:awareness-catchup:remote-approval-parent",
+        );
+        const remoteStaleInputParentId = ThreadId.make(
+          "thread:awareness-catchup:remote-stale-input-parent",
+        );
+        const remoteSideChatId = ThreadId.make("thread:awareness-catchup:remote-side-chat");
+        const remoteLostParentId = ThreadId.make("thread:awareness-catchup:remote-lost-parent");
+        const addRemotePendingParent = (input: {
+          readonly threadId: ThreadId;
+          readonly taskId: string;
+          readonly availability: "current" | "stale" | "lost";
+          readonly kind: "command" | "user_input";
+          readonly requestId: string;
+          readonly sideChat?: true;
+        }) =>
+          Effect.gen(function* () {
+            yield* store.apply({
+              id: EventId.make(`event:awareness-catchup:thread:${input.threadId}`),
+              type: "thread.created",
+              threadId: input.threadId,
+              occurredAt: beforeCutoff,
+              payload: {
+                createdBy: "user",
+                creationSource: "web",
+                id: input.threadId,
+                projectId,
+                title: input.threadId,
+                providerInstanceId,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                activeProviderThreadId: null,
+                lineage:
+                  input.sideChat === true
+                    ? {
+                        parentThreadId: runningParentId,
+                        relationshipToParent: null,
+                        rootThreadId: runningParentId,
+                        sideChat: true,
+                      }
+                    : {
+                        parentThreadId: null,
+                        relationshipToParent: null,
+                        rootThreadId: input.threadId,
+                      },
+                forkedFrom: null,
+                createdAt: beforeCutoff,
+                updatedAt: beforeCutoff,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+            });
+            yield* createRun(input.threadId, "completed", beforeCutoff);
+            yield* store.apply({
+              id: EventId.make(`event:awareness-catchup:subagent:${input.taskId}`),
+              type: "subagent.updated",
+              threadId: input.threadId,
+              runId: RunId.make(`run:awareness-catchup:${input.threadId}`),
+              nodeId: NodeId.make(input.taskId),
+              driver,
+              providerInstanceId,
+              occurredAt: beforeCutoff,
+              payload: {
+                id: NodeId.make(input.taskId),
+                threadId: input.threadId,
+                runId: RunId.make(`run:awareness-catchup:${input.threadId}`),
+                parentNodeId: NodeId.make(`node:awareness-catchup:${input.taskId}`),
+                origin: "app_owned",
+                createdBy: "agent",
+                driver,
+                providerInstanceId,
+                providerThreadId: null,
+                childThreadId: null,
+                nativeTaskRef: null,
+                prompt: "Remote work",
+                title: "Remote child",
+                model: null,
+                completionWake: "always",
+                completionDelivery: { state: "delivered", observedByRunId: null },
+                status: "completed",
+                result: "Done",
+                startedAt: beforeCutoff,
+                completedAt: beforeCutoff,
+                updatedAt: beforeCutoff,
+                remoteChild: {
+                  environmentId: EnvironmentId.make("env:remote-catchup"),
+                  threadId: ThreadId.make(`remote:${input.taskId}`),
+                  label: "Remote host",
+                  availability: input.availability,
+                  snapshot: {
+                    sequence: 1,
+                    observedAt: DateTime.formatIso(beforeCutoff),
+                    title: "Remote child",
+                    workState: "result_available",
+                    pendingChildren: 0,
+                    queuedRuns: 0,
+                    recoveryWaiting: false,
+                    incomplete: false,
+                    executionSettled: false,
+                    pendingQuestions: input.kind === "user_input" ? 1 : 0,
+                    requestCount: 1,
+                    requests: [
+                      {
+                        environmentId: EnvironmentId.make("env:remote-catchup"),
+                        threadId: ThreadId.make(`remote:${input.taskId}`),
+                        requestId: RuntimeRequestId.make(input.requestId),
+                        revision: 1,
+                        kind: input.kind,
+                        responseType: "live",
+                      },
+                    ],
+                  },
+                },
+              },
+            });
+          });
+        yield* addRemotePendingParent({
+          threadId: remoteApprovalParentId,
+          taskId: "subagent:awareness-catchup:remote-current",
+          availability: "current",
+          kind: "command",
+          requestId: "req-current",
+        });
+        yield* addRemotePendingParent({
+          threadId: remoteStaleInputParentId,
+          taskId: "subagent:awareness-catchup:remote-stale",
+          availability: "stale",
+          kind: "user_input",
+          requestId: "req-stale",
+        });
+        yield* addRemotePendingParent({
+          threadId: remoteSideChatId,
+          taskId: "subagent:awareness-catchup:remote-side-chat",
+          availability: "current",
+          kind: "command",
+          requestId: "req-side-chat",
+          sideChat: true,
+        });
+        yield* addRemotePendingParent({
+          threadId: remoteLostParentId,
+          taskId: "subagent:awareness-catchup:remote-lost",
+          availability: "lost",
+          kind: "command",
+          requestId: "req-lost",
+        });
+
         const awarenessStatements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
         const filtered = yield* store
           .getAgentAwarenessSnapshot(undefined, {
@@ -13263,9 +13472,36 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           );
         const matched = filtered.threads.filter((thread) => thread.projectId === projectId);
         assert.deepEqual(
-          matched.map((thread) => thread.id),
-          [delegatedDeliveryParentId, recentCompletedId, runningParentId, liveChildId],
+          new Set(matched.map((thread) => thread.id)),
+          new Set([
+            delegatedDeliveryParentId,
+            recentCompletedId,
+            runningParentId,
+            liveChildId,
+            remoteApprovalParentId,
+            remoteStaleInputParentId,
+            remoteSideChatId,
+          ]),
         );
+        assert.equal(
+          matched.find((thread) => thread.id === remoteApprovalParentId)?.remotePendingRequest,
+          "approval",
+        );
+        assert.equal(
+          matched.find((thread) => thread.id === remoteApprovalParentId)?.remotePendingRequests?.[0]
+            ?.requestId,
+          "remote:env:remote-catchup:remote:subagent:awareness-catchup:remote-current:req-current",
+        );
+        assert.equal(
+          matched.find((thread) => thread.id === remoteStaleInputParentId)?.remotePendingRequest,
+          "user_input",
+        );
+        assert.equal(
+          matched.find((thread) => thread.id === remoteSideChatId)?.remotePendingRequest,
+          "approval",
+        );
+        const targetedLost = yield* store.getAgentAwarenessSnapshot(remoteLostParentId);
+        assert.equal(targetedLost.threads[0]?.remotePendingRequest, null);
         const delegatedParent = matched.find((thread) => thread.id === delegatedDeliveryParentId);
         assert.isNotEmpty(delegatedParent?.pendingBackgroundTasks ?? []);
 
@@ -13295,6 +13531,93 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             ),
           ),
           `Expected completedAfter seek keys in awareness catch-up query, got: ${plan.join(" | ")}`,
+        );
+        const [remoteCandidateQuery, remoteCandidateParams] = awarenessStatements.find(
+          ([statement]) =>
+            /SELECT\s+t\.thread_id\s+FROM orchestration_v2_projection_threads t\b/.test(
+              statement,
+            ) && statement.includes("orchestration_v2_projection_subagents task"),
+        )!;
+        assert.isFalse(
+          remoteCandidateQuery.includes("json_"),
+          `Expected remote candidate query to touch no JSON, got: ${remoteCandidateQuery}`,
+        );
+        const remotePlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${remoteCandidateQuery}`,
+          remoteCandidateParams,
+        )).map((row) => row.detail);
+        assert.isFalse(
+          remotePlan.some((detail) => detail === "SCAN task"),
+          `Expected correlated subagent index lookup without full SCAN task, got: ${remotePlan.join(" | ")}`,
+        );
+        assert.isTrue(
+          remotePlan.some((detail) =>
+            /^SEARCH task (?:EXISTS )?USING INDEX orchestration_v2_projection_subagents_\w+ \(thread_id=\?\)/.test(
+              detail,
+            ),
+          ),
+          `Expected subagents thread_id index seek in remote awareness catch-up query, got: ${remotePlan.join(" | ")}`,
+        );
+
+        const rootStatements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+        const rootChildren = yield* store
+          .getAgentAwarenessSnapshot(undefined, { rootThreadId: runningParentId })
+          .pipe(
+            Effect.provideService(Statement.CurrentTransformer, (statement) => {
+              rootStatements.push(statement.compile());
+              return Effect.succeed(statement);
+            }),
+          );
+        assert.deepEqual(
+          new Set(rootChildren.threads.map((thread) => thread.id)),
+          new Set([liveChildId, remoteSideChatId]),
+        );
+        const [rootCandidateQuery, rootCandidateParams] = rootStatements.find(
+          ([statement]) =>
+            /SELECT\s+t\.thread_id\s+FROM orchestration_v2_projection_threads t\b/.test(
+              statement,
+            ) && statement.includes("$.lineage.rootThreadId"),
+        )!;
+        assert.isFalse(
+          rootCandidateQuery.includes("json_each") ||
+            rootCandidateQuery.includes("pendingBackgroundTasks") ||
+            rootCandidateQuery.includes("pullRequests") ||
+            rootCandidateQuery.includes("remoteChild"),
+          `Expected per-parent candidate query to touch no row JSON, got: ${rootCandidateQuery}`,
+        );
+        const rootPlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${rootCandidateQuery}`,
+          rootCandidateParams,
+        )).map((row) => row.detail);
+        assert.isTrue(
+          rootPlan.some((detail) =>
+            detail.includes("USING INDEX orchestration_v2_projection_threads_root_thread_idx"),
+          ),
+          `Expected rootThreadId index seek in per-parent discovery query, got: ${rootPlan.join(" | ")}`,
+        );
+        assert.isFalse(
+          rootPlan.some((detail) => detail === "SCAN task"),
+          `Expected correlated subagent index lookup without full SCAN task in per-parent discovery query, got: ${rootPlan.join(" | ")}`,
+        );
+        assert.isTrue(
+          rootPlan.some((detail) =>
+            /^SEARCH task (?:EXISTS )?USING INDEX orchestration_v2_projection_subagents_\w+ \(thread_id=\?\)/.test(
+              detail,
+            ),
+          ),
+          `Expected subagents thread_id index seek in per-parent discovery query, got: ${rootPlan.join(" | ")}`,
+        );
+        assert.isTrue(
+          rootPlan.some((detail) =>
+            detail.includes("orchestration_v2_projection_turn_items_waiting_link_idx"),
+          ),
+          `Expected waiting_link partial index in per-parent discovery query, got: ${rootPlan.join(" | ")}`,
+        );
+        assert.isFalse(
+          rootPlan.some((detail) =>
+            detail.includes("orchestration_v2_projection_turn_items_thread_type_idx"),
+          ),
+          `Expected per-parent discovery query not to scan the full turn_items thread_type index, got: ${rootPlan.join(" | ")}`,
         );
       }),
   );
