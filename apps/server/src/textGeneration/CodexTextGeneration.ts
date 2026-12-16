@@ -74,6 +74,7 @@ const CODEX_THREAD_SOURCE = {
   generateThreadTitle: "thread_title",
   generateCommitMessage: "commit_message",
   generatePrContent: "pr_content",
+  generateCaptchaAnswer: "captcha_answer",
   generateBranchName: "branch_name",
   generateReviewGuide: "review_guide",
   generateTranscriptionPostProcessing: "transcription_post_processing",

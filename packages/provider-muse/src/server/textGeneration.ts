@@ -397,12 +397,20 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
     });
   const generateReviewGuide: ProviderTextGeneration["generateReviewGuide"] = () =>
     Effect.fail(investigationUnsupported("generateReviewGuide", "Muse Code"));
+  const generateCaptchaAnswer: ProviderTextGeneration["generateCaptchaAnswer"] = () =>
+    Effect.fail(
+      new TextGenerationError({
+        operation: "generateCaptchaAnswer",
+        detail: "Muse Code text generation does not read page images.",
+      }),
+    );
   return {
     generateCommitMessage,
     generatePrContent,
     generateBranchName,
     generateThreadTitle,
     generateReviewGuide,
+    generateCaptchaAnswer,
     generateTranscriptionPostProcessing,
   } satisfies ProviderTextGeneration;
 });
