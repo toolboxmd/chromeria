@@ -47,4 +47,19 @@ describe("generateCaptchaAnswer", () => {
       ).answer,
     ).toEqual({ present: true, kind: "click", locator: "aria-ref=e1" });
   });
+
+  it("decodes a grid answer's remaining tiles and Verify", async () => {
+    expect(
+      (
+        await captchaAnswerFrom(
+          '{"present":true,"kind":"click","text":null,"locator":"#tile-1","x":null,"y":null,"source":null,"target":null,"key":null,"values":null,"steps":[{"locator":"#tile-2","x":null,"y":null},{"locator":null,"x":12,"y":34},{"locator":null,"x":null,"y":null}]}',
+        )
+      ).answer,
+    ).toEqual({
+      present: true,
+      kind: "click",
+      locator: "#tile-1",
+      steps: [{ locator: "#tile-2" }, { x: 12, y: 34 }, {}],
+    });
+  });
 });

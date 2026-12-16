@@ -366,12 +366,38 @@ it.each([
   ["#recaptcha-anchor", "#recaptcha-anchor"],
   ['role=checkbox[name="I\'m not a robot"]', 'role=checkbox[name="I\'m not a robot"]'],
 ])("captchaPlan sends solver locator %s as %s", (locator, expected) => {
-  expect(captchaPlan({ present: true, kind: "click", locator })?.input).toEqual({
-    locator: expected,
-  });
+  const [click] = captchaPlan({ present: true, kind: "click", locator }) ?? [];
+  expect(click?.input).toEqual({ locator: expected });
+  const [drag] =
+    captchaPlan({ present: true, kind: "drag", source: locator, target: locator }) ?? [];
+  expect(drag?.input).toEqual({ source: expected, target: expected });
+});
+
+it("captchaPlan keeps a grid's first tile, its remaining tiles and Verify in order", () => {
   expect(
-    captchaPlan({ present: true, kind: "drag", source: locator, target: locator })?.input,
-  ).toEqual({ source: expected, target: expected });
+    captchaPlan({
+      present: true,
+      kind: "click",
+      locator: "t3-f310ecf3-lq-f13e7",
+      steps: [{ locator: "t3-f310ecf3-lq-f13e8" }, { x: 12, y: 34 }, { locator: "#verify" }],
+    }),
+  ).toEqual([
+    { operation: "click", input: { locator: "aria-ref=t3-f310ecf3-lq-f13e7" } },
+    { operation: "click", input: { locator: "aria-ref=t3-f310ecf3-lq-f13e8" } },
+    { operation: "click", input: { x: 12, y: 34 } },
+    { operation: "click", input: { locator: "#verify" } },
+  ]);
+});
+
+it("captchaPlan drops a step that names nothing to click", () => {
+  expect(
+    captchaPlan({ present: true, kind: "click", locator: "#tile", steps: [{}, { x: 5 }] }),
+  ).toEqual([{ operation: "click", input: { locator: "#tile" } }]);
+});
+
+it("captchaPlan caps a grid's steps at the largest challenge", () => {
+  const steps = Array.from({ length: 20 }, (_, i) => ({ locator: `#tile-${i}` }));
+  expect(captchaPlan({ present: true, kind: "click", locator: "#first", steps })?.length).toBe(17);
 });
 
 const solveCaptchaSnapshot = (visibleText: string) => ({
@@ -386,8 +412,21 @@ const solveCaptchaSnapshot = (visibleText: string) => ({
   screenshot: { mimeType: "image/png" as const, data: "AA==", width: 10, height: 10 },
 });
 
+// A grid answers its first tile, then the remaining tiles and its Verify in one answer.
+const GRID_ANSWERS: ReadonlyArray<CaptchaAnswerGenerationResult> = [
+  { present: true, kind: "click", locator: "#tile-1" },
+  {
+    present: true,
+    kind: "click",
+    locator: "#tile-2",
+    steps: [{ locator: "#tile-3" }, { locator: "#verify" }],
+  },
+];
+
 it.effect.each([
   ["solved", "checked out"],
+  ["grid", "captcha 4821"],
+  ["late-solve", "captcha 4821"],
   ["not-solved", "captcha 4821"],
   ["act-fails", "captcha 4821"],
 ] as const)(
@@ -426,9 +465,13 @@ it.effect.each([
                   text: "4821",
                   locator: "#captcha",
                 };
-                // Solved: the re-check sees the widget gone. Not solved: it stands.
+                // Solved: a later read sees the widget gone. Not solved: the widget stands and
+                // every read answers it. A late solve: the twelve passes all answer it and only
+                // the confirmation after them sees it gone.
                 if (scenario === "solved") return solverCalls === 1 ? plan : { present: false };
-                return solverCalls % 2 === 1 ? plan : { present: true };
+                if (scenario === "grid") return GRID_ANSWERS[solverCalls - 1] ?? { present: false };
+                if (scenario === "late-solve") return solverCalls <= 12 ? plan : { present: false };
+                return plan;
               }),
           }),
         ),
@@ -484,7 +527,7 @@ it.effect.each([
           yield* broker.connect({
             clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
             environmentId: recordingScope.environmentId,
-            supportedOperations: ["snapshot", "type", "status"],
+            supportedOperations: ["snapshot", "type", "click", "status"],
           }),
           (event) =>
             Effect.gen(function* () {
@@ -494,7 +537,7 @@ it.effect.each([
               }
               const request = event.request;
               if (request.operation === "snapshot") snapshots++;
-              if (request.operation === "type") acts++;
+              if (request.operation === "type" || request.operation === "click") acts++;
               if (request.operation === "type" && scenario === "act-fails") {
                 yield* broker.respond({
                   clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
@@ -540,15 +583,25 @@ it.effect.each([
           expect(reveals).toBe(0);
           expect(acts).toBe(1);
           expect(snapshots).toBe(2);
+        } else if (scenario === "grid") {
+          // One call clears a grid: the first tile, then the remaining tiles and Verify land
+          // together, and the next read sees the widget gone.
+          expect(result).toMatchObject({ solved: true, revealed: false });
+          expect(reveals).toBe(0);
+          expect(acts).toBe(4);
+          expect(snapshots).toBe(3);
+        } else if (scenario === "late-solve") {
+          // The confirmation after the last pass catches a solve the passes never saw.
+          expect(result).toMatchObject({ solved: true, revealed: false });
+          expect(reveals).toBe(0);
+          expect(acts).toBe(12);
+          expect(snapshots).toBe(13);
         } else if (scenario === "not-solved") {
-          expect(result).toMatchObject({
-            solved: false,
-            revealed: true,
-            detail: "The widget survived two passes.",
-          });
+          expect(result).toMatchObject({ solved: false, revealed: true });
+          expect(result.detail).toContain("The widget survived");
           expect(reveals).toBe(1);
-          expect(acts).toBe(2);
-          expect(snapshots).toBe(4);
+          expect(acts).toBe(12);
+          expect(snapshots).toBe(13);
         } else {
           // A failed action must say so, not report a widget that survived.
           expect(result).toMatchObject({ solved: false, revealed: true });

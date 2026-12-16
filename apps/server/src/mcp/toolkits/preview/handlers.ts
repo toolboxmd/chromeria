@@ -216,10 +216,13 @@ const invokeTargeted = <A extends object>(
   );
 };
 
-// One bounded solve per call: two passes, one action each, inside a wall budget; a failed
-// solve reveals the tab for the person instead of stalling the caller.
-const SOLVE_CAPTCHA_MAX_PASSES = 2;
+// One bounded solve per call: one action per pass inside a wall budget, so an image grid's
+// tile clicks and its Verify fit a single call; a failed solve reveals the tab for the person
+// instead of stalling the caller.
+const SOLVE_CAPTCHA_MAX_PASSES = 12;
 const SOLVE_CAPTCHA_WALL_MS = 60_000;
+// A 4x4 grid is the largest reCAPTCHA challenge; more steps per answer are a hostile page, not a widget.
+const SOLVE_CAPTCHA_MAX_STEPS = 16;
 
 // The tree prints refs as `[ref=t3-<namespace>-<seq>-<f1>e5]` and the click path resolves
 // only `aria-ref=<ref>`, so a ref copied bare or as `ref=` would otherwise run as CSS.
@@ -229,42 +232,61 @@ const snapshotRefLocator = (locator: string | undefined) => {
   return ref === undefined ? locator : `aria-ref=${ref}`;
 };
 
-export const captchaPlan = (
-  answer: CaptchaAnswerGenerationResult,
-): {
+interface CaptchaAction {
   readonly operation: PreviewAutomationAction;
   readonly input: Record<string, unknown>;
-} | null => {
+}
+
+const clickAction = (
+  locator: string | undefined,
+  x: number | undefined,
+  y: number | undefined,
+): CaptchaAction | null =>
+  locator !== undefined
+    ? { operation: "click", input: { locator } }
+    : x !== undefined && y !== undefined
+      ? { operation: "click", input: { x, y } }
+      : null;
+
+/** The answer's own action, then a grid's remaining tile clicks and its Verify, in order. */
+export const captchaPlan = (
+  answer: CaptchaAnswerGenerationResult,
+): ReadonlyArray<CaptchaAction> | null => {
   const locator = snapshotRefLocator(answer.locator);
-  switch (answer.kind) {
-    case "type":
-      return answer.text === undefined
-        ? null
-        : { operation: "type", input: { text: answer.text, locator, clear: true } };
-    case "click":
-      if (locator !== undefined) return { operation: "click", input: { locator } };
-      return answer.x !== undefined && answer.y !== undefined
-        ? { operation: "click", input: { x: answer.x, y: answer.y } }
-        : null;
-    case "drag":
-      return answer.source !== undefined && answer.target !== undefined
-        ? {
-            operation: "drag",
-            input: {
-              source: snapshotRefLocator(answer.source),
-              target: snapshotRefLocator(answer.target),
-            },
-          }
-        : null;
-    case "press":
-      return answer.key === undefined ? null : { operation: "press", input: { key: answer.key } };
-    case "select":
-      return locator !== undefined && answer.values !== undefined && answer.values.length > 0
-        ? { operation: "select", input: { locator, values: answer.values } }
-        : null;
-    default:
-      return null;
-  }
+  const own: CaptchaAction | null = (() => {
+    switch (answer.kind) {
+      case "type":
+        return answer.text === undefined
+          ? null
+          : { operation: "type", input: { text: answer.text, locator, clear: true } };
+      case "click":
+        return clickAction(locator, answer.x, answer.y);
+      case "drag":
+        return answer.source !== undefined && answer.target !== undefined
+          ? {
+              operation: "drag",
+              input: {
+                source: snapshotRefLocator(answer.source),
+                target: snapshotRefLocator(answer.target),
+              },
+            }
+          : null;
+      case "press":
+        return answer.key === undefined ? null : { operation: "press", input: { key: answer.key } };
+      case "select":
+        return locator !== undefined && answer.values !== undefined && answer.values.length > 0
+          ? { operation: "select", input: { locator, values: answer.values } }
+          : null;
+      default:
+        return null;
+    }
+  })();
+  const steps = (answer.steps ?? []).slice(0, SOLVE_CAPTCHA_MAX_STEPS).flatMap((step) => {
+    const action = clickAction(snapshotRefLocator(step.locator), step.x, step.y);
+    return action === null ? [] : [action];
+  });
+  if (own === null) return steps.length === 0 ? null : steps;
+  return [own, ...steps];
 };
 
 const solveCaptchaOutcome = (
@@ -386,50 +408,66 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     yield* fileSystem.remove(file, { force: true }).pipe(Effect.orElseSucceed(() => undefined));
     return answer;
   });
+  // One page read: the snapshot plus the solver's answer for it. Null when the host or the
+  // solver cannot answer.
+  const readPage = Effect.fn("PreviewToolkit.solveCaptcha.readPage")(function* () {
+    const snapshotResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
+      ...target,
+      pixelsRequired: true,
+    }).pipe(Effect.option);
+    if (snapshotResult._tag === "None") return null;
+    const snapshot = snapshotResult.value;
+    const image = "data" in snapshot.screenshot ? snapshot.screenshot : undefined;
+    if (image === undefined) return null;
+    const answerResult = yield* askSolver(image, treeOf(snapshot)).pipe(Effect.option);
+    return answerResult._tag === "Some" ? answerResult.value : null;
+  });
   let actionFailure: string | undefined;
+  let acted = false;
+  let solvedKind: CaptchaWidgetKind | undefined;
+  let passesRun = 0;
   for (let pass = 0; pass < SOLVE_CAPTCHA_MAX_PASSES; pass++) {
     if ((yield* Clock.currentTimeMillis) - startedAt > wallMs) break;
-    const beforeResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
-      ...target,
-      pixelsRequired: true,
-    }).pipe(Effect.option);
-    if (beforeResult._tag === "None") break;
-    const before = beforeResult.value;
-    const beforeImage = "data" in before.screenshot ? before.screenshot : undefined;
-    if (beforeImage === undefined) break;
-    const answerResult = yield* askSolver(beforeImage, treeOf(before)).pipe(Effect.option);
-    const answer = answerResult._tag === "Some" ? answerResult.value : null;
-    if (answer === null || answer.present !== true) break;
-    const plan = captchaPlan(answer);
-    if (plan === null) break;
-    const acted = yield* invokeTargeted<object>(plan.operation, { ...target, ...plan.input }).pipe(
-      Effect.result,
-    );
-    if (acted._tag === "Failure") {
-      actionFailure = `The solver's ${plan.operation} did not land: ${acted.failure.message}`;
-      continue;
+    passesRun++;
+    const answer = yield* readPage();
+    if (answer === null) break;
+    // Each pass re-reads the page, so the next read is also the confirmation: a widget gone
+    // after an action means that action landed the solve.
+    if (answer.present !== true) {
+      if (acted) return solveCaptchaOutcome(true, false, solvedKind, undefined);
+      break;
     }
-    actionFailure = undefined;
-    const afterResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
-      ...target,
-      pixelsRequired: true,
-    }).pipe(Effect.option);
-    if (afterResult._tag === "None") continue;
-    const afterImage =
-      "data" in afterResult.value.screenshot ? afterResult.value.screenshot : undefined;
-    if (afterImage === undefined) continue;
-    const recheckResult = yield* askSolver(afterImage, treeOf(afterResult.value)).pipe(
-      Effect.option,
-    );
-    const recheck = recheckResult._tag === "Some" ? recheckResult.value : null;
-    if (recheck !== null && recheck.present === false)
-      return solveCaptchaOutcome(true, false, answer.kind, undefined);
+    const plan = captchaPlan(answer);
+    // An answer that names no action is the model stalling on a widget that still stands, not a
+    // finished solve: read the page again instead of giving up.
+    if (plan === null) continue;
+    acted = true;
+    let failure: string | undefined;
+    for (const step of plan) {
+      const landed = yield* invokeTargeted<object>(step.operation, {
+        ...target,
+        ...step.input,
+      }).pipe(Effect.result);
+      if (landed._tag === "Failure") {
+        failure = `The solver's ${step.operation} did not land: ${landed.failure.message}`;
+        break;
+      }
+    }
+    actionFailure = failure;
+    if (failure === undefined) solvedKind = answer.kind;
+  }
+  // The last action can land after the final read, leaving a solved widget the loop never saw;
+  // confirm once more before reporting a failure.
+  if (acted) {
+    const final = yield* readPage();
+    if (final !== null && final.present === false)
+      return solveCaptchaOutcome(true, false, solvedKind, undefined);
   }
   return solveCaptchaOutcome(
     false,
     yield* reveal(),
     undefined,
-    actionFailure ?? "The widget survived two passes.",
+    actionFailure ?? `The widget survived ${passesRun} passes.`,
   );
 });
 

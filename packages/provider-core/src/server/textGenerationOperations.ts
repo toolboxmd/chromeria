@@ -27,6 +27,12 @@ export const TranscriptionPostProcessingOutput = Schema.Struct({ transcription: 
 const unusedAsNull = <S extends Schema.Top>(schema: S) =>
   Schema.NullOr(schema).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null)));
 
+export const CaptchaAnswerStepOutput = Schema.Struct({
+  locator: unusedAsNull(Schema.String),
+  x: unusedAsNull(Schema.Finite),
+  y: unusedAsNull(Schema.Finite),
+});
+
 export const CaptchaAnswerOutput = Schema.Struct({
   present: Schema.Boolean,
   kind: unusedAsNull(Schema.Literals(["type", "click", "drag", "press", "select"])),
@@ -38,10 +44,11 @@ export const CaptchaAnswerOutput = Schema.Struct({
   target: unusedAsNull(Schema.String),
   key: unusedAsNull(Schema.String),
   values: unusedAsNull(Schema.Array(Schema.String)),
+  steps: unusedAsNull(Schema.Array(CaptchaAnswerStepOutput)),
 });
 
 const CAPTCHA_ANSWER_PROMPT =
-  'Read the captcha widget in the attached page screenshot and answer with one JSON object: "present" true when a captcha widget is visible, "kind" one of type, click, drag, press or select for the single action that completes it, then the fields that action needs: text for type; locator written as aria-ref=<ref> exactly as the page tree shows it, or a selector, or x and y in page pixels for click; source and target locators for drag; key for press; values and locator for select. present false with no other fields when no captcha widget is visible. Use at most one action. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.';
+  'Read the captcha widget in the attached page screenshot and answer with one JSON object. 1. "present" is false, with no other fields, when the widget needs nothing more from you: its checkbox already shows [checked] in the page tree, or it is gone; a checked checkbox is done, so never click it again. 2. Otherwise "present" is true and "kind" is one of type, click, drag, press or select for the single next action toward completing it, with the fields that action needs: text for type; locator written as aria-ref=<ref> exactly as the page tree shows it, or a selector, or x and y in page pixels for click; source and target locators for drag; key for press; values and locator for select. 3. An image grid that asks for every matching tile is one answer: put its first matching tile in locator (or x and y), then the remaining matching tiles and the Verify button, in order, in steps; once a grid is open, the next action is one of its tiles or its Verify button, never the checkbox again. Every other widget takes one action. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.';
 
 const captchaAnswerPrompt = (accessibilityTree: string | undefined): string =>
   accessibilityTree === undefined
@@ -293,6 +300,11 @@ export function fromRunner(
         target: answer.target ?? undefined,
         key: answer.key ?? undefined,
         values: answer.values ?? undefined,
+        steps: answer.steps?.map((step) => ({
+          locator: step.locator ?? undefined,
+          x: step.x ?? undefined,
+          y: step.y ?? undefined,
+        })),
       })),
     );
   });

@@ -130,6 +130,13 @@ export const IMAGE_TEXT_GENERATION_DRIVERS: ReadonlySet<string> = new Set([
 
 export type CaptchaWidgetKind = "type" | "click" | "drag" | "press" | "select";
 
+/** One further click of a multi-click answer: an image grid's remaining tiles and its Verify. */
+export interface CaptchaAnswerStep {
+  readonly locator?: string | undefined;
+  readonly x?: number | undefined;
+  readonly y?: number | undefined;
+}
+
 export interface CaptchaAnswerGenerationInput {
   cwd: string;
   modelSelection: ModelSelection;
@@ -152,6 +159,8 @@ export interface CaptchaAnswerGenerationResult {
   target?: string | undefined;
   key?: string | undefined;
   values?: ReadonlyArray<string> | undefined;
+  /** The clicks that follow the first action, in order; a grid answers every tile and Verify at once. */
+  steps?: ReadonlyArray<CaptchaAnswerStep> | undefined;
 }
 
 export interface ProviderTextGeneration {
