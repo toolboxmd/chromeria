@@ -35,6 +35,9 @@ import { OrchestratorDispatchError } from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
+import * as ProjectStore from "./ProjectStore.ts";
+import * as ThreadLaunch from "./ThreadLaunchService.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
   makeMessage,
   makeRun,
@@ -53,6 +56,17 @@ const layerIntakeTest = ServerConfig.layerTest(process.cwd(), {
 }).pipe(
   Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
   Layer.provideMerge(ServerSettings.layerTest()),
+  // Fork: delegated requests naming a project launch through these; no case here takes that path.
+  Layer.merge(
+    Layer.mergeAll(
+      Layer.succeed(GitVcsDriver.GitVcsDriver, {} as GitVcsDriver.GitVcsDriver["Service"]),
+      Layer.succeed(ProjectStore.ProjectStoreV2, {} as ProjectStore.ProjectStoreV2["Service"]),
+      Layer.succeed(
+        ThreadLaunch.ThreadLaunchService,
+        {} as ThreadLaunch.ThreadLaunchService["Service"],
+      ),
+    ),
+  ),
 );
 
 function makeIntakeRuntime(captured: Array<OrchestrationV2ServerCommand>) {

@@ -35,6 +35,7 @@ import {
   type TaskFoldersTestState,
 } from "../workspace/TaskFolders.testkit.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapter.ts";
+import * as BareLaunch from "./BareLaunch.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
@@ -141,7 +142,10 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
       ),
     ),
   ).pipe(Layer.provideMerge(base));
-  const layerLaunch = Layer.fresh(ThreadLaunch.layer).pipe(Layer.provideMerge(overrides));
+  const layerLaunch = Layer.fresh(ThreadLaunch.layer).pipe(
+    Layer.provide(BareLaunch.layer),
+    Layer.provideMerge(overrides),
+  );
   return {
     setupCalls,
     layer: Layer.merge(layerLaunch, EffectOutbox.layer.pipe(Layer.provide(overrides))),
@@ -228,7 +232,7 @@ const preparationSettled = (threadId: ThreadId) =>
     ) {
       return initial;
     }
-    yield* threads.streamStoredEventsFrom({ threadId }).pipe(
+    yield* threads.streamStoredEventsFrom({ threadId, afterSequence: 0 }).pipe(
       Stream.filter((stored) => {
         if (stored.event.type !== "run.updated") return false;
         const status = stored.event.payload.status;

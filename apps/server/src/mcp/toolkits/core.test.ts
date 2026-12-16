@@ -1,3 +1,7 @@
+import * as SqlClient from "effect/sql/SqlClient";
+import * as FileSystem from "effect/FileSystem";
+import { ServerConfig } from "../../config.ts";
+import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { expect, it } from "@effect/vitest";
 import {
   ChatImageAttachment,
@@ -13,6 +17,8 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  RuntimeRequestId,
+  ScheduledTaskError,
   ScheduledTaskId,
   ThreadId,
   TurnItemId,
@@ -105,6 +111,8 @@ const client = McpSchema.McpServerClient.of({
 interface CoreSupportOptions {
   readonly prefix?: string;
   readonly seedThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
+  /** Fork: events written after the seeded threads. */
+  readonly seedEvents?: ReadonlyArray<OrchestrationV2DomainEvent>;
   readonly wrapThreads?: (
     real: ThreadManagement.ThreadManagementService["Service"],
   ) => Partial<ThreadManagement.ThreadManagementService["Service"]>;
@@ -113,7 +121,10 @@ interface CoreSupportOptions {
   ) => Partial<ScheduledTaskService.ScheduledTaskService["Service"]>;
 }
 
-const seedThreadsLayer = (shells: ReadonlyArray<OrchestrationV2ThreadShell>) =>
+const seedThreadsLayer = (
+  shells: ReadonlyArray<OrchestrationV2ThreadShell>,
+  seedEvents: ReadonlyArray<OrchestrationV2DomainEvent> = [],
+) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       if (shells.length === 0) return;
@@ -153,7 +164,7 @@ const seedThreadsLayer = (shells: ReadonlyArray<OrchestrationV2ThreadShell>) =>
         };
         return [threadEvent, runEvent];
       });
-      yield* eventSink.write({ events });
+      yield* eventSink.write({ events: [...events, ...seedEvents] });
     }),
   );
 
@@ -169,7 +180,7 @@ const layerCoreSupport = (options: CoreSupportOptions = {}) => {
       capabilities: { repositoryIdentity: false },
     },
   });
-  const layerSupport = seedThreadsLayer(options.seedThreads ?? []).pipe(
+  const layerSupport = seedThreadsLayer(options.seedThreads ?? [], options.seedEvents).pipe(
     Layer.provideMerge(layerBase),
   );
   const layerThreads =
@@ -322,6 +333,11 @@ it.effect("returns an HTML render reference that Codex and Claude tool rows both
     for (const name of ["html_preview", "html_render"]) {
       expect(yield* byPath(name, scope), name).toContain("only full-access threads");
       expect(yield* byPath(name, fullAccess), name).toContain("not a readable HTML document");
+      // Fork: a path names a file on this machine, but a peer's access check reads its own thread.
+      expect(
+        yield* byPath(name, { ...fullAccess, client: { linked: true } } as never),
+        name,
+      ).toContain("a path is read only on the caller's own environment");
     }
     // Inlining a local image is a read the server does for the caller as well, however the
     // reference is spelled.
@@ -606,9 +622,10 @@ it.effect(
         code: "runtime_mode_escalation_denied",
       });
 
+      // Fork: forking is its own tool.
       const forked = yield* call(
-        "t3_thread_transfer",
-        { action: "fork", sourcePoint: { type: "latest_stable" } },
+        "t3_thread_fork",
+        { sourcePoint: { type: "latest_stable" } },
         clientScope("auto"),
       );
       expect(declaredFailure(forked)).toMatchObject({ code: "target_required" });
@@ -643,7 +660,8 @@ it.effect("a read-only client reads threads and is refused every write before it
           Effect.provideService(McpSchema.McpServerClient, client),
         );
 
-    const configuration = yield* call("t3_thread_configure", {
+    // Fork: reading a thread's configuration is its own tool.
+    const configuration = yield* call("t3_thread_configuration", {
       threadId: otherThreadId,
     });
     expect(configuration.isError).toBe(false);
@@ -820,13 +838,25 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
       enabled: false,
     });
     expect(allowed.isError).toBe(false);
+    // Fork: every scheduled task names its purpose, an Issue, a PR or deliberately unscoped;
+    // an update keeps the stored purpose, so these updates use a task that has one.
+    const unscoped = { version: 1, intent: { type: "unscoped" } };
     const fresh = yield* call("schedule_task", {
-      scheduledTaskId: "task-auto",
+      scheduledTaskId: "task-unscoped",
       freshSession: true,
     });
-    expect(fresh.structuredContent).toMatchObject({ freshSession: true });
-    const steering = yield* call("schedule_task", {
+    expect(fresh.structuredContent).toMatchObject({ freshSession: true, purposeIntent: unscoped });
+    const purposed = yield* call("schedule_task", {
       scheduledTaskId: "task-auto",
+      prompt: "Run something else",
+      purposeIntent: unscoped,
+    });
+    expect(purposed.structuredContent).toMatchObject({
+      prompt: "Run something else",
+      purposeIntent: unscoped,
+    });
+    const steering = yield* call("schedule_task", {
+      scheduledTaskId: "task-unscoped",
       sendMode: "auto",
     });
     // Stored for when the task binds a thread; a new thread per run has no turn to steer.
@@ -843,34 +873,54 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
               tasks: [
                 scheduledTask("task-full-access", "full-access"),
                 scheduledTask("task-auto", "auto"),
+                // Fork: a task with a stored purpose.
+                {
+                  ...scheduledTask("task-unscoped", "auto"),
+                  purposeIntent: { version: 1, intent: { type: "unscoped" } },
+                },
               ],
             }),
-          upsert: (input) =>
-            Effect.sync(() => {
-              upserts.push(input);
-              const base = scheduledTask(input.id ?? "task-auto", "auto");
-              return {
-                task: {
-                  ...base,
-                  ...(input.title === undefined ? {} : { title: input.title }),
-                  ...(input.prompt === undefined ? {} : { prompt: input.prompt }),
-                  ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
-                  ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
-                  ...(input.threadMode === undefined ? {} : { threadMode: input.threadMode }),
-                  ...(input.sendMode === undefined ? {} : { sendMode: input.sendMode }),
-                  ...(input.workspaceStrategy === undefined
-                    ? {}
-                    : { workspaceStrategy: input.workspaceStrategy }),
-                  ...(input.modelSelection === undefined
-                    ? {}
-                    : { modelSelection: input.modelSelection }),
-                  ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
-                  ...(input.interactionMode === undefined
-                    ? {}
-                    : { interactionMode: input.interactionMode }),
-                },
-              };
+          // Fork: enabling or disabling alone does not rewrite the task.
+          setEnabled: (input) =>
+            Effect.succeed({
+              task: { ...scheduledTask(input.id, "auto"), enabled: input.enabled },
             }),
+          upsert: (input) =>
+            // Fork: the service refuses a task without a purpose.
+            input.purposeIntent === undefined
+              ? Effect.fail(
+                  new ScheduledTaskError({
+                    message: "Choose an Issue, PR or deliberately unscoped purpose.",
+                  }),
+                )
+              : Effect.sync(() => {
+                  upserts.push(input);
+                  const base = scheduledTask(input.id ?? "task-auto", "auto");
+                  return {
+                    task: {
+                      ...base,
+                      ...(input.title === undefined ? {} : { title: input.title }),
+                      ...(input.prompt === undefined ? {} : { prompt: input.prompt }),
+                      ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
+                      ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
+                      ...(input.threadMode === undefined ? {} : { threadMode: input.threadMode }),
+                      ...(input.sendMode === undefined ? {} : { sendMode: input.sendMode }),
+                      ...(input.workspaceStrategy === undefined
+                        ? {}
+                        : { workspaceStrategy: input.workspaceStrategy }),
+                      ...(input.modelSelection === undefined
+                        ? {}
+                        : { modelSelection: input.modelSelection }),
+                      ...(input.runtimeMode === undefined
+                        ? {}
+                        : { runtimeMode: input.runtimeMode }),
+                      ...(input.interactionMode === undefined
+                        ? {}
+                        : { interactionMode: input.interactionMode }),
+                      purposeIntent: input.purposeIntent,
+                    },
+                  };
+                }),
         }),
       }),
     ),
@@ -1123,6 +1173,174 @@ it.effect("only the caller that prepared a pending upload can discard it", () =>
             ],
           }),
         ),
+      ),
+    ),
+  );
+});
+
+// Fork: answering an already-answered question says so.
+it.effect("an answered question reports already answered instead of not found", () => {
+  const shell = McpToolAccessTestkit.liveThreadShell(threadId);
+  const requestId = RuntimeRequestId.make("answered-question");
+  const nodeId = NodeId.make("answered-question-node");
+  const seeded = { threadId, occurredAt: shell.createdAt };
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const respond = (id: string) =>
+      server
+        .callTool({
+          name: "t3_pending_request",
+          arguments: { action: "respond", requestId: id, answers: { size: "large" } },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    expect(declaredFailure(yield* respond(requestId))).toMatchObject({
+      code: "invalid_request",
+      message: "The user-input request was already answered.",
+    });
+    expect(declaredFailure(yield* respond("missing-question"))).toMatchObject({
+      code: "invalid_request",
+      message: "The pending approval or user-input request was not found.",
+    });
+  }).pipe(
+    Effect.provide(
+      layerThreadServer({
+        seedThreads: [shell],
+        seedEvents: [
+          {
+            ...seeded,
+            id: EventId.make("seed:core:answered-question:request"),
+            type: "runtime-request.updated",
+            payload: {
+              id: requestId,
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "user_input",
+              status: "resolved",
+              responseCapability: { type: "message" },
+              createdAt: shell.createdAt,
+              resolvedAt: shell.updatedAt,
+              answers: { size: "large" },
+            },
+          },
+          {
+            ...seeded,
+            id: EventId.make("seed:core:answered-question:item"),
+            type: "turn-item.updated",
+            payload: {
+              id: TurnItemId.make("answered-question-item"),
+              threadId,
+              runId: null,
+              nodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 0,
+              status: "completed",
+              title: null,
+              startedAt: shell.createdAt,
+              completedAt: shell.updatedAt,
+              updatedAt: shell.updatedAt,
+              type: "user_input_request",
+              requestId,
+              questions: [],
+            },
+          },
+        ],
+        wrapThreads: () => ({
+          dispatch: (command) =>
+            Effect.fail(
+              new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: `Runtime request ${requestId} is resolved.`,
+              }),
+            ),
+        }),
+      }),
+    ),
+  );
+});
+
+it.effect("mail claim materializes only the approved body and retained uploads once", () => {
+  const support = layerCoreSupport({
+    prefix: "t3-outbound-mail-",
+    seedThreads: [
+      McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: RunId.make("mail-run") }),
+    ],
+  });
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const fs = yield* FileSystem.FileSystem;
+    const config = yield* ServerConfig;
+    const call = (name: string, args: Record<string, unknown>) =>
+      server
+        .callTool({ name, arguments: args })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const files = yield* Effect.forEach(["first.png", "second.png"], (name) =>
+      Effect.gen(function* () {
+        const upload = { name, mimeType: "image/png", sizeBytes: 4 };
+        const prepared = yield* call("t3_attachment_prepare_upload", { upload });
+        const { attachmentId } = prepared.structuredContent as { attachmentId: string };
+        const attachment = ChatImageAttachment.make({ ...upload, type: "image", id: attachmentId });
+        const path = resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment });
+        yield* fs.makeDirectory(config.attachmentsDir, { recursive: true });
+        yield* fs.writeFileString(path!, name.slice(0, 4));
+        return attachment;
+      }),
+    );
+    const result = yield* call("t3_outbound_message", {
+      from: "a@example.org",
+      to: "b@example.org",
+      subject: "Images",
+      body: "Draft",
+      attachments: files,
+    });
+    expect(result.isError).toBe(false);
+    const { itemId } = result.structuredContent as { itemId: TurnItemId };
+    const mail = yield* threads.outboundMessages;
+    expect((yield* mail.load({ threadId, itemId })).envelope.attachments).toHaveLength(2);
+    const body = "Line one\n\nŻółć\n";
+    // This toolkit fixture has no provider. Seed the reviewed version at the claim boundary.
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE outbound_messages SET revision=1,
+      message=json_set(json_remove(message,'$.envelope.attachments[0]'),
+        '$.revision',1,'$.envelope.body',${body},'$.status','sending','$.claimed',json('false'))
+      WHERE item_id=${itemId}`;
+    const claim = { itemId, revision: 1 };
+    const response = yield* call("t3_outbound_message_claim", claim);
+    expect(response.isError).toBe(false);
+    const { bodyFile, attachmentPaths, revision } = response.structuredContent as {
+      bodyFile: string;
+      attachmentPaths: string[];
+      revision: number;
+    };
+    expect(yield* fs.readFileString(bodyFile)).toBe(body);
+    expect(attachmentPaths).toHaveLength(1);
+    expect(yield* fs.readFileString(attachmentPaths[0]!)).toBe("seco");
+    expect((yield* call("t3_outbound_message_claim", claim)).isError).toBe(true);
+    const reported = yield* call("t3_outbound_message_result", {
+      itemId,
+      revision,
+      result: { status: "sent", messageId: "fake-123" },
+    });
+    expect(reported.isError).toBe(false);
+    expect(yield* fs.exists(bodyFile)).toBe(false);
+    expect(yield* fs.exists(attachmentPaths[0]!)).toBe(false);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerAttachmentToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(AssetSigner.layer),
+        Layer.provideMerge(support),
       ),
     ),
   );
