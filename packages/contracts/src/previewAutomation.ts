@@ -845,6 +845,8 @@ export const PreviewAutomationResponse = Schema.Struct({
   requestId: TrimmedNonEmptyString,
   ok: Schema.Boolean,
   result: Schema.optional(Schema.Unknown),
+  /** Optional current page URL reported alongside the result so callers skip a follow-up status round trip. */
+  pageUrl: Schema.optional(Schema.NullOr(Schema.String)),
   error: Schema.optional(
     Schema.Struct({
       _tag: TrimmedNonEmptyString,

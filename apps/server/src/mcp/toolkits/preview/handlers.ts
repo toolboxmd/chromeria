@@ -113,9 +113,13 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   let targetTabId = tabId;
+  let reportedPageUrl: string | null | undefined;
   const response = yield* broker.invoke<A>({
     onTargetTab: (resolvedTabId) => {
       targetTabId = resolvedTabId;
+    },
+    onPageUrl: (url) => {
+      reportedPageUrl = url;
     },
     scope,
     operation,
@@ -145,6 +149,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
         }
       : response;
   // A fill's result carries only vault data, so no live page URL rides along with it.
+  // Dialog returns PreviewAutomationStatus directly (no toolIcon field) and close just closed the tab.
   if (
     [
       "status",
@@ -154,27 +159,37 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
       "recordingStop",
       "fillCredential",
       "saveSecret",
+      "dialog",
+      "close",
     ].includes(operation)
   )
     return { result };
-  const statusTabId =
-    (operation !== "evaluate" && typeof result === "object" && result !== null
-      ? (result as { tabId?: PreviewTabId }).tabId
-      : undefined) ?? targetTabId;
-  const page = yield* broker
-    .invoke<PreviewAutomationStatus>({
-      scope,
-      operation: "status",
-      input: {},
-      timeoutMs: 500,
-      updateCurrentTab: false,
-      ...(statusTabId === undefined ? {} : { tabId: statusTabId }),
-    })
-    .pipe(Effect.orElseSucceed(() => null));
+  const pageUrl =
+    reportedPageUrl !== undefined
+      ? reportedPageUrl
+      : yield* (() => {
+          const statusTabId =
+            (operation !== "evaluate" && typeof result === "object" && result !== null
+              ? (result as { tabId?: PreviewTabId }).tabId
+              : undefined) ?? targetTabId;
+          return broker
+            .invoke<PreviewAutomationStatus>({
+              scope,
+              operation: "status",
+              input: {},
+              timeoutMs: 500,
+              updateCurrentTab: false,
+              ...(statusTabId === undefined ? {} : { tabId: statusTabId }),
+            })
+            .pipe(
+              Effect.map((page) => page.url),
+              Effect.orElseSucceed(() => null),
+            );
+        })();
   return {
     result,
-    ...(page?.url && /^https?:\/\//i.test(page.url) && page.url.length <= 4096
-      ? { toolIcon: { _tag: "website" as const, pageUrl: page.url } }
+    ...(pageUrl && /^https?:\/\//i.test(pageUrl) && pageUrl.length <= 4096
+      ? { toolIcon: { _tag: "website" as const, pageUrl } }
       : {}),
   };
 });

@@ -1034,3 +1034,113 @@ it.effect.each([
     }),
   ).pipe(Effect.provide(registered));
 });
+
+it.effect(
+  "preview_act skips the follow-up status round trip when the host reports pageUrl and falls back when omitted",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+        const connected = yield* Deferred.make<void>();
+        const tabId = PreviewTabId.make("act-tab");
+        let reportPageUrl = true;
+        const operations: string[] = [];
+        const events = yield* broker.connect({
+          clientId: "client-1",
+          environmentId: scope.environmentId,
+          supportedOperations: ["click", "dialog", "status"],
+        });
+        yield* Stream.runForEach(events, (event) => {
+          if (event.type === "connected") return Deferred.succeed(connected, undefined);
+          operations.push(event.request.operation);
+          if (event.request.operation === "status") {
+            return broker.respond({
+              clientId: "client-1",
+              connectionId: event.connectionId,
+              requestId: event.request.requestId,
+              ok: true,
+              result: {
+                available: true,
+                visible: true,
+                tabId,
+                url: "https://legacy.example/page",
+                title: "Legacy",
+                loading: false,
+              },
+            });
+          }
+          if (event.request.operation === "dialog") {
+            return broker.respond({
+              clientId: "client-1",
+              connectionId: event.connectionId,
+              requestId: event.request.requestId,
+              ok: true,
+              result: {
+                available: true,
+                visible: true,
+                tabId,
+                url: "https://example.test/dialog",
+                title: "Dialog",
+                loading: false,
+              },
+            });
+          }
+          return broker.respond({
+            clientId: "client-1",
+            connectionId: event.connectionId,
+            requestId: event.request.requestId,
+            ok: true,
+            result: {},
+            ...(reportPageUrl ? { pageUrl: "https://example.test/fast" } : {}),
+          });
+        }).pipe(Effect.forkScoped);
+        yield* Deferred.await(connected);
+        const toolkit = yield* PreviewStandardToolkit.pipe(
+          Effect.provide(McpToolAccess.HandlersLayer.layer(layerStandard)),
+        );
+
+        const fast = yield* toolkit
+          .handle("preview_act", { action: "click", tabId, locator: "#go" })
+          .pipe(Stream.unwrap, Stream.runCollect);
+        expect(fast.at(-1)?.result).toEqual({
+          toolIcon: { _tag: "website", pageUrl: "https://example.test/fast" },
+        });
+        expect(operations).toEqual(["click"]);
+
+        operations.length = 0;
+        reportPageUrl = false;
+        const fallback = yield* toolkit
+          .handle("preview_act", { action: "click", tabId, locator: "#go" })
+          .pipe(Stream.unwrap, Stream.runCollect);
+        expect(fallback.at(-1)?.result).toEqual({
+          toolIcon: { _tag: "website", pageUrl: "https://legacy.example/page" },
+        });
+        expect(operations).toEqual(["click", "status"]);
+
+        operations.length = 0;
+        yield* toolkit
+          .handle("preview_dialog", { tabId, accept: true })
+          .pipe(Stream.unwrap, Stream.runCollect);
+        expect(operations).toEqual(["dialog"]);
+      }).pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, {
+          environmentId: EnvironmentId.make("environment-1"),
+          requestNamespace: "provider-session-1",
+          thread: {
+            threadId: ThreadId.make("thread-1"),
+            providerSessionId: "provider-session-1",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["preview"] as const),
+          issuedAt: 1,
+        }),
+        Effect.provide(
+          Layer.mergeAll(PreviewAutomationBroker.layer, liveThreadsLayer).pipe(
+            Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      ),
+    ),
+);

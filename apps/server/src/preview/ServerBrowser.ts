@@ -3309,6 +3309,14 @@ const make = Effect.gen(function* () {
     return loadError?.url ?? (url === "about:blank" ? null : url);
   };
 
+  let cachedServerEpoch: string | undefined;
+  const serverEpochOf = async (threadId: ThreadId) => {
+    if (cachedServerEpoch !== undefined) return cachedServerEpoch;
+    const { serverEpoch } = await runPromise(manager.list({ threadId }));
+    cachedServerEpoch = serverEpoch;
+    return serverEpoch;
+  };
+
   const statusWithTitle = async (
     tab: ServerTab | undefined,
     agentSessionId?: string,
@@ -3325,7 +3333,7 @@ const make = Effect.gen(function* () {
       };
     }
     const { threadId } = tab;
-    const { serverEpoch } = await runPromise(manager.list({ threadId }));
+    const serverEpoch = await serverEpochOf(threadId);
     const resource = (candidate: ServerTab): PreviewViewerResource => ({
       type: "preview",
       environmentId,
@@ -5304,7 +5312,40 @@ const make = Effect.gen(function* () {
       const filled = filledIn(request.threadId);
       return effect.pipe(
         Effect.match({
-          onSuccess: (result) => ({ ok: true as const, result }),
+          onSuccess: (result) => {
+            // Piggyback the tab's current URL for action operations so handlers skip a follow-up status round trip.
+            const reportPageUrl =
+              request.operation !== "status" &&
+              request.operation !== "open" &&
+              request.operation !== "navigate" &&
+              request.operation !== "snapshot" &&
+              request.operation !== "recordingStop" &&
+              request.operation !== "fillCredential" &&
+              request.operation !== "saveSecret" &&
+              request.operation !== "dialog" &&
+              request.operation !== "close" &&
+              request.operation !== "readPage" &&
+              request.operation !== "watchStart" &&
+              request.operation !== "watchStop";
+            if (!reportPageUrl) return { ok: true as const, result };
+            const resultTabId =
+              request.operation !== "evaluate" &&
+              typeof result === "object" &&
+              result !== null &&
+              "tabId" in result &&
+              typeof result.tabId === "string"
+                ? result.tabId
+                : request.tabId;
+            const tab =
+              resultTabId === undefined
+                ? latestThreadTab(request.threadId, request.agentSessionId)
+                : tabs.get(tabKey(request.threadId, resultTabId));
+            return {
+              ok: true as const,
+              result,
+              pageUrl: tab ? statusUrlOf(tab, loadErrorOf(tab)) : null,
+            };
+          },
           onFailure: (error) => ({
             ok: false as const,
             error: {
