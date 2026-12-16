@@ -52,7 +52,8 @@ export interface UsageLimitFailure {
   readonly driver: string | null;
   readonly run_id: string;
   readonly failed_at: string;
-  readonly reset_at: string;
+  /** Grok reports exhausted balance without a reset time. */
+  readonly reset_at: string | null;
 }
 
 /**
@@ -64,6 +65,8 @@ export function limitRestarted(
   provider: Pick<ServerProvider, "usageLimits"> | undefined,
   failure: Pick<UsageLimitFailure, "failed_at" | "reset_at">,
 ) {
+  const resetAt = failure.reset_at;
+  if (resetAt === null) return false;
   const failedAt = Date.parse(failure.failed_at);
   const started = (resetsAt: string | undefined, minutes: number | undefined) =>
     Date.parse(resetsAt ?? "") - (minutes ?? Number.NaN) * 60_000;
@@ -71,7 +74,7 @@ export function limitRestarted(
     (window) =>
       // A bucket the provider explicitly reported as unstarted cannot hold a prior limit.
       !(window.unstarted === true && window.resetsAt === undefined && window.usedPercent === 0) &&
-      !(started(failure.reset_at, window.windowDurationMins) > failedAt),
+      !(started(resetAt, window.windowDurationMins) > failedAt),
   );
   return (
     suspects.length > 0 &&
@@ -91,7 +94,8 @@ export const blockingUsageLimitFailures = Effect.fn("ResetRedemptions.blockingFa
   return yield* sql<UsageLimitFailure>`
       SELECT item.turn_item_id, r.provider_instance_id, thread.driver, r.run_id,
         item.updated_at AS failed_at,
-        json_extract(item.payload_json, '$.failure.resetAt') AS reset_at
+        CASE WHEN json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
+          THEN json_extract(item.payload_json, '$.failure.resetAt') END AS reset_at
       FROM orchestration_v2_projection_turn_items item
       INNER JOIN orchestration_v2_projection_runs r ON r.run_id = item.run_id
       LEFT JOIN orchestration_v2_projection_provider_threads thread
@@ -106,8 +110,13 @@ export const blockingUsageLimitFailures = Effect.fn("ResetRedemptions.blockingFa
           ORDER BY error.updated_at DESC, error.ordinal DESC, error.turn_item_id DESC
           LIMIT 1
         )
-        AND json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
-        AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(now)})
+        AND (
+          (json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
+            AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(now)}))
+          OR (thread.driver = 'grok'
+            AND json_extract(item.payload_json, '$.failure.class') = 'provider_error'
+            AND json_extract(item.payload_json, '$.failure.message') LIKE '%status 402 Payment Required%usage balance exhausted%')
+        )
         AND NOT EXISTS (
           SELECT 1 FROM fork_prism_reset_voided_failures voided
           WHERE voided.turn_item_id = item.turn_item_id
@@ -156,10 +165,19 @@ export function limitShowsRoom(
   failure: Pick<UsageLimitFailure, "failed_at" | "reset_at">,
   readAt: number,
 ) {
+  const resetAt = failure.reset_at;
+  if (resetAt === null) {
+    const limits = provider?.usageLimits;
+    return (
+      limits !== undefined &&
+      !limits.unavailable &&
+      Date.parse(limits.checkedAt) > Date.parse(failure.failed_at) &&
+      limits.windows.some((window) => window.id === "subscription" && window.usedPercent < 100)
+    );
+  }
   // Providers report one reset a few milliseconds to a minute apart.
   const limiting = (provider?.usageLimits?.windows ?? []).filter(
-    (window) =>
-      Math.abs(Date.parse(window.resetsAt ?? "") - Date.parse(failure.reset_at)) <= 60_000,
+    (window) => Math.abs(Date.parse(window.resetsAt ?? "") - Date.parse(resetAt)) <= 60_000,
   );
   return (
     readAt - Date.parse(failure.failed_at) > OLDEST_READING_MS &&

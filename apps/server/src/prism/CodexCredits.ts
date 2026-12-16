@@ -112,23 +112,25 @@ function creditBlockingFailure(
     | { readonly failure: UsageLimitFailure; readonly untilMs: number; readonly until: string }
     | undefined;
   for (const failure of failures) {
+    const reset = failure.reset_at;
+    if (reset === null) continue;
     const failedAt = Date.parse(failure.failed_at);
-    const resetAt = Date.parse(failure.reset_at);
+    const resetAt = Date.parse(reset);
     const cooldownEnd = failedAt + CREDIT_FAILURE_COOLDOWN_MS;
     let untilMs: number;
     let until: string;
     if (Number.isFinite(failedAt) && (!Number.isFinite(resetAt) || cooldownEnd < resetAt)) {
       untilMs = cooldownEnd;
       until = Option.match(DateTime.make(cooldownEnd), {
-        onNone: () => failure.reset_at,
+        onNone: () => reset,
         onSome: DateTime.formatIso,
       });
     } else if (Number.isFinite(resetAt)) {
       untilMs = resetAt;
-      until = failure.reset_at;
+      until = reset;
     } else {
       untilMs = Number.POSITIVE_INFINITY;
-      until = failure.reset_at;
+      until = reset;
     }
     if (untilMs > now && (blocking === undefined || untilMs > blocking.untilMs)) {
       blocking = { failure, untilMs, until };

@@ -263,6 +263,11 @@ function usageBlock(
   const slug =
     findProviderModel(provider, model, exactSlugOnly ? { exactSlugOnly: true } : undefined)?.slug ??
     model;
+  const balance = failures.find(
+    (f) => f.provider_instance_id === provider.instanceId && f.reset_at === null,
+  );
+  if (balance)
+    return `run ${balance.run_id} exhausted the Grok usage balance (402) at ${balance.failed_at}`;
   const window = exhaustedWindow(provider, now, slug);
   if (window)
     return `${window.label} usage window is exhausted ${window.resetsAt ? `until ${window.resetsAt}` : "with no reported reset"}`;
@@ -270,7 +275,9 @@ function usageBlock(
     .filter((f) => f.provider_instance_id === provider.instanceId)
     .reduce<UsageLimitFailure | undefined>(
       (latest, f) =>
-        latest === undefined || Date.parse(f.reset_at) > Date.parse(latest.reset_at) ? f : latest,
+        latest === undefined || Date.parse(f.reset_at ?? "") > Date.parse(latest.reset_at ?? "")
+          ? f
+          : latest,
       undefined,
     );
   return failure
@@ -451,13 +458,12 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-      let failures = recorded.filter(
-        (f) =>
-          !limitRestarted(
-            rawProviders.find((p) => p.instanceId === f.provider_instance_id),
-            f,
-          ),
-      );
+      let failures = recorded.filter((f) => {
+        const provider = rawProviders.find((p) => p.instanceId === f.provider_instance_id);
+        return f.reset_at === null
+          ? provider?.driver === f.driver && !limitShowsRoom(provider, f, now)
+          : !limitRestarted(provider, f);
+      });
       const projectSettings = resolveProjectSettings(saved, input.projectId).settings;
       const projectFallback =
         preferences.length === 0 &&
@@ -536,7 +542,8 @@ const make = Effect.gen(function* () {
           }
           const showRoom = failures.filter(
             (f) =>
-              f.provider_instance_id === attempt.instanceId && limitShowsRoom(provider, f, now),
+              f.provider_instance_id === attempt.instanceId &&
+              (f.reset_at === null || limitShowsRoom(provider, f, now)),
           );
           if (showRoom.length > 0) {
             // A slow check outlives this decision and clears the limit for the next one.
