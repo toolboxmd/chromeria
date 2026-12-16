@@ -307,4 +307,44 @@ describe("ServerBrowserContexts", () => {
     );
     await pool.close();
   });
+
+  it("retires an idle persistent profile after idleProfileCloseMs and relaunches on next use", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = makeContext();
+      const second = makeContext();
+      launches.persistent
+        .mockResolvedValueOnce(first as unknown as BrowserContext)
+        .mockResolvedValueOnce(second as unknown as BrowserContext);
+      const onContextClose = vi.fn();
+      let idle = false;
+      const pool = new ServerBrowserContexts({
+        ...options(),
+        idleProfileCloseMs: 1_000,
+        isProfileIdle: () => idle,
+        onContextClose,
+      });
+
+      const ctx1 = await pool.contextFor("default");
+      expect(ctx1).toBe(first);
+
+      // While isProfileIdle returns false, the profile stays open across the timeout.
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(first.close).not.toHaveBeenCalled();
+
+      // Once idle, the next timeout retires and closes the persistent context.
+      idle = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(first.close).toHaveBeenCalledTimes(1);
+      expect(onContextClose).toHaveBeenCalledExactlyOnceWith(first);
+
+      // Next request transparently relaunches the persistent profile.
+      const ctx2 = await pool.contextFor("default");
+      expect(ctx2).toBe(second);
+      expect(launches.persistent).toHaveBeenCalledTimes(2);
+      await pool.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

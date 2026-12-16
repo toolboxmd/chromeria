@@ -1318,7 +1318,7 @@ describe("ServingState Cue", () => {
       )
       .all() as Array<Record<string, unknown>>;
 
-  it("serves fires at the user message and logs every score", () => {
+  it("serves fires at the user message and omits below_threshold noise rows", () => {
     const h = makeHarness();
     const session = sessionIn(false);
     const r = h.fire({
@@ -1331,7 +1331,6 @@ describe("ServingState Cue", () => {
     assert.include(text, "procedure specify");
     assert.notInclude(text, "procedure grilling");
     assert.deepStrictEqual(scores(h.db), [
-      { entry: "grilling", outcome: "below_threshold", score: 0.25 },
       { entry: "research", outcome: "injected", score: 1.5 },
       { entry: "specify", outcome: "injected", score: 0.5 },
     ]);
@@ -1563,10 +1562,9 @@ describe("ServingState shown evidence", () => {
     assert.equal(c.transcript_path, "/tmp/s1.jsonl");
     assert.equal(c.native_turn, "native-turn");
     assert.equal(rows.find((r) => r.delivery === printed.delivery)!.shown, "unknown");
-    for (const delivery of [reserved.delivery, released.delivery, deny.delivery, empty.delivery])
+    for (const delivery of [reserved.delivery, released.delivery, deny.delivery])
       assert.isNull(rows.find((r) => r.delivery === delivery)!.shown);
-    assert.isNull(rows.find((r) => r.delivery === empty.delivery)!.transcript_path);
-    assert.isNull(rows.find((r) => r.delivery === empty.delivery)!.native_turn);
+    assert.isUndefined(rows.find((r) => r.delivery === empty.delivery));
     assert.deepEqual(
       h.state.dueShown(1000, 50).map((r) => r.delivery),
       [context.delivery, printed.delivery],
@@ -1693,6 +1691,45 @@ describe("ServingState shown evidence", () => {
       ).n,
       0,
     );
+    h.db.close();
+  });
+
+  it("prunes moments older than retention window and keeps heartbeats single-row", () => {
+    const h = makeHarness();
+    h.state.heartbeat(1000);
+    h.state.heartbeat(2000);
+    assert.equal(
+      (h.db.prepare("SELECT count(*) AS n FROM heartbeats").get() as { n: number }).n,
+      1,
+    );
+    assert.equal((h.db.prepare("SELECT at FROM heartbeats").get() as { at: number }).at, 2000);
+
+    const old = h.fire({ kind: "tool_result", candidates: [entry("old", "old body")] });
+    const oldMomentId = (
+      h.db.prepare("SELECT moment_id FROM deliveries WHERE delivery = ?").get(old.delivery) as {
+        moment_id: number;
+      }
+    ).moment_id;
+    h.advance(15 * 86_400 * 1_000);
+    const recent = h.fire({ kind: "tool_result", candidates: [entry("new", "new body")] });
+    assert.isAbove(h.state.pruneOld(h.now(), 14), 0);
+    assert.equal(
+      (
+        h.db.prepare("SELECT count(*) AS n FROM moments WHERE id = ?").get(oldMomentId) as {
+          n: number;
+        }
+      ).n,
+      0,
+    );
+    assert.equal(
+      (
+        h.db
+          .prepare("SELECT count(*) AS n FROM deliveries WHERE delivery = ?")
+          .get(recent.delivery) as { n: number }
+      ).n,
+      1,
+    );
+    assert.equal(h.state.pruneOld(h.now(), 14), 0);
     h.db.close();
   });
 });

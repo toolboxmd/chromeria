@@ -52,6 +52,7 @@ export type Transport = (
   path: string,
   body: string | null,
   timeoutMs: number,
+  signal?: AbortSignal,
 ) => Promise<
   | { readonly kind: "reply"; readonly status: number; readonly body: string }
   | {
@@ -61,8 +62,12 @@ export type Transport = (
 
 export const httpTransport =
   (base: string): Transport =>
-  (method, path, body, timeoutMs) =>
+  (method, path, body, timeoutMs, signal) =>
     new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve({ kind: "timeout" });
+        return;
+      }
       let url: URL;
       try {
         url = new URL(path, base);
@@ -76,11 +81,13 @@ export const httpTransport =
         return;
       }
       let done = false;
+      const onAbort = () => finish({ kind: "timeout" });
       const finish = (r: Awaited<ReturnType<Transport>>) => {
         if (done) return;
         done = true;
         clearTimeout(connectTimer);
         clearTimeout(totalTimer);
+        signal?.removeEventListener("abort", onAbort);
         req.destroy();
         resolve(r);
       };
@@ -96,6 +103,7 @@ export const httpTransport =
       }
       const connectTimer = setTimeout(() => finish({ kind: "connect_failed" }), CONNECT_MS);
       const totalTimer = setTimeout(() => finish({ kind: "timeout" }), timeoutMs);
+      signal?.addEventListener("abort", onAbort, { once: true });
       req.on("socket", (socket) => {
         if (!socket.connecting) clearTimeout(connectTimer);
         else socket.once("connect", () => clearTimeout(connectTimer));
@@ -127,6 +135,7 @@ export const httpTransport =
 interface Pending {
   readonly startedAt: number;
   readonly result: Promise<CueReply>;
+  readonly abort?: AbortController;
 }
 
 const parseScore = (status: number, body: string, ms: number): CueReply => {
@@ -217,15 +226,20 @@ export class CueClient {
   }
 
   /** Never rejects: a transport that throws counts as an error for this call. */
-  private request(req: CueRequest): Promise<CueReply> {
+  private request(
+    req: CueRequest,
+    signal?: AbortSignal,
+    deadlineMs = DEADLINE_MS,
+  ): Promise<CueReply> {
     const t0 = this.clock();
     return Promise.resolve()
       .then(() =>
         this.transport(
           "POST",
           "/score",
-          JSON.stringify({ ...req, deadline_ms: DEADLINE_MS }),
-          DEADLINE_MS + 500,
+          JSON.stringify({ ...req, deadline_ms: deadlineMs }),
+          deadlineMs + 500,
+          signal,
         ),
       )
       .then((r) => {
@@ -257,6 +271,7 @@ export class CueClient {
   private prune(now: number) {
     for (const [key, p] of this.pending) {
       if (now - p.startedAt > PENDING_SECONDS * 1000 || this.pending.size > MAX_PENDING) {
+        p.abort?.abort();
         this.pending.delete(key);
       }
     }
@@ -271,7 +286,8 @@ export class CueClient {
       this.pending.set(key, { startedAt: now, result: Promise.resolve(skipped) });
       return skipped;
     }
-    this.pending.set(key, { startedAt: now, result: this.request(req) });
+    const abort = new AbortController();
+    this.pending.set(key, { startedAt: now, result: this.request(req, abort.signal), abort });
     return { status: "started", ms: null, waitMs: 0 };
   }
 
@@ -284,13 +300,18 @@ export class CueClient {
     const t0 = this.clock();
     const r = await this.within(p.result, waitMs);
     const waited = this.clock() - t0;
-    if (r === null) return { status: "timeout", ms: null, waitMs: waited };
     this.pending.delete(key);
+    if (r === null) {
+      p.abort?.abort();
+      return { status: "timeout", ms: null, waitMs: waited };
+    }
     return { ...r, waitMs: waited };
   }
 
   /** Drop a started request whose call failed: the failure is rescored with its output. */
   drop(key: string) {
+    const p = this.pending.get(key);
+    p?.abort?.abort();
     this.pending.delete(key);
   }
 
@@ -298,9 +319,13 @@ export class CueClient {
   async score(req: CueRequest, waitMs: number): Promise<CueReply> {
     if (!this.available) return { status: "not_called", ms: null, waitMs: 0 };
     const t0 = this.clock();
-    const r = await this.within(this.request(req), waitMs);
+    const abort = new AbortController();
+    const r = await this.within(this.request(req, abort.signal), waitMs);
     const waited = this.clock() - t0;
-    if (r === null) return { status: "timeout", ms: null, waitMs: waited };
+    if (r === null) {
+      abort.abort();
+      return { status: "timeout", ms: null, waitMs: waited };
+    }
     return { ...r, waitMs: waited };
   }
 

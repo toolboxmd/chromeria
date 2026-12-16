@@ -1,4 +1,6 @@
 import * as Digest from "effect/crypto/Digest";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { routineSpan } from "@t3tools/shared/observability";
 import * as RemoteSecretPersistence from "../secrets/remoteSecretPersistence.ts";
 import {
   RemoteSecretOrigin,
@@ -241,6 +243,14 @@ class SupersedingRunContext extends Context.Reference<PeerAuthorityEnvelope | un
   "t3/peer/PeerAuthority/SupersedingRun",
   { defaultValue: () => undefined },
 ) {}
+interface VerificationCacheState {
+  readonly sessions: Map<string, OrchestratorMcpFailure | null>;
+  readonly enrolled: Set<string>;
+}
+class VerificationCache extends Context.Reference<VerificationCacheState | undefined>(
+  "t3/peer/PeerAuthority/VerificationCache",
+  { defaultValue: () => undefined },
+) {}
 const unavailable = () =>
   new OrchestratorMcpFailure({
     code: "orchestration_error",
@@ -466,6 +476,9 @@ export class PeerAuthority extends Context.Service<
       envelope: PeerAuthorityEnvelope,
       threadId: ThreadId,
     ) => Effect.Effect<void, OrchestratorMcpFailure>;
+    readonly withVerificationCache?: <A, E, R>(
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
   }
 >()("t3/peer/PeerAuthority") {}
 
@@ -554,6 +567,7 @@ const make = Effect.gen(function* () {
       .pipe(Effect.map(Hex.encode), Effect.orDie);
   const read: (id: string) => Effect.Effect<ExecutionRecord, OrchestratorMcpFailure> = Effect.fn(
     "PeerAuthority.read",
+    { attributes: routineSpan },
   )(function* (id: string) {
     const rows = yield* sql<{
       record_json: string;
@@ -568,14 +582,17 @@ const make = Effect.gen(function* () {
       Effect.asVoid,
       Effect.mapError(unavailable),
     );
-  const readInteractive = Effect.fn("PeerAuthority.readInteractive")(function* (id: string) {
-    const record = yield* read(id);
-    return "envelope" in record
-      ? record
-      : yield* denied("This operation requires an original interactive authority record.");
-  });
+  const readInteractive = Effect.fn("PeerAuthority.readInteractive", { attributes: routineSpan })(
+    function* (id: string) {
+      const record = yield* read(id);
+      return "envelope" in record
+        ? record
+        : yield* denied("This operation requires an original interactive authority record.");
+    },
+  );
   const permanentForThread: PeerAuthority["Service"]["forThread"] = Effect.fn(
     "PeerAuthority.permanentForThread",
+    { attributes: routineSpan },
   )(function* (threadId) {
     const seen = new Set<ThreadId>();
     let current: ThreadId | null = threadId;
@@ -613,57 +630,59 @@ const make = Effect.gen(function* () {
   // Creation ancestry is durable. An otherwise local thread adopts only its
   // own active run, never an ancestor's current run. An existing job and a
   // different incoming run constrain each other without replacing either.
-  const forThread: PeerAuthority["Service"]["forThread"] = Effect.fn("PeerAuthority.forThread")(
-    function* (threadId) {
-      const created = yield* permanentForThread(threadId);
-      const shell = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
-      if (shell?.activeRunId == null) return created;
-      const rows = yield* sql<{
-        record_id: string;
-      }>`SELECT record_id FROM peer_run_authority WHERE run_id = ${shell.activeRunId}`.pipe(
-        Effect.mapError(unavailable),
-      );
-      if (!rows[0]) return created;
-      const run = yield* read(rows[0].record_id);
-      if (created === undefined) {
-        const imported = yield* legacy(threadId);
-        if (imported === undefined) return run;
-        if (
-          run.context?.type === "legacy-thread" &&
-          run.context.threadId === threadId &&
-          "resourceSessionId" in run &&
-          run.resourceSessionId === imported.sessionId
-        )
-          return run;
-        const context = {
-          type: "legacy-thread" as const,
-          threadId,
-          runRecordId: run.id,
-        };
-        const id = `context:${yield* hash(context)}`;
-        yield* save({
-          ...conjunction(id, context, [run], AuthSessionId.make(imported.sessionId)),
-          ceiling: intersect(run.ceiling, imported.ceiling),
-        });
-        return yield* read(id);
-      }
+  const forThread: PeerAuthority["Service"]["forThread"] = Effect.fn("PeerAuthority.forThread", {
+    attributes: routineSpan,
+  })(function* (threadId) {
+    const created = yield* permanentForThread(threadId);
+    const shell = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+    if (shell?.activeRunId == null) return created;
+    const rows = yield* sql<{
+      record_id: string;
+    }>`SELECT record_id FROM peer_run_authority WHERE run_id = ${shell.activeRunId}`.pipe(
+      Effect.mapError(unavailable),
+    );
+    if (!rows[0]) return created;
+    const run = yield* read(rows[0].record_id);
+    if (created === undefined) {
+      const imported = yield* legacy(threadId);
+      if (imported === undefined) return run;
       if (
-        created.id === run.id ||
-        (run.context?.type === "owned-thread" && run.context.creationRecordId === created.id)
+        run.context?.type === "legacy-thread" &&
+        run.context.threadId === threadId &&
+        "resourceSessionId" in run &&
+        run.resourceSessionId === imported.sessionId
       )
         return run;
       const context = {
-        type: "owned-thread" as const,
+        type: "legacy-thread" as const,
         threadId,
-        creationRecordId: created.id,
         runRecordId: run.id,
       };
       const id = `context:${yield* hash(context)}`;
-      yield* save(conjunction(id, context, [created, run]));
+      yield* save({
+        ...conjunction(id, context, [run], AuthSessionId.make(imported.sessionId)),
+        ceiling: intersect(run.ceiling, imported.ceiling),
+      });
       return yield* read(id);
-    },
-  );
-  const legacy = Effect.fn("PeerAuthority.legacy")(function* (threadId: ThreadId) {
+    }
+    if (
+      created.id === run.id ||
+      (run.context?.type === "owned-thread" && run.context.creationRecordId === created.id)
+    )
+      return run;
+    const context = {
+      type: "owned-thread" as const,
+      threadId,
+      creationRecordId: created.id,
+      runRecordId: run.id,
+    };
+    const id = `context:${yield* hash(context)}`;
+    yield* save(conjunction(id, context, [created, run]));
+    return yield* read(id);
+  });
+  const legacy = Effect.fn("PeerAuthority.legacy", { attributes: routineSpan })(function* (
+    threadId: ThreadId,
+  ) {
     yield* permanentForThread(threadId);
     const rows = yield* sql<{
       session_id: string;
@@ -678,19 +697,57 @@ const make = Effect.gen(function* () {
       ceiling: yield* decodeStoredCeiling(rows[0].ceiling_json).pipe(Effect.mapError(unavailable)),
     };
   });
-  const activeSession = Effect.fn("PeerAuthority.activeSession")(function* (sessionId: string) {
-    const session = yield* authSessions
-      .getById({ sessionId: AuthSessionId.make(sessionId) })
-      .pipe(Effect.mapError(unavailable));
-    const now = yield* DateTime.now;
-    if (
-      Option.isNone(session) ||
-      session.value.revokedAt !== null ||
-      DateTime.isLessThanOrEqualTo(session.value.expiresAt, now)
-    )
-      return yield* denied("The peer grant expired or was revoked.");
-  });
-  const nativeViewerSession = Effect.fn("PeerAuthority.nativeViewerSession")(function* (
+  const enrolledSessions = new Map<
+    string,
+    {
+      readonly environmentId: string;
+      readonly generation: string;
+      readonly automationVersion: number;
+      readonly credentialIdentity: string | null;
+    }
+  >();
+  const grantCache = new Map<string, PeerGrant>();
+  const withVerificationCache: NonNullable<PeerAuthority["Service"]["withVerificationCache"]> = (
+    effect,
+  ) =>
+    Effect.flatMap(VerificationCache, (existing) =>
+      existing !== undefined
+        ? effect
+        : Effect.provideService(effect, VerificationCache, {
+            sessions: new Map(),
+            enrolled: new Set(),
+          }),
+    );
+  const activeSession = Effect.fn("PeerAuthority.activeSession", { attributes: routineSpan })(
+    function* (sessionId: string) {
+      const cache = yield* VerificationCache;
+      if (cache !== undefined && cache.sessions.has(sessionId)) {
+        const cached = cache.sessions.get(sessionId);
+        if (cached !== null && cached !== undefined) return yield* cached;
+        return;
+      }
+      const rows = yield* sql<{
+        readonly revoked_at: string | null;
+        readonly expires_at: string;
+      }>`SELECT revoked_at, expires_at FROM auth_sessions WHERE session_id = ${sessionId}`.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError(unavailable),
+      );
+      const row = rows[0];
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const expiresMs = row === undefined ? Number.NaN : Date.parse(row.expires_at);
+      if (row !== undefined && Number.isNaN(expiresMs)) return yield* unavailable();
+      if (row === undefined || row.revoked_at !== null || expiresMs <= nowMs) {
+        const error = denied("The peer grant expired or was revoked.");
+        cache?.sessions.set(sessionId, error);
+        return yield* error;
+      }
+      cache?.sessions.set(sessionId, null);
+    },
+  );
+  const nativeViewerSession = Effect.fn("PeerAuthority.nativeViewerSession", {
+    attributes: routineSpan,
+  })(function* (
     sessionId: AuthSessionId,
     readOnly: boolean,
     capability: "device" | "preview" = "device",
@@ -710,25 +767,71 @@ const make = Effect.gen(function* () {
     )
       return yield* denied("The original native client no longer permits this viewer operation.");
   });
-  const grant = Effect.fn("PeerAuthority.grant")(function* (sessionId: string) {
+  const grant = Effect.fn("PeerAuthority.grant", { attributes: routineSpan })(function* (
+    sessionId: string,
+  ) {
     (yield* GrantReads)?.add(sessionId);
     yield* activeSession(sessionId);
+    const cached = grantCache.get(sessionId);
+    if (cached !== undefined) return cached;
     const rows = yield* sql<{
       grant_json: string;
     }>`SELECT grant_json FROM peer_authority_sessions WHERE session_id = ${sessionId}`.pipe(
       Effect.mapError(unavailable),
     );
     if (!rows[0]) return yield* denied("The link has not negotiated peer authority.");
-    return yield* decodeGrant(rows[0].grant_json).pipe(Effect.mapError(unavailable));
+    const decoded = yield* decodeGrant(rows[0].grant_json).pipe(Effect.mapError(unavailable));
+    grantCache.set(sessionId, decoded);
+    return decoded;
   });
-  const enroll: PeerAuthority["Service"]["enroll"] = Effect.fn("PeerAuthority.enroll")(
-    function* (scope, peer, credentialIdentity) {
-      if (scope.client?.linked !== true)
-        return yield* denied("Only an authenticated peer can open a control channel.");
-      const sessionId = scope.client.sessionId;
-      yield* activeSession(sessionId);
-      if (peer.environmentId === here)
-        return yield* denied("A peer cannot bind this environment to itself.");
+  const enroll: PeerAuthority["Service"]["enroll"] = Effect.fn("PeerAuthority.enroll", {
+    attributes: routineSpan,
+  })(function* (scope, peer, credentialIdentity) {
+    if (scope.client?.linked !== true)
+      return yield* denied("Only an authenticated peer can open a control channel.");
+    const sessionId = scope.client.sessionId;
+    const cache = yield* VerificationCache;
+    const enrollKey =
+      peer.automationVersion === 1 && credentialIdentity !== undefined
+        ? undefined
+        : `${sessionId}\0${peer.environmentId}\0${peer.generation}`;
+    if (enrollKey !== undefined && cache?.enrolled.has(enrollKey)) return;
+    yield* activeSession(sessionId);
+    if (peer.environmentId === here)
+      return yield* denied("A peer cannot bind this environment to itself.");
+    const cached = enrolledSessions.get(sessionId);
+    if (cached !== undefined) {
+      if (peer.automationVersion === 1 && credentialIdentity !== undefined) {
+        if (cached.credentialIdentity !== null && cached.credentialIdentity !== credentialIdentity)
+          return yield* denied("The recovery credential does not match its original session.");
+        if (cached.automationVersion !== 1 || cached.credentialIdentity !== credentialIdentity) {
+          yield* sql`UPDATE peer_authority_sessions SET automation_version=1,credential_identity=${credentialIdentity} WHERE session_id=${sessionId}`.pipe(
+            Effect.mapError(unavailable),
+          );
+          enrolledSessions.set(sessionId, {
+            ...cached,
+            automationVersion: 1,
+            credentialIdentity,
+          });
+        }
+      }
+      if (cached.environmentId !== peer.environmentId || cached.generation !== peer.generation)
+        return yield* denied(
+          "The authenticated link identity does not match its durable generation.",
+        );
+      if (enrollKey !== undefined) cache?.enrolled.add(enrollKey);
+      return;
+    }
+    const existing = yield* sql<{
+      environment_id: string;
+      generation: string;
+      automation_version: number;
+      credential_identity: string | null;
+    }>`SELECT environment_id, generation, automation_version, credential_identity FROM peer_authority_sessions WHERE session_id = ${sessionId}`.pipe(
+      Effect.mapError(unavailable),
+    );
+    let row = existing[0];
+    if (row === undefined) {
       // A link its owner created with full access trusts this peer fully from the start.
       const initial: PeerGrant = {
         sessionId: AuthSessionId.make(sessionId),
@@ -737,33 +840,42 @@ const make = Effect.gen(function* () {
       yield* sql`INSERT INTO peer_authority_sessions (session_id, environment_id, generation, grant_json) VALUES (${sessionId}, ${peer.environmentId}, ${peer.generation}, ${json(initial)}) ON CONFLICT DO NOTHING`.pipe(
         Effect.mapError(unavailable),
       );
-      if (peer.automationVersion === 1 && credentialIdentity !== undefined) {
-        const enrolled = yield* sql<{
-          credential_identity: string | null;
-        }>`SELECT credential_identity FROM peer_authority_sessions WHERE session_id=${sessionId}`.pipe(
-          Effect.mapError(unavailable),
-        );
-        if (
-          enrolled[0]?.credential_identity !== null &&
-          enrolled[0]?.credential_identity !== credentialIdentity
-        )
-          return yield* denied("The recovery credential does not match its original session.");
+      const reloaded = yield* sql<{
+        environment_id: string;
+        generation: string;
+        automation_version: number;
+        credential_identity: string | null;
+      }>`SELECT environment_id, generation, automation_version, credential_identity FROM peer_authority_sessions WHERE session_id = ${sessionId}`.pipe(
+        Effect.mapError(unavailable),
+      );
+      row = reloaded[0];
+    }
+    if (row === undefined) return yield* unavailable();
+    let automationVersion = row.automation_version;
+    let storedCredentialIdentity = row.credential_identity;
+    if (peer.automationVersion === 1 && credentialIdentity !== undefined) {
+      if (storedCredentialIdentity !== null && storedCredentialIdentity !== credentialIdentity)
+        return yield* denied("The recovery credential does not match its original session.");
+      if (automationVersion !== 1 || storedCredentialIdentity !== credentialIdentity) {
         yield* sql`UPDATE peer_authority_sessions SET automation_version=1,credential_identity=${credentialIdentity} WHERE session_id=${sessionId}`.pipe(
           Effect.mapError(unavailable),
         );
+        automationVersion = 1;
+        storedCredentialIdentity = credentialIdentity;
       }
-      const rows = yield* sql<{
-        environment_id: string;
-        generation: string;
-      }>`SELECT environment_id, generation FROM peer_authority_sessions WHERE session_id = ${sessionId}`.pipe(
-        Effect.mapError(unavailable),
+    }
+    enrolledSessions.set(sessionId, {
+      environmentId: row.environment_id,
+      generation: row.generation,
+      automationVersion,
+      credentialIdentity: storedCredentialIdentity,
+    });
+    if (row.environment_id !== peer.environmentId || row.generation !== peer.generation)
+      return yield* denied(
+        "The authenticated link identity does not match its durable generation.",
       );
-      if (rows[0]?.environment_id !== peer.environmentId || rows[0]?.generation !== peer.generation)
-        return yield* denied(
-          "The authenticated link identity does not match its durable generation.",
-        );
-    },
-  );
+    if (enrollKey !== undefined) cache?.enrolled.add(enrollKey);
+  });
   const ask = Effect.fn("PeerAuthority.ask")(function* (
     sessionId: string,
     frame: Frame,
@@ -1833,18 +1945,18 @@ const make = Effect.gen(function* () {
     sessionId: string,
     target: ResourceBinding,
     coverage?: Coverage,
-  ) => Effect.Effect<void, OrchestratorMcpFailure> = Effect.fn("PeerAuthority.checkCreated")(
-    function* (sessionId: string, target: ResourceBinding, coverage?: Coverage) {
-      if (target.type === "schedule" && target.linkOrigin?.sessionId === sessionId) return;
-      if (target.type === "thread") {
-        if (target.thread.linkOrigin?.sessionId === sessionId) return;
-        const created = yield* permanentForThread(target.thread.id);
-        if (created !== undefined && (yield* hasResourceSession(created, sessionId, coverage)))
-          return;
-      }
-      return yield* denied("The destination is outside the link's current resource scope.");
-    },
-  );
+  ) => Effect.Effect<void, OrchestratorMcpFailure> = Effect.fn("PeerAuthority.checkCreated", {
+    attributes: routineSpan,
+  })(function* (sessionId: string, target: ResourceBinding, coverage?: Coverage) {
+    if (target.type === "schedule" && target.linkOrigin?.sessionId === sessionId) return;
+    if (target.type === "thread") {
+      if (target.thread.linkOrigin?.sessionId === sessionId) return;
+      const created = yield* permanentForThread(target.thread.id);
+      if (created !== undefined && (yield* hasResourceSession(created, sessionId, coverage)))
+        return;
+    }
+    return yield* denied("The destination is outside the link's current resource scope.");
+  });
   const checkResource: (
     record: ExecutionRecord,
     ceiling: PeerCeiling,
@@ -1852,152 +1964,152 @@ const make = Effect.gen(function* () {
     stop?: StopValidation,
     coverage?: Coverage,
     ownerLocal?: boolean,
-  ) => Effect.Effect<void, OrchestratorMcpFailure> = Effect.fn("PeerAuthority.checkResource")(
-    function* (
-      record: ExecutionRecord,
-      ceiling: PeerCeiling,
-      target: ResourceBinding,
-      stop?: StopValidation,
-      coverage?: Coverage,
-      ownerLocal: boolean = false,
-    ) {
-      const accepted = coverage ?? (yield* coverageFor(record));
-      const resolve = (item: ExecutionRecord) =>
-        ownerLocal ? validateOwnerLocal(item, accepted) : validate(item, stop, accepted);
-      if ("certificateId" in record) {
-        const certificate = accepted.has(record.id)
-          ? yield* automation.facts(record.certificateId)
-          : yield* record.kind === "automation-birth"
-              ? automation.birth(record.certificateId)
-              : automation.claim(record.certificateId);
-        if (target.type === "thread") {
-          if (target.thread.projectId !== certificate.binding.projectId)
-            return yield* denied("The automation cannot move to another project.");
-          if (
-            target.thread.id !== certificate.binding.threadId &&
-            !(
-              certificate.binding.kind === "spectrum" &&
-              (certificate.binding.callerThreadId === target.thread.id ||
-                certificate.binding.memberThreadIds.includes(target.thread.id))
-            )
-          ) {
-            const pending: ExecutionRecord[] = [];
-            const birth = yield* permanentForThread(target.thread.id);
-            if (birth !== undefined) pending.push(birth);
-            const seen = new Set<string>();
-            let belongs = false;
-            while (pending.length !== 0 && seen.size < 256) {
-              const owner = pending.pop()!;
-              if (seen.has(owner.id)) continue;
-              seen.add(owner.id);
-              if ("certificateId" in owner && owner.certificateId === certificate.id) {
-                belongs = true;
-                break;
-              }
-              if ("certificateId" in owner) {
-                const inherited = yield* owner.kind === "automation-birth"
-                  ? automation.birth(owner.certificateId)
-                  : automation.claim(owner.certificateId);
-                if (
-                  inherited.audience !== here ||
-                  inherited.binding.projectId !== target.thread.projectId
-                )
-                  return yield* denied("The descendant automation belongs to another destination.");
-                for (const id of inherited.recordIds) pending.push(yield* read(id));
-              }
-              if (owner.context !== undefined) {
-                const context = owner.context;
-                const ids =
-                  context.type === "run-inputs" || context.type === "task-stop"
-                    ? context.recordIds
-                    : context.type === "owned-thread"
-                      ? [context.creationRecordId, context.runRecordId]
-                      : [context.runRecordId];
-                for (const id of ids) pending.push(yield* read(id));
-              }
+  ) => Effect.Effect<void, OrchestratorMcpFailure> = Effect.fn("PeerAuthority.checkResource", {
+    attributes: routineSpan,
+  })(function* (
+    record: ExecutionRecord,
+    ceiling: PeerCeiling,
+    target: ResourceBinding,
+    stop?: StopValidation,
+    coverage?: Coverage,
+    ownerLocal: boolean = false,
+  ) {
+    const accepted = coverage ?? (yield* coverageFor(record));
+    const resolve = (item: ExecutionRecord) =>
+      ownerLocal ? validateOwnerLocal(item, accepted) : validate(item, stop, accepted);
+    if ("certificateId" in record) {
+      const certificate = accepted.has(record.id)
+        ? yield* automation.facts(record.certificateId)
+        : yield* record.kind === "automation-birth"
+            ? automation.birth(record.certificateId)
+            : automation.claim(record.certificateId);
+      if (target.type === "thread") {
+        if (target.thread.projectId !== certificate.binding.projectId)
+          return yield* denied("The automation cannot move to another project.");
+        if (
+          target.thread.id !== certificate.binding.threadId &&
+          !(
+            certificate.binding.kind === "spectrum" &&
+            (certificate.binding.callerThreadId === target.thread.id ||
+              certificate.binding.memberThreadIds.includes(target.thread.id))
+          )
+        ) {
+          const pending: ExecutionRecord[] = [];
+          const birth = yield* permanentForThread(target.thread.id);
+          if (birth !== undefined) pending.push(birth);
+          const seen = new Set<string>();
+          let belongs = false;
+          while (pending.length !== 0 && seen.size < 256) {
+            const owner = pending.pop()!;
+            if (seen.has(owner.id)) continue;
+            seen.add(owner.id);
+            if ("certificateId" in owner && owner.certificateId === certificate.id) {
+              belongs = true;
+              break;
             }
-            if (!belongs) return yield* denied("The thread is outside this accepted automation.");
+            if ("certificateId" in owner) {
+              const inherited = yield* owner.kind === "automation-birth"
+                ? automation.birth(owner.certificateId)
+                : automation.claim(owner.certificateId);
+              if (
+                inherited.audience !== here ||
+                inherited.binding.projectId !== target.thread.projectId
+              )
+                return yield* denied("The descendant automation belongs to another destination.");
+              for (const id of inherited.recordIds) pending.push(yield* read(id));
+            }
+            if (owner.context !== undefined) {
+              const context = owner.context;
+              const ids =
+                context.type === "run-inputs" || context.type === "task-stop"
+                  ? context.recordIds
+                  : context.type === "owned-thread"
+                    ? [context.creationRecordId, context.runRecordId]
+                    : [context.runRecordId];
+              for (const id of ids) pending.push(yield* read(id));
+            }
           }
-        } else if (
-          target.type === "schedule" &&
-          (certificate.binding.kind !== "schedule" ||
-            target.taskId !== certificate.binding.resourceId)
-        )
-          return yield* denied("The schedule is outside this accepted automation.");
-        for (const owner of certificate.graph.legacy)
-          if (owner.environmentId === here) {
-            yield* activeSession(owner.sessionId);
-            if (owner.ceiling.resourceScope === "created-work")
-              yield* checkCreated(owner.sessionId, target, accepted);
-          }
-        for (const id of certificate.recordIds) {
-          const owner = yield* read(id);
-          yield* checkResource(owner, yield* resolve(owner), target, stop, accepted, ownerLocal);
+          if (!belongs) return yield* denied("The thread is outside this accepted automation.");
         }
+      } else if (
+        target.type === "schedule" &&
+        (certificate.binding.kind !== "schedule" ||
+          target.taskId !== certificate.binding.resourceId)
+      )
+        return yield* denied("The schedule is outside this accepted automation.");
+      for (const owner of certificate.graph.legacy)
+        if (owner.environmentId === here) {
+          yield* activeSession(owner.sessionId);
+          if (owner.ceiling.resourceScope === "created-work")
+            yield* checkCreated(owner.sessionId, target, accepted);
+        }
+      for (const id of certificate.recordIds) {
+        const owner = yield* read(id);
+        yield* checkResource(owner, yield* resolve(owner), target, stop, accepted, ownerLocal);
+      }
+      return;
+    }
+    const context = record.context;
+    if (context?.type === "task-stop") {
+      if (target.type !== "thread")
+        return yield* denied("A stop obligation only controls its exact threads.");
+      const entry = context.targets.find((item) => item.threadId === target.thread.id);
+      if (entry === undefined)
+        return yield* denied("The effect is outside the recorded stop target set.");
+      for (const id of [...context.recordIds, ...entry.recordIds]) {
+        const owner = yield* read(id);
+        yield* checkResource(
+          owner,
+          yield* validate(owner, context, accepted),
+          target,
+          context,
+          accepted,
+        );
+      }
+      return;
+    }
+    if (context !== undefined) {
+      // Preserve each owner's predicate on the actual target, including the
+      // legacy creation owner. A copied session or scope enum is not this proof.
+      if (context.type === "legacy-thread") {
+        const imported = yield* legacy(context.threadId);
+        if (imported === undefined || imported.sessionId !== record.resourceSessionId)
+          return yield* denied("The legacy context is no longer available.");
+        yield* activeSession(imported.sessionId);
+        yield* checkCreated(imported.sessionId, target, accepted);
+      }
+      if (context.type === "owned-thread") {
+        const runOwner = yield* read(context.runRecordId);
+        const runCeiling = ownerLocal
+          ? yield* validateOwnerLocal(runOwner, accepted)
+          : yield* validate(runOwner, stop, accepted).pipe(
+              Effect.provideService(SupersedingRunContext, undefined),
+            );
+        yield* checkResource(runOwner, runCeiling, target, stop, accepted, ownerLocal);
+        const creationOwner = yield* read(context.creationRecordId);
+        const supersededBy =
+          ownerLocal || stop !== undefined
+            ? undefined
+            : yield* supersedingEnvelopeFor(creationOwner, runOwner);
+        const creationCeiling = ownerLocal
+          ? yield* validateOwnerLocal(creationOwner, accepted)
+          : yield* validate(creationOwner, stop, accepted).pipe(
+              Effect.provideService(SupersedingRunContext, supersededBy),
+            );
+        yield* checkResource(creationOwner, creationCeiling, target, stop, accepted, ownerLocal);
         return;
       }
-      const context = record.context;
-      if (context?.type === "task-stop") {
-        if (target.type !== "thread")
-          return yield* denied("A stop obligation only controls its exact threads.");
-        const entry = context.targets.find((item) => item.threadId === target.thread.id);
-        if (entry === undefined)
-          return yield* denied("The effect is outside the recorded stop target set.");
-        for (const id of [...context.recordIds, ...entry.recordIds]) {
-          const owner = yield* read(id);
-          yield* checkResource(
-            owner,
-            yield* validate(owner, context, accepted),
-            target,
-            context,
-            accepted,
-          );
-        }
-        return;
+      const ids = context.type === "run-inputs" ? context.recordIds : [context.runRecordId];
+      for (const id of ids) {
+        const owner = yield* read(id);
+        yield* checkResource(owner, yield* resolve(owner), target, stop, accepted, ownerLocal);
       }
-      if (context !== undefined) {
-        // Preserve each owner's predicate on the actual target, including the
-        // legacy creation owner. A copied session or scope enum is not this proof.
-        if (context.type === "legacy-thread") {
-          const imported = yield* legacy(context.threadId);
-          if (imported === undefined || imported.sessionId !== record.resourceSessionId)
-            return yield* denied("The legacy context is no longer available.");
-          yield* activeSession(imported.sessionId);
-          yield* checkCreated(imported.sessionId, target, accepted);
-        }
-        if (context.type === "owned-thread") {
-          const runOwner = yield* read(context.runRecordId);
-          const runCeiling = ownerLocal
-            ? yield* validateOwnerLocal(runOwner, accepted)
-            : yield* validate(runOwner, stop, accepted).pipe(
-                Effect.provideService(SupersedingRunContext, undefined),
-              );
-          yield* checkResource(runOwner, runCeiling, target, stop, accepted, ownerLocal);
-          const creationOwner = yield* read(context.creationRecordId);
-          const supersededBy =
-            ownerLocal || stop !== undefined
-              ? undefined
-              : yield* supersedingEnvelopeFor(creationOwner, runOwner);
-          const creationCeiling = ownerLocal
-            ? yield* validateOwnerLocal(creationOwner, accepted)
-            : yield* validate(creationOwner, stop, accepted).pipe(
-                Effect.provideService(SupersedingRunContext, supersededBy),
-              );
-          yield* checkResource(creationOwner, creationCeiling, target, stop, accepted, ownerLocal);
-          return;
-        }
-        const ids = context.type === "run-inputs" ? context.recordIds : [context.runRecordId];
-        for (const id of ids) {
-          const owner = yield* read(id);
-          yield* checkResource(owner, yield* resolve(owner), target, stop, accepted, ownerLocal);
-        }
-        return;
-      }
-      const sessionId = resourceSession(record);
-      if (sessionId !== null && ceiling.resourceScope === "created-work")
-        yield* checkCreated(sessionId, target, accepted);
-    },
-  );
+      return;
+    }
+    const sessionId = resourceSession(record);
+    if (sessionId !== null && ceiling.resourceScope === "created-work")
+      yield* checkCreated(sessionId, target, accepted);
+  });
   const loadResource: (
     target: ResourceTarget,
   ) => Effect.Effect<ResourceBinding, OrchestratorMcpFailure> = Effect.fn(
@@ -2581,7 +2693,9 @@ const make = Effect.gen(function* () {
       return yield* denied("The originating launch is already bound to another child thread.");
   });
   const validateReturn: (record: ExecutionRecord) => Effect.Effect<void, OrchestratorMcpFailure> =
-    Effect.fn("PeerAuthority.validateReturn")(function* (record: ExecutionRecord) {
+    Effect.fn("PeerAuthority.validateReturn", { attributes: routineSpan })(function* (
+      record: ExecutionRecord,
+    ) {
       if ("certificateId" in record) {
         const certificate = yield* record.kind === "automation-birth"
           ? automation.birth(record.certificateId)
@@ -3968,63 +4082,53 @@ const make = Effect.gen(function* () {
     check?: "operation" | "receipt" | "retirement",
   ) => Effect.Effect<"deleted" | "archived" | undefined, OrchestratorMcpFailure> = Effect.fn(
     "PeerAuthority.verifyTask",
-  )(function* (
-    scope: Invocation.McpInvocationScope,
-    input: PeerTaskLifecycleRequest,
-    check: "operation" | "receipt" | "retirement" = "operation",
-  ) {
-    yield* enroll(scope, input);
-    if (scope.client?.linked !== true) return yield* denied("An authenticated peer is required.");
-    const rows = yield* sql<{
-      record_id: string;
-      pair_json: string;
-    }>`SELECT record_id, pair_json FROM peer_return_pairs WHERE task_id = ${input.pair.taskId}`.pipe(
-      Effect.mapError(unavailable),
-    );
-    if (!rows[0] || rows[0].pair_json !== json(input.pair))
-      return yield* denied("Unknown delegated lifecycle pair.");
-    const record = yield* readInteractive(rows[0].record_id);
-    if (
-      record.sessionId !== scope.client.sessionId ||
-      record.peer.environmentId !== input.environmentId ||
-      record.peer.generation !== input.generation ||
-      input.pair.parentEnvironmentId !== input.environmentId ||
-      input.pair.childEnvironmentId !== here
-    )
-      return yield* denied("The lifecycle pair belongs to another grant generation.");
-    yield* validateReturn(record);
-    if (check === "receipt") {
-      if (input.operation.type !== "stop")
-        return yield* denied("Only an existing stop receipt can be reconciled here.");
-      return undefined;
-    }
-    const child = yield* threads
-      .getThreadShell(input.pair.childThreadId)
-      .pipe(Effect.mapError(unavailable));
-    const retired =
-      child === null || child.deletedAt !== null
-        ? ("deleted" as const)
-        : child.archivedAt !== null
-          ? ("archived" as const)
-          : undefined;
-    if (check === "retirement") return retired;
-    if (child === null || retired !== undefined)
-      return yield* denied("The delegated lifecycle pair was retired.");
-    const current = yield* grant(record.sessionId);
-    if (!record.ceiling.capabilities.includes("orchestration"))
-      return yield* denied("This pair does not permit lifecycle observation.");
-    yield* checkResource(
-      record,
-      {
-        ...record.ceiling,
-        resourceScope:
-          record.ceiling.resourceScope === "created-work" ? "created-work" : current.resourceScope,
-      },
-      { type: "thread", thread: child },
-    );
-    if (input.operation.type === "view" && input.operation.resource !== undefined) {
-      if (input.operation.resource.environmentId !== here)
-        return yield* denied("The lifecycle resource belongs to another destination.");
+    { attributes: routineSpan },
+  )(
+    function* (
+      scope: Invocation.McpInvocationScope,
+      input: PeerTaskLifecycleRequest,
+      check: "operation" | "receipt" | "retirement" = "operation",
+    ) {
+      yield* enroll(scope, input);
+      if (scope.client?.linked !== true) return yield* denied("An authenticated peer is required.");
+      const rows = yield* sql<{
+        record_id: string;
+        pair_json: string;
+      }>`SELECT record_id, pair_json FROM peer_return_pairs WHERE task_id = ${input.pair.taskId}`.pipe(
+        Effect.mapError(unavailable),
+      );
+      if (!rows[0] || rows[0].pair_json !== json(input.pair))
+        return yield* denied("Unknown delegated lifecycle pair.");
+      const record = yield* readInteractive(rows[0].record_id);
+      if (
+        record.sessionId !== scope.client.sessionId ||
+        record.peer.environmentId !== input.environmentId ||
+        record.peer.generation !== input.generation ||
+        input.pair.parentEnvironmentId !== input.environmentId ||
+        input.pair.childEnvironmentId !== here
+      )
+        return yield* denied("The lifecycle pair belongs to another grant generation.");
+      yield* validateReturn(record);
+      if (check === "receipt") {
+        if (input.operation.type !== "stop")
+          return yield* denied("Only an existing stop receipt can be reconciled here.");
+        return undefined;
+      }
+      const child = yield* threads
+        .getThreadShell(input.pair.childThreadId)
+        .pipe(Effect.mapError(unavailable));
+      const retired =
+        child === null || child.deletedAt !== null
+          ? ("deleted" as const)
+          : child.archivedAt !== null
+            ? ("archived" as const)
+            : undefined;
+      if (check === "retirement") return retired;
+      if (child === null || retired !== undefined)
+        return yield* denied("The delegated lifecycle pair was retired.");
+      const current = yield* grant(record.sessionId);
+      if (!record.ceiling.capabilities.includes("orchestration"))
+        return yield* denied("This pair does not permit lifecycle observation.");
       yield* checkResource(
         record,
         {
@@ -4034,11 +4138,27 @@ const make = Effect.gen(function* () {
               ? "created-work"
               : current.resourceScope,
         },
-        yield* loadResource({ type: "thread", threadId: input.operation.resource.threadId }),
+        { type: "thread", thread: child },
       );
-    }
-    return undefined;
-  });
+      if (input.operation.type === "view" && input.operation.resource !== undefined) {
+        if (input.operation.resource.environmentId !== here)
+          return yield* denied("The lifecycle resource belongs to another destination.");
+        yield* checkResource(
+          record,
+          {
+            ...record.ceiling,
+            resourceScope:
+              record.ceiling.resourceScope === "created-work"
+                ? "created-work"
+                : current.resourceScope,
+          },
+          yield* loadResource({ type: "thread", threadId: input.operation.resource.threadId }),
+        );
+      }
+      return undefined;
+    },
+    (effect) => withVerificationCache(effect),
+  );
   // A person reaches a run as a `user` message from web or mobile;
   // agents and the server stamp their own provenance.
   const isOwnerInput = Effect.fn("PeerAuthority.isOwnerInput")(function* (
@@ -4084,6 +4204,7 @@ const make = Effect.gen(function* () {
   }, Effect.mapError(unavailable));
   const checkEffect: PeerAuthority["Service"]["checkEffect"] = Effect.fn(
     "PeerAuthority.checkEffect",
+    { attributes: routineSpan },
   )(function* (effectId, threadId) {
     const rows = yield* sql<{
       record_id: string;
@@ -4741,6 +4862,7 @@ const make = Effect.gen(function* () {
     returnNotice,
     registerPair,
     bindTargetThread,
+    withVerificationCache,
     browserExportGranted,
     authorizeVault,
     authorizeBrowserExport,
@@ -4807,6 +4929,11 @@ const make = Effect.gen(function* () {
         )
         .pipe(
           Effect.catchTags({ SqlError: () => Effect.fail(unavailable()) }),
+          Effect.tap((next) =>
+            Effect.sync(() => {
+              grantCache.set(input.sessionId, next);
+            }),
+          ),
           Effect.tap(() => wakeDisables),
         ),
     ),

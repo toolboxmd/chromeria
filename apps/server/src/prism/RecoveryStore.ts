@@ -32,6 +32,9 @@ const make = Effect.gen(function* () {
     thread_id TEXT PRIMARY KEY, original_run_id TEXT NOT NULL, source_run_id TEXT NOT NULL,
     state TEXT NOT NULL, payload_json TEXT NOT NULL
   )`;
+  yield* sql`CREATE INDEX IF NOT EXISTS fork_prism_recovery_open
+    ON fork_prism_recovery(thread_id, source_run_id)
+    WHERE state NOT IN ('closed','cancelled')`;
   const get = Effect.fn("RecoveryStore.get")(function* (threadId: ThreadId) {
     const rows = yield* sql<{
       payload_json: string;

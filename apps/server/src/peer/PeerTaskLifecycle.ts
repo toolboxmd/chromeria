@@ -1,3 +1,5 @@
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { routineSpan } from "@t3tools/shared/observability";
 import * as Receipts from "../orchestration-v2/CommandReceiptStore.ts";
 import { PROCESS_BOUND_EFFECT_TYPES, EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
 import {
@@ -145,8 +147,88 @@ const make = Effect.gen(function* () {
       code: "orchestration_error",
       message: "The delegated lifecycle observation is unavailable.",
     });
+  // Cache each root job's descendant thread set across settled polls; invalidate on subagent or retirement events.
+  const MAX_DESCENDANT_CACHE_ROOTS = 2048;
+  const descendantCache = new Map<ThreadId, ReadonlySet<string>>();
+  const threadToRoots = new Map<string, Set<ThreadId>>();
+  let descendantCacheSeq = 0;
+  const evictDescendantRoot = (root: ThreadId) => {
+    const cached = descendantCache.get(root);
+    if (cached === undefined) return;
+    descendantCache.delete(root);
+    for (const member of cached) {
+      const roots = threadToRoots.get(member);
+      if (roots === undefined) continue;
+      roots.delete(root);
+      if (roots.size === 0) threadToRoots.delete(member);
+    }
+  };
+  const cacheDescendantRoot = (root: ThreadId, jobThreads: ReadonlySet<string>) => {
+    evictDescendantRoot(root);
+    if (descendantCache.size >= MAX_DESCENDANT_CACHE_ROOTS) {
+      const oldest = descendantCache.keys().next().value;
+      if (oldest !== undefined) evictDescendantRoot(oldest);
+    }
+    descendantCache.set(root, jobThreads);
+    for (const member of jobThreads) {
+      let roots = threadToRoots.get(member);
+      if (roots === undefined) {
+        roots = new Set();
+        threadToRoots.set(member, roots);
+      }
+      roots.add(root);
+    }
+  };
+  const syncDescendantCache = Effect.fnUntraced(function* (through: number) {
+    if (descendantCache.size === 0) {
+      descendantCacheSeq = through;
+      return;
+    }
+    if (through === descendantCacheSeq) return;
+    if (through < descendantCacheSeq || through - descendantCacheSeq > 5_000) {
+      descendantCache.clear();
+      threadToRoots.clear();
+      descendantCacheSeq = through;
+      return;
+    }
+    const changed = yield* sql<{ readonly stream_id: string }>`
+      SELECT DISTINCT stream_id FROM orchestration_events
+      WHERE sequence > ${descendantCacheSeq}
+        AND sequence <= ${through}
+        AND application_event_version = 2
+        AND aggregate_kind = 'thread'
+        AND event_type IN ('subagent.updated', 'thread.archived', 'thread.unarchived', 'thread.deleted')
+    `.pipe(NodeSqliteClient.readOnly);
+    for (const { stream_id } of changed) {
+      const roots = threadToRoots.get(stream_id);
+      if (roots === undefined) continue;
+      for (const root of Array.from(roots)) evictDescendantRoot(root);
+    }
+    descendantCacheSeq = through;
+  });
+  const resolveJobThreads = Effect.fnUntraced(function* (rootThreadId: ThreadId) {
+    const cached = descendantCache.get(rootThreadId);
+    if (cached !== undefined) return cached;
+    // The same threads the job's snapshot sequence covers.
+    const threadsOfJob = new Set<string>([rootThreadId]);
+    const queue: Array<ThreadId> = [rootThreadId];
+    for (let index = 0; index < queue.length && threadsOfJob.size < 256; index++) {
+      const records = yield* threads.getThreadRecords(queue[index]!, ["subagents"]);
+      // Like `observe`, a retired descendant counts but its own work does not.
+      if (index > 0 && (records.thread.archivedAt !== null || records.thread.deletedAt !== null))
+        continue;
+      for (const task of records.subagents) {
+        if (threadsOfJob.size >= 256) break;
+        if (task.childThreadId === null || threadsOfJob.has(task.childThreadId)) continue;
+        threadsOfJob.add(task.childThreadId);
+        queue.push(task.childThreadId);
+      }
+    }
+    cacheDescendantRoot(rootThreadId, threadsOfJob);
+    return threadsOfJob;
+  });
   // Result pages belong to a terminal commit, not today's mutable message projection.
-  const resultAt = Effect.fn("PeerTaskLifecycle.resultAt")(function* (
+  const resultAt = Effect.fn("PeerTaskLifecycle.resultAt", { attributes: routineSpan })(function* (
     threadId: ThreadId,
     runId: OrchestrationV2Run["id"],
     sequence: number,
@@ -838,50 +920,53 @@ const make = Effect.gen(function* () {
           });
         const changes = yield* recovery.subscribe;
         const through = yield* events.latestSequence();
+        yield* syncDescendantCache(through);
         const active = new Set<NodeId>();
-        const watched: Array<{ readonly taskId: NodeId; readonly threads: Set<string> }> = [];
-        for (const { pair, after, afterSnapshot } of input.tasks) {
-          const quietThreads = yield* Effect.gen(function* () {
-            yield* authority.verifyTask(scope, {
-              environmentId: input.environmentId,
-              generation: input.generation,
-              pair,
-              operation: { type: "observe", after: 0, wait: true },
-            });
-            // The same threads the job's snapshot sequence covers.
-            const threadsOfJob = new Set<string>([pair.childThreadId]);
-            const queue = [pair.childThreadId];
-            for (let index = 0; index < queue.length && threadsOfJob.size < 256; index++) {
-              const records = yield* threads.getThreadRecords(queue[index]!, ["subagents"]);
-              // Like `observe`, a retired descendant counts but its own work does not.
-              if (
-                index > 0 &&
-                (records.thread.archivedAt !== null || records.thread.deletedAt !== null)
-              )
-                continue;
-              for (const task of records.subagents) {
-                if (threadsOfJob.size >= 256) break;
-                if (task.childThreadId === null || threadsOfJob.has(task.childThreadId)) continue;
-                threadsOfJob.add(task.childThreadId);
-                queue.push(task.childThreadId);
-              }
+        const watched: Array<{ readonly taskId: NodeId; readonly threads: ReadonlySet<string> }> =
+          [];
+        yield* (authority.withVerificationCache ?? ((effect) => effect))(
+          Effect.gen(function* () {
+            for (const { pair, after, afterSnapshot } of input.tasks) {
+              const quietThreads = yield* Effect.gen(function* () {
+                yield* authority.verifyTask(scope, {
+                  environmentId: input.environmentId,
+                  generation: input.generation,
+                  pair,
+                  operation: { type: "observe", after: 0, wait: true },
+                });
+                const threadsOfJob = yield* resolveJobThreads(pair.childThreadId);
+                if (through <= afterSnapshot && through <= after) return threadsOfJob;
+                // As `observe` would answer at once: a later root revision moves its cursor,
+                // and a later revision anywhere in the job moves its snapshot.
+                const later = yield* sql<{
+                  sequence: number;
+                }>`SELECT sequence FROM ${threadEvents} AND stream_id IN ${sql.in([...threadsOfJob])} AND (sequence>${afterSnapshot} OR (stream_id=${pair.childThreadId} AND sequence>${after})) AND event_type IN ${sql.in(lifecycleTypes)} AND (event_type!='turn-item.updated' OR json_extract(payload_json,'$.type') IN ${sql.in(requestItemTypes)}) LIMIT 1`.pipe(
+                  NodeSqliteClient.readOnly,
+                );
+                return later.length > 0 ? undefined : threadsOfJob;
+              }).pipe(
+                // A job that cannot be watched is named, so its own follower meets the refusal.
+                Effect.orElseSucceed(() => undefined),
+              );
+              if (quietThreads === undefined) active.add(pair.taskId);
+              else watched.push({ taskId: pair.taskId, threads: quietThreads });
             }
-            // As `observe` would answer at once: a later root revision moves its cursor,
-            // and a later revision anywhere in the job moves its snapshot.
-            const later = yield* sql<{
-              sequence: number;
-            }>`SELECT sequence FROM ${threadEvents} AND stream_id IN ${sql.in([...threadsOfJob])} AND (sequence>${afterSnapshot} OR (stream_id=${pair.childThreadId} AND sequence>${after})) AND event_type IN ${sql.in(lifecycleTypes)} AND (event_type!='turn-item.updated' OR json_extract(payload_json,'$.type') IN ${sql.in(requestItemTypes)}) LIMIT 1`;
-            return later.length > 0 ? undefined : threadsOfJob;
-          }).pipe(
-            // A job that cannot be watched is named, so its own follower meets the refusal.
-            Effect.orElseSucceed(() => undefined),
-          );
-          if (quietThreads === undefined) active.add(pair.taskId);
-          else watched.push({ taskId: pair.taskId, threads: quietThreads });
-        }
+          }),
+        );
         if (active.size > 0 || watched.length === 0) return { active: [...active] };
-        const owners = (threadId: string) =>
-          watched.filter((job) => job.threads.has(threadId)).map((job) => job.taskId);
+        const ownersByThread = new Map<string, Array<NodeId>>();
+        for (const job of watched) {
+          for (const threadId of job.threads) {
+            let list = ownersByThread.get(threadId);
+            if (list === undefined) {
+              list = [];
+              ownersByThread.set(threadId, list);
+            }
+            list.push(job.taskId);
+          }
+        }
+        const emptyOwners: ReadonlyArray<NodeId> = [];
+        const owners = (threadId: string) => ownersByThread.get(threadId) ?? emptyOwners;
         const woken = yield* threads.streamStoredEventsFrom({ afterSequence: through }).pipe(
           Stream.filter(
             (stored) =>

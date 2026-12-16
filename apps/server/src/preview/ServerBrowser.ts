@@ -1157,6 +1157,13 @@ const make = Effect.gen(function* () {
     profilesDir: NodePath.join(config.stateDir, "server-browser", "profiles"),
     idleBrowserMs: 5 * 60_000,
     idleProfileTrimMs: 60_000,
+    idleProfileCloseMs: 15 * 60_000,
+    isProfileIdle: (_profileId, context) => {
+      for (const tab of tabs.values()) {
+        if (tab.page.context() === context) return false;
+      }
+      return true;
+    },
     executable: () => runPromise(previewBrowser.executable),
     // An agent scope keeps Chrome out of the server's memory protection and OOM score.
     launcher: async (executable) => {

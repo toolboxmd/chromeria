@@ -357,8 +357,12 @@ export const extract = (
 
 const escape = (c: string) => c.replace(/[.*+?^${}()|[\]\\/]/gu, "\\$&");
 
+const globRegexCache = new Map<string, RegExp>();
+
 /** `**` spans directories, `*` and `?` stay inside one path part. */
 export const globRegex = (pattern: string) => {
+  const cached = globRegexCache.get(pattern);
+  if (cached !== undefined) return cached;
   let out = "";
   let i = 0;
   while (i < pattern.length) {
@@ -379,7 +383,13 @@ export const globRegex = (pattern: string) => {
       i += 1;
     }
   }
-  return new RegExp(`^${out}$`, "u");
+  const compiled = new RegExp(`^${out}$`, "u");
+  if (globRegexCache.size >= 4096) {
+    const oldest = globRegexCache.keys().next().value;
+    if (oldest !== undefined) globRegexCache.delete(oldest);
+  }
+  globRegexCache.set(pattern, compiled);
+  return compiled;
 };
 
 export interface EntryKeys {

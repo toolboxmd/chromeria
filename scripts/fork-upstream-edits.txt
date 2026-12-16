@@ -508,8 +508,7 @@ packages/client-runtime/src/work-log/itemDetail.ts
 packages/shared/src/orchestrationV2PendingBackgroundWork.test.ts
 packages/shared/src/orchestrationV2PendingBackgroundWork.ts
 
-apps/server/src/persistence/Migrations/063_DropUnusedV1Projections.ts
-apps/server/src/persistence/Migrations/063_DropUnusedV1Projections.test.ts
+apps/server/src/orchestration-v2/ProjectionMaintenance.ts
 packages/source-control-github/package.json
 apps/server/src/sourceControl/builtInDrivers.ts
 apps/web/src/components/chat/RightPanelSurfaceContent.tsx

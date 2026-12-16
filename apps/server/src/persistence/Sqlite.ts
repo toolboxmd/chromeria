@@ -23,6 +23,7 @@ import { ensureScheduledTaskOriginsSchema } from "./forkScheduledTaskOriginsSche
 import { ensureScheduledTaskRunsIndex } from "./forkScheduledTaskRunsSchema.ts";
 import { ensureOutboundMessages } from "../promachos/OutboundMessages.ts";
 import { ensureThreadPeopleSchema } from "./forkThreadPeopleSchema.ts";
+import { dropUnusedV1Projections } from "./forkV1Migrations.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
@@ -118,6 +119,7 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
       yield* ensureScheduledTaskOriginsSchema;
       yield* ensureScheduledTaskBareSchema;
       yield* ensureExecutionPurposeSchema;
+      yield* dropUnusedV1Projections;
     }).pipe(Effect.withSpan("Sqlite.setup")),
   );
 

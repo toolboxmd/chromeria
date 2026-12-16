@@ -82,6 +82,22 @@ const STARTUP_BYTES = 4 * MAX_BODY_BYTES;
 const TRANSCRIPT_USERS = 6;
 const TRANSCRIPT_REPLIES = 100;
 const TRANSCRIPT_SINCE = 100;
+const STORE_CACHE_TTL_MS = 3_000;
+const DIR_CACHE_TTL_MS = 5_000;
+const BEFORE_DONE_GRACE_MS = 15_000;
+const PRUNE_INTERVAL_SECONDS = 3_600;
+/** TTL for cached ContextMD store loads; tests may override to 0 or advance TestClock. */
+export const StoreCacheTtlMs = Context.Reference<number>(
+  "t3/contextmd/ContextmdServing/StoreCacheTtlMs",
+  { defaultValue: () => STORE_CACHE_TTL_MS },
+);
+const EMPTY_LIBRARY: Store.Library = {
+  entries: [],
+  cue: [],
+  owners: {},
+  errors: [],
+  legacy: [],
+};
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -372,7 +388,86 @@ const make = Effect.gen(function* () {
   }
   const { db, state } = opened.value;
   const clock = yield* Clock.Clock;
+  const storeCacheTtlMs = yield* StoreCacheTtlMs;
   const parsed: ParseCache = new Map();
+  const configCache: Select.ConfigCache = new Map();
+  const libraryDirCache = new Map<
+    string,
+    { readonly value: string | null; readonly expiresAtMs: number }
+  >();
+  const headCommitCache = new Map<
+    string,
+    { readonly value: string | null; readonly expiresAtMs: number }
+  >();
+  const storeCache = new Map<
+    string,
+    { readonly library: Store.Library; readonly expiresAtMs: number }
+  >();
+  const watchedStoreDirs = new Set<string>();
+  const recentJoinedRuns = new Map<
+    string,
+    { readonly runId: string; readonly threadId: string; readonly seenAtMs: number }
+  >();
+  const watchStoreDir = (directory: string) => {
+    if (watchedStoreDirs.has(directory)) return Effect.void;
+    watchedStoreDirs.add(directory);
+    return fileSystem.watch(directory).pipe(
+      Stream.runForEach(() =>
+        Effect.sync(() => {
+          storeCache.clear();
+          headCommitCache.clear();
+        }),
+      ),
+      Effect.catchCause(() =>
+        Effect.sync(() => {
+          watchedStoreDirs.delete(directory);
+        }),
+      ),
+      Effect.forkIn(serviceScope),
+      Effect.asVoid,
+    );
+  };
+  const cachedLibraryDir = Effect.fnUntraced(function* (directory: string) {
+    const nowMs = clock.currentTimeMillisUnsafe();
+    const hit = libraryDirCache.get(directory);
+    if (hit !== undefined && nowMs < hit.expiresAtMs) return hit.value;
+    const value = yield* Store.libraryDir(directory);
+    if (libraryDirCache.size >= 512) {
+      const oldest = libraryDirCache.keys().next().value;
+      if (oldest !== undefined) libraryDirCache.delete(oldest);
+    }
+    libraryDirCache.set(directory, { value, expiresAtMs: nowMs + DIR_CACHE_TTL_MS });
+    return value;
+  });
+  const cachedHeadCommit = Effect.fnUntraced(function* (directory: string) {
+    const nowMs = clock.currentTimeMillisUnsafe();
+    const hit = headCommitCache.get(directory);
+    if (hit !== undefined && nowMs < hit.expiresAtMs) return hit.value;
+    const value = yield* Store.headCommit(directory);
+    if (headCommitCache.size >= 512) {
+      const oldest = headCommitCache.keys().next().value;
+      if (oldest !== undefined) headCommitCache.delete(oldest);
+    }
+    headCommitCache.set(directory, { value, expiresAtMs: nowMs + DIR_CACHE_TTL_MS });
+    return value;
+  });
+  const cachedLoadStore = Effect.fnUntraced(function* (sources: ReadonlyArray<Store.Source>) {
+    if (storeCacheTtlMs <= 0) return yield* Store.load(sources, parsed);
+    const nowMs = clock.currentTimeMillisUnsafe();
+    const key = sources.map((s) => `${s.registered ? "1" : "0"}:${s.directory}`).join("\0");
+    const hit = storeCache.get(key);
+    if (hit !== undefined && nowMs < hit.expiresAtMs) return hit.library;
+    const library = yield* Store.load(sources, parsed);
+    if (storeCache.size >= 64) {
+      const oldest = storeCache.keys().next().value;
+      if (oldest !== undefined) storeCache.delete(oldest);
+    }
+    storeCache.set(key, { library, expiresAtMs: nowMs + storeCacheTtlMs });
+    for (const root of Object.keys(library.owners)) {
+      yield* watchStoreDir(root);
+    }
+    return library;
+  });
   const startups = new Map<string, PendingStartup>();
   const recovering = new Map<
     string,
@@ -426,7 +521,7 @@ const make = Effect.gen(function* () {
       text,
       bytes: Buffer.byteLength(text, "utf8"),
       owners: {
-        [path.dirname(candidate.entry)]: yield* Store.headCommit(path.dirname(candidate.entry)),
+        [path.dirname(candidate.entry)]: yield* cachedHeadCommit(path.dirname(candidate.entry)),
       },
     } satisfies SessionInstructions;
   });
@@ -765,11 +860,18 @@ const make = Effect.gen(function* () {
         WHERE status = 'running'`.pipe(
         Effect.catchCause((cause) => Effect.logWarning("ContextMD index not created", { cause })),
       );
+      let lastPrunedAt = 0;
+      let pruneBacklog = false;
       yield* nowSeconds.pipe(
         Effect.flatMap((now) =>
           Effect.sync(() => {
             state.heartbeat(now);
             state.releaseStale(now);
+            if (pruneBacklog || now - lastPrunedAt >= PRUNE_INTERVAL_SECONDS) {
+              const deleted = state.pruneOld(now);
+              lastPrunedAt = now;
+              pruneBacklog = deleted >= 2000;
+            }
           }),
         ),
         Effect.repeat(Schedule.spaced("30 seconds")),
@@ -790,17 +892,76 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const resolveRun = (session: string) =>
-    sql<{ readonly run_id: string; readonly thread_id: string }>`
-      SELECT DISTINCT run_id, thread_id FROM orchestration_v2_projection_run_attempts
-      WHERE status = 'running' AND json_extract(payload_json, '$.nativeThreadId') = ${session}`.pipe(
-      Effect.map((rows): RunJoin => {
-        if (rows.length === 0) return { type: "unjoined" };
-        if (rows.length > 1) return { type: "ambiguous" };
-        return { type: "run", runId: rows[0]!.run_id, threadId: rows[0]!.thread_id };
-      }),
-      Effect.orElseSucceed((): RunJoin => ({ type: "unjoined" })),
-    );
+  const rememberJoinedRun = (session: string, runId: string, threadId: string) => {
+    if (recentJoinedRuns.size >= 1024) {
+      const oldest = recentJoinedRuns.keys().next().value;
+      if (oldest !== undefined) recentJoinedRuns.delete(oldest);
+    }
+    recentJoinedRuns.set(session, {
+      runId,
+      threadId,
+      seenAtMs: clock.currentTimeMillisUnsafe(),
+    });
+  };
+  const resolveRun = Effect.fnUntraced(
+    function* (session: string, kind?: string) {
+      const rows = yield* sql<{ readonly run_id: string; readonly thread_id: string }>`
+        SELECT DISTINCT run_id, thread_id FROM orchestration_v2_projection_run_attempts
+        WHERE status = 'running' AND json_extract(payload_json, '$.nativeThreadId') = ${session}`;
+      if (rows.length > 1) return { type: "ambiguous" } as RunJoin;
+      if (rows.length === 1) {
+        rememberJoinedRun(session, rows[0]!.run_id, rows[0]!.thread_id);
+        return { type: "run", runId: rows[0]!.run_id, threadId: rows[0]!.thread_id } as RunJoin;
+      }
+      // Stop (`before_done`) hooks can arrive just after the run attempt completes.
+      if (kind === "before_done") {
+        const nowMs = clock.currentTimeMillisUnsafe();
+        const recent = recentJoinedRuns.get(session);
+        if (recent !== undefined && nowMs - recent.seenAtMs <= BEFORE_DONE_GRACE_MS) {
+          const runRows = yield* sql<{
+            readonly status: string;
+            readonly completed_at: string | null;
+          }>`SELECT status, completed_at FROM orchestration_v2_projection_runs WHERE run_id = ${recent.runId} LIMIT 1`;
+          const runRow = runRows[0];
+          if (
+            runRow !== undefined &&
+            (runRow.status === "running" ||
+              (runRow.completed_at !== null &&
+                nowMs - Date.parse(runRow.completed_at) <= BEFORE_DONE_GRACE_MS))
+          ) {
+            return { type: "run", runId: recent.runId, threadId: recent.threadId } as RunJoin;
+          }
+        }
+        const recentAttempts = yield* sql<{
+          readonly run_id: string;
+          readonly thread_id: string;
+          readonly completed_at: string | null;
+        }>`
+          SELECT run_id, thread_id, json_extract(payload_json, '$.completedAt') AS completed_at
+          FROM (
+            SELECT run_id, thread_id, payload_json
+            FROM orchestration_v2_projection_run_attempts
+            ORDER BY rowid DESC
+            LIMIT 64
+          )
+          WHERE json_extract(payload_json, '$.nativeThreadId') = ${session}
+        `;
+        const inGrace = recentAttempts.filter(
+          (row) =>
+            row.completed_at !== null &&
+            nowMs - Date.parse(row.completed_at) <= BEFORE_DONE_GRACE_MS,
+        );
+        const uniqueRuns = new Map(inGrace.map((row) => [row.run_id, row.thread_id] as const));
+        if (uniqueRuns.size === 1) {
+          const [runId, threadId] = [...uniqueRuns.entries()][0]!;
+          rememberJoinedRun(session, runId, threadId);
+          return { type: "run", runId, threadId } as RunJoin;
+        }
+      }
+      return { type: "unjoined" } as RunJoin;
+    },
+    Effect.orElseSucceed((): RunJoin => ({ type: "unjoined" })),
+  );
 
   const pruneStartups = (now: number) =>
     Effect.sync(() => {
@@ -919,8 +1080,15 @@ const make = Effect.gen(function* () {
     ) {
       const m = selection.moment;
       if (config.cueUrl === null || library.cue.length === 0) return null;
-      if (!["user_message", "pre_tool", "tool_result", "tool_failure"].includes(m.kind))
+      const allowPreTool = config.cuePreTool === true;
+      if (m.kind === "pre_tool" || m.kind === "tool_result") {
+        if (!allowPreTool) return null;
+      } else if (m.kind === "tool_failure") {
+        // Fallback only when no exact key matched this failure.
+        if (selection.candidates.length > 0) return null;
+      } else if (m.kind !== "user_message") {
         return null;
+      }
       if (m.kind !== "user_message" && m.tool_use_id === null) return null;
       const client = cueClient(config.cueUrl);
       const key = `${harness}\0${m.session}\0${m.tool_use_id ?? ""}`;
@@ -1071,7 +1239,6 @@ const make = Effect.gen(function* () {
         }
         const replay = state.replayed(delivery, request.pointerDelivery);
         if (replay !== undefined) return { reply: replay };
-        state.releaseStale(startedAt);
         if (!mapped) {
           yield* unserved("unmapped");
           return { reply: { status: 204 } as const };
@@ -1095,14 +1262,17 @@ const make = Effect.gen(function* () {
           const { kind, session, toolUseId } = identity.value;
           known = { kind, session, toolUseId };
         }
-        const selected = yield* during("config", Select.loadConfig(servingConfig)).pipe(
+        const selected = yield* during(
+          "config",
+          Select.loadConfig(servingConfig, configCache),
+        ).pipe(
           Effect.flatMap((config) =>
             Effect.gen(function* () {
               const identity = yield* Select.identify(harness, raw.value);
               const join = yield* during(
                 "run_join",
                 Effect.gen(function* () {
-                  let join = yield* resolveRun(identity.session);
+                  let join = yield* resolveRun(identity.session, identity.kind);
                   if (
                     mode.type !== "hook" ||
                     join.type !== "unjoined" ||
@@ -1111,7 +1281,8 @@ const make = Effect.gen(function* () {
                     return join;
                   const starting = yield* sql`SELECT 1 FROM orchestration_v2_projection_runs
                   WHERE status = 'starting' LIMIT 1`;
-                  if (starting.length === 0) return yield* resolveRun(identity.session);
+                  if (starting.length === 0)
+                    return yield* resolveRun(identity.session, identity.kind);
                   yield* pruneStartups(startedAt);
                   startup = startups.get(delivery);
                   if (startup === undefined) {
@@ -1142,7 +1313,7 @@ const make = Effect.gen(function* () {
                   }
                   // Retain before rechecking so a concurrent registration cannot be missed.
                   // No exact identity means we cannot distinguish an outside hook from startup.
-                  join = yield* resolveRun(identity.session);
+                  join = yield* resolveRun(identity.session, identity.kind);
                   return join;
                 }),
               );
@@ -1152,29 +1323,47 @@ const make = Effect.gen(function* () {
                   status: "unjoined" as const,
                   reason: "awaiting_registration",
                 };
+              if (join.type !== "run") {
+                return {
+                  type: "unjoined" as const,
+                  status: join.type,
+                  reason: undefined,
+                };
+              }
               // Registration returns before recovery. The first subsequent hook waits here,
               // inside its own budget; neither the original hook nor recovery waits on itself.
-              if (mode.type === "hook" && startup === undefined && join.type === "run") {
+              if (mode.type === "hook" && startup === undefined) {
                 const recovery = recovering.get(identity.session);
                 if (recovery?.runId === join.runId) {
                   waitedForRecovery = true;
                   yield* Deferred.await(recovery.ready);
                 }
               }
-              const directory =
-                join.type === "run"
-                  ? yield* during("project_directory", threadDirectory(join.threadId))
-                  : null;
+              // `before_done` never matches exact keys, session_start files, or Cue; skip store I/O.
+              if (identity.kind === "before_done") {
+                const selection = yield* during(
+                  "selection",
+                  Select.select(harness, raw.value, config, EMPTY_LIBRARY),
+                );
+                return {
+                  type: "selected" as const,
+                  selection,
+                  config,
+                  library: EMPTY_LIBRARY,
+                  join,
+                };
+              }
+              const directory = yield* during("project_directory", threadDirectory(join.threadId));
               const project =
                 directory === null
                   ? null
-                  : yield* during("satrapy_discovery", Store.libraryDir(directory));
+                  : yield* during("satrapy_discovery", cachedLibraryDir(directory));
               const sources = [
                 ...(project === null ? [] : [{ directory: project, registered: false }]),
                 ...config.exactKeys.map((directory) => ({ directory, registered: true })),
                 ...config.cue.map((directory) => ({ directory, registered: true })),
               ];
-              const library = yield* during("library_load", Store.load(sources, parsed));
+              const library = yield* during("library_load", cachedLoadStore(sources));
               const selection = yield* during(
                 "selection",
                 Select.select(harness, raw.value, config, library),
@@ -1202,11 +1391,17 @@ const make = Effect.gen(function* () {
           }),
         );
         if (selected.type !== "selected") {
-          yield* unserved(selected.status, { ...known, reason: selected.reason });
-          return { reply: { status: 204 } as const, retainStartup: selected.status === "unjoined" };
+          yield* unserved(selected.status, {
+            ...known,
+            ...(selected.reason === undefined ? {} : { reason: selected.reason }),
+          });
+          return {
+            reply: { status: 204 } as const,
+            retainStartup: selected.type === "retained",
+          };
         }
         let selection: Selection = selected.selection;
-        let join = selected.join;
+        let join: RunJoin = selected.join;
         const configured = yield* during(
           "pointer_configured",
           withFiles(Select.configuredGreatLibrary(selected.config)),

@@ -151,6 +151,7 @@ export interface Unserved {
   readonly delivery: string | null;
   readonly status:
     | "unjoined"
+    | "ambiguous"
     | "unmapped"
     | "bad_config"
     | "bad_event"
@@ -333,9 +334,14 @@ interface Claim {
 
 export class ServingState {
   private readonly db: NodeSqlite.DatabaseSync;
+  private readonly stmts = new Map<string, NodeSqlite.StatementSync>();
+  private readonly recent204 = new Set<string>();
+  private lastOwnersJson: string | null = null;
   constructor(db: NodeSqlite.DatabaseSync) {
     this.db = db;
     db.exec("PRAGMA journal_mode = WAL");
+    db.exec("PRAGMA synchronous = NORMAL");
+    db.exec("PRAGMA temp_store = MEMORY");
     db.exec("PRAGMA busy_timeout = 100");
     db.exec(SCHEMA);
     for (const [table, column, type] of ADDED_COLUMNS) {
@@ -348,6 +354,16 @@ export class ServingState {
     }
     db.exec(`CREATE INDEX IF NOT EXISTS deliveries_shown_due
       ON deliveries(shown_next) WHERE shown_next IS NOT NULL`);
+    db.exec(`CREATE INDEX IF NOT EXISTS candidates_delivery
+      ON candidates(delivery) WHERE delivery IS NOT NULL`);
+    db.exec(`CREATE INDEX IF NOT EXISTS candidates_moment_reserved
+      ON candidates(moment_id) WHERE stage = 'reserved'`);
+    db.exec(`CREATE INDEX IF NOT EXISTS reads_pending
+      ON reads(pending_tool_use_id, read_at) WHERE pending_tool_use_id IS NOT NULL`);
+    db.exec(`CREATE INDEX IF NOT EXISTS claims_pending_deny
+      ON claims(harness, session) WHERE kind = 'deny' AND settled = 1 AND evidence = 'projection' AND checked IS NULL`);
+    db.exec(`CREATE INDEX IF NOT EXISTS moments_received_at
+      ON moments(received_at)`);
     // Before user_version 1, moments.server_ms held seconds; convert those rows once.
     this.tx(() => {
       const { user_version } = this.get<{ user_version: number }>("PRAGMA user_version")!;
@@ -356,6 +372,23 @@ export class ServingState {
         db.exec("PRAGMA user_version = 1");
       }
     });
+  }
+
+  private stmt(sql: string): NodeSqlite.StatementSync {
+    let prepared = this.stmts.get(sql);
+    if (prepared === undefined) {
+      prepared = this.db.prepare(sql);
+      this.stmts.set(sql, prepared);
+    }
+    return prepared;
+  }
+
+  private remember204(delivery: string) {
+    if (this.recent204.size >= 4096) {
+      const oldest = this.recent204.values().next().value;
+      if (oldest !== undefined) this.recent204.delete(oldest);
+    }
+    this.recent204.add(delivery);
   }
 
   private tx<A>(f: () => A): A {
@@ -371,15 +404,15 @@ export class ServingState {
   }
 
   private get<T>(sql: string, ...params: Array<string | number | null>): T | undefined {
-    return this.db.prepare(sql).get(...params) as T | undefined;
+    return this.stmt(sql).get(...params) as T | undefined;
   }
 
   private all<T>(sql: string, ...params: Array<string | number | null>): T[] {
-    return this.db.prepare(sql).all(...params) as T[];
+    return this.stmt(sql).all(...params) as T[];
   }
 
   private run(sql: string, ...params: Array<string | number | null>) {
-    return this.db.prepare(sql).run(...params);
+    return this.stmt(sql).run(...params);
   }
 
   /** The stored reply of a delivery id already handled, so a repeated delivery is not charged twice. */
@@ -388,9 +421,6 @@ export class ServingState {
       "SELECT status, body FROM deliveries WHERE delivery = ?",
       delivery,
     );
-    if (!row) return undefined;
-    const ordinary: Reply =
-      row.status === 200 && row.body !== null ? { status: 200, body: row.body } : { status: 204 };
     const pointer =
       pointerDelivery === undefined
         ? undefined
@@ -398,6 +428,14 @@ export class ServingState {
             "SELECT status, body FROM deliveries WHERE delivery = ?",
             pointerDelivery,
           );
+    if (!row) {
+      if (pointer?.status === 200 && pointer.body !== null) {
+        return { status: 200, body: pointer.body };
+      }
+      return this.recent204.has(delivery) ? { status: 204 } : undefined;
+    }
+    const ordinary: Reply =
+      row.status === 200 && row.body !== null ? { status: 200, body: row.body } : { status: 204 };
     return pointer?.status === 200 && pointer.body !== null
       ? {
           status: 200,
@@ -410,7 +448,102 @@ export class ServingState {
   }
 
   heartbeat(now: number) {
-    this.run("INSERT OR IGNORE INTO heartbeats (at) VALUES (?)", now);
+    const updated = this.run(
+      "UPDATE heartbeats SET at = ? WHERE rowid = (SELECT MIN(rowid) FROM heartbeats)",
+      now,
+    );
+    if (Number(updated.changes) === 0) {
+      this.run("INSERT OR IGNORE INTO heartbeats (at) VALUES (?)", now);
+    }
+  }
+
+  /**
+   * Prune historical serving log rows older than `retentionDays` in bounded batches so the DB
+   * stays compact without stalling the event loop. Preserves active reservations, unchecked shown
+   * rows, and Great Library receipts. Returns the number of rows deleted in this batch.
+   */
+  pruneOld(now: number, retentionDays = 14, batchLimit = 2000): number {
+    const cutoff = now - retentionDays * 86_400;
+    return this.tx(() => {
+      let deleted = 0;
+      deleted += Number(
+        this.run(
+          `DELETE FROM candidates
+           WHERE id IN (
+             SELECT c.id FROM candidates c
+             JOIN moments m ON m.id = c.moment_id
+             WHERE m.received_at < ?
+               AND c.matcher != 'great_library'
+               AND (c.stage IS NULL OR c.stage NOT IN ('reserved', 'applying'))
+             LIMIT ?
+           )`,
+          cutoff,
+          batchLimit,
+        ).changes,
+      );
+      deleted += Number(
+        this.run(
+          `DELETE FROM claims
+           WHERE delivery IN (
+             SELECT d.delivery FROM deliveries d
+             WHERE d.created_at < ?
+               AND d.stage NOT IN ('reserved', 'applying')
+               AND NOT EXISTS (
+                 SELECT 1 FROM claims c JOIN candidates k ON k.id = c.candidate_id
+                 WHERE c.delivery = d.delivery AND k.matcher = 'great_library'
+               )
+             LIMIT ?
+           )`,
+          cutoff,
+          batchLimit,
+        ).changes,
+      );
+      deleted += Number(
+        this.run(
+          `DELETE FROM deliveries
+           WHERE rowid IN (
+             SELECT d.rowid FROM deliveries d
+             WHERE d.created_at < ?
+               AND d.stage NOT IN ('reserved', 'applying')
+               AND NOT EXISTS (
+                 SELECT 1 FROM claims c JOIN candidates k ON k.id = c.candidate_id
+                 WHERE c.delivery = d.delivery AND k.matcher = 'great_library'
+               )
+             LIMIT ?
+           )`,
+          cutoff,
+          batchLimit,
+        ).changes,
+      );
+      deleted += Number(
+        this.run(
+          `DELETE FROM moments
+           WHERE id IN (
+             SELECT m.id FROM moments m
+             WHERE m.received_at < ?
+               AND NOT EXISTS (SELECT 1 FROM candidates c WHERE c.moment_id = m.id)
+               AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.moment_id = m.id)
+             LIMIT ?
+           )`,
+          cutoff,
+          batchLimit,
+        ).changes,
+      );
+      deleted += Number(
+        this.run(
+          `DELETE FROM reads
+           WHERE rowid IN (
+             SELECT rowid FROM reads WHERE read_at < ? AND pending_tool_use_id IS NULL LIMIT ?
+           )`,
+          cutoff,
+          batchLimit,
+        ).changes,
+      );
+      deleted += Number(
+        this.run("DELETE FROM heartbeats WHERE at < (SELECT MAX(at) FROM heartbeats)").changes,
+      );
+      return deleted;
+    });
   }
 
   /** Whether this machine last saw Cue's connect fail and has not had a health document since. */
@@ -472,6 +605,10 @@ export class ServingState {
       );
       for (const { delivery } of stale) this.release(delivery);
       this.expireChecks(now);
+      this.run(
+        "DELETE FROM reads WHERE pending_tool_use_id IS NOT NULL AND read_at < ?",
+        now - CHECK_GIVE_UP_SECONDS,
+      );
     });
   }
 
@@ -518,7 +655,10 @@ export class ServingState {
     this.run("UPDATE carries SET state = 'waiting', delivery = NULL WHERE delivery = ?", delivery);
     this.run(
       `UPDATE candidates SET stage = 'released', outcome = 'delivery_unverified'
-       WHERE coalesce(delivery, (SELECT delivery FROM moments WHERE id = moment_id)) = ? AND stage = 'reserved'`,
+       WHERE moment_id = ? AND stage = 'reserved'
+         AND coalesce(delivery, (SELECT delivery FROM moments WHERE id = ?)) = ?`,
+      d.moment_id,
+      d.moment_id,
       delivery,
     );
   }
@@ -549,8 +689,11 @@ export class ServingState {
       this.run(
         `UPDATE candidates SET stage = 'settled', served_at = ?,
            outcome = CASE WHEN outcome = 'reserved_truncated' THEN 'truncated' ELSE 'injected' END
-         WHERE coalesce(delivery, (SELECT delivery FROM moments WHERE id = moment_id)) = ? AND stage = 'reserved'`,
+         WHERE moment_id = ? AND stage = 'reserved'
+           AND coalesce(delivery, (SELECT delivery FROM moments WHERE id = ?)) = ?`,
         now,
+        d.moment_id,
+        d.moment_id,
         delivery,
       );
       this.run(
@@ -1415,6 +1558,9 @@ export class ServingState {
     const holdout = isHoldout(harness, m.session);
     const joined = input.join.type === "run" ? input.join : null;
     const status = input.join.type === "run" ? "ok" : input.join.type;
+    const ownersJson = sel.owners ? JSON.stringify(sel.owners) : null;
+    const ownersChanged = ownersJson !== null && ownersJson !== this.lastOwnersJson;
+    if (ownersChanged) this.lastOwnersJson = ownersJson;
     const momentId = this.insertMoment({
       harness,
       status,
@@ -1429,10 +1575,11 @@ export class ServingState {
       toolUseId: m.tool_use_id,
       epoch,
       holdout,
-      owners: sel.owners,
+      ...(ownersChanged ? { owners: sel.owners } : {}),
       cue: input.cue?.reply ?? null,
     });
     for (const note of sel.notes) {
+      if (note.matcher === "exact_key" && note.outcome === "unsupported_key") continue;
       this.insertCandidate(momentId, {
         matcher: note.matcher,
         entry: note.entry ?? null,
@@ -1441,25 +1588,30 @@ export class ServingState {
       });
     }
     const finish = (reply: Reply, reserved?: { runId: string; serve: number; deny: number }) => {
-      this.run(
-        `INSERT INTO deliveries (delivery, harness, moment_id, stage, status, body, run_id, serve_bytes, deny_bytes,
-           created_at, expires_at, transcript_path, native_turn)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        input.delivery,
-        harness,
-        momentId,
-        reply.status === 200 ? "reserved" : "none",
-        reply.status,
-        reply.status === 200 ? reply.body : null,
-        reserved?.runId ?? null,
-        reserved?.serve ?? 0,
-        reserved?.deny ?? 0,
-        now,
-        now + sel.profile.settle_within_ms / 1000,
-        reply.status === 200 ? nativeField(m.transcript_path) : null,
-        reply.status === 200 ? nativeField(m.native_turn) : null,
-      );
-      return this.replayed(input.delivery, input.pointerDelivery)!;
+      if (reply.status === 200) {
+        if (!ownersChanged && ownersJson !== null) {
+          this.run("UPDATE moments SET owners_json = ? WHERE id = ?", ownersJson, momentId);
+        }
+        this.run(
+          `INSERT INTO deliveries (delivery, harness, moment_id, stage, status, body, run_id, serve_bytes, deny_bytes,
+             created_at, expires_at, transcript_path, native_turn)
+           VALUES (?, ?, ?, 'reserved', 200, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          input.delivery,
+          harness,
+          momentId,
+          reply.body,
+          reserved?.runId ?? null,
+          reserved?.serve ?? 0,
+          reserved?.deny ?? 0,
+          now,
+          now + sel.profile.settle_within_ms / 1000,
+          nativeField(m.transcript_path),
+          nativeField(m.native_turn),
+        );
+        return this.replayed(input.delivery, input.pointerDelivery)!;
+      }
+      this.remember204(input.delivery);
+      return this.replayed(input.delivery, input.pointerDelivery) ?? { status: 204 as const };
     };
     if (joined === null) {
       for (const c of sel.candidates) {
@@ -1513,7 +1665,9 @@ export class ServingState {
         this.reservePointer(sel, epoch, momentId, joined.runId, input.pointerDelivery, now);
       }
     }
-    this.applyReadChecks(harness, m.session, input.readChecks ?? [], momentId, now);
+    if (input.readChecks !== undefined && input.readChecks.length > 0) {
+      this.applyReadChecks(harness, m.session, input.readChecks, momentId, now);
+    }
     if ((m.kind === "tool_result" || m.kind === "tool_failure") && m.failed !== true) {
       this.recordReads(harness, sel, epoch, momentId, now);
     }
@@ -1603,7 +1757,7 @@ export class ServingState {
       }
       const scored = { ...c, score };
       if (score < threshold) {
-        this.insertCandidate(momentId, { ...this.base(scored), outcome: "below_threshold" });
+        continue;
       } else if (holdout) {
         this.insertCandidate(momentId, { ...this.base(scored), outcome: "holdout" });
       } else {
@@ -1752,10 +1906,6 @@ export class ServingState {
         for (const read of proven)
           this.liftOnRead(harness, session, read.epoch, read, momentId, now, read.read_at);
       }
-      this.run(
-        "DELETE FROM reads WHERE pending_tool_use_id IS NOT NULL AND read_at < ?",
-        now - CHECK_GIVE_UP_SECONDS,
-      );
     }
   }
 

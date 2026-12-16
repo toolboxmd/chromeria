@@ -30,6 +30,8 @@ import * as Option from "effect/Option";
 
 import * as SqlClient from "effect/sql/SqlClient";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { routineSpan } from "@t3tools/shared/observability";
+import { forkParked, ServerActivation } from "../serverActivation.ts";
 import * as SessionRenewal from "./SessionRenewal.ts";
 import { watchCrossProcessRevocations } from "./forkCrossProcessRevocation.ts";
 import * as ServerConfig from "../config.ts";
@@ -620,12 +622,17 @@ export class SessionStore extends Context.Service<
     ) => Effect.Effect<number, SessionCredentialInternalError>;
     readonly markConnected: (sessionId: AuthSessionId) => Effect.Effect<void, never>;
     readonly markDisconnected: (sessionId: AuthSessionId) => Effect.Effect<void, never>;
+    readonly pruneExpired?: () => Effect.Effect<number, never>;
   }
 >()("t3/auth/SessionStore") {}
 
 const SIGNING_SECRET_NAME = "server-signing-key";
 const DEFAULT_SESSION_TTL = Duration.days(30);
 const DEFAULT_WEBSOCKET_TOKEN_TTL = Duration.minutes(5);
+const SESSION_PRUNE_GRACE_MS = 24 * 60 * 60 * 1_000;
+const SESSION_PRUNE_BATCH_SIZE = 500;
+const SESSION_PRUNE_IDLE_INTERVAL = Duration.minutes(15);
+const SESSION_PRUNE_DRAIN_INTERVAL = Duration.seconds(30);
 
 const SessionClaims = Schema.Struct({
   v: Schema.Literals([1, 2]),
@@ -1959,6 +1966,70 @@ const make = Effect.gen(function* () {
     Effect.mapError((cause) => new ActiveSessionsListError({ cause })),
   );
 
+  const pruneExpired = Effect.fn("SessionStore.pruneExpired", { attributes: routineSpan })(
+    function* () {
+      const now = yield* DateTime.now;
+      const cutoffIso = DateTime.formatIso(
+        DateTime.makeUnsafe(now.epochMilliseconds - SESSION_PRUNE_GRACE_MS),
+      );
+      const candidates = yield* sql<{ readonly session_id: AuthSessionId }>`
+        SELECT session_id FROM (
+          SELECT s.session_id FROM auth_sessions s
+          WHERE s.revoked_at IS NULL AND s.expires_at < ${cutoffIso}
+            AND NOT EXISTS (SELECT 1 FROM auth_session_renewal r WHERE r.session_id = s.session_id)
+            AND NOT EXISTS (SELECT 1 FROM auth_session_renewal_spent sp WHERE sp.session_id = s.session_id)
+            AND NOT EXISTS (SELECT 1 FROM auth_session_renewal_history h WHERE h.session_id = s.session_id)
+            AND NOT EXISTS (SELECT 1 FROM auth_session_renewal_enrollment e WHERE e.session_id = s.session_id)
+          LIMIT ${SESSION_PRUNE_BATCH_SIZE}
+        )
+        UNION
+        SELECT session_id FROM (
+          SELECT s.session_id FROM auth_sessions s
+          WHERE s.revoked_at > '' AND s.revoked_at < ${cutoffIso}
+            AND NOT EXISTS (SELECT 1 FROM auth_session_renewal r WHERE r.session_id = s.session_id)
+            AND NOT EXISTS (SELECT 1 FROM auth_session_renewal_spent sp WHERE sp.session_id = s.session_id)
+            AND NOT EXISTS (SELECT 1 FROM auth_session_renewal_history h WHERE h.session_id = s.session_id)
+            AND NOT EXISTS (SELECT 1 FROM auth_session_renewal_enrollment e WHERE e.session_id = s.session_id)
+          LIMIT ${SESSION_PRUNE_BATCH_SIZE}
+        )
+        LIMIT ${SESSION_PRUNE_BATCH_SIZE}
+      `.pipe(NodeSqliteClient.readOnly);
+      if (candidates.length === 0) return 0;
+      const connected = yield* Ref.get(connectedSessionsRef);
+      const watched = yield* SubscriptionRef.get(watchedSessionsRef);
+      const prunable = candidates
+        .map((row) => row.session_id)
+        .filter((sessionId) => !connected.has(sessionId) && !watched.has(sessionId));
+      if (prunable.length === 0) return 0;
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`DELETE FROM auth_mcp_refresh WHERE ${sql.in("session_id", prunable)}`;
+          const deleted = yield* sql<{ readonly session_id: AuthSessionId }>`
+            DELETE FROM auth_sessions WHERE ${sql.in("session_id", prunable)} RETURNING session_id
+          `;
+          return deleted.length;
+        }),
+      );
+    },
+    Effect.catchCause(() => Effect.succeed(0)),
+  );
+
+  if ((yield* ServerActivation) !== undefined) {
+    yield* forkParked(
+      Effect.gen(function* () {
+        let delay = SESSION_PRUNE_IDLE_INTERVAL;
+        while (true) {
+          yield* Effect.sleep(delay);
+          const pruned = yield* pruneExpired();
+          delay =
+            pruned >= SESSION_PRUNE_BATCH_SIZE
+              ? SESSION_PRUNE_DRAIN_INTERVAL
+              : SESSION_PRUNE_IDLE_INTERVAL;
+        }
+      }),
+    );
+  }
+
   return SessionStore.of({
     getPerson,
     setPerson,
@@ -1990,6 +2061,7 @@ const make = Effect.gen(function* () {
     revokeByProofKey,
     markConnected,
     markDisconnected,
+    pruneExpired,
   });
 });
 

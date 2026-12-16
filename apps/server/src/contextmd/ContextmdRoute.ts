@@ -5,27 +5,127 @@
  */
 import * as ByteSize from "effect/ByteSize";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
 import * as ContextmdServing from "./ContextmdServing.ts";
 
 const PREFIX = "/contextmd/v1";
+const AUTH_CACHE_TTL_MS = 30_000;
+const AUTH_CACHE_MAX_ENTRIES = 512;
+
+/**
+ * Only plain non-browser Bearer hook requests (no cookie, DPoP, or Origin header)
+ * are eligible for auth caching; browser/DPoP requests always run full EnvironmentAuth.
+ */
+const plainBearerCacheKey = (request: HttpServerRequest.HttpServerRequest): string => {
+  if (
+    request.headers["cookie"] !== undefined ||
+    request.headers["dpop"] !== undefined ||
+    request.headers["origin"] !== undefined
+  ) {
+    return "";
+  }
+  const authorization = request.headers["authorization"]?.trim() ?? "";
+  return /^Bearer\s+\S+$/i.test(authorization) ? authorization : "";
+};
 
 export const layer = HttpRouter.use((router) =>
   Effect.gen(function* () {
     const serving = yield* ContextmdServing.ContextmdServing;
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
-    const authorized = (request: HttpServerRequest.HttpServerRequest) =>
-      auth.authenticateHttpRequest(request).pipe(
-        Effect.map((session) => session.scopes.includes("orchestration:read")),
-        Effect.orElseSucceed(() => false),
-        // Receipt hooks have only 300 ms after printing. Their auth lookup must not queue on writers.
-        NodeSqliteClient.readOnly,
+    const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
+    const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+    const clock = yield* Clock.Clock;
+    const authCache = new Map<
+      string,
+      {
+        readonly allowed: boolean;
+        readonly sessionId: string;
+        readonly expiresAtMs: number;
+      }
+    >();
+    if (Option.isSome(sessions)) {
+      yield* sessions.value.streamChanges.pipe(
+        Stream.runForEach((change) =>
+          Effect.sync(() => {
+            if (change.type !== "clientRemoved") return;
+            for (const [key, entry] of authCache) {
+              if (entry.sessionId === change.sessionId) authCache.delete(key);
+            }
+          }),
+        ),
+        Effect.ignoreCause,
+        Effect.forkScoped,
       );
+    }
+    const isSessionLiveInDb = Effect.fnUntraced(function* (
+      client: SqlClient.SqlClient,
+      sessionId: string,
+      nowMs: number,
+    ) {
+      const rows = yield* client<{
+        readonly revoked_at: string | null;
+        readonly expires_at: string;
+      }>`
+        SELECT revoked_at, expires_at
+        FROM auth_sessions
+        WHERE session_id = ${sessionId}
+      `.pipe(NodeSqliteClient.readOnly);
+      const row = rows[0];
+      if (row === undefined || row.revoked_at !== null) return false;
+      const expiresMs = Date.parse(row.expires_at);
+      return Number.isFinite(expiresMs) && expiresMs > nowMs;
+    });
+    const authorized = Effect.fnUntraced(
+      function* (request: HttpServerRequest.HttpServerRequest) {
+        const cacheKey = Option.isSome(sql) ? plainBearerCacheKey(request) : "";
+        const nowMs = clock.currentTimeMillisUnsafe();
+        if (cacheKey !== "" && Option.isSome(sql)) {
+          const hit = authCache.get(cacheKey);
+          if (hit !== undefined && nowMs < hit.expiresAtMs) {
+            // Confirm live status on the WAL reader so external CLI revocations apply immediately.
+            if (yield* isSessionLiveInDb(sql.value, hit.sessionId, nowMs)) return hit.allowed;
+            authCache.delete(cacheKey);
+            return false;
+          }
+          if (hit !== undefined) authCache.delete(cacheKey);
+        }
+        const session = yield* auth.authenticateHttpRequest(request).pipe(
+          // Receipt hooks have only 300 ms after printing. Their auth lookup must not queue on writers.
+          NodeSqliteClient.readOnly,
+        );
+        const allowed = session.scopes.includes("orchestration:read");
+        if (
+          cacheKey !== "" &&
+          Option.isSome(sql) &&
+          session.proofKeyThumbprint === undefined &&
+          session.method !== "browser-session-cookie" &&
+          session.expiresAt !== undefined
+        ) {
+          if (authCache.size >= AUTH_CACHE_MAX_ENTRIES) {
+            const oldest = authCache.keys().next().value;
+            if (oldest !== undefined) authCache.delete(oldest);
+          }
+          const sessionExpiry = DateTime.toEpochMillis(session.expiresAt);
+          authCache.set(cacheKey, {
+            allowed,
+            sessionId: session.sessionId,
+            expiresAtMs: Math.min(nowMs + AUTH_CACHE_TTL_MS, sessionExpiry),
+          });
+        }
+        return allowed;
+      },
+      Effect.orElseSucceed(() => false),
+    );
     const unauthorized = (request: HttpServerRequest.HttpServerRequest) =>
       serving
         .rejected({

@@ -628,6 +628,8 @@ only when that file set changes; this is not an exhaustive history of follow-ups
   "issues": ["https://github.com/toolboxmd/chromeria/issues/167"],
   "prs": ["https://github.com/toolboxmd/chromeria/compare/fork/v2...port/167-foundation"],
   "newFiles": [
+    "apps/server/src/orchestration-v2/forkProjectionCompaction.test.ts",
+    "apps/server/src/orchestration-v2/forkProjectionCompaction.ts",
     "apps/server/src/persistence/forkV1Backfills.test.ts",
     "apps/server/src/persistence/forkV1Backfills.ts",
     "apps/server/src/persistence/forkV1Snapshot.testFixtures.ts",
@@ -639,6 +641,7 @@ only when that file set changes; this is not an exhaustive history of follow-ups
   "upstreamFiles": [
     "apps/mobile/src/persistence/mobile-database.test.ts",
     "apps/mobile/src/persistence/mobile-database.ts",
+    "apps/server/src/orchestration-v2/ProjectionMaintenance.ts",
     "apps/server/src/persistence/initializeV2Database.test.ts",
     "apps/server/src/config.ts",
     "apps/server/src/orchestration-v2/ThreadPullRequestService.test.ts",
@@ -648,8 +651,6 @@ only when that file set changes; this is not an exhaustive history of follow-ups
     "apps/server/src/serverRuntimeStartup.ts",
     "apps/server/src/serverSettings.test.ts",
     "packages/contracts/src/settings.ts",
-    "apps/server/src/persistence/Migrations/063_DropUnusedV1Projections.ts",
-    "apps/server/src/persistence/Migrations/063_DropUnusedV1Projections.test.ts",
     "apps/server/src/persistence/Migrations/066_RepairClientSettlementTimestamps.test.ts",
     "apps/server/src/serverRuntimeStartup.test.ts",
     "apps/server/testkit/WsRpcTestLayers.ts",

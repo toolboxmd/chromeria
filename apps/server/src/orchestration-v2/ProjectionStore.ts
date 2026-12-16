@@ -5573,7 +5573,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       );
     });
 
-    const readCanonicalProjection = Effect.fn("ProjectionStore.readCanonicalProjection")(
+    const readCanonicalProjection = Effect.fn("ProjectionStore.readCanonicalProjection", {
+      attributes: routineSpan,
+    })(
       function* (
         threadId: ThreadId,
         window?: ProjectionWindow,
@@ -7056,7 +7058,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ),
     );
 
-    const getLimitRecoveryCandidates = Effect.fn("ProjectionStore.getLimitRecoveryCandidates")(
+    const getLimitRecoveryCandidates = Effect.fn("ProjectionStore.getLimitRecoveryCandidates", {
+      attributes: routineSpan,
+    })(
       function* (options: Parameters<ProjectionStoreV2Shape["getLimitRecoveryCandidates"]>[0]) {
         const rows = yield* sql<{
           readonly payload_json: string;
@@ -7198,7 +7202,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
-    const getLimitRecoveryWakeAt = Effect.fn("ProjectionStore.getLimitRecoveryWakeAt")(
+    const getLimitRecoveryWakeAt = Effect.fn("ProjectionStore.getLimitRecoveryWakeAt", {
+      attributes: routineSpan,
+    })(
       function* (now: DateTime.Utc) {
         const nowIso = DateTime.formatIso(now);
         const rows = yield* sql<{
@@ -7250,7 +7256,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       )
     `;
 
-    const getRecoveryThreadIds = Effect.fn("ProjectionStore.getRecoveryThreadIds")(
+    const getRecoveryThreadIds = Effect.fn("ProjectionStore.getRecoveryThreadIds", {
+      attributes: routineSpan,
+    })(
       function* (
         kind: ProjectionRecoveryKind,
         projects?: {
@@ -8357,20 +8365,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
       );
 
-    const getThread: ProjectionStoreV2Shape["getThread"] = Effect.fn("ProjectionStore.getThread")(
-      function* (threadId) {
-        const thread = yield* selectThread(threadId);
-        if (thread === null) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
-        return thread;
-      },
-    );
+    const getThread: ProjectionStoreV2Shape["getThread"] = Effect.fn("ProjectionStore.getThread", {
+      attributes: routineSpan,
+    })(function* (threadId) {
+      const thread = yield* selectThread(threadId);
+      if (thread === null) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+      return thread;
+    });
 
     const findThread: ProjectionStoreV2Shape["findThread"] = Effect.fn(
       "ProjectionStore.findThread",
+      { attributes: routineSpan },
     )(selectThread);
 
     const hasProviderThread: ProjectionStoreV2Shape["hasProviderThread"] = Effect.fn(
       "ProjectionStore.hasProviderThread",
+      { attributes: routineSpan },
     )((threadId, providerThreadId) =>
       sql`
         SELECT 1 FROM orchestration_v2_projection_provider_threads
@@ -8381,14 +8391,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       ),
     );
 
-    const requireThread = Effect.fn("ProjectionStore.requireThread")(function* (
-      threadId: ThreadId,
-    ) {
-      const rows = yield* sql<{ readonly thread_id: string }>`
+    const requireThread = Effect.fn("ProjectionStore.requireThread", { attributes: routineSpan })(
+      function* (threadId: ThreadId) {
+        const rows = yield* sql<{ readonly thread_id: string }>`
         SELECT thread_id FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId} LIMIT 1
       `;
-      if (rows.length === 0) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
-    });
+        if (rows.length === 0) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+      },
+    );
     const controlReadError = (threadId: ThreadId) => (cause: unknown) =>
       isProjectionStoreThreadNotFoundError(cause)
         ? cause
@@ -13004,75 +13014,77 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(shellSnapshotReadError),
       );
 
-    const readShellRows = Effect.fn("ProjectionStore.readShellRows")(function* (
-      threadRows: ReadonlyArray<ShellThreadRow>,
-      latestPreviewThreadIds: ReadonlyArray<ThreadId> = [],
-    ) {
-      if (threadRows.length === 0) return null;
-      const threadIds: Array<ThreadId> = [];
-      const forkIds: Array<ThreadId> = [];
-      const activeRunIds: Array<string> = [];
-      for (const row of threadRows) {
-        const id = ThreadId.make(row.thread_id);
-        threadIds.push(id);
-        if (row.inherits_history === 1) forkIds.push(id);
-        if (row.active_run_id !== null && row.active_run_status === "running") {
-          activeRunIds.push(row.active_run_id);
-        }
-      }
-      const forkRows = forkIds.length === 0 ? [] : yield* selectShellForkRows(forkIds);
-      return {
-        threadRows,
-        forkRows,
-        runRows: forkRows.length === 0 ? [] : yield* selectShellForkRuns(forkRows),
-        shellItemCountRows: yield* selectShellItemCounts(threadIds),
-        providerThreadRows: yield* selectShellProviderThreadRows(threadIds),
-        pendingTurnItemRows: yield* selectShellPendingTurnItemRows(threadIds, activeRunIds),
-        pendingChildRows: yield* pendingDelegatedChildQuery(sql, threadIds),
-        latestPreviewByThreadId:
-          latestPreviewThreadIds.length === 0
-            ? new Map<ThreadId, OrchestrationV2ThreadShell["latestVisibleMessage"]>()
-            : yield* loadLatestConversationPreviewsFromSql(sql, latestPreviewThreadIds),
-      };
-    });
-
-    const decodeShells = Effect.fn("ProjectionStore.decodeShells")(function* (
-      rows: Effect.Success<ReturnType<typeof readShellRows>>,
-    ) {
-      if (rows === null) return [];
-      const forkCounts = yield* shellForkCounts(rows.forkRows, rows.runRows);
-      const itemCounts = new Map(
-        rows.shellItemCountRows.map((row) => [row.thread_id, row.item_count]),
-      );
-      const background = yield* pendingBackgroundDataByThreadId(rows);
-      const shells: Array<OrchestrationV2ThreadShell> = [];
-      for (const row of rows.threadRows) {
-        const state = yield* shellThreadStateFromRow({
-          row,
-          itemCount: itemCounts.get(row.thread_id) ?? 0,
-          ...background,
-          latestPreviewByThreadId: rows.latestPreviewByThreadId,
-        });
-        let visibleItemCount = state.itemCount;
-        if (row.inherits_history === 1) {
-          const seen = new Set<string>();
-          let id = row.thread_id;
-          while (!seen.has(id)) {
-            const fork = forkCounts.get(id);
-            if (fork === undefined) break;
-            seen.add(id);
-            visibleItemCount += fork.count;
-            id = fork.sourceId;
+    const readShellRows = Effect.fn("ProjectionStore.readShellRows", { attributes: routineSpan })(
+      function* (
+        threadRows: ReadonlyArray<ShellThreadRow>,
+        latestPreviewThreadIds: ReadonlyArray<ThreadId> = [],
+      ) {
+        if (threadRows.length === 0) return null;
+        const threadIds: Array<ThreadId> = [];
+        const forkIds: Array<ThreadId> = [];
+        const activeRunIds: Array<string> = [];
+        for (const row of threadRows) {
+          const id = ThreadId.make(row.thread_id);
+          threadIds.push(id);
+          if (row.inherits_history === 1) forkIds.push(id);
+          if (row.active_run_id !== null && row.active_run_status === "running") {
+            activeRunIds.push(row.active_run_id);
           }
         }
-        shells.push(shellFromState({ state, visibleItemCount }));
-      }
-      return shells;
-    });
+        const forkRows = forkIds.length === 0 ? [] : yield* selectShellForkRows(forkIds);
+        return {
+          threadRows,
+          forkRows,
+          runRows: forkRows.length === 0 ? [] : yield* selectShellForkRuns(forkRows),
+          shellItemCountRows: yield* selectShellItemCounts(threadIds),
+          providerThreadRows: yield* selectShellProviderThreadRows(threadIds),
+          pendingTurnItemRows: yield* selectShellPendingTurnItemRows(threadIds, activeRunIds),
+          pendingChildRows: yield* pendingDelegatedChildQuery(sql, threadIds),
+          latestPreviewByThreadId:
+            latestPreviewThreadIds.length === 0
+              ? new Map<ThreadId, OrchestrationV2ThreadShell["latestVisibleMessage"]>()
+              : yield* loadLatestConversationPreviewsFromSql(sql, latestPreviewThreadIds),
+        };
+      },
+    );
 
-    const readShellSnapshotRows = Effect.fn("ProjectionStore.readShellSnapshotRows")(function* (
-      options: ShellSnapshotOptions | undefined,
-    ) {
+    const decodeShells = Effect.fn("ProjectionStore.decodeShells", { attributes: routineSpan })(
+      function* (rows: Effect.Success<ReturnType<typeof readShellRows>>) {
+        if (rows === null) return [];
+        const forkCounts = yield* shellForkCounts(rows.forkRows, rows.runRows);
+        const itemCounts = new Map(
+          rows.shellItemCountRows.map((row) => [row.thread_id, row.item_count]),
+        );
+        const background = yield* pendingBackgroundDataByThreadId(rows);
+        const shells: Array<OrchestrationV2ThreadShell> = [];
+        for (const row of rows.threadRows) {
+          const state = yield* shellThreadStateFromRow({
+            row,
+            itemCount: itemCounts.get(row.thread_id) ?? 0,
+            ...background,
+            latestPreviewByThreadId: rows.latestPreviewByThreadId,
+          });
+          let visibleItemCount = state.itemCount;
+          if (row.inherits_history === 1) {
+            const seen = new Set<string>();
+            let id = row.thread_id;
+            while (!seen.has(id)) {
+              const fork = forkCounts.get(id);
+              if (fork === undefined) break;
+              seen.add(id);
+              visibleItemCount += fork.count;
+              id = fork.sourceId;
+            }
+          }
+          shells.push(shellFromState({ state, visibleItemCount }));
+        }
+        return shells;
+      },
+    );
+
+    const readShellSnapshotRows = Effect.fn("ProjectionStore.readShellSnapshotRows", {
+      attributes: routineSpan,
+    })(function* (options: ShellSnapshotOptions | undefined) {
       const worktreePath = options?.worktreePath;
       const worktreeKey =
         worktreePath === undefined ? undefined : normalizeProjectPathForComparison(worktreePath);
@@ -13095,7 +13107,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       return { rows, snapshotSequence: sequenceRows[0]?.snapshot_sequence ?? 0 };
     });
 
-    const decodeShellSnapshot = Effect.fn("ProjectionStore.decodeShellSnapshot")(function* ({
+    const decodeShellSnapshot = Effect.fn("ProjectionStore.decodeShellSnapshot", {
+      attributes: routineSpan,
+    })(function* ({
       rows,
       snapshotSequence,
     }: Effect.Success<ReturnType<typeof readShellSnapshotRows>>) {
@@ -13270,9 +13284,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       return false;
     };
 
-    const readAwarenessRowBundle = Effect.fn("ProjectionStore.readAwarenessRowBundle")(function* (
-      threadRows: ReadonlyArray<ShellThreadRow>,
-    ) {
+    const readAwarenessRowBundle = Effect.fn("ProjectionStore.readAwarenessRowBundle", {
+      attributes: routineSpan,
+    })(function* (threadRows: ReadonlyArray<ShellThreadRow>) {
       const ids = threadRows.map((row) => ThreadId.make(row.thread_id));
       const providerThreadRows = ids.length === 0 ? [] : yield* selectShellProviderThreadRows(ids);
       const pendingTurnItemRows =
@@ -13343,195 +13357,192 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       };
     });
 
-    const decodeAwarenessRowBundle = Effect.fn("ProjectionStore.decodeAwarenessRowBundle")(
-      function* (bundle: {
-        readonly threadRows: ReadonlyArray<ShellThreadRow>;
-        readonly providerThreadRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
-        readonly pendingTurnItemRows: ReadonlyArray<ShellPendingTurnItemRow>;
-        readonly pendingChildRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
-        readonly pendingRuntimeRequestRows: ReadonlyArray<
-          PayloadRow & { readonly thread_id: string }
-        >;
-        readonly pendingSecretCardRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
-        readonly pendingLinkCardRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
-      }) {
-        if (bundle.threadRows.length === 0) {
-          return [] as ReadonlyArray<AgentAwarenessThread>;
-        }
-        const {
-          providerThreadsByThreadId,
-          pendingTurnItemsByThreadId,
-          pendingChildTasksByThreadId,
-        } = yield* pendingBackgroundDataByThreadId({
+    const decodeAwarenessRowBundle = Effect.fn("ProjectionStore.decodeAwarenessRowBundle", {
+      attributes: routineSpan,
+    })(function* (bundle: {
+      readonly threadRows: ReadonlyArray<ShellThreadRow>;
+      readonly providerThreadRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+      readonly pendingTurnItemRows: ReadonlyArray<ShellPendingTurnItemRow>;
+      readonly pendingChildRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+      readonly pendingRuntimeRequestRows: ReadonlyArray<
+        PayloadRow & { readonly thread_id: string }
+      >;
+      readonly pendingSecretCardRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+      readonly pendingLinkCardRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+    }) {
+      if (bundle.threadRows.length === 0) {
+        return [] as ReadonlyArray<AgentAwarenessThread>;
+      }
+      const { providerThreadsByThreadId, pendingTurnItemsByThreadId, pendingChildTasksByThreadId } =
+        yield* pendingBackgroundDataByThreadId({
           providerThreadRows: bundle.providerThreadRows,
           pendingTurnItemRows: bundle.pendingTurnItemRows,
           pendingChildRows: bundle.pendingChildRows,
         });
-        const pendingRuntimeRequestRowsByThreadId = new Map<
-          string,
-          Array<PayloadRow & { readonly thread_id: string }>
-        >();
-        for (const reqRow of bundle.pendingRuntimeRequestRows) {
-          const existing = pendingRuntimeRequestRowsByThreadId.get(reqRow.thread_id);
-          if (existing) existing.push(reqRow);
-          else pendingRuntimeRequestRowsByThreadId.set(reqRow.thread_id, [reqRow]);
-        }
-        const pendingSecretCardRowsByThreadId = new Map<
-          string,
-          Array<PayloadRow & { readonly thread_id: string }>
-        >();
-        for (const cardRow of bundle.pendingSecretCardRows) {
-          const existing = pendingSecretCardRowsByThreadId.get(cardRow.thread_id);
-          if (existing) existing.push(cardRow);
-          else pendingSecretCardRowsByThreadId.set(cardRow.thread_id, [cardRow]);
-        }
-        const pendingLinkCardRowsByThreadId = new Map<
-          string,
-          Array<PayloadRow & { readonly thread_id: string }>
-        >();
-        for (const cardRow of bundle.pendingLinkCardRows) {
-          const existing = pendingLinkCardRowsByThreadId.get(cardRow.thread_id);
-          if (existing) existing.push(cardRow);
-          else pendingLinkCardRowsByThreadId.set(cardRow.thread_id, [cardRow]);
-        }
-        return yield* Effect.forEach(bundle.threadRows, (row) =>
-          Effect.gen(function* () {
-            const state = yield* shellThreadStateFromRow({
-              row,
-              // Awareness never consumes timeline counts or inherited fork history.
-              itemCount: 0,
-              providerThreadsByThreadId,
-              pendingTurnItemsByThreadId,
-              pendingChildTasksByThreadId,
-              latestPreviewByThreadId: new Map(),
-            });
-            const localPendingWaits: Array<LocalPendingWaitAwareness> = [];
-            for (const reqRow of pendingRuntimeRequestRowsByThreadId.get(row.thread_id) ?? []) {
-              const req = yield* decodeRuntimeRequestPayload(reqRow.payload_json).pipe(
-                Effect.catchCauseIf(
-                  (cause) => !Cause.hasInterruptsOnly(cause),
-                  (cause) =>
-                    Effect.logWarning(
-                      "treating malformed pending runtime request as live for awareness liveness",
-                      {
-                        threadId: row.thread_id,
-                        cause: Cause.pretty(cause),
-                      },
-                    ).pipe(Effect.as(null)),
-                ),
-              );
-              if (req === null) {
-                localPendingWaits.push({
-                  kind: "user_input",
-                  userOnly: true,
-                  durableCreatedAt: null,
-                });
-                continue;
-              }
+      const pendingRuntimeRequestRowsByThreadId = new Map<
+        string,
+        Array<PayloadRow & { readonly thread_id: string }>
+      >();
+      for (const reqRow of bundle.pendingRuntimeRequestRows) {
+        const existing = pendingRuntimeRequestRowsByThreadId.get(reqRow.thread_id);
+        if (existing) existing.push(reqRow);
+        else pendingRuntimeRequestRowsByThreadId.set(reqRow.thread_id, [reqRow]);
+      }
+      const pendingSecretCardRowsByThreadId = new Map<
+        string,
+        Array<PayloadRow & { readonly thread_id: string }>
+      >();
+      for (const cardRow of bundle.pendingSecretCardRows) {
+        const existing = pendingSecretCardRowsByThreadId.get(cardRow.thread_id);
+        if (existing) existing.push(cardRow);
+        else pendingSecretCardRowsByThreadId.set(cardRow.thread_id, [cardRow]);
+      }
+      const pendingLinkCardRowsByThreadId = new Map<
+        string,
+        Array<PayloadRow & { readonly thread_id: string }>
+      >();
+      for (const cardRow of bundle.pendingLinkCardRows) {
+        const existing = pendingLinkCardRowsByThreadId.get(cardRow.thread_id);
+        if (existing) existing.push(cardRow);
+        else pendingLinkCardRowsByThreadId.set(cardRow.thread_id, [cardRow]);
+      }
+      return yield* Effect.forEach(bundle.threadRows, (row) =>
+        Effect.gen(function* () {
+          const state = yield* shellThreadStateFromRow({
+            row,
+            // Awareness never consumes timeline counts or inherited fork history.
+            itemCount: 0,
+            providerThreadsByThreadId,
+            pendingTurnItemsByThreadId,
+            pendingChildTasksByThreadId,
+            latestPreviewByThreadId: new Map(),
+          });
+          const localPendingWaits: Array<LocalPendingWaitAwareness> = [];
+          for (const reqRow of pendingRuntimeRequestRowsByThreadId.get(row.thread_id) ?? []) {
+            const req = yield* decodeRuntimeRequestPayload(reqRow.payload_json).pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.logWarning(
+                    "treating malformed pending runtime request as live for awareness liveness",
+                    {
+                      threadId: row.thread_id,
+                      cause: Cause.pretty(cause),
+                    },
+                  ).pipe(Effect.as(null)),
+              ),
+            );
+            if (req === null) {
               localPendingWaits.push({
-                kind: req.kind,
-                durableCreatedAt: rawStoredTimestampString(reqRow.payload_json, "createdAt"),
+                kind: "user_input",
+                userOnly: true,
+                durableCreatedAt: null,
+              });
+              continue;
+            }
+            localPendingWaits.push({
+              kind: req.kind,
+              durableCreatedAt: rawStoredTimestampString(reqRow.payload_json, "createdAt"),
+            });
+          }
+          for (const cardRow of pendingSecretCardRowsByThreadId.get(row.thread_id) ?? []) {
+            const item = yield* decodeTurnItemPayload(cardRow.payload_json).pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.logWarning(
+                    "treating malformed waiting secret_request card as live for awareness liveness",
+                    {
+                      threadId: row.thread_id,
+                      cause: Cause.pretty(cause),
+                    },
+                  ).pipe(Effect.as(null)),
+              ),
+            );
+            if (item === null) {
+              localPendingWaits.push({
+                kind: "user_input",
+                userOnly: true,
+                durableCreatedAt: null,
+              });
+              continue;
+            }
+            if (secretRequestAsPendingInput(item) !== null) {
+              localPendingWaits.push({
+                kind: "user_input",
+                userOnly: true,
+                durableCreatedAt: rawStoredTimestampString(cardRow.payload_json, "startedAt"),
               });
             }
-            for (const cardRow of pendingSecretCardRowsByThreadId.get(row.thread_id) ?? []) {
-              const item = yield* decodeTurnItemPayload(cardRow.payload_json).pipe(
-                Effect.catchCauseIf(
-                  (cause) => !Cause.hasInterruptsOnly(cause),
-                  (cause) =>
-                    Effect.logWarning(
-                      "treating malformed waiting secret_request card as live for awareness liveness",
-                      {
-                        threadId: row.thread_id,
-                        cause: Cause.pretty(cause),
-                      },
-                    ).pipe(Effect.as(null)),
-                ),
-              );
-              if (item === null) {
-                localPendingWaits.push({
-                  kind: "user_input",
-                  userOnly: true,
-                  durableCreatedAt: null,
-                });
-                continue;
-              }
-              if (secretRequestAsPendingInput(item) !== null) {
-                localPendingWaits.push({
-                  kind: "user_input",
-                  userOnly: true,
-                  durableCreatedAt: rawStoredTimestampString(cardRow.payload_json, "startedAt"),
-                });
-              }
+          }
+          for (const cardRow of pendingLinkCardRowsByThreadId.get(row.thread_id) ?? []) {
+            const item = yield* decodeTurnItemPayload(cardRow.payload_json).pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.logWarning(
+                    "treating malformed waiting link_request card as live for awareness liveness",
+                    {
+                      threadId: row.thread_id,
+                      cause: Cause.pretty(cause),
+                    },
+                  ).pipe(Effect.as(null)),
+              ),
+            );
+            if (item === null) {
+              localPendingWaits.push({
+                kind: "user_input",
+                userOnly: true,
+                durableCreatedAt: null,
+              });
+              continue;
             }
-            for (const cardRow of pendingLinkCardRowsByThreadId.get(row.thread_id) ?? []) {
-              const item = yield* decodeTurnItemPayload(cardRow.payload_json).pipe(
-                Effect.catchCauseIf(
-                  (cause) => !Cause.hasInterruptsOnly(cause),
-                  (cause) =>
-                    Effect.logWarning(
-                      "treating malformed waiting link_request card as live for awareness liveness",
-                      {
-                        threadId: row.thread_id,
-                        cause: Cause.pretty(cause),
-                      },
-                    ).pipe(Effect.as(null)),
-                ),
-              );
-              if (item === null) {
-                localPendingWaits.push({
-                  kind: "user_input",
-                  userOnly: true,
-                  durableCreatedAt: null,
-                });
-                continue;
-              }
-              if (
-                item.type === "link_request" &&
-                linkCardStillAsks(item, state.latestUserAuthoredMessageAt) &&
-                secretRequestAsPendingInput(item) !== null
-              ) {
-                localPendingWaits.push({
-                  kind: "user_input",
-                  userOnly: true,
-                  durableCreatedAt: rawStoredTimestampString(cardRow.payload_json, "startedAt"),
-                });
-              }
+            if (
+              item.type === "link_request" &&
+              linkCardStillAsks(item, state.latestUserAuthoredMessageAt) &&
+              secretRequestAsPendingInput(item) !== null
+            ) {
+              localPendingWaits.push({
+                kind: "user_input",
+                userOnly: true,
+                durableCreatedAt: rawStoredTimestampString(cardRow.payload_json, "startedAt"),
+              });
             }
-            return {
-              id: state.thread.id,
-              projectId: state.thread.projectId,
-              creationSource: state.thread.creationSource,
-              archivedAt: state.thread.archivedAt,
-              snoozedUntil: state.thread.snoozedUntil ?? null,
-              snoozedAt: state.thread.snoozedAt ?? null,
-              pendingGuestMessageCount: pendingGuestMessageCount(state.thread.guestShare),
-              activeRunId: state.activeRunId,
-              latestRunId: state.latestRunId,
-              hasActionableProposedPlan: state.hasActionableProposedPlan,
-              title: state.thread.title,
-              lineage: state.thread.lineage,
-              ...(state.thread.delegatedFrom == null
-                ? {}
-                : { delegatedFrom: state.thread.delegatedFrom }),
-              modelSelection: state.thread.modelSelection,
-              settledOverride: state.thread.settledOverride,
-              updatedAt: state.updatedAt,
-              status: state.latestRunStatus,
-              activityRunStatus: state.activityRunStatus,
-              latestRunCompletedAt: state.latestRunCompletedAt,
-              latestRunStopRequested: state.latestRunStopRequested,
-              latestRunBackgroundWake: state.latestRunBackgroundWake,
-              latestRunQuiet: state.latestRunQuiet,
-              pendingRuntimeRequest: state.pendingRuntimeRequest,
-              localPendingWaits,
-              pendingBackgroundTasks: state.pendingBackgroundTasks,
-              remotePendingRequest: state.remotePendingRequest ?? null,
-              remotePendingRequests: state.remotePendingRequests ?? [],
-            } satisfies AgentAwarenessThread;
-          }),
-        );
-      },
-    );
+          }
+          return {
+            id: state.thread.id,
+            projectId: state.thread.projectId,
+            creationSource: state.thread.creationSource,
+            archivedAt: state.thread.archivedAt,
+            snoozedUntil: state.thread.snoozedUntil ?? null,
+            snoozedAt: state.thread.snoozedAt ?? null,
+            pendingGuestMessageCount: pendingGuestMessageCount(state.thread.guestShare),
+            activeRunId: state.activeRunId,
+            latestRunId: state.latestRunId,
+            hasActionableProposedPlan: state.hasActionableProposedPlan,
+            title: state.thread.title,
+            lineage: state.thread.lineage,
+            ...(state.thread.delegatedFrom == null
+              ? {}
+              : { delegatedFrom: state.thread.delegatedFrom }),
+            modelSelection: state.thread.modelSelection,
+            settledOverride: state.thread.settledOverride,
+            updatedAt: state.updatedAt,
+            status: state.latestRunStatus,
+            activityRunStatus: state.activityRunStatus,
+            latestRunCompletedAt: state.latestRunCompletedAt,
+            latestRunStopRequested: state.latestRunStopRequested,
+            latestRunBackgroundWake: state.latestRunBackgroundWake,
+            latestRunQuiet: state.latestRunQuiet,
+            pendingRuntimeRequest: state.pendingRuntimeRequest,
+            localPendingWaits,
+            pendingBackgroundTasks: state.pendingBackgroundTasks,
+            remotePendingRequest: state.remotePendingRequest ?? null,
+            remotePendingRequests: state.remotePendingRequests ?? [],
+          } satisfies AgentAwarenessThread;
+        }),
+      );
+    });
 
     interface AwarenessOwnerWalkMemo {
       readonly lineageById: Map<
@@ -13701,22 +13712,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ),
         );
 
-    const getAgentAwarenessSnapshot = Effect.fn("ProjectionStore.getAgentAwarenessSnapshot")(
-      function* (
-        threadId?: ThreadId,
-        options?: {
-          readonly completedAfter?: string;
-          readonly rootThreadId?: ThreadId;
-          readonly includeOwner?: boolean;
-        },
-      ) {
-        if (threadId === undefined && options?.rootThreadId !== undefined) {
-          const rootThreadId = options.rootThreadId;
-          // Select candidate child ids using only the rootThreadId index and plain columns (no
-          // row JSON parsing); JSON decoding and filtering happen inside each thread's isolated read.
-          const candidates = yield* sql<{
-            readonly thread_id: string;
-          }>`
+    const getAgentAwarenessSnapshot = Effect.fn("ProjectionStore.getAgentAwarenessSnapshot", {
+      attributes: routineSpan,
+    })(function* (
+      threadId?: ThreadId,
+      options?: {
+        readonly completedAfter?: string;
+        readonly rootThreadId?: ThreadId;
+        readonly includeOwner?: boolean;
+      },
+    ) {
+      if (threadId === undefined && options?.rootThreadId !== undefined) {
+        const rootThreadId = options.rootThreadId;
+        // Select candidate child ids using only the rootThreadId index and plain columns (no
+        // row JSON parsing); JSON decoding and filtering happen inside each thread's isolated read.
+        const candidates = yield* sql<{
+          readonly thread_id: string;
+        }>`
             SELECT t.thread_id
             FROM orchestration_v2_projection_threads t
             WHERE t.deleted_at IS NULL
@@ -13753,55 +13765,55 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 OR ${hasOpenRemoteSubagentSql}
               )
           `;
-          const results = yield* Effect.forEach(candidates, (row) =>
-            readSingleAwarenessThreadIsolated(ThreadId.make(row.thread_id)),
-          );
-          const threads: Array<AgentAwarenessThread> = [];
-          const unreadableIds: Array<ThreadId> = [];
-          const ownerMemo: AwarenessOwnerWalkMemo = {
-            lineageById: new Map(),
-            ownerById: new Map(),
-          };
-          for (const result of results) {
-            if (result._tag === "unreadable") {
-              unreadableIds.push(result.threadId);
-            } else {
-              for (const thread of result.threads) {
-                ownerMemo.lineageById.set(thread.id, {
-                  found: true,
-                  lineage: {
-                    parentThreadId: thread.lineage.parentThreadId,
-                    relationshipToParent: thread.lineage.relationshipToParent,
-                    sideChat: thread.lineage.sideChat === true,
-                  },
-                });
-                if (isRelevantRootChildAwareness(thread)) {
-                  threads.push(thread);
-                }
+        const results = yield* Effect.forEach(candidates, (row) =>
+          readSingleAwarenessThreadIsolated(ThreadId.make(row.thread_id)),
+        );
+        const threads: Array<AgentAwarenessThread> = [];
+        const unreadableIds: Array<ThreadId> = [];
+        const ownerMemo: AwarenessOwnerWalkMemo = {
+          lineageById: new Map(),
+          ownerById: new Map(),
+        };
+        for (const result of results) {
+          if (result._tag === "unreadable") {
+            unreadableIds.push(result.threadId);
+          } else {
+            for (const thread of result.threads) {
+              ownerMemo.lineageById.set(thread.id, {
+                found: true,
+                lineage: {
+                  parentThreadId: thread.lineage.parentThreadId,
+                  relationshipToParent: thread.lineage.relationshipToParent,
+                  sideChat: thread.lineage.sideChat === true,
+                },
+              });
+              if (isRelevantRootChildAwareness(thread)) {
+                threads.push(thread);
               }
             }
           }
-          const enrichedThreads = yield* attachAwarenessOwnerThreadIds(threads, ownerMemo);
-          const unreadableThreads = yield* Effect.forEach(unreadableIds, (unreadableId) =>
-            resolveAwarenessOwnerThread(unreadableId, undefined, ownerMemo),
-          );
-          return unreadableThreads.length > 0
-            ? { threads: enrichedThreads, unreadableThreads }
-            : { threads: enrichedThreads };
         }
+        const enrichedThreads = yield* attachAwarenessOwnerThreadIds(threads, ownerMemo);
+        const unreadableThreads = yield* Effect.forEach(unreadableIds, (unreadableId) =>
+          resolveAwarenessOwnerThread(unreadableId, undefined, ownerMemo),
+        );
+        return unreadableThreads.length > 0
+          ? { threads: enrichedThreads, unreadableThreads }
+          : { threads: enrichedThreads };
+      }
 
-        if (threadId === undefined && options?.completedAfter !== undefined) {
-          const completedAfter = options.completedAfter;
-          const {
-            bundle: mainBundle,
-            mainCandidateIds,
-            mainChildIds,
-          } = yield* sql.withTransaction(
-            Effect.gen(function* () {
-              const candidates = yield* sql<{
-                readonly thread_id: string;
-                readonly is_child: number;
-              }>`
+      if (threadId === undefined && options?.completedAfter !== undefined) {
+        const completedAfter = options.completedAfter;
+        const {
+          bundle: mainBundle,
+          mainCandidateIds,
+          mainChildIds,
+        } = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const candidates = yield* sql<{
+              readonly thread_id: string;
+              readonly is_child: number;
+            }>`
                 SELECT t.thread_id, 0 AS is_child
                 FROM orchestration_v2_projection_threads t
                 WHERE ${activeListedShellSql}
@@ -13836,126 +13848,124 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND ${indexedField("$.lineage.sideChat")} = 1
                   AND ${sideChatPendingTasksSql}
               `;
-              const mainCandidateIds = new Set(candidates.map((row) => row.thread_id));
-              const mainChildIds = new Set(
-                candidates.flatMap((row) => (row.is_child === 1 ? [row.thread_id] : [])),
-              );
-              if (candidates.length === 0) {
-                return {
-                  bundle: {
-                    threadRows: [] as ReadonlyArray<ShellThreadRow>,
-                    providerThreadRows: [] as ReadonlyArray<
-                      PayloadRow & { readonly thread_id: string }
-                    >,
-                    pendingTurnItemRows: [] as ReadonlyArray<ShellPendingTurnItemRow>,
-                    pendingChildRows: [] as ReadonlyArray<
-                      PayloadRow & { readonly thread_id: string }
-                    >,
-                    pendingRuntimeRequestRows: [] as ReadonlyArray<
-                      PayloadRow & { readonly thread_id: string }
-                    >,
-                    pendingSecretCardRows: [] as ReadonlyArray<
-                      PayloadRow & { readonly thread_id: string }
-                    >,
-                    pendingLinkCardRows: [] as ReadonlyArray<
-                      PayloadRow & { readonly thread_id: string }
-                    >,
-                  },
-                  mainCandidateIds,
-                  mainChildIds,
-                };
-              }
-              const candidateIds = candidates.map((row) => ThreadId.make(row.thread_id));
-              const fetchedRows = yield* selectShellThreadRows(undefined, {
-                location: "active",
-                threadIds: candidateIds,
-                awarenessOnly: true,
-              });
-              const threadRows =
-                mainChildIds.size === 0
-                  ? fetchedRows
-                  : [
-                      ...fetchedRows.filter((row) => !mainChildIds.has(row.thread_id)),
-                      ...fetchedRows.filter((row) => mainChildIds.has(row.thread_id)),
-                    ];
+            const mainCandidateIds = new Set(candidates.map((row) => row.thread_id));
+            const mainChildIds = new Set(
+              candidates.flatMap((row) => (row.is_child === 1 ? [row.thread_id] : [])),
+            );
+            if (candidates.length === 0) {
               return {
-                bundle: yield* readAwarenessRowBundle(threadRows),
+                bundle: {
+                  threadRows: [] as ReadonlyArray<ShellThreadRow>,
+                  providerThreadRows: [] as ReadonlyArray<
+                    PayloadRow & { readonly thread_id: string }
+                  >,
+                  pendingTurnItemRows: [] as ReadonlyArray<ShellPendingTurnItemRow>,
+                  pendingChildRows: [] as ReadonlyArray<
+                    PayloadRow & { readonly thread_id: string }
+                  >,
+                  pendingRuntimeRequestRows: [] as ReadonlyArray<
+                    PayloadRow & { readonly thread_id: string }
+                  >,
+                  pendingSecretCardRows: [] as ReadonlyArray<
+                    PayloadRow & { readonly thread_id: string }
+                  >,
+                  pendingLinkCardRows: [] as ReadonlyArray<
+                    PayloadRow & { readonly thread_id: string }
+                  >,
+                },
                 mainCandidateIds,
                 mainChildIds,
               };
-            }),
-          );
-          const mainThreads = yield* decodeAwarenessRowBundle(mainBundle);
+            }
+            const candidateIds = candidates.map((row) => ThreadId.make(row.thread_id));
+            const fetchedRows = yield* selectShellThreadRows(undefined, {
+              location: "active",
+              threadIds: candidateIds,
+              awarenessOnly: true,
+            });
+            const threadRows =
+              mainChildIds.size === 0
+                ? fetchedRows
+                : [
+                    ...fetchedRows.filter((row) => !mainChildIds.has(row.thread_id)),
+                    ...fetchedRows.filter((row) => mainChildIds.has(row.thread_id)),
+                  ];
+            return {
+              bundle: yield* readAwarenessRowBundle(threadRows),
+              mainCandidateIds,
+              mainChildIds,
+            };
+          }),
+        );
+        const mainThreads = yield* decodeAwarenessRowBundle(mainBundle);
 
-          // Select remote-only candidate ids from plain columns only (no JSON), then decode and
-          // filter each thread individually so any corrupt row or malformed element skips only it.
-          const remoteCandidates = yield* sql<{
-            readonly thread_id: string;
-          }>`
+        // Select remote-only candidate ids from plain columns only (no JSON), then decode and
+        // filter each thread individually so any corrupt row or malformed element skips only it.
+        const remoteCandidates = yield* sql<{
+          readonly thread_id: string;
+        }>`
             SELECT t.thread_id
             FROM orchestration_v2_projection_threads t
             WHERE t.deleted_at IS NULL
               AND t.archived_at IS NULL
               AND ${hasOpenRemoteSubagentSql}
           `;
-          const extraRemoteCandidates = remoteCandidates.filter(
-            (row) => !mainCandidateIds.has(row.thread_id),
+        const extraRemoteCandidates = remoteCandidates.filter(
+          (row) => !mainCandidateIds.has(row.thread_id),
+        );
+        if (extraRemoteCandidates.length === 0) {
+          return { threads: yield* attachAwarenessOwnerThreadIds(mainThreads) };
+        }
+        const remoteListedThreads: Array<AgentAwarenessThread> = [];
+        const remoteChildThreads: Array<AgentAwarenessThread> = [];
+        for (const candidate of extraRemoteCandidates) {
+          const decoded = yield* readSingleAwarenessThreadIsolated(
+            ThreadId.make(candidate.thread_id),
           );
-          if (extraRemoteCandidates.length === 0) {
-            return { threads: yield* attachAwarenessOwnerThreadIds(mainThreads) };
-          }
-          const remoteListedThreads: Array<AgentAwarenessThread> = [];
-          const remoteChildThreads: Array<AgentAwarenessThread> = [];
-          for (const candidate of extraRemoteCandidates) {
-            const decoded = yield* readSingleAwarenessThreadIsolated(
-              ThreadId.make(candidate.thread_id),
-            );
-            if (decoded._tag === "unreadable") continue;
-            for (const thread of decoded.threads) {
-              if ((thread.remotePendingRequests?.length ?? 0) === 0) continue;
-              if (rollsUpToParentAwareness(thread.lineage)) {
-                remoteChildThreads.push(thread);
-              } else {
-                remoteListedThreads.push(thread);
-              }
+          if (decoded._tag === "unreadable") continue;
+          for (const thread of decoded.threads) {
+            if ((thread.remotePendingRequests?.length ?? 0) === 0) continue;
+            if (rollsUpToParentAwareness(thread.lineage)) {
+              remoteChildThreads.push(thread);
+            } else {
+              remoteListedThreads.push(thread);
             }
           }
-          if (remoteListedThreads.length === 0 && remoteChildThreads.length === 0) {
-            return { threads: yield* attachAwarenessOwnerThreadIds(mainThreads) };
-          }
-          const mainListedThreads = mainThreads.filter((thread) => !mainChildIds.has(thread.id));
-          const mainChildThreads = mainThreads.filter((thread) => mainChildIds.has(thread.id));
-          return {
-            threads: yield* attachAwarenessOwnerThreadIds([
-              ...mainListedThreads,
-              ...remoteListedThreads,
-              ...mainChildThreads,
-              ...remoteChildThreads,
-            ]),
-          };
         }
-
-        const bundle = yield* sql.withTransaction(
-          Effect.gen(function* () {
-            const threadRows = yield* selectShellThreadRows(
-              threadId,
-              threadId === undefined
-                ? { location: "active", listedOnly: true, awarenessOnly: true }
-                : { awarenessOnly: true },
-            );
-            return yield* readAwarenessRowBundle(threadRows);
-          }),
-        );
-        const threads = yield* decodeAwarenessRowBundle(bundle);
+        if (remoteListedThreads.length === 0 && remoteChildThreads.length === 0) {
+          return { threads: yield* attachAwarenessOwnerThreadIds(mainThreads) };
+        }
+        const mainListedThreads = mainThreads.filter((thread) => !mainChildIds.has(thread.id));
+        const mainChildThreads = mainThreads.filter((thread) => mainChildIds.has(thread.id));
         return {
-          threads:
-            threadId !== undefined && options?.includeOwner === true
-              ? yield* attachAwarenessOwnerThreadIds(threads)
-              : threads,
+          threads: yield* attachAwarenessOwnerThreadIds([
+            ...mainListedThreads,
+            ...remoteListedThreads,
+            ...mainChildThreads,
+            ...remoteChildThreads,
+          ]),
         };
-      },
-      Effect.mapError(shellSnapshotReadError),
-    );
+      }
+
+      const bundle = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const threadRows = yield* selectShellThreadRows(
+            threadId,
+            threadId === undefined
+              ? { location: "active", listedOnly: true, awarenessOnly: true }
+              : { awarenessOnly: true },
+          );
+          return yield* readAwarenessRowBundle(threadRows);
+        }),
+      );
+      const threads = yield* decodeAwarenessRowBundle(bundle);
+      return {
+        threads:
+          threadId !== undefined && options?.includeOwner === true
+            ? yield* attachAwarenessOwnerThreadIds(threads)
+            : threads,
+      };
+    }, Effect.mapError(shellSnapshotReadError));
 
     const getShellSnapshot: ProjectionStoreV2Shape["getShellSnapshot"] = (options) =>
       sql
@@ -13986,9 +13996,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       Effect.mapError(shellSnapshotReadError),
     );
 
-    const listActiveSubagentThreadIds = Effect.fn("ProjectionStore.listActiveSubagentThreadIds")(
-      function* () {
-        const rows = yield* sql<{ readonly thread_id: string }>`
+    const listActiveSubagentThreadIds = Effect.fn("ProjectionStore.listActiveSubagentThreadIds", {
+      attributes: routineSpan,
+    })(function* () {
+      const rows = yield* sql<{ readonly thread_id: string }>`
         SELECT thread_id
         FROM orchestration_v2_projection_threads t
         WHERE deleted_at IS NULL
@@ -13997,10 +14008,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         -- This order lets SQLite read the relationship from the active shell index without parsing each payload.
         ORDER BY updated_at
       `;
-        return rows.map((row) => ThreadId.make(row.thread_id));
-      },
-      Effect.mapError(shellSnapshotReadError),
-    );
+      return rows.map((row) => ThreadId.make(row.thread_id));
+    }, Effect.mapError(shellSnapshotReadError));
 
     const findAppOwnedTaskThreadId: ProjectionStoreV2Shape["findAppOwnedTaskThreadId"] = (taskId) =>
       sql<{ readonly thread_id: string }>`SELECT thread_id
@@ -14036,7 +14045,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       return rows[0] === undefined ? null : ThreadId.make(rows[0].thread_id);
     }, Effect.mapError(shellSnapshotReadError));
 
-    const listActiveShellIndex = Effect.fn("ProjectionStore.listActiveShellIndex")(function* () {
+    const listActiveShellIndex = Effect.fn("ProjectionStore.listActiveShellIndex", {
+      attributes: routineSpan,
+    })(function* () {
       const rows = yield* sql<{
         readonly thread_id: string;
         readonly project_id: string;
@@ -14113,10 +14124,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       }));
     }, Effect.mapError(shellSnapshotReadError));
 
-    const listActiveThreads = Effect.fn("ProjectionStore.listActiveThreads")(function* (
-      projectId?: ProjectId,
-      liveCandidatesOnly?: boolean,
-    ) {
+    const listActiveThreads = Effect.fn("ProjectionStore.listActiveThreads", {
+      attributes: routineSpan,
+    })(function* (projectId?: ProjectId, liveCandidatesOnly?: boolean) {
       // After ANALYZE SQLite can scan the table and parse every payload for PR links.
       // The active shell index stores whether a thread has links.
       const index = liveCandidatesOnly

@@ -2727,6 +2727,9 @@ const make = Effect.gen(function* () {
     waitTimedOut: boolean,
     acknowledgeTerminal: boolean,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
+    if (remoteDelegation.wakeTask !== undefined) {
+      yield* remoteDelegation.wakeTask(scope.thread.threadId, task.id);
+    }
     const remoteRun = task.result === null ? yield* remoteDelegation.runStatus(scope, task) : null;
     const status: OrchestratorMcpDelegateTaskResult["status"] =
       task.result === null

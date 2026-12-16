@@ -32,8 +32,14 @@ export const recoveryCandidates = (sql: SqlClient.SqlClient, threadId?: ThreadId
 }>`
   SELECT r.thread_id,r.run_id AS source_run_id FROM orchestration_v2_projection_runs r
   LEFT JOIN fork_prism_recovery_outcomes h ON h.source_run_id=r.run_id
-  WHERE h.source_run_id IS NULL AND (r.status='failed' OR
-    (r.status IN ('interrupted','cancelled','rolled_back') AND json_extract(r.payload_json,'$.forkPrismContinuationSourceRunId') IS NOT NULL))
+  WHERE h.source_run_id IS NULL AND r.status='failed'
+    ${threadId === undefined ? sql`` : sql`AND r.thread_id=${threadId}`}
+  UNION
+  SELECT r.thread_id,r.run_id AS source_run_id FROM orchestration_v2_projection_runs r
+  LEFT JOIN fork_prism_recovery_outcomes h ON h.source_run_id=r.run_id
+  WHERE h.source_run_id IS NULL
+    AND r.status IN ('interrupted','cancelled','rolled_back')
+    AND json_extract(r.payload_json,'$.forkPrismContinuationSourceRunId') IS NOT NULL
     ${threadId === undefined ? sql`` : sql`AND r.thread_id=${threadId}`}
   UNION SELECT thread_id,source_run_id FROM fork_prism_recovery_outcomes WHERE status='pending'
     ${threadId === undefined ? sql`` : sql`AND thread_id=${threadId}`}

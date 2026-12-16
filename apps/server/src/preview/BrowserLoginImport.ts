@@ -71,12 +71,28 @@ const make = Effect.gen(function* () {
   const resolveSource = Effect.fn("BrowserLoginImport.resolveSource")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: PreviewLoginImportInput,
+    sourceProfileId: string,
+    login: NonNullable<ServerBrowser.ServerBrowser["Service"]["loginCookies"]>,
   ) {
     if (input.sourceEnvironmentId === scope.environmentId) return null;
     if (input.sourceEnvironmentId !== undefined) return input.sourceEnvironmentId;
-    if (Option.isSome(authority) && (yield* authority.value.grants).some((g) => g.browserExport))
-      return null;
-    if (Option.isNone(forwarding)) return yield* unavailable();
+    const hasLocalGrant =
+      Option.isSome(authority) && (yield* authority.value.grants).some((g) => g.browserExport);
+    const localProfileExists = hasLocalGrant
+      ? yield* login.check(sourceProfileId).pipe(
+          Effect.as(true),
+          Effect.catchIf(
+            (error) => error.message.startsWith("unknown_profile:"),
+            () => Effect.succeed(false),
+          ),
+        )
+      : false;
+    // Copying between two distinct profiles on a sharing host stays local without a network hop.
+    if (hasLocalGrant && localProfileExists && sourceProfileId !== input.profileId) return null;
+    if (Option.isNone(forwarding)) {
+      if (hasLocalGrant && localProfileExists) return null;
+      return yield* unavailable();
+    }
     const listed = yield* forwarding.value.links(scope);
     const sharing = yield* Effect.filter(
       listed.links.filter((link) => link.status !== "expired"),
@@ -90,10 +106,12 @@ const make = Effect.gen(function* () {
       { concurrency: "unbounded" },
     );
     const [only, ...rest] = sharing;
-    if (only === undefined)
+    if (only === undefined) {
+      if (hasLocalGrant && localProfileExists) return null;
       return yield* denied(
         "grant_off: No linked environment shares its browser logins with this one. Sign in here with preview_fill_credential, or ask the user to turn on Share browser logins for this link on the machine that holds them.",
       );
+    }
     if (rest.length > 0)
       return yield* new OrchestratorMcpFailure({
         code: "invalid_request",
@@ -126,7 +144,7 @@ const make = Effect.gen(function* () {
       if (hosts.some((host) => isGoogleHost(host, registrableDomain)))
         return yield* loginRefusal("device_bound");
       yield* login.check(input.profileId);
-      source = yield* resolveSource(scope, input);
+      source = yield* resolveSource(scope, input, sourceProfileId, login);
       if (source === null && sourceProfileId === input.profileId)
         return yield* sourceIsHere(sourceProfileId);
       const snapshot = { hosts, profileId: sourceProfileId };
