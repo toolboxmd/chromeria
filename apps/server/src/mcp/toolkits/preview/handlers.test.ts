@@ -34,7 +34,13 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadsLayer } from "../../McpToolAccess.testkit.ts";
 import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
-import { captchaPlan, claimPreviewRecording, layerStandard, solveCaptcha } from "./handlers.ts";
+import {
+  captchaPlan,
+  claimPreviewRecording,
+  layerStandard,
+  remapCaptchaPlan,
+  solveCaptcha,
+} from "./handlers.ts";
 import * as Manager from "../../../preview/Manager.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as TextGeneration from "../../../textGeneration/TextGeneration.ts";
@@ -410,6 +416,41 @@ it("captchaPlan caps a grid's steps at the largest challenge", () => {
   expect(captchaPlan({ present: true, kind: "click", locator: "#first", steps })?.length).toBe(17);
 });
 
+it("remapCaptchaPlan follows a grid's refs onto a fresher tree, or refuses", () => {
+  const read = [
+    '- iframe "recaptcha challenge expires in two minutes" [ref=t3-abc-2-e2] [box=0,0,400,580]:',
+    '  - button "Tile" [ref=t3-abc-2-f2e3] [box=0,120,100,100]',
+    '  - button "Tile" [ref=t3-abc-2-f2e4] [box=100,120,100,100]',
+    '  - button "Verify" [ref=t3-abc-2-f2e9] [box=300,520,100,40]',
+  ].join("\n");
+  const plan = [
+    { operation: "click" as const, input: { locator: "aria-ref=t3-abc-2-f2e4" } },
+    { operation: "click" as const, input: { x: 5, y: 6 } },
+    { operation: "click" as const, input: { locator: "aria-ref=t3-abc-2-f2e9" } },
+  ];
+  // A new generation keeps each element's native ref; a tile swapped in place keeps its box.
+  const fresh = [
+    '- iframe "recaptcha challenge expires in two minutes" [ref=t3-abc-3-e2] [box=0,0,400,580]:',
+    '  - button "Tile" [ref=t3-abc-3-f2e3] [box=0,120,100,100]',
+    '  - button "Tile" [ref=t3-abc-3-f2e12] [box=100,120,100,100]',
+    '  - button "Verify" [active] [ref=t3-abc-3-f2e9] [box=300,520,100,40]',
+  ].join("\n");
+  expect(remapCaptchaPlan(plan, read, fresh)).toEqual([
+    { operation: "click", input: { locator: "aria-ref=t3-abc-3-f2e12" } },
+    { operation: "click", input: { x: 5, y: 6 } },
+    { operation: "click", input: { locator: "aria-ref=t3-abc-3-f2e9" } },
+  ]);
+  // A new round re-renders the grid: Verify is gone and no step may guess at its replacement.
+  const newRound = fresh.replace(
+    'button "Verify" [active] [ref=t3-abc-3-f2e9]',
+    'button "Skip" [ref=t3-abc-3-f2e20]',
+  );
+  expect(remapCaptchaPlan(plan, read, newRound)).toBeNull();
+  // Two candidates in the same place are ambiguous, not a match.
+  const ambiguous = fresh.replace("t3-abc-3-f2e3] [box=0,120", "t3-abc-3-f2e13] [box=100,120");
+  expect(remapCaptchaPlan(plan.slice(0, 1), read, ambiguous)).toBeNull();
+});
+
 const solveCaptchaSnapshot = (visibleText: string, tree?: string) => ({
   url: "https://shop.test/cart",
   title: "Cart",
@@ -541,6 +582,7 @@ it.effect.each([
         const ready = yield* Deferred.make<void>();
         const tabId = PreviewTabId.make("solve-tab");
         let snapshots = 0;
+        let treeReads = 0;
         let acts = 0;
         let statusCalls = 0;
         const stepTimeouts: Array<number | undefined> = [];
@@ -558,7 +600,11 @@ it.effect.each([
               }
               const request = event.request;
               if (request.operation === "status") statusCalls++;
-              if (request.operation === "snapshot") snapshots++;
+              if (request.operation === "snapshot") {
+                if ((request.input as { readonly pixelsRequired?: boolean }).pixelsRequired)
+                  snapshots++;
+                else treeReads++;
+              }
               if (request.operation === "type" || request.operation === "click") {
                 acts++;
                 stepTimeouts.push(
@@ -617,6 +663,8 @@ it.effect.each([
           expect(reveals).toBe(0);
           expect(acts).toBe(1);
           expect(snapshots).toBe(2);
+          // The page settles before the next screenshot: two tree reads that agree.
+          expect(treeReads).toBe(2);
         } else if (scenario === "grid") {
           // One call clears a grid: the first tile, then the remaining tiles and Verify land
           // together, and the next read sees the widget gone.
@@ -679,8 +727,14 @@ const OPEN_RECAPTCHA_GRID = [
   '  - checkbox "I\'m not a robot" [ref=t3-abc-2-f1e5]',
   '- iframe "recaptcha challenge expires in two minutes" [ref=t3-abc-2-e2]:',
   '  - button "Get a new challenge" [ref=t3-abc-2-f2e1]',
+  '  - button "Tile" [ref=t3-abc-2-f2e3]',
+  '  - button "Tile" [ref=t3-abc-2-f2e4]',
   '  - button "Verify" [ref=t3-abc-2-f2e9]',
 ].join("\n");
+
+// The same grid as a later read issues it: every snapshot re-issues the ref generation.
+const gridInGeneration = (generation: number) =>
+  OPEN_RECAPTCHA_GRID.replaceAll("t3-abc-2-", `t3-abc-${generation}-`);
 
 it.effect.each([
   "checkbox-direct",
@@ -688,6 +742,8 @@ it.effect.each([
   "open-grid-first-pass",
   "failed-step-feedback",
   "no-extra-read-after-solver-null",
+  "stale-ref-remap",
+  "checkbox-guard",
 ] as const)("solveCaptcha optimization: %s", (scenario) => {
   let solverCalls = 0;
   const solverInputs: Array<CaptchaAnswerGenerationInput> = [];
@@ -714,6 +770,28 @@ it.effect.each([
           generateCaptchaAnswer: (input) => {
             solverInputs.push(input);
             solverCalls++;
+            if (scenario === "stale-ref-remap") {
+              return Effect.succeed({
+                present: true,
+                kind: "click",
+                locator: "aria-ref=t3-abc-1-f2e3",
+                steps: [{ locator: "t3-abc-1-f2e4" }, { locator: "aria-ref=t3-abc-1-f2e9" }],
+              });
+            }
+            if (scenario === "checkbox-guard") {
+              // The model reaches for the checkbox under an open grid, then answers the grid.
+              const read = /t3-abc-(\d+)-/.exec(input.accessibilityTree ?? "")?.[1];
+              return Effect.succeed(
+                solverCalls === 1
+                  ? { present: true, kind: "click", locator: `aria-ref=t3-abc-${read}-f1e5` }
+                  : {
+                      present: true,
+                      kind: "click",
+                      locator: `aria-ref=t3-abc-${read}-f1e5`,
+                      steps: [{ locator: `aria-ref=t3-abc-${read}-f2e3` }],
+                    },
+              );
+            }
             if (scenario === "checkbox-then-grid" || scenario === "open-grid-first-pass") {
               return Effect.succeed({
                 present: true,
@@ -766,6 +844,10 @@ it.effect.each([
       const ready = yield* Deferred.make<void>();
       const tabId = PreviewTabId.make("fast-tab");
       let snapshots = 0;
+      let treeReads = 0;
+      let generation = 0;
+      let landedClicks = 0;
+      let swapped = false;
       let statusCalls = 0;
       const clicks: Array<{ readonly locator?: string; readonly timeoutMs?: number }> = [];
       yield* Stream.runForEach(
@@ -782,13 +864,40 @@ it.effect.each([
             }
             const request = event.request;
             if (request.operation === "status") statusCalls++;
-            if (request.operation === "snapshot") snapshots++;
+            if (request.operation === "snapshot") {
+              generation++;
+              if ((request.input as { readonly pixelsRequired?: boolean }).pixelsRequired)
+                snapshots++;
+              else treeReads++;
+            }
             if (request.operation === "click") {
               const clickInput = request.input as {
                 readonly locator?: string;
                 readonly timeoutMs?: number;
               };
               clicks.push(clickInput);
+              // A frame swap after the first tile revokes every ref the model read.
+              if (scenario === "stale-ref-remap" && landedClicks === 1 && !swapped) {
+                swapped = true;
+                generation++;
+              }
+              if (
+                scenario === "stale-ref-remap" &&
+                !(clickInput.locator ?? "").startsWith(`aria-ref=t3-abc-${generation}-`)
+              ) {
+                yield* broker.respond({
+                  clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+                  connectionId: event.connectionId,
+                  requestId: request.requestId,
+                  ok: false,
+                  error: {
+                    _tag: "PreviewAutomationInvalidSelectorError",
+                    message: "This element ref is stale.",
+                    detail: { staleRef: true },
+                  },
+                });
+                return;
+              }
               if (scenario === "failed-step-feedback" && clickInput.locator === "#stale") {
                 yield* broker.respond({
                   clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
@@ -803,23 +912,35 @@ it.effect.each([
                 });
                 return;
               }
+              landedClicks++;
             }
+            // The page is what the landed clicks made it.
             const tree =
               scenario === "checkbox-direct"
-                ? snapshots === 1
+                ? landedClicks === 0
                   ? UNCHECKED_RECAPTCHA
                   : CHECKED_RECAPTCHA
                 : scenario === "checkbox-then-grid"
-                  ? snapshots === 1
+                  ? landedClicks === 0
                     ? UNCHECKED_RECAPTCHA
-                    : snapshots === 2
+                    : landedClicks === 1
                       ? OPEN_RECAPTCHA_GRID
-                      : CHECKED_RECAPTCHA
+                      : landedClicks < 4
+                        ? OPEN_RECAPTCHA_GRID
+                        : CHECKED_RECAPTCHA
                   : scenario === "open-grid-first-pass"
-                    ? snapshots === 1
+                    ? landedClicks < 3
                       ? OPEN_RECAPTCHA_GRID
                       : CHECKED_RECAPTCHA
-                    : '- img "captcha"';
+                    : scenario === "stale-ref-remap"
+                      ? landedClicks < 3
+                        ? gridInGeneration(generation)
+                        : CHECKED_RECAPTCHA
+                      : scenario === "checkbox-guard"
+                        ? landedClicks < 1
+                          ? gridInGeneration(generation)
+                          : CHECKED_RECAPTCHA
+                        : '- img "captcha"';
             yield* broker.respond({
               clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
               connectionId: event.connectionId,
@@ -842,12 +963,14 @@ it.effect.each([
       if (scenario === "checkbox-direct") {
         expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
         expect(solverCalls).toBe(0);
-        expect(snapshots).toBe(2);
+        // The tree read after the click sees the checkbox done: no second screenshot.
+        expect(snapshots).toBe(1);
+        expect(treeReads).toBe(1);
         expect(clicks).toEqual([{ locator: "aria-ref=t3-abc-1-f1e5", timeoutMs: 3_000 }]);
       } else if (scenario === "checkbox-then-grid") {
         expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
         expect(solverCalls).toBe(1);
-        expect(snapshots).toBe(3);
+        expect(snapshots).toBe(2);
         expect(clicks.map((c) => c.locator)).toEqual([
           "aria-ref=t3-abc-1-f1e5",
           "#tile-1",
@@ -857,7 +980,7 @@ it.effect.each([
       } else if (scenario === "open-grid-first-pass") {
         expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
         expect(solverCalls).toBe(1);
-        expect(snapshots).toBe(2);
+        expect(snapshots).toBe(1);
         expect(clicks.map((c) => c.locator)).toEqual([
           "#tile-1",
           "#tile-2",
@@ -874,6 +997,24 @@ it.effect.each([
           { locator: "#stale", timeoutMs: 3_000 },
           { locator: "#working", timeoutMs: 3_000 },
         ]);
+      } else if (scenario === "stale-ref-remap") {
+        // One tree read carries the rest of the grid onto fresh refs; no second model read.
+        expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
+        expect(solverCalls).toBe(1);
+        expect(snapshots).toBe(1);
+        expect(clicks.map((c) => c.locator)).toEqual([
+          "aria-ref=t3-abc-1-f2e3",
+          "aria-ref=t3-abc-1-f2e4",
+          "aria-ref=t3-abc-3-f2e4",
+          "aria-ref=t3-abc-3-f2e9",
+        ]);
+      } else if (scenario === "checkbox-guard") {
+        // The checkbox is never clicked under the open grid, and the model is told why.
+        expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
+        expect(solverCalls).toBe(2);
+        expect(solverInputs[1]?.previousFailure).toContain("checkbox click was skipped");
+        expect(clicks.map((c) => c.locator)).toEqual(["aria-ref=t3-abc-2-f2e3"]);
+        expect(snapshots).toBe(2);
       } else {
         expect(result).toMatchObject({ solved: false, revealed: false });
         expect(snapshots).toBe(2);
