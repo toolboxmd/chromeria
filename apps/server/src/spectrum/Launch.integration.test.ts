@@ -1,3 +1,4 @@
+import { attachmentLayer } from "./controllerTestkit.ts";
 import * as BareProjects from "../orchestration-v2/ProjectStore.ts";
 import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
@@ -101,6 +102,7 @@ const prism = Prism.layer.pipe(
   ),
 );
 const base = Layer.mergeAll(
+  attachmentLayer,
   Settings.layerTest(),
   Layer.mock(BareProjects.ProjectStoreV2)({}),
   database,

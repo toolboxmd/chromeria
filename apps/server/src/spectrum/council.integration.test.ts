@@ -8,11 +8,22 @@ import {
   ProviderInstanceId,
   ThreadId,
   TurnItemId,
+  type ChatAttachment,
   type OrchestrationV2Run,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import { resolveAttachmentPathById } from "../attachmentStore.ts";
+import * as Config from "../config.ts";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Outbox from "../orchestration-v2/EffectOutbox.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as Cleanup from "../orchestration-v2/ResourceCleanupService.ts";
+import * as Device from "../device/DeviceService.ts";
+import * as Preview from "../preview/Manager.ts";
+import * as Terminal from "../terminal/Manager.ts";
+import * as Tasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as CommandReceipts from "../orchestration-v2/CommandReceiptStore.ts";
 import * as Events from "../orchestration-v2/EventSink.ts";
 import * as Projection from "../orchestration-v2/ProjectionStore.ts";
@@ -29,6 +40,16 @@ import { base, input, setup } from "./controllerTestkit.ts";
 import type { SpectrumState } from "./state.ts";
 import { NOW } from "./testFixtures.ts";
 
+const cleanupLayer = Cleanup.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      Layer.mock(Device.DeviceService)({}),
+      Layer.mock(Preview.PreviewManager)({}),
+      Layer.mock(Terminal.TerminalManager)({}),
+      Layer.mock(Tasks.ScheduledTaskService)({}),
+    ),
+  ),
+);
 const dependencies = Layer.mergeAll(base, serialization);
 const services = Layer.mergeAll(
   Launch.layer.pipe(Layer.provide(Layer.mock(BareLaunch.BareLaunch)({}))),
@@ -156,6 +177,7 @@ const drive = Effect.fn("test.Council.drive")(function* (
     step: number;
     phase: string;
     label: string;
+    attachments: ReadonlyArray<ChatAttachment>;
     length: number;
     text: string;
   }> = [];
@@ -171,11 +193,14 @@ const drive = Effect.fn("test.Council.drive")(function* (
       recorded = round.step;
       for (const slot of round.slots) {
         const child = yield* projections.getThreadRecords(slot.threadId, ["messages"]);
-        const text = child.messages.find((message) => message.id === slot.messageId)!.text;
+        const { text, attachments } = child.messages.find(
+          (message) => message.id === slot.messageId,
+        )!;
         inputs.push({
           step: round.step,
           phase: round.phase,
           label: label(slot.threadId),
+          attachments,
           length: text.length,
           text,
         });
@@ -240,7 +265,7 @@ it.effect("a refused relay run ends the council with the completed rounds and it
   }).pipe(Effect.provide(runtime)),
 );
 
-it.effect("a relay round whose input is over the limit is never dispatched", () =>
+it.effect("three long answers reach every relay and White", () =>
   Effect.gen(function* () {
     yield* setup;
     yield* initializeRecoveryHistory;
@@ -248,22 +273,79 @@ it.effect("a relay round whose input is over the limit is never dispatched", () 
     const { state: ended, inputs } = yield* drive(state.threadId, (label, step) =>
       long(label, step, 70_000),
     );
-    assert.deepStrictEqual(
-      inputs.map((entry) => entry.step),
-      [0, 0, 0],
-    );
-    assert.strictEqual(ended.status, "retired");
-    const text = ended.report!.text;
-    assert.isAtMost(text.length, LIMIT);
-    const expected =
-      "Spectrum could not finish: Blue's relay input is over the 120,000 character limit. What the completed rounds said follows.";
-    assert.strictEqual(text.slice(0, expected.length), expected);
-    assert.include(text, "Green at step 0:");
-    const projections = yield* Projection.ProjectionStoreV2;
-    for (const color of ended.participants) {
-      const runs = (yield* projections.getThreadRecords(color.threadId, ["runs"])).runs;
-      assert.strictEqual(runs.length, 1, color.label);
+    assert.strictEqual(ended.status, "settled");
+    assert.strictEqual(inputs.length, 13);
+    for (const entry of inputs) {
+      assert.isBelow(entry.length, LIMIT);
+      assert.lengthOf(
+        entry.attachments,
+        entry.phase === "independent" ? 0 : entry.phase === "relay" ? 1 : 2,
+      );
     }
+    assert.include(ended.report!.text, "White at step 4:");
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("a 140,000-character reply reaches the other member intact and White finishes", () =>
+  Effect.gen(function* () {
+    yield* setup;
+    yield* initializeRecoveryHistory;
+    const state = yield* (yield* Launch.SpectrumLaunchService).register(input);
+    const reply = "é".repeat(140_000);
+    const { state: ended, inputs } = yield* drive(state.threadId, (label, step) =>
+      label === "Blue" && step === 0 ? reply : long(label, step),
+    );
+    assert.strictEqual(ended.status, "settled");
+    assert.include(ended.report!.text, "White at step 3:");
+    assert.lengthOf(inputs, 7);
+    for (const entry of inputs) {
+      assert.isBelow(entry.length, LIMIT);
+      assert.lengthOf(entry.attachments, entry.step === 1 && entry.label === "Red" ? 1 : 0);
+    }
+    const attachment = inputs.flatMap((entry) => entry.attachments)[0]!;
+    assert.deepInclude(attachment, {
+      type: "file",
+      source: { _tag: "pasted-text" },
+      sizeBytes: 280_000,
+    });
+    const { attachmentsDir } = yield* Config.ServerConfig;
+    const path = resolveAttachmentPathById({ attachmentsDir, attachmentId: attachment.id });
+    assert.isNotNull(path);
+    assert.deepStrictEqual(
+      yield* (yield* FileSystem.FileSystem).readFile(path!),
+      new TextEncoder().encode(reply),
+    );
+    const commandId = CommandId.make("delete-spectrum");
+    yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+      type: "thread.delete",
+      threadId: state.threadId,
+      commandId,
+    });
+    const effects = yield* (yield* Outbox.EffectOutboxV2).listByCommandId(
+      CommandId.make(`${commandId}:cascade:${state.participants[1]!.threadId}`),
+    );
+    const cleanup = yield* Cleanup.ResourceCleanupService.pipe(Effect.provide(cleanupLayer));
+    for (const { request } of effects)
+      if (request.type === "attachment.cleanup")
+        yield* cleanup.cleanupAttachments(request.attachmentIds);
+    assert.isFalse(yield* (yield* FileSystem.FileSystem).exists(path!));
+  }).pipe(Effect.provide(runtime)),
+);
+
+it.effect("instructions alone over the limit refuse the whole round before dispatch", () =>
+  Effect.gen(function* () {
+    yield* setup;
+    const state = yield* (yield* Launch.SpectrumLaunchService).register({
+      ...input,
+      colors: [{ label: "Blue", selection, instructions: "x".repeat(LIMIT + 1) }, input.colors[1]!],
+    });
+    const { state: ended, inputs } = yield* drive(state.threadId, long);
+    assert.deepStrictEqual(inputs, []);
+    assert.strictEqual(ended.status, "retired");
+    assert.include(
+      ended.report!.text,
+      "Blue's independent input is over the 120,000 character limit",
+    );
   }).pipe(Effect.provide(runtime)),
 );
 

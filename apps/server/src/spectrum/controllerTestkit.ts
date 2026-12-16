@@ -1,3 +1,5 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Config from "../config.ts";
 import * as BareLaunch from "../orchestration-v2/BareLaunch.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import {
@@ -65,7 +67,12 @@ const prism = Prism.layer.pipe(
     ),
   ),
 );
+export const attachmentLayer = Layer.effect(
+  Config.ServerConfig,
+  Harness.makeReplayServerConfig("spectrum").pipe(Effect.orDie),
+).pipe(Layer.provideMerge(NodeServices.layer));
 export const base = Layer.mergeAll(
+  attachmentLayer,
   Settings.layerTest(),
   Layer.mock(BareLaunch.BareLaunch)({}),
   ProjectStore.layer.pipe(Layer.provide(database)),

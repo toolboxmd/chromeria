@@ -7,7 +7,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { oversizedInput, questionEntryId, replyEntryId, roundInputs } from "./roundInput.ts";
+import { questionEntryId, replyEntryId, roundInputs } from "./roundInput.ts";
 import type { SpectrumRound, SpectrumState } from "./state.ts";
 import { makeState } from "./testFixtures.ts";
 
@@ -65,7 +65,7 @@ const withKit = colors.map((color) =>
   color.label === "Blue" ? { ...color, instructions: kit } : color,
 );
 const inputFor = (state: SpectrumState, round: SpectrumRound, label: string) =>
-  roundInputs(state, round, messages).find((input) => input.label === label)!.text;
+  roundInputs(state, round, messages, "/attachments").find((input) => input.label === label)!.text;
 
 describe("roundInputs", () => {
   it.each([
@@ -134,19 +134,47 @@ describe("roundInputs", () => {
     expect(input.length).toBeLessThan(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
   });
 
-  it("any input still over the limit is the one oversizedInput refuses", () => {
-    const long = {
-      ...said[3 * 3 + 2]!,
-      text: `[Green]\n${"g".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS)}`,
-    };
-    const inputs = roundInputs(
-      before(4),
-      roundAt(4, "relay", false),
-      messages.map((message) => (message.id === long.id ? long : message)),
+  it("spills the largest reply first, preserving the smaller reply and both ends of the largest", () => {
+    const body = "start" + "x".repeat(90_000) + "end";
+    const red = { ...reply(0, "Red"), text: "[Red]\n" + "r".repeat(40_000) };
+    const green = { ...reply(0, "Green"), text: "[Green]\n" + body };
+    const [blue, , owner] = roundInputs(
+      before(1),
+      roundAt(1, "relay", false),
+      [red, green],
+      "/attachments",
     );
-    expect(oversizedInput(inputs)?.label).toBe("Blue");
-    expect(
-      oversizedInput(roundInputs(before(4), roundAt(4, "relay", false), messages)),
-    ).toBeUndefined();
+    expect(blue!.files.map((file) => file.content)).toEqual([body]);
+    for (const part of [
+      red.text,
+      "Green",
+      "start",
+      "end",
+      green.id,
+      base.threadId,
+      blue!.files[0]!.attachment.name,
+    ])
+      expect(blue!.text).toContain(part);
+    expect(owner!.files).toEqual([]);
+    expect(owner!.text).toBe(
+      "Respond to the other Colors' latest answers and improve your answer.\n\nThe other Colors' latest answers:\n" +
+        red.text,
+    );
+  });
+
+  it("bundles older free discussion in order and leaves recent answers inline", () => {
+    const older = [question, { ...reply(0, "Blue"), text: "[Blue]\n" + "b".repeat(130_000) }];
+    const latest = reply(0, "Red");
+    const [plan] = roundInputs(
+      before(1, { mode: "free" }),
+      roundAt(1, "free", false),
+      [...older, latest],
+      "/attachments",
+    );
+    expect(plan!.files.map((file) => file.content)).toEqual([
+      older.map((entry) => entry.text).join("\n\n"),
+    ]);
+    expect(plan!.text).toContain(latest.text);
+    expect(plan!.text.length).toBeLessThan(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
   });
 });

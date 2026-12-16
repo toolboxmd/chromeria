@@ -1,10 +1,17 @@
 import * as PeerAuthority from "../peer/PeerAuthority.ts";
 import { PeerDispatchAuthority } from "../peer/peerEffectAuthority.ts";
-import { CommandId, type OrchestrationV2Command, ThreadId } from "@t3tools/contracts";
+import {
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  CommandId,
+  type OrchestrationV2Command,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Config from "../config.ts";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -52,6 +59,8 @@ export class SpectrumRoundService extends Context.Service<
 
 const make = Effect.gen(function* () {
   const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
+  const fs = yield* FileSystem.FileSystem;
+  const { attachmentsDir } = yield* Config.ServerConfig;
   const locks = yield* KeyedLock.make<ThreadId>();
   const sql = yield* SqlClient.SqlClient;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -101,7 +110,14 @@ const make = Effect.gen(function* () {
     });
     if (round === null) return state;
     const records = yield* projections.getThreadRecords(threadId, ["messages"]);
-    const inputs = roundInputs(state, round, records.messages);
+    const inputs = roundInputs(state, round, records.messages, attachmentsDir);
+    const files = inputs.flatMap((input) => input.files);
+    if (files.some((file) => file.attachment.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES))
+      return yield* new SpectrumRoundRefused({
+        threadId,
+        round,
+        cause: `Spectrum attachment exceeds the ${PROVIDER_SEND_TURN_MAX_FILE_BYTES} byte file limit`,
+      });
     const oversized = oversizedInput(inputs);
     if (oversized !== undefined)
       return yield* new SpectrumRoundRefused({
@@ -109,7 +125,18 @@ const make = Effect.gen(function* () {
         cause: inputTooLongCause(oversized.label, round),
         round,
       });
-    const commands: ReadonlyArray<OrchestrationV2Command> = inputs.map(({ slot, text }) => ({
+    for (const file of files)
+      yield* fs.writeFileString(file.path, file.content).pipe(
+        Effect.mapError(
+          () =>
+            new SpectrumRoundRefused({
+              threadId,
+              round,
+              cause: "Spectrum could not save a reply attachment",
+            }),
+        ),
+      );
+    const commands: ReadonlyArray<OrchestrationV2Command> = inputs.map(({ slot, text, files }) => ({
       type: "message.dispatch",
       commandId: slot.commandId,
       messageId: slot.messageId,
@@ -117,7 +144,7 @@ const make = Effect.gen(function* () {
       senderThreadId: threadId,
       createdBy: "system",
       creationSource: "server",
-      attachments: [],
+      attachments: files.map((file) => file.attachment),
       modelSelection: memberOf(state, slot.threadId)!.selection,
       dispatchMode: { type: "start_immediately" },
       text,
