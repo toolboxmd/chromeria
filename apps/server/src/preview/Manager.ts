@@ -51,6 +51,13 @@ export class PreviewManager extends Context.Service<
         readonly authorize?: Authorize;
       },
     ) => Effect.Effect<PreviewSessionSnapshot, PreviewError>;
+    readonly transfer: (input: {
+      readonly from: string;
+      readonly threadId: string;
+      readonly tabId: string;
+      readonly automationOwner: string;
+      readonly commit: () => boolean;
+    }) => Effect.Effect<boolean>;
     readonly reportStatus: (
       input: PreviewReportStatusInput & { readonly serverControlled?: boolean },
     ) => Effect.Effect<void, PreviewError>;
@@ -301,6 +308,50 @@ export const make = Effect.gen(function* PreviewManagerMake() {
         }),
       );
       return snapshot;
+    },
+  );
+
+  const transfer: PreviewManager["Service"]["transfer"] = Effect.fn("PreviewManager.transfer")(
+    function* ({ from, threadId, tabId, automationOwner, commit }) {
+      return yield* SynchronizedRef.modifyEffect(stateRef, (state) =>
+        Effect.gen(function* () {
+          const key = compositeKey(from, tabId);
+          const current = state.sessions.get(key);
+          const createdAt = yield* currentIsoTimestamp;
+          if (!current?.snapshot.automationOwner || !commit()) return [false, state] as const;
+          const { revealRequest: _request, openerTabId: _opener, ...previous } = current.snapshot;
+          const snapshot = {
+            ...previous,
+            threadId,
+            automationOwner,
+            reveal: false,
+            updatedAt: createdAt,
+          };
+          const sessions = new Map(state.sessions);
+          sessions.delete(key);
+          sessions.set(compositeKey(threadId, tabId), { threadId, tabId, snapshot });
+          let revision = state.revision;
+          // The server already moved the page. Only the clients need to detach and reattach it.
+          yield* PubSub.publish(eventsPubSub, {
+            type: "closed",
+            threadId: from,
+            tabId,
+            createdAt,
+            serverEpoch,
+            revision: ++revision,
+          });
+          yield* PubSub.publish(eventsPubSub, {
+            type: "opened",
+            threadId,
+            tabId,
+            createdAt,
+            serverEpoch,
+            revision: ++revision,
+            snapshot,
+          });
+          return [true, { sessions, revision }] as const;
+        }),
+      );
     },
   );
 
@@ -608,6 +659,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
 
   return PreviewManager.of({
     open,
+    transfer,
     requestReveal,
     setSiteHold,
     reportStatus,

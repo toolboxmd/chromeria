@@ -3612,3 +3612,44 @@ it.effect("a tab whose renderer crashes stays open instead of vanishing", () =>
     }),
   ).pipe(Effect.provide(layer)),
 );
+
+it.effect("only a delegated ancestor can take over a live agent tab after human release", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { browser, broker, tabId } = yield* ready;
+      const manager = yield* Manager.PreviewManager;
+      const grandparent = asAgent("grandparent");
+      const discover = (caller: typeof scope) =>
+        broker.invoke<PreviewAutomationStatus>({ scope: caller, operation: "status", input: {} });
+      expect((yield* discover(grandparent)).descendantTabs).toEqual([
+        { threadId: testThread.threadId, tabId },
+      ]);
+      expect((yield* discover(asAgent("sibling"))).descendantTabs).toBeUndefined();
+      const take = (caller: typeof scope) =>
+        broker.invoke<PreviewAutomationStatus>({
+          scope: caller,
+          operation: "open",
+          tabId,
+          input: { open: false },
+        });
+      expect(yield* take(asAgent("sibling")).pipe(Effect.flip)).toMatchObject({
+        _tag: "PreviewAutomationTabNotFoundError",
+      });
+      const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
+      yield* viewer.input({ type: "takeControl" });
+      expect(yield* take(grandparent).pipe(Effect.flip)).toMatchObject({ reason: "humanControl" });
+      yield* viewer.input({ type: "releaseControl" });
+      expect((yield* take(grandparent)).tabId).toBe(tabId);
+      expect(contexts).toHaveLength(1);
+      expect((yield* manager.list({ threadId: testThread.threadId })).sessions).toEqual([]);
+      expect(
+        (yield* manager.list({ threadId: grandparent.thread.threadId })).sessions,
+      ).toMatchObject([{ tabId }]);
+      const refused = yield* broker
+        .invoke<void>({ scope, tabId, operation: "close", input: {} })
+        .pipe(Effect.flip);
+      expect(refused.message).toMatch(/taken over by your parent/i);
+      yield* broker.invoke({ scope: grandparent, tabId, operation: "close", input: {} });
+    }),
+  ).pipe(Effect.provide(layer)),
+);

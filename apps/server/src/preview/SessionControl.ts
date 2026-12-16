@@ -26,7 +26,7 @@ const DISCONNECTED_HUMAN = Symbol("disconnected human");
 
 /** Reserves control immediately, but drains running work before the new owner can act. */
 export class SessionControl {
-  readonly agentId: string | null;
+  private actingAgent: string | null;
   private readonly onGenerationChange: () => void;
   private tail: Promise<unknown> = Promise.resolve();
   private latestHuman: {
@@ -45,8 +45,19 @@ export class SessionControl {
   };
 
   constructor(agentId: string | null, onGenerationChange: () => void = () => {}) {
-    this.agentId = agentId;
+    this.actingAgent = agentId;
     this.onGenerationChange = onGenerationChange;
+  }
+
+  get agentId() {
+    return this.actingAgent;
+  }
+
+  transferAgent(agentId: string) {
+    if (this.closed || this.owner !== null || this.actingAgent === null) return false;
+    this.actingAgent = agentId;
+    this.changeOwner(null);
+    return true;
   }
 
   get controller() {

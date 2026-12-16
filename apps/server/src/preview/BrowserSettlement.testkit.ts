@@ -4,7 +4,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   type OrchestrationV2DomainEvent,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -13,8 +13,29 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+
 const events = new NodeEvents.EventEmitter();
 export const settlementLayer = Layer.mock(Orchestrator.OrchestratorV2)({
+  getThreadShell: (id) => {
+    const shell = liveThreadShell(id);
+    const rootThreadId = ThreadId.make("browser-test-thread-grandparent");
+    const parent = ThreadId.make("browser-test-thread-parent");
+    const parentThreadId =
+      id === parent
+        ? rootThreadId
+        : id === "browser-test-thread" || id === "browser-test-thread-sibling"
+          ? parent
+          : null;
+    return Effect.succeed(
+      parentThreadId === null
+        ? shell
+        : {
+            ...shell,
+            lineage: { rootThreadId, parentThreadId, relationshipToParent: "subagent" as const },
+          },
+    );
+  },
   streamDomainEvents: Stream.callback<OrchestrationV2DomainEvent>((queue) =>
     Effect.acquireRelease(
       Effect.sync(() => {

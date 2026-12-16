@@ -226,6 +226,9 @@ export const PreviewAutomationStatus = Schema.Struct({
       }),
     ),
   ),
+  descendantTabs: Schema.optional(
+    Schema.Array(Schema.Struct({ threadId: ThreadId, tabId: PreviewTabId })),
+  ),
   /** Server hosts: all thread tabs are readable. Actions need no human control, and an agent-owned tab must be ownedByCaller. */
   tabs: Schema.optional(
     Schema.Array(
@@ -994,6 +997,7 @@ export class PreviewAutomationTimeoutError extends Schema.TaggedError<PreviewAut
 }
 
 export const PreviewAutomationControlReason = Schema.Literals([
+  "parentTakeover",
   "agentMismatch",
   "unclaimedTab",
   "humanControl",
@@ -1016,6 +1020,8 @@ export class PreviewAutomationControlInterruptedError extends Schema.TaggedError
   },
 ) {
   override get message(): string {
+    if (this.reason === "parentTakeover")
+      return "This tab was taken over by your parent thread. Open a new tab to continue.";
     if (this.reason === "agentMismatch")
       return "This browser tab belongs to another agent session. Open your own tab.";
     if (this.reason === "unclaimedTab")
