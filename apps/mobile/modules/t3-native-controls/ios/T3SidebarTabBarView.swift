@@ -117,7 +117,7 @@ final class T3SidebarTabBarView: ExpoView, UITabBarDelegate {
     ]
     let issueIcon = UIImage(named: "issue", in: iconBundle, compatibleWith: nil)?.withRenderingMode(.alwaysTemplate)
     let symbols = [
-      "threads": "bubble.left.and.bubble.right", "promachos": "text.bubble",
+      "threads": "bubble.left.and.bubble.right", "promachos": "sparkles",
       "workflows": "point.3.connected.trianglepath.dotted", "usage": "chart.bar.xaxis",
       "settings": "gearshape",
     ]
