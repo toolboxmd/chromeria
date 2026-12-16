@@ -13,6 +13,7 @@ import * as TestClock from "effect/testing/TestClock";
 import {
   changedInputCategories,
   compactStepOutput,
+  evalCaseTests,
   runSteps,
   type InputCategoryDigests,
   type Step,
@@ -20,6 +21,18 @@ import {
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 
 describe("check:changed", () => {
+  it("runs an eval's grader tests when only its cases change", () => {
+    assert.deepStrictEqual(
+      evalCaseTests([
+        "evals/mcp-tool-use/cases/secrets.ndjson",
+        "evals/mcp-tool-use/cases/file-links.ndjson",
+        "evals/mcp-tool-use/README.md",
+        "docs/evals/cases/x.ndjson",
+      ]),
+      ["evals/mcp-tool-use/run.test.ts"],
+    );
+  });
+
   it.effect(
     "keeps weighted steps within the budget, in order, and serial steps one at a time",
     () =>
