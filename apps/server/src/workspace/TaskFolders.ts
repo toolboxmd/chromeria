@@ -230,6 +230,7 @@ export class TaskFolders extends Context.Service<
         readonly keep: string | null;
         readonly force: boolean;
         readonly allowUntracked?: boolean;
+        readonly beforeDelete?: Effect.Effect<void, GitCommandError>;
       }>;
     }) => Effect.Effect<TaskFolderRemoval, TaskFolderError>;
     /**
@@ -1010,12 +1011,14 @@ const make = Effect.gen(function* () {
     force: boolean,
     deleteBranch: string | undefined,
     allowUntracked = false,
+    beforeDelete?: Effect.Effect<void, GitCommandError>,
   ) {
     yield* git.removeWorktree({
       cwd: checkout.repositoryPath,
       path: checkout.worktreePath,
       force,
       allowUntracked,
+      ...(beforeDelete !== undefined ? { beforeDelete } : {}),
     });
     if (deleteBranch !== undefined) {
       yield* git
@@ -1041,7 +1044,12 @@ const make = Effect.gen(function* () {
     let remaining = taskFolder.repositories;
     const inspect = (checkout: TaskFolderCheckout, phase: "teardown" | "remove") =>
       input.inspect?.(checkout, phase) ??
-      Effect.succeed({ keep: null, force: input.force, allowUntracked: false });
+      Effect.succeed({
+        keep: null,
+        force: input.force,
+        allowUntracked: false,
+        beforeDelete: undefined,
+      });
     // The project's own teardown goes first; what it leaves is removed below as usual. Only when
     // every checkout may go: the command cannot be told which ones to keep.
     const layout = laidOut
@@ -1091,7 +1099,7 @@ const make = Effect.gen(function* () {
         }
         return true;
       }
-      const { keep, force, allowUntracked } = yield* inspect(checkout, "remove");
+      const { keep, force, allowUntracked, beforeDelete } = yield* inspect(checkout, "remove");
       if (keep !== null) {
         kept.push({ path: checkout.worktreePath, reason: keep });
         return false;
@@ -1101,6 +1109,7 @@ const make = Effect.gen(function* () {
         force,
         keepBranchIn.has(checkout.repositoryPath) ? undefined : input.deleteBranch,
         allowUntracked,
+        beforeDelete,
       ).pipe(
         Effect.as(true),
         Effect.tap(() => Effect.sync(() => removed.push(checkout.worktreePath))),
