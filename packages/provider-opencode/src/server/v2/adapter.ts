@@ -906,10 +906,7 @@ const modelRef = (
   const parsed = OpenCodeRuntime.parseOpenCodeModelSlug(selection.model);
   if (parsed === null) return undefined;
   const selected = OpenCodeRuntime.openCodeVariant(selection);
-  const variant =
-    selected === undefined || listedVariants === undefined || listedVariants.has(selected)
-      ? selected
-      : undefined;
+  const variant = OpenCodeRuntime.catalogVariant(parsed.providerID, listedVariants, selected);
   return Model.Ref.make({
     providerID: Provider.ID.make(parsed.providerID),
     id: Model.ID.make(parsed.modelID),

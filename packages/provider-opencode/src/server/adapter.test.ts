@@ -739,6 +739,7 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
     ["supported", "command"],
     ["unknown", "prompt"],
     ["failure", "prompt"],
+    ["saved-default", "prompt"],
     ["unset", "prompt"],
     ["unset", "resume"],
   ] as const)("normalizes reasoning variants for %s inventory at %s dispatch", ([kind, request]) =>
@@ -750,7 +751,9 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
         suffix: `variant-${kind}-${request}`,
         model: "opencode/big-pickle",
         options: [
-          ...(kind === "unset" ? [] : [{ id: "variant", value: "medium" }]),
+          ...(kind === "unset"
+            ? []
+            : [{ id: "variant", value: kind === "saved-default" ? "t3:default" : "medium" }]),
           { id: "agent", value: "plan" },
         ],
         sdk: {
@@ -759,7 +762,13 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
               invCalls++;
               if (kind === "failure") throw new Error("inventory unavailable");
               const variants =
-                kind === "supported" ? { medium: {} } : kind === "unsupported" ? { high: {} } : {};
+                kind === "saved-default" || kind === "unset"
+                  ? { low: {}, high: {}, xhigh: {} }
+                  : kind === "supported"
+                    ? { medium: {} }
+                    : kind === "unsupported"
+                      ? { high: {} }
+                      : {};
               return ok({
                 all: [
                   {
@@ -794,10 +803,11 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
       assert.equal(inputs.length, 1);
       assert.equal(p.agent, "plan");
       if (request === "resume") assert.deepEqual(p.parts, []);
-      if (kind === "supported" || kind === "unknown" || kind === "failure")
+      if (kind === "saved-default" || kind === "unset") assert.equal(p.variant, "high");
+      else if (kind === "supported" || kind === "unknown" || kind === "failure")
         assert.equal(p.variant, "medium");
       else assert.isFalse(Object.hasOwn(p, "variant"));
-      if (kind === "unset") assert.equal(invCalls, 0);
+      if (kind === "unset") assert.equal(invCalls, 1);
     }),
   );
 

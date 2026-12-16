@@ -200,29 +200,12 @@ function reasoningVariantLabel(value: string): string {
   return value === "xhigh" ? "Extra High" : titleCaseSlug(value);
 }
 
-function inferDefaultVariant(
-  providerID: string,
-  variants: ReadonlyArray<string>,
-): string | undefined {
-  if (variants.length === 1) {
-    return variants[0];
-  }
-  if (providerID === "anthropic" || providerID.startsWith("google")) {
-    return variants.includes("high") ? "high" : undefined;
-  }
-  if (providerID === "openai" || providerID === "opencode" || providerID === "opencode-go") {
-    return variants.includes("medium") ? "medium" : variants.includes("high") ? "high" : undefined;
-  }
-  return undefined;
-}
-
-/** The Default choice sends no variant, so a user who picked a level can return to OpenCode's own default. */
 function openCodeVariantDescriptors(
   providerID: string,
   variants: ReadonlyArray<string>,
 ): Array<ProviderOptionDescriptor> {
   if (variants.length === 0) return [];
-  const inferred = inferDefaultVariant(providerID, variants);
+  const inferred = OpenCodeRuntime.inferDefaultVariant(providerID, new Set(variants));
   const options = variants.map((id) => ({
     id,
     label: reasoningVariantLabel(id),
@@ -233,8 +216,10 @@ function openCodeVariantDescriptors(
       id: "variant",
       label: "Reasoning",
       type: "select",
-      options: [{ id: DEFAULT_VARIANT_CHOICE_ID, label: "Default" }, ...options],
-      currentValue: DEFAULT_VARIANT_CHOICE_ID,
+      options: inferred
+        ? options
+        : [{ id: DEFAULT_VARIANT_CHOICE_ID, label: "Default" }, ...options],
+      currentValue: inferred ?? DEFAULT_VARIANT_CHOICE_ID,
     },
   ];
 }
@@ -250,12 +235,13 @@ const DEFAULT_OPENCODE_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabi
       label: "Reasoning",
       type: "select",
       options: [
+        { id: DEFAULT_VARIANT_CHOICE_ID, label: "Default" },
         { id: "low", label: "Low" },
-        { id: "medium", label: "Medium", isDefault: true },
+        { id: "medium", label: "Medium" },
         { id: "high", label: "High" },
         { id: "xhigh", label: "Extra High" },
       ],
-      currentValue: "medium",
+      currentValue: DEFAULT_VARIANT_CHOICE_ID,
     },
     {
       id: "agent",

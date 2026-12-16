@@ -97,6 +97,7 @@ const order = [
   "playwright-runtime-patch",
   "bridge-linked-thread",
   "captcha-solver-tool",
+  "opencode-variant-defaults",
   "fork-maintenance",
 ];
 

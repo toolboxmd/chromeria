@@ -5079,3 +5079,37 @@ sources and reasons.
   "keywords": ["captcha", "preview_solve_captcha", "generateCaptchaAnswer", "1340"]
 }
 ```
+
+## opencode-variant-defaults
+
+```json
+{
+  "id": "opencode-variant-defaults",
+  "purpose": "Show and send an inferred OpenCode reasoning level, including for saved Default choices.",
+  "issues": ["https://github.com/toolboxmd/chromeria/issues/1378"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1379"],
+  "newFiles": [],
+  "upstreamFiles": [
+    "apps/server/testkit/fixtures/opencode2_command/opencode_transcript.ndjson",
+    "apps/server/testkit/fixtures/opencode2_nested_background/opencode_transcript.ndjson",
+    "apps/server/testkit/fixtures/opencode2_skill/opencode_transcript.ndjson",
+
+    "apps/server/src/textGeneration/OpenCode2TextGeneration.fixture.ts",
+    "apps/server/src/textGeneration/OpenCode2TextGeneration.test.ts",
+    "packages/provider-opencode/src/server/v2/textGeneration.ts",
+
+    "packages/client-runtime/src/handoff.test.ts",
+    "packages/client-runtime/src/handoff.ts",
+    "packages/provider-opencode/src/server/status.test.ts",
+    "packages/provider-opencode/src/server/status.ts",
+    "packages/shared/src/model.test.ts",
+    "packages/shared/src/model.ts"
+  ],
+  "sharedFiles": [
+    "packages/provider-opencode/src/server/OpenCodeRuntime.ts",
+    "packages/provider-opencode/src/server/adapter.test.ts",
+    "packages/provider-opencode/src/server/v2/adapter.ts"
+  ],
+  "keywords": ["inferDefaultVariant", "omlx", "1378"]
+}
+```

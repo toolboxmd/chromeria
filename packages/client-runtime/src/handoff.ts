@@ -150,9 +150,11 @@ function resolveEffort(
   }
   const descriptor = model.capabilities?.optionDescriptors?.find(isReasoningSelect);
   if (descriptor === undefined) return undefined;
+  const stated = getModelSelectionStringOptionValue(selection, descriptor.id);
   const value =
-    getModelSelectionStringOptionValue(selection, descriptor.id) ??
-    getProviderOptionCurrentValue(descriptor, selection);
+    stated === DEFAULT_VARIANT_CHOICE_ID || stated === undefined
+      ? getProviderOptionCurrentValue(descriptor, selection)
+      : stated;
   if (typeof value !== "string") return undefined;
   return {
     value,
