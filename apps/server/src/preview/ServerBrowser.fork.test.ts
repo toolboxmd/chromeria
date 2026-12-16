@@ -3626,12 +3626,12 @@ it.effect("only an explicit local open transfers an agent tab and human control 
       const remote = { ...unrelated, environmentId: EnvironmentId.make("other-environment") };
       const discover = (caller: typeof scope) =>
         broker.invoke<PreviewAutomationStatus>({ scope: caller, operation: "status", input: {} });
-      const take = (caller: typeof scope) =>
+      const take = (caller: typeof scope, open = false) =>
         broker.invoke<PreviewAutomationStatus>({
           scope: caller,
           operation: "open",
           tabId,
-          input: { open: false },
+          input: { open },
         });
       const act = (caller: typeof scope) =>
         broker
@@ -3663,11 +3663,16 @@ it.effect("only an explicit local open transfers an agent tab and human control 
       expect((yield* take(unrelated)).tabId).toBe(tabId);
       expect((yield* act(sibling)).message).toContain("taken over by thread Other work");
       expect((yield* act(scope)).message).toContain("taken over by thread Other work");
-      expect((yield* take(scope)).tabId).toBe(tabId);
+      contexts[0]!.sessions[0]!.emit("Fetch.authRequired", basicChallenge);
+      const pending = yield* discover(unrelated);
+      expect(pending.dialog?.type).toBe("auth");
+      const shown = yield* take(scope, true);
+      expect(shown.dialog).toEqual(pending.dialog);
+      expect(shown.tabId).toBe(tabId);
       expect(contexts).toHaveLength(1);
       expect((yield* manager.list({ threadId: unrelated.thread.threadId })).sessions).toEqual([]);
       expect((yield* manager.list({ threadId: testThread.threadId })).sessions).toMatchObject([
-        { tabId },
+        { tabId, reveal: true, revealRequest: { force: true } },
       ]);
       yield* broker.invoke({ scope, tabId, operation: "close", input: {} });
     }),

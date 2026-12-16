@@ -4547,7 +4547,8 @@ const make = Effect.gen(function* () {
               return opened;
             },
           ));
-        if (existing?.dialog)
+        const showOnly = existing && request.tabIdExplicit && url === undefined;
+        if (existing?.dialog && !showOnly)
           throw new BrowserControlInterrupted({
             message:
               "A browser dialog is pending. Read preview_status and use preview_dialog first.",
@@ -4559,7 +4560,7 @@ const make = Effect.gen(function* () {
           async () => {
             started = true;
             // A new tab's first page may already be asking for sign-in; report it.
-            if (tab.dialog && (existing || tab.dialog.type !== "auth"))
+            if (tab.dialog && !showOnly && (existing || tab.dialog.type !== "auth"))
               throw new BrowserControlInterrupted({
                 message:
                   "A browser dialog is pending. Read preview_status and use preview_dialog first.",
