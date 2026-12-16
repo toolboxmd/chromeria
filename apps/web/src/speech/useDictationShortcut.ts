@@ -11,8 +11,13 @@ import { backgroundVoiceInput } from "./voiceInputSession";
 
 const HOLD_THRESHOLD_MS = 300;
 
-function shouldFinishDictationOnRelease(mode: "auto" | "hold" | "toggle", elapsedMs: number) {
-  return mode === "hold" || (mode === "auto" && elapsedMs >= HOLD_THRESHOLD_MS);
+function shouldFinishDictationOnRelease(
+  mode: "auto" | "hold" | "toggle",
+  started: boolean,
+  elapsedMs: number,
+) {
+  // Slow startup can outlast a tap, so an auto press counts as a hold only once recording started.
+  return mode === "hold" || (mode === "auto" && started && elapsedMs >= HOLD_THRESHOLD_MS);
 }
 
 type SpeechActions = {
@@ -100,6 +105,7 @@ type HoldPress = {
   startedAt: number;
   mode: "auto" | "hold" | "toggle";
   starting: Promise<void>;
+  started: boolean;
   recording: ReturnType<SpeechActions["bindRecording"]>;
 };
 
@@ -114,7 +120,9 @@ function releaseHold(event: KeyboardEvent | null) {
   if (event && (event.code || event.key) !== press.code && !press.modifiers.includes(event.key))
     return;
   endHold();
-  if (shouldFinishDictationOnRelease(press.mode, performance.now() - press.startedAt)) {
+  if (
+    shouldFinishDictationOnRelease(press.mode, press.started, performance.now() - press.startedAt)
+  ) {
     void press.starting.then(() => {
       if (holdGeneration === press.generation) return press.recording.stop();
     });
@@ -214,7 +222,7 @@ export function useDictationShortcut(input: ShortcutInput) {
         void speech.stop();
         return;
       }
-      beginHold({
+      const press: HoldPress = {
         view,
         generation: holdGeneration,
         code: event.code || event.key,
@@ -222,8 +230,13 @@ export function useDictationShortcut(input: ShortcutInput) {
         startedAt: performance.now(),
         mode,
         starting: speech.start(),
+        started: false,
         recording: speech.bindRecording(),
+      };
+      void press.starting.then(() => {
+        press.started = true;
       });
+      beginHold(press);
     };
     const relay = (event: KeyboardEvent) => {
       relayedFrom.set(event, id.current);
