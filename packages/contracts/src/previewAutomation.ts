@@ -694,7 +694,9 @@ export type PreviewAutomationActionEvent = typeof PreviewAutomationActionEvent.T
 
 export const PreviewAutomationSolveCaptchaInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
-  timeoutMs: OptionalTimeoutMs,
+  timeoutMs: OptionalTimeoutMs.annotate({
+    description: "Wall budget for the whole solve; this tool defaults it to 60000.",
+  }),
 });
 export type PreviewAutomationSolveCaptchaInput = typeof PreviewAutomationSolveCaptchaInput.Type;
 

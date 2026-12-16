@@ -97,8 +97,10 @@ export const make = Effect.gen(function* () {
           }),
       ),
     );
+    const instances = yield* registry.listInstances;
+    const snapshots = yield* Effect.forEach(instances, (instance) => instance.snapshot.getSnapshot);
     const driverOf = (instanceId: string): string =>
-      settings.providerInstances[instanceId as ProviderInstanceId]?.driver ?? "";
+      snapshots.find((provider) => provider.instanceId === instanceId)?.driver ?? "";
     // The captcha solver reads an image; a runner that drops attachments would answer blind.
     const seesImages = (instanceId: string): boolean =>
       operation !== "generateCaptchaAnswer" ||
@@ -115,8 +117,6 @@ export const make = Effect.gen(function* () {
         selection,
       );
     }
-    const instances = yield* registry.listInstances;
-    const snapshots = yield* Effect.forEach(instances, (instance) => instance.snapshot.getSnapshot);
     const investigates = (instanceId: string) =>
       instances.some(
         (instance) => instance.instanceId === instanceId && instance.investigatesCheckout === true,

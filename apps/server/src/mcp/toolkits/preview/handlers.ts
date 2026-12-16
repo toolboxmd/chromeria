@@ -392,8 +392,6 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
       ...target,
       pixelsRequired: true,
     });
-    // A typed answer changes the page tree too, so solved means the widget itself is gone.
-    if (after.url !== before.url) return solveCaptchaOutcome(true, false, answer.kind, undefined);
     const afterImage = "data" in after.screenshot ? after.screenshot : undefined;
     if (afterImage === undefined) continue;
     const recheck = yield* askSolver(afterImage);
