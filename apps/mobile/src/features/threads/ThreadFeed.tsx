@@ -427,6 +427,7 @@ import {
   THREAD_FEED_MAINTAIN_SCROLL_AT_END_THRESHOLD,
 } from "./threadFeedEndFollow";
 import { useMessageTimeFormatter } from "./useMessageTimeFormatter";
+import { useScrollViewInputFocus } from "./useScrollViewInputFocus";
 import { perfProbe, type PerfProbe } from "../development/perf-probe-hooks";
 import {
   feedRowClassName,
@@ -4756,8 +4757,10 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
           ))
       : null;
   const { contentInsetEndAdjustment } = props;
+  const inlineInput = useScrollViewInputFocus();
   const attachList = (list: LegendListRef | null) => {
     listRef.current = list;
+    inlineInput.attachScrollView(list?.getNativeScrollRef() ?? null);
     const bottom = contentInsetEndAdjustment.get();
     if (list && bottom > 0) list.reportContentInset({ bottom });
   };
@@ -5579,7 +5582,10 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             keyboardOffset={props.keyboardOffset}
             {...(usesNativeAutomaticInsets ? { contentInset: { top: anchorTopInset } } : {})}
             freeze={props.freeze}
-            maintainScrollAtEnd={jumpReady ? false : THREAD_FEED_MAINTAIN_SCROLL_AT_END}
+            // Following the end while a field in a row has focus would push that field under the header.
+            maintainScrollAtEnd={
+              jumpReady || inlineInput.focused ? false : THREAD_FEED_MAINTAIN_SCROLL_AT_END
+            }
             maintainScrollAtEndThreshold={THREAD_FEED_MAINTAIN_SCROLL_AT_END_THRESHOLD}
             maintainVisibleContentPosition
             data={groupedFeed}
