@@ -5,6 +5,9 @@ description: Test T3 Code's native iOS and Android app through its Device panel 
 
 # Test T3 Mobile
 
+In Chromeria, verify fork features in `apps/mobile` on iOS only. Skip Android
+and the Nitro UI client (`apps/mobile-nitro`).
+
 ## Open the device
 
 Call `device_list`, then `device_open` with the selected host and device IDs.
