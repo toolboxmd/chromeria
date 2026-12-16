@@ -48,12 +48,23 @@ export const CaptchaAnswerOutput = Schema.Struct({
 });
 
 const CAPTCHA_ANSWER_PROMPT =
-  'Read the captcha widget in the attached page screenshot and answer with one JSON object. 1. "present" is false, with no other fields, when the widget needs nothing more from you: its checkbox already shows [checked] in the page tree, or it is gone; a checked checkbox is done, so never click it again. 2. Otherwise "present" is true and "kind" is one of type, click, drag, press or select for the single next action toward completing it, with the fields that action needs: text for type; locator written as aria-ref=<ref> exactly as the page tree shows it, or a selector, or x and y in page pixels for click; source and target locators for drag; key for press; values and locator for select. 3. An image grid that asks for every matching tile is one answer: put its first matching tile in locator (or x and y), then the remaining matching tiles and the Verify button, in order, in steps; once a grid is open, the next action is one of its tiles or its Verify button, never the checkbox again. Every other widget takes one action. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.';
+  'Read the captcha widget in the attached page screenshot and answer with one JSON object. 1. "present" is false, with no other fields, when the widget needs nothing more from you: its checkbox already shows [checked] in the page tree, or it is gone; a checked checkbox is done, so never click it again. 2. Otherwise "present" is true and "kind" is one of type, click, drag, press or select for the next action toward completing it, with the fields that action needs: text for type; locator written as aria-ref=<ref> exactly as the page tree shows it, or a selector, or x and y in page pixels for click; source and target locators for drag; key for press; values and locator for select. 3. Batch every follow-up click that is already visible on the page in order in steps: for an image grid, put the first matching tile in locator (or x and y) and the remaining matching tiles plus the Verify button in steps; for a text or select widget with a visible Submit/Verify button, put that button click in steps. Once a grid is open, act only on its tiles or Verify button, never the checkbox again. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.';
 
-const captchaAnswerPrompt = (accessibilityTree: string | undefined): string =>
-  accessibilityTree === undefined
-    ? CAPTCHA_ANSWER_PROMPT
-    : `${CAPTCHA_ANSWER_PROMPT}\n\nPage accessibility tree; use its aria-refs as locators:\n${accessibilityTree}`;
+const captchaAnswerPrompt = (
+  accessibilityTree: string | undefined,
+  previousFailure: string | undefined,
+): string => {
+  const parts = [CAPTCHA_ANSWER_PROMPT];
+  if (previousFailure !== undefined) {
+    parts.push(
+      `Previous action failed: ${previousFailure}. Choose a different valid aria-ref from the page tree or x and y coordinates.`,
+    );
+  }
+  if (accessibilityTree !== undefined) {
+    parts.push(`Page accessibility tree; use its aria-refs as locators:\n${accessibilityTree}`);
+  }
+  return parts.join("\n\n");
+};
 
 // Only for runners that decode JSON from plain text: with an enforced schema, also asking for
 // a JSON object makes some models put a JSON string inside the "transcription" field.
@@ -286,7 +297,7 @@ export function fromRunner(
       modelSelection: input.modelSelection,
       attachments: input.attachments,
       responseTimeout: input.responseTimeout,
-      prompt: captchaAnswerPrompt(input.accessibilityTree),
+      prompt: captchaAnswerPrompt(input.accessibilityTree, input.previousFailure),
       outputSchema: CaptchaAnswerOutput,
     }).pipe(
       Effect.map((answer): CaptchaAnswerGenerationResult => ({

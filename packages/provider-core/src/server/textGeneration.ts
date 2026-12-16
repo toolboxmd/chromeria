@@ -144,6 +144,8 @@ export interface CaptchaAnswerGenerationInput {
   attachments?: ReadonlyArray<ChatAttachment> | undefined;
   /** The page accessibility tree, so the solver can name refs and locators, not pixels. */
   accessibilityTree?: string | undefined;
+  /** Error from the previous pass's failed action, so the solver avoids repeating a bad target. */
+  previousFailure?: string | undefined;
   /** Bounds the model's answer once the provider is ready, not for it to start. */
   responseTimeout?: `${number} ${Duration.Unit}` | undefined;
 }

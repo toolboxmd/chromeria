@@ -389,10 +389,20 @@ it("captchaPlan keeps a grid's first tile, its remaining tiles and Verify in ord
   ]);
 });
 
-it("captchaPlan drops a step that names nothing to click", () => {
+it("captchaPlan drops a step that names nothing to click and falls back past blank locators", () => {
   expect(
-    captchaPlan({ present: true, kind: "click", locator: "#tile", steps: [{}, { x: 5 }] }),
-  ).toEqual([{ operation: "click", input: { locator: "#tile" } }]);
+    captchaPlan({
+      present: true,
+      kind: "click",
+      locator: "   ",
+      x: 10,
+      y: 20,
+      steps: [{}, { x: 5 }, { locator: "  ", x: 30, y: 40 }],
+    }),
+  ).toEqual([
+    { operation: "click", input: { x: 10, y: 20 } },
+    { operation: "click", input: { x: 30, y: 40 } },
+  ]);
 });
 
 it("captchaPlan caps a grid's steps at the largest challenge", () => {
@@ -523,6 +533,8 @@ it.effect.each([
         const tabId = PreviewTabId.make("solve-tab");
         let snapshots = 0;
         let acts = 0;
+        let statusCalls = 0;
+        const stepTimeouts: Array<number | undefined> = [];
         yield* Stream.runForEach(
           yield* broker.connect({
             clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
@@ -536,8 +548,14 @@ it.effect.each([
                 return;
               }
               const request = event.request;
+              if (request.operation === "status") statusCalls++;
               if (request.operation === "snapshot") snapshots++;
-              if (request.operation === "type" || request.operation === "click") acts++;
+              if (request.operation === "type" || request.operation === "click") {
+                acts++;
+                stepTimeouts.push(
+                  (request.input as { readonly timeoutMs?: number } | undefined)?.timeoutMs,
+                );
+              }
               if (request.operation === "type" && scenario === "act-fails") {
                 yield* broker.respond({
                   clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
@@ -578,6 +596,10 @@ it.effect.each([
         );
         // The solver reads the page tree, not pixels alone: refs must reach it.
         expect(lastSolverInput?.accessibilityTree ?? "").toContain("img");
+        // With tabId supplied, solveCaptcha skips startup and per-action status round trips,
+        // and caps each step timeout well below Playwright's 15 s default.
+        expect(statusCalls).toBe(0);
+        expect(stepTimeouts.every((timeout) => timeout === 3_000)).toBe(true);
         if (scenario === "solved") {
           expect(result).toMatchObject({ solved: true, revealed: false });
           expect(reveals).toBe(0);
@@ -612,3 +634,234 @@ it.effect.each([
     ).pipe(Effect.provide(registered));
   },
 );
+
+const snapshotWithTree = (accessibilityTree: string) => ({
+  url: "https://shop.test/signup",
+  title: "Signup",
+  loading: false,
+  visibleText: "Signup",
+  accessibilityTree,
+  consoleEntries: [],
+  networkEntries: [],
+  actionTimeline: [],
+  screenshot: { mimeType: "image/png" as const, data: "AA==", width: 10, height: 10 },
+});
+
+const UNCHECKED_RECAPTCHA = [
+  '- iframe "reCAPTCHA" [ref=t3-abc-1-e1]:',
+  '  - checkbox "I\'m not a robot" [ref=t3-abc-1-f1e5]',
+].join("\n");
+
+const CHECKED_RECAPTCHA = [
+  '- iframe "reCAPTCHA" [ref=t3-abc-2-e1]:',
+  '  - checkbox "I\'m not a robot" [checked] [ref=t3-abc-2-f1e5]',
+].join("\n");
+
+const OPEN_RECAPTCHA_GRID = [
+  '- iframe "reCAPTCHA" [ref=t3-abc-2-e1]:',
+  '  - checkbox "I\'m not a robot" [ref=t3-abc-2-f1e5]',
+  '- iframe "recaptcha challenge expires in two minutes" [ref=t3-abc-2-e2]:',
+  '  - button "Get a new challenge" [ref=t3-abc-2-f2e1]',
+  '  - button "Verify" [ref=t3-abc-2-f2e9]',
+].join("\n");
+
+it.effect.each([
+  "checkbox-direct",
+  "checkbox-then-grid",
+  "open-grid-first-pass",
+  "failed-step-feedback",
+  "no-extra-read-after-solver-null",
+] as const)("solveCaptcha optimization: %s", (scenario) => {
+  let solverCalls = 0;
+  const solverInputs: Array<CaptchaAnswerGenerationInput> = [];
+  const database = Sqlite.layerMemory.pipe(
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-solve-fast-" })),
+    Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+  );
+  const services = Layer.mergeAll(
+    Receipts.layer,
+    Layer.effect(Broker.PreviewAutomationBroker, Broker.make),
+    Layer.mock(Threads.ThreadManagementService)({
+      getThreadShell: (id) => Effect.succeed(liveThreadShell(id, {})),
+    }),
+    Layer.effect(
+      TextGeneration.TextGeneration,
+      Effect.succeed(
+        TextGeneration.TextGeneration.of({
+          generateTranscriptionPostProcessing: () => Effect.die("unused"),
+          generateCommitMessage: () => Effect.die("unused"),
+          generatePrContent: () => Effect.die("unused"),
+          generateBranchName: () => Effect.die("unused"),
+          generateThreadTitle: () => Effect.die("unused"),
+          generateReviewGuide: () => Effect.die("unused"),
+          generateCaptchaAnswer: (input) => {
+            solverInputs.push(input);
+            solverCalls++;
+            if (scenario === "checkbox-then-grid" || scenario === "open-grid-first-pass") {
+              return Effect.succeed({
+                present: true,
+                kind: "click",
+                locator: "#tile-1",
+                steps: [{ locator: "#tile-2" }, { locator: "t3-abc-2-f2e9" }],
+              });
+            }
+            if (scenario === "failed-step-feedback") {
+              if (solverCalls === 1) {
+                return Effect.succeed({ present: true, kind: "click", locator: "#stale" });
+              }
+              if (solverCalls === 2) {
+                return Effect.succeed({ present: true, kind: "click", locator: "#working" });
+              }
+              return Effect.succeed({ present: false });
+            }
+            if (scenario === "no-extra-read-after-solver-null") {
+              if (solverCalls === 1) {
+                return Effect.succeed({ present: true, kind: "click", locator: "#tile-1" });
+              }
+              return Effect.fail(
+                new (class extends Error {
+                  readonly _tag = "TextGenerationError" as const;
+                })("timed out") as never,
+              );
+            }
+            return Effect.succeed({ present: false });
+          },
+        }),
+      ),
+    ),
+    ServerSettings.layerTest({
+      providerInstances: {
+        [ProviderInstanceId.make("claude-code")]: { driver: "claudeAgent" },
+      },
+      defaultModelSelection: {
+        instanceId: ProviderInstanceId.make("claude-code"),
+        model: "claude-x",
+      },
+    }),
+  ).pipe(Layer.provideMerge(database));
+  const registered = McpHttpServer.toolkitRegistration(
+    PreviewStandardToolkit,
+    PreviewHandlers.layerStandard,
+  ).pipe(Layer.provideMerge(McpHttpServer.layerInProcessMcpServer), Layer.provideMerge(services));
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const broker = yield* Broker.PreviewAutomationBroker;
+      const ready = yield* Deferred.make<void>();
+      const tabId = PreviewTabId.make("fast-tab");
+      let snapshots = 0;
+      let statusCalls = 0;
+      const clicks: Array<{ readonly locator?: string; readonly timeoutMs?: number }> = [];
+      yield* Stream.runForEach(
+        yield* broker.connect({
+          clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+          environmentId: recordingScope.environmentId,
+          supportedOperations: ["snapshot", "click", "status"],
+        }),
+        (event) =>
+          Effect.gen(function* () {
+            if (event.type === "connected") {
+              yield* Deferred.succeed(ready, undefined);
+              return;
+            }
+            const request = event.request;
+            if (request.operation === "status") statusCalls++;
+            if (request.operation === "snapshot") snapshots++;
+            if (request.operation === "click") {
+              const clickInput = request.input as {
+                readonly locator?: string;
+                readonly timeoutMs?: number;
+              };
+              clicks.push(clickInput);
+              if (scenario === "failed-step-feedback" && clickInput.locator === "#stale") {
+                yield* broker.respond({
+                  clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+                  connectionId: event.connectionId,
+                  requestId: request.requestId,
+                  ok: false,
+                  error: {
+                    _tag: "PreviewAutomationTimeoutError",
+                    message: 'No element matches "#stale".',
+                    detail: { reason: 'No element matches "#stale".' },
+                  },
+                });
+                return;
+              }
+            }
+            const tree =
+              scenario === "checkbox-direct"
+                ? snapshots === 1
+                  ? UNCHECKED_RECAPTCHA
+                  : CHECKED_RECAPTCHA
+                : scenario === "checkbox-then-grid"
+                  ? snapshots === 1
+                    ? UNCHECKED_RECAPTCHA
+                    : snapshots === 2
+                      ? OPEN_RECAPTCHA_GRID
+                      : CHECKED_RECAPTCHA
+                  : scenario === "open-grid-first-pass"
+                    ? snapshots === 1
+                      ? OPEN_RECAPTCHA_GRID
+                      : CHECKED_RECAPTCHA
+                    : '- img "captcha"';
+            yield* broker.respond({
+              clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+              connectionId: event.connectionId,
+              requestId: request.requestId,
+              ok: true,
+              result:
+                request.operation === "snapshot"
+                  ? snapshotWithTree(tree)
+                  : request.operation === "status"
+                    ? { available: true, visible: true, tabId }
+                    : {},
+            });
+          }),
+      ).pipe(Effect.forkScoped);
+      yield* Deferred.await(ready);
+      const result = yield* solveCaptcha({ tabId }).pipe(
+        Effect.provideService(Invocation.McpInvocationContext, recordingScope),
+      );
+      expect(statusCalls).toBe(0);
+      if (scenario === "checkbox-direct") {
+        expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
+        expect(solverCalls).toBe(0);
+        expect(snapshots).toBe(2);
+        expect(clicks).toEqual([{ locator: "aria-ref=t3-abc-1-f1e5", timeoutMs: 3_000 }]);
+      } else if (scenario === "checkbox-then-grid") {
+        expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
+        expect(solverCalls).toBe(1);
+        expect(snapshots).toBe(3);
+        expect(clicks.map((c) => c.locator)).toEqual([
+          "aria-ref=t3-abc-1-f1e5",
+          "#tile-1",
+          "#tile-2",
+          "aria-ref=t3-abc-2-f2e9",
+        ]);
+      } else if (scenario === "open-grid-first-pass") {
+        expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
+        expect(solverCalls).toBe(1);
+        expect(snapshots).toBe(2);
+        expect(clicks.map((c) => c.locator)).toEqual([
+          "#tile-1",
+          "#tile-2",
+          "aria-ref=t3-abc-2-f2e9",
+        ]);
+      } else if (scenario === "failed-step-feedback") {
+        expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
+        expect(solverCalls).toBe(3);
+        expect(solverInputs[0]?.previousFailure).toBeUndefined();
+        expect(solverInputs[1]?.previousFailure).toContain("3000ms");
+        expect(solverInputs[1]?.previousFailure).toContain('No element matches "#stale".');
+        expect(solverInputs[2]?.previousFailure).toBeUndefined();
+        expect(clicks).toEqual([
+          { locator: "#stale", timeoutMs: 3_000 },
+          { locator: "#working", timeoutMs: 3_000 },
+        ]);
+      } else {
+        expect(result).toMatchObject({ solved: false, revealed: false });
+        expect(snapshots).toBe(2);
+        expect(solverCalls).toBe(2);
+      }
+    }),
+  ).pipe(Effect.provide(registered));
+});
