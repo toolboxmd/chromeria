@@ -221,17 +221,21 @@ const invokeTargeted = <A extends object>(
 const SOLVE_CAPTCHA_MAX_PASSES = 2;
 const SOLVE_CAPTCHA_WALL_MS = 60_000;
 
-const captchaPlan = (
+// The tree prints refs as `[ref=t3-<namespace>-<seq>-<f1>e5]` and the click path resolves
+// only `aria-ref=<ref>`, so a ref copied bare or as `ref=` would otherwise run as CSS.
+const SNAPSHOT_REF = /^(?:ref=)?(t3-[0-9a-z]+-[0-9a-z]+-(?:f\d+)?e\d+)$/;
+const snapshotRefLocator = (locator: string | undefined) => {
+  const ref = locator === undefined ? undefined : SNAPSHOT_REF.exec(locator.trim())?.[1];
+  return ref === undefined ? locator : `aria-ref=${ref}`;
+};
+
+export const captchaPlan = (
   answer: CaptchaAnswerGenerationResult,
 ): {
   readonly operation: PreviewAutomationAction;
   readonly input: Record<string, unknown>;
 } | null => {
-  // The click path resolves aria-ref=<ref>; a bare ref from the model means the same.
-  const locator =
-    answer.locator !== undefined && /^e\d+$/.test(answer.locator)
-      ? `aria-ref=${answer.locator}`
-      : answer.locator;
+  const locator = snapshotRefLocator(answer.locator);
   switch (answer.kind) {
     case "type":
       return answer.text === undefined
@@ -244,7 +248,13 @@ const captchaPlan = (
         : null;
     case "drag":
       return answer.source !== undefined && answer.target !== undefined
-        ? { operation: "drag", input: { source: answer.source, target: answer.target } }
+        ? {
+            operation: "drag",
+            input: {
+              source: snapshotRefLocator(answer.source),
+              target: snapshotRefLocator(answer.target),
+            },
+          }
         : null;
     case "press":
       return answer.key === undefined ? null : { operation: "press", input: { key: answer.key } };
@@ -376,6 +386,7 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     yield* fileSystem.remove(file, { force: true }).pipe(Effect.orElseSucceed(() => undefined));
     return answer;
   });
+  let actionFailure: string | undefined;
   for (let pass = 0; pass < SOLVE_CAPTCHA_MAX_PASSES; pass++) {
     if ((yield* Clock.currentTimeMillis) - startedAt > wallMs) break;
     const beforeResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
@@ -392,9 +403,13 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     const plan = captchaPlan(answer);
     if (plan === null) break;
     const acted = yield* invokeTargeted<object>(plan.operation, { ...target, ...plan.input }).pipe(
-      Effect.option,
+      Effect.result,
     );
-    if (acted._tag === "None") continue;
+    if (acted._tag === "Failure") {
+      actionFailure = `The solver's ${plan.operation} did not land: ${acted.failure.message}`;
+      continue;
+    }
+    actionFailure = undefined;
     const afterResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
       ...target,
       pixelsRequired: true,
@@ -410,7 +425,12 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     if (recheck !== null && recheck.present === false)
       return solveCaptchaOutcome(true, false, answer.kind, undefined);
   }
-  return solveCaptchaOutcome(false, yield* reveal(), undefined, "The widget survived two passes.");
+  return solveCaptchaOutcome(
+    false,
+    yield* reveal(),
+    undefined,
+    actionFailure ?? "The widget survived two passes.",
+  );
 });
 
 const decodeActInput = Record.map(PreviewAutomationActInputs, (schema) =>
