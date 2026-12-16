@@ -63,22 +63,38 @@ describe("workspace tab selections", () => {
       name: "Thread",
       params: { environmentId: "env", threadId: "prom-1" },
     };
-    const chats = workspaceSelectionsIn([home, thread], {});
-    const afterPromachos = workspaceSelectionsIn([home, promachos], chats, { tab: "promachos" });
-    expect(afterPromachos).toBe(chats);
+    const undecided = {
+      key: "undecided",
+      name: "Thread",
+      params: { environmentId: "env", threadId: "offline-home-1" },
+    };
+    const kindOf = (shown: { readonly threadId: string }) =>
+      shown.threadId === "prom-1"
+        ? ("promachos" as const)
+        : shown.threadId === "offline-home-1"
+          ? ("unknown" as const)
+          : ("chat" as const);
+    const chats = workspaceSelectionsIn([home, thread], {}, { tab: "threads", kindOf });
+    expect(chats.threads).toMatchObject({ key: "thread", threadId: "thread-a" });
+    expect(workspaceSelectionsIn([home, promachos], chats, { tab: "promachos" })).toBe(chats);
     // A link or notification opens it while Chats is the shown tab.
-    const isPromachosConversation = (shown: { readonly threadId: string }) =>
-      shown.threadId === "prom-1";
-    expect(
-      workspaceSelectionsIn([home, promachos], chats, { tab: "threads", isPromachosConversation }),
-    ).toBe(chats);
-    const phone = { columns: false, fromAnotherTab: true, check: available };
-    const back = workspaceTabNavigationState({ routes: [home] }, "threads", afterPromachos, phone);
+    expect(workspaceSelectionsIn([home, promachos], chats, { tab: "threads", kindOf })).toBe(chats);
+    // Its machine has not said yet whether it is in the home: Chats keeps its own thread.
+    expect(workspaceSelectionsIn([home, undecided], chats, { tab: "threads", kindOf })).toBe(chats);
+    const phone = {
+      columns: false,
+      fromAnotherTab: true,
+      check: {
+        ...available,
+        thread: (shown: { readonly threadId: string }) => kindOf(shown) === "chat",
+      },
+    };
+    const back = workspaceTabNavigationState({ routes: [home] }, "threads", chats, phone);
     expect(back.routes.at(-1)).toMatchObject({ key: "thread", params: thread.params });
-    const onlyPromachos = workspaceSelectionsIn([home, promachos], {}, { tab: "promachos" });
-    expect(onlyPromachos.threads).toBeUndefined();
+    // One remembered earlier, by a link or an older build, is refused when Chats opens.
+    const remembered = { threads: { environmentId: "env", threadId: "prom-1", key: "prom" } };
     expect(
-      names(workspaceTabNavigationState({ routes: [home] }, "threads", onlyPromachos, phone)),
+      names(workspaceTabNavigationState({ routes: [home] }, "threads", remembered, phone)),
     ).toEqual(["Home"]);
   });
 });

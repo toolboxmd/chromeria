@@ -51,6 +51,8 @@ type RouteLike = {
   readonly params?: object | undefined;
 };
 type ThreadSelection = NonNullable<WorkspaceSelections["threads"]>;
+/** Whether a thread is an ordinary chat, a Promachos conversation, or not known yet. */
+export type WorkspaceThreadKind = "chat" | "promachos" | "unknown";
 type PullRequestSelection = NonNullable<WorkspaceSelections["pullRequests"]>;
 type IssueSelection = NonNullable<WorkspaceSelections["issues"]>;
 
@@ -196,14 +198,14 @@ function sameIssue(left: IssueSelection | undefined, right: Omit<IssueSelection,
  * The page each tab shows in a root route chain: the newest chat, pull request and issue, and
  * the Settings page directly above the Settings route. Returns `previous` when nothing changed.
  * A Promachos conversation is that tab's page, so it is not stored as Chats', also when a link or
- * notification opened it over another tab.
+ * notification opened it over another tab; a thread not yet known to be a chat is not stored yet.
  */
 export function workspaceSelectionsIn(
   routes: readonly RouteLike[],
   previous: WorkspaceSelections,
   shown?: {
     readonly tab?: WorkspaceTab | "settings";
-    readonly isPromachosConversation?: (thread: Omit<ThreadSelection, "key">) => boolean;
+    readonly kindOf?: (thread: Omit<ThreadSelection, "key">) => WorkspaceThreadKind;
   },
 ): WorkspaceSelections {
   let next = previous;
@@ -214,7 +216,7 @@ export function workspaceSelectionsIn(
   if (
     environmentId &&
     threadId &&
-    !shown?.isPromachosConversation?.({ environmentId, threadId }) &&
+    (shown?.kindOf?.({ environmentId, threadId }) ?? "chat") === "chat" &&
     (next.threads?.environmentId !== environmentId ||
       next.threads.threadId !== threadId ||
       next.threads.key !== thread?.key ||

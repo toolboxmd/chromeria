@@ -53,12 +53,18 @@ vi.mock("../../state/threads", async () => {
   const shell = Atom.make({ projectId: "home" });
   return { environmentThreadShells: { threadShellAtom: () => shell } };
 });
-vi.mock("../../state/preferences", async () => {
+const preferences = vi.hoisted(async () => {
   const { AsyncResult, Atom } = await import("effect/reactivity");
-  return { mobilePreferencesAtom: Atom.make(AsyncResult.success({})) };
+  return {
+    atom: Atom.make<unknown>(AsyncResult.success({})),
+    loaded: (value: object) => AsyncResult.success(value),
+  };
 });
+vi.mock("../../state/preferences", async () => ({
+  mobilePreferencesAtom: (await preferences).atom,
+}));
 
-import { promachosConversationMembershipAtom } from "./promachosLaunch";
+import { promachosConversationMembershipAtom, promachosThreadKindAtom } from "./promachosLaunch";
 
 it("keeps a conversation until every machine answers live, then follows the homes they name", async () => {
   const state = await fake;
@@ -99,4 +105,40 @@ it("keeps a conversation until every machine answers live, then follows the home
   // Both machines now say there is no home: the conversation left it.
   names(null, null);
   expect(registry.get(membership)).toBe("out");
+});
+
+it("tells a Promachos conversation from a chat by the homes known now, not by every machine being live", async () => {
+  const state = await fake;
+  const saved = await preferences;
+  const registry = AtomRegistry.make();
+  const kind = promachosThreadKindAtom({
+    environmentId: EnvironmentId.make("env-a"),
+    threadId: ThreadId.make("chat"),
+  });
+  const names = (configs: ReadonlyArray<[string, string | null]>) =>
+    registry.set(
+      state.configs,
+      new Map(
+        configs.map(([environmentId, home]) => [
+          environmentId,
+          { settings: { promachosHome: home === null ? null : ProjectId.make(home) } },
+        ]),
+      ),
+    );
+
+  // Nothing is known about the thread's own machine yet, as early in a cold start.
+  expect(registry.get(kind)).toBe("unknown");
+
+  // A names its home from cache while B, another machine, stays offline and never answers.
+  names([["env-a", "home"]]);
+  expect(registry.get(kind)).toBe("promachos");
+
+  names([["env-a", null]]);
+  expect(registry.get(kind)).toBe("chat");
+
+  // With the Promachos tab hidden the mode is off: the home's threads are ordinary chats.
+  names([["env-a", "home"]]);
+  registry.set(saved.atom, saved.loaded({ hiddenNavigationTabs: ["promachos"] }));
+  expect(registry.get(kind)).toBe("chat");
+  registry.set(saved.atom, saved.loaded({}));
 });
