@@ -227,8 +227,10 @@ const SOLVE_CAPTCHA_MAX_STEPS = 16;
 // burning Playwright's 15 s default wait.
 const SOLVE_CAPTCHA_STEP_TIMEOUT_MS = 3_000;
 const SOLVE_CAPTCHA_SNAPSHOT_TIMEOUT_MS = 15_000;
-// Tree reads after an action; a page still moving after this many is read as it stands.
-const SOLVE_CAPTCHA_SETTLE_READS = 6;
+// A page still moving after this long, or this many tree reads, is read as it stands. A
+// reCAPTCHA checkbox spins about 0.2 s before its grid opens.
+const SOLVE_CAPTCHA_SETTLE_MS = 3_000;
+const SOLVE_CAPTCHA_SETTLE_READS = 30;
 const CAPTCHA_ACTIONS_WITH_TIMEOUT: ReadonlySet<PreviewAutomationAction> = new Set([
   "click",
   "type",
@@ -259,7 +261,11 @@ interface CaptchaAction {
 
 const findCaptchaCheckbox = (
   tree: string | undefined,
-): { readonly checked: boolean; readonly ref: string | undefined } | null => {
+): {
+  readonly checked: boolean;
+  readonly disabled: boolean;
+  readonly ref: string | undefined;
+} | null => {
   if (tree === undefined) return null;
   for (const line of tree.split("\n")) {
     const match = CAPTCHA_CHECKBOX_LINE.exec(line);
@@ -267,6 +273,7 @@ const findCaptchaCheckbox = (
     const attrs = match[2] ?? "";
     return {
       checked: /\[checked\]/i.test(attrs),
+      disabled: /\[disabled\]/i.test(attrs),
       ref: INLINE_SNAPSHOT_REF.exec(attrs)?.[1],
     };
   }
@@ -591,20 +598,25 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     return checkbox !== null && checkbox.checked;
   };
   // A screenshot taken mid-transition shows a half-loaded grid or a spinning checkbox, which the
-  // model misreads; read the tree until two reads agree, and after a checkbox click until the
-  // page has also moved. True when a read shows the checkbox done, so no screenshot is needed.
+  // model misreads; read the tree until two reads agree with no checkbox spinning, and after a
+  // checkbox click until the page has also moved. True when a read shows the checkbox done, so
+  // no screenshot is needed.
   const settle = Effect.fn("PreviewToolkit.solveCaptcha.settle")(function* (
     before: string | undefined,
     expectChange: boolean,
   ) {
     const beforeShape = treeShape(before);
+    const settleUntil = (yield* Clock.currentTimeMillis) + SOLVE_CAPTCHA_SETTLE_MS;
     let previous: string | undefined;
     for (let read = 0; read < SOLVE_CAPTCHA_SETTLE_READS; read++) {
+      if ((yield* Clock.currentTimeMillis) > settleUntil) return false;
       const tree = yield* readTree();
       if (tree === undefined) return false;
       if (isCheckboxSolved(tree)) return true;
       const shape = treeShape(tree);
-      if (shape === previous && !(expectChange && shape === beforeShape)) return false;
+      const spinning =
+        findCaptchaCheckbox(tree)?.disabled === true && !hasOpenCaptchaChallenge(tree);
+      if (shape === previous && !spinning && !(expectChange && shape === beforeShape)) return false;
       previous = shape;
     }
     return false;

@@ -717,6 +717,12 @@ const UNCHECKED_RECAPTCHA = [
   '  - checkbox "I\'m not a robot" [ref=t3-abc-1-f1e5]',
 ].join("\n");
 
+// The checkbox spins for about 0.2 s after its click before the grid opens.
+const SPINNING_RECAPTCHA = [
+  '- iframe "reCAPTCHA" [active] [ref=t3-abc-1-e1]:',
+  '  - checkbox "I\'m not a robot" [disabled] [ref=t3-abc-1-f1e5]',
+].join("\n");
+
 const CHECKED_RECAPTCHA = [
   '- iframe "reCAPTCHA" [ref=t3-abc-2-e1]:',
   '  - checkbox "I\'m not a robot" [checked] [ref=t3-abc-2-f1e5]',
@@ -848,6 +854,7 @@ it.effect.each([
       let generation = 0;
       let landedClicks = 0;
       let swapped = false;
+      let spinningReads = 0;
       let statusCalls = 0;
       const clicks: Array<{ readonly locator?: string; readonly timeoutMs?: number }> = [];
       yield* Stream.runForEach(
@@ -924,7 +931,9 @@ it.effect.each([
                   ? landedClicks === 0
                     ? UNCHECKED_RECAPTCHA
                     : landedClicks === 1
-                      ? OPEN_RECAPTCHA_GRID
+                      ? (spinningReads += request.operation === "snapshot" ? 1 : 0) <= 3
+                        ? SPINNING_RECAPTCHA
+                        : OPEN_RECAPTCHA_GRID
                       : landedClicks < 4
                         ? OPEN_RECAPTCHA_GRID
                         : CHECKED_RECAPTCHA
@@ -969,7 +978,9 @@ it.effect.each([
         expect(clicks).toEqual([{ locator: "aria-ref=t3-abc-1-f1e5", timeoutMs: 3_000 }]);
       } else if (scenario === "checkbox-then-grid") {
         expect(result).toEqual({ solved: true, revealed: false, kind: "click" });
+        // The model reads the open grid, never the spinning checkbox before it.
         expect(solverCalls).toBe(1);
+        expect(solverInputs[0]?.accessibilityTree).toContain('button "Verify"');
         expect(snapshots).toBe(2);
         expect(clicks.map((c) => c.locator)).toEqual([
           "aria-ref=t3-abc-1-f1e5",
