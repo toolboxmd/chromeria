@@ -221,32 +221,46 @@ const invokeTargeted = <A extends object>(
 const SOLVE_CAPTCHA_MAX_PASSES = 2;
 const SOLVE_CAPTCHA_WALL_MS = 60_000;
 
-const captchaPlan = (
+// The tree prints refs as `[ref=t3-<namespace>-<seq>-<f1>e5]` and the click path resolves
+// only `aria-ref=<ref>`, so a ref copied bare or as `ref=` would otherwise run as CSS.
+const SNAPSHOT_REF = /^(?:ref=)?(t3-[0-9a-z]+-[0-9a-z]+-(?:f\d+)?e\d+)$/;
+const snapshotRefLocator = (locator: string | undefined) => {
+  const ref = locator === undefined ? undefined : SNAPSHOT_REF.exec(locator.trim())?.[1];
+  return ref === undefined ? locator : `aria-ref=${ref}`;
+};
+
+export const captchaPlan = (
   answer: CaptchaAnswerGenerationResult,
 ): {
   readonly operation: PreviewAutomationAction;
   readonly input: Record<string, unknown>;
 } | null => {
+  const locator = snapshotRefLocator(answer.locator);
   switch (answer.kind) {
     case "type":
       return answer.text === undefined
         ? null
-        : { operation: "type", input: { text: answer.text, locator: answer.locator, clear: true } };
+        : { operation: "type", input: { text: answer.text, locator, clear: true } };
     case "click":
-      if (answer.locator !== undefined)
-        return { operation: "click", input: { locator: answer.locator } };
+      if (locator !== undefined) return { operation: "click", input: { locator } };
       return answer.x !== undefined && answer.y !== undefined
         ? { operation: "click", input: { x: answer.x, y: answer.y } }
         : null;
     case "drag":
       return answer.source !== undefined && answer.target !== undefined
-        ? { operation: "drag", input: { source: answer.source, target: answer.target } }
+        ? {
+            operation: "drag",
+            input: {
+              source: snapshotRefLocator(answer.source),
+              target: snapshotRefLocator(answer.target),
+            },
+          }
         : null;
     case "press":
       return answer.key === undefined ? null : { operation: "press", input: { key: answer.key } };
     case "select":
-      return answer.locator !== undefined && answer.values !== undefined && answer.values.length > 0
-        ? { operation: "select", input: { locator: answer.locator, values: answer.values } }
+      return locator !== undefined && answer.values !== undefined && answer.values.length > 0
+        ? { operation: "select", input: { locator, values: answer.values } }
         : null;
     default:
       return null;
@@ -372,6 +386,7 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     yield* fileSystem.remove(file, { force: true }).pipe(Effect.orElseSucceed(() => undefined));
     return answer;
   });
+  let actionFailure: string | undefined;
   for (let pass = 0; pass < SOLVE_CAPTCHA_MAX_PASSES; pass++) {
     if ((yield* Clock.currentTimeMillis) - startedAt > wallMs) break;
     const beforeResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
@@ -382,14 +397,19 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     const before = beforeResult.value;
     const beforeImage = "data" in before.screenshot ? before.screenshot : undefined;
     if (beforeImage === undefined) break;
-    const answer = yield* askSolver(beforeImage, treeOf(before));
+    const answerResult = yield* askSolver(beforeImage, treeOf(before)).pipe(Effect.option);
+    const answer = answerResult._tag === "Some" ? answerResult.value : null;
     if (answer === null || answer.present !== true) break;
     const plan = captchaPlan(answer);
     if (plan === null) break;
     const acted = yield* invokeTargeted<object>(plan.operation, { ...target, ...plan.input }).pipe(
-      Effect.option,
+      Effect.result,
     );
-    if (acted._tag === "None") continue;
+    if (acted._tag === "Failure") {
+      actionFailure = `The solver's ${plan.operation} did not land: ${acted.failure.message}`;
+      continue;
+    }
+    actionFailure = undefined;
     const afterResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
       ...target,
       pixelsRequired: true,
@@ -398,11 +418,19 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     const afterImage =
       "data" in afterResult.value.screenshot ? afterResult.value.screenshot : undefined;
     if (afterImage === undefined) continue;
-    const recheck = yield* askSolver(afterImage, treeOf(afterResult.value));
+    const recheckResult = yield* askSolver(afterImage, treeOf(afterResult.value)).pipe(
+      Effect.option,
+    );
+    const recheck = recheckResult._tag === "Some" ? recheckResult.value : null;
     if (recheck !== null && recheck.present === false)
       return solveCaptchaOutcome(true, false, answer.kind, undefined);
   }
-  return solveCaptchaOutcome(false, yield* reveal(), undefined, "The widget survived two passes.");
+  return solveCaptchaOutcome(
+    false,
+    yield* reveal(),
+    undefined,
+    actionFailure ?? "The widget survived two passes.",
+  );
 });
 
 const decodeActInput = Record.map(PreviewAutomationActInputs, (schema) =>

@@ -34,7 +34,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadsLayer } from "../../McpToolAccess.testkit.ts";
 import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
-import { claimPreviewRecording, layerStandard, solveCaptcha } from "./handlers.ts";
+import { captchaPlan, claimPreviewRecording, layerStandard, solveCaptcha } from "./handlers.ts";
 import * as Manager from "../../../preview/Manager.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as TextGeneration from "../../../textGeneration/TextGeneration.ts";
@@ -358,6 +358,22 @@ it.effect.each([
   ).pipe(Effect.provide(registered));
 });
 
+it.each([
+  ["t3-f310ecf3-lq-f13e7", "aria-ref=t3-f310ecf3-lq-f13e7"],
+  ["t3-f310ecf3-lq-e5", "aria-ref=t3-f310ecf3-lq-e5"],
+  ["ref=t3-f310ecf3-lq-e5", "aria-ref=t3-f310ecf3-lq-e5"],
+  ["aria-ref=t3-f310ecf3-lq-e5", "aria-ref=t3-f310ecf3-lq-e5"],
+  ["#recaptcha-anchor", "#recaptcha-anchor"],
+  ['role=checkbox[name="I\'m not a robot"]', 'role=checkbox[name="I\'m not a robot"]'],
+])("captchaPlan sends solver locator %s as %s", (locator, expected) => {
+  expect(captchaPlan({ present: true, kind: "click", locator })?.input).toEqual({
+    locator: expected,
+  });
+  expect(
+    captchaPlan({ present: true, kind: "drag", source: locator, target: locator })?.input,
+  ).toEqual({ source: expected, target: expected });
+});
+
 const solveCaptchaSnapshot = (visibleText: string) => ({
   url: "https://shop.test/cart",
   title: "Cart",
@@ -373,6 +389,7 @@ const solveCaptchaSnapshot = (visibleText: string) => ({
 it.effect.each([
   ["solved", "checked out"],
   ["not-solved", "captcha 4821"],
+  ["act-fails", "captcha 4821"],
 ] as const)(
   "preview_solve_captcha %s solves in-page or reveals the tab",
   ([scenario, secondText]) => {
@@ -478,6 +495,19 @@ it.effect.each([
               const request = event.request;
               if (request.operation === "snapshot") snapshots++;
               if (request.operation === "type") acts++;
+              if (request.operation === "type" && scenario === "act-fails") {
+                yield* broker.respond({
+                  clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+                  connectionId: event.connectionId,
+                  requestId: request.requestId,
+                  ok: false,
+                  error: {
+                    _tag: "PreviewAutomationTimeoutError",
+                    message: 'No element matches "t3-f310ecf3-ls-f13e7".',
+                  },
+                });
+                return;
+              }
               yield* broker.respond({
                 clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
                 connectionId: event.connectionId,
@@ -504,17 +534,26 @@ it.effect.each([
           Effect.provideService(Invocation.McpInvocationContext, recordingScope),
         );
         // The solver reads the page tree, not pixels alone: refs must reach it.
-        expect(JSON.stringify(lastSolverInput)).toContain("captcha");
+        expect(lastSolverInput?.accessibilityTree ?? "").toContain("img");
         if (scenario === "solved") {
           expect(result).toMatchObject({ solved: true, revealed: false });
           expect(reveals).toBe(0);
           expect(acts).toBe(1);
           expect(snapshots).toBe(2);
-        } else {
-          expect(result).toMatchObject({ solved: false, revealed: true });
+        } else if (scenario === "not-solved") {
+          expect(result).toMatchObject({
+            solved: false,
+            revealed: true,
+            detail: "The widget survived two passes.",
+          });
           expect(reveals).toBe(1);
           expect(acts).toBe(2);
           expect(snapshots).toBe(4);
+        } else {
+          // A failed action must say so, not report a widget that survived.
+          expect(result).toMatchObject({ solved: false, revealed: true });
+          expect(result.detail).toContain("did not land");
+          expect(reveals).toBe(1);
         }
       }),
     ).pipe(Effect.provide(registered));
