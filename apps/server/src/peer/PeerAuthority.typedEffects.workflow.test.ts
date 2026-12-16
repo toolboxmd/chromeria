@@ -6142,13 +6142,21 @@ it.live.each(["messages", "bytes", "progress"] as const)(
           expect(yield* Effect.promise(() => replacement.result)).toBe(1013);
         }
         finish.resolve();
-        const resumed = yield* nativeCall(a, parent, "preview_navigate", {
-          ...route,
-          tabId: resource.tabId,
-          url: "https://example.test/recovered",
-        });
-        expect(resumed.isError, json(resumed)).not.toBe(true);
-        if (bound === "messages") {
+        const navigate = () =>
+          nativeCall(a, parent, "preview_navigate", {
+            ...route,
+            tabId: resource.tabId,
+            url: "https://example.test/recovered",
+          });
+        if (bound !== "progress") {
+          const blocked = yield* navigate();
+          expect(blocked.isError, json(blocked)).toBe(true);
+          expect(external.effects).not.toContain("navigate");
+          const status = yield* nativeCall(a, parent, "preview_status", {
+            ...route,
+            tabId: resource.tabId,
+          });
+          expect(status.structuredContent).toMatchObject({ control: { owner: "human" } });
           const delivered = Promise.withResolvers<void>();
           external.controls.afterInput = async (method) => {
             if (method === "Input.insertText") delivered.resolve();
@@ -6159,9 +6167,11 @@ it.live.each(["messages", "bytes", "progress"] as const)(
           fresh.release();
           expect(yield* Effect.promise(() => fresh.result)).toBe("released");
         }
+        const resumed = yield* navigate();
+        expect(resumed.isError, json(resumed)).not.toBe(true);
         expect(external.inputs.filter((input) => input.method === "Input.insertText")).toEqual([
           { method: "Input.insertText", params: { text: "hold" } },
-          ...(bound === "messages"
+          ...(bound !== "progress"
             ? [{ method: "Input.insertText", params: { text: "recovered" } }]
             : []),
         ]);
@@ -8911,7 +8921,7 @@ it.live.each([
                 observedOwner.resolve();
               } else if (
                 sawOwner &&
-                control.controller === "agent" &&
+                control.controller === (count === 8 ? "agent" : "unclaimed") &&
                 control.generation >= (pattern === "toggle" ? 10 : 2)
               )
                 retiredOwner.resolve();
@@ -8997,7 +9007,11 @@ it.live.each([
             undefined,
             credential,
           );
-          expect(afterClose.isError, json(afterClose)).not.toBe(true);
+          if (count === 8) expect(afterClose.isError, json(afterClose)).not.toBe(true);
+          else {
+            expect(afterClose.isError, json(afterClose)).toBe(true);
+            expect(external.effects).not.toContain("navigate");
+          }
         }
         expect(
           outcome,

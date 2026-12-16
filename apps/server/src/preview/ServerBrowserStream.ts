@@ -807,7 +807,6 @@ const makeHandler = Effect.fn("ServerBrowserStream.makeHandler")(
     }
     return yield* Effect.scoped(
       Effect.gen(function* () {
-        let disconnectReason: "transport" | "inputOverload" = "transport";
         const attached = yield* browser
           .attachViewer({
             threadId,
@@ -815,7 +814,6 @@ const makeHandler = Effect.fn("ServerBrowserStream.makeHandler")(
             canOperate,
             authorize: () => runPromise(recheck),
             resourceViewerId: viewing.viewerId,
-            disconnectReason: () => disconnectReason,
             maxWidth: intParam(params, "maxWidth", 1280, MAX_FRAME_WIDTH),
             maxHeight: intParam(params, "maxHeight", 800, MAX_FRAME_HEIGHT),
             quality: intParam(params, "quality", DEFAULT_QUALITY, 100),
@@ -985,14 +983,9 @@ const makeHandler = Effect.fn("ServerBrowserStream.makeHandler")(
                   ? viewer.enqueueInput(message).pipe(
                       Effect.catchTags({
                         BrowserInputOverloaded: () =>
-                          Effect.sync(() => {
-                            disconnectReason = "inputOverload";
-                          }).pipe(
-                            Effect.andThen(
-                              writer.write(new Socket.CloseEvent(1013, "browser input backlog")),
-                            ),
-                            Effect.andThen(Effect.interrupt),
-                          ),
+                          writer
+                            .write(new Socket.CloseEvent(1013, "browser input backlog"))
+                            .pipe(Effect.andThen(Effect.interrupt)),
                       }),
                     )
                   : Effect.void,

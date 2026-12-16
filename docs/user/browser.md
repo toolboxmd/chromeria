@@ -133,9 +133,8 @@ If either step fails, for example because the link lost browser access, an
 error says so and control stays where it was.
 Losing the connection, closing the panel or switching threads does not return
 control to the agent. You keep control, and another open panel on that tab, or
-the next one you open, shows **Release control**. If the browser rejects an input backlog, it ends that
-viewer's control. Wait for pending input to finish, then reconnect and take
-control again.
+the next one you open, shows **Release control**. If the browser disconnects
+because too much input is waiting, reconnect to continue or release control.
 
 You can also open a tab yourself and tell the agent to “look at this”. Agents
 can read your tab, but cannot use the rbw login tool there when it is a native

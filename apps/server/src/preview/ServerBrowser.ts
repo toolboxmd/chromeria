@@ -497,7 +497,6 @@ export class ServerBrowser extends Context.Service<
       readonly quality: number;
       readonly canOperate: boolean;
       readonly paused?: boolean;
-      readonly disconnectReason?: () => "transport" | "inputOverload";
       readonly authorize?: () => Promise<void>;
       /** The authenticated admission, distinct from this connection's control id. */
       readonly resourceViewerId?: string;
@@ -5941,20 +5940,10 @@ const make = Effect.gen(function* () {
       () =>
         Effect.promise(async () => {
           viewer.leaving = true;
-          // Terminal admission refusal retires control; transport loss retains it for reconnection.
-          if (
-            input.disconnectReason?.() === "inputOverload" &&
-            tab.control.controller === viewer.id
-          )
-            await tab.control.release(viewer.id, async () => {
-              await releaseViewerInput(viewer, session);
-              viewer.requestedSize = null;
-            });
-          else
-            await tab.control.disconnect(viewer.id, async () => {
-              await releaseViewerInput(viewer, session);
-              viewer.requestedSize = null;
-            });
+          await tab.control.disconnect(viewer.id, async () => {
+            await releaseViewerInput(viewer, session);
+            viewer.requestedSize = null;
+          });
           tab.viewers.delete(viewer);
           if (tab.desktop && !tab.closing) await applySetting(tab, tab.setting);
           resumeHumanControl(tab);
