@@ -38,10 +38,8 @@ import {
   type PreviewAutomationSolveCaptchaInput,
   type PreviewAutomationAction,
   type PreviewTabId,
-  type ProviderInstanceId,
 } from "@t3tools/contracts";
 import {
-  IMAGE_TEXT_GENERATION_DRIVERS,
   type CaptchaAnswerGenerationResult,
   type CaptchaWidgetKind,
 } from "@t3tools/provider-core/server/textGeneration";
@@ -294,19 +292,13 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
           ),
         )
       : null;
-  const driverOf = (instanceId: ProviderInstanceId | undefined): string =>
-    instanceId === undefined ? "" : (settings?.providerInstances[instanceId]?.driver ?? "");
   const preferred = settings?.defaultModelSelection ?? null;
+  // The eyes gate lives in TextGeneration.make, which knows every instance's driver;
+  // a blind preferred model falls back there instead of here guessing from settings.
   const selection =
     settings === null
       ? null
-      : IMAGE_TEXT_GENERATION_DRIVERS.has(driverOf(preferred?.instanceId))
-        ? preferred
-        : fallbackTextGenerationModelSelection(
-            settings.providerInstances,
-            (_instanceId, driver) => IMAGE_TEXT_GENERATION_DRIVERS.has(driver),
-            { defaultModelSelection: preferred },
-          );
+      : (preferred ?? fallbackTextGenerationModelSelection(settings.providerInstances, () => true));
   const status = yield* invokeTargeted<PreviewAutomationStatus>("status", { tabId: input.tabId });
   const tabId = input.tabId ?? status.tabId ?? undefined;
   const target = { tabId };
