@@ -1902,6 +1902,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/mobile/src/features/layout/AdaptiveWorkspaceLayout.tsx",
     "apps/mobile/src/features/layout/workspace/AndroidWorkspaceSidebar.android.tsx",
     "apps/mobile/src/features/layout/workspace/AndroidWorkspaceTabsProvider.tsx",
+    "apps/mobile/src/features/layout/workspace/WorkspaceNativeTabs.ios.tsx",
     "apps/mobile/src/features/layout/workspace/WorkspaceRootScreen.android.tsx",
     "apps/mobile/src/features/layout/workspace/WorkspaceRootScreen.tsx",
     "apps/mobile/src/features/layout/workspace/WorkspaceTabsContext.tsx",
