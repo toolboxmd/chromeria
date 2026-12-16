@@ -504,7 +504,7 @@ it.effect.each([
           Effect.provideService(Invocation.McpInvocationContext, recordingScope),
         );
         // The solver reads the page tree, not pixels alone: refs must reach it.
-        expect(JSON.stringify(lastSolverInput)).toContain("captcha");
+        expect(lastSolverInput?.accessibilityTree ?? "").toContain("img");
         if (scenario === "solved") {
           expect(result).toMatchObject({ solved: true, revealed: false });
           expect(reveals).toBe(0);

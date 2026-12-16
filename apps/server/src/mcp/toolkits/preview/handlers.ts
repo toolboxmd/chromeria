@@ -227,14 +227,18 @@ const captchaPlan = (
   readonly operation: PreviewAutomationAction;
   readonly input: Record<string, unknown>;
 } | null => {
+  // The click path resolves aria-ref=<ref>; a bare ref from the model means the same.
+  const locator =
+    answer.locator !== undefined && /^e\d+$/.test(answer.locator)
+      ? `aria-ref=${answer.locator}`
+      : answer.locator;
   switch (answer.kind) {
     case "type":
       return answer.text === undefined
         ? null
-        : { operation: "type", input: { text: answer.text, locator: answer.locator, clear: true } };
+        : { operation: "type", input: { text: answer.text, locator, clear: true } };
     case "click":
-      if (answer.locator !== undefined)
-        return { operation: "click", input: { locator: answer.locator } };
+      if (locator !== undefined) return { operation: "click", input: { locator } };
       return answer.x !== undefined && answer.y !== undefined
         ? { operation: "click", input: { x: answer.x, y: answer.y } }
         : null;
@@ -245,8 +249,8 @@ const captchaPlan = (
     case "press":
       return answer.key === undefined ? null : { operation: "press", input: { key: answer.key } };
     case "select":
-      return answer.locator !== undefined && answer.values !== undefined && answer.values.length > 0
-        ? { operation: "select", input: { locator: answer.locator, values: answer.values } }
+      return locator !== undefined && answer.values !== undefined && answer.values.length > 0
+        ? { operation: "select", input: { locator, values: answer.values } }
         : null;
     default:
       return null;
@@ -382,7 +386,8 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     const before = beforeResult.value;
     const beforeImage = "data" in before.screenshot ? before.screenshot : undefined;
     if (beforeImage === undefined) break;
-    const answer = yield* askSolver(beforeImage, treeOf(before));
+    const answerResult = yield* askSolver(beforeImage, treeOf(before)).pipe(Effect.option);
+    const answer = answerResult._tag === "Some" ? answerResult.value : null;
     if (answer === null || answer.present !== true) break;
     const plan = captchaPlan(answer);
     if (plan === null) break;
@@ -398,7 +403,10 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     const afterImage =
       "data" in afterResult.value.screenshot ? afterResult.value.screenshot : undefined;
     if (afterImage === undefined) continue;
-    const recheck = yield* askSolver(afterImage, treeOf(afterResult.value));
+    const recheckResult = yield* askSolver(afterImage, treeOf(afterResult.value)).pipe(
+      Effect.option,
+    );
+    const recheck = recheckResult._tag === "Some" ? recheckResult.value : null;
     if (recheck !== null && recheck.present === false)
       return solveCaptchaOutcome(true, false, answer.kind, undefined);
   }

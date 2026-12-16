@@ -36,7 +36,7 @@ export const CaptchaAnswerOutput = Schema.Struct({
 });
 
 const CAPTCHA_ANSWER_PROMPT =
-  'Read the captcha widget in the attached page screenshot and answer with one JSON object: "present" true when a captcha widget is visible, "kind" one of type, click, drag, press or select for the single action that completes it, then the fields that action needs: text for type; locator (an aria-ref or selector from the page) or x and y in page pixels for click; source and target locators for drag; key for press; values and locator for select. present false with no other fields when no captcha widget is visible. Use at most one action. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.';
+  'Read the captcha widget in the attached page screenshot and answer with one JSON object: "present" true when a captcha widget is visible, "kind" one of type, click, drag, press or select for the single action that completes it, then the fields that action needs: text for type; locator written as aria-ref=<ref> exactly as the page tree shows it, or a selector, or x and y in page pixels for click; source and target locators for drag; key for press; values and locator for select. present false with no other fields when no captcha widget is visible. Use at most one action. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.';
 
 const captchaAnswerPrompt = (accessibilityTree: string | undefined): string =>
   accessibilityTree === undefined
