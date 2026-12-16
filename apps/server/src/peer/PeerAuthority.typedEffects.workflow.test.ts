@@ -5244,7 +5244,7 @@ it.live.each(["snapshot preparation", "clear"] as const)(
     Effect.scoped(
       Effect.gen(function* () {
         const nativePromise = yield* makeNativePromiseBridge;
-        const { a, b, parent, route } = yield* typed383Pair(
+        const { a, b, parent, child, route } = yield* typed383Pair(
           `native383-browser-${boundary}`,
           false,
           false,
@@ -5277,6 +5277,36 @@ it.live.each(["snapshot preparation", "clear"] as const)(
               };
         const lawful = yield* nativeCall(a, parent, tool, input);
         expect(lawful.isError, json(lawful)).not.toBe(true);
+        // An unobserved snapshot captures before any other page read; a viewer's
+        // screencast pause is the preparation step that still precedes the capture.
+        if (boundary === "snapshot preparation") {
+          const issued = yield* b.auth.issueSession({
+            scopes: ["orchestration:read", "preview:operate"],
+          });
+          const nativeSession = yield* b.auth.authenticateHttpRequest(
+            HttpServerRequest.fromWeb(
+              new Request(b.url, { headers: { authorization: `Bearer ${issued.token}` } }),
+            ),
+          );
+          const authRepository = yield* AuthSessions.layer.pipe(
+            Layer.provide(Layer.succeedContext(b.database)),
+            Layer.build,
+          );
+          const authorization = yield* Auth.nativeSessionAuthorization(
+            nativeSession,
+            "orchestration:read",
+          ).pipe(Effect.provideContext(authRepository));
+          const viewer = yield* b.nativeBrowser!.attachViewer({
+            threadId: child,
+            tabId,
+            maxWidth: 1280,
+            maxHeight: 800,
+            quality: 70,
+            canOperate: false,
+            authorize: () => nativePromise(authorization),
+          });
+          while ((yield* Queue.take(viewer.output))._tag !== "frame");
+        }
         const before = [...external.effects];
         const retire = async () => {
           await nativePromise(b.authority.setGrant({ ...grant, preview: false }));
@@ -5285,7 +5315,7 @@ it.live.each(["snapshot preparation", "clear"] as const)(
         if (boundary === "snapshot preparation")
           external.cdp.send = async (method, params) => {
             const result = await send(method, params);
-            if (method === "Page.getFrameTree") await retire();
+            if (method === "Page.stopScreencast") await retire();
             return result;
           };
         else external.controls.afterKey = retire;
@@ -5309,7 +5339,9 @@ it.live.each(["snapshot preparation", "clear"] as const)(
           expect(external.effects).toEqual([...before, "key:ControlOrMeta+A"]);
         } else {
           expect((yield* nativeCall(a, parent, tool, input)).isError).not.toBe(true);
-          expect(external.effects.filter((effect) => effect === "capture")).toHaveLength(2);
+          expect(external.effects.filter((effect) => effect === "capture")).toHaveLength(
+            before.filter((effect) => effect === "capture").length + 1,
+          );
         }
       }),
     ).pipe(
