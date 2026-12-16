@@ -885,6 +885,21 @@ describe("server browser snapshot screenshot", () => {
       colors: ["blue", "red", "red"],
     });
   });
+
+  it("reuses the main frame isolated world when shrinking a scaled PNG snapshot", async () => {
+    const { input } = await screenshotOf(halves(""));
+    const cdpMethods: string[] = [];
+    const countingCdp = {
+      send: (method: string, params?: unknown) => {
+        cdpMethods.push(method);
+        return input.cdp.send(method as never, params as never);
+      },
+    } as unknown as CDPSession;
+    const result = await ServerBrowserPage.snapshot({ ...input, cdp: countingCdp });
+    expect([result.screenshot.width, result.screenshot.height]).toEqual([1280, 800]);
+    expect(cdpMethods.filter((method) => method === "Page.getFrameTree")).toHaveLength(1);
+    expect(cdpMethods.filter((method) => method === "Page.createIsolatedWorld")).toHaveLength(1);
+  });
 });
 
 describe("server browser drag", () => {

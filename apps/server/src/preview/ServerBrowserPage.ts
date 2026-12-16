@@ -321,8 +321,11 @@ const DOTTED_SCRIPT = `(() => {
       if (element.shadowRoot) visit(element.shadowRoot);
       const field = element.localName === "input" || element.localName === "textarea";
       if (!field && !element.isContentEditable) continue;
-      const dots = getComputedStyle(element).getPropertyValue("-webkit-text-security");
-      if (element.type !== "password" && (dots === "none" || dots === "")) continue;
+      if (field && !element.value && !element.defaultValue) continue;
+      if (element.type !== "password") {
+        const dots = getComputedStyle(element).getPropertyValue("-webkit-text-security");
+        if (dots === "none" || dots === "") continue;
+      }
       // Raw as page text shows it, and normalized as the tree does.
       for (const value of field ? [element.value, element.defaultValue] : [element.textContent ?? ""])
         values.push(value, value.replace(/[\\u200b\\u00ad]/g, "").trim().replace(/\\s+/g, " "));
@@ -462,10 +465,19 @@ const openReaders = async (page: Page, cdp: CDPSession, authorize: Authorize) =>
         throw cause;
       }
     };
-    return { frames: owned, read };
+    return {
+      frames: owned,
+      read,
+      firstContextId: () =>
+        contexts?.then(
+          (ids) => ids[0],
+          () => undefined,
+        ),
+    };
   };
+  const mainReader = sessionReader(page.mainFrame(), cdp);
   const readers = [
-    sessionReader(page.mainFrame(), cdp),
+    mainReader,
     ...frames.flatMap((frame) => {
       const owner = owners.get(frame);
       if (owner) return owner === cdp ? [] : [sessionReader(frame, owner)];
@@ -478,6 +490,7 @@ const openReaders = async (page: Page, cdp: CDPSession, authorize: Authorize) =>
   ];
   return {
     readers,
+    mainContextId: () => mainReader.firstContextId(),
     read: async (before?: ReadonlyArray<unknown>) => {
       await authorize();
       const now = page.frames();
@@ -622,7 +635,10 @@ const readPageMetrics = async (cdp: CDPSession) => {
 
 /** Runs in the page's own isolated world, as the server has no image library. */
 const SHRINK_IMAGE = `async function (encoded, mimeType, width, height, quality) {
-  const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+  const bytes =
+    typeof Uint8Array.fromBase64 === "function"
+      ? Uint8Array.fromBase64(encoded)
+      : Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
   const bitmap = await createImageBitmap(new Blob([bytes], { type: mimeType }));
   // Namespaced, as an XML document's createElement makes a plain element with no getContext.
   const canvas = document.createElementNS("http://www.w3.org/1999/xhtml", "canvas");
@@ -644,12 +660,18 @@ const shrinkImage = async (
   width: number,
   height: number,
   quality?: number,
+  contextId?: number,
 ) => {
-  const { frameTree } = await cdp.send("Page.getFrameTree");
-  const { executionContextId } = await cdp.send("Page.createIsolatedWorld", {
-    frameId: frameTree.frame.id,
-    worldName: "t3-preview-screenshot",
-  });
+  const executionContextId =
+    contextId ??
+    (await (async () => {
+      const { frameTree } = await cdp.send("Page.getFrameTree");
+      const created = await cdp.send("Page.createIsolatedWorld", {
+        frameId: frameTree.frame.id,
+        worldName: "t3-preview-screenshot",
+      });
+      return created.executionContextId;
+    })());
   const { result, exceptionDetails } = await cdp.send("Runtime.callFunctionOn", {
     functionDeclaration: SHRINK_IMAGE,
     executionContextId,
@@ -773,7 +795,7 @@ export const captureFinalRecordingFrame = (cdp: CDPSession, quality: number) =>
       .then(() => captureViewport(cdp, { format: "jpeg", quality })),
   );
 
-const shrinkPng = (cdp: CDPSession, png: string, scale: number) => {
+const shrinkPng = (cdp: CDPSession, png: string, scale: number, contextId?: number) => {
   const size = pngSize(png);
   return shrinkImage(
     cdp,
@@ -781,6 +803,8 @@ const shrinkPng = (cdp: CDPSession, png: string, scale: number) => {
     "image/png",
     Math.round(size.width * scale),
     Math.round(size.height * scale),
+    undefined,
+    contextId,
   );
 };
 
@@ -843,7 +867,14 @@ const capture = async (
   const state = refsFor(input.page);
   invalidateRefs(input.page);
   const generation = state.generation;
-  const { readers, read } = await track("frames", () =>
+  // Start viewport capture immediately so CDP screenshot encoding overlaps with frame reads and ariaSnapshot.
+  const rawScreenshot = track("screenshot", () =>
+    metadataOnly
+      ? captureViewport(input.cdp, { format: "jpeg", quality: 10 }, authorize)
+      : captureViewport(input.cdp, { format: "png" }, authorize),
+  );
+  void rawScreenshot.catch(constVoid);
+  const { readers, mainContextId, read } = await track("frames", () =>
     openReaders(input.page, input.cdp, authorize),
   );
   const before = await track("frames", () => read());
@@ -857,21 +888,14 @@ const capture = async (
         >,
     ),
     // A cheap real frame still sizes the screenshot; computing it from metrics drifted from the PNG.
-    track("screenshot", () =>
-      metadataOnly
-        ? captureViewport(input.cdp, { format: "jpeg", quality: 10 }, authorize).then((data) => ({
-            data,
-            full: undefined,
-          }))
-        : captureViewport(input.cdp, { format: "png" }, authorize).then(async (full) =>
-            scale < 1
-              ? {
-                  data: await shrinkPng(input.cdp, full, scale),
-                  full: input.fullScreenshot ? full : undefined,
-                }
-              : { data: full, full: undefined },
-          ),
-    ),
+    rawScreenshot.then(async (raw) => {
+      if (metadataOnly || scale >= 1) return { data: raw, full: undefined };
+      const contextId = await mainContextId();
+      return {
+        data: await track("screenshot", () => shrinkPng(input.cdp, raw, scale, contextId)),
+        full: input.fullScreenshot ? raw : undefined,
+      };
+    }),
   ]);
   void pageAndScreenshot.catch(constVoid);
   // Leaves time for the second read; a frame that never loads holds the tree until then.

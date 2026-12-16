@@ -3678,6 +3678,7 @@ const make = Effect.gen(function* () {
 
   // A stalled viewer or recording keeps its own late answer; the capture goes on without it.
   const settleScreencasts = async (pending: ReadonlyArray<Promise<unknown> | undefined>) => {
+    if (pending.every((entry) => entry === undefined)) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const settled = await Promise.race([
       Promise.all(pending).then(() => true),
