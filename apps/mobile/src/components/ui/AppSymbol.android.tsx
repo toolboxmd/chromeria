@@ -101,6 +101,7 @@ import IconListTree from "@tabler/icons-react-native/IconListTree";
 import IconMenu2 from "@tabler/icons-react-native/IconMenu2";
 import IconMessageCircleQuestion from "@tabler/icons-react-native/IconMessageCircleQuestion";
 import IconMessage from "@tabler/icons-react-native/IconMessage";
+import IconMessages from "@tabler/icons-react-native/IconMessages";
 import IconMail from "@tabler/icons-react-native/IconMail";
 import IconPaperclip from "@tabler/icons-react-native/IconPaperclip";
 import IconMessageDots from "@tabler/icons-react-native/IconMessageDots";
@@ -319,7 +320,7 @@ const ANDROID_ICON_BY_SF_SYMBOL = {
   "questionmark.circle.fill": IconHelpCircleFilled,
   "exclamationmark.shield": IconShieldQuestion,
   "exclamationmark.shield.fill": IconShieldExclamation,
-  "bubble.left.and.bubble.right": IconMessage,
+  "bubble.left.and.bubble.right": IconMessages,
   "bubble.left": IconMessage,
   "plus.bubble": IconMessagePlus,
   "ellipsis.bubble": IconMessageDots,
