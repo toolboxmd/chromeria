@@ -532,7 +532,9 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
       // Each pass re-reads the page, so the next read is also the confirmation: a widget gone
       // after an action means that action landed the solve.
       if (answer.present !== true) {
-        if (acted) return solveCaptchaOutcome(true, false, solvedKind, undefined);
+        // A model that calls a still-open challenge gone has misread it; the tree decides.
+        if (acted && !hasOpenCaptchaChallenge(page.tree))
+          return solveCaptchaOutcome(true, false, solvedKind, undefined);
         break;
       }
       plan = captchaPlan(answer);
@@ -579,7 +581,8 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
       if (
         finalAnswer._tag === "Some" &&
         finalAnswer.value !== null &&
-        finalAnswer.value.present === false
+        finalAnswer.value.present === false &&
+        !hasOpenCaptchaChallenge(finalPage.tree)
       )
         return solveCaptchaOutcome(true, false, solvedKind, undefined);
     }

@@ -410,17 +410,24 @@ it("captchaPlan caps a grid's steps at the largest challenge", () => {
   expect(captchaPlan({ present: true, kind: "click", locator: "#first", steps })?.length).toBe(17);
 });
 
-const solveCaptchaSnapshot = (visibleText: string) => ({
+const solveCaptchaSnapshot = (visibleText: string, tree?: string) => ({
   url: "https://shop.test/cart",
   title: "Cart",
   loading: false,
   visibleText,
-  accessibilityTree: [{ role: "img", name: visibleText }],
+  accessibilityTree: tree ?? [{ role: "img", name: visibleText }],
   consoleEntries: [],
   networkEntries: [],
   actionTimeline: [],
   screenshot: { mimeType: "image/png" as const, data: "AA==", width: 10, height: 10 },
 });
+
+// A challenge the model can misread as gone: an open grid with tiles, no solved checkbox.
+const OPEN_CHALLENGE_TREE = [
+  '- iframe "recaptcha challenge" [ref=t3-f310ecf3-ls-e1]:',
+  '  - img "captcha tile" [ref=t3-f310ecf3-ls-e2]',
+  '  - button "Verify" [ref=t3-f310ecf3-ls-e3]',
+].join("\n");
 
 // A grid answers its first tile, then the remaining tiles and its Verify in one answer.
 const GRID_ANSWERS: ReadonlyArray<CaptchaAnswerGenerationResult> = [
@@ -437,6 +444,7 @@ it.effect.each([
   ["solved", "checked out"],
   ["grid", "captcha 4821"],
   ["late-solve", "captcha 4821"],
+  ["false-solved", "captcha 4821"],
   ["not-solved", "captcha 4821"],
   ["act-fails", "captcha 4821"],
 ] as const)(
@@ -478,7 +486,8 @@ it.effect.each([
                 // Solved: a later read sees the widget gone. Not solved: the widget stands and
                 // every read answers it. A late solve: the twelve passes all answer it and only
                 // the confirmation after them sees it gone.
-                if (scenario === "solved") return solverCalls === 1 ? plan : { present: false };
+                if (scenario === "solved" || scenario === "false-solved")
+                  return solverCalls === 1 ? plan : { present: false };
                 if (scenario === "grid") return GRID_ANSWERS[solverCalls - 1] ?? { present: false };
                 if (scenario === "late-solve") return solverCalls <= 12 ? plan : { present: false };
                 return plan;
@@ -585,7 +594,10 @@ it.effect.each([
                         loading: false,
                       }
                     : request.operation === "snapshot"
-                      ? solveCaptchaSnapshot(snapshots === 1 ? "captcha 4821" : secondText)
+                      ? solveCaptchaSnapshot(
+                          snapshots === 1 ? "captcha 4821" : secondText,
+                          scenario === "false-solved" ? OPEN_CHALLENGE_TREE : undefined,
+                        )
                       : {},
               });
             }),
@@ -618,6 +630,11 @@ it.effect.each([
           expect(reveals).toBe(0);
           expect(acts).toBe(12);
           expect(snapshots).toBe(13);
+        } else if (scenario === "false-solved") {
+          // The model called an open challenge gone; the tree keeps it not-solved.
+          expect(result).toMatchObject({ solved: false, revealed: true });
+          expect(reveals).toBe(1);
+          expect(acts).toBe(1);
         } else if (scenario === "not-solved") {
           expect(result).toMatchObject({ solved: false, revealed: true });
           expect(result.detail).toContain("The widget survived");
