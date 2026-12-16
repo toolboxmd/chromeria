@@ -199,3 +199,144 @@ it.effect(
       yield* runBoundedIncrementalVacuum(sql);
     }).pipe(Effect.provide(Sqlite.layerMemory)),
 );
+
+it.effect(
+  "slices multi-byte UTF-8 and emoji outputs by UTF-8 byte budget without splitting surrogates and stays idempotent",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const now = DateTime.makeUnsafe("2026-12-16T00:00:00.000Z");
+      const oldIso = "2026-11-01T00:00:00.000Z";
+
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads (
+          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+          created_at, updated_at, archived_at, deleted_at, payload_json
+        ) VALUES (
+          'thread-utf8', 'project-1', 'utf8', 'codex', 'full-access', 'default',
+          ${oldIso}, ${oldIso}, NULL, NULL,
+          ${JSON.stringify({
+            id: "thread-utf8",
+            projectId: "project-1",
+            title: "utf8",
+            createdAt: oldIso,
+            updatedAt: oldIso,
+            settledAt: oldIso,
+          })}
+        )
+      `;
+
+      const cases = [
+        { itemId: "box-drawing", output: "─".repeat(3000) }, // 9,000 UTF-8 bytes, 3,000 UTF-16 code units
+        { itemId: "emoji-surrogates", output: "🚀".repeat(2500) }, // 10,000 UTF-8 bytes, surrogate pairs
+        { itemId: "polish-text", output: "zażółć gęślą jaźń ".repeat(600) },
+      ] as const;
+
+      for (const [index, entry] of cases.entries()) {
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items (
+            thread_id, turn_item_id, run_id, ordinal, type, status, updated_at, inline_work_output, payload_json
+          ) VALUES (
+            'thread-utf8', ${entry.itemId}, 'run-1', ${index + 1}, 'command_execution', 'completed',
+            ${oldIso}, 0,
+            ${JSON.stringify({
+              id: entry.itemId,
+              type: "command_execution",
+              input: "echo utf8",
+              output: entry.output,
+            })}
+          )
+        `;
+      }
+
+      assert.equal(yield* compactSettledToolOutputs(sql, now), 3);
+      assert.equal(yield* compactSettledToolOutputs(sql, now), 0);
+
+      for (const entry of cases) {
+        const rows = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = 'thread-utf8' AND turn_item_id = ${entry.itemId}
+        `;
+        const parsed = JSON.parse(rows[0]!.payload_json) as { readonly output: string };
+        assert.isAtMost(
+          Buffer.byteLength(parsed.output, "utf8"),
+          SETTLED_TOOL_OUTPUT_MAX_BYTES,
+          entry.itemId,
+        );
+        assert.isTrue(parsed.output.isWellFormed(), entry.itemId);
+        assert.notInclude(parsed.output, "compacted 0 bytes", entry.itemId);
+        assert.include(parsed.output, "compacted", entry.itemId);
+      }
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect(
+  "does not starve eligible oversized outputs behind >500 large-input small-output items",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const now = DateTime.makeUnsafe("2026-12-16T00:00:00.000Z");
+      const oldIso = "2026-11-01T00:00:00.000Z";
+
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads (
+          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+          created_at, updated_at, archived_at, deleted_at, payload_json
+        ) VALUES (
+          'thread-starve', 'project-1', 'starve', 'codex', 'full-access', 'default',
+          ${oldIso}, ${oldIso}, NULL, NULL,
+          ${JSON.stringify({
+            id: "thread-starve",
+            projectId: "project-1",
+            title: "starve",
+            createdAt: oldIso,
+            updatedAt: oldIso,
+            settledAt: oldIso,
+          })}
+        )
+      `;
+
+      const largeInputPayload = JSON.stringify({
+        id: "big-input",
+        type: "dynamic_tool",
+        toolName: "write_file",
+        input: { content: "A".repeat(10_000) },
+        output: "ok",
+      });
+      yield* sql.withTransaction(
+        Effect.forEach(
+          Array.from({ length: 520 }, (_, i) => i),
+          (i) =>
+            sql`
+              INSERT INTO orchestration_v2_projection_turn_items (
+                thread_id, turn_item_id, run_id, ordinal, type, status, updated_at, inline_work_output, payload_json
+              ) VALUES (
+                'thread-starve', ${`large-input-${i}`}, 'run-1', ${i + 1}, 'dynamic_tool', 'completed',
+                ${oldIso}, 0, ${largeInputPayload}
+              )
+            `,
+          { discard: true },
+        ),
+      );
+
+      for (const id of ["eligible-1", "eligible-2"]) {
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items (
+            thread_id, turn_item_id, run_id, ordinal, type, status, updated_at, inline_work_output, payload_json
+          ) VALUES (
+            'thread-starve', ${id}, 'run-1', 600, 'command_execution', 'completed',
+            ${oldIso}, 0,
+            ${JSON.stringify({
+              id,
+              type: "command_execution",
+              input: "cat big.log",
+              output: makeLargeOutput(id),
+            })}
+          )
+        `;
+      }
+
+      assert.equal(yield* compactSettledToolOutputs(sql, now), 2);
+      assert.equal(yield* compactSettledToolOutputs(sql, now), 0);
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);

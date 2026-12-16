@@ -293,6 +293,8 @@ const serve = <R>(
     readonly greatLibrary?: boolean;
     /** Real disk/WAL reader and auth-session lookup for receipt contention regressions. */
     readonly repositoryAuth?: boolean;
+    /** Optional custom auth layer override (for testing authCache security boundaries). */
+    readonly authLayer?: Layer.Layer<EnvironmentAuth.EnvironmentAuth>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -349,9 +351,10 @@ const serve = <R>(
         Layer.provideMerge(Layer.succeedContext(database)),
         Layer.provideMerge(Layer.succeedContext(configContext)),
         Layer.provideMerge(
-          options.repositoryAuth
-            ? layerRepositoryAuth.pipe(Layer.provide(Layer.succeedContext(database)))
-            : layerAuth,
+          options.authLayer ??
+            (options.repositoryAuth
+              ? layerRepositoryAuth.pipe(Layer.provide(Layer.succeedContext(database)))
+              : layerAuth),
         ),
         Layer.provideMerge(
           ConfigProvider.layer(
@@ -516,6 +519,7 @@ const serve = <R>(
     const sqlitePath = NodePath.join(config.stateDir, "contextmd.sqlite");
     return {
       serving: Context.get(services, ContextmdServing.ContextmdServing),
+      client,
       postDelivery,
       config,
       moment,
@@ -1911,5 +1915,138 @@ describe("contextmd routes", () => {
       assert.strictEqual(s.cueLog().moments[0]!.cue_status, "no_window");
       assert.strictEqual(cue.requests.length, 0);
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "caches only plain non-DPoP Bearer tokens, never bypasses origin/cookie/DPoP checks, and observes external CLI revocations immediately",
+    () =>
+      Effect.gen(function* () {
+        const sessionId = AuthSessionId.make("cache-check-session");
+        let authCalls = 0;
+        const customAuth = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          authenticateHttpRequest: (request) =>
+            Effect.gen(function* () {
+              authCalls += 1;
+              if (request.headers.origin === "https://evil.example") {
+                return yield* new EnvironmentAuth.ServerAuthInvalidCredentialError({
+                  diagnostic: "untrusted origin",
+                });
+              }
+              if (request.headers.dpop === "bad-proof") {
+                return yield* new EnvironmentAuth.ServerAuthInvalidCredentialError({
+                  diagnostic: "bad dpop proof",
+                });
+              }
+              if (request.headers.cookie !== undefined) {
+                return {
+                  sessionId,
+                  subject: "browser",
+                  method: "browser-session-cookie" as const,
+                  scopes: ["orchestration:read"] as const,
+                };
+              }
+              if (request.headers.authorization === `DPoP ${sessionId}`) {
+                return {
+                  sessionId,
+                  subject: "dpop-client",
+                  method: "bearer-access-token" as const,
+                  scopes: ["orchestration:read"] as const,
+                  proofKeyThumbprint: "thumbprint-1",
+                };
+              }
+              if (request.headers.authorization === `Bearer ${sessionId}`) {
+                return {
+                  sessionId,
+                  subject: "hook",
+                  method: "bearer-access-token" as const,
+                  scopes: ["orchestration:read"] as const,
+                  expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00.000Z"),
+                };
+              }
+              return yield* new EnvironmentAuth.ServerAuthMissingCredentialError({});
+            }),
+        });
+
+        const s = yield* serve(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              INSERT INTO auth_sessions (
+                session_id, subject, scopes, method, issued_at, expires_at
+              ) VALUES (
+                ${sessionId}, 'hook', '["orchestration:read"]', 'bearer-access-token',
+                '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z'
+              )
+            `;
+          }).pipe(Effect.orDie),
+          { repositoryAuth: true, authLayer: customAuth },
+        );
+
+        const postRelease = (headers: Record<string, string>) =>
+          s.client
+            .execute(
+              HttpClientRequest.post("/contextmd/v1/release/no-such-delivery").pipe(
+                HttpClientRequest.setHeaders(headers),
+              ),
+            )
+            .pipe(Effect.map((r) => r.status));
+
+        // 1. Plain Bearer request populates authCache; repeat call hits cache without re-running authenticateHttpRequest.
+        assert.strictEqual(yield* postRelease({ authorization: `Bearer ${sessionId}` }), 404);
+        assert.strictEqual(authCalls, 1);
+        assert.strictEqual(yield* postRelease({ authorization: `Bearer ${sessionId}` }), 404);
+        assert.strictEqual(authCalls, 1);
+
+        // 2. Origin, Cookie, and DPoP requests never use authCache and always run full auth checks.
+        assert.strictEqual(
+          yield* postRelease({
+            authorization: `Bearer ${sessionId}`,
+            origin: "https://evil.example",
+          }),
+          401,
+        );
+        assert.strictEqual(authCalls, 2);
+
+        assert.strictEqual(
+          yield* postRelease({
+            cookie: `t3_session=${sessionId}`,
+            origin: "https://evil.example",
+          }),
+          401,
+        );
+        assert.strictEqual(authCalls, 3);
+
+        assert.strictEqual(
+          yield* postRelease({
+            authorization: `DPoP ${sessionId}`,
+            dpop: "good-proof",
+          }),
+          404,
+        );
+        assert.strictEqual(authCalls, 4);
+        assert.strictEqual(
+          yield* postRelease({
+            authorization: `DPoP ${sessionId}`,
+            dpop: "bad-proof",
+          }),
+          401,
+        );
+        assert.strictEqual(authCalls, 5);
+
+        // 3. External/CLI revocation in a separate SQLite connection takes effect immediately on the cached Bearer token.
+        const externalDb = new NodeSqlite.DatabaseSync(s.config.dbPath);
+        try {
+          externalDb
+            .prepare(
+              "UPDATE auth_sessions SET revoked_at = '2026-10-15T00:00:00.000Z' WHERE session_id = ?",
+            )
+            .run(sessionId);
+        } finally {
+          externalDb.close();
+        }
+        assert.strictEqual(yield* postRelease({ authorization: `Bearer ${sessionId}` }), 401);
+        // Rejected directly by the live DB check without even needing a fallback auth call.
+        assert.strictEqual(authCalls, 5);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });

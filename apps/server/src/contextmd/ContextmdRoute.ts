@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
@@ -21,11 +22,28 @@ const PREFIX = "/contextmd/v1";
 const AUTH_CACHE_TTL_MS = 30_000;
 const AUTH_CACHE_MAX_ENTRIES = 512;
 
+/**
+ * Only plain non-browser Bearer hook requests (no cookie, DPoP, or Origin header)
+ * are eligible for auth caching; browser/DPoP requests always run full EnvironmentAuth.
+ */
+const plainBearerCacheKey = (request: HttpServerRequest.HttpServerRequest): string => {
+  if (
+    request.headers["cookie"] !== undefined ||
+    request.headers["dpop"] !== undefined ||
+    request.headers["origin"] !== undefined
+  ) {
+    return "";
+  }
+  const authorization = request.headers["authorization"]?.trim() ?? "";
+  return /^Bearer\s+\S+$/i.test(authorization) ? authorization : "";
+};
+
 export const layer = HttpRouter.use((router) =>
   Effect.gen(function* () {
     const serving = yield* ContextmdServing.ContextmdServing;
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
+    const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
     const clock = yield* Clock.Clock;
     const authCache = new Map<
       string,
@@ -49,15 +67,36 @@ export const layer = HttpRouter.use((router) =>
         Effect.forkScoped,
       );
     }
+    const isSessionLiveInDb = Effect.fnUntraced(function* (
+      client: SqlClient.SqlClient,
+      sessionId: string,
+      nowMs: number,
+    ) {
+      const rows = yield* client<{
+        readonly revoked_at: string | null;
+        readonly expires_at: string;
+      }>`
+        SELECT revoked_at, expires_at
+        FROM auth_sessions
+        WHERE session_id = ${sessionId}
+      `.pipe(NodeSqliteClient.readOnly);
+      const row = rows[0];
+      if (row === undefined || row.revoked_at !== null) return false;
+      const expiresMs = Date.parse(row.expires_at);
+      return Number.isFinite(expiresMs) && expiresMs > nowMs;
+    });
     const authorized = Effect.fnUntraced(
       function* (request: HttpServerRequest.HttpServerRequest) {
-        const cacheKey = Option.isSome(sessions)
-          ? (request.headers["authorization"] ?? request.headers["cookie"] ?? "")
-          : "";
+        const cacheKey = Option.isSome(sql) ? plainBearerCacheKey(request) : "";
         const nowMs = clock.currentTimeMillisUnsafe();
-        if (cacheKey !== "") {
+        if (cacheKey !== "" && Option.isSome(sql)) {
           const hit = authCache.get(cacheKey);
-          if (hit !== undefined && nowMs < hit.expiresAtMs) return hit.allowed;
+          if (hit !== undefined && nowMs < hit.expiresAtMs) {
+            // Confirm live status on the WAL reader so external CLI revocations apply immediately.
+            if (yield* isSessionLiveInDb(sql.value, hit.sessionId, nowMs)) return hit.allowed;
+            authCache.delete(cacheKey);
+            return false;
+          }
           if (hit !== undefined) authCache.delete(cacheKey);
         }
         const session = yield* auth.authenticateHttpRequest(request).pipe(
@@ -65,15 +104,18 @@ export const layer = HttpRouter.use((router) =>
           NodeSqliteClient.readOnly,
         );
         const allowed = session.scopes.includes("orchestration:read");
-        if (cacheKey !== "") {
+        if (
+          cacheKey !== "" &&
+          Option.isSome(sql) &&
+          session.proofKeyThumbprint === undefined &&
+          session.method !== "browser-session-cookie" &&
+          session.expiresAt !== undefined
+        ) {
           if (authCache.size >= AUTH_CACHE_MAX_ENTRIES) {
             const oldest = authCache.keys().next().value;
             if (oldest !== undefined) authCache.delete(oldest);
           }
-          const sessionExpiry =
-            session.expiresAt === undefined
-              ? nowMs + AUTH_CACHE_TTL_MS
-              : DateTime.toEpochMillis(session.expiresAt);
+          const sessionExpiry = DateTime.toEpochMillis(session.expiresAt);
           authCache.set(cacheKey, {
             allowed,
             sessionId: session.sessionId,

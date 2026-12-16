@@ -6,17 +6,65 @@ import type * as SqlError from "effect/sql/SqlError";
 
 const SETTLED_TOOL_OUTPUT_RETENTION_DAYS = 14;
 export const SETTLED_TOOL_OUTPUT_MAX_BYTES = 8 * 1024;
-const PREVIEW_HEAD_CHARS = 3072;
-const PREVIEW_TAIL_CHARS = 3072;
+const PREVIEW_HEAD_BYTES = 3072;
+const PREVIEW_TAIL_BYTES = 3072;
 const COMPACT_BATCH_SIZE = 50;
 const COMPACT_MAX_ITEMS_PER_PASS = 500;
 const INCREMENTAL_VACUUM_MAX_PAGES = 2000;
 
+const utf8CodePointBytes = (cp: number): number =>
+  cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+
+const sliceUtf8Prefix = (text: string, maxBytes: number): string => {
+  if (maxBytes <= 0) return "";
+  let index = 0;
+  let used = 0;
+  while (index < text.length) {
+    const cp = text.codePointAt(index)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const bytes = utf8CodePointBytes(cp);
+    if (used + bytes > maxBytes) break;
+    used += bytes;
+    index += step;
+  }
+  return text.slice(0, index);
+};
+
+const sliceUtf8Suffix = (text: string, maxBytes: number): string => {
+  if (maxBytes <= 0) return "";
+  let start = text.length;
+  let used = 0;
+  while (start > 0) {
+    const low = text.charCodeAt(start - 1);
+    let step = 1;
+    let cp = low;
+    if (start >= 2 && low >= 0xdc00 && low <= 0xdfff) {
+      const high = text.charCodeAt(start - 2);
+      if (high >= 0xd800 && high <= 0xdbff) {
+        step = 2;
+        cp = 0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00);
+      }
+    }
+    const bytes = utf8CodePointBytes(cp);
+    if (used + bytes > maxBytes) break;
+    used += bytes;
+    start -= step;
+  }
+  return text.slice(start);
+};
+
 const truncateToolOutput = (raw: string): string => {
   const rawBytes = Buffer.byteLength(raw, "utf8");
   if (rawBytes <= SETTLED_TOOL_OUTPUT_MAX_BYTES) return raw;
-  const head = raw.slice(0, PREVIEW_HEAD_CHARS);
-  const tail = raw.slice(Math.max(PREVIEW_HEAD_CHARS, raw.length - PREVIEW_TAIL_CHARS));
+  const maxMarkerBytes = Buffer.byteLength(
+    `\n... [compacted ${rawBytes} bytes of settled tool output] ...\n`,
+    "utf8",
+  );
+  const contentBudget = Math.max(0, SETTLED_TOOL_OUTPUT_MAX_BYTES - maxMarkerBytes);
+  const headBudget = Math.min(PREVIEW_HEAD_BYTES, Math.floor(contentBudget / 2));
+  const tailBudget = Math.min(PREVIEW_TAIL_BYTES, contentBudget - headBudget);
+  const head = sliceUtf8Prefix(raw, headBudget);
+  const tail = sliceUtf8Suffix(raw.slice(head.length), tailBudget);
   const keptBytes = Buffer.byteLength(head, "utf8") + Buffer.byteLength(tail, "utf8");
   const omittedBytes = Math.max(0, rawBytes - keptBytes);
   return `${head}\n... [compacted ${omittedBytes} bytes of settled tool output] ...\n${tail}`;
@@ -79,6 +127,9 @@ export const compactSettledToolOutputs = Effect.fnUntraced(function* (
         AND item.type IN ('command_execution', 'dynamic_tool')
         AND item.inline_work_output = 0
         AND LENGTH(CAST(item.payload_json AS BLOB)) > ${SETTLED_TOOL_OUTPUT_MAX_BYTES}
+        AND json_valid(item.payload_json)
+        AND json_extract(item.payload_json, '$.output') IS NOT NULL
+        AND LENGTH(CAST(json_extract(item.payload_json, '$.output') AS BLOB)) > ${SETTLED_TOOL_OUTPUT_MAX_BYTES}
         AND t.deleted_at IS NULL
         AND t.updated_at < ${cutoffIso}
         AND json_valid(t.payload_json)
