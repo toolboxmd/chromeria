@@ -120,7 +120,7 @@ const dependencies = (
   },
   driverKind = "codex",
   /** What a new usage check reads for every window; by default the check fails. */
-  readUsedPercent?: number,
+  readUsedPercent?: number | (() => number | undefined),
 ) => {
   let read: number | undefined;
   return Layer.mergeAll(
@@ -137,7 +137,7 @@ const dependencies = (
     Layer.mock(Providers.ProviderRegistry)({
       refreshUsageLimits: () =>
         Effect.sync(() => {
-          read = readUsedPercent;
+          read = typeof readUsedPercent === "function" ? readUsedPercent() : readUsedPercent;
         }),
       getProviders: Effect.map(
         buildUnavailableProviderSnapshot({
@@ -165,7 +165,7 @@ const dependencies = (
                       kind: "session" as const,
                       resetsAt: resetAt,
                       ...shown,
-                      ...(read === undefined ? {} : { usedPercent: read }),
+                      ...(read === undefined || selection === spare ? {} : { usedPercent: read }),
                     })),
                   },
                 }
@@ -234,6 +234,39 @@ const clearRedeemed = (refresh: Effect.Effect<void>, readFailed = false) =>
   });
 
 describe("Prism capacity from durable run failures", () => {
+  it.effect("skips a Grok 402 until a later billing probe shows subscription headroom", () => {
+    let used: number | undefined;
+    const deps = dependencies(
+      true,
+      [limited, spare],
+      {
+        id: "subscription",
+        label: "Subscription",
+        usedPercent: 10,
+      },
+      "grok",
+      () => used,
+    );
+    return Effect.gen(function* () {
+      yield* seed(
+        {
+          class: "provider_error",
+          code: "-32603",
+          message: "API error (status 402 Payment Required): Grok Build usage balance exhausted",
+          retryable: null,
+        },
+        recoveryRun.rootNodeId,
+        false,
+        "grok",
+      );
+      assert.deepStrictEqual((yield* resolve()).modelSelection, spare);
+      used = 100;
+      assert.deepStrictEqual((yield* resolve()).modelSelection, spare);
+      used = 25;
+      assert.deepStrictEqual((yield* resolve()).modelSelection, limited);
+    }).pipe(Effect.provide(withRedemptions(deps)));
+  });
+
   it.effect.each([false, true])(
     "skips known limits across new role calls (stale windows: %s)",
     (stale) => {
