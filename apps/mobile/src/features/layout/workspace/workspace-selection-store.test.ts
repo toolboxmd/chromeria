@@ -80,20 +80,30 @@ vi.mock("../../agent-awareness/notificationNavigation", () => ({
   agentNotificationLaunchRouted: async () => undefined,
 }));
 vi.mock("../../../lib/rootNavigation", () => ({ rootNavigationPending: () => false }));
-const home = vi.hoisted(() => ({ membership: "unknown" }));
+const home = vi.hoisted(() => ({
+  membership: "unknown",
+  kinds: new Map<string, "promachos" | "chat" | "unknown">(),
+}));
 vi.mock("../../promachos/promachosLaunch", () => ({
   promachosConversationMembershipAtom: () => home.membership,
+  promachosThreadKindAtom: (thread: { readonly threadId: string }) =>
+    home.kinds.get(thread.threadId) ?? "unknown",
 }));
 
 import {
+  currentWorkspaceSelections,
   forgetWorkspaceThread,
+  recordWorkspaceSelections,
   launchWorkspaceTab,
   launchWorkspaceURL,
+  workspaceSelectionCheck,
   workspaceThreadReopening,
 } from "./workspace-selection-store";
 
 it("reopens a remembered chat whose id has reserved characters at that same chat", async () => {
+  home.kinds = new Map([[MCP_THREAD_ID, "chat"]]);
   const url = await launchWorkspaceURL();
+  home.kinds = new Map();
   expect(url).not.toBeNull();
 
   const state = getStateFromPath(url!.replace(/^t3code-dev:\/\//, ""), {
@@ -124,6 +134,58 @@ it("reopens the tab used last, and the Promachos tab its last conversation", asy
   saved.launch = { lastWorkspaceTab: "issues" };
   expect(await launchWorkspaceURL()).toBeNull();
   expect(launchWorkspaceTab()).toBe("issues");
+});
+
+it("keeps Chats' own thread over a Promachos conversation, also before its home is known", () => {
+  const route = (threadId: string) => ({
+    key: `Thread-${threadId}`,
+    name: "Thread",
+    params: { environmentId: ENVIRONMENT_ID, threadId },
+  });
+  const record = (threadId: string) =>
+    recordWorkspaceSelections({
+      index: 1,
+      routes: [{ key: "home", name: "Home" }, route(threadId)],
+    } as never);
+  home.kinds = new Map([
+    ["own-chat", "chat"],
+    ["home-chat", "promachos"],
+  ]);
+  record("own-chat");
+  expect(currentWorkspaceSelections().threads).toMatchObject({ threadId: "own-chat" });
+
+  // A notification opens a conversation while its home is unknown, as with a machine offline.
+  record("linked");
+  expect(currentWorkspaceSelections().threads).toMatchObject({ threadId: "own-chat" });
+  home.kinds.set("linked", "promachos");
+  expect(currentWorkspaceSelections().threads).toMatchObject({ threadId: "own-chat" });
+
+  // A chat outside the home, or any chat with the Promachos tab hidden, is Chats' page once known.
+  record("later");
+  home.kinds.set("later", "chat");
+  expect(currentWorkspaceSelections().threads).toMatchObject({
+    threadId: "later",
+    key: "Thread-later",
+  });
+  home.kinds = new Map();
+});
+
+it("never reopens a Promachos conversation as the Chats page", async () => {
+  // Remembered by an older build, or by a link opened before the home was known.
+  saved.launch = { lastWorkspaceTab: "threads" };
+  const remembered = { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID };
+  home.kinds = new Map([[MCP_THREAD_ID, "unknown"]]);
+  expect(workspaceSelectionCheck.thread(remembered)).toBe(false);
+  expect(await launchWorkspaceURL()).toBeNull();
+  home.kinds.set(MCP_THREAD_ID, "promachos");
+  expect(workspaceSelectionCheck.thread({ ...remembered, key: "Thread-1" })).toBe(false);
+  // A home thread with the Promachos tab hidden is an ordinary chat and reopens.
+  home.kinds.set(MCP_THREAD_ID, "chat");
+  expect(workspaceSelectionCheck.thread(remembered)).toBe(true);
+  // This launch recorded it as a chat; its row has since left the shell.
+  home.kinds.set(MCP_THREAD_ID, "unknown");
+  expect(workspaceSelectionCheck.thread({ ...remembered, key: "Thread-1" })).toBe(true);
+  home.kinds = new Map();
 });
 
 it("forgets the saved Promachos conversation with the reopened chat its screen closed", async () => {

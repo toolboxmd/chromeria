@@ -27,7 +27,10 @@ import { environmentPresentations } from "../../../state/presentation";
 import { environmentShell } from "../../../state/shell";
 import { environmentThreadShells, startOpeningEnvironmentThread } from "../../../state/threads";
 import { agentNotificationLaunchRouted } from "../../agent-awareness/notificationNavigation";
-import { promachosConversationMembershipAtom } from "../../promachos/promachosLaunch";
+import {
+  promachosConversationMembershipAtom,
+  promachosThreadKindAtom,
+} from "../../promachos/promachosLaunch";
 import { rootNavigationPending } from "../../../lib/rootNavigation";
 import {
   navigationCustomizationAvailable,
@@ -42,6 +45,7 @@ import {
   threadHasPageOpened,
   workspaceSelectionsIn,
   type WorkspaceSelectionCheck,
+  type WorkspaceThreadKind,
 } from "./workspace-tab-navigation";
 
 // Only iOS columns reopen a remembered page; Android always opens a tab on its list.
@@ -55,9 +59,14 @@ let hydration: Promise<void> | null = null;
 // The chat a tab switch or a cold start reopened by itself, until the user opens something.
 let reopened: WorkspaceSelections["threads"];
 let reopenings = 0;
+// The newest chat shown before anything said whether it is a Promachos conversation, as while its
+// machine has not answered. It becomes Chats' page once known to be a chat.
+let undecided:
+  | { readonly name: string; readonly key?: string; readonly params?: object }
+  | undefined;
 
 function save() {
-  const writing = selections;
+  const writing = currentWorkspaceSelections();
   if (saved === writing) return;
   // Marked saved only once written, so a failed write is retried on the next background.
   void savePreferencesPatch({ workspaceSelections: writing })
@@ -104,6 +113,13 @@ export function hydrateWorkspaceSelections() {
 }
 
 export function currentWorkspaceSelections() {
+  if (undecided) {
+    const params = undecided.params as { environmentId: string; threadId: string };
+    if (threadKind(params) !== "unknown") {
+      selections = workspaceSelectionsIn([undecided], selections, { kindOf: threadKind });
+      undecided = undefined;
+    }
+  }
   return selections;
 }
 
@@ -114,9 +130,18 @@ export function currentWorkspaceSelections() {
 export function recordWorkspaceSelections(state: NavigationState | undefined) {
   if (!REMEMBERS || !state) return;
   const routes = state.routes.slice(0, state.index + 1);
-  selections = workspaceSelectionsIn(routes, selections, {
-    tab: shownTab ?? launchTab,
-  });
+  const tab = shownTab ?? launchTab;
+  selections = workspaceSelectionsIn(routes, selections, { tab, kindOf: threadKind });
+  const thread = routes.findLast((route) => route.name === "Thread");
+  const shown = thread?.params as { environmentId?: unknown; threadId?: unknown } | undefined;
+  if (thread)
+    undecided =
+      tab !== "promachos" &&
+      typeof shown?.environmentId === "string" &&
+      typeof shown.threadId === "string" &&
+      threadKind({ environmentId: shown.environmentId, threadId: shown.threadId }) === "unknown"
+        ? thread
+        : undefined;
   // Opening another chat, or anything from the reopened one, makes what is on screen the user's.
   if (
     reopened &&
@@ -163,20 +188,39 @@ function environmentRemoved(environmentId: string) {
   );
 }
 
-/** Reads what `rememberedThreadReopens` decides from: the shell rows and the removals it applied. */
+function threadKind(thread: {
+  readonly environmentId: string;
+  readonly threadId: string;
+}): WorkspaceThreadKind {
+  return appAtomRegistry.get(promachosThreadKindAtom(thread));
+}
+
+function threadOpens(selection: { readonly environmentId: string; readonly threadId: string }) {
+  if (environmentRemoved(selection.environmentId)) return false;
+  const environmentId = selection.environmentId as EnvironmentId;
+  const threadId = selection.threadId as ThreadId;
+  return rememberedThreadReopens({
+    listed: appAtomRegistry
+      .get(environmentThreadShells.environmentThreadIndexAtom(environmentId))
+      .has(threadId),
+    removed: appAtomRegistry
+      .get(environmentShell.stateValueAtom(environmentId))
+      .removedAt.has(threadId),
+  });
+}
+
+/**
+ * Reads what `rememberedThreadReopens` decides from: the shell rows and the removals it applied.
+ * A Promachos conversation is never Chats' page. One remembered by an earlier launch (no route
+ * key) may be one, so it reopens only once known to be a chat; this launch recorded only chats.
+ */
 export const workspaceSelectionCheck: WorkspaceSelectionCheck = {
   thread: (selection) => {
-    if (environmentRemoved(selection.environmentId)) return false;
-    const environmentId = selection.environmentId as EnvironmentId;
-    const threadId = selection.threadId as ThreadId;
-    return rememberedThreadReopens({
-      listed: appAtomRegistry
-        .get(environmentThreadShells.environmentThreadIndexAtom(environmentId))
-        .has(threadId),
-      removed: appAtomRegistry
-        .get(environmentShell.stateValueAtom(environmentId))
-        .removedAt.has(threadId),
-    });
+    const kind = threadKind(selection);
+    return (
+      threadOpens(selection) &&
+      (kind === "chat" || (kind === "unknown" && selection.key !== undefined))
+    );
   },
   pullRequest: (selection) => !environmentRemoved(selection.environmentId),
   issue: (selection) => !environmentRemoved(selection.environmentId),
@@ -299,7 +343,7 @@ export async function launchWorkspaceURL(): Promise<string | null> {
   // Read the chat's cached copy while the layout metrics are still on their way.
   startOpeningEnvironmentThread(thread.environmentId as EnvironmentId, thread.threadId as ThreadId);
   await metrics;
-  if (!workspaceSelectionCheck.thread(thread)) return null;
+  if (!threadOpens(thread)) return null;
   if (launch.promachosConversation) {
     // Unknown reopens it; the chat forgets it if the home turns out to have moved.
     if (appAtomRegistry.get(promachosConversationMembershipAtom(thread)) !== "out") {
@@ -311,7 +355,7 @@ export async function launchWorkspaceURL(): Promise<string | null> {
   }
   // Other tabs open on their list; Chats reopens its chat only beside the list.
   if (launch.tab !== undefined && launch.tab !== "threads") return null;
-  if (!workspaceHasColumns()) return null;
+  if (!workspaceHasColumns() || threadKind(thread) !== "chat") return null;
   markWorkspaceThreadReopened(thread);
   return threadURL(thread);
 }
