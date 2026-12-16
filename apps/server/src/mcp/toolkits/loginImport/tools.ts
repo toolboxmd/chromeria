@@ -31,7 +31,7 @@ const onlyLinkedPeers = (): boolean => {
 
 const PreviewImportLoginTool = Tool.make("preview_import_login", {
   description:
-    "Copy the user's existing session for one site from the linked environment that shares its browser logins into a browser profile here. Use it only after a page you opened shows you are logged out, and at most once per task. In `hosts`, list only hosts that site itself uses, such as admin.shopify.com; never add identity-provider hosts such as accounts.google.com, and Google sites cannot be copied. Then call preview_open with the returned profileId. If the page is still logged out, sign in with preview_fill_credential. Returns counts only; you never see cookie names or values.",
+    "Copy one site's login from another profile here or a linked environment sharing browser logins. Only after a page shows you are logged out, try once per task before preview_fill_credential. In `hosts`, list only hosts that site itself uses, such as admin.shopify.com; never add identity-provider hosts such as accounts.google.com, and Google sites cannot be copied. Then call preview_open with the returned profileId. If the page is still logged out, sign in with preview_fill_credential. Returns counts only, never cookie names or values.",
   parameters: PreviewLoginImportInput,
   success: PreviewLoginImportResult,
   failure: Schema.Union([PreviewAutomationError, OrchestratorMcpFailure]),

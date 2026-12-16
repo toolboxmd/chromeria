@@ -31,7 +31,8 @@ export const PreviewLoginImportInput = Schema.Struct({
     description: "The browser profile here that receives the session; open it afterwards.",
   }),
   sourceEnvironmentId: Schema.optional(EnvironmentId).annotate({
-    description: "The linked environment to copy from. Needed only when several share logins.",
+    description:
+      "The environment to copy from. Use this environment’s ID to copy between local profiles.",
   }),
   sourceProfileId: Schema.optional(BrowserProfileId).annotate({
     description: "The source environment's profile. Defaults to profileId.",

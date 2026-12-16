@@ -159,7 +159,13 @@ const setup = (callerShell = shell) =>
     const bestiaBrowser = Layer.mock(ServerBrowser.ServerBrowser)({
       loginCookies: {
         check: () => Effect.void,
-        export: () => Effect.die("bestia only imports"),
+        export: ({ profileId, hosts }) =>
+          profileId === "mirror" && hosts.length === 1 && hosts[0] === "admin.shop.test"
+            ? Effect.succeed({
+                cookies: rockyJar.slice(0, 1),
+                skipped: { deviceBound: 1, partitioned: 2 },
+              })
+            : Effect.die("unexpected local export"),
         import: ({ profileId, cookies, skipped }) =>
           Ref.update(imports, (seen) => [...seen, cookies]).pipe(
             Effect.as({
@@ -209,6 +215,14 @@ const setup = (callerShell = shell) =>
       });
     return {
       service: Context.get(services, BrowserLoginImportService),
+      localService: BrowserLoginImport.layer.pipe(
+        Layer.provide(bestiaBrowser),
+        Layer.provide(threads),
+        Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, rockyAuthority)),
+        Layer.provide(Layer.succeedContext(rockyConfig)),
+        Layer.build,
+        Effect.map((context) => Context.get(context, BrowserLoginImportService)),
+      ),
       rockyAuthority,
       rockySql: Context.get(rockyDatabase, SqlClient.SqlClient),
       setGrant,
@@ -222,6 +236,48 @@ const setup = (callerShell = shell) =>
 
 const provided = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.scoped(effect).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)));
+
+it.live("copies a local login between distinct profiles only and audits the import", () =>
+  provided(
+    Effect.gen(function* () {
+      const env = yield* setup();
+      const local = { ...request, sourceEnvironmentId: scope.environmentId };
+      const refused = yield* env.service.importLogin(scope, local).pipe(Effect.flip);
+      expect(refused.message).toMatch(/^source_is_here:/);
+      const result = yield* env.service.importLogin(scope, { ...local, sourceProfileId: "mirror" });
+      expect(result).toEqual({
+        profileId: "work",
+        imported: 1,
+        skipped: { deviceBound: 1, partitioned: 2, sharedDomain: 0 },
+      });
+      expect(yield* Ref.get(env.imports)).toEqual([rockyJar.slice(0, 1)]);
+      const lines = yield* auditLines(env.bestiaStateDir);
+      expect(lines.map((line) => JSON.parse(line))).toMatchObject([
+        { result: "source_is_here", peerEnvironmentId: null },
+        {
+          side: "import",
+          peerEnvironmentId: null,
+          sourceProfileId: "mirror",
+          profileId: "work",
+          cookies: 1,
+          skipped: result.skipped,
+          result: "imported",
+        },
+      ]);
+      expect(lines.join("")).not.toContain(SECRET);
+
+      // On the machine sharing logins, the source environment can be omitted.
+      yield* env.service.importLogin(scope, request).pipe(Effect.flip);
+      yield* env.setGrant({ browserExport: true });
+      const sharing = yield* env.localService;
+      const inferred = yield* sharing.importLogin(
+        { ...scope, environmentId: rocky.environmentId },
+        { hosts: request.hosts, profileId: "work", sourceProfileId: "mirror" },
+      );
+      expect(inferred).toEqual(result);
+    }),
+  ),
+);
 
 it.live("imports rocky's session only under its separate export grant, and logs no values", () =>
   provided(

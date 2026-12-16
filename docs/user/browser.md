@@ -58,9 +58,10 @@ to the environment's agent browser. To reuse logins from another browser:
   cookies the mirror copied earlier are the exception: they are removed once.
 - For a one-time copy, open **Settings → Browser → Browser profiles →
   Add profile** and choose **Import from**.
-- An agent on another linked environment can copy one site's session from an
-  environment whose **Share browser logins** permission for it is on, with
-  `preview_import_login`. The permission is separate from **Browser access**.
+- An agent can use `preview_import_login` to copy one site's session between
+  two saved profiles on the same environment. For example, it can copy a
+  login from a mirrored profile into **Default**. Copying from a linked
+  environment requires **Share browser logins**, separate from **Browser access**.
 
 See [Reuse browser logins](browser-import.md) for setup and limits, including
 logins that cannot move between devices and anti-bot cookies that never move. The agent's rbw login tool,
