@@ -88,7 +88,7 @@ const readonlyBrowserTool = <T extends Tool.Any>(tool: T): T =>
 
 const PreviewStatusTool = Tool.make("preview_status", {
   description:
-    "Report tab state: owner, dialog, URL, title, loading and viewport. For a delegated child or deeper descendant, find its tabId in descendantTabs and use preview_open with that id to take over. `tabs`: thread tabs; `profiles`: logins. Read any tab; act on yours or unclaimed tabs without human control." +
+    "List thread tabs, profiles and local descendantTabs. Read any thread tab. Act on yours or unclaimed tabs unless a human controls them. Use preview_open to take over a descendant tab." +
     COMPUTER_USE_HINT,
   parameters: McpRouting.parameters(PreviewAutomationTabTargetInput),
   success: PreviewAutomationStatus,
@@ -108,7 +108,7 @@ const isPreviewAutomationOpen = Schema.is(PreviewAutomationOpenInput);
 const PreviewOpenTool = browserTool(
   Tool.make("preview_open", {
     description:
-      "Open a preview tab in this thread and show it. To move a local descendant’s live tab here and take control, pass its tabId from preview_status with open=true and omit url, target and profileId. Human control wins. For a dev server, pass `target` instead of `url`. `open=false` keeps it in the background. Reuses your current tab unless `tabId` or `reuseExistingTab=false` says otherwise. Parallel subagents in one session must each use `reuseExistingTab=false`, then their own returned `tabId`." +
+      "Show the current tab or tabId (open=false for background). To take over a child’s live tab, pass its tabId from preview_status descendantTabs and open=true without a URL. For dev servers use target instead of url. Parallel agents must each use reuseExistingTab=false then their own tabId." +
       COMPUTER_USE_HINT,
     parameters: McpRouting.parameters(
       PreviewAutomationOpenInput.mapFields(

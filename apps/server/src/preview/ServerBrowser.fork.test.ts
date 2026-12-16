@@ -310,7 +310,9 @@ function makeContext(onClose?: (context: BrowserContext) => void, initialUrl = "
     newPage: async () => page as unknown as Page,
     newCDPSession: async (target: unknown) => {
       const session = makeSession(
-        target === page ? undefined : (target as ReturnType<typeof makeFrame>),
+        target === page || (typeof target === "object" && target !== null && "mainFrame" in target)
+          ? undefined
+          : (target as ReturnType<typeof makeFrame>),
         cssViewport,
         (fire) => {
           page.pagehideBinding = fire;
@@ -3517,6 +3519,7 @@ const openPopup = (opener: ReturnType<typeof makeContext>["page"], openerTabId: 
     const manager = yield* Manager.PreviewManager;
     const events = yield* manager.subscribeEvents;
     const popup = makeContext();
+    popup.page.context = opener.context;
     opener.emit("popup", popup.page);
     let event = yield* PubSub.take(events);
     while (event.type !== "opened" || event.tabId === openerTabId)
@@ -3650,6 +3653,27 @@ it.effect("only a delegated ancestor can take over a live agent tab after human 
         .pipe(Effect.flip);
       expect(refused.message).toMatch(/taken over by your parent/i);
       yield* broker.invoke({ scope: grandparent, tabId, operation: "close", input: {} });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect("a transferred popup outlives its isolated opener and releases the context last", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      const context = contexts[0]!;
+      const popup = yield* openPopup(context.page, tabId);
+      const parent = asAgent("parent");
+      yield* broker.invoke({
+        scope: parent,
+        tabId: popup.tabId,
+        operation: "open",
+        input: { open: false },
+      });
+      yield* broker.invoke({ scope, tabId, operation: "close", input: {} });
+      expect(context.close).not.toHaveBeenCalled();
+      yield* broker.invoke({ scope: parent, tabId: popup.tabId, operation: "close", input: {} });
+      yield* Effect.promise(() => context.closing.promise);
     }),
   ).pipe(Effect.provide(layer)),
 );

@@ -1107,7 +1107,12 @@ const make = Effect.gen(function* () {
   const closedPendingTabs = new Set<string>();
   const adoptedPages = new Map<
     string,
-    { readonly page: Page; readonly openerTabId: string; readonly desktopMissed: boolean }
+    {
+      readonly page: Page;
+      readonly openerTabId: string;
+      readonly desktopMissed: boolean;
+      readonly isolatedContext: boolean;
+    }
   >();
   /** Passwords and codes filled in each open session; agent results mask them. */
   const filledValues = new Map<
@@ -1189,6 +1194,13 @@ const make = Effect.gen(function* () {
   });
   const cookieMirror = new ServerCookieMirror(contexts);
 
+  // A transferred popup can outlive its opener in the same isolated context.
+  const closeUnusedContext = async (tab: ServerTab) => {
+    const context = tab.page.context();
+    for (const other of tabs.values()) if (other.page.context() === context) return;
+    await context.close().catch(constVoid);
+  };
+
   // Playwright cannot reload a crashed page, so a fresh page takes over its tab.
   const reopenCrashedTab = async (tab: ServerTab) => {
     if (tab.desktop) return dropTab(tab, true);
@@ -1216,7 +1228,7 @@ const make = Effect.gen(function* () {
       );
       dropTab(tab, false, true);
       // A context that is still closing would take the new page down with it.
-      if (tab.isolatedContext) await tab.page.context().close().catch(constVoid);
+      if (tab.isolatedContext) await closeUnusedContext(tab);
       const { sessions } = await runPromise(manager.list({ threadId: tab.threadId }));
       const snapshot = sessions.find(
         (session) => session.tabId === tab.tabId && session.runtime === "server",
@@ -1725,7 +1737,7 @@ const make = Effect.gen(function* () {
         .close({ runBeforeUnload: tab.dialog === null && tab.crash === undefined })
         .catch(() => page.close())
         .catch(constVoid);
-      if (tab.isolatedContext) void closed.then(() => page.context().close()).catch(constVoid);
+      if (tab.isolatedContext) void closed.then(() => closeUnusedContext(tab)).catch(constVoid);
     }
     void tab.recording?.encoder.close().catch(constVoid);
     void NodeFSP.rm(downloadDir(tab), { recursive: true, force: true }).catch(constVoid);
@@ -1879,7 +1891,7 @@ const make = Effect.gen(function* () {
             .catch(constVoid);
         },
         watches: new Set(),
-        isolatedContext,
+        isolatedContext: adopted?.isolatedContext ?? isolatedContext,
         desktop: desktop === null ? null : { close: desktop.close },
         // Fork: agents' server pages never go to the desktop, so only a tab it could take misses it.
         desktopMissed:
@@ -2866,6 +2878,7 @@ const make = Effect.gen(function* () {
             page: popup,
             openerTabId: opener.tabId,
             desktopMissed: opener.desktopMissed,
+            isolatedContext: opener.isolatedContext,
           });
           filledValues.set(key, openerFilled);
         },
