@@ -10,11 +10,6 @@ declare module "vite-plus/test/browser" {
   interface BrowserCommands {
     /** Defined in vite.config.ts. Sends a real wheel scroll over the element. */
     wheelOver: (selector: string, deltaX: number, deltaY: number) => Promise<void>;
-    /** Defined in vite.config.ts. One swipe: several wheel events with no pause between them. */
-    wheelSeries: (
-      selector: string,
-      deltas: ReadonlyArray<readonly [number, number]>,
-    ) => Promise<void>;
   }
 }
 
@@ -349,33 +344,6 @@ it("runs the trailing action on a long swipe left, and only shows it on a short 
   await vi.waitFor(() => expect(row("wheel").scrollLeft).toBe(128));
   await decided("wheel");
 
-  // A swipe that went far enough and came back is decided where it stopped.
-  await commands.wheelSeries('[data-testid="back"]', [
-    [200, 0],
-    [200, 0],
-    [-250, 0],
-    [5, 0],
-  ]);
-  await decided("back");
-
-  // The row stops at its open point, so a swipe far past it and back by less still ends short.
-  await commands.wheelSeries('[data-testid="past"]', [
-    [400, 0],
-    [400, 0],
-    [-300, 0],
-  ]);
-  await decided("past");
-
-  // A vertical scroll that drifts sideways is not a swipe, however far the drift adds up.
-  await commands.wheelSeries('[data-testid="vertical"]', [
-    [100, 240],
-    [100, 240],
-    [100, 240],
-    [100, 240],
-  ]);
-  await decided("vertical");
-  expect(settle).toHaveBeenCalledTimes(1);
-
   // Wheel events sent from the page arrive with no delay between them, so nothing here can
   // race the quiet timer. They scroll nothing: the row is put where it should stand first.
   const wheel = (name: string, deltaX: number, deltaY = 0) =>
@@ -384,6 +352,31 @@ it("runs the trailing action on a long swipe left, and only shows it on a short 
     row(name).scrollLeft = 128;
     await vi.waitFor(() => expect(row(name).scrollLeft).toBe(128));
   };
+
+  // A swipe that went far enough and came back is decided where it stopped.
+  await openRow("back");
+  wheel("back", 200);
+  wheel("back", 200);
+  expect(row("back").hasAttribute("data-armed")).toBe(true);
+  wheel("back", -250);
+  wheel("back", 5);
+  expect(row("back").hasAttribute("data-armed")).toBe(false);
+  await decided("back");
+
+  // The row stops at its open point, so a swipe far past it and back by less still ends short.
+  await openRow("past");
+  wheel("past", 400);
+  wheel("past", 400);
+  expect(row("past").hasAttribute("data-armed")).toBe(true);
+  wheel("past", -300);
+  expect(row("past").hasAttribute("data-armed")).toBe(false);
+  await decided("past");
+
+  // A vertical scroll that drifts sideways is not a swipe, however far the drift adds up.
+  await openRow("vertical");
+  for (let i = 0; i < 4; i++) wheel("vertical", 100, 240);
+  await decided("vertical");
+  expect(settle).toHaveBeenCalledTimes(1);
 
   // A vertical scroll over a row at its stop, turning sideways late, is still a vertical scroll:
   // the events that began it count.
@@ -462,11 +455,7 @@ it("runs the trailing action on a long swipe left, and only shows it on a short 
   // A long sideways swipe arms the action while it lasts and runs it once when it stops.
   let longArmed = false;
   using _armedWatch = watchArmed(row("long"), () => (longArmed = true));
-  await commands.wheelSeries('[data-testid="long"]', [
-    [150, 0],
-    [150, 6],
-    [150, 0],
-  ]);
+  await commands.wheelOver('[data-testid="long"]', 450, 6);
   await vi.waitFor(() => expect(settle).toHaveBeenCalledTimes(2));
   expect(longArmed).toBe(true);
   expect(settle).toHaveBeenLastCalledWith("long");
