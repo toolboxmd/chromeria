@@ -88,7 +88,7 @@ const readonlyBrowserTool = <T extends Tool.Any>(tool: T): T =>
 
 const PreviewStatusTool = Tool.make("preview_status", {
   description:
-    "List thread tabs, profiles and local descendantTabs. Read any thread tab. Act on yours or unclaimed tabs unless a human controls them. Use preview_open to take over a descendant tab." +
+    "List this thread’s tabs, profiles and otherThreadTabs on this host. Only preview_open can transfer a tab. Human control wins." +
     COMPUTER_USE_HINT,
   parameters: McpRouting.parameters(PreviewAutomationTabTargetInput),
   success: PreviewAutomationStatus,
@@ -108,7 +108,7 @@ const isPreviewAutomationOpen = Schema.is(PreviewAutomationOpenInput);
 const PreviewOpenTool = browserTool(
   Tool.make("preview_open", {
     description:
-      "Show the current tab or tabId (open=false for background). To take over a child’s live tab, pass its tabId from preview_status descendantTabs and open=true without a URL. For dev servers use target instead of url. Parallel agents must each use reuseExistingTab=false then their own tabId." +
+      "Open or show a tab (open=false for background). To take over another local agent’s tab, pass its tabId from preview_status otherThreadTabs and open=true without a URL. For dev servers use target instead of url. Parallel agents must each use reuseExistingTab=false then their own tabId." +
       COMPUTER_USE_HINT,
     parameters: McpRouting.parameters(
       PreviewAutomationOpenInput.mapFields(

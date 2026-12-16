@@ -18,7 +18,18 @@ import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 const events = new NodeEvents.EventEmitter();
 export const settlementLayer = Layer.mock(Orchestrator.OrchestratorV2)({
   getThreadShell: (id) => {
-    const shell = liveThreadShell(id);
+    const shell = {
+      ...liveThreadShell(id),
+      ...(id === "browser-test-thread-linked"
+        ? { linkOrigin: { sessionId: "peer", label: "Remote" } }
+        : {}),
+      title:
+        id === "browser-test-thread"
+          ? "Checkout https://example.test/secret"
+          : id === "browser-test-thread-sibling"
+            ? "Sibling"
+            : "Other work",
+    };
     const rootThreadId = ThreadId.make("browser-test-thread-grandparent");
     const parent = ThreadId.make("browser-test-thread-parent");
     const parentThreadId =

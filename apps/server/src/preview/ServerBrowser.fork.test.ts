@@ -3616,18 +3616,16 @@ it.effect("a tab whose renderer crashes stays open instead of vanishing", () =>
   ).pipe(Effect.provide(layer)),
 );
 
-it.effect("only a delegated ancestor can take over a live agent tab after human release", () =>
+it.effect("only an explicit local open transfers an agent tab and human control wins", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { browser, broker, tabId } = yield* ready;
       const manager = yield* Manager.PreviewManager;
-      const grandparent = asAgent("grandparent");
+      const sibling = asAgent("sibling");
+      const unrelated = asAgent("unrelated");
+      const remote = { ...unrelated, environmentId: EnvironmentId.make("other-environment") };
       const discover = (caller: typeof scope) =>
         broker.invoke<PreviewAutomationStatus>({ scope: caller, operation: "status", input: {} });
-      expect((yield* discover(grandparent)).descendantTabs).toEqual([
-        { threadId: testThread.threadId, tabId },
-      ]);
-      expect((yield* discover(asAgent("sibling"))).descendantTabs).toBeUndefined();
       const take = (caller: typeof scope) =>
         broker.invoke<PreviewAutomationStatus>({
           scope: caller,
@@ -3635,24 +3633,43 @@ it.effect("only a delegated ancestor can take over a live agent tab after human 
           tabId,
           input: { open: false },
         });
-      expect(yield* take(asAgent("sibling")).pipe(Effect.flip)).toMatchObject({
+      const act = (caller: typeof scope) =>
+        broker
+          .invoke<void>({ scope: caller, tabId, operation: "click", input: { locator: "#go" } })
+          .pipe(Effect.flip);
+      for (const caller of [sibling, unrelated]) {
+        expect((yield* discover(caller)).otherThreadTabs).toEqual([
+          { threadId: testThread.threadId, threadTitle: "Checkout [URL]", tabId },
+        ]);
+        expect(yield* act(caller)).toMatchObject({ _tag: "PreviewAutomationTabNotFoundError" });
+      }
+      const linked = asAgent("linked");
+      expect((yield* discover(linked)).otherThreadTabs).toBeUndefined();
+      expect(yield* take(linked).pipe(Effect.flip)).toMatchObject({
         _tag: "PreviewAutomationTabNotFoundError",
+      });
+      expect(yield* take(remote).pipe(Effect.flip)).toMatchObject({
+        _tag: "PreviewAutomationNoAvailableHostError",
+      });
+      expect(yield* discover(remote).pipe(Effect.flip)).toMatchObject({
+        _tag: "PreviewAutomationNoAvailableHostError",
       });
       const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
       yield* viewer.input({ type: "takeControl" });
-      expect(yield* take(grandparent).pipe(Effect.flip)).toMatchObject({ reason: "humanControl" });
+      expect(yield* take(sibling).pipe(Effect.flip)).toMatchObject({ reason: "humanControl" });
       yield* viewer.input({ type: "releaseControl" });
-      expect((yield* take(grandparent)).tabId).toBe(tabId);
+      expect((yield* take(sibling)).tabId).toBe(tabId);
+      expect((yield* act(scope)).message).toContain("taken over by thread Sibling");
+      expect((yield* take(unrelated)).tabId).toBe(tabId);
+      expect((yield* act(sibling)).message).toContain("taken over by thread Other work");
+      expect((yield* act(scope)).message).toContain("taken over by thread Other work");
+      expect((yield* take(scope)).tabId).toBe(tabId);
       expect(contexts).toHaveLength(1);
-      expect((yield* manager.list({ threadId: testThread.threadId })).sessions).toEqual([]);
-      expect(
-        (yield* manager.list({ threadId: grandparent.thread.threadId })).sessions,
-      ).toMatchObject([{ tabId }]);
-      const refused = yield* broker
-        .invoke<void>({ scope, tabId, operation: "close", input: {} })
-        .pipe(Effect.flip);
-      expect(refused.message).toMatch(/taken over by your parent/i);
-      yield* broker.invoke({ scope: grandparent, tabId, operation: "close", input: {} });
+      expect((yield* manager.list({ threadId: unrelated.thread.threadId })).sessions).toEqual([]);
+      expect((yield* manager.list({ threadId: testThread.threadId })).sessions).toMatchObject([
+        { tabId },
+      ]);
+      yield* broker.invoke({ scope, tabId, operation: "close", input: {} });
     }),
   ).pipe(Effect.provide(layer)),
 );

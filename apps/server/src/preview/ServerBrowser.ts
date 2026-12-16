@@ -3347,7 +3347,7 @@ const make = Effect.gen(function* () {
             () => "",
           ).then((title) => title || null),
     ]);
-    if (threadId !== tab.threadId) throw parentTakeoverError();
+    if (threadId !== tab.threadId) throw takeoverError(tab.tabId);
     const visible = isVisible(tab);
     const status = {
       resource: resource(tab),
@@ -3903,38 +3903,28 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const parentTakeoverError = () =>
-    new BrowserControlInterrupted({
-      message: "This tab was taken over by your parent thread.",
-      reason: "parentTakeover",
+  const transfers = new Map<string, { former: Set<string>; threadTitle: string }>();
+  const takeoverError = (tabId: string) => {
+    const threadTitle = transfers.get(tabId)?.threadTitle ?? "another thread";
+    return new BrowserControlInterrupted({
+      message: `This tab was taken over by thread ${threadTitle}.`,
+      reason: { takenOverBy: threadTitle },
     });
-  const formerOwners = new Map<string, Set<string>>();
+  };
   const localOwner = (threadId: string) =>
     PreviewAutomationBroker.localTabOwnerKey(environmentId, threadId);
-  const isDescendant = Effect.fn("ServerBrowser.isDescendant")(function* (
-    child: ThreadId,
-    ancestor: ThreadId,
+  const localThreadTitle = Effect.fn("ServerBrowser.localThreadTitle")(function* (
+    threadId: ThreadId,
   ) {
-    const seen = new Set<ThreadId>();
-    let id = child;
-    while (!seen.has(id)) {
-      seen.add(id);
-      const shell = yield* orchestrator.getThreadShell(id).pipe(Effect.orElseSucceed(() => null));
-      if (
-        !shell ||
-        shell.deletedAt !== null ||
-        shell.linkOrigin ||
-        shell.lineage.relationshipToParent !== "subagent" ||
-        !shell.lineage.parentThreadId
-      )
-        return false;
-      id = shell.lineage.parentThreadId;
-      if (id === ancestor) return true;
-    }
-    return false;
+    const shell = yield* orchestrator
+      .getThreadShell(threadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (!shell || shell.deletedAt !== null || shell.linkOrigin) return;
+    const { title } = maskFilled({ title: shell.title }, filledIn(threadId));
+    return title.replace(/https?:\/\/\S+/gi, "[URL]") || threadId;
   });
-  const descendantTabs = async (request: PreviewAutomationRequest) => {
-    const result: Array<{ threadId: ThreadId; tabId: PreviewTabId }> = [];
+  const otherThreadTabs = async (request: PreviewAutomationRequest) => {
+    const result: Array<{ threadId: ThreadId; threadTitle: string; tabId: PreviewTabId }> = [];
     if (request.agentSessionId !== localOwner(request.threadId)) return result;
     const owners = new Set(
       [...tabs.values()]
@@ -3944,16 +3934,18 @@ const make = Effect.gen(function* () {
         )
         .map((tab) => tab.threadId),
     );
-    for (const owner of owners) {
-      if (!(await runPromise(isDescendant(owner, request.threadId)))) continue;
+    if (!owners.size || !(await runPromise(localThreadTitle(request.threadId)))) return result;
+    for (const threadId of owners) {
+      const threadTitle = await runPromise(localThreadTitle(threadId));
+      if (!threadTitle) continue;
       for (const tab of tabs.values())
-        if (tab.threadId === owner && tab.control.agentId === localOwner(owner))
-          result.push({ threadId: owner, tabId: PreviewTabId.make(tab.tabId) });
+        if (tab.threadId === threadId && tab.control.agentId === localOwner(threadId))
+          result.push({ threadId, threadTitle, tabId: PreviewTabId.make(tab.tabId) });
     }
     return result;
   };
 
-  const takeDescendant = async (
+  const takeOtherTab = async (
     request: PreviewAutomationRequest,
     authorize: () => Promise<void>,
     resourceAuthorization: () => Promise<void>,
@@ -3964,7 +3956,9 @@ const make = Effect.gen(function* () {
     const tab = [...tabs.values()].find((candidate) => candidate.tabId === tabId);
     if (!tab || tab.desktop || tab.control.agentId !== localOwner(tab.threadId)) return;
     const from = tab.threadId;
-    if (!(await runPromise(isDescendant(from, threadId)))) return;
+    if (from === threadId || !(await runPromise(localThreadTitle(from)))) return;
+    const threadTitle = await runPromise(localThreadTitle(threadId));
+    if (!threadTitle) return;
     if (tab.control.controller !== null)
       throw new BrowserControlInterrupted({
         message: "A human controls this tab.",
@@ -3996,9 +3990,10 @@ const make = Effect.gen(function* () {
               return false;
             for (const viewer of tab.viewers) viewer.push({ _tag: "gone" });
             tab.viewers.clear();
-            const previous = formerOwners.get(tabId) ?? new Set<string>();
-            previous.add(from);
-            formerOwners.set(tabId, previous);
+            const former = transfers.get(tabId)?.former ?? new Set<string>();
+            former.add(from);
+            former.delete(threadId);
+            transfers.set(tabId, { former, threadTitle });
             const filled = filledValues.get(oldKey);
             filledValues.delete(oldKey);
             if (filled) filledValues.set(key, { threadId, values: filled.values });
@@ -4410,12 +4405,13 @@ const make = Effect.gen(function* () {
       throw new DOMException("This browser request expired.", "TimeoutError");
     if (
       request.tabId &&
-      formerOwners.get(request.tabId)?.has(request.threadId) &&
+      request.agentSessionId === localOwner(request.threadId) &&
+      transfers.get(request.tabId)?.former.has(request.threadId) &&
       !READ_OPERATIONS.has(request.operation) &&
       request.operation !== "watchStop" &&
-      !(request.operation === "open" && !request.tabIdExplicit)
+      request.operation !== "open"
     ) {
-      throw parentTakeoverError();
+      throw takeoverError(request.tabId);
     }
     const input = request.input;
     switch (request.operation) {
@@ -4436,8 +4432,8 @@ const make = Effect.gen(function* () {
             : tabs.get(tabKey(request.threadId, request.tabId)),
           request.agentSessionId,
         );
-        const descendants = await descendantTabs(request);
-        return descendants.length ? { ...status, descendantTabs: descendants } : status;
+        const others = await otherThreadTabs(request);
+        return others.length ? { ...status, otherThreadTabs: others } : status;
       }
       case "open": {
         if (!request.agentSessionId)
@@ -4473,7 +4469,7 @@ const make = Effect.gen(function* () {
               ? latestThreadTab(request.threadId, request.agentSessionId)
               : undefined;
         if (reuse && request.tabIdExplicit && !found)
-          found = await takeDescendant(request, authorize, resourceAuthorization, deadlineMs);
+          found = await takeOtherTab(request, authorize, resourceAuthorization, deadlineMs);
         if (reuse && request.tabIdExplicit && !found) {
           const { sessions } = await runPromise(
             manager.list({ threadId: ThreadId.make(request.threadId) }),
@@ -4738,7 +4734,7 @@ const make = Effect.gen(function* () {
       throw new PreviewWatchError({ reason: "unknown" });
     const tab = await requireTab(request);
     const checkOwner = () => {
-      if (tab.threadId !== request.threadId) throw parentTakeoverError();
+      if (tab.threadId !== request.threadId) throw takeoverError(tab.tabId);
     };
     // Closing must unblock an action waiting on a dialog, without queueing behind it.
     if (request.operation === "close") {
@@ -5350,7 +5346,7 @@ const make = Effect.gen(function* () {
       // A closed session is a closed page; a detached desktop page is not.
       if (event.type === "closed" && !tab && pendingTabs.has(key)) closedPendingTabs.add(key);
       if (event.type === "closed") {
-        formerOwners.delete(event.tabId);
+        transfers.delete(event.tabId);
         tabAuthorizations.delete(key);
         filledValues.delete(key);
       }
