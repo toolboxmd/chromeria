@@ -25,8 +25,8 @@ export const WORKSPACE_TAB_LABELS = {
 };
 
 export const NAVIGATION_TAB_ICONS = {
-  threads: "text.bubble",
-  promachos: "bubble.left.and.bubble.right",
+  threads: "bubble.left.and.bubble.right",
+  promachos: "text.bubble",
   pullRequests: PullRequestGlyph.pullRequest,
   issues: "git.issue",
   workflows: "point.3.connected.trianglepath.dotted",
