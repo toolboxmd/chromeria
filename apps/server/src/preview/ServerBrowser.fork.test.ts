@@ -3654,9 +3654,17 @@ it.effect("only an explicit local open transfers an agent tab and human control 
       expect(yield* discover(remote).pipe(Effect.flip)).toMatchObject({
         _tag: "PreviewAutomationNoAvailableHostError",
       });
-      const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
-      yield* viewer.input({ type: "takeControl" });
+      const viewerScope = yield* Scope.make();
+      const original = yield* browser
+        .attachViewer(viewerInput(tabId, true))
+        .pipe(Effect.provideService(Scope.Scope, viewerScope));
+      yield* original.input({ type: "takeControl" });
       expect(yield* take(sibling).pipe(Effect.flip)).toMatchObject({ reason: "humanControl" });
+      yield* Scope.close(viewerScope, Exit.void);
+      expect(yield* take(sibling, true).pipe(Effect.flip)).toMatchObject({
+        reason: "humanControl",
+      });
+      const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
       yield* viewer.input({ type: "releaseControl" });
       expect((yield* take(sibling)).tabId).toBe(tabId);
       expect((yield* act(scope)).message).toContain("taken over by thread Sibling");

@@ -200,14 +200,8 @@ it.effect.each([
       { type: "viewport", width: 1280, height: 800 },
     ]);
     expect(inputs).toEqual(canOperate ? [...mutations, null] : []);
-    // Fork: attachments also carry the session's recheck, viewer identity and disconnect reason.
     expect(
-      attachments.map(
-        ({ authorize: _authorize, resourceViewerId: _viewerId, disconnectReason, ...input }) => ({
-          ...input,
-          disconnectReason: disconnectReason?.(),
-        }),
-      ),
+      attachments.map(({ authorize: _authorize, resourceViewerId: _viewerId, ...input }) => input),
     ).toEqual([
       {
         threadId: "thread",
@@ -216,7 +210,6 @@ it.effect.each([
         maxHeight: 800,
         quality: 70,
         canOperate,
-        disconnectReason: "transport",
       },
     ]);
   }),
