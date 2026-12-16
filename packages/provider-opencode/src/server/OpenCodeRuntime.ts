@@ -315,6 +315,29 @@ export const readOpenCodeCatalogModel = Effect.fnUntraced(function* (
   return entry;
 });
 
+export function inferDefaultVariant(
+  providerID: string,
+  variants: ReadonlySet<string>,
+): string | undefined {
+  if (variants.size === 1) {
+    return variants.values().next().value;
+  }
+  if (providerID === "anthropic" || providerID.startsWith("google")) {
+    return variants.has("high") ? "high" : undefined;
+  }
+  return variants.has("medium") ? "medium" : variants.has("high") ? "high" : undefined;
+}
+
+export function catalogVariant(
+  providerID: string,
+  variants: ReadonlySet<string> | undefined,
+  selected: string | undefined,
+) {
+  if (!variants) return selected;
+  if (selected === undefined) return inferDefaultVariant(providerID, variants);
+  return variants.has(selected) ? selected : undefined;
+}
+
 export const resolveOpenCodeVariant = Effect.fnUntraced(function* (
   client: OpencodeClient,
   model: ParsedOpenCodeModelSlug | undefined,
@@ -322,10 +345,10 @@ export const resolveOpenCodeVariant = Effect.fnUntraced(function* (
   abortSignal?: AbortSignal,
   cache?: OpenCodeVariantCache,
 ) {
-  if (!variant || !model) return variant;
+  if (!model) return variant;
   // Only a confirmed catalog mismatch can invalidate a persisted selection.
   const entry = yield* readOpenCodeCatalogModel(client, model, abortSignal, cache);
-  return entry !== undefined && !entry.variants.has(variant) ? undefined : variant;
+  return catalogVariant(model.providerID, entry?.variants, variant);
 });
 
 export interface OpenCodeSkill {

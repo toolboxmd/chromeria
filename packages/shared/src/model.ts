@@ -299,7 +299,7 @@ export function getProviderOptionCurrentValue(
     descriptor.type === "select" &&
     descriptor.id === "variant" &&
     selection &&
-    !hasExplicitOption
+    (!hasExplicitOption || descriptor.currentValue === DEFAULT_VARIANT_CHOICE_ID)
   ) {
     if (descriptor.options.some((option) => option.id === DEFAULT_VARIANT_CHOICE_ID))
       return DEFAULT_VARIANT_CHOICE_ID;

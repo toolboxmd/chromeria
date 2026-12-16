@@ -5087,7 +5087,7 @@ sources and reasons.
   "id": "opencode-variant-defaults",
   "purpose": "Show and send an inferred OpenCode reasoning level, including for saved Default choices.",
   "issues": ["https://github.com/toolboxmd/chromeria/issues/1378"],
-  "prs": ["https://github.com/toolboxmd/chromeria/compare/main...opencode-high-default"],
+  "prs": ["https://github.com/toolboxmd/chromeria/pull/1379"],
   "newFiles": [],
   "upstreamFiles": [
     "packages/client-runtime/src/handoff.test.ts",
@@ -5097,7 +5097,11 @@ sources and reasons.
     "packages/shared/src/model.test.ts",
     "packages/shared/src/model.ts"
   ],
-  "sharedFiles": [],
+  "sharedFiles": [
+    "packages/provider-opencode/src/server/OpenCodeRuntime.ts",
+    "packages/provider-opencode/src/server/adapter.test.ts",
+    "packages/provider-opencode/src/server/v2/adapter.ts"
+  ],
   "keywords": ["inferDefaultVariant", "omlx", "1378"]
 }
 ```

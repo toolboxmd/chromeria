@@ -74,6 +74,12 @@ describe("descriptor helpers", () => {
         options,
       );
       expect(getProviderOptionCurrentLabel(descriptors[0], selection)).toBe("High");
+      const descriptor = descriptors[0];
+      if (descriptor?.type === "select" && options.length) {
+        expect(
+          getProviderOptionCurrentLabel({ ...descriptor, currentValue: "t3:default" }, selection),
+        ).toBe("High");
+      }
       expect(buildExplicitProviderOptionSelectionsFromDescriptors(descriptors, options)).toEqual([
         { id: "variant", value: "high" },
       ]);

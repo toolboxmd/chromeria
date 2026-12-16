@@ -200,25 +200,12 @@ function reasoningVariantLabel(value: string): string {
   return value === "xhigh" ? "Extra High" : titleCaseSlug(value);
 }
 
-function inferDefaultVariant(
-  providerID: string,
-  variants: ReadonlyArray<string>,
-): string | undefined {
-  if (variants.length === 1) {
-    return variants[0];
-  }
-  if (providerID === "anthropic" || providerID.startsWith("google")) {
-    return variants.includes("high") ? "high" : undefined;
-  }
-  return variants.includes("medium") ? "medium" : variants.includes("high") ? "high" : undefined;
-}
-
 function openCodeVariantDescriptors(
   providerID: string,
   variants: ReadonlyArray<string>,
 ): Array<ProviderOptionDescriptor> {
   if (variants.length === 0) return [];
-  const inferred = inferDefaultVariant(providerID, variants);
+  const inferred = OpenCodeRuntime.inferDefaultVariant(providerID, new Set(variants));
   const options = variants.map((id) => ({
     id,
     label: reasoningVariantLabel(id),
