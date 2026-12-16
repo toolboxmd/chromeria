@@ -31,6 +31,8 @@ import {
   type UsageSummaryInput,
   type WorkflowRunsAboutInput,
   type WorkflowRunsSnapshot,
+  withoutProviderCredits,
+  SCHEDULED_TASK_RUNS_WS_METHODS,
   WS_METHODS,
 } from "@t3tools/contracts";
 import {
@@ -721,6 +723,13 @@ function withFetchedMachineCatalogs(
   return changed ? { ...projection, config: { ...projection.config, providers } } : projection;
 }
 
+/** A cache may neither store an account's credits nor bring back ones an older build stored. */
+function withoutCredits(config: ServerConfig): ServerConfig {
+  return config.providers.some((provider) => provider.credits !== undefined)
+    ? { ...config, providers: config.providers.map(withoutProviderCredits) }
+    : config;
+}
+
 // Configs are JSON-shaped. Missing and undefined object fields persist identically.
 // `ignoreCheckStamps` treats `checkedAt` fields as equal.
 function sameCacheValue(previous: unknown, next: unknown, ignoreCheckStamps = false): boolean {
@@ -786,11 +795,14 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
       ),
     );
     const state = yield* SubscriptionRef.make<Option.Option<ServerConfigProjection>>(
-      Option.map(cachedConfig, (cached) => ({
-        config: withoutEnvironmentThemes(cached),
-        latestEvent: cachedConfigSnapshotEvent(withoutEnvironmentThemes(cached)),
-        source: "cache" as const,
-      })),
+      Option.map(cachedConfig, (stored) => {
+        const cached = withoutCredits(stored);
+        return {
+          config: withoutEnvironmentThemes(cached),
+          latestEvent: cachedConfigSnapshotEvent(withoutEnvironmentThemes(cached)),
+          source: "cache" as const,
+        };
+      }),
     );
     const persistence = yield* Queue.sliding<ServerConfig>(1);
     const pendingPersistence = yield* Ref.make<Option.Option<ServerConfig>>(Option.none());
@@ -810,7 +822,7 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
         hostPressure: _pressure,
         serverTime: _serverTime,
         ...cacheable
-      } = config;
+      } = withoutCredits(config);
       if (lastPersisted !== undefined && sameCacheValue(lastPersisted, cacheable)) {
         return true;
       }
@@ -1932,6 +1944,10 @@ export function createServerEnvironmentAtoms<R, E>(
         ),
       ),
   });
+  const scheduledTasksLive = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:server:scheduled-tasks:live",
+    tag: WS_METHODS.scheduledTasksSubscribe,
+  });
   const liveWorkflowSnapshot = (environmentId: EnvironmentId) => {
     const live = workflowsLive({ environmentId, input: {} });
     return (get: Atom.AtomContext) => Option.getOrUndefined(AsyncResult.value(get(live)));
@@ -1978,16 +1994,22 @@ export function createServerEnvironmentAtoms<R, E>(
     execute: (input) => {
       const requestSparse =
         input.sparseResult ?? (options.sparseSettings === true ? true : undefined);
+      // Fork: this client stores partial Prism project overrides; the server drops
+      // empty Prism lists from project override writes that do not say so.
+      const request =
+        input.patch.projectSettingsOverrides === undefined
+          ? input
+          : { ...input, patch: { ...input.patch, prismRoleOverridesPartial: true } };
       return requestGuarded(
         WS_METHODS.serverUpdateSettings,
         requestSparse === true
           ? {
-              ...input,
+              ...request,
               sparseResult: true,
               settingsDefaultsDigest:
-                input.settingsDefaultsDigest ?? SERVER_SETTINGS_DEFAULTS_DIGEST,
+                request.settingsDefaultsDigest ?? SERVER_SETTINGS_DEFAULTS_DIGEST,
             }
-          : input,
+          : request,
       );
     },
   });
@@ -2020,8 +2042,18 @@ export function createServerEnvironmentAtoms<R, E>(
       ).pipe(Atom.withLabel("environment-data:server:workflows:about-everywhere")),
   );
 
+  // Fork: whether the config came from this session's server rather than the launch cache.
+  const configLiveAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make(
+      (get) =>
+        AsyncResult.getOrElse(get(configProjectionFamily(environmentId)), () => null)?.source ===
+        "live",
+    ).pipe(Atom.withLabel(`environment-data:server:config-live:${environmentId}`)),
+  );
+
   return {
     configValueAtom,
+    configLiveAtom,
     runStorageCleanup: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:run-storage-cleanup",
       tag: WS_METHODS.serverRunStorageCleanup,
@@ -2250,9 +2282,30 @@ export function createServerEnvironmentAtoms<R, E>(
         return Atom.make((get) => snapshot(get)?.definition?.revision);
       },
     }),
-    scheduledTasksLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
-      label: "environment-data:server:scheduled-tasks:live",
-      tag: WS_METHODS.scheduledTasksSubscribe,
+    /** Full scheduled-task list, with command output the live list leaves out. */
+    scheduledTasksList: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:scheduled-tasks:list",
+      tag: WS_METHODS.scheduledTasksList,
+    }),
+    /** Live scheduled-task list: snapshot on subscribe, fresh list after every server-side change. */
+    scheduledTasksLive,
+    // Fork: a task's kept runs (toolboxmd/chromeria#951), read again when its last run changes.
+    scheduledTaskRuns: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:scheduled-task:runs",
+      tag: SCHEDULED_TASK_RUNS_WS_METHODS.list,
+      // Never served from cache on a return to the page: a run may have ended meanwhile, and
+      // nothing on the client says so for a thread it has not been watching.
+      staleTimeMs: 0,
+      idleTtlMs: 0,
+      refreshTrigger: ({ environmentId, input }) => {
+        const live = scheduledTasksLive({ environmentId, input: {} });
+        return Atom.make((get) => {
+          const task = Option.getOrUndefined(AsyncResult.value(get(live)))?.tasks.find(
+            (entry) => entry.id === input.id,
+          );
+          return `${task?.lastRunAt}:${task?.lastRunStatus}:${task?.runCount}`;
+        });
+      },
     }),
     homeWidgetsLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:home-widgets:live",
