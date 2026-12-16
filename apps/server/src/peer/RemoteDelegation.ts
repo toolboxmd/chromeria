@@ -1,5 +1,6 @@
 import { threadRequestNamespace } from "../mcp/requestIdentity.ts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { routineSpan } from "@t3tools/shared/observability";
 import {
   toolAllowlistsEqual,
   toolPolicyModeRejection,
@@ -90,6 +91,13 @@ const FOLLOW_MAX_BACKOFF = Duration.minutes(5);
 const FOLLOW_MAX_DEFECTS = 3;
 /** How long a cancel waits for the destination's answer; the attempt continues without it. */
 const INLINE_STOP_WAIT = Duration.seconds(5);
+/** How long a quiet settled remote task stays in the active shared watch before parking cold. */
+const DEFAULT_QUIET_WATCH_MAX_IDLE_MS = 60 * 60 * 1_000;
+/** Tests override this to verify cold-task retirement without waiting an hour. */
+const QuietWatchMaxIdleMs = Context.Reference<number>(
+  "t3/peer/RemoteDelegation/QuietWatchMaxIdleMs",
+  { defaultValue: () => DEFAULT_QUIET_WATCH_MAX_IDLE_MS },
+);
 /** How a follower retries; tests step it by hand. */
 export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>(
   "t3/peer/RemoteDelegation/FollowRetrySchedule",
@@ -198,6 +206,13 @@ export class RemoteDelegation extends Context.Service<
     ) => Effect.Effect<Pick<OrchestratorMcpThreadRun, "status" | "statusDetail"> | null>;
     /** Restores lifecycle observation and outstanding Stop obligations after a restart. */
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+    /** Wakes a cold quiet task when touched (e.g., `task_status` or `view`). */
+    readonly wakeTask?: (parentThreadId: ThreadId, taskId: NodeId) => Effect.Effect<void>;
+    /** Wakes any cold or quiet task watching this remote child thread (e.g., `t3_thread_send`). */
+    readonly wakeRemoteChild?: (
+      environmentId: EnvironmentId,
+      childThreadId: ThreadId,
+    ) => Effect.Effect<void>;
   }
 >()("t3/peer/RemoteDelegation") {}
 
@@ -218,6 +233,7 @@ const isFinal = (error: OrchestratorMcpFailure) =>
 
 const make = Effect.gen(function* () {
   const followRetry = yield* FollowRetrySchedule;
+  const quietWatchMaxIdleMs = yield* QuietWatchMaxIdleMs;
   const configs = yield* Effect.serviceOption(ThreadMcpConfig.ThreadMcpConfig);
   const forwarding = yield* PeerForwarding.PeerForwarding;
   const peers = yield* PeerMcpClient.PeerMcpClient;
@@ -1334,6 +1350,7 @@ const make = Effect.gen(function* () {
   const follow = (parentThreadId: ThreadId, taskId: NodeId, woken = false): Effect.Effect<void> =>
     Effect.suspend(() => {
       quiet.delete(taskId);
+      removeCold(taskId);
       if (activeFollowers.has(taskId)) return Effect.void;
       activeFollowers.add(taskId);
       let defects = 0;
@@ -1425,8 +1442,56 @@ const make = Effect.gen(function* () {
     readonly pair: PeerReturnPair;
     readonly after: number;
     readonly afterSnapshot: number;
+    readonly lastActiveAtMs: number;
+  };
+  type ColdTask = {
+    readonly parentThreadId: ThreadId;
+    readonly taskId: NodeId;
+    readonly environmentId: EnvironmentId;
+    readonly childThreadId: ThreadId;
   };
   const quiet = new Map<NodeId, Quiet>();
+  const coldByTaskId = new Map<NodeId, ColdTask>();
+  const coldByChild = new Map<string, Set<NodeId>>();
+  const touchedAt = new Map<NodeId, number>();
+  const childKey = (environmentId: EnvironmentId, childThreadId: ThreadId) =>
+    `${environmentId}\n${childThreadId}`;
+  const parkCold = (job: Quiet) => {
+    const taskId = job.pair.taskId;
+    quiet.delete(taskId);
+    const key = childKey(job.environmentId, job.pair.childThreadId);
+    coldByTaskId.set(taskId, {
+      parentThreadId: job.parentThreadId,
+      taskId,
+      environmentId: job.environmentId,
+      childThreadId: job.pair.childThreadId,
+    });
+    let ids = coldByChild.get(key);
+    if (ids === undefined) {
+      ids = new Set();
+      coldByChild.set(key, ids);
+    }
+    ids.add(taskId);
+  };
+  const removeCold = (taskId: NodeId) => {
+    const entry = coldByTaskId.get(taskId);
+    if (entry === undefined) return;
+    coldByTaskId.delete(taskId);
+    const key = childKey(entry.environmentId, entry.childThreadId);
+    const ids = coldByChild.get(key);
+    if (ids !== undefined) {
+      ids.delete(taskId);
+      if (ids.size === 0) coldByChild.delete(key);
+    }
+  };
+  const lastActivityMsOf = (task: OrchestrationV2Subagent) =>
+    Math.max(
+      DateTime.toEpochMillis(task.updatedAt),
+      task.completedAt === null ? 0 : DateTime.toEpochMillis(task.completedAt),
+      touchedAt.get(task.id) ?? 0,
+    );
+  const isColdQuiet = (lastActiveAtMs: number, nowMs: number) =>
+    quietWatchMaxIdleMs > 0 && nowMs - lastActiveAtMs >= quietWatchMaxIdleMs;
   // Link generations whose destination cannot watch quiet jobs keep one follower per job.
   const unwatched = new Set<string>();
   // Each watched link generation's signal that a job joined it.
@@ -1457,25 +1522,32 @@ const make = Effect.gen(function* () {
       pair: pairFor(parentThreadId, task),
       after: remote.cursor ?? 0,
       afterSnapshot: remote.snapshot.sequence,
+      lastActiveAtMs: lastActivityMsOf(task),
     };
     return unwatched.has(watchKey(job)) ? undefined : job;
   };
   /** Joins `job` to its link's shared watch at once, starting the watch if none runs. */
-  const retire = (job: Quiet): Effect.Effect<void> => {
+  const retire = Effect.fnUntraced(function* (job: Quiet) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    if (isColdQuiet(job.lastActiveAtMs, nowMs)) {
+      parkCold(job);
+      return;
+    }
+    removeCold(job.pair.taskId);
     quiet.set(job.pair.taskId, job);
     const key = watchKey(job);
     const signal = joined.get(key);
-    if (signal !== undefined) return Deferred.succeed(signal, undefined).pipe(Effect.asVoid);
+    if (signal !== undefined) {
+      yield* Deferred.succeed(signal, undefined);
+      return;
+    }
     joined.set(key, Deferred.makeUnsafe<void>());
-    return watchQuiet(key, job.environmentId, job.generation).pipe(
-      Effect.forkIn(followers),
-      Effect.asVoid,
-    );
-  };
+    yield* watchQuiet(key, job.environmentId, job.generation).pipe(Effect.forkIn(followers));
+  });
   /**
    * One wait on the destination for all of a link's quiet jobs. A job active there again, or no
-   * longer quiet here, goes back to its own follower; so do all of them when the destination
-   * cannot answer (an older peer), and they then keep one follower each.
+   * longer quiet here, goes back to its own follower; cold idle jobs park out of the poll loop
+   * until touched; all jobs return to followers if the destination cannot answer (an older peer).
    */
   const watchQuiet = (
     key: string,
@@ -1495,6 +1567,7 @@ const make = Effect.gen(function* () {
       );
     let signal = joined.get(key)!;
     const round = Effect.gen(function* () {
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
       for (const jobs of Object.values(Arr.groupBy(members(), (job) => job.parentThreadId))) {
         const records = yield* threads
           .getThreadRecords(jobs[0].parentThreadId, ["subagents"])
@@ -1511,6 +1584,7 @@ const make = Effect.gen(function* () {
               ? undefined
               : quietEntry(job.parentThreadId, task);
           if (current === undefined) yield* handBack([job.pair.taskId], false);
+          else if (isColdQuiet(current.lastActiveAtMs, nowMs)) parkCold(current);
           else quiet.set(job.pair.taskId, current);
         }
       }
@@ -1518,15 +1592,38 @@ const make = Effect.gen(function* () {
       joined.set(key, signal);
       const watched = members();
       if (watched.length === 0) return false;
-      const answer = yield* Effect.raceAllFirst(
-        Arr.chunksOf(watched, 256).map((chunk) =>
-          peers.settledTasks!(
-            environmentId,
-            generation,
-            chunk.map(({ pair, after, afterSnapshot }) => ({ pair, after, afterSnapshot })),
-          ),
-        ),
-      ).pipe(
+      const chunks = Arr.chunksOf(watched, 256);
+      const pollChunks =
+        chunks.length === 1
+          ? peers.settledTasks!(
+              environmentId,
+              generation,
+              chunks[0]!.map(({ pair, after, afterSnapshot }) => ({ pair, after, afterSnapshot })),
+            )
+          : Effect.gen(function* () {
+              // When >256 quiet jobs share a link, short-circuit only on a chunk that finds active work
+              // so an empty shorter chunk cannot cancel the longer chunk mid-wait.
+              const activeFound = yield* Deferred.make<{
+                readonly active: ReadonlyArray<NodeId>;
+              }>();
+              const runChunk = (chunk: ReadonlyArray<Quiet>) =>
+                peers.settledTasks!(
+                  environmentId,
+                  generation,
+                  chunk.map(({ pair, after, afterSnapshot }) => ({ pair, after, afterSnapshot })),
+                ).pipe(
+                  Effect.tap((res) =>
+                    res.active.length > 0 ? Deferred.succeed(activeFound, res) : Effect.void,
+                  ),
+                );
+              const all = Effect.forEach(chunks, runChunk, { concurrency: "unbounded" }).pipe(
+                Effect.map((results) => ({
+                  active: results.flatMap((res) => res.active),
+                })),
+              );
+              return yield* Effect.raceFirst(all, Deferred.await(activeFound));
+            });
+      const answer = yield* pollChunks.pipe(
         Effect.retry({
           schedule: followRetry,
           while: (error) => error.code === "orchestration_error",
@@ -2034,6 +2131,7 @@ const make = Effect.gen(function* () {
           code: "task_not_found",
           message: "This delegated job has no verified remote address.",
         });
+      if (coldByTaskId.has(taskId)) yield* wakeTask(parentThreadId, taskId);
       const result = yield* lifecycle(
         task.remoteChild.environmentId,
         task.remoteChild.launch.linkIdentity,
@@ -2374,6 +2472,47 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
+  const wakeTask: NonNullable<RemoteDelegation["Service"]["wakeTask"]> = Effect.fn(
+    "RemoteDelegation.wakeTask",
+    { attributes: routineSpan },
+  )(function* (parentThreadId, taskId) {
+    if (!coldByTaskId.has(taskId)) return;
+    touchedAt.set(taskId, DateTime.toEpochMillis(yield* DateTime.now));
+    removeCold(taskId);
+    yield* follow(parentThreadId, taskId, false).pipe(Effect.forkIn(followers));
+  });
+
+  const wakeRemoteChild: NonNullable<RemoteDelegation["Service"]["wakeRemoteChild"]> = Effect.fn(
+    "RemoteDelegation.wakeRemoteChild",
+    { attributes: routineSpan },
+  )(function* (environmentId, childThreadId) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const targets: Array<{ readonly parentThreadId: ThreadId; readonly taskId: NodeId }> = [];
+    const coldIds = coldByChild.get(childKey(environmentId, childThreadId));
+    if (coldIds !== undefined) {
+      for (const taskId of Array.from(coldIds)) {
+        const entry = coldByTaskId.get(taskId);
+        if (entry !== undefined) {
+          touchedAt.set(taskId, nowMs);
+          removeCold(taskId);
+          targets.push({ parentThreadId: entry.parentThreadId, taskId });
+        }
+      }
+    }
+    for (const job of quiet.values()) {
+      if (job.environmentId === environmentId && job.pair.childThreadId === childThreadId) {
+        touchedAt.set(job.pair.taskId, nowMs);
+        targets.push({ parentThreadId: job.parentThreadId, taskId: job.pair.taskId });
+      }
+    }
+    yield* Effect.forEach(
+      targets,
+      ({ parentThreadId, taskId }) =>
+        follow(parentThreadId, taskId, true).pipe(Effect.forkIn(followers)),
+      { discard: true },
+    );
+  });
+
   return RemoteDelegation.of({
     delegate,
     delegateGroup,
@@ -2384,6 +2523,8 @@ const make = Effect.gen(function* () {
     start,
     view,
     requestStop,
+    wakeTask,
+    wakeRemoteChild,
   });
 });
 

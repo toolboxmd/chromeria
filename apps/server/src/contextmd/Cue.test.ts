@@ -119,20 +119,31 @@ describe("Cue client", () => {
     assert.strictEqual((await c.score(REQ, WAIT)).status, "ok");
   });
 
-  it("collects what a pre-tool moment started, once, and calls a missing start lost", async () => {
-    let answer!: (r: Awaited<ReturnType<Transport>>) => void;
-    const pending = new Promise<Awaited<ReturnType<Transport>>>((resolve) => (answer = resolve));
-    const { transport } = scripted([pending]);
+  it("collects what a pre-tool moment started, aborts on timeout, and calls a missing start lost", async () => {
+    let aborted = false;
+    const pending = new Promise<Awaited<ReturnType<Transport>>>(() => {});
+    const transport: Transport = (_m, _p, _b, _t, signal) => {
+      signal?.addEventListener("abort", () => {
+        aborted = true;
+      });
+      return pending;
+    };
     const c = new CueClient(transport);
     assert.strictEqual(c.start("call-1", REQ).status, "started");
-    // Still running when the tool result arrives: timeout for this collect, the request stays.
+    // Timed-out collect aborts the HTTP request and drops the pending slot so GPU work stops.
     assert.strictEqual((await c.collect("call-1", 20)).status, "timeout");
-    answer({ kind: "reply", status: 200, body: OK });
-    const r = await c.collect("call-1", 20);
-    assert.strictEqual(r.status, "ok");
-    assert.isAtMost(r.waitMs!, 20);
+    assert.isTrue(aborted);
     assert.strictEqual((await c.collect("call-1", 20)).status, "lost");
     assert.strictEqual((await c.collect("never-started", 20)).status, "lost");
+
+    // Fast reply is collected once, then lost.
+    const { transport: fast } = scripted([{ kind: "reply", status: 200, body: OK }]);
+    const c2 = new CueClient(fast);
+    assert.strictEqual(c2.start("call-2", REQ).status, "started");
+    const r = await c2.collect("call-2", 20);
+    assert.strictEqual(r.status, "ok");
+    assert.isAtMost(r.waitMs!, 20);
+    assert.strictEqual((await c2.collect("call-2", 20)).status, "lost");
   });
 
   it("never rejects or throws when the transport does, so the server keeps running", async () => {

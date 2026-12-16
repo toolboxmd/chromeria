@@ -1280,3 +1280,71 @@ it.effect("concurrent outside OAuth refreshes return the same live successor", (
     ),
   ),
 );
+
+it.effect(
+  "prunes sessions revoked or expired over 24h ago while preserving live and recent ones",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* SessionStore.SessionStore;
+      const oldRevoked = yield* store.issue({
+        subject: "mcp-client",
+        method: "bearer-access-token",
+        ttl: Duration.days(7),
+      });
+      yield* store.issueMcpOAuthTokens(oldRevoked.token, "client-old", "https://box/mcp");
+      yield* store.revoke(oldRevoked.sessionId);
+
+      yield* store.issue({
+        subject: "old-expired",
+        method: "bearer-access-token",
+        ttl: Duration.minutes(5),
+      });
+      const connectedExpired = yield* store.issue({
+        subject: "connected-expired",
+        method: "bearer-access-token",
+        ttl: Duration.minutes(5),
+      });
+      yield* store.markConnected(connectedExpired.sessionId);
+
+      const active = yield* store.issue({
+        subject: "active",
+        method: "bearer-access-token",
+        ttl: Duration.days(30),
+      });
+
+      // Inside the 24h grace window: nothing pruned.
+      yield* TestClock.adjust(Duration.hours(12));
+      expect(yield* store.pruneExpired!()).toBe(0);
+
+      // Past 24h grace window: oldRevoked and oldExpired are pruned; connected and active stay.
+      yield* TestClock.adjust(Duration.hours(13));
+      const recentRevoked = yield* store.issue({
+        subject: "recent-revoked",
+        method: "bearer-access-token",
+        ttl: Duration.days(7),
+      });
+      yield* store.revoke(recentRevoked.sessionId);
+
+      expect(yield* store.pruneExpired!()).toBe(2);
+      expect(yield* store.pruneExpired!()).toBe(0);
+      // Active session still verifies; connected expired still listed; recentRevoked stays as revoked.
+      expect((yield* store.verify(active.token)).sessionId).toBe(active.sessionId);
+      expect((yield* store.listActive()).map((s) => s.sessionId)).toEqual(
+        expect.arrayContaining([active.sessionId, connectedExpired.sessionId]),
+      );
+      const recentVerify = yield* Effect.result(store.verify(recentRevoked.token));
+      expect(recentVerify._tag).toBe("Failure");
+      if (recentVerify._tag === "Failure") {
+        expect(recentVerify.failure._tag).toBe("SessionTokenRevokedError");
+      }
+      const oldVerify = yield* Effect.result(store.verify(oldRevoked.token));
+      expect(oldVerify._tag).toBe("Failure");
+      if (oldVerify._tag === "Failure") {
+        expect(oldVerify.failure._tag).toBe("UnknownSessionTokenError");
+      }
+    }).pipe(
+      Effect.provide(
+        layerSessionStore().pipe(Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+      ),
+    ),
+);

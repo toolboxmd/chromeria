@@ -21,20 +21,12 @@ import {
   ForkV1BackfillStepError,
   type ForkV1Backfill,
 } from "./forkV1Backfills.ts";
+import { dropUnusedV1Projections, UNUSED_V1_PROJECTION_TABLES } from "./forkV1Migrations.ts";
 import { forkV1SnapshotLayer, vacuumForkV1Snapshot } from "./forkV1Snapshot.testFixtures.ts";
 
 const encodePrivateRow = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
-const retainedTables = [
-  "projection_thread_activities",
-  "projection_turns",
-  "projection_thread_proposed_plans",
-  "projection_pending_approvals",
-  "projection_state",
-  "checkpoint_diff_blobs",
-  "projection_thread_messages",
-  "projection_thread_pull_requests",
-] as const;
+const retainedTables = ["projection_thread_messages", "projection_thread_pull_requests"] as const;
 
 /** Digest private copied data without exposing transcript or payload contents. */
 function retainedSnapshot(snapshotPath: string) {
@@ -219,4 +211,27 @@ it.effect.skipIf(!realSource)("imports a read-only VACUUM INTO snapshot of real 
     assert.deepEqual(retainedSnapshot(snapshotPath), before63);
     assert.deepEqual(messagesAndLinks(), sourceMessagesAndLinks);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("drops unused V1 projection tables on already-migrated databases", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* runMigrations({ toMigrationInclusive: 62 });
+    yield* sql`INSERT INTO effect_sql_migrations (migration_id, name) VALUES (63, 'DropUnusedV1Projections')`;
+    yield* runMigrations();
+    // Simulate a pre-drop Chromeria database where migration 63 was a no-op.
+    yield* dropUnusedV1Projections;
+    const rows = yield* sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_master WHERE type = 'table'
+    `;
+    const tables = new Set(rows.map((row) => row.name));
+    for (const dropped of UNUSED_V1_PROJECTION_TABLES) {
+      assert.isFalse(tables.has(dropped), dropped);
+    }
+    assert.isTrue(tables.has("orchestration_command_receipts"));
+    assert.isTrue(tables.has("projection_threads"));
+    assert.isTrue(tables.has("projection_thread_messages"));
+    // Second call is an idempotent no-op.
+    yield* dropUnusedV1Projections;
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

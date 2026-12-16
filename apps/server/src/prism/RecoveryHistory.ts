@@ -82,6 +82,16 @@ export const initializeRecoveryHistory = Effect.gen(function* () {
   )`;
   yield* sql`CREATE INDEX IF NOT EXISTS fork_prism_recovery_outcomes_pending
     ON fork_prism_recovery_outcomes(status, thread_id)`;
+  yield* sql`CREATE INDEX IF NOT EXISTS fork_prism_recovery_outcomes_pending_partial
+    ON fork_prism_recovery_outcomes(thread_id, source_run_id)
+    WHERE status = 'pending'`;
+  yield* sql`CREATE INDEX IF NOT EXISTS fork_prism_runs_failed
+    ON orchestration_v2_projection_runs(thread_id, run_id)
+    WHERE status = 'failed'`;
+  yield* sql`CREATE INDEX IF NOT EXISTS fork_prism_runs_continuation_interrupted
+    ON orchestration_v2_projection_runs(thread_id, run_id)
+    WHERE status IN ('interrupted','cancelled','rolled_back')
+      AND json_extract(payload_json,'$.forkPrismContinuationSourceRunId') IS NOT NULL`;
   // Upstream resends a usage-limit resume cancelled before it started as a new run. The name stays,
   // so an older build's CREATE ... IF NOT EXISTS skips this partial index after a rollback.
   yield* sql.withTransaction(

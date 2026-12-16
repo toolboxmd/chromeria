@@ -215,6 +215,8 @@ const setup = (callerShell = shell) =>
       });
     return {
       service: Context.get(services, BrowserLoginImportService),
+      bestiaAuthority: Context.get(services, PeerAuthority.PeerAuthority),
+      bestiaSql: Context.get(services, SqlClient.SqlClient),
       localService: BrowserLoginImport.layer.pipe(
         Layer.provide(bestiaBrowser),
         Layer.provide(threads),
@@ -412,6 +414,40 @@ it.live(
           .exportLogin(scope, { hosts: ["admin.shop.test"], profileId: "work" })
           .pipe(Effect.flip);
         expect(direct.message).toBe("Exporting browser logins needs an accepted peer action.");
+      }),
+    ),
+);
+
+it.live(
+  "resolves a linked sharing environment even when this environment also grants browserExport",
+  () =>
+    provided(
+      Effect.gen(function* () {
+        const env = yield* setup();
+        // Enroll bestia on rocky and turn on browserExport on rocky.
+        yield* env.service.importLogin(scope, request).pipe(Effect.flip);
+        yield* env.setGrant({ browserExport: true });
+        // Also enable a browserExport grant on bestia itself (e.g., bidirectional link).
+        yield* env.bestiaSql`
+          INSERT INTO auth_sessions (
+            session_id, subject, scopes, method, issued_at, expires_at
+          ) VALUES (
+            'peer-other', 'peer', '["orchestration:read"]', 'bearer-access-token',
+            '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z'
+          )
+        `;
+        yield* env.bestiaSql`
+          INSERT INTO peer_authority_sessions (session_id, environment_id, generation, grant_json)
+          VALUES ('peer-other', 'other-env', '1', '{"version":1,"browserExport":true}')
+        `;
+        // Without sourceEnvironmentId, bestia still imports from rocky instead of failing source_is_here.
+        const imported = yield* env.service.importLogin(scope, request);
+        expect(imported).toEqual({
+          profileId: "work",
+          imported: 1,
+          skipped: { deviceBound: 0, partitioned: 0, sharedDomain: 0 },
+        });
+        expect(yield* Ref.get(env.exportReads)).toBe(1);
       }),
     ),
 );

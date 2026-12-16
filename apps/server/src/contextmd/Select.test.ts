@@ -725,24 +725,47 @@ describe("reads", () => {
         `cat ${f} &`,
         `cat ${f} missing.md`,
         `cat "${f}"-n`,
-        `cat '${f}'`,
         `cat ${d}/a[.]md`, // the glob matches a.md, not this file
         `cat ${d}/x/../a.md`,
       ]) {
         assert.deepStrictEqual(yield* kind("Bash", { command }), ["shell_partial"], command);
       }
-      for (const command of [`echo ${f} && cat missing.md`, `ls ${f}`, `cd - && cat a.md`]) {
+      for (const command of [
+        `cat "$HOME/a.md"`,
+        `echo ${f} && cat missing.md`,
+        `ls ${f}`,
+        `cd - && cat a.md`,
+      ]) {
         assert.deepStrictEqual(yield* kind("Bash", { command }), [], command);
       }
+      const b = NodePath.join(d, "b.md");
+      const spaced = NodePath.join(d, "with space.md");
+      NodeFS.writeFileSync(b, "y\n");
+      NodeFS.writeFileSync(spaced, "z\n");
       for (const command of [
         `/bin/cat ${f} 2>/dev/null`,
         `${NodePath.relative(d, "/bin/cat")} ${f}`,
         `cat -n ${f}`,
         `cd ${d} && cat a.md`,
+        `cat '${f}'`,
+        `cat "${f}"`,
+        `cat '${spaced}'`,
+        `cat "${spaced}"`,
         `nl -ba ${f}`,
         `bat --plain ${f}`,
       ]) {
         assert.deepStrictEqual(yield* kind("Bash", { command }), ["shell_full"], command);
+      }
+      for (const command of [
+        `cat ${f} && cat ${b}`,
+        `cat '${f}'; cat "${b}"`,
+        `cd ${d} && cat a.md && cat b.md`,
+      ]) {
+        assert.deepStrictEqual(
+          yield* kind("Bash", { command }),
+          ["shell_full", "shell_full"],
+          command,
+        );
       }
       // A full read inside a longer command is not a plain read: logged, never lifting.
       assert.deepStrictEqual(yield* kind("Bash", { command: `grep -n x ${f}; cat ${f}` }), [
@@ -1043,6 +1066,29 @@ describe("select, per harness (shapes captured inside Chromeria, 2026-10-12)", (
         fail.candidates.map((c) => c.entry),
         ["err"],
       );
+      // When Codex supplies a structured numeric exit_code, honor it directly.
+      const exitOk = yield* sel("codex", {
+        hook_event_name: "PostToolUse",
+        session_id: "S",
+        cwd: ws,
+        tool_name: "Bash",
+        tool_input: { command: `cat ${target}` },
+        tool_response: { exit_code: 0, output: "# Rules\n" },
+        tool_use_id: "exec-ok",
+      });
+      assert.strictEqual(exitOk.moment.failed, false);
+      assert.strictEqual(exitOk.moment.kind, "tool_result");
+      const exitFail = yield* sel("codex", {
+        hook_event_name: "PostToolUse",
+        session_id: "S",
+        cwd: ws,
+        tool_name: "Bash",
+        tool_input: { command: `cat ${target}` },
+        tool_response: { metadata: { exit_code: 1 }, output: "Permission denied (publickey)." },
+        tool_use_id: "exec-fail",
+      });
+      assert.strictEqual(exitFail.moment.failed, true);
+      assert.strictEqual(exitFail.moment.kind, "tool_failure");
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 

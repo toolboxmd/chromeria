@@ -176,6 +176,13 @@ interface Options {
    * closes. The browser, its cookies and its reserved page stay up.
    */
   readonly idleProfileTrimMs?: number;
+  /**
+   * Closes an idle persistent profile context after this many ms with no
+   * non-reserved tabs and `isProfileIdle` returning true. Cookies and profile
+   * state remain on disk and reload on the next `contextFor`.
+   */
+  readonly idleProfileCloseMs?: number;
+  readonly isProfileIdle?: (profileId: string, context: BrowserContext) => boolean;
   readonly onContextClose?: (context: BrowserContext) => void;
   readonly browserType?: Pick<BrowserType, "launch" | "launchPersistentContext">;
   readonly fs?: Pick<typeof NodeFSP, "mkdir" | "rm">;
@@ -440,6 +447,7 @@ export class ServerBrowserContexts {
   readonly identity: ChromeIdentity;
   private readonly contexts = new Map<string, Promise<BrowserContext>>();
   private readonly clearing = new Map<string, Promise<void>>();
+  private readonly retiring = new Map<string, Promise<void>>();
   /**
    * One page per persistent context that no tab or tool ever uses: a headed
    * persistent context ends with its last page (pingdotgg/t3code#20867), and
@@ -447,11 +455,16 @@ export class ServerBrowserContexts {
    */
   private readonly reserved = new WeakMap<BrowserContext, Promise<Page>>();
   private readonly endingContexts = new WeakSet<BrowserContext>();
+  private readonly profileMeta = new WeakMap<
+    BrowserContext,
+    { readonly key: string; readonly profileId: string }
+  >();
   private browser: Promise<Browser> | undefined;
   private closing: Promise<void> | undefined;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   /** At most one unref'd timer per persistent context. */
   private readonly profileTrimTimers = new Map<BrowserContext, ReturnType<typeof setTimeout>>();
+  private readonly profileCloseTimers = new Map<BrowserContext, ReturnType<typeof setTimeout>>();
   private pendingSharedContexts = 0;
 
   constructor(options: Options) {
@@ -586,15 +599,25 @@ export class ServerBrowserContexts {
     if (this.closing) return Promise.reject(new Error("The preview browser is closed."));
     const key = JSON.stringify([profileId, isolationKey ?? null]);
     const cached = this.contexts.get(key);
-    if (cached) return cached;
+    if (cached) {
+      if (isolationKey === undefined && profileId !== INCOGNITO_BROWSER_PROFILE_ID) {
+        void cached.then((ctx) => this.scheduleProfileClose(ctx), constVoid);
+      }
+      return cached;
+    }
     const clearing = this.clearing.get(key);
+    const retiring = this.retiring.get(key);
+    const waitPrior =
+      clearing !== undefined && retiring !== undefined
+        ? Promise.allSettled([clearing, retiring])
+        : (clearing ?? retiring ?? Promise.resolve());
     // A failed clear puts the live context back. Return that instead of launching another.
     const owned: { promise?: Promise<BrowserContext> } = {};
     const adoptLive = (): Promise<BrowserContext> | undefined => {
       const live = this.contexts.get(key);
       return live && live !== owned.promise ? live : undefined;
     };
-    const pending = (clearing ?? Promise.resolve())
+    const pending = waitPrior
       .then(adoptLive, adoptLive)
       .then((restored) => {
         if (restored) return { context: restored, adopted: true };
@@ -610,6 +633,8 @@ export class ServerBrowserContexts {
         if (!adopted) {
           context.on("close", () => {
             this.endingContexts.add(context);
+            this.clearProfileTrim(context);
+            this.clearProfileClose(context);
             if (this.contexts.get(key) === owned.promise) this.contexts.delete(key);
             this.options.onContextClose?.(context);
           });
@@ -663,7 +688,9 @@ export class ServerBrowserContexts {
       }
       if (closed) throw new Error("The preview browser closed while it started.");
       prepareChildTargets(context, this.identity);
+      this.profileMeta.set(context, { key: JSON.stringify([profileId, null]), profileId });
       this.armProfileTrim(context);
+      this.armProfileClose(context);
       return context;
     } catch (error) {
       this.endingContexts.add(context);
@@ -705,6 +732,83 @@ export class ServerBrowserContexts {
     if (timer === undefined) return;
     clearTimeout(timer);
     this.profileTrimTimers.delete(context);
+  }
+
+  private armProfileClose(context: BrowserContext) {
+    if (this.options.idleProfileCloseMs === undefined) return;
+    const arm = (page: Page) => {
+      this.clearProfileClose(context);
+      page.once("close", () => {
+        this.scheduleProfileClose(context);
+      });
+    };
+    context.on("page", arm);
+    for (const page of context.pages()) {
+      page.once("close", () => {
+        this.scheduleProfileClose(context);
+      });
+    }
+    this.scheduleProfileClose(context);
+  }
+
+  private scheduleProfileClose(context: BrowserContext) {
+    const delay = this.options.idleProfileCloseMs;
+    if (delay === undefined || this.closing || this.endingContexts.has(context)) return;
+    this.clearProfileClose(context);
+    const timer = setTimeout(() => {
+      if (this.profileCloseTimers.get(context) === timer) this.profileCloseTimers.delete(context);
+      void this.retireProfile(context);
+    }, delay);
+    timer.unref();
+    this.profileCloseTimers.set(context, timer);
+  }
+
+  private clearProfileClose(context: BrowserContext) {
+    const timer = this.profileCloseTimers.get(context);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.profileCloseTimers.delete(context);
+  }
+
+  private async retireProfile(context: BrowserContext) {
+    const meta = this.profileMeta.get(context);
+    if (!meta || this.closing || this.endingContexts.has(context)) return;
+    const pending = this.reserved.get(context);
+    const page = pending ? await pending.catch(() => undefined) : undefined;
+    if (
+      this.closing ||
+      this.endingContexts.has(context) ||
+      context.pages().some((open) => open !== page)
+    ) {
+      return;
+    }
+    if (this.options.isProfileIdle?.(meta.profileId, context) === false) {
+      this.scheduleProfileClose(context);
+      return;
+    }
+    const cached = this.contexts.get(meta.key);
+    if (!cached) return;
+    const live = await cached.catch(() => undefined);
+    if (live !== context || this.contexts.get(meta.key) !== cached) return;
+    if (
+      this.closing ||
+      this.endingContexts.has(context) ||
+      context.pages().some((open) => open !== page) ||
+      this.options.isProfileIdle?.(meta.profileId, context) === false
+    ) {
+      return;
+    }
+    this.contexts.delete(meta.key);
+    this.endingContexts.add(context);
+    this.clearProfileTrim(context);
+    this.clearProfileClose(context);
+    const retiring = context.close().catch(constVoid);
+    this.retiring.set(meta.key, retiring);
+    try {
+      await retiring;
+    } finally {
+      if (this.retiring.get(meta.key) === retiring) this.retiring.delete(meta.key);
+    }
   }
 
   /** Playwright leaves these workers running. A failed stop still detaches. */
@@ -834,8 +938,11 @@ export class ServerBrowserContexts {
     clearTimeout(this.idleTimer);
     for (const timer of this.profileTrimTimers.values()) clearTimeout(timer);
     this.profileTrimTimers.clear();
+    for (const timer of this.profileCloseTimers.values()) clearTimeout(timer);
+    this.profileCloseTimers.clear();
     await Promise.allSettled([
       ...this.clearing.values(),
+      ...this.retiring.values(),
       ...[...this.contexts.values()].map(async (pending) => {
         const context = await pending;
         this.endingContexts.add(context);

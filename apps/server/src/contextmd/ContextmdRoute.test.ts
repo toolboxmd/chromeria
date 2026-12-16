@@ -286,6 +286,8 @@ const serve = <R>(
   options: {
     readonly breakStateFile?: boolean;
     readonly cueUrl?: string;
+    readonly cuePreTool?: boolean;
+    readonly storeCacheTtlMs?: number;
     /** A serving database already marked, so this server starts as the next process would. */
     readonly seedState?: string;
     readonly greatLibrary?: boolean;
@@ -306,7 +308,12 @@ const serve = <R>(
       const { cue } = writeCue(config.baseDir);
       NodeFS.writeFileSync(
         store.config,
-        JSON.stringify({ exact_keys: [store.keys], cue: [cue], cue_url: options.cueUrl }),
+        JSON.stringify({
+          exact_keys: [store.keys],
+          cue: [cue],
+          cue_url: options.cueUrl,
+          ...(options.cuePreTool === undefined ? {} : { cue_pre_tool: options.cuePreTool }),
+        }),
       );
     }
     if (options.greatLibrary) {
@@ -330,9 +337,15 @@ const serve = <R>(
         : SqlitePersistence.layerMemory,
     );
     yield* setup.pipe(Effect.provide(database));
+    const servingLayer =
+      options.storeCacheTtlMs === undefined
+        ? ContextmdServing.layer
+        : ContextmdServing.layer.pipe(
+            Layer.provide(Layer.succeed(ContextmdServing.StoreCacheTtlMs, options.storeCacheTtlMs)),
+          );
     const services = yield* Layer.build(
       HttpRouter.serve(ContextmdRoute.layer, { disableListenLog: true }).pipe(
-        Layer.provideMerge(ContextmdServing.layer),
+        Layer.provideMerge(servingLayer),
         Layer.provideMerge(Layer.succeedContext(database)),
         Layer.provideMerge(Layer.succeedContext(configContext)),
         Layer.provideMerge(
@@ -1304,6 +1317,7 @@ describe("contextmd routes", () => {
     Effect.gen(function* () {
       const s = yield* serve(
         insertAttempt({ attempt: "a", run: "run-1", status: "running", native: "S" }),
+        { storeCacheTtlMs: 0 },
       );
       assert.include((yield* s.moment(claude("PostToolUse", "S", "echo a"))).body, "rule a");
       NodeFS.writeFileSync(
@@ -1600,7 +1614,7 @@ describe("contextmd routes", () => {
         { cueUrl: cue.url },
       );
       for (const event of [
-        claude("PostToolUseFailure", servedSession, "echo a"),
+        claude("PostToolUseFailure", servedSession, "echo unmatched"),
         {
           hook_event_name: "UserPromptSubmit",
           session_id: servedSession,
@@ -1706,31 +1720,56 @@ describe("contextmd routes", () => {
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 
-  it.live("starts Cue before a tool call and serves its fire with the tool result", () =>
-    Effect.gen(function* () {
-      const cue = yield* fakeCue({ "agentsmd-research": 2.5 });
-      const s = yield* serve(
-        Effect.all([
-          insertAttempt({ attempt: "a", run: "run-1", status: "running", native: servedSession }),
-          projectUserMessage("Look at the logs"),
-        ]).pipe(Effect.asVoid),
-        { cueUrl: cue.url },
-      );
-      assert.strictEqual(
-        (yield* s.moment(claude("PreToolUse", servedSession, "echo a"))).status,
-        204,
-      );
-      const result = yield* s.moment(claude("PostToolUse", servedSession, "echo a"));
-      assert.include(result.body, "rule a");
-      assert.include(result.body, "Research applies when");
-      assert.strictEqual(cue.requests.length, 1);
-      assert.strictEqual(cue.requests[0]!["moment"]["kind"], "pre_tool");
-      assert.include(cue.requests[0]!["moment"]["call"], "echo a");
-      assert.deepStrictEqual(
-        s.cueLog().moments.map((m) => m.cue_status),
-        ["started", "ok"],
-      );
-    }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  it.live(
+    "skips pre_tool Cue by default and enables pre_tool -> tool_result when cue_pre_tool is true",
+    () =>
+      Effect.gen(function* () {
+        const cueDefault = yield* fakeCue({ "agentsmd-research": 2.5 });
+        const sDefault = yield* serve(
+          Effect.all([
+            insertAttempt({ attempt: "a", run: "run-1", status: "running", native: servedSession }),
+            projectUserMessage("Look at the logs"),
+          ]).pipe(Effect.asVoid),
+          { cueUrl: cueDefault.url },
+        );
+        assert.strictEqual(
+          (yield* sDefault.moment(claude("PreToolUse", servedSession, "echo a"))).status,
+          204,
+        );
+        const exactOnly = yield* sDefault.moment(claude("PostToolUse", servedSession, "echo a"));
+        assert.include(exactOnly.body, "rule a");
+        assert.notInclude(exactOnly.body, "Research applies when");
+        assert.strictEqual(cueDefault.requests.length, 0);
+        // Fallback tool_failure without an exact key match asks Cue.
+        const fallback = yield* sDefault.moment(
+          claude("PostToolUseFailure", servedSession, "echo unmatched"),
+        );
+        assert.include(fallback.body, "Research applies when");
+        assert.strictEqual(cueDefault.requests.length, 1);
+
+        const cue = yield* fakeCue({ "agentsmd-research": 2.5 });
+        const s = yield* serve(
+          Effect.all([
+            insertAttempt({ attempt: "a", run: "run-1", status: "running", native: servedSession }),
+            projectUserMessage("Look at the logs"),
+          ]).pipe(Effect.asVoid),
+          { cueUrl: cue.url, cuePreTool: true },
+        );
+        assert.strictEqual(
+          (yield* s.moment(claude("PreToolUse", servedSession, "echo a"))).status,
+          204,
+        );
+        const result = yield* s.moment(claude("PostToolUse", servedSession, "echo a"));
+        assert.include(result.body, "rule a");
+        assert.include(result.body, "Research applies when");
+        assert.strictEqual(cue.requests.length, 1);
+        assert.strictEqual(cue.requests[0]!["moment"]["kind"], "pre_tool");
+        assert.include(cue.requests[0]!["moment"]["call"], "echo a");
+        assert.deepStrictEqual(
+          s.cueLog().moments.map((m) => m.cue_status),
+          ["started", "ok"],
+        );
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.live("skips an unreachable Cue for later moments and keeps serving exact keys", () =>
@@ -1749,12 +1788,12 @@ describe("contextmd routes", () => {
         prompt: "Ship it",
       });
       assert.strictEqual(message.status, 204);
-      yield* s.moment(claude("PreToolUse", servedSession, "echo a"));
+      yield* s.moment(claude("PostToolUseFailure", servedSession, "echo unmatched"));
       const result = yield* s.moment(claude("PostToolUse", servedSession, "echo a"));
       assert.include(result.body, "rule a");
       assert.deepStrictEqual(
         s.cueLog().moments.map((m) => m.cue_status),
-        ["connect_failed", "not_called", "not_called"],
+        ["connect_failed", "not_called", null],
       );
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
@@ -1792,8 +1831,8 @@ describe("contextmd routes", () => {
         },
         { delivery: "second-user" },
       );
-      yield* second.moment(claude("PreToolUse", servedSession, "echo a"), {
-        delivery: "second-pre",
+      yield* second.moment(claude("PostToolUseFailure", servedSession, "echo unmatched"), {
+        delivery: "second-fail",
       });
       assert.deepStrictEqual(
         second.cueLog().moments.map((m) => m.cue_status),
@@ -1814,8 +1853,7 @@ describe("contextmd routes", () => {
         ]).pipe(Effect.asVoid),
         { cueUrl: cue.url },
       );
-      yield* s.moment(claude("PreToolUse", servedSession, "echo a"));
-      yield* s.moment(claude("PostToolUse", servedSession, "echo a"));
+      yield* s.moment(claude("PostToolUseFailure", servedSession, "echo unmatched"));
       assert.strictEqual(cue.requests.length, 1);
       const items = cue.requests[0]!["items"] as Array<[string, string]>;
       const users = items.filter(([kind]) => kind === "user").map(([, text]) => text);
@@ -1838,7 +1876,7 @@ describe("contextmd routes", () => {
             insertAttempt({ attempt: "a", run: "run-1", status: "running", native: servedSession }),
             projectUserMessage("Ship it"),
           ]).pipe(Effect.asVoid),
-          { cueUrl: cue.url },
+          { cueUrl: cue.url, cuePreTool: true },
         );
         yield* s.moment(claude("PreToolUse", servedSession, "echo a"));
         const result = yield* s.moment(claude("PostToolUse", servedSession, "echo a"));
@@ -1865,7 +1903,11 @@ describe("contextmd routes", () => {
         insertAttempt({ attempt: "a", run: "run-1", status: "running", native: servedSession }),
         { cueUrl: cue.url },
       );
-      yield* s.moment(claude("PreToolUse", servedSession, "echo a"));
+      yield* s.moment({
+        hook_event_name: "UserPromptSubmit",
+        session_id: servedSession,
+        cwd: "/tmp",
+      });
       assert.strictEqual(s.cueLog().moments[0]!.cue_status, "no_window");
       assert.strictEqual(cue.requests.length, 0);
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),

@@ -59,6 +59,7 @@ const ServingConfigFile = Schema.fromJsonString(
     ),
     cue: Schema.optional(Schema.Array(Schema.String)),
     cue_url: Schema.optional(Schema.String),
+    cue_pre_tool: Schema.optional(Schema.Boolean),
     great_library: Schema.optional(Schema.String),
   }),
 );
@@ -72,6 +73,8 @@ export interface ServingConfig {
   /** Registered Libraries, alongside exactKeys; fields choose each entry's matchers. */
   readonly cue: ReadonlyArray<string>;
   readonly cueUrl: string | null;
+  /** Opt-in for speculative `pre_tool` -> `tool_result` Cue scoring (default off). */
+  readonly cuePreTool?: boolean;
   readonly greatLibrary?: string;
 }
 
@@ -131,12 +134,35 @@ export const configFile = Config.String("CONTEXTMD_SERVING_CONFIG").pipe(
   Effect.orElseSucceed(() => "~/.config/contextmd/serving.json"),
 );
 
-/** ContextMD's serving config, read on every moment; a missing file means the defaults. */
-export const loadConfig = Effect.fn("contextmd.loadConfig")(function* (file: string) {
+export type ConfigCache = Map<string, { readonly stamp: string; readonly config: ServingConfig }>;
+
+/** ContextMD's serving config, stat-validated on hit; a missing file means the defaults. */
+export const loadConfig = Effect.fn("contextmd.loadConfig")(function* (
+  file: string,
+  cache?: ConfigCache,
+) {
   const fs = yield* FileSystem.FileSystem;
   const home = yield* HostProcess.HomeDirectory;
-  const text = yield* fs.readFileString(expandHomePath(file, home)).pipe(Effect.option);
+  const resolved = expandHomePath(file, home);
+  let stamp: string | undefined;
+  if (cache !== undefined) {
+    const info = yield* fs.stat(resolved).pipe(Effect.option);
+    if (Option.isNone(info) || info.value.type !== "File") {
+      cache.delete(resolved);
+      return {
+        exactKeys: ["~/.local/share/contextmd/exact-keys"],
+        sessionStart: [],
+        cue: [],
+        cueUrl: null,
+      } satisfies ServingConfig;
+    }
+    stamp = `${Option.match(info.value.mtime, { onNone: () => 0, onSome: (d) => d.getTime() })}:${info.value.size}`;
+    const hit = cache.get(resolved);
+    if (hit !== undefined && hit.stamp === stamp) return hit.config;
+  }
+  const text = yield* fs.readFileString(resolved).pipe(Effect.option);
   if (Option.isNone(text)) {
+    cache?.delete(resolved);
     return {
       exactKeys: ["~/.local/share/contextmd/exact-keys"],
       sessionStart: [],
@@ -171,7 +197,7 @@ export const loadConfig = Effect.fn("contextmd.loadConfig")(function* (file: str
       });
     }
   }
-  return {
+  const parsedConfig: ServingConfig = {
     exactKeys: raw.exact_keys ?? ["~/.local/share/contextmd/exact-keys"],
     sessionStart: (raw.session_start ?? []).map((f) => ({
       path: f.path,
@@ -179,8 +205,13 @@ export const loadConfig = Effect.fn("contextmd.loadConfig")(function* (file: str
     })),
     cue: raw.cue ?? [],
     cueUrl: raw.cue_url ?? null,
+    ...(raw.cue_pre_tool === undefined ? {} : { cuePreTool: raw.cue_pre_tool }),
     ...(greatLibrary === undefined ? {} : { greatLibrary }),
-  } satisfies ServingConfig;
+  };
+  if (cache !== undefined && stamp !== undefined) {
+    cache.set(resolved, { stamp, config: parsedConfig });
+  }
+  return parsedConfig;
 });
 
 const at = (raw: unknown, field: string | ReadonlyArray<string> | undefined): unknown => {
@@ -355,6 +386,18 @@ export const identify = Effect.fn("contextmd.identify")(function* (
       if (failed) kind = "tool_failure";
     } else if (harness.failureBy === "event") {
       failed = false;
+    } else if (harness.failureBy === "none") {
+      // Codex may carry an explicit exit status inside tool_response; honor it when present (#87).
+      const code = at(raw, [
+        "tool_response.exit_code",
+        "tool_response.exitCode",
+        "tool_response.metadata.exit_code",
+        "tool_response.metadata.exit",
+      ]);
+      if (typeof code === "number") {
+        failed = code !== 0;
+        if (failed) kind = "tool_failure";
+      }
     }
     if (failed !== true && EXIT_PRINTED.test(output)) {
       // The output shows a failure the harness did not report, so error keys and the failure

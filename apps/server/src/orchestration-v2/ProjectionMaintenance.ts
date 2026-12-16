@@ -13,6 +13,10 @@ import {
   EVENT_LOG_PRUNE_MARK,
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
+import {
+  compactSettledToolOutputs,
+  runBoundedIncrementalVacuum,
+} from "./forkProjectionCompaction.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 export class ProjectionMaintenanceError extends Schema.TaggedError<ProjectionMaintenanceError>()(
@@ -597,6 +601,16 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         deletedEventCount += legacy.deletedEventCount;
         if (legacy.legacyReceiptsThrough !== legacyReceiptsThrough) {
           yield* writeMetadata(LEGACY_RECEIPTS_THROUGH, legacy.legacyReceiptsThrough, now);
+        }
+
+        const compactedItemCount = yield* compactSettledToolOutputs(sql, now, betweenPages);
+        if (
+          deletedEventCount > 0 ||
+          legacy.deletedReceiptCount > 0 ||
+          purgedRowCount > 0 ||
+          compactedItemCount > 0
+        ) {
+          yield* runBoundedIncrementalVacuum(sql);
         }
 
         const freelistRows = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;

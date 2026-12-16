@@ -40,8 +40,12 @@ const WHOLE_OPTIONS: Record<string, ReadonlySet<string>> = {
   more: new Set(),
   view: new Set(),
 };
-/** Shell syntax that can hide, condition, redirect or substitute a read. */
-const SHELL_SYNTAX = /[;|&<>`$(){}[\]*?!\\\n'"]/u;
+/** Unquoted shell syntax that can hide, condition, redirect or substitute a read. */
+const UNQUOTED_SHELL_SYNTAX = /[;|&<>`$(){}[\]*?!\\\n'"]/u;
+/** Expansion characters that remain active inside double quotes. */
+const DOUBLE_QUOTED_UNSAFE = /[`$\\"\n]/u;
+/** Characters disallowed inside single quotes for a literal path token. */
+const SINGLE_QUOTED_UNSAFE = /['\n]/u;
 /** Operands a full read refuses: `..` after a symlink or `cd -` can name another file. */
 const UNSAFE_PATH = /(?:^|\/)\.\.(?:\/|$)|^-$/u;
 /**
@@ -122,28 +126,110 @@ const existing = Effect.fn("contextmd.existingFiles")(function* (
 const readerName = (word: string | undefined) =>
   (word ?? "").slice((word ?? "").lastIndexOf("/") + 1);
 
-/** The files of a command that is exactly `[cd <dir> && ...] <reader> [options] <files>`. */
+/**
+ * Split a simple command into `&&` / `;` steps without breaking inside quotes.
+ * Returns null if any quote is unclosed or an unsafe operator (`||`, `|`, `&`, redirection,
+ * subshell, newline) appears outside quotes.
+ */
+const splitSafeSteps = (command: string): ReadonlyArray<string> | null => {
+  const steps: string[] = [];
+  let start = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ";") {
+      steps.push(command.slice(start, i));
+      start = i + 1;
+      continue;
+    }
+    if (ch === "&" && command[i + 1] === "&") {
+      steps.push(command.slice(start, i));
+      i += 1;
+      start = i + 1;
+    }
+  }
+  if (quote !== null) return null;
+  steps.push(command.slice(start));
+  return steps;
+};
+
+/**
+ * Parse one simple step into literal words. Each word must be either entirely unquoted
+ * (free of shell metacharacters and globs) or a single whole `'...'` or `"..."` literal
+ * (free of expansion characters). Mixed adjacent quotes like `"a.md"-n` are rejected.
+ */
+const safeStepWords = (step: string): ReadonlyArray<string> | null => {
+  const trimmed = step.replace(/\s+2>\/dev\/null\s*$/u, "").trim();
+  if (trimmed === "") return null;
+  const out: string[] = [];
+  let i = 0;
+  while (i < trimmed.length) {
+    while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "\t")) i += 1;
+    if (i >= trimmed.length) break;
+    const ch = trimmed[i]!;
+    if (ch === "'" || ch === '"') {
+      const end = trimmed.indexOf(ch, i + 1);
+      if (end < 0) return null;
+      // Reject concatenated tokens like `"file"-n`.
+      const next = trimmed[end + 1];
+      if (next !== undefined && next !== " " && next !== "\t") return null;
+      const body = trimmed.slice(i + 1, end);
+      if (ch === "'" ? SINGLE_QUOTED_UNSAFE.test(body) : DOUBLE_QUOTED_UNSAFE.test(body)) {
+        return null;
+      }
+      out.push(body);
+      i = end + 1;
+    } else {
+      let end = i;
+      while (end < trimmed.length && trimmed[end] !== " " && trimmed[end] !== "\t") end += 1;
+      const token = trimmed.slice(i, end);
+      if (UNQUOTED_SHELL_SYNTAX.test(token)) return null;
+      out.push(token);
+      i = end;
+    }
+  }
+  return out.length > 0 ? out : null;
+};
+
+/**
+ * The files of a command whose every `&&`/`;` step is either `cd <dir>` or a plain whole-file
+ * `<reader> [options] <files>` (including cleanly quoted literal paths, #87).
+ */
 const fullRead = Effect.fn("contextmd.fullRead")(function* (command: string, cwd: string) {
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
-  const steps = command.replace(/\s+2>\/dev\/null\s*$/u, "").split("&&");
-  if (steps.some((s) => SHELL_SYNTAX.test(s))) return null;
+  const steps = splitSafeSteps(command);
+  if (steps === null || steps.length === 0) return null;
   let base = cwd;
-  for (const step of steps.slice(0, -1)) {
-    const ws = words(step);
-    if (ws.length !== 2 || ws[0] !== "cd" || UNSAFE_PATH.test(ws[1]!)) return null;
-    base = path.resolve(base, expandHomePath(ws[1]!, home));
+  const allFiles: string[] = [];
+  for (const step of steps) {
+    const ws = safeStepWords(step);
+    if (ws === null) return null;
+    if (ws[0] === "cd") {
+      if (ws.length !== 2 || UNSAFE_PATH.test(ws[1]!)) return null;
+      base = path.resolve(base, expandHomePath(ws[1]!, home));
+      continue;
+    }
+    const allowed = WHOLE_OPTIONS[readerName(ws[0])];
+    if (allowed === undefined || ws.length < 2) return null;
+    const args = ws.slice(1);
+    if (args.some((a) => (a.startsWith("-") || a.startsWith("+")) && !allowed.has(a))) return null;
+    const operands = args.filter((a) => !a.startsWith("-"));
+    if (operands.length === 0 || operands.some((a) => UNSAFE_PATH.test(a))) return null;
+    const files = yield* existing(operands, base);
+    // Every operand must be a file that exists: anything else is not a plain read.
+    if (files.length !== operands.length) return null;
+    for (const f of files) if (!allFiles.includes(f)) allFiles.push(f);
   }
-  const ws = words(steps.at(-1)!);
-  const allowed = WHOLE_OPTIONS[readerName(ws[0])];
-  if (allowed === undefined || ws.length < 2) return null;
-  const args = ws.slice(1);
-  if (args.some((a) => (a.startsWith("-") || a.startsWith("+")) && !allowed.has(a))) return null;
-  const operands = args.filter((a) => !a.startsWith("-"));
-  if (operands.some((a) => UNSAFE_PATH.test(a))) return null;
-  const files = yield* existing(operands, base);
-  // Every operand must be a file that exists: anything else is not a plain read.
-  return files.length === operands.length ? files : null;
+  return allFiles.length > 0 ? allFiles : null;
 });
 
 /** Reader operands anywhere in a command, for the log; these never lift. */

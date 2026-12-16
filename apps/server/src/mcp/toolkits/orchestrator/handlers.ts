@@ -1,11 +1,13 @@
 import { type EnvironmentId, OrchestratorMcpFailure } from "@t3tools/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import type * as Tool from "effect/ai/Tool";
 
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
+import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
 import { readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -245,15 +247,25 @@ const handlers = {
     (input, scope) =>
       PeerForwarding.remoteTarget(scope, input.environmentId) === undefined ? [input.threadId] : [],
     (input) =>
-      routed(
-        tools.t3_thread_send,
-        input,
-        Effect.gen(function* () {
-          const scope = yield* McpInvocationContext.McpInvocationContext;
-          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          return yield* service.sendToThread(scope, input);
-        }),
-      ),
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const target = PeerForwarding.remoteTarget(scope, input.environmentId);
+        const result = yield* routed(
+          tools.t3_thread_send,
+          input,
+          Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            return yield* service.sendToThread(scope, input);
+          }),
+        );
+        if (target !== undefined) {
+          const remote = yield* Effect.serviceOption(RemoteDelegation.RemoteDelegation);
+          if (Option.isSome(remote) && remote.value.wakeRemoteChild !== undefined) {
+            yield* remote.value.wakeRemoteChild(target, input.threadId);
+          }
+        }
+        return result;
+      }),
   ),
   t3_thread_wait: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
