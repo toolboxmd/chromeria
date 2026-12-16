@@ -108,6 +108,8 @@ export class PreviewManager extends Context.Service<
       Scope.Scope
     >;
     readonly subscribeEvents: Effect.Effect<PubSub.Subscription<PreviewEvent>, never, Scope.Scope>;
+    /** True while at least one client is subscribed to preview events and can act on a reveal. */
+    readonly hasEventSubscribers?: Effect.Effect<boolean>;
   }
 >()("t3/preview/Manager/PreviewManager") {}
 
@@ -173,7 +175,24 @@ export const make = Effect.gen(function* PreviewManagerMake() {
   const stateRef = yield* SynchronizedRef.make<ManagerState>(initialState);
   const eventsPubSub = yield* PubSub.unbounded<PreviewEvent>();
   const serverEventsPubSub = yield* PubSub.unbounded<ServerEvent>();
-  const events: Stream.Stream<PreviewEvent> = Stream.fromPubSub(eventsPubSub);
+  let eventSubscribers = 0;
+  const subscribeEvents: PreviewManager["Service"]["subscribeEvents"] = Effect.acquireRelease(
+    PubSub.subscribe(eventsPubSub).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          eventSubscribers += 1;
+        }),
+      ),
+    ),
+    () =>
+      Effect.sync(() => {
+        eventSubscribers = Math.max(0, eventSubscribers - 1);
+      }),
+  );
+  const events: Stream.Stream<PreviewEvent> = Stream.unwrap(
+    subscribeEvents.pipe(Effect.map(Stream.fromSubscription)),
+  );
+  const hasEventSubscribers = Effect.sync(() => eventSubscribers > 0);
   const beforeClose = new Set<
     (snapshots: ReadonlyArray<PreviewSessionSnapshot>) => Effect.Effect<void>
   >();
@@ -673,7 +692,8 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     list,
     events,
     subscribeServerEvents: PubSub.subscribe(serverEventsPubSub),
-    subscribeEvents: PubSub.subscribe(eventsPubSub),
+    subscribeEvents,
+    hasEventSubscribers,
   });
 }).pipe(Effect.withSpan("PreviewManager.make"));
 

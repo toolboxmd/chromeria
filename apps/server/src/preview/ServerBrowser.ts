@@ -4659,9 +4659,17 @@ const make = Effect.gen(function* () {
                 }),
               );
               // Only an explicit show is sure to reach a client; desktop tabs are visible without a viewer.
+              // Skip waiting when zero clients are subscribed to preview events and could receive the reveal.
               const remainingMs = deadlineMs - performance.now();
-              if (reveal === true && tab.viewers.size === 0 && tab.desktop === null)
-                shown = awaitViewer(tab, Math.min(REVEAL_VIEWER_WAIT_MS, remainingMs));
+              if (reveal === true && tab.viewers.size === 0 && tab.desktop === null) {
+                const hasClients =
+                  manager.hasEventSubscribers === undefined
+                    ? true
+                    : await runPromise(manager.hasEventSubscribers);
+                if (hasClients) {
+                  shown = awaitViewer(tab, Math.min(REVEAL_VIEWER_WAIT_MS, remainingMs));
+                }
+              }
               // A desktop panel reports the revealed tab shown a few hops after the reveal.
               else if (reveal === true && !isVisible(tab))
                 shown = runPromise(
