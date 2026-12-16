@@ -23,7 +23,7 @@ import type {
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react-native";
-import { useMemo } from "react";
+import { use, useMemo } from "react";
 import { Pressable, View, type ColorValue } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -33,6 +33,7 @@ import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSym
 import { useEnvironments } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { ThreadContextDivider } from "./thread-context-divider";
+import { feedRowClassName, PromachosChatContext } from "../promachos/PromachosBubbles";
 
 type HandoffProvider = ServerProvider & {
   readonly driverKind: ServerProvider["driver"];
@@ -85,7 +86,7 @@ export function ThreadMovedDivider(props: {
   const arrives = to !== undefined && to.environmentId !== from?.environmentId ? to : null;
   return (
     // Imported messages above have no footer row, so the divider brings its own space.
-    <View className="mt-3">
+    <View className={feedRowClassName(use(PromachosChatContext), "mt-3", "")}>
       <ThreadContextDivider
         icon="arrow.up.right"
         iconColor={props.iconColor}

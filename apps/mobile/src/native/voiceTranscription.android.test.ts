@@ -93,3 +93,49 @@ it.each([
   expect(controller.currentState.error).toMatch(expected);
   expect(prepareToRecordAsync).toHaveBeenCalledTimes(phase === "preparation" ? 0 : 1);
 });
+
+it("preserves Android ML Kit no-speech silence as errorCode no-speech", async () => {
+  vi.resetAllMocks();
+  resetVoiceInputGlobalsForTests();
+  mocks.checkAvailability.mockResolvedValue(true);
+  mocks.prepare.mockResolvedValue({ locale: "en-US", mode: 0 });
+  mocks.transcribe.mockRejectedValue(
+    Object.assign(new Error("NO_SPEECH_DETECTED"), { code: "no-speech" }),
+  );
+  mocks.cancel.mockResolvedValue(undefined);
+  const transcriber = await getLocalVoiceTranscriber();
+  const commit = vi.fn();
+  const draft = {
+    ownerKey: "promachos:dictation",
+    text: "Preserved draft.",
+    selection: { start: 16, end: 16 },
+    revision: 1,
+  };
+  const controller = new VoiceInputController({
+    recorder: {
+      uri: "file:///silence.m4a",
+      prepareToRecordAsync: async () => {},
+      record: () => {},
+      stop: async () => {},
+    },
+    getTranscriber: () => transcriber,
+    requestPermission: async () => ({ granted: true, canAskAgain: true }),
+    configureRecording: async () => {},
+    releaseRecording: async () => {},
+    deleteRecording: () => {},
+    readDraft: () => draft,
+    commitDraft: commit,
+    onStateChange: () => {},
+  });
+
+  await controller.start();
+  await controller.stop();
+
+  expect(controller.currentState).toMatchObject({
+    phase: "error",
+    errorAction: "retry",
+    errorCode: "no-speech",
+  });
+  expect(commit).not.toHaveBeenCalled();
+  expect(draft.text).toBe("Preserved draft.");
+});

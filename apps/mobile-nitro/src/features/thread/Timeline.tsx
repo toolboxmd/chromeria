@@ -66,6 +66,7 @@ import {
   replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+import { presentCodeViewAssistantReply } from "@t3tools/shared/noReply";
 import { proposedPlanTitle, stripDisplayedPlanMarkdown } from "@t3tools/shared/proposedPlanText";
 import { hostedThreadLink } from "@t3tools/shared/threadLinks";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -92,6 +93,7 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { Shimmer } from "../../ui/Shimmer.tsx";
 import { type Theme, useTheme } from "../../ui/theme.ts";
 import { alert, prompt } from "../../ui/uikit.ts";
+import { OutboundMailCard } from "../mail/OutboundMailCard.tsx";
 import { AgentRequestCard, isAgentRequestActivityGroup } from "./AgentRequestCards.tsx";
 import { VoiceMessage } from "./AttachmentStrip.tsx";
 import {
@@ -697,6 +699,36 @@ const AutomationMessage = memo(function AutomationMessage(props: {
   );
 });
 
+/** A mail card's Send or suggestion wake: the agent's instruction, shown as what the user did. */
+function MailActionChip(props: { readonly text: string }) {
+  const theme = useTheme();
+  const m = useMessages();
+  return (
+    <View layout={USER_OUTER_LAYOUT}>
+      <View
+        layout={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          minHeight: 32,
+          paddingLeft: 12,
+          paddingRight: 12,
+          borderWidth: 1,
+        }}
+        style={{ borderColor: theme.border, cornerRadius: 16 }}
+      >
+        <Icon name="envelope" size={12} color={theme.iconSubtle} />
+        <Text fontSize={13} fontWeight="medium" color={theme.muted} numberOfLines={1}>
+          {m(msg("Agent"))}
+        </Text>
+        <Text fontSize={13} color={theme.foreground} numberOfLines={1}>
+          {props.text}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
 const UserMessage = memo(function UserMessage(props: {
   readonly entry: Extract<TimelineRow["entry"], { type: "message" }>;
 }) {
@@ -722,6 +754,9 @@ const UserMessage = memo(function UserMessage(props: {
       ? message.projectedItem.item.modelSwitch
       : undefined;
   const presentation = resolveUserMessagePresentation(message);
+  if (presentation.attribution === "agent" && message.context?.outboundMessage !== undefined) {
+    return <MailActionChip text={presentation.text} />;
+  }
   const body = splitUserMessageFileQuotes(
     withoutVoiceReferences(presentation.text, message.context, message.attachments ?? []),
     message.context?.records,
@@ -870,6 +905,7 @@ const AssistantMessage = memo(function AssistantMessage(props: {
   readonly showMeta: boolean;
 }) {
   const theme = useTheme();
+  const m = useMessages();
   const { threadRef, workspaceRoot, canQuote, onQuote } = useActions();
   const { message } = props.entry;
   const embedWidth = useTimelineEmbedWidth();
@@ -881,16 +917,24 @@ const AssistantMessage = memo(function AssistantMessage(props: {
       : noStreamingText,
   );
   const text = liveText ?? message.text;
+  const presented = presentCodeViewAssistantReply(text, { streaming: message.streaming });
+  const isNoReplyNote = presented.kind === "noReplyNote";
+  const displayText = presented.kind === "text" ? presented.text : "";
   const attachments = message.attachments ?? [];
-  const hasText = text.trim().length > 0;
-  if (!hasText && attachments.length === 0) return null;
+  const hasText = displayText.trim().length > 0;
+  if (presented.kind === "hidden" && attachments.length === 0) return null;
+  if (!isNoReplyNote && !hasText && attachments.length === 0) return null;
   return (
     <View layout={props.showMeta ? ASSISTANT_OUTER_META : ASSISTANT_OUTER_COMPACT}>
-      {hasText ? (
+      {isNoReplyNote ? (
+        <Text fontSize={13} color={theme.secondary}>
+          {m(msg("No reply"))}
+        </Text>
+      ) : hasText ? (
         <MessageMarkdown
           threadRef={threadRef}
           workspaceRoot={workspaceRoot}
-          text={text}
+          text={displayText}
           streaming={message.streaming}
           mediaSizes={message.mediaSizes}
           reply={message.projectedItem}
@@ -919,15 +963,15 @@ const AssistantMessage = memo(function AssistantMessage(props: {
       )}
       {props.showMeta ? (
         <View layout={ASSISTANT_META_LAYOUT}>
-          <CopyButton text={message.text} size={30} />
-          {canQuote && hasText ? (
+          {!isNoReplyNote && hasText ? <CopyButton text={displayText} size={30} /> : null}
+          {canQuote && !isNoReplyNote && hasText ? (
             <Pressable
               onPress={() =>
                 openQuoteAssistantMessageSheet({
                   environmentId: threadRef.environmentId,
                   threadId: threadRef.threadId,
                   messageId: message.id,
-                  markdown: message.text,
+                  markdown: displayText,
                   onCite: onQuote,
                 })
               }
@@ -1873,6 +1917,15 @@ const ActivityGroup = memo(function ActivityGroup(props: {
   }
   if (item.type === "proposed_plan")
     return <ProposedPlan planId={item.id} markdown={item.markdown} />;
+  if (item.type === "outbound_message") {
+    return (
+      <OutboundMailCard
+        threadRef={{ environmentId: threadRef.environmentId, threadId: item.threadId }}
+        itemId={item.id}
+        message={item.outboundMessage}
+      />
+    );
+  }
   if (item.type === "subagent") {
     return <Subagents entry={entry} />;
   }
