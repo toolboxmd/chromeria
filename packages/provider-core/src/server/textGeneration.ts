@@ -135,6 +135,8 @@ export interface CaptchaAnswerGenerationInput {
   modelSelection: ModelSelection;
   projectId?: ProjectId | null | undefined;
   attachments?: ReadonlyArray<ChatAttachment> | undefined;
+  /** The page accessibility tree, so the solver can name refs and locators, not pixels. */
+  accessibilityTree?: string | undefined;
   /** Bounds the model's answer once the provider is ready, not for it to start. */
   responseTimeout?: `${number} ${Duration.Unit}` | undefined;
 }

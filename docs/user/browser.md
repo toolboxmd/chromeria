@@ -70,6 +70,9 @@ of the vault item's URIs, so `www.example.com` covers `portal.example.com`.
 An agent on another linked environment can use it only while that link's
 **Browser access** and **Use credential vault** permissions are both on.
 Browser tools mask a password or one-time code it filled in their text results.
+When a site shows a captcha, the agent's captcha tool clears it in-page; when the
+tool cannot, the tab appears in the panel for you to solve and the agent continues
+after that.
 
 ## Defaults and settings
 

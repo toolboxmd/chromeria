@@ -702,7 +702,8 @@ export type PreviewAutomationSolveCaptchaInput = typeof PreviewAutomationSolveCa
 
 export const PreviewAutomationSolveCaptchaResult = Schema.Struct({
   solved: Schema.Boolean.annotate({
-    description: "The captcha widget cleared or the page changed while solving it.",
+    description:
+      "The captcha widget is gone, confirmed by a second solver read of the page after the action.",
   }),
   revealed: Schema.Boolean.annotate({
     description: "True when the tab was revealed for the person because the solve failed.",

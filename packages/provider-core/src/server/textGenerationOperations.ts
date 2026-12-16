@@ -38,6 +38,11 @@ export const CaptchaAnswerOutput = Schema.Struct({
 const CAPTCHA_ANSWER_PROMPT =
   'Read the captcha widget in the attached page screenshot and answer with one JSON object: "present" true when a captcha widget is visible, "kind" one of type, click, drag, press or select for the single action that completes it, then the fields that action needs: text for type; locator (an aria-ref or selector from the page) or x and y in page pixels for click; source and target locators for drag; key for press; values and locator for select. present false with no other fields when no captcha widget is visible. Use at most one action. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.';
 
+const captchaAnswerPrompt = (accessibilityTree: string | undefined): string =>
+  accessibilityTree === undefined
+    ? CAPTCHA_ANSWER_PROMPT
+    : `${CAPTCHA_ANSWER_PROMPT}\n\nPage accessibility tree; use its aria-refs as locators:\n${accessibilityTree}`;
+
 // Only for runners that decode JSON from plain text: with an enforced schema, also asking for
 // a JSON object makes some models put a JSON string inside the "transcription" field.
 const TRANSCRIPTION_JSON_REPLY_INSTRUCTION =
@@ -269,7 +274,7 @@ export function fromRunner(
       modelSelection: input.modelSelection,
       attachments: input.attachments,
       responseTimeout: input.responseTimeout,
-      prompt: CAPTCHA_ANSWER_PROMPT,
+      prompt: captchaAnswerPrompt(input.accessibilityTree),
       outputSchema: CaptchaAnswerOutput,
     });
   });

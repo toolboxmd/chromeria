@@ -265,6 +265,13 @@ const solveCaptchaOutcome = (
   ...(detail === undefined ? {} : { detail }),
 });
 
+const treeOf = (snapshot: PreviewAutomationSnapshot): string | undefined =>
+  typeof snapshot.accessibilityTree === "string"
+    ? snapshot.accessibilityTree
+    : snapshot.accessibilityTree === undefined || snapshot.accessibilityTree === null
+      ? undefined
+      : JSON.stringify(snapshot.accessibilityTree);
+
 export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
   input: PreviewAutomationSolveCaptchaInput,
 ) {
@@ -321,10 +328,10 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
   const textGeneration = textGenerationOption.value;
   const wallMs = input.timeoutMs ?? SOLVE_CAPTCHA_WALL_MS;
   const startedAt = yield* Clock.currentTimeMillis;
-  const askSolver = Effect.fn("PreviewToolkit.solveCaptcha.askSolver")(function* (image: {
-    readonly mimeType: string;
-    readonly data: string;
-  }) {
+  const askSolver = Effect.fn("PreviewToolkit.solveCaptcha.askSolver")(function* (
+    image: { readonly mimeType: string; readonly data: string },
+    accessibilityTree: string | undefined,
+  ) {
     const bytes = Buffer.from(image.data, "base64");
     const attachmentId = createPendingAttachmentId(".png");
     const file = path.join(serverConfig.attachmentsDir, `${attachmentId}.png`);
@@ -359,6 +366,7 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
           },
         ],
         responseTimeout: `${remainingSeconds} seconds` as `${number} seconds`,
+        accessibilityTree,
       })
       .pipe(Effect.orElseSucceed(() => null));
     yield* fileSystem.remove(file, { force: true }).pipe(Effect.orElseSucceed(() => undefined));
@@ -366,13 +374,15 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
   });
   for (let pass = 0; pass < SOLVE_CAPTCHA_MAX_PASSES; pass++) {
     if ((yield* Clock.currentTimeMillis) - startedAt > wallMs) break;
-    const before = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
+    const beforeResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
       ...target,
       pixelsRequired: true,
-    });
+    }).pipe(Effect.option);
+    if (beforeResult._tag === "None") break;
+    const before = beforeResult.value;
     const beforeImage = "data" in before.screenshot ? before.screenshot : undefined;
     if (beforeImage === undefined) break;
-    const answer = yield* askSolver(beforeImage);
+    const answer = yield* askSolver(beforeImage, treeOf(before));
     if (answer === null || answer.present !== true) break;
     const plan = captchaPlan(answer);
     if (plan === null) break;
@@ -380,13 +390,15 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
       Effect.option,
     );
     if (acted._tag === "None") continue;
-    const after = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
+    const afterResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
       ...target,
       pixelsRequired: true,
-    });
-    const afterImage = "data" in after.screenshot ? after.screenshot : undefined;
+    }).pipe(Effect.option);
+    if (afterResult._tag === "None") continue;
+    const afterImage =
+      "data" in afterResult.value.screenshot ? afterResult.value.screenshot : undefined;
     if (afterImage === undefined) continue;
-    const recheck = yield* askSolver(afterImage);
+    const recheck = yield* askSolver(afterImage, treeOf(afterResult.value));
     if (recheck !== null && recheck.present === false)
       return solveCaptchaOutcome(true, false, answer.kind, undefined);
   }

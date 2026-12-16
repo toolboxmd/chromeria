@@ -38,7 +38,10 @@ import { claimPreviewRecording, layerStandard, solveCaptcha } from "./handlers.t
 import * as Manager from "../../../preview/Manager.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as TextGeneration from "../../../textGeneration/TextGeneration.ts";
-import type { CaptchaAnswerGenerationResult } from "@t3tools/provider-core/server/textGeneration";
+import type {
+  CaptchaAnswerGenerationInput,
+  CaptchaAnswerGenerationResult,
+} from "@t3tools/provider-core/server/textGeneration";
 
 it.effect("preview_open navigates the opened tab to a dev server in one tool call", () =>
   Effect.scoped(
@@ -375,6 +378,7 @@ it.effect.each([
   ([scenario, secondText]) => {
     let reveals = 0;
     let solverCalls = 0;
+    let lastSolverInput: CaptchaAnswerGenerationInput | undefined;
     const database = Sqlite.layerMemory.pipe(
       Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-solve-captcha-" })),
       Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
@@ -395,8 +399,9 @@ it.effect.each([
             generateBranchName: () => Effect.die("unused"),
             generateThreadTitle: () => Effect.die("unused"),
             generateReviewGuide: () => Effect.die("unused"),
-            generateCaptchaAnswer: () =>
+            generateCaptchaAnswer: (input) =>
               Effect.sync(() => {
+                lastSolverInput = input;
                 solverCalls++;
                 const plan: CaptchaAnswerGenerationResult = {
                   present: true,
@@ -497,6 +502,8 @@ it.effect.each([
         const result = yield* solveCaptcha({ tabId }).pipe(
           Effect.provideService(Invocation.McpInvocationContext, recordingScope),
         );
+        // The solver reads the page tree, not pixels alone: refs must reach it.
+        expect(JSON.stringify(lastSolverInput)).toContain("captcha");
         if (scenario === "solved") {
           expect(result).toMatchObject({ solved: true, revealed: false });
           expect(reveals).toBe(0);
