@@ -4959,7 +4959,8 @@ it.live(
           "preview_open",
           {
             ...route,
-            url: "https://example.test/",
+            // A public page gets human-paced input, so the click still reads element geometry first.
+            url: "https://example.com/",
             show: false,
             clientRequestId: "browser-page-wait-opening",
           },
