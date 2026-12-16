@@ -272,6 +272,10 @@ vi.mock("../features/promachos/PromachosTimestampReveal", () => ({
   PromachosTimestampReveal: ({ children }: { children?: ReactNode }) => children,
   PromachosTimestampRow: ({ children }: { children?: ReactNode }) => children,
 }));
+// Fork: in-feed input focus reads keyboard-controller's native focus events.
+vi.mock("../features/threads/useScrollViewInputFocus", () => ({
+  useScrollViewInputFocus: () => ({ focused: false, attachScrollView: () => {} }),
+}));
 // Fork: a Promachos bubble's reply swipe is a gesture wrapper around it.
 vi.mock("../features/promachos/PromachosBubbleReplySwipe", () => ({
   PromachosBubbleReplySwipe: ({ children }: { children?: ReactNode }) => children,

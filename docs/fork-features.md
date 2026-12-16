@@ -1804,6 +1804,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
   "purpose": "Chat with the Promachos in bubbles from his persona home, using Prism for the initial launch.",
   "issues": [
     "https://github.com/toolboxmd/chromeria/issues/1339",
+    "https://github.com/toolboxmd/chromeria/issues/1352",
     "https://github.com/toolboxmd/chromeria/issues/175",
     "https://github.com/toolboxmd/chromeria/issues/898",
     "https://github.com/toolboxmd/chromeria/issues/902",
@@ -1833,6 +1834,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
     "apps/web/src/components/files/PdfFirstPage.tsx",
     "apps/mobile/src/features/mail/OutboundMailCard.tsx",
     "apps/mobile/src/features/mail/useOutboundMail.ts",
+    "apps/mobile/src/features/threads/useScrollViewInputFocus.ts",
     "apps/mobile-nitro/src/features/mail/OutboundMailCard.tsx",
     "apps/mobile-nitro/src/state/outboundMail.ts",
     "apps/server/src/promachos/PromachosHome.test.ts",
@@ -1873,6 +1875,7 @@ Child creation paths are owned by child-threads and shared with thread-people.
   "upstreamFiles": [
     "apps/server/benchmarks/transferBudgetV2.integration.test.ts",
     "packages/client-runtime/src/work-log/threadFeed.ts",
+    "patches/react-native-keyboard-controller@1.23.0.patch",
     "apps/mobile/src/components/ui/Button.android.tsx",
     "apps/mobile/src/features/home/thread-swipe-actions.tsx",
     "apps/mobile/src/features/threads/UsageLimitRecoveryCard.tsx",
