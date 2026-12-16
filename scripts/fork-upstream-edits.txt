@@ -1152,3 +1152,6 @@ packages/provider-opencode/src/server/status.test.ts
 packages/provider-opencode/src/server/status.ts
 packages/shared/src/model.test.ts
 packages/shared/src/model.ts
+apps/server/src/textGeneration/OpenCode2TextGeneration.fixture.ts
+apps/server/src/textGeneration/OpenCode2TextGeneration.test.ts
+packages/provider-opencode/src/server/v2/textGeneration.ts
