@@ -1,9 +1,22 @@
+import { PreviewAutomationSelectResult, type PreviewEvaluateWorld } from "@t3tools/contracts";
+import * as PeerAuthority from "../../../peer/PeerAuthority.ts";
+import * as ServerBrowser from "../../../preview/ServerBrowser.ts";
+import { externalReplay, requestDigest } from "../../McpRequestReceipts.ts";
+import { interactiveAuthority } from "../../../peer/PeerAuthorityRecord.ts";
+import { CurrentRequest } from "../../McpRequestReceipts.ts";
+import { loadCaller } from "../../threadAccess.ts";
+import { assertSameLink, callerLinkOrigin } from "../../linkOrigin.ts";
+import * as Option from "effect/Option";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Clock from "effect/Clock";
+import * as Path from "effect/Path";
 import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import {
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  NativeBrowserDownloadAssetResource,
+  PreviewAutomationUploadInput,
   PREVIEW_RECORDING_STOP_TIMEOUT_MS,
   PreviewAutomationRecordingTransferError,
   PreviewAutomationRecordingDesktopUpdateRequiredError,
@@ -13,6 +26,8 @@ import {
   type ToolActivityIcon,
   type ThreadId,
   type PreviewAutomationOperation,
+  type PreviewAutomationFillCredentialResult,
+  type PreviewAutomationSaveSecretResult,
   type PreviewAutomationOpenInput,
   type PreviewAutomationRecordingStatus,
   type PreviewAutomationResizeResult,
@@ -20,19 +35,32 @@ import {
   type PreviewAutomationSnapshot,
   type PreviewAutomationSnapshotMetadata,
   type PreviewAutomationStatus,
+  type PreviewAutomationSolveCaptchaInput,
+  type PreviewAutomationAction,
   type PreviewTabId,
 } from "@t3tools/contracts";
+import {
+  type CaptchaAnswerGenerationResult,
+  type CaptchaWidgetKind,
+} from "@t3tools/provider-core/server/textGeneration";
 
 import {
   parseAttachmentUuid,
   parseAttachmentFileExtension,
   PENDING_ATTACHMENT_THREAD_SEGMENT,
+  createPendingAttachmentId,
   toSafeThreadAttachmentSegment,
 } from "../../../attachmentStore.ts";
 import { resolveAttachmentRelativePath } from "../../../attachmentPaths.ts";
 import * as ServerConfig from "../../../config.ts";
+import { recordCredentialFill } from "../../../preview/CredentialAudit.ts";
+import * as Manager from "../../../preview/Manager.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
+import * as TextGeneration from "../../../textGeneration/TextGeneration.ts";
+import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSettings";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import * as AttachmentStaging from "../../../assets/AttachmentStaging.ts";
 import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
 import { PreviewSnapshotToolkit, PreviewStandardToolkit, PreviewToolkit } from "./tools.ts";
 
@@ -50,6 +78,27 @@ function normalizePreviewOpenInput(input: PreviewAutomationOpenInput): PreviewAu
   };
 }
 
+const decodePortableDownloads = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      fileName: Schema.String.check(Schema.isMaxLength(255)),
+      resource: NativeBrowserDownloadAssetResource,
+      sizeBytes: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1024 * 1024 * 1024 })),
+      completedAt: Schema.String.check(Schema.isMaxLength(64)),
+    }),
+  ),
+);
+
+const isReportedEvaluation = (
+  result: unknown,
+): result is { readonly value: unknown; readonly evaluatedIn: PreviewEvaluateWorld } =>
+  typeof result === "object" &&
+  result !== null &&
+  Object.keys(result).length === 2 &&
+  "value" in result &&
+  "evaluatedIn" in result &&
+  (result.evaluatedIn === "isolated" || result.evaluatedIn === "main");
+
 const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   operation: PreviewAutomationOperation,
   input: unknown,
@@ -57,13 +106,14 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   tabId?: PreviewTabId,
 ): Effect.fn.Return<
   { result: A; toolIcon?: ToolActivityIcon },
-  import("@t3tools/contracts").PreviewAutomationError,
+  | import("@t3tools/contracts").PreviewAutomationError
+  | import("@t3tools/contracts").OrchestratorMcpFailure,
   McpInvocationContext.McpInvocationContext | PreviewAutomationBroker.PreviewAutomationBroker
 > {
   const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   let targetTabId = tabId;
-  const result = yield* broker.invoke<A>({
+  const response = yield* broker.invoke<A>({
     onTargetTab: (resolvedTabId) => {
       targetTabId = resolvedTabId;
     },
@@ -73,7 +123,40 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(tabId === undefined ? {} : { tabId }),
   });
-  if (["status", "open", "navigate", "snapshot"].includes(operation)) return { result };
+  // A remote caller cannot use a destination-local path or private download URL.
+  const result =
+    scope.client?.linked === true &&
+    interactiveAuthority(scope.authority)?.envelope.requestOwner !== undefined &&
+    typeof response === "object" &&
+    response !== null &&
+    "downloads" in response
+      ? {
+          ...response,
+          downloads: yield* decodePortableDownloads(response.downloads).pipe(
+            Effect.mapError(
+              () =>
+                // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
+                new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message: "Portable native browser downloads are unsupported by this host.",
+                }),
+            ),
+          ),
+        }
+      : response;
+  // A fill's result carries only vault data, so no live page URL rides along with it.
+  if (
+    [
+      "status",
+      "open",
+      "navigate",
+      "snapshot",
+      "recordingStop",
+      "fillCredential",
+      "saveSecret",
+    ].includes(operation)
+  )
+    return { result };
   const statusTabId =
     (operation !== "evaluate" && typeof result === "object" && result !== null
       ? (result as { tabId?: PreviewTabId }).tabId
@@ -96,6 +179,26 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   };
 });
 
+/** Labels of the links a fill acts for; empty for local work. The broker repeats the check before typing. */
+const authorizeVaultLogin = Effect.gen(function* () {
+  const caller = yield* loadCaller();
+  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
+  // Linked work, known from its durable authority, gets refusals naming its link's settings.
+  const links = Option.isSome(authority)
+    ? yield* authority.value.authorizeVault(
+        yield* McpInvocationContext.requireThreadScope(caller.scope, "preview_fill_credential"),
+      )
+    : [];
+  yield* McpInvocationContext.requireThreadMcpCapability("preview");
+  if (Option.isNone(authority) && callerLinkOrigin(caller) !== undefined)
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message:
+        "Linked callers cannot use this environment's credential vault without a current link grant.",
+    });
+  return links;
+});
+
 const invokeTargeted = <A extends object>(
   operation: PreviewAutomationOperation,
   input: {
@@ -113,9 +216,291 @@ const invokeTargeted = <A extends object>(
   );
 };
 
+// One bounded solve per call: two passes, one action each, inside a wall budget; a failed
+// solve reveals the tab for the person instead of stalling the caller.
+const SOLVE_CAPTCHA_MAX_PASSES = 2;
+const SOLVE_CAPTCHA_WALL_MS = 60_000;
+
+const captchaPlan = (
+  answer: CaptchaAnswerGenerationResult,
+): {
+  readonly operation: PreviewAutomationAction;
+  readonly input: Record<string, unknown>;
+} | null => {
+  switch (answer.kind) {
+    case "type":
+      return answer.text === undefined
+        ? null
+        : { operation: "type", input: { text: answer.text, locator: answer.locator, clear: true } };
+    case "click":
+      if (answer.locator !== undefined)
+        return { operation: "click", input: { locator: answer.locator } };
+      return answer.x !== undefined && answer.y !== undefined
+        ? { operation: "click", input: { x: answer.x, y: answer.y } }
+        : null;
+    case "drag":
+      return answer.source !== undefined && answer.target !== undefined
+        ? { operation: "drag", input: { source: answer.source, target: answer.target } }
+        : null;
+    case "press":
+      return answer.key === undefined ? null : { operation: "press", input: { key: answer.key } };
+    case "select":
+      return answer.locator !== undefined && answer.values !== undefined && answer.values.length > 0
+        ? { operation: "select", input: { locator: answer.locator, values: answer.values } }
+        : null;
+    default:
+      return null;
+  }
+};
+
+const solveCaptchaOutcome = (
+  solved: boolean,
+  revealed: boolean,
+  kind: CaptchaWidgetKind | undefined,
+  detail: string | undefined,
+) => ({
+  solved,
+  revealed,
+  ...(kind === undefined ? {} : { kind }),
+  ...(detail === undefined ? {} : { detail }),
+});
+
+const treeOf = (snapshot: PreviewAutomationSnapshot): string | undefined =>
+  typeof snapshot.accessibilityTree === "string"
+    ? snapshot.accessibilityTree
+    : snapshot.accessibilityTree === undefined || snapshot.accessibilityTree === null
+      ? undefined
+      : JSON.stringify(snapshot.accessibilityTree);
+
+export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
+  input: PreviewAutomationSolveCaptchaInput,
+) {
+  const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
+  const textGenerationOption = yield* Effect.serviceOption(TextGeneration.TextGeneration);
+  const managerOption = yield* Effect.serviceOption(Manager.PreviewManager);
+  const serverSettingsOption = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const serverConfig = yield* ServerConfig.ServerConfig;
+  const settings =
+    serverSettingsOption._tag === "Some"
+      ? yield* serverSettingsOption.value.getSettings.pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("Could not read fallback model settings for the captcha solver.", {
+              cause,
+            }),
+          ),
+          Effect.mapError(
+            () =>
+              new OrchestratorMcpFailure({
+                code: "capability_denied",
+                message: "Could not read fallback model settings.",
+              }),
+          ),
+        )
+      : null;
+  const preferred = settings?.defaultModelSelection ?? null;
+  // The eyes gate lives in TextGeneration.make, which knows every instance's driver;
+  // a blind preferred model falls back there instead of here guessing from settings.
+  const selection =
+    settings === null
+      ? null
+      : (preferred ?? fallbackTextGenerationModelSelection(settings.providerInstances, () => true));
+  const status = yield* invokeTargeted<PreviewAutomationStatus>("status", { tabId: input.tabId });
+  const tabId = input.tabId ?? status.tabId ?? undefined;
+  const target = { tabId };
+  const reveal = () =>
+    tabId === undefined || managerOption._tag === "None"
+      ? Effect.succeed(false)
+      : managerOption.value
+          .requestReveal({ threadId: scope.thread.threadId, tabId, force: true })
+          .pipe(
+            Effect.as(true),
+            Effect.orElseSucceed(() => false),
+          );
+  if (textGenerationOption._tag === "None" || selection === null)
+    return solveCaptchaOutcome(
+      false,
+      yield* reveal(),
+      undefined,
+      "No text-generation provider can read the page.",
+    );
+  const textGeneration = textGenerationOption.value;
+  const wallMs = input.timeoutMs ?? SOLVE_CAPTCHA_WALL_MS;
+  const startedAt = yield* Clock.currentTimeMillis;
+  const askSolver = Effect.fn("PreviewToolkit.solveCaptcha.askSolver")(function* (
+    image: { readonly mimeType: string; readonly data: string },
+    accessibilityTree: string | undefined,
+  ) {
+    const bytes = Buffer.from(image.data, "base64");
+    const attachmentId = createPendingAttachmentId(".png");
+    const file = path.join(serverConfig.attachmentsDir, `${attachmentId}.png`);
+    yield* fileSystem.writeFile(file, bytes).pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("Could not stage the captcha capture.", { cause }),
+      ),
+      Effect.mapError(
+        () =>
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Could not stage the captcha capture.",
+          }),
+      ),
+    );
+    const remainingSeconds = Math.max(
+      1,
+      Math.floor((wallMs - ((yield* Clock.currentTimeMillis) - startedAt)) / 1000),
+    );
+    const answer = yield* textGeneration
+      .generateCaptchaAnswer({
+        cwd: process.cwd(),
+        modelSelection: selection,
+        projectId: null,
+        attachments: [
+          {
+            type: "image",
+            id: attachmentId,
+            name: "captcha.png",
+            mimeType: image.mimeType,
+            sizeBytes: bytes.length,
+          },
+        ],
+        responseTimeout: `${remainingSeconds} seconds` as `${number} seconds`,
+        accessibilityTree,
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    yield* fileSystem.remove(file, { force: true }).pipe(Effect.orElseSucceed(() => undefined));
+    return answer;
+  });
+  for (let pass = 0; pass < SOLVE_CAPTCHA_MAX_PASSES; pass++) {
+    if ((yield* Clock.currentTimeMillis) - startedAt > wallMs) break;
+    const beforeResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
+      ...target,
+      pixelsRequired: true,
+    }).pipe(Effect.option);
+    if (beforeResult._tag === "None") break;
+    const before = beforeResult.value;
+    const beforeImage = "data" in before.screenshot ? before.screenshot : undefined;
+    if (beforeImage === undefined) break;
+    const answer = yield* askSolver(beforeImage, treeOf(before));
+    if (answer === null || answer.present !== true) break;
+    const plan = captchaPlan(answer);
+    if (plan === null) break;
+    const acted = yield* invokeTargeted<object>(plan.operation, { ...target, ...plan.input }).pipe(
+      Effect.option,
+    );
+    if (acted._tag === "None") continue;
+    const afterResult = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
+      ...target,
+      pixelsRequired: true,
+    }).pipe(Effect.option);
+    if (afterResult._tag === "None") continue;
+    const afterImage =
+      "data" in afterResult.value.screenshot ? afterResult.value.screenshot : undefined;
+    if (afterImage === undefined) continue;
+    const recheck = yield* askSolver(afterImage, treeOf(afterResult.value));
+    if (recheck !== null && recheck.present === false)
+      return solveCaptchaOutcome(true, false, answer.kind, undefined);
+  }
+  return solveCaptchaOutcome(false, yield* reveal(), undefined, "The widget survived two passes.");
+});
+
 const decodeActInput = Record.map(PreviewAutomationActInputs, (schema) =>
   Schema.decodeUnknownEffect(schema),
 );
+const decodeUploadIntent = Schema.decodeUnknownEffect(PreviewAutomationUploadInput);
+const uploadPreviewFiles = Effect.fn("PreviewToolkit.upload")(function* (untrusted: unknown) {
+  const refused = () =>
+    new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message:
+        "Provide either local paths or verified artifacts for the exact current browser opening (20 files/100 MiB).",
+    });
+  const input = yield* decodeUploadIntent(untrusted).pipe(Effect.mapError(refused));
+  const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
+  if (input.artifacts === undefined) {
+    if (input.paths === undefined || (scope.client?.linked === true && input.paths.length > 0))
+      return yield* refused();
+    return yield* invokeTargeted<object>("upload", input, input.timeoutMs);
+  }
+  const resource = input.resource;
+  const request = yield* CurrentRequest;
+  const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
+  const staging = yield* Effect.serviceOption(AttachmentStaging.AttachmentStaging);
+  const browser = yield* Effect.serviceOption(ServerBrowser.ServerBrowser);
+  if (
+    resource === undefined ||
+    request === undefined ||
+    Option.isNone(authority) ||
+    Option.isNone(staging) ||
+    Option.isNone(browser) ||
+    browser.value.authorizeViewer === undefined ||
+    resource.environmentId !== scope.environmentId ||
+    resource.threadId !== scope.thread.threadId ||
+    (input.tabId !== undefined && input.tabId !== resource.tabId)
+  )
+    return yield* refused();
+  const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+  const actual = browser.value.authorizeViewer;
+  const current = authority.value
+    .recheckInvocation(scope, "preview", resource.threadId)
+    .pipe(Effect.andThen(actual(resource).pipe(Effect.mapError(refused))), Effect.asVoid);
+  yield* current;
+  const previous = yield* externalReplay<object>();
+  if (Option.isSome(previous)) {
+    yield* current;
+    return { ...previous.value };
+  }
+  const status = yield* broker.invoke<PreviewAutomationStatus>({
+    scope,
+    operation: "status",
+    input: {},
+    tabId: resource.tabId,
+    updateCurrentTab: false,
+  });
+  if (
+    status.resource === undefined ||
+    requestDigest(status.resource) !== requestDigest(resource) ||
+    status.control?.owner === "human" ||
+    (status.control?.owner === "agent" && status.control.ownedByCaller !== true)
+  )
+    return yield* refused();
+  const attachments = input.artifacts.map((reference) => ({
+    type: "file" as const,
+    id: reference.attachmentId,
+    name: reference.name,
+    mimeType: reference.mimeType,
+    sizeBytes: reference.sizeBytes,
+  }));
+  const verifiedPaths: Array<string> = [];
+  for (const [index, reference] of input.artifacts.entries()) {
+    yield* current;
+    if (reference.environmentId !== scope.environmentId) return yield* refused();
+    const verified = yield* staging.value.verify(scope, attachments[index]!);
+    if (requestDigest(verified.reference) !== requestDigest(reference)) return yield* refused();
+    yield* current;
+    verifiedPaths.push(verified.path);
+  }
+  yield* staging.value.reserveTransfer(
+    scope,
+    `preview-input:${request.id}`,
+    `preview:${requestDigest(resource)}`,
+    attachments,
+    input.artifacts,
+  );
+  yield* current;
+  return yield* invokeTargeted<object>(
+    "upload",
+    {
+      paths: verifiedPaths,
+      tabId: resource.tabId,
+      ...(input.selector === undefined ? {} : { selector: input.selector }),
+      ...(input.locator === undefined ? {} : { locator: input.locator }),
+      ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+    },
+    input.timeoutMs,
+  );
+});
 
 const UploadedRecordingArtifact = Schema.Struct({
   ...PreviewAutomationRecordingArtifact.fields,
@@ -161,76 +546,141 @@ export const claimPreviewRecording = Effect.fn("PreviewToolkit.claimRecording")(
   if (!currentPath || !finalPath) {
     return yield* new PreviewAutomationRecordingTransferError({ threadId });
   }
-  const fileSystem = yield* FileSystem.FileSystem;
-  const validateFile = (filePath: string) =>
-    fileSystem.stat(filePath).pipe(
-      Effect.filterOrFail(
-        (stat) =>
-          stat.type === "File" &&
-          Number(stat.size) === artifact.sizeBytes &&
-          artifact.sizeBytes > 0 &&
-          artifact.sizeBytes <= PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-        () => new PreviewAutomationRecordingTransferError({ threadId }),
-      ),
+  const { uploadedAttachmentId: _uploadedAttachmentId, ...recording } = artifact;
+  const attachment = {
+    type: "file" as const,
+    id: finalId,
+    name: `recording.${extension}`,
+    mimeType: artifact.mimeType,
+    sizeBytes: artifact.sizeBytes,
+  };
+  const staging = yield* Effect.serviceOption(AttachmentStaging.AttachmentStaging);
+  const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+  if (Option.isSome(staging) && Option.isSome(scope)) {
+    if (scope.value.thread?.threadId !== threadId)
+      return yield* new PreviewAutomationRecordingTransferError({ threadId });
+    const original = yield* McpInvocationContext.requireThreadScope(scope.value, "Recording claim");
+    const authority = yield* Effect.serviceOption(PeerAuthority.PeerAuthority);
+    const authorize = Effect.gen(function* () {
+      if (Option.isSome(authority)) {
+        yield* authority.value.recheckInvocation(original, "preview", threadId);
+      } else if (original.authority !== undefined || original.client?.linked === true) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "Current original preview authority is unavailable.",
+        });
+      } else {
+        yield* McpInvocationContext.requireThreadMcpCapability("preview").pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, original),
+          Effect.mapError(
+            () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; the agent sees only this message
+              new OrchestratorMcpFailure({
+                code: "capability_denied",
+                message: "The original invocation no longer has preview access.",
+              }),
+          ),
+        );
+      }
+    });
+    const resource = yield* staging.value.claimRecording(
+      scope.value,
+      pendingId,
+      attachment,
+      "preview",
+      authorize,
     );
+    return { ...recording, id: finalId, path: finalPath, resource };
+  }
+  // Minimal legacy compositions have no durable acceptance evidence. First
+  // publication is exclusive; an existing path is never guessed to be ours.
+  const fileSystem = yield* FileSystem.FileSystem;
   yield* Effect.gen(function* () {
-    yield* validateFile(currentPath);
-    yield* fileSystem.rename(currentPath, finalPath);
+    const bytes = yield* fileSystem.readFile(currentPath);
+    if (
+      bytes.byteLength !== artifact.sizeBytes ||
+      artifact.sizeBytes < 1 ||
+      artifact.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES
+    )
+      return yield* new PreviewAutomationRecordingTransferError({ threadId });
+    yield* fileSystem.writeFile(finalPath, bytes, { flag: "wx" });
   }).pipe(
-    Effect.catchIf(
-      (cause) =>
-        cause._tag !== "PreviewAutomationRecordingTransferError" &&
-        cause.reason._tag === "NotFound",
-      () => validateFile(finalPath),
-    ),
     Effect.mapError((cause) => new PreviewAutomationRecordingTransferError({ threadId, cause })),
   );
-  const { uploadedAttachmentId: _uploadedAttachmentId, ...recording } = artifact;
-  return { ...recording, id: finalId, path: finalPath };
+  return { ...recording, id: finalId, path: finalPath, resource: undefined };
 });
 
+/** Snapshot access is independent of any renderer, page or tab state. */
+const authorizePreviewTarget = McpInvocationContext.requireThreadMcpCapability("preview").pipe(
+  Effect.andThen(loadCaller()),
+  Effect.flatMap((caller) =>
+    caller.caller === undefined
+      ? Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "Snapshot access needs its authorized calling thread.",
+          }),
+        )
+      : assertSameLink(caller, caller.caller),
+  ),
+);
+
+export const authorizeSnapshot = authorizePreviewTarget;
+
 const handlers = {
-  preview_dialog: McpToolAccess.actsAsCaller((input) =>
-    invokeTargeted<PreviewAutomationStatus>("dialog", input),
+  preview_dialog: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => invokeTargeted<PreviewAutomationStatus>("dialog", input),
+    "external-unknown",
   ),
   preview_status: McpToolAccess.readsAsCaller((input) =>
     invokeTargeted<PreviewAutomationStatus>("status", input ?? {}),
   ),
   // Models often pass a dev server as both `url` and `target`; the target knows the environment.
-  preview_open: McpToolAccess.actsAsCaller(({ target, url, ...input }) =>
-    Effect.gen(function* () {
-      const opened = yield* invokeTargeted<PreviewAutomationStatus>(
-        "open",
-        normalizePreviewOpenInput(
-          target === undefined && url !== undefined ? { ...input, url } : input,
-        ),
-      );
-      if (target === undefined || opened.tabId === null) return opened;
-      return yield* invokeTargeted<PreviewAutomationStatus>("navigate", {
-        target,
-        tabId: opened.tabId,
-      });
-    }),
+  preview_open: McpToolAccess.actsOnResource(
+    "preview",
+    ({ target, url, ...input }) =>
+      Effect.gen(function* () {
+        const opened = yield* invokeTargeted<PreviewAutomationStatus>(
+          "open",
+          normalizePreviewOpenInput(
+            target === undefined && url !== undefined ? { ...input, url } : input,
+          ),
+        );
+        if (target === undefined || opened.tabId === null) return opened;
+        return yield* invokeTargeted<PreviewAutomationStatus>("navigate", {
+          target,
+          tabId: opened.tabId,
+        });
+      }),
+    "external-unknown",
   ),
-  preview_navigate: McpToolAccess.actsAsCaller((input) =>
-    invokeTargeted<PreviewAutomationStatus>("navigate", input, input.timeoutMs),
+  preview_navigate: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => invokeTargeted<PreviewAutomationStatus>("navigate", input, input.timeoutMs),
+    "external-unknown",
   ),
-  preview_resize: McpToolAccess.actsAsCaller((input) =>
-    invokeTargeted<PreviewAutomationResizeResult>("resize", input, input.timeoutMs),
+  preview_resize: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => invokeTargeted<PreviewAutomationResizeResult>("resize", input, input.timeoutMs),
+    "external-unknown",
   ),
-  preview_set_appearance: McpToolAccess.actsAsCaller((input) =>
-    invokeTargeted<PreviewAutomationSetColorSchemeResult>("setColorScheme", input),
+  preview_set_appearance: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => invokeTargeted<PreviewAutomationSetColorSchemeResult>("setColorScheme", input),
+    "external-unknown",
   ),
   preview_snapshot: McpToolAccess.readsAsCaller((input) => {
     const { includeImage, save, ...operationInput } = input ?? {};
     // The saved file is for people, so it keeps the resolution the agent's image is capped below.
-    return invokeTargeted<PreviewAutomationSnapshot | PreviewAutomationSnapshotMetadata>(
-      "snapshot",
-      {
-        ...operationInput,
-        ...(save === true ? { fullScreenshot: true } : {}),
-        ...(includeImage === true || save === true ? {} : { pixelsRequired: false }),
-      },
+    return authorizeSnapshot.pipe(
+      Effect.andThen(
+        invokeTargeted<PreviewAutomationSnapshot | PreviewAutomationSnapshotMetadata>("snapshot", {
+          ...operationInput,
+          ...(save === true ? { fullScreenshot: true } : {}),
+          ...(includeImage === true || save === true ? {} : { pixelsRequired: false }),
+        }),
+      ),
     );
   }),
   preview_act: McpToolAccess.actsAsCaller(({ action, ...input }) =>
@@ -258,35 +708,176 @@ const handlers = {
       ),
     ),
   ),
-  preview_evaluate: McpToolAccess.actsAsCaller(({ tabId, ...input }) =>
-    invoke<unknown>("evaluate", input, undefined, tabId).pipe(
-      Effect.map(({ result, toolIcon }) => ({
-        value: result ?? null,
-        ...(toolIcon ? { toolIcon } : {}),
-      })),
-    ),
+  preview_click: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => invokeTargeted<object>("click", input, input.timeoutMs),
+    "external-unknown",
+  ),
+  preview_type: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => invokeTargeted<object>("type", input, input.timeoutMs),
+    "external-unknown",
+  ),
+  preview_hover: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => invokeTargeted<object>("hover", input, input.timeoutMs),
+    "external-unknown",
+  ),
+  preview_select: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => invokeTargeted<PreviewAutomationSelectResult>("select", input, input.timeoutMs),
+    "external-unknown",
+  ),
+  preview_drag: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => invokeTargeted<object>("drag", input, input.timeoutMs),
+    "external-unknown",
+  ),
+  preview_fill_credential: McpToolAccess.actsOnResource(
+    "preview",
+    (input) =>
+      Effect.gen(function* () {
+        const links = yield* authorizeVaultLogin;
+        const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
+        // The audit line takes nothing from the page: only the matched vault host.
+        const audit = (site: string | null, result: string) =>
+          recordCredentialFill({
+            environmentId: scope.environmentId,
+            threadId: scope.thread.threadId,
+            ...(links.length === 0 ? {} : { links }),
+            item: input.item,
+            field: input.field,
+            site,
+            result,
+          });
+        return yield* invokeTargeted<PreviewAutomationFillCredentialResult>(
+          "fillCredential",
+          input,
+          input.timeoutMs,
+        ).pipe(
+          Effect.tap((result) => audit(result.site, "filled")),
+          Effect.tapError((error) =>
+            audit(null, error._tag === "PreviewCredentialError" ? error.reason : error._tag),
+          ),
+        );
+      }),
+    "external-unknown",
+  ),
+  preview_solve_captcha: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => solveCaptcha(input),
+    "external-unknown",
+  ),
+  // The path names a file on this machine, so a call forwarded from a linked environment is refused.
+  preview_save_secret: McpToolAccess.actsOnResource(
+    "preview",
+    ({ tabId, ...input }) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
+        if (scope.client?.linked === true)
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message:
+              "Calls from a linked environment cannot save page values on this machine, which they cannot read.",
+          });
+        const { result } = yield* invoke<PreviewAutomationSaveSecretResult>(
+          "saveSecret",
+          input,
+          input.timeoutMs,
+          tabId,
+        );
+        return {
+          saved: true as const,
+          path: result.path,
+          length: result.length,
+          tabId: result.tabId,
+        };
+      }),
+    "external-unknown",
+  ),
+  preview_upload: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => uploadPreviewFiles(input),
+    "external-unknown",
+  ),
+  preview_press: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => invokeTargeted<object>("press", input),
+    "external-unknown",
+  ),
+  preview_scroll: McpToolAccess.actsOnResource(
+    "preview",
+    (input) => invokeTargeted<object>("scroll", input),
+    "external-unknown",
+  ),
+  preview_evaluate: McpToolAccess.actsOnResource(
+    "preview",
+    ({ tabId, ...input }) =>
+      invoke<unknown>("evaluate", input, undefined, tabId).pipe(
+        Effect.map(({ result, toolIcon }) => {
+          // Browsers built before the world option return the bare value.
+          const reported = isReportedEvaluation(result) ? result : undefined;
+          return {
+            value: (reported ? reported.value : result) ?? null,
+            ...(reported ? { world: reported.evaluatedIn } : {}),
+            ...(toolIcon ? { toolIcon } : {}),
+          };
+        }),
+      ),
+    "external-unknown",
   ),
   preview_wait_for: McpToolAccess.readsAsCaller((input) =>
     invokeTargeted<object>("waitFor", input, input.timeoutMs),
   ),
-  preview_recording_start: McpToolAccess.actsAsCaller((input) =>
-    invokeTargeted<PreviewAutomationRecordingStatus>("recordingStart", input ?? {}).pipe(
-      Effect.map((status) => ({ ...status, maxSizeBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES })),
-    ),
+  preview_recording_start: McpToolAccess.actsOnResource(
+    "preview",
+    (input) =>
+      invokeTargeted<PreviewAutomationRecordingStatus>("recordingStart", input ?? {}).pipe(
+        Effect.map((status) => ({ ...status, maxSizeBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES })),
+      ),
+    "external-unknown",
   ),
-  preview_recording_stop: McpToolAccess.actsAsCaller((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
-      const { tabId, ...operationInput } = input;
-      const response = yield* invoke<unknown>(
-        "recordingStop",
-        { ...operationInput, transferToEnvironment: true },
-        PREVIEW_RECORDING_STOP_TIMEOUT_MS,
-        tabId,
-      );
-      const artifact = yield* claimPreviewRecording(scope.thread.threadId, response.result);
-      return { ...artifact, ...(response.toolIcon ? { toolIcon: response.toolIcon } : {}) };
-    }),
+  preview_recording_stop: McpToolAccess.actsOnResource(
+    "preview",
+    (input) =>
+      Effect.gen(function* () {
+        yield* authorizePreviewTarget;
+        const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
+        const staging = yield* Effect.serviceOption(AttachmentStaging.AttachmentStaging);
+        const modern =
+          scope.client?.linked === true &&
+          interactiveAuthority(scope.authority)?.envelope.requestOwner !== undefined;
+        const request = yield* CurrentRequest;
+        if ((modern || request !== undefined) && Option.isNone(staging))
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message:
+              "The durable media reference owner is unavailable; recording stop was not dispatched.",
+          });
+        const { tabId, ...operationInput } = input;
+        const response = yield* invoke<unknown>(
+          "recordingStop",
+          { ...operationInput, transferToEnvironment: true },
+          PREVIEW_RECORDING_STOP_TIMEOUT_MS,
+          tabId,
+        );
+        const { resource, ...artifact } = yield* claimPreviewRecording(
+          scope.thread.threadId,
+          response.result,
+        );
+        if (modern && resource !== undefined) {
+          return {
+            resource,
+            tabId: artifact.tabId,
+            mimeType: artifact.mimeType,
+            sizeBytes: artifact.sizeBytes,
+            createdAt: artifact.createdAt,
+            ...(response.toolIcon ? { toolIcon: response.toolIcon } : {}),
+          };
+        }
+        return { ...artifact, ...(response.toolIcon ? { toolIcon: response.toolIcon } : {}) };
+      }),
+    "external-unknown",
   ),
 } satisfies McpToolAccess.Handlers<typeof PreviewToolkit.tools>;
 
