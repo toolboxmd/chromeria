@@ -66,6 +66,7 @@ import * as LegacyV1ThreadImporter from "../src/orchestration-v2/legacy/LegacyV1
 import * as ProjectStore from "../src/orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../src/orchestration-v2/ThreadLaunchService.ts";
+import * as BareLaunch from "../src/orchestration-v2/BareLaunch.ts";
 import * as ThreadManagementService from "../src/orchestration-v2/ThreadManagementService.ts";
 import * as ThreadViewers from "../src/orchestration-v2/ThreadViewers.ts";
 import * as OrchestrationCommandReceipts from "../src/persistence/OrchestrationCommandReceipts.ts";
@@ -775,7 +776,8 @@ export function makeWireBenchmarkServicesLayer(input: WireBenchmarkServicesInput
   ).pipe(Layer.provideMerge(stageProjectsAndWorkspaces));
 
   return Layer.mergeAll(
-    ThreadLaunchService.layer,
+    // Fork: the benchmark never launches bare threads.
+    ThreadLaunchService.layer.pipe(Layer.provide(Layer.mock(BareLaunch.BareLaunch)({}))),
     layerThreadWorktreeRestore,
     VcsStatusBroadcaster.layer.pipe(
       Layer.provide(

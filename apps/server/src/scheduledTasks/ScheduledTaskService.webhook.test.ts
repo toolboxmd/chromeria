@@ -25,6 +25,9 @@ import {
 } from "../../testkit/ScheduledTaskHarness.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 
+// Fork: every schedule save names a purpose.
+const forkUnscopedPurpose = { version: 1, intent: { type: "unscoped" } } as const;
+
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
 
 const waitForSpan = <A, E, R>(work: Effect.Effect<A, E, R>, name: string) =>
@@ -59,6 +62,7 @@ const webhookTaskInput = (overrides: Record<string, unknown> = {}) =>
     workspaceStrategy: { type: "root" },
     modelSelection: { instanceId: "codex", model: "gpt-5.4" },
     runtimeMode: "full-access",
+    purposeIntent: forkUnscopedPurpose,
     interactionMode: "default",
     ...overrides,
   });
@@ -187,7 +191,11 @@ it.effect("dispatches exactly the rendered prompt and logs the delivery", () =>
         deliveryId: deliveries[0]!.id,
       });
       assert.equal(delivery.body, new TextDecoder().decode(pullRequestBody));
-      assert.equal(delivery.renderedPrompt, launched.initialMessage?.text);
+      assert.equal(
+        delivery.renderedPrompt,
+        // Fork: scheduled runs append a self-settle note after the prompt.
+        launched.initialMessage?.text.split("\n\n[T3 Code scheduled run]")[0],
+      );
 
       yield* service.triggerWebhook(requestFor(task));
       const next = framed.exec((yield* Queue.take(launches)).initialMessage?.text ?? "")?.[1];
