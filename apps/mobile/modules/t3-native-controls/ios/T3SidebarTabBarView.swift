@@ -117,7 +117,7 @@ final class T3SidebarTabBarView: ExpoView, UITabBarDelegate {
     ]
     let issueIcon = UIImage(named: "issue", in: iconBundle, compatibleWith: nil)?.withRenderingMode(.alwaysTemplate)
     let symbols = [
-      "threads": "text.bubble", "promachos": "bubble.left.and.bubble.right",
+      "threads": "bubble.left.and.bubble.right", "promachos": "sparkles",
       "workflows": "point.3.connected.trianglepath.dotted", "usage": "chart.bar.xaxis",
       "settings": "gearshape",
     ]
@@ -126,7 +126,7 @@ final class T3SidebarTabBarView: ExpoView, UITabBarDelegate {
       let item = UITabBarItem(title: nil, image: tabIcon(icon), tag: 0)
       item.accessibilityLabel = label
       item.accessibilityIdentifier = "workspace-tab-\(tab)"
-      if tab == "threads" { item.selectedImage = tabIcon(UIImage(systemName: "text.bubble.fill")) }
+      if tab == "threads" { item.selectedImage = tabIcon(UIImage(systemName: "bubble.left.and.bubble.right.fill")) }
       itemsByTab[tab] = item
     }
   }

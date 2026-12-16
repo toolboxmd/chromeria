@@ -25,8 +25,9 @@ export const WORKSPACE_TAB_LABELS = {
 };
 
 export const NAVIGATION_TAB_ICONS = {
-  threads: "text.bubble",
-  promachos: "bubble.left.and.bubble.right",
+  threads: "bubble.left.and.bubble.right",
+  // oxlint-disable-next-line t3code/no-sparkles-icon -- User-selected Promachos tab symbol.
+  promachos: "sparkles",
   pullRequests: PullRequestGlyph.pullRequest,
   issues: "git.issue",
   workflows: "point.3.connected.trianglepath.dotted",
