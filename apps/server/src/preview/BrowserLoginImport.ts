@@ -67,18 +67,16 @@ const make = Effect.gen(function* () {
       message: `source_is_here: This environment holds the shared logins. Open profile "${profileId}" with preview_open instead.`,
     });
 
-  /** The one linked environment whose grant shares logins; its export checks the grant again. */
+  /** A null peer means the source profile is on this environment. */
   const resolveSource = Effect.fn("BrowserLoginImport.resolveSource")(function* (
     scope: McpInvocationContext.McpInvocationScope,
     input: PreviewLoginImportInput,
-    sourceProfileId: string,
   ) {
-    if (input.sourceEnvironmentId === scope.environmentId)
-      return yield* sourceIsHere(sourceProfileId);
-    if (Option.isNone(forwarding)) return yield* unavailable();
+    if (input.sourceEnvironmentId === scope.environmentId) return null;
     if (input.sourceEnvironmentId !== undefined) return input.sourceEnvironmentId;
     if (Option.isSome(authority) && (yield* authority.value.grants).some((g) => g.browserExport))
-      return yield* sourceIsHere(sourceProfileId);
+      return null;
+    if (Option.isNone(forwarding)) return yield* unavailable();
     const listed = yield* forwarding.value.links(scope);
     const sharing = yield* Effect.filter(
       listed.links.filter((link) => link.status !== "expired"),
@@ -128,12 +126,16 @@ const make = Effect.gen(function* () {
       if (hosts.some((host) => isGoogleHost(host, registrableDomain)))
         return yield* loginRefusal("device_bound");
       yield* login.check(input.profileId);
-      source = yield* resolveSource(scope, input, sourceProfileId);
-      if (Option.isNone(forwarding)) return yield* unavailable();
-      const exported = yield* forwarding.value.call(scope, BrowserLoginExportTool, source, {
-        hosts,
-        profileId: sourceProfileId,
-      });
+      source = yield* resolveSource(scope, input);
+      if (source === null && sourceProfileId === input.profileId)
+        return yield* sourceIsHere(sourceProfileId);
+      const snapshot = { hosts, profileId: sourceProfileId };
+      const exported =
+        source === null
+          ? yield* login.export(snapshot)
+          : Option.isSome(forwarding)
+            ? yield* forwarding.value.call(scope, BrowserLoginExportTool, source, snapshot)
+            : yield* unavailable();
       return yield* login.import({
         profileId: input.profileId,
         hosts,
