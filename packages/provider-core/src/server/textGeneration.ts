@@ -121,6 +121,13 @@ export interface TranscriptionPostProcessingResult {
   transcription: string;
 }
 
+/** Drivers whose text-generation runners read image attachments; the captcha solver needs eyes. */
+export const IMAGE_TEXT_GENERATION_DRIVERS: ReadonlySet<string> = new Set([
+  "codex",
+  "claudeAgent",
+  "opencode",
+]);
+
 export type CaptchaWidgetKind = "type" | "click" | "drag" | "press" | "select";
 
 export interface CaptchaAnswerGenerationInput {

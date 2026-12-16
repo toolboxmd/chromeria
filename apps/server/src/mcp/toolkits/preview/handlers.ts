@@ -40,9 +40,10 @@ import {
   type PreviewTabId,
   type ProviderInstanceId,
 } from "@t3tools/contracts";
-import type {
-  CaptchaAnswerGenerationResult,
-  CaptchaWidgetKind,
+import {
+  IMAGE_TEXT_GENERATION_DRIVERS,
+  type CaptchaAnswerGenerationResult,
+  type CaptchaWidgetKind,
 } from "@t3tools/provider-core/server/textGeneration";
 
 import {
@@ -221,8 +222,6 @@ const invokeTargeted = <A extends object>(
 // solve reveals the tab for the person instead of stalling the caller.
 const SOLVE_CAPTCHA_MAX_PASSES = 2;
 const SOLVE_CAPTCHA_WALL_MS = 60_000;
-// The solver needs eyes: only these drivers' text-generation runners read image attachments.
-const IMAGE_TEXT_GENERATION_DRIVERS = new Set(["codex", "claudeAgent", "opencode"]);
 
 const captchaPlan = (
   answer: CaptchaAnswerGenerationResult,
@@ -255,14 +254,6 @@ const captchaPlan = (
       return null;
   }
 };
-
-const pageChanged = (
-  before: PreviewAutomationSnapshot,
-  after: PreviewAutomationSnapshot,
-): boolean =>
-  before.url !== after.url ||
-  before.visibleText !== after.visibleText ||
-  JSON.stringify(before.accessibilityTree) !== JSON.stringify(after.accessibilityTree);
 
 const solveCaptchaOutcome = (
   solved: boolean,
@@ -336,34 +327,30 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
       "No text-generation provider can read the page.",
     );
   const textGeneration = textGenerationOption.value;
+  const wallMs = input.timeoutMs ?? SOLVE_CAPTCHA_WALL_MS;
   const startedAt = yield* Clock.currentTimeMillis;
-  for (let pass = 0; pass < SOLVE_CAPTCHA_MAX_PASSES; pass++) {
-    if ((yield* Clock.currentTimeMillis) - startedAt > SOLVE_CAPTCHA_WALL_MS) break;
-    const before = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
-      ...target,
-      pixelsRequired: true,
-    });
-    const image = "data" in before.screenshot ? before.screenshot : undefined;
-    if (image === undefined) break;
+  const askSolver = Effect.fn("PreviewToolkit.solveCaptcha.askSolver")(function* (image: {
+    readonly mimeType: string;
+    readonly data: string;
+  }) {
     const bytes = Buffer.from(image.data, "base64");
     const attachmentId = createPendingAttachmentId(".png");
-    yield* fileSystem
-      .writeFile(path.join(serverConfig.attachmentsDir, `${attachmentId}.png`), bytes)
-      .pipe(
-        Effect.tapError((cause) =>
-          Effect.logWarning("Could not stage the captcha capture.", { cause }),
-        ),
-        Effect.mapError(
-          () =>
-            new OrchestratorMcpFailure({
-              code: "invalid_request",
-              message: "Could not stage the captcha capture.",
-            }),
-        ),
-      );
+    const file = path.join(serverConfig.attachmentsDir, `${attachmentId}.png`);
+    yield* fileSystem.writeFile(file, bytes).pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("Could not stage the captcha capture.", { cause }),
+      ),
+      Effect.mapError(
+        () =>
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Could not stage the captcha capture.",
+          }),
+      ),
+    );
     const remainingSeconds = Math.max(
-      5,
-      Math.floor((SOLVE_CAPTCHA_WALL_MS - ((yield* Clock.currentTimeMillis) - startedAt)) / 1000),
+      1,
+      Math.floor((wallMs - ((yield* Clock.currentTimeMillis) - startedAt)) / 1000),
     );
     const answer = yield* textGeneration
       .generateCaptchaAnswer({
@@ -382,6 +369,18 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
         responseTimeout: `${remainingSeconds} seconds` as `${number} seconds`,
       })
       .pipe(Effect.orElseSucceed(() => null));
+    yield* fileSystem.remove(file, { force: true }).pipe(Effect.orElseSucceed(() => undefined));
+    return answer;
+  });
+  for (let pass = 0; pass < SOLVE_CAPTCHA_MAX_PASSES; pass++) {
+    if ((yield* Clock.currentTimeMillis) - startedAt > wallMs) break;
+    const before = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
+      ...target,
+      pixelsRequired: true,
+    });
+    const beforeImage = "data" in before.screenshot ? before.screenshot : undefined;
+    if (beforeImage === undefined) break;
+    const answer = yield* askSolver(beforeImage);
     if (answer === null || answer.present !== true) break;
     const plan = captchaPlan(answer);
     if (plan === null) break;
@@ -391,9 +390,15 @@ export const solveCaptcha = Effect.fn("PreviewToolkit.solveCaptcha")(function* (
     if (acted._tag === "None") continue;
     const after = yield* invokeTargeted<PreviewAutomationSnapshot>("snapshot", {
       ...target,
-      pixelsRequired: false,
+      pixelsRequired: true,
     });
-    if (pageChanged(before, after)) return solveCaptchaOutcome(true, false, answer.kind, undefined);
+    // A typed answer changes the page tree too, so solved means the widget itself is gone.
+    if (after.url !== before.url) return solveCaptchaOutcome(true, false, answer.kind, undefined);
+    const afterImage = "data" in after.screenshot ? after.screenshot : undefined;
+    if (afterImage === undefined) continue;
+    const recheck = yield* askSolver(afterImage);
+    if (recheck !== null && recheck.present === false)
+      return solveCaptchaOutcome(true, false, answer.kind, undefined);
   }
   return solveCaptchaOutcome(false, yield* reveal(), undefined, "The widget survived two passes.");
 });

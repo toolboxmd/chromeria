@@ -38,6 +38,7 @@ import { claimPreviewRecording, layerStandard, solveCaptcha } from "./handlers.t
 import * as Manager from "../../../preview/Manager.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as TextGeneration from "../../../textGeneration/TextGeneration.ts";
+import type { CaptchaAnswerGenerationResult } from "@t3tools/provider-core/server/textGeneration";
 
 it.effect("preview_open navigates the opened tab to a dev server in one tool call", () =>
   Effect.scoped(
@@ -373,6 +374,7 @@ it.effect.each([
   "preview_solve_captcha %s solves in-page or reveals the tab",
   ([scenario, secondText]) => {
     let reveals = 0;
+    let solverCalls = 0;
     const database = Sqlite.layerMemory.pipe(
       Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-solve-captcha-" })),
       Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
@@ -394,7 +396,18 @@ it.effect.each([
             generateThreadTitle: () => Effect.die("unused"),
             generateReviewGuide: () => Effect.die("unused"),
             generateCaptchaAnswer: () =>
-              Effect.succeed({ present: true, kind: "type", text: "4821", locator: "#captcha" }),
+              Effect.sync(() => {
+                solverCalls++;
+                const plan: CaptchaAnswerGenerationResult = {
+                  present: true,
+                  kind: "type",
+                  text: "4821",
+                  locator: "#captcha",
+                };
+                // Solved: the re-check sees the widget gone. Not solved: it stands.
+                if (scenario === "solved") return solverCalls === 1 ? plan : { present: false };
+                return solverCalls % 2 === 1 ? plan : { present: true };
+              }),
           }),
         ),
       ),
