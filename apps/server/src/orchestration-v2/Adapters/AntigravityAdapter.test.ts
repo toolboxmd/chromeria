@@ -2896,7 +2896,11 @@ describe("AntigravityAdapter session system prompt", () => {
         const sent = encodeJson(agy.controller().prompts()[0]?.prompt);
         assert.include(sent, "through the Antigravity harness, as gemini-test-low");
         assert.include(sent, "<pull_request_linking>");
-        assert.isUndefined(agy.controller().attachedInput().sessionMeta?.(agyInit("1.5.1")));
+        // Fork: sessionMeta may also be a fixed object (bare Grok sessions).
+        const sessionMeta = agy.controller().attachedInput().sessionMeta;
+        assert.isUndefined(
+          typeof sessionMeta === "function" ? sessionMeta(agyInit("1.5.1")) : sessionMeta,
+        );
       }).pipe(Effect.provide(layerSession)),
   );
 });

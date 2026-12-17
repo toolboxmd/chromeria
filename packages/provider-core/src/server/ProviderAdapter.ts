@@ -1,3 +1,6 @@
+import { ThreadTools } from "@t3tools/contracts";
+import type { ExecutionPurpose } from "@t3tools/contracts";
+import { ThreadBare, type BareSupport } from "@t3tools/contracts";
 import type { OrchestrationV2HistoricalMessage } from "@t3tools/contracts";
 import {
   type AgentFeedbackMode,
@@ -64,6 +67,8 @@ export const ProviderAdapterRuntimeWorkspace = Schema.Struct({
 export type ProviderAdapterRuntimeWorkspace = typeof ProviderAdapterRuntimeWorkspace.Type;
 
 export const ProviderAdapterRuntimePolicy = Schema.Struct({
+  bare: Schema.optional(ThreadBare),
+  tools: Schema.optional(ThreadTools),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   cwd: Schema.NullOr(Schema.String),
@@ -234,6 +239,8 @@ export const ProviderAdapterEvent = Schema.Union([
     providerTurnId: ProviderTurnId,
     runOrdinal: PositiveInt,
     status: Schema.Literals(["completed", "interrupted", "cancelled"]),
+    /** The runtime was closed, so work it owned cannot report further results. */
+    backgroundWork: Schema.optional(Schema.Literal("ended")),
     failure: Schema.Null,
     reason: Schema.optional(Schema.String),
     threadDisposition: Schema.Literals(["reusable", "broken"]),
@@ -251,6 +258,7 @@ export const ProviderAdapterEvent = Schema.Union([
     /** The row the failure lands on; defaults to the turn's `terminal-failure` row. */
     failureItemId: Schema.optional(TurnItemId),
     status: Schema.Literal("failed"),
+    backgroundWork: Schema.optional(Schema.Literal("ended")),
     failure: OrchestrationV2ProviderFailure,
     rateLimited: Schema.optional(Schema.Boolean),
     modelCooldown: Schema.optional(
@@ -588,6 +596,10 @@ export const ProviderAdapterError = Schema.Union([
 export type ProviderAdapterError = typeof ProviderAdapterError.Type;
 
 export interface ProviderAdapterOpenSessionInput {
+  /** Cancels deferred process opens when the configured adapter is replaced. */
+  readonly retired?: Effect.Effect<void>;
+  /** Per-call creation text; cached and loaded sessions never replace their native head. */
+  readonly newSessionInstructions?: string;
   readonly threadId: ThreadId;
   readonly providerSessionId: ProviderSessionId;
   readonly modelSelection: ModelSelection;
@@ -613,6 +625,7 @@ export interface ProviderAdapterEnsureThreadInput {
 
 export interface ProviderAdapterTurnInput {
   readonly agentFeedback?: AgentFeedbackMode;
+  readonly purpose?: ExecutionPurpose;
   readonly appThread: OrchestrationV2AppThread;
   readonly threadId: ThreadId;
   readonly runId: RunId;
@@ -659,6 +672,7 @@ export function resumeTurnInput(input: ProviderAdapterResumeTurnInput): Provider
 }
 
 export interface ProviderAdapterSteerInput {
+  readonly purpose?: ExecutionPurpose;
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly providerThread: OrchestrationV2ProviderThread;
@@ -673,7 +687,18 @@ export interface ProviderAdapterSteerInput {
 export interface ProviderAdapterInterruptInput {
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly providerTurnId: ProviderTurnId;
+  /**
+   * Use Stop's native cancellation scope, including background work the harness
+   * can stop. Set by Stop and explicit cut-ins; the next start may respawn the runtime.
+   */
   readonly requestRuntimeRestart?: boolean;
+  /**
+   * Set with requestRuntimeRestart for an explicit cut-in. Publish stopped work's
+   * ends before the turn terminal. If cancellation is unconfirmed, keep the turn
+   * open and fail so its run still observes that work and no replacement starts.
+   * Stop leaves this unset and keeps the harness's existing stop behavior.
+   */
+  readonly replacementFollows?: true;
 }
 
 export interface ProviderAdapterRuntimeRequestResponseInput {
@@ -711,6 +736,7 @@ export type ProviderAdapterRollbackTarget =
     };
 
 export interface ProviderAdapterRollbackThreadInput {
+  readonly newSessionInstructions?: string;
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly target: ProviderAdapterRollbackTarget;
   readonly providerThreadTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
@@ -822,6 +848,14 @@ export type ProviderAdapterSubagentOutcome = {
 };
 
 export interface ProviderAdapterSessionRuntime {
+  readonly createdSessions?: () => ReadonlyArray<{
+    readonly nativeSessionId: string;
+    readonly text: string;
+    readonly site: "open" | "fallback" | "rollback";
+  }>;
+  readonly getBareReceipt?: (
+    thread: OrchestrationV2ProviderThread,
+  ) => Effect.Effect<import("@t3tools/contracts").BareReceipt>;
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
   readonly providerSessionId: ProviderSessionId;
@@ -845,6 +879,12 @@ export interface ProviderAdapterSessionRuntime {
     providerThread: OrchestrationV2ProviderThread,
     options?: { readonly includeSubagents?: boolean },
   ) => Effect.Effect<boolean>;
+  /** Factual ownership of an ended root's stop: an explicit cut-in, or a
+   * terminal still deferred for live descendants. Omitted when nothing is kept. */
+  readonly endedTurnHold?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly providerTurnId: ProviderTurnId;
+  }) => Effect.Effect<"cut-in" | "descendants" | undefined>;
   /**
    * Set only if all session background tasks and tool calls end with its process. Releasing the
    * session then clears its task roster and interrupts its open tool calls; otherwise threads
@@ -1035,6 +1075,7 @@ export interface ViewedIdlePolicy {
 export class ProviderAdapter extends Context.Service<
   ProviderAdapter,
   {
+    readonly bareSupport?: Effect.Effect<BareSupport>;
     readonly instanceId: ProviderInstanceId;
     readonly driver: ProviderDriverKind;
     /**
