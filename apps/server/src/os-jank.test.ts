@@ -1,7 +1,11 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { CommandAvailability, WindowsShellEnvironment } from "@t3tools/shared/shell";
+import {
+  CommandAvailability,
+  LOGIN_SHELL_CAPTURE_TIMEOUT_MS,
+  WindowsShellEnvironment,
+} from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
@@ -85,8 +89,8 @@ it.effect("waits longer for a login shell that times out at startup", () =>
       Effect.provideService(HostProcess.Platform, "linux"),
       Effect.provideService(HostProcess.Environment, env),
       Effect.provideService(PosixShellProbeExecFile, (file, _args, options) => {
-        // This profile takes 8 seconds while the machine is under load.
-        if (options.timeout < 8_000) {
+        // This profile takes about 15 seconds while the machine is under load.
+        if (options.timeout <= LOGIN_SHELL_CAPTURE_TIMEOUT_MS) {
           throw Object.assign(new Error(`spawnSync ${file} ETIMEDOUT`), { code: "ETIMEDOUT" });
         }
         return "__T3CODE_ENV_PATH_START__\n/opt/tools/bin\n__T3CODE_ENV_PATH_END__\n";
@@ -94,6 +98,26 @@ it.effect("waits longer for a login shell that times out at startup", () =>
       Effect.provide(NodeServices.layer),
     );
 
+    assert.equal(env.PATH, "/opt/tools/bin:/usr/bin");
+  }),
+);
+
+it.effect("hydrates PATH when desktop preparation failed", () =>
+  Effect.gen(function* () {
+    let calls = 0;
+    const env: NodeJS.ProcessEnv = { SHELL: "/bin/bash", PATH: "/usr/bin" };
+
+    yield* fixPath({ shellEnvironmentPrepared: false }).pipe(
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(HostProcess.Environment, env),
+      Effect.provideService(PosixShellProbeExecFile, () => {
+        calls += 1;
+        return "__T3CODE_ENV_PATH_START__\n/opt/tools/bin\n__T3CODE_ENV_PATH_END__\n";
+      }),
+      Effect.provide(NodeServices.layer),
+    );
+
+    assert.equal(calls, 1);
     assert.equal(env.PATH, "/opt/tools/bin:/usr/bin");
   }),
 );
