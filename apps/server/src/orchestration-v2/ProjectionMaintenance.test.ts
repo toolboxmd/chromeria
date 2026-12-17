@@ -186,7 +186,7 @@ function subagentEvents(
 ): ReadonlyArray<OrchestrationV2DomainEvent> {
   const id = NodeId.make("subagent:turn-item-compaction");
   const prompt = revision === 0 ? "Review prompt A. ".repeat(40) : "Review prompt B. ".repeat(40);
-  const progress = `Review progress ${revision}`;
+  const progress = `Review progress ${eventSuffix}`;
   return [
     {
       id: EventId.make(`event:turn-item-compaction:subagent:${eventSuffix}`),
