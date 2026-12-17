@@ -1,3 +1,8 @@
+import { DeviceViewerOpenInput } from "./device.ts";
+import { PreviewViewerOpenInput } from "./preview.ts";
+import { OUTBOUND_MESSAGE_WS_METHODS } from "./outboundMessage.ts";
+import { PROMACHOS_HOME_WS_METHODS } from "./promachosHome.ts";
+import { PROMACHOS_VOICE_WS_METHODS } from "./promachosVoice.ts";
 import * as Schema from "effect/Schema";
 import { GitPreparePullRequestThreadInput, GitRunStackedActionInput } from "./git.ts";
 import {
@@ -15,10 +20,13 @@ import {
 } from "./auth.ts";
 import { PeerLinkLinkPairingInput } from "./peerLink.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
+import { ISSUE_WS_METHODS } from "./issues.ts";
+import { SPECTRUM_WS_METHODS } from "./spectrumRpc.ts";
 import { WS_METHODS } from "./rpc.ts";
 
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
+  [WS_METHODS.providerClearRedeemedReset]: AuthProvidersManageScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
   // An MCP sign-in stores a credential for the agent, as an account sign-in does.
   [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
@@ -29,6 +37,13 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
   // Stopping a server signals its processes, as closing a terminal does.
   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
+  [WS_METHODS.deviceViewerOpen]: AuthOrchestrationReadScope,
+  [WS_METHODS.deviceViewerClose]: AuthOrchestrationReadScope,
+  [WS_METHODS.previewViewerOpen]: AuthOrchestrationReadScope,
+  [WS_METHODS.previewViewerClose]: AuthOrchestrationReadScope,
+  [WS_METHODS.remoteTaskRequest]: AuthOrchestrationOperateScope,
+  [WS_METHODS.remoteTaskStop]: AuthOrchestrationOperateScope,
+  [WS_METHODS.peerGrantsUpdate]: AuthAccessWriteScope,
   [WS_METHODS.serverRunStorageCleanup]: AuthSettingsWriteScope,
   // Restarts the server, as an update does.
   [WS_METHODS.serverReclaimDatabaseSpace]: AuthEnvironmentMaintainScope,
@@ -39,6 +54,14 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Listing models spends the stored API key, so only those who can choose a model may.
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
+  [OUTBOUND_MESSAGE_WS_METHODS.watch]: AuthOrchestrationReadScope,
+  [OUTBOUND_MESSAGE_WS_METHODS.edit]: AuthOrchestrationOperateScope,
+  [OUTBOUND_MESSAGE_WS_METHODS.send]: AuthOrchestrationOperateScope,
+  [OUTBOUND_MESSAGE_WS_METHODS.discard]: AuthOrchestrationOperateScope,
+  [OUTBOUND_MESSAGE_WS_METHODS.chip]: AuthOrchestrationOperateScope,
+  [PROMACHOS_HOME_WS_METHODS.create]: AuthOrchestrationOperateScope,
+  [PROMACHOS_VOICE_WS_METHODS.startVoiceCall]: AuthOrchestrationOperateScope,
+  [PROMACHOS_VOICE_WS_METHODS.getVoiceCallTranscript]: AuthOrchestrationReadScope,
   [WS_METHODS.pullRequestsRunAction]: AuthSourceControlWriteScope,
   [WS_METHODS.pullRequestsUpdate]: AuthSourceControlWriteScope,
   [WS_METHODS.pullRequestsComment]: AuthSourceControlWriteScope,
@@ -62,6 +85,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.pullRequestsGenerateReviewGuide]: AuthOrchestrationOperateScope,
   [WS_METHODS.projectsCreateFromThread]: AuthOrchestrationOperateScope,
   [WS_METHODS.threadsMoveWorkspace]: AuthOrchestrationOperateScope,
+  // Fork: GitHub Issues (toolboxmd/t3code#27).
+  [ISSUE_WS_METHODS.issuesComment]: AuthSourceControlWriteScope,
+  [ISSUE_WS_METHODS.issuesSetState]: AuthSourceControlWriteScope,
   [WS_METHODS.sourceControlCloneRepository]: AuthSourceControlWriteScope,
   [WS_METHODS.sourceControlPublishRepository]: AuthSourceControlWriteScope,
   [WS_METHODS.sourceControlStar]: AuthSourceControlWriteScope,
@@ -117,9 +143,14 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.threadHandoffAdopt]: AuthOrchestrationOperateScope,
   // Send stores and sends a report from a thread's turn: the bar of running that thread.
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
+  // Fork: Spectrum report abandonment (toolboxmd/chromeria#176).
+  [SPECTRUM_WS_METHODS.abandonReport]: AuthOrchestrationOperateScope,
+  [SPECTRUM_WS_METHODS.stop]: AuthOrchestrationOperateScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 
+const isPreviewViewerOpenInput = Schema.is(PreviewViewerOpenInput);
+const isDeviceViewerOpenInput = Schema.is(DeviceViewerOpenInput);
 const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThreadInput);
 const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
 const decodeLinkPairing = Schema.decodeUnknownSync(PeerLinkLinkPairingInput);
@@ -128,6 +159,18 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  if (
+    method === WS_METHODS.previewViewerOpen &&
+    isPreviewViewerOpenInput(input) &&
+    input.operation === "control"
+  )
+    return [AuthOrchestrationReadScope, AuthPreviewOperateScope];
+  if (
+    method === WS_METHODS.deviceViewerOpen &&
+    isDeviceViewerOpenInput(input) &&
+    input.operation === "control"
+  )
+    return [AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {
     const payload = decodePrepareThread(input);
     if (payload.mode === "worktree" && payload.threadId !== undefined)
