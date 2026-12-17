@@ -13,9 +13,18 @@ export type ProviderUsageLimitsReport = ProviderUsageLimitsUpdate & {
   readonly authLabel?: string;
   /** A full reading replaces sparse windows and clears a previous probe failure. */
   readonly complete?: boolean;
-  /** The user withdrew usage access: drop every window and ask for access again. */
-  readonly needsUsageAccess?: true;
-};
+} & (
+    | {
+        /** The user withdrew usage access: drop every window and ask for access again. */
+        readonly needsUsageAccess?: true;
+        readonly usageAccessDenied?: never;
+      }
+    | {
+        /** Fork: the user denied usage access: drop every window and report limits unsupported. */
+        readonly usageAccessDenied: true;
+        readonly needsUsageAccess?: never;
+      }
+  );
 
 export interface ManagedServerProvider {
   /** Cached; pass { fresh: true } before executing updates. */
@@ -33,7 +42,7 @@ export interface ManagedServerProvider {
   readonly streamChanges: Stream.Stream<ServerProvider>;
   /**
    * Merge windows by ID and set any authLabel; an update with no window leaves the snapshot
-   * untouched unless it sets `needsUsageAccess`.
+   * untouched unless it sets `needsUsageAccess` or `usageAccessDenied`.
    */
   readonly applyUsageLimits: (update: ProviderUsageLimitsReport) => Effect.Effect<void>;
 }
