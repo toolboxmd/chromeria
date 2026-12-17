@@ -446,6 +446,13 @@ it.effect(
       assert.strictEqual(child.runs.length, 2);
       assert.deepStrictEqual(child.runs[1]!.modelSelection, selection);
       assert.strictEqual(child.runs[1]!.forkPrismContinuationSourceRunId, run.id);
+      assert.equal(child.runs[0]!.attemptReason, "initial");
+      assert.equal(child.runs[1]!.attemptReason, "retry");
+      assert.equal(child.runs[1]!.retryOfRunId, run.id);
+      assert.include(
+        child.attempts.find((a) => a.runId === child.runs[1]!.id),
+        { attemptReason: "retry", retryOfRunId: run.id, requestedModel: "fixed", effort: "high" },
+      );
       assert.deepStrictEqual((yield* History.readRecoveryState(run.id)).admittedContinuations, [
         { sourceRunId: run.id, successorRunId: child.runs[1]!.id, threadId: childId },
       ]);
@@ -594,6 +601,18 @@ it.effect(
       assert.strictEqual(child.runs.length, 2);
       assert.deepStrictEqual(child.runs[1]!.modelSelection, selection);
       assert.strictEqual(child.runs[1]!.forkPrismContinuationSourceRunId, run.id);
+      assert.equal(child.runs[0]!.attemptReason, "initial");
+      assert.equal(child.runs[1]!.attemptReason, "recovery");
+      assert.equal(child.runs[1]!.retryOfRunId, run.id);
+      assert.include(
+        child.attempts.find((a) => a.runId === child.runs[1]!.id),
+        {
+          attemptReason: "recovery",
+          retryOfRunId: run.id,
+          requestedModel: "fixed",
+          effort: "high",
+        },
+      );
       assert.deepStrictEqual((yield* History.readRecoveryState(run.id)).admittedContinuations, [
         { sourceRunId: run.id, successorRunId: child.runs[1]!.id, threadId: childId },
       ]);

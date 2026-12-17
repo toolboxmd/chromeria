@@ -34,6 +34,7 @@ import {
   restartContinuationRuns,
   restartContinuationSource,
 } from "../childThreads/delegatedFollowups.ts";
+import * as Accounting from "../prism/executionAccounting.ts";
 import * as PrismRecovery from "../prism/RecoveryHooks.ts";
 import { makeOutboundMessages, type OutboundMessages } from "../promachos/OutboundMessages.ts";
 import { ForkDispatchPlans } from "../fork/ForkDispatchPlans.ts";
@@ -9033,6 +9034,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerThreadId: restartProviderThread.id,
       providerTurnId: null,
       reason: "steering_restart",
+      attemptReason: "steer_restart",
+      ...Accounting.modelFields(input.modelSelection),
       deliveryIntent:
         input.command.type === "message.dispatch" &&
         input.command.dispatchMode?.type === "restart_active"
@@ -10627,6 +10630,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       const now = yield* DateTime.now;
       const ordinal = nextRunOrdinal(projection);
+      const accounting = Accounting.dispatchFields(command, modelSelection, ordinal);
       const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
       const targetProviderThread = freshContext
         ? undefined
@@ -10814,7 +10818,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         checkpointId: null,
         contextHandoffId: null,
         ...(command.sourcePlanRef === undefined ? {} : { sourcePlanRef: command.sourcePlanRef }),
-        ...PrismRecovery.continuationRunFields(command),
+        ...accounting.run,
         ...(command.restartContinuationOfRunId === undefined
           ? {}
           : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
@@ -10839,6 +10843,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerThreadId: queuedProviderThread.id,
         providerTurnId: null,
         reason: "initial",
+        ...accounting.attempt,
         status: "pending",
         startedAt: null,
         completedAt: null,
@@ -11066,6 +11071,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const ordinal = nextRunOrdinal(projection);
+    const accounting = Accounting.dispatchFields(command, modelSelection, ordinal);
     const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
     const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
     const rootNodeId = idAllocator.derive.rootNode({ runId });
@@ -11245,7 +11251,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         checkpointId: null,
         contextHandoffId: legacyImportHandoff?.id ?? null,
         ...(command.sourcePlanRef === undefined ? {} : { sourcePlanRef: command.sourcePlanRef }),
-        ...PrismRecovery.continuationRunFields(command),
+        ...accounting.run,
         ...(command.restartContinuationOfRunId === undefined
           ? {}
           : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
@@ -11274,6 +11280,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerThreadId,
         providerTurnId: null,
         reason: "initial",
+        ...accounting.attempt,
         status: "pending",
         startedAt: null,
         completedAt: null,
@@ -12126,7 +12133,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         legacyImportRecoveryHandoff?.id ??
         null,
       ...(command.sourcePlanRef === undefined ? {} : { sourcePlanRef: command.sourcePlanRef }),
-      ...PrismRecovery.continuationRunFields(command),
+      ...accounting.run,
       ...(command.restartContinuationOfRunId === undefined
         ? {}
         : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
@@ -12149,6 +12156,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerThreadId: providerThread.id,
       providerTurnId: null,
       reason: "initial",
+      ...accounting.attempt,
       status: "pending",
       startedAt: null,
       completedAt: null,
@@ -12795,6 +12803,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         interactionMode: command.interactionMode,
       };
       const task: OrchestrationV2Subagent = {
+        ...Accounting.delegationFields(
+          parentRun.id,
+          command.prismRole,
+          command.requestedLane,
+          command.modelSelection,
+        ),
         purpose: delegatedPurpose.purpose,
         ...(command.purposeIntent === undefined ? {} : { purposeIntent: command.purposeIntent }),
         id: taskNodeId,
@@ -13469,6 +13483,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...common,
       type: "subagent.updated",
       payload: {
+        ...Accounting.delegationFields(
+          parentRun.id,
+          command.remoteChild.launch?.prismRole,
+          command.remoteChild.launch?.lane,
+          command.modelSelection,
+        ),
         purpose: resolvedRemotePurpose.purpose,
         ...(command.purposeIntent === undefined ? {} : { purposeIntent: command.purposeIntent }),
         id: taskNodeId,
@@ -13655,6 +13675,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         status,
         ...(command.type === "delegated_task.remote.attach"
           ? {
+              ...(task.requestedModel === undefined
+                ? Accounting.modelFields(command.modelSelection)
+                : {}),
               providerInstanceId: command.modelSelection.instanceId,
               model: command.modelSelection.model,
               modelSelection: command.modelSelection,
