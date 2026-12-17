@@ -1,3 +1,23 @@
+import * as SecretRequestIngress from "./secrets/SecretRequestIngress.ts";
+import { qualifiedAttachmentReader, qualifiedNativeDownloadReader } from "./assets/AssetAccess.ts";
+import { clientHandlers as pendingRequestClientHandlers } from "./childThreads/PendingRequestIngress.ts";
+import * as PendingRequestService from "./childThreads/PendingRequestService.ts";
+import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
+import * as PeerAuthority from "./peer/PeerAuthority.ts";
+import { stopSpectrum } from "./spectrum/humanStopRpc.ts";
+import { abandonScheduledReport } from "./spectrum/humanReportRpc.ts";
+import { SPECTRUM_WS_METHODS } from "@t3tools/contracts";
+import type * as PromachosLaunch from "./promachos/PromachosLaunch.ts";
+import { OUTBOUND_MESSAGE_WS_METHODS } from "@t3tools/contracts";
+import * as PromachosRpc from "./promachos/PromachosRpc.ts";
+import * as PromachosVoiceService from "./promachos/voice/PromachosVoiceService.ts";
+import { withoutPromachosClaims } from "./promachos/PromachosClientCommands.ts";
+import {
+  PROMACHOS_HOME_WS_METHODS,
+  PROMACHOS_VOICE_WS_METHODS,
+  PromachosVoiceCallError,
+  SCHEDULED_TASK_RUNS_WS_METHODS,
+} from "@t3tools/contracts";
 import {
   AgentToolsListError,
   GitCommandError,
@@ -50,6 +70,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthTerminalOperateScope,
   AuthProvidersManageScope,
+  AuthPreviewOperateScope,
   AuthSettingsWriteScope,
   type AuthEnvironmentScope,
   ProviderDriverKind,
@@ -149,7 +170,11 @@ import {
   HttpServerRespondable,
   HttpServerResponse,
 } from "effect/http";
-import { RpcGroup, RpcSerialization, RpcServer } from "effect/rpc";
+import { RpcSerialization, RpcServer } from "effect/rpc";
+import * as Struct from "effect/Struct";
+import * as RpcGroup from "effect/rpc/RpcGroup";
+import * as ForkWsRpc from "./forkWsRpc.ts";
+import * as ScheduledTaskRuns from "./scheduledTaskChecks/runs.ts";
 
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
@@ -168,6 +193,7 @@ import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManag
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
+import { sessionPerson, stampSessionPerson } from "./orchestration-v2/ThreadPeople.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
@@ -258,6 +284,8 @@ import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtoco
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as DeviceService from "./device/DeviceService.ts";
+import * as DeviceHubProxy from "./device/DeviceHubProxy.ts";
+import * as ServerBrowserStream from "./preview/ServerBrowserStream.ts";
 import { remoteSshDeviceHosts } from "./device/localSshDeviceHost.ts";
 import * as PreviewManager from "./preview/Manager.ts";
 import { issueAssetUrl } from "./assets/AssetAccess.ts";
@@ -318,6 +346,10 @@ import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
+import * as ForkIssueService from "./issues/IssueService.ts";
+import { makeIssueRpcHandlers } from "./issues/issueRpcHandlers.ts";
+import * as IssueLinks from "./issueLinks/IssueLinks.ts";
+import { makeIssueLinkRpcHandlers } from "./issueLinks/rpcHandlers.ts";
 import { listLinkedPullRequestThreads } from "./pullRequest/linkedThreads.ts";
 import { pullRequestSyncKey } from "./pullRequest/pullRequestSyncKey.ts";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -352,6 +384,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import * as AgentSessionScanner from "./project/AgentSessionScanner.ts";
 import * as AgentSessionImporter from "./project/AgentSessionImporter.ts";
+import * as ResetRedemptions from "./prism/ResetRedemptions.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import { requestUrl } from "./requestUrl.ts";
 
@@ -1209,7 +1242,7 @@ function projectFileFailureContext(
 const PROVIDER_STATUS_DEBOUNCE_MS = 200;
 
 // Middleware added later wraps middleware added earlier, so instrumentation wraps authorization.
-const ServerWsRpcGroup = WsRpcGroup.middleware(RpcInstrumentation.RpcInstrumentation);
+export const ServerWsRpcGroup = WsRpcGroup.middleware(RpcInstrumentation.RpcInstrumentation);
 
 type ServerWsRpc = RpcGroup.Rpcs<typeof ServerWsRpcGroup>;
 const serverWsRpcs = Array.from(ServerWsRpcGroup.requests.values());
@@ -1222,7 +1255,7 @@ const pickServerWsRpcGroup = <const Tags extends ReadonlyArray<ServerWsRpc["_tag
     ...serverWsRpcs.filter((rpc): rpc is Extract<ServerWsRpc, { readonly _tag: Tags[number] }> =>
       tagSet.has(rpc._tag),
     ),
-  );
+  ).annotateMerge(ServerWsRpcGroup.annotations);
 };
 
 const SERVER_CONFIG_WS_RPC_TAGS = [
@@ -1303,33 +1336,63 @@ type ExtractedWsRpcTag =
   | (typeof ORCHESTRATION_DISPATCH_WS_RPC_TAGS)[number]
   | (typeof VCS_STATUS_AND_WORKSPACE_WS_RPC_TAGS)[number]
   | (typeof TERMINAL_WS_RPC_TAGS)[number];
-type RemainingWsRpc = Exclude<ServerWsRpc, { readonly _tag: ExtractedWsRpcTag }>;
+// Fork RPCs register through their own group (`ForkWsRpc.group`).
+type ForkRpcTag = (typeof ForkWsRpc.methods)[number];
+type RemainingWsRpc = Exclude<ServerWsRpc, { readonly _tag: ExtractedWsRpcTag | ForkRpcTag }>;
 
-// RpcGroup.toLayer derives each handler's requirements by scanning every RPC in
-// the group, so its type cost grows with handlers × RPCs. Register remaining
-// handlers in two disjoint groups to stay below TypeScript's instantiation limit.
-const SPLIT_WS_RPC_PREFIXES = [
-  "server",
-  "pullRequests",
-  "issues",
-  "issueTrackers",
-  "provider",
-  "orchestration",
-] as const;
-type SplitWsRpc = Extract<
-  RemainingWsRpc,
-  { readonly _tag: `${(typeof SPLIT_WS_RPC_PREFIXES)[number]}.${string}` }
->;
+// RpcGroup.toLayer's type cost grows with handlers × RPCs, so with the fork's RPCs the
+// remaining handlers register as three disjoint groups (toolboxmd/chromeria#304).
+const forkRpcTags = new Set<string>(ForkWsRpc.methods);
 const isRemainingWsRpc = (rpc: ServerWsRpc): rpc is RemainingWsRpc =>
-  !EXTRACTED_WS_RPC_TAGS.has(rpc._tag);
-const isSplitWsRpc = (rpc: RemainingWsRpc): rpc is SplitWsRpc =>
-  SPLIT_WS_RPC_PREFIXES.some((prefix) => rpc._tag.startsWith(`${prefix}.`));
-const isOtherWsRpc = (rpc: RemainingWsRpc): rpc is Exclude<RemainingWsRpc, SplitWsRpc> =>
-  !isSplitWsRpc(rpc);
+  !EXTRACTED_WS_RPC_TAGS.has(rpc._tag) && !forkRpcTags.has(rpc._tag);
+type OrchestrationRpc = Extract<
+  RemainingWsRpc,
+  {
+    readonly _tag: (typeof ORCHESTRATION_V2_WS_METHODS)[keyof typeof ORCHESTRATION_V2_WS_METHODS];
+  }
+>;
+const orchestrationMethodSet = new Set<string>(Object.values(ORCHESTRATION_V2_WS_METHODS));
+const isOrchestrationRpc = (rpc: RemainingWsRpc): rpc is OrchestrationRpc =>
+  orchestrationMethodSet.has(rpc._tag);
+type ServerAreaRpc = Extract<
+  Exclude<RemainingWsRpc, OrchestrationRpc>,
+  { readonly _tag: `server.${string}` | `pullRequests.${string}` }
+>;
+const isServerAreaRpc = (rpc: RemainingWsRpc): rpc is ServerAreaRpc =>
+  !isOrchestrationRpc(rpc) && /^(?:server|pullRequests)\./.test(rpc._tag);
+type CoreRpc = Exclude<RemainingWsRpc, OrchestrationRpc | ServerAreaRpc>;
 const remainingWsRpcs = serverWsRpcs.filter(isRemainingWsRpc);
-const SplitWsRpcGroup = RpcGroup.make(...remainingWsRpcs.filter(isSplitWsRpc));
-const OtherWsRpcGroup = RpcGroup.make(...remainingWsRpcs.filter(isOtherWsRpc));
-const RemainingWsRpcGroup = RpcGroup.make(...remainingWsRpcs);
+export const OrchestrationServerWsRpcGroup = RpcGroup.make(
+  ...remainingWsRpcs.filter(isOrchestrationRpc),
+).annotateMerge(ServerWsRpcGroup.annotations);
+export const ServerAreaWsRpcGroup = RpcGroup.make(
+  ...remainingWsRpcs.filter(isServerAreaRpc),
+).annotateMerge(ServerWsRpcGroup.annotations);
+export const CoreServerWsRpcGroup = RpcGroup.make(
+  ...remainingWsRpcs.filter(
+    (rpc): rpc is CoreRpc => !isOrchestrationRpc(rpc) && !isServerAreaRpc(rpc),
+  ),
+).annotateMerge(ServerWsRpcGroup.annotations);
+// The handlers the connection layer builds itself: the remaining core RPCs and the fork's.
+const ConnectionWsRpcGroup = RpcGroup.make(
+  ...serverWsRpcs.filter(
+    (rpc): rpc is Exclude<ServerWsRpc, { readonly _tag: ExtractedWsRpcTag }> =>
+      !EXTRACTED_WS_RPC_TAGS.has(rpc._tag),
+  ),
+);
+// Every partition, for the fork's completeness check.
+export const ServerWsRpcPartitions = [
+  ServerConfigWsRpcGroup,
+  ServerLifecycleAndTelemetryWsRpcGroup,
+  AuthAccessWsRpcGroup,
+  OrchestrationReadWsRpcGroup,
+  OrchestrationDispatchWsRpcGroup,
+  VcsStatusAndWorkspaceWsRpcGroup,
+  TerminalWsRpcGroup,
+  OrchestrationServerWsRpcGroup,
+  ServerAreaWsRpcGroup,
+  CoreServerWsRpcGroup,
+] as const;
 function toAuthAccessStreamEvent(
   change: Exclude<
     PairingGrantStore.BootstrapCredentialChange | SessionStore.SessionCredentialChange,
@@ -1906,7 +1969,9 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
             readBatch.pipe(
               Effect.flatMap((batch) =>
                 batch === null
-                  ? threadManagement.getThreadShell(key.threadId)
+                  ? threadManagement.getThreadShell(key.threadId, {
+                      includeLatestVisibleMessage: true,
+                    })
                   : Effect.succeed(batch.get(key.threadId) ?? null),
               ),
             ),
@@ -2425,6 +2490,7 @@ export const layerServerConfigWsRpc = (options: {
           secretReferences: true,
           secretRequestReferences: true,
           pastedSecretFiles: true,
+          prismUseCreditsSetting: true,
           featureFlags: {
             secretProviders: featureFlags.secretProviders,
           },
@@ -3151,6 +3217,8 @@ export const layerOrchestrationDispatchWsRpc = (options: {
       const intakeContext = yield* Effect.context<
         | ThreadManagementService.ThreadManagementService
         | ThreadLaunchService.ThreadLaunchService
+        | ProjectStore.ProjectStoreV2
+        | GitVcsDriver.GitVcsDriver
         | FileSystem.FileSystem
         | ServerConfig.ServerConfig
         | ServerSettings.ServerSettingsService
@@ -3159,6 +3227,18 @@ export const layerOrchestrationDispatchWsRpc = (options: {
       const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const analytics = yield* AnalyticsService.AnalyticsService;
+      const sessions = yield* SessionStore.SessionStore;
+      // Fork: client-created threads and sharing changes carry the device's person
+      // (toolboxmd/chromeria#170).
+      const dispatchAsSessionPerson = (
+        command: OrchestrationV2Command,
+        sender: { readonly managesProviders: boolean },
+      ) =>
+        stampSessionPerson(
+          sessions,
+          currentSession.sessionId,
+          withoutPromachosClaims(command),
+        ).pipe(Effect.flatMap((stamped) => ThreadMessageIntake.dispatchCommand(stamped, sender)));
       const recordClientCommandAnalytics = (command: OrchestrationV2Command) => {
         const usage = commandFeatureUsage(command);
         return Effect.all(
@@ -3200,7 +3280,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                 .enqueueCommand(
                   (command.type === "prepared-run.retry"
                     ? threadLaunch.retryPreparation(command)
-                    : ThreadMessageIntake.dispatchCommand(
+                    : dispatchAsSessionPerson(
                         ThreadManagementService.withCreationProvenance(command, {
                           createdBy: "user",
                           creationSource:
@@ -3224,7 +3304,10 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                   Effect.tap((result) =>
                     result.replayed ? Effect.void : recordClientCommandAnalytics(command),
                   ),
-                  Effect.map((result) => ({ sequence: result.sequence })),
+                  Effect.map((result) => ({
+                    sequence: result.sequence,
+                    ...("admittedRun" in result ? { admittedRun: result.admittedRun } : {}),
+                  })),
                   Effect.mapError((cause) => {
                     if (cause._tag === "EnvironmentAuthorizationError") return cause;
                     const detail = userFacingDispatchErrorMessage(cause);
@@ -3319,7 +3402,7 @@ export const layerTerminalWsRpc = TerminalWsRpcGroup.toLayer(
   }),
 );
 
-const layerWsRpc = (
+export const layerWsRpc = (
   currentSession: EnvironmentAuth.AuthenticatedSession,
   clientAnalyticsProps: Readonly<Record<string, unknown>>,
   serverBrowser: ServerBrowser.ServerBrowser["Service"],
@@ -3346,11 +3429,15 @@ const layerWsRpc = (
     Layer.effectContext(
       Effect.gen(function* () {
         const currentSessionId = currentSession.sessionId;
+        const qualifiedReader = yield* qualifiedAttachmentReader;
+        const downloadReader = yield* qualifiedNativeDownloadReader;
         const sql = yield* SqlClient.SqlClient;
         const threadManagement = yield* ThreadManagementService.ThreadManagementService;
         const intakeContext = yield* Effect.context<
           | ThreadManagementService.ThreadManagementService
           | ThreadLaunchService.ThreadLaunchService
+          | ProjectStore.ProjectStoreV2
+          | GitVcsDriver.GitVcsDriver
           | FileSystem.FileSystem
           | ServerConfig.ServerConfig
           | ServerSettings.ServerSettingsService
@@ -3359,6 +3446,11 @@ const layerWsRpc = (
         const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
         const projectStore = yield* ProjectStore.ProjectStoreV2;
         const projectService = yield* ProjectService.ProjectService;
+        const promachos = yield* PromachosRpc.makeHandlers;
+        const promachosVoice = yield* Effect.serviceOption(
+          PromachosVoiceService.PromachosVoiceService,
+        );
+        const sessions = yield* SessionStore.SessionStore;
         const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
         const threadWorkspace = yield* ThreadWorkspaceService.ThreadWorkspaceService;
         const threadSearch = yield* ThreadSearch.ThreadSearch;
@@ -3379,6 +3471,7 @@ const layerWsRpc = (
         // The service's messages are built from its own attributes, so they are safe to send.
         const toWorkflowRequestError = (error: Workflows.WorkflowError) =>
           new WorkflowRequestError({ message: error.message });
+        const pendingRequestService = yield* PendingRequestService.PendingRequests;
         const secretRequests = yield* SecretRequests.SecretRequests;
         const feedbackStore = yield* FeedbackStore.FeedbackStore;
         const guestShares = yield* GuestShareService.GuestShareService;
@@ -3387,8 +3480,12 @@ const layerWsRpc = (
         const threadIssues = yield* ThreadIssueService.ThreadIssueService;
         const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
         const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
+        const forkIssues = yield* ForkIssueService.IssueService;
+        const issueLinkHandlers = yield* makeIssueLinkRpcHandlers;
         const pullRequestSync = yield* PullRequestSyncReactor.PullRequestSyncReactor;
         const deviceService = yield* DeviceService.DeviceService;
+        const deviceViewers = yield* DeviceHubProxy.DeviceViewers;
+        const previewViewers = yield* ServerBrowserStream.PreviewViewers;
         const orchestrationEngine = yield* Orchestrator.OrchestratorV2;
         const random = yield* SecureRandom.SecureRandom;
         const serverCommandId = (tag: string) =>
@@ -3406,6 +3503,7 @@ const layerWsRpc = (
                 Effect.orElseSucceed(() => null),
               );
         const usage = yield* UsageService.UsageService;
+        const resetRedemptions = yield* ResetRedemptions.ResetRedemptions;
         const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
         const projectCloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
         const repositoryIdentityResolver =
@@ -3437,11 +3535,13 @@ const layerWsRpc = (
         const storageCleanup = yield* StorageCleanup.StorageCleanup;
         const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
         const serverSettings = yield* ServerSettings.ServerSettingsService;
+        const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
         const peerLinks = yield* PeerLinks.PeerLinks;
         const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
         const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
         const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
         const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+        const peerAuthority = yield* PeerAuthority.PeerAuthority;
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
         const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
         const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
@@ -3464,6 +3564,12 @@ const layerWsRpc = (
           SourceControlRateLimit.Interactive,
           true,
         );
+        const checkPreviewClient = yield* EnvironmentAuth.nativeSessionAuthorization(
+          currentSession,
+          AuthPreviewOperateScope,
+        );
+        const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
+        const authorizePreviewClient = () => runPromise(checkPreviewClient);
         const processDiagnostics = yield* ProcessDiagnostics.ProcessDiagnostics;
         const triage = yield* TriageService.TriageService;
         const hostResources = yield* HostResources.HostResources;
@@ -3614,8 +3720,26 @@ const layerWsRpc = (
         ) {
           return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
         });
+        // Fork: client-created threads carry the device's person (toolboxmd/chromeria#170).
+        const launchThreadAsSessionPerson = (input: PromachosLaunch.PromachosLaunchInput) =>
+          sessionPerson(sessions, currentSessionId).pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestrationV2ThreadLaunchError({
+                  commandId: input.commandId,
+                  projectId: input.projectId,
+                  message: "Could not read this device's person.",
+                  cause,
+                }),
+            ),
+            Effect.flatMap((owner) =>
+              promachos
+                .prepareLaunch({ ...input, owner })
+                .pipe(Effect.flatMap(ThreadMessageIntake.launchThread)),
+            ),
+          );
 
-        const handlers = RemainingWsRpcGroup.of({
+        const handlers = ConnectionWsRpcGroup.of({
           [WS_METHODS.issuesList]: (input) => issues.list(input),
           [WS_METHODS.issuesSummaries]: (input) => issues.summaries(input),
           [WS_METHODS.issuesDetail]: (input) => issues.detail(input),
@@ -3631,6 +3755,10 @@ const layerWsRpc = (
           [WS_METHODS.issueTrackersList]: () => issueTrackers.list,
           [WS_METHODS.issueTrackersConnect]: (input) => issueTrackers.connect(input),
           [WS_METHODS.issueTrackersBindProject]: (input) => issueTrackers.bindProject(input),
+          // Fork: GitHub Issues (toolboxmd/t3code#27).
+          ...makeIssueRpcHandlers(forkIssues),
+          // Fork: Issue links (toolboxmd/t3code#28).
+          ...issueLinkHandlers,
           [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) =>
             threadManagement.stopWorkflow(input),
           [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: (input) =>
@@ -3774,8 +3902,12 @@ const layerWsRpc = (
                         projectId: input.projectId,
                         workspaceStrategy,
                       });
-                      return yield* ThreadMessageIntake.launchThread({
+                      return yield* launchThreadAsSessionPerson({
                         ...(projectCheckStartedAt && { projectCheckStartedAt }),
+                        ...(input.purposeIntent === undefined
+                          ? {}
+                          : { purposeIntent: input.purposeIntent }),
+                        ...(input.prismRole === undefined ? {} : { prismRole: input.prismRole }),
                         commandId: input.commandId,
                         ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
                         ...(input.reuseExistingThread === undefined
@@ -3786,6 +3918,15 @@ const layerWsRpc = (
                         ...(input.generateTitle === undefined
                           ? {}
                           : { generateTitle: input.generateTitle }),
+                        ...(input.tools === undefined ? {} : { tools: input.tools }),
+                        ...(input.bare === undefined
+                          ? {}
+                          : {
+                              bare: input.bare,
+                              bareReadGrant: currentSession.scopes.includes("filesystem:read")
+                                ? { type: "all" as const }
+                                : { type: "none" as const },
+                            }),
                         modelSelection: input.modelSelection,
                         runtimeMode: input.runtimeMode,
                         interactionMode: input.interactionMode,
@@ -3960,9 +4101,19 @@ const layerWsRpc = (
           [WS_METHODS.workflowsSaveDefinition]: (input) =>
             workflowDefinitions.save(input.name, input.source),
           [WS_METHODS.workflowsDeleteDefinition]: (input) => workflowDefinitions.remove(input.name),
+          [SPECTRUM_WS_METHODS.stop]: (input) => stopSpectrum(currentSession, input),
+          [SPECTRUM_WS_METHODS.abandonReport]: (input) =>
+            abandonScheduledReport(currentSession, input),
+          [WS_METHODS.scheduledTasksList]: (_input) =>
+            scheduledTasks.list().pipe(Effect.map(withVisibleWebhookUrls)),
           [WS_METHODS.scheduledTasksSubscribe]: (_input) =>
             scheduledTasks.subscribeList().pipe(Stream.map(withVisibleWebhookUrls)),
-          [WS_METHODS.scheduledTasksUpsert]: (input) => scheduledTasks.upsert(input),
+          [WS_METHODS.scheduledTasksUpsert]: (input) =>
+            scheduledTasks.upsert(input, {
+              bareReadGrant: currentSession.scopes.includes("filesystem:read")
+                ? { type: "all" }
+                : { type: "none" },
+            }),
           [WS_METHODS.scheduledTasksSetEnabled]: (input) =>
             Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
               Effect.andThen(scheduledTasks.setEnabled(input)),
@@ -3992,10 +4143,7 @@ const layerWsRpc = (
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(guestShares.create(input)),
             ),
-          [WS_METHODS.secretsAnswerRequest]: (input) =>
-            Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
-              Effect.andThen(secretRequests.answer(input)),
-            ),
+          ...SecretRequestIngress.clientHandlers(currentSession, secretRequests),
           [WS_METHODS.secretsStorePasted]: (input) =>
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(random.uuidV4().pipe(Effect.orDie)),
@@ -4017,6 +4165,10 @@ const layerWsRpc = (
           [WS_METHODS.scheduledTasksGetWebhookDelivery]: (input) =>
             Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
               Effect.andThen(scheduledTasks.getWebhookDelivery(input)),
+            ),
+          [SCHEDULED_TASK_RUNS_WS_METHODS.list]: (input) =>
+            ScheduledTaskRuns.listTaskRuns(input.id).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
             ),
           [WS_METHODS.serverSearchAcpRegistry]: (input) =>
             acpRegistryCatalog
@@ -4221,19 +4373,38 @@ const layerWsRpc = (
                   detail: "This provider does not bank reset credits.",
                 });
               }
-              const outcome = yield* instance.consumeResetCredit(input.creditId).pipe(
-                Effect.mapError(
-                  (error) =>
-                    new ProviderSetupError({
-                      instanceId: input.instanceId,
-                      operation: "consume-reset-credit",
-                      detail: error.detail,
-                      cause: error,
-                    }),
-                ),
-              );
+              const outcome = yield* resetRedemptions
+                .redeem(
+                  { instanceId: input.instanceId, driver: instance.driverKind },
+                  instance.consumeResetCredit(input.creditId),
+                )
+                .pipe(
+                  Effect.mapError(
+                    (error) =>
+                      new ProviderSetupError({
+                        instanceId: input.instanceId,
+                        operation: "consume-reset-credit",
+                        detail: error.detail,
+                        cause: error,
+                      }),
+                  ),
+                );
               return { outcome };
             }),
+          [WS_METHODS.providerClearRedeemedReset]: Effect.fnUntraced(function* (input) {
+            const instance = yield* providerInstances.getInstance(input.instanceId);
+            if (instance === undefined || !instance.enabled) {
+              return yield* new ProviderSetupError({
+                instanceId: input.instanceId,
+                operation: "clear-redeemed-reset",
+                detail: instance ? "This provider is disabled." : "Provider instance not found.",
+              });
+            }
+            return yield* resetRedemptions.clearRedeemed(
+              { instanceId: input.instanceId, driver: instance.driverKind },
+              instance.snapshot,
+            );
+          }),
           [WS_METHODS.providerAuthStart]: (input) => providerAuth.start(input, currentSessionId),
           [WS_METHODS.providerAuthRespond]: (input) =>
             Effect.annotateCurrentSpan({ instanceId: input.instanceId }).pipe(
@@ -4264,6 +4435,23 @@ const layerWsRpc = (
           [WS_METHODS.serverGetStorageCleanupReport]: () => storageCleanup.reports,
           [WS_METHODS.serverGetDatabaseStorage]: () => databaseStorage.status,
           [WS_METHODS.serverReclaimDatabaseSpace]: () => databaseStorage.requestReclaim,
+          ...pendingRequestClientHandlers(currentSession, pendingRequestService),
+          [WS_METHODS.remoteTaskView]: (input) =>
+            remoteDelegation.view(
+              input.parentThreadId,
+              input.taskId,
+              input.after,
+              input.textOffset,
+              input.resource,
+            ),
+          [WS_METHODS.remoteTaskStop]: (input) =>
+            remoteDelegation.requestStop(
+              input.parentThreadId,
+              input.taskId,
+              `client-stop:${input.clientRequestId}`,
+            ),
+          [WS_METHODS.peerGrantsList]: () => peerAuthority.grants,
+          [WS_METHODS.peerGrantsUpdate]: (input) => peerAuthority.setGrant(input),
           [WS_METHODS.peerLinksList]: (_input) =>
             peerLinks.list.pipe(Effect.map((links) => ({ links }))),
           [WS_METHODS.peerLinksNames]: (_input) =>
@@ -4565,6 +4753,51 @@ const layerWsRpc = (
                 (cause) => new OrchestrationDispatchCommandError({ message: cause.message, cause }),
               ),
             ),
+          [OUTBOUND_MESSAGE_WS_METHODS.watch]: (input) =>
+            Stream.unwrap(
+              threadManagement.outboundMessages.pipe(
+                Effect.map((outboundMessages) => outboundMessages.watch(input)),
+              ),
+            ),
+          [OUTBOUND_MESSAGE_WS_METHODS.edit]: (input) =>
+            threadManagement.outboundMessages.pipe(
+              Effect.flatMap((outboundMessages) => outboundMessages.edit(input)),
+            ),
+          [OUTBOUND_MESSAGE_WS_METHODS.send]: (input) =>
+            threadManagement.outboundMessages.pipe(
+              Effect.flatMap((outboundMessages) =>
+                outboundMessages.send(input, threadManagement.sendToThread),
+              ),
+            ),
+          [OUTBOUND_MESSAGE_WS_METHODS.chip]: (input) =>
+            threadManagement.outboundMessages.pipe(
+              Effect.flatMap((outboundMessages) =>
+                outboundMessages.chip(input, threadManagement.sendToThread),
+              ),
+            ),
+          [OUTBOUND_MESSAGE_WS_METHODS.discard]: (input) =>
+            threadManagement.outboundMessages.pipe(
+              Effect.flatMap((outboundMessages) => outboundMessages.discard(input)),
+            ),
+          [PROMACHOS_HOME_WS_METHODS.create]: (input) => promachos.createHome(input),
+          [PROMACHOS_VOICE_WS_METHODS.startVoiceCall]: (input) =>
+            Option.isSome(promachosVoice)
+              ? promachosVoice.value.startVoiceCall(currentSession, input)
+              : Effect.fail(
+                  new PromachosVoiceCallError({
+                    code: "internal_error",
+                    detail: "Promachos voice service is not configured on this environment.",
+                  }),
+                ),
+          [PROMACHOS_VOICE_WS_METHODS.getVoiceCallTranscript]: (input) =>
+            Option.isSome(promachosVoice)
+              ? promachosVoice.value.getVoiceCallTranscript(currentSession, input)
+              : Effect.fail(
+                  new PromachosVoiceCallError({
+                    code: "internal_error",
+                    detail: "Promachos voice service is not configured on this environment.",
+                  }),
+                ),
           [WS_METHODS.projectsCreateNew]: (input) =>
             managedFolders
               .createNamedProject(input)
@@ -4721,6 +4954,8 @@ const layerWsRpc = (
             Effect.fnUntraced(function* (input) {
               const path = yield* Path.Path;
               if (
+                input.resource._tag === "peer-attachment" ||
+                input.resource._tag === "native-browser-download" ||
                 input.resource._tag === "attachment" ||
                 input.resource._tag === "native-app-icon" ||
                 input.resource._tag === "environment-theme-background" ||
@@ -4731,7 +4966,12 @@ const layerWsRpc = (
                   path.isAbsolute(input.resource.path) &&
                   !isNetworkPath(input.resource.path))
               ) {
-                return yield* issueAssetUrl({ resource: input.resource });
+                return yield* issueAssetUrl({
+                  resource: input.resource,
+                  session: currentSession,
+                  qualifiedReader,
+                  downloadReader,
+                });
               }
               if (input.resource._tag === "draft-workspace-file") {
                 return yield* issueAssetUrl({
@@ -4957,9 +5197,12 @@ const layerWsRpc = (
               .pipe(Effect.tap(() => refreshStatusForCwd(input.cwd))),
           [WS_METHODS.reviewGetBranchCommits]: (input) => review.getBranchCommits(input),
           [WS_METHODS.reviewGetDiffFileContents]: (input) => review.getDiffFileContents(input),
-          [WS_METHODS.previewOpen]: (input) => previewManager.open(input),
-          [WS_METHODS.previewResize]: (input) => previewManager.resize(input),
-          [WS_METHODS.previewAdjust]: (input) => previewManager.adjust(input),
+          [WS_METHODS.previewOpen]: (input) =>
+            previewManager.open({ ...input, authorize: authorizePreviewClient }),
+          [WS_METHODS.previewResize]: (input) =>
+            previewManager.resize(input, authorizePreviewClient),
+          [WS_METHODS.previewAdjust]: (input) =>
+            previewManager.adjust(input, authorizePreviewClient),
           [WS_METHODS.previewClose]: (input) => previewManager.close(input),
           [WS_METHODS.previewList]: (input) => previewManager.list(input),
           [WS_METHODS.previewClearProfile]: (input) => serverBrowser.clearProfile(input.profileId),
@@ -4987,7 +5230,9 @@ const layerWsRpc = (
             threadWorkspaceRoot(input.threadId).pipe(
               Effect.flatMap((workspaceRoot) => deviceService.open(input, { workspaceRoot })),
             ),
-          [WS_METHODS.deviceClose]: (input) => deviceService.close(input),
+          ...DeviceHubProxy.clientHandlers(currentSession, deviceViewers),
+          ...ServerBrowserStream.clientHandlers(currentSession, previewViewers),
+          [WS_METHODS.deviceClose]: (input) => deviceService.close(input).pipe(Effect.asVoid),
           [WS_METHODS.deviceShutdown]: (input) => deviceService.shutdown(input),
           [WS_METHODS.deviceDetail]: (input) => deviceService.detail(input),
           [WS_METHODS.deviceAction]: (input) => deviceService.action(input),
@@ -5020,12 +5265,18 @@ const layerWsRpc = (
               }),
             ),
         });
-        const splitHandlers: Pick<typeof handlers, SplitWsRpc["_tag"]> = handlers;
-        const otherHandlers: Pick<typeof handlers, Exclude<RemainingWsRpc, SplitWsRpc>["_tag"]> =
-          handlers;
+        const orchestrationHandlers: Pick<typeof handlers, OrchestrationRpc["_tag"]> = handlers;
+        const serverAreaHandlers: Pick<typeof handlers, ServerAreaRpc["_tag"]> = handlers;
+        const coreHandlers: Pick<typeof handlers, CoreRpc["_tag"]> = handlers;
         return Context.merge(
-          yield* SplitWsRpcGroup.toHandlers(splitHandlers),
-          yield* OtherWsRpcGroup.toHandlers(otherHandlers),
+          Context.merge(
+            Context.merge(
+              yield* CoreServerWsRpcGroup.toHandlers(coreHandlers),
+              yield* ServerAreaWsRpcGroup.toHandlers(serverAreaHandlers),
+            ),
+            yield* OrchestrationServerWsRpcGroup.toHandlers(orchestrationHandlers),
+          ),
+          yield* ForkWsRpc.group.toHandlers(Struct.pick(handlers, ForkWsRpc.methods)),
         );
       }),
     ),
@@ -5189,6 +5440,12 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+    const issueService = yield* ForkIssueService.IssueService;
+    const issueLinks = yield* IssueLinks.IssueLinks;
+    const peerAuthority = yield* PeerAuthority.PeerAuthority;
+    const deviceViewers = yield* DeviceHubProxy.DeviceViewers;
+    const previewViewers = yield* ServerBrowserStream.PreviewViewers;
+    const promachosVoice = yield* Effect.serviceOption(PromachosVoiceService.PromachosVoiceService);
     const sql = yield* SqlClient.SqlClient;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
@@ -5206,53 +5463,71 @@ export const layer = Layer.unwrap(
                   connection.directFileAttachments,
                 ),
               ),
-            ).pipe(
-              // Handler-context reporters see only request defects, not server-wide defects.
-              Layer.provide(DefectReporter.layer),
-              Layer.provide(AcpRegistrySessions.layer),
-              Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
-              // Installs outlive the connection that started them and lock across clients.
-              Layer.provide(
-                Layer.succeed(
-                  ProviderMaintenanceRunner.ProviderMaintenanceRunner,
-                  providerMaintenanceRunner,
+            )
+              .pipe(
+                // Handler-context reporters see only request defects, not server-wide defects.
+                Layer.provide(DefectReporter.layer),
+                Layer.provide(AcpRegistrySessions.layer),
+                Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+                // Installs outlive the connection that started them and lock across clients.
+                Layer.provide(
+                  Layer.succeed(
+                    ProviderMaintenanceRunner.ProviderMaintenanceRunner,
+                    providerMaintenanceRunner,
+                  ),
                 ),
-              ),
-              Layer.provide(Layer.succeed(NpmRelease.NpmRelease, npmRelease)),
-              Layer.provide(Layer.succeed(ServerSelfUpdate.ServerSelfUpdate, serverSelfUpdate)),
-              // Share server-lifetime PR caches so WS mutations invalidate every client's HTTP diffs.
-              Layer.provide(Layer.succeed(PullRequestService.PullRequestService, pullRequests)),
-              Layer.provide(Layer.succeed(IssueService.IssueService, issues)),
-              Layer.provide(Layer.succeed(ThreadIssueService.ThreadIssueService, threadIssues)),
-              Layer.provide(
-                Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),
-              ),
-              Layer.provide(OtlpEndpointCheck.layer),
-              Layer.provide(
-                Layer.succeed(
-                  PullRequestReviewGuideService.PullRequestReviewGuideService,
-                  reviewGuides,
+                Layer.provide(Layer.succeed(NpmRelease.NpmRelease, npmRelease)),
+                Layer.provide(Layer.succeed(ServerSelfUpdate.ServerSelfUpdate, serverSelfUpdate)),
+                // Share server-lifetime PR caches so WS mutations invalidate every client's HTTP diffs.
+                Layer.provide(Layer.succeed(PullRequestService.PullRequestService, pullRequests)),
+                Layer.provide(Layer.succeed(IssueService.IssueService, issues)),
+                Layer.provide(Layer.succeed(ThreadIssueService.ThreadIssueService, threadIssues)),
+                Layer.provide(
+                  Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),
                 ),
-              ),
-              Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
-              Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
-              Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
-              Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
-              Layer.provide(Layer.succeed(ThreadHandoff.ThreadHandoff, threadHandoff)),
-              Layer.provide(
-                SourceControlDiscovery.layer.pipe(
-                  Layer.provide(
-                    SourceControlProviderRegistry.layer.pipe(
-                      Layer.provide(SourceControlBuiltInDrivers.layer),
-                      Layer.provideMerge(GitVcsDriver.layer),
-                      Layer.provide(
-                        VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
+                Layer.provide(OtlpEndpointCheck.layer),
+                Layer.provide(
+                  Layer.succeed(
+                    PullRequestReviewGuideService.PullRequestReviewGuideService,
+                    reviewGuides,
+                  ),
+                ),
+              )
+              .pipe(
+                Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
+                Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
+                Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
+                Layer.provide(
+                  Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing),
+                ),
+                Layer.provide(Layer.succeed(ThreadHandoff.ThreadHandoff, threadHandoff)),
+                Layer.provide(Layer.succeed(ForkIssueService.IssueService, issueService)),
+                Layer.provide(Layer.succeed(IssueLinks.IssueLinks, issueLinks)),
+                Layer.provide(Layer.succeed(PeerAuthority.PeerAuthority, peerAuthority)),
+                Layer.provide(Layer.succeed(DeviceHubProxy.DeviceViewers, deviceViewers)),
+                Layer.provide(Layer.succeed(ServerBrowserStream.PreviewViewers, previewViewers)),
+                Layer.provide(
+                  Option.isSome(promachosVoice)
+                    ? Layer.succeed(
+                        PromachosVoiceService.PromachosVoiceService,
+                        promachosVoice.value,
+                      )
+                    : Layer.empty,
+                ),
+                Layer.provide(
+                  SourceControlDiscovery.layer.pipe(
+                    Layer.provide(
+                      SourceControlProviderRegistry.layer.pipe(
+                        Layer.provide(SourceControlBuiltInDrivers.layer),
+                        Layer.provideMerge(GitVcsDriver.layer),
+                        Layer.provide(
+                          VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
-            ),
           ),
         ),
       ),
