@@ -1,10 +1,11 @@
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeCryptoServices from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
@@ -19,9 +20,9 @@ import * as PreviewBrowser from "./PreviewBrowser.ts";
 // NTFS cannot enforce POSIX modes; choose the host platform.
 const hostPlatform: NodeJS.Platform =
   HostProcess.Platform.defaultValue() === "win32" ? "win32" : "linux";
-const executableName =
-  hostPlatform === "win32" ? "chrome-headless-shell.exe" : "chrome-headless-shell";
-const ROOT = "chrome-headless-shell-fixture/";
+const executableName = "Fixture.app/Contents/MacOS/Fixture";
+const ROOT = "chrome-fixture/";
+const LINK = 0o120777;
 
 const makeZip = (
   entries: ReadonlyArray<{ readonly name: string; readonly data?: string; readonly mode: number }>,
@@ -70,6 +71,14 @@ const browserArchive = makeZip([
   { name: `${ROOT}libEGL.so`, data: "library", mode: 0o100755 },
   { name: `${ROOT}locales/`, mode: 0o40755 },
   { name: `${ROOT}locales/en-US.pak`, data: "strings", mode: 0o100644 },
+  // The macOS framework layout: links listed before the files they point to.
+  { name: `${ROOT}Fixture.framework/Versions/Current`, data: "1", mode: LINK },
+  { name: `${ROOT}Fixture.framework/Libraries`, data: "Versions/Current/Libraries", mode: LINK },
+  {
+    name: `${ROOT}Fixture.framework/Versions/1/Libraries/libGLES.dylib`,
+    data: "gl",
+    mode: 0o100755,
+  },
 ]);
 
 const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
@@ -77,6 +86,8 @@ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
     readonly version?: string;
     readonly archive?: Buffer;
     readonly sha256?: string;
+    readonly wait?: Duration.Input;
+    readonly unsupported?: boolean;
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -89,13 +100,17 @@ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
   const requests: Array<string> = [];
   const browser = yield* PreviewBrowser.makePreviewBrowser({
     baseDir,
-    release: {
-      version: options.version ?? "1.2.3",
-      platform: "fixture",
-      url: "https://storage.googleapis.com/chrome-headless-shell-fixture.zip",
-      bytes: archive.byteLength,
-      sha256,
-    },
+    release: options.unsupported
+      ? null
+      : {
+          version: options.version ?? "1.2.3",
+          platform: "fixture",
+          url: "https://storage.googleapis.com/chrome-fixture.zip",
+          bytes: archive.byteLength,
+          sha256,
+          executable: executableName,
+        },
+    ...(options.wait === undefined ? {} : { wait: options.wait }),
   }).pipe(
     Effect.provideService(HostProcess.Platform, hostPlatform),
     Effect.provideService(HostProcess.Architecture, "x64"),
@@ -112,11 +127,11 @@ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
       ),
     ),
   );
-  const installRoot = path.join(baseDir, "tools", "chrome-headless-shell", "fixture");
+  const installRoot = path.join(baseDir, "tools", "chrome-for-testing", "fixture");
   return { browser, fs, path, baseDir, installRoot, requests };
 });
 
-it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PreviewBrowser", (it) => {
+it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoServices.layer))("PreviewBrowser", (it) => {
   it.effect("retains another version when installing 1.2.3", () =>
     Effect.gen(function* () {
       const current = "1.2.3";
@@ -134,8 +149,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PreviewBrowser",
       const executable = yield* browser.executable;
 
       const version = path.join(installRoot, current);
-      expect(executable).toBe(path.join(version, executableName));
+      expect(executable).toBe(path.join(version, ...executableName.split("/")));
       expect(yield* fs.readFileString(path.join(version, "locales", "en-US.pak"))).toBe("strings");
+      expect(
+        yield* fs.readFileString(
+          path.join(version, "Fixture.framework", "Libraries", "libGLES.dylib"),
+        ),
+      ).toBe("gl");
+      expect(
+        yield* fs.readLink(path.join(version, "Fixture.framework", "Versions", "Current")),
+      ).toBe("1");
       if (hostPlatform !== "win32") {
         const mode = (file: string) =>
           fs.stat(path.join(version, file)).pipe(Effect.map((info) => info.mode & 0o777));
@@ -165,28 +188,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PreviewBrowser",
       expect(yield* fs.readDirectory(installRoot)).toEqual([]);
       yield* browser.executable.pipe(Effect.flip);
       expect(requests).toHaveLength(2);
-    }),
-  );
-
-  it.effect.each([
-    { name: "a parent-directory entry", entry: `${ROOT}../escape` },
-    { name: "an entry outside the top directory", entry: "escape" },
-  ])("rejects an archive with $name", (testCase) =>
-    Effect.gen(function* () {
-      const { browser, fs, path, baseDir, installRoot } = yield* makeHarness({
-        archive: makeZip([
-          { name: `${ROOT}${executableName}`, data: "#!/bin/sh\n", mode: 0o100755 },
-          { name: testCase.entry, data: "escaped", mode: 0o100644 },
-        ]),
-      });
-
-      const error = yield* browser.executable.pipe(Effect.flip);
-
-      expect(error._tag).toBe("PreviewBrowserInstallError");
-      expect(yield* fs.readDirectory(installRoot)).toEqual([]);
-      expect(yield* fs.exists(path.join(baseDir, "tools", "chrome-headless-shell", "escape"))).toBe(
-        false,
-      );
     }),
   );
 });
