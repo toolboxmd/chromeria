@@ -371,6 +371,7 @@ import type {
   MessagesTimelineHistoryControls,
   TimelineTurnNavigation,
 } from "./chat/MessagesTimeline";
+import { resolveTimelineIsAtEnd } from "./chat/MessagesTimeline.logic";
 import { ThreadTimeline } from "./chat/ThreadTimeline";
 import { NativeChildWorkDialog } from "./chat/NativeChildWorkDialog";
 import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
@@ -3705,7 +3706,12 @@ export default function ChatView(props: ChatViewProps) {
     setFeedbackSubmissionsByThreadKey,
     setThreadError,
     setKeepFullHistory,
-    anchorNewTurn,
+    anchorNewTurn: (threadKey, messageId) => {
+      // Fork: a Promachos send from older messages leaves the reader there.
+      if (promachosChat && resolveTimelineIsAtEnd(legendListRef.current?.getState()) === false)
+        return;
+      anchorNewTurn(threadKey, messageId);
+    },
     acknowledgeActiveThreadWoke,
     onSideChat: sideChat.available ? sendSideChatStable : undefined,
     sideChatDisabledReason,

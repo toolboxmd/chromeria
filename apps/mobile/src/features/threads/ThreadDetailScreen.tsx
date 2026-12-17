@@ -1749,7 +1749,9 @@ function ThreadDetailBody(
         scope.aborted ||
         Platform.OS !== "ios" ||
         !hasUserMessage ||
-        !KeyboardController.isVisible()
+        !KeyboardController.isVisible() ||
+        // Fork: a Promachos send from older messages leaves the reader there.
+        (promachosChat && !isAtEnd)
       )
         return;
       setSendingWithKeyboard(true);
