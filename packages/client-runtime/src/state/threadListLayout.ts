@@ -10,7 +10,7 @@ import {
 } from "./threadGroups.ts";
 import type { EnvironmentId, ProjectId, ScopedProjectRef, ThreadGroup } from "@t3tools/contracts";
 import { isListedThreadLineage, isProviderNativeSubagentThread } from "@t3tools/contracts";
-import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
+import type { SidebarThreadSortOrder, SnoozePresetSetting } from "@t3tools/contracts/settings";
 import { foldSearchQuery } from "@t3tools/shared/paletteSearch";
 import * as Schema from "effect/Schema";
 import { mSource, msg, type M } from "gt-i18n";
@@ -456,15 +456,26 @@ export function getThreadListOrderedSection(input: {
   readonly threads: readonly EnvironmentThreadShell[];
   readonly section: "pinned" | "active";
   readonly pendingOrder?: PendingThreadOrder | null;
+  readonly threadSortOrder?: SidebarThreadSortOrder;
+  /** Chromeria (toolboxmd fork): the Promachos home's projects; their threads sit in his shelf. */
+  readonly promachosHomeRefs?: ReadonlyArray<ScopedProjectRef>;
   readonly now: string;
   readonly delegatedUnderParent?: ReadonlySet<string>;
   readonly queuedThreadKeys?: ReadonlySet<string>;
 }): EnvironmentThreadShell[] {
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
+  const promachosKeys = new Set(
+    input.promachosHomeRefs?.map((ref) => `${ref.environmentId}:${ref.projectId}`),
+  );
   const visible = filterVisibleThreadListThreads(input.threads, {
     delegatedUnderParent: input.delegatedUnderParent,
   });
   const threads = visible.filter((thread) => {
+    if (
+      input.section === "active" &&
+      promachosKeys.has(`${thread.environmentId}:${thread.projectId}`)
+    )
+      return false;
     const snoozed = effectiveSnoozed(thread, { now: input.now });
     const settled =
       thread.settledOverride === "settled" &&
@@ -477,7 +488,7 @@ export function getThreadListOrderedSection(input: {
   const ordered =
     input.section === "pinned"
       ? sortPinnedThreadsByOrderKey(threads)
-      : sortActiveThreadsByOrderKey(threads, undefined, visible);
+      : sortActiveThreadsByOrderKey(threads, input.threadSortOrder, visible);
   const pending =
     input.pendingOrder?.section === input.section
       ? reconcilePendingThreadOrder(input.pendingOrder, ordered)
