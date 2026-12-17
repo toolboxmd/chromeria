@@ -19,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -342,7 +343,9 @@ describe("providerMaintenanceRunner", () => {
     );
   });
 
-  it.effect("auto-updates a day-old release when idle and retries a failure once", () => {
+  // Fork: a new release installs at once, even while provider work is active or queued
+  // (toolboxmd/chromeria#638).
+  it.effect("auto-updates a new release at once while work runs and retries a failure once", () => {
     const installed: string[] = [];
     return Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -373,58 +376,37 @@ describe("providerMaintenanceRunner", () => {
         },
       ]);
       const runner = yield* makeTestRunner(registry);
-      const otherServerBusy = yield* Ref.make(false);
-      // Counts eligibility reads, so work can start at an exact point inside a sweep.
-      const eligibilityReads = yield* Ref.make(0);
-      const busyFromRead = yield* Ref.make(Number.POSITIVE_INFINITY);
-      const machineBusy = Effect.all([
-        Ref.get(otherServerBusy),
-        Ref.getAndUpdate(eligibilityReads, (reads) => reads + 1),
-        Ref.get(busyFromRead),
-      ]).pipe(Effect.map(([busy, read, busyFrom]) => busy || read >= busyFrom));
-      const sweep = ProviderAutoUpdate.sweep(machineBusy, new Map()).pipe(
+      const sweep = ProviderAutoUpdate.sweep(new Map()).pipe(
         Effect.provideService(ProviderRegistry.ProviderRegistry, registry),
         Effect.provideService(ProviderMaintenanceRunner.ProviderMaintenanceRunner, runner),
       );
       yield* sweep;
-      yield* settings.updateSettings({ autoUpdateProviders: true });
-      // Seeing the release starts its one-day wait.
-      yield* sweep;
-      yield* TestClock.adjust("1 day");
-      yield* sql`INSERT INTO orchestration_v2_projection_runs
-        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
-        VALUES ('run-1', 'thread-1', 1, 'codex', 'waiting', '2026-12-01', '{}')`;
-      yield* sweep;
-      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed'`;
-      yield* settings.updateSettings({ enableProviderUpdateChecks: false });
-      yield* sweep;
-      yield* settings.updateSettings({ enableProviderUpdateChecks: true });
-      yield* Ref.set(otherServerBusy, true);
+      yield* settings.updateSettings({
+        autoUpdateProviders: true,
+        enableProviderUpdateChecks: false,
+      });
       yield* sweep;
       assert.deepStrictEqual(installed, []);
 
-      yield* Ref.set(otherServerBusy, false);
-      yield* sweep;
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES ('run-1', 'thread-1', 1, 'codex', 'running', '2026-12-01', '{}'),
+               ('run-2', 'thread-2', 1, 'codex', 'queued', '2026-12-01', '{}')`;
+      yield* settings.updateSettings({ enableProviderUpdateChecks: true });
       yield* sweep;
       assert.deepStrictEqual(installed, ["native-agent"]);
       assert.strictEqual((yield* registry.getProviders)[1]?.updateState?.status, "failed");
-
-      yield* TestClock.adjust("1 day");
-      // Work starts elsewhere once the retry has taken its lock, after this server's work drains
-      // (the fourth read): the retry is not spent.
-      yield* Ref.set(eligibilityReads, 0);
-      yield* Ref.set(busyFromRead, 3);
       yield* sweep;
       assert.deepStrictEqual(installed, ["native-agent"]);
-      assert.strictEqual((yield* registry.getProviders)[0]?.updateState?.status, "failed");
-      yield* Ref.set(busyFromRead, Number.POSITIVE_INFINITY);
+
+      yield* TestClock.adjust("1 day");
       yield* sweep;
       assert.deepStrictEqual(installed, ["native-agent", "native-agent"]);
       yield* TestClock.adjust("1 day");
       yield* sweep;
       assert.deepStrictEqual(installed, ["native-agent", "native-agent"]);
 
-      // A newer release waits its own day, and the older release's failure is not its retry.
+      // A newer release installs at once, and the older release's failure is not its retry.
       const advise = (latestVersion: string) =>
         Ref.update(providersRef, (providers) =>
           providers.map((provider) =>
@@ -443,17 +425,18 @@ describe("providerMaintenanceRunner", () => {
         );
       yield* advise("1.1.0");
       yield* sweep;
-      yield* TestClock.adjust("1 day");
+      assert.strictEqual(installed.length, 3);
       yield* sweep;
       assert.strictEqual(installed.length, 3);
       yield* TestClock.adjust("1 day");
       yield* sweep;
       assert.strictEqual(installed.length, 4);
-      // The older release coming back as the latest starts its day again.
+      // The older release coming back as the latest is installed again at once. Time passes first,
+      // since an attempt counts only once its finish differs from the last one.
+      yield* TestClock.adjust("1 hour");
       yield* advise("1.0.0");
-      yield* TestClock.adjust("1 day");
       yield* sweep;
-      assert.strictEqual(installed.length, 4);
+      assert.strictEqual(installed.length, 5);
 
       const target = { provider: NATIVE_CLI_DRIVER, instanceId: candidate.instanceId };
       // The installer's version reaches `canStart`, which can refuse a newer release.
@@ -473,7 +456,7 @@ describe("providerMaintenanceRunner", () => {
       });
       assert.deepStrictEqual(answers, []);
       yield* runner.updateProvider({ ...target, canStart: () => Effect.succeed(false) });
-      assert.strictEqual(installed.length, 4);
+      assert.strictEqual(installed.length, 5);
       assert.strictEqual((yield* registry.getProviders)[0]?.updateState?.status, "failed");
     }).pipe(
       Effect.provide(
@@ -890,6 +873,37 @@ describe("providerMaintenanceRunner", () => {
               Effect.andThen(Effect.sleep(runFor)),
               Effect.as(ChildProcessSpawner.ExitCode(0)),
             ),
+          })),
+        ),
+      ),
+    );
+  });
+
+  it.effect("an update stopped by server shutdown ends failed instead of running forever", () => {
+    const started = Deferred.makeUnsafe<void>();
+    return Effect.gen(function* () {
+      const { registry, updateStatesRef } = yield* makeRegistry(baseNativeCliProvider);
+      const serverScope = yield* Scope.make();
+      const updater = yield* makeTestRunner(registry).pipe(Scope.provide(serverScope));
+      yield* updater.updateProvider(NATIVE_CLI_DRIVER).pipe(Effect.forkScoped);
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("30 minutes");
+      const overdue = (yield* Ref.get(updateStatesRef)).at(-1);
+      assert.strictEqual(overdue?.status, "running");
+      assert.include(overdue?.message ?? "", "overdue");
+      yield* Scope.close(serverScope, Exit.void);
+      const last = (yield* Ref.get(updateStatesRef)).at(-1);
+      assert.deepStrictEqual(
+        [last?.status, last?.message],
+        ["failed", "Update stopped before it finished."],
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          layerNonWindowsPlatform,
+          layerLatestVersionHttpClient("1.0.0"),
+          layerMockSpawner(() => ({
+            exitCode: Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
           })),
         ),
       ),
