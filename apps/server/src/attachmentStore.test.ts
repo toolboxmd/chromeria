@@ -12,6 +12,7 @@ import {
   createDeterministicAttachmentId,
   planAttachmentClaim,
   parseThreadSegmentFromAttachmentId,
+  parseAttachmentFileExtension,
   sweepStalePendingAttachments,
   threadHtmlRenderAttachmentIds,
 } from "./attachmentStore.ts";
@@ -22,6 +23,10 @@ describe("attachmentStore", () => {
     const retry = createDeterministicAttachmentId("thread-1", "message-1:0");
     const next = createDeterministicAttachmentId("thread-1", "message-1:1");
 
+    const markdown = createDeterministicAttachmentId("thread-1", "message-1:0", ".md");
+    expect(markdown).toBe(first + "-md");
+    expect(markdown && parseAttachmentFileExtension(markdown)).toBe("md");
+    expect(markdown && parseThreadSegmentFromAttachmentId(markdown)).toBe("thread-1");
     expect(first).toBe(retry);
     expect(next).not.toBe(first);
     expect(first && parseThreadSegmentFromAttachmentId(first)).toBe("thread-1");
